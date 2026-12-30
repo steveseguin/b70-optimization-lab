@@ -39,6 +39,8 @@ HC_HEADER = ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
 # Pre-Wave-44 HEAD (Wave-43 close). Used so `hc_key()` / `HostCacheKey` equality still checks
 # zero new bits after Wave-44 itself is committed (CI checkout uses fetch-depth: 0).
 BASE_COMMIT = "9838533c0899da8c0dc7ce1c17c89515e22d95ee"
+# The Dsv41Plan change in Wave-73C: same bytes that the w46, w48 and w49 tests pin.
+MLA_FAST_COMMIT = "60405860778f3fc792b9e03f4c4460af03a1092f"
 
 K_EMPTY_DIRECT_SLOT = 0xFFFF
 F32_NEG_ZERO = 0x80000000
@@ -1529,7 +1531,7 @@ class DeepSeek41W44CpuTests(unittest.TestCase):
         hc_text = read_text_resilient(HC_HEADER)
         mla_fast_bytes = MLA_FAST_HEADER.read_bytes() if MLA_FAST_HEADER.is_file() else b""
         head_fast = git_show_bytes("HEAD", "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp")
-        base_fast = git_show_bytes(BASE_COMMIT, "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp")
+        base_fast = git_show_bytes(MLA_FAST_COMMIT, "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp")
         head_hc = git_show_text("HEAD", "arcane/include/runtime/xe2_host_cache.hpp")
         base_graph = git_show_text(BASE_COMMIT, "arcane/src/models/deepseek41_graph.hpp") or git_show_text(
             "HEAD", "arcane/src/models/deepseek41_graph.hpp")
@@ -1538,7 +1540,7 @@ class DeepSeek41W44CpuTests(unittest.TestCase):
         errs = run_track_a_checks(v4_text, graph_text, mla_fast_bytes, head_fast or mla_fast_bytes,
                                   hc_text, base_hc or head_hc, base_graph, ep_text)
         if head_fast and base_fast and mla_fast_bytes != base_fast:
-            errs.append("xe2_dsv41_lossless_mla_fast.hpp differs from Wave-43 BASE_COMMIT bytes")
+            errs.append("xe2_dsv41_lossless_mla_fast.hpp differs from MLA_FAST_COMMIT bytes")
         prod_sources: dict[str, str] = {}
         for p in (ROOT / "arcane").rglob("*.cpp"):
             rel = p.relative_to(ROOT).as_posix()

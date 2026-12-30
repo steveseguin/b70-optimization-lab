@@ -19,7 +19,7 @@ Pure host Python + `g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,
    - `B70_DSV41_WIDE64` present in `deepseek41_graph.hpp` (and used by `checked_slot_count`).
    - `TopkDedupWide32Args`, `TopkDpasWide32Args`, `FinishRows`, `WideWholeKernel` stay capped at 32 slots.
    - `hc_key()` code identical to `96f395762b` and `HostCacheKey` struct unchanged (0 new bits).
-   - `xe2_dsv41_lossless_mla_fast.hpp` byte-identical to `96f395762b`.
+   - `xe2_dsv41_lossless_mla_fast.hpp` byte-identical to `6040586077`.
 """
 from __future__ import annotations
 
@@ -48,6 +48,8 @@ LOSSLESS_MLA_REPO = "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fas
 GRAPH_REPO = "arcane/src/models/deepseek41_graph.hpp"
 HC_REPO = "arcane/include/runtime/xe2_host_cache.hpp"
 BASE_COMMIT = "96f395762b"
+# The Dsv41Plan change in Wave-73C: same bytes that the w46, w48 and w49 tests pin.
+MLA_FAST_COMMIT = "6040586077"
 
 
 def strip_cpp_comments(text: str) -> str:
@@ -433,11 +435,11 @@ class DeepSeek41W32S64CpuTests(unittest.TestCase):
         except Exception:
             pass
 
-        # 5. xe2_dsv41_lossless_mla_fast.hpp untouched vs 96f395762b.
+        # 5. xe2_dsv41_lossless_mla_fast.hpp untouched vs 6040586077.
         lossless_ok = False
         try:
             lossless_ok = (LOSSLESS_MLA_HEADER.is_file() and
-                           LOSSLESS_MLA_HEADER.read_bytes() == git_show_bytes(BASE_COMMIT, LOSSLESS_MLA_REPO))
+                           LOSSLESS_MLA_HEADER.read_bytes() == git_show_bytes(MLA_FAST_COMMIT, LOSSLESS_MLA_REPO))
         except Exception:
             pass
 
@@ -450,7 +452,7 @@ class DeepSeek41W32S64CpuTests(unittest.TestCase):
             ("WideWholeKernel capped at 32 slots (not kMaxWideSlots=64)", wwhole_ok),
             ("hc_key() code identical to 96f395762b (0 new HostCacheKey bits)", hc_key_ok),
             ("HostCacheKey struct unchanged vs 96f395762b", hc_struct_ok),
-            ("xe2_dsv41_lossless_mla_fast.hpp untouched vs 96f395762b", lossless_ok),
+            ("xe2_dsv41_lossless_mla_fast.hpp untouched vs 6040586077", lossless_ok),
         ]
         failures = []
         for name, ok in checks:

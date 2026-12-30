@@ -50,7 +50,8 @@ SERVER_PY = ROOT / "arcane" / "serve" / "universal_server.py"
 MODEL_FACTORIES = MODELS / "model_factories.hpp"
 PACK_ABI = ROOT / "arcane" / "include" / "runtime" / "pack_abi.hpp"
 LOSSLESS_MLA_REPO_PATH = "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp"
-BASE_COMMIT = "111a906aa2"
+# The Dsv41Plan change in Wave-73C: same bytes that the w46, w48 and w49 tests pin.
+BASE_COMMIT = "6040586077"
 
 
 def strip_cpp_comments(text: str) -> str:
