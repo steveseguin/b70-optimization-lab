@@ -5680,7 +5680,39 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout")
+
+
+def _parse_muse_global_fp4_env(env: dict[str, str] | None) -> tuple[bool, str | None]:
+    """Mirror b70::muse::fp4kv::env_global_fp4() for fail-closed Muse Wave-2AO checks (#714)."""
+    if not env:
+        return False, None
+    raw_switch = (env.get("B70_MUSE_GLOBAL_KV_FP4") or "").strip().lower()
+    if raw_switch in ("", "0", "off", "false"):
+        return False, None
+    if raw_switch not in ("1", "on", "true"):
+        raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4={raw_switch}; 0 or 1 expected")
+    raw_fmt = (env.get("B70_MUSE_GLOBAL_KV_FP4_FMT") or "").strip().lower()
+    if raw_fmt in ("", "f16"):
+        return True, "f16"
+    if raw_fmt == "e8m0":
+        return True, "e8m0"
+    raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4_FMT={raw_fmt}; f16 or e8m0 expected")
+
+
+def _worker_kv_layout(worker: Any) -> str:
+    """Actual KV layout confirmed by @@READY kv_layout=, or 'unknown' on older binaries (#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    return layout if isinstance(layout, str) and layout else "unknown"
+
+
+def _worker_effective_kv(worker: Any) -> str:
+    """Effective KV summary for /health: actual layout[:scale] when reported, else legacy kv (#612/#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    if isinstance(layout, str) and layout:
+        scale = getattr(worker, "observed_kv_scale", None)
+        return f"{layout}:{scale}" if isinstance(scale, str) and scale else layout
+    return getattr(worker, "kv", "unknown")
 
 _PREFIX_CACHE_DEFAULT_BYTES = 536870912
 
@@ -5978,7 +6010,12 @@ class EngineWorker:
         self.kv = kv
         self.requested_kv = kv
         self.observed_kv: str | None = None
+        self.supports_kv_layout = False
+        self.observed_kv_layout: str | None = None
+        self.observed_kv_scale: str | None = None
+        self._requested_muse_global_fp4, self._requested_muse_global_fp4_fmt = _parse_muse_global_fp4_env(proc_env)
         self.mode = mode
+        self.requested_mode = mode
         self.wire = "f32"
         self.p2p = p2p
         self.eos_id = -1
@@ -6068,6 +6105,7 @@ class EngineWorker:
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
+                self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -6082,6 +6120,10 @@ class EngineWorker:
                         elif k == "kv":
                             self.kv = v
                             self.observed_kv = v
+                        elif k == "kv_layout":
+                            self.observed_kv_layout = v or None
+                        elif k == "kv_scale":
+                            self.observed_kv_scale = v or None
                         elif k == "mode":
                             self.mode = v
                         elif k == "wire":
@@ -6135,12 +6177,48 @@ class EngineWorker:
                 break
 
     def _require_kv_support(self) -> None:
-        """Fail closed when --kv fp4 was requested but @@READY did not confirm kv=fp4."""
+        """Fail closed when requested FP4 KV is unsupported or unconfirmed by @@READY."""
         if getattr(self, "requested_kv", None) == "fp4" and getattr(self, "observed_kv", None) != "fp4":
             raise RuntimeError(
                 f"b70_engine did not confirm --kv fp4 (@@READY reported kv={getattr(self, 'observed_kv', None)!r}). "
                 "Rebuild or update the worker."
             )
+        # Wave-2AO (#714): Muse global FP4 KV opt-in (B70_MUSE_GLOBAL_KV_FP4=1) must fail closed on
+        # unsupported modes/topologies and on older binaries that omit kv_layout/kv_scale (missing = unknown).
+        if getattr(self, "arch", "") == "muse-glimmer" and getattr(self, "_requested_muse_global_fp4", False):
+            req_kv = getattr(self, "requested_kv", None)
+            req_mode = getattr(self, "requested_mode", getattr(self, "mode", None))
+            obs_mode = getattr(self, "mode", None)
+            tp = getattr(self, "observed_tp", None) or getattr(self, "tp", 1)
+            if req_kv not in ("q8", "q8_0"):
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires --kv q8_0 (requested kv={req_kv!r})."
+                )
+            if req_mode == "lossless" or obs_mode == "lossless":
+                raise RuntimeError(
+                    "Muse B70_MUSE_GLOBAL_KV_FP4=1 is lossy and cannot run with --mode lossless."
+                )
+            if tp != 1:
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires one card (tp={tp!r})."
+                )
+            obs_layout = getattr(self, "observed_kv_layout", None)
+            obs_scale = getattr(self, "observed_kv_scale", None)
+            want_scale = getattr(self, "_requested_muse_global_fp4_fmt", None) or "f16"
+            if not obs_layout:
+                raise RuntimeError(
+                    "b70_engine did not report kv_layout in @@READY (actual layout is unknown; "
+                    "older binary does not confirm Muse B70_MUSE_GLOBAL_KV_FP4=1). Rebuild or update the worker."
+                )
+            if "fp4" not in obs_layout:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse global FP4 KV (@@READY reported kv_layout={obs_layout!r})."
+                )
+            if obs_scale != want_scale:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse FP4 KV scale {want_scale!r} "
+                    f"(@@READY reported kv_scale={obs_scale!r})."
+                )
 
     def _require_muse_support(self) -> None:
         """Confirm the requested Muse topology and companions before serving."""
@@ -9215,6 +9293,8 @@ class ReplicaPool:
                     "cards": r.card_spec,
                     "ready": ready,
                     "capabilities": _health_capabilities(caps),
+                    "kv_layout": _worker_kv_layout(r.engine),
+                    "kv_scale": getattr(r.engine, "observed_kv_scale", None),
                     "slots": r.engine.slots,
                     "in_flight": r.in_flight,
                     "requests_total": r.requests_total,
@@ -12768,7 +12848,10 @@ def make_http_handler(
                     "arch": primary_eng.arch,
                     "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
-                    "effective_kv": primary_eng.kv,
+                    "requested_kv": getattr(primary_eng, "requested_kv", primary_eng.kv),
+                    "kv_layout": _worker_kv_layout(primary_eng),
+                    "kv_scale": getattr(primary_eng, "observed_kv_scale", None),
+                    "effective_kv": _worker_effective_kv(primary_eng),
                     "max_context": primary_eng.ctx,
                     "card": default_card,
                     "cards": cards_display,

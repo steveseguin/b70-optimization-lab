@@ -140,6 +140,20 @@ void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
 }
 #endif
 
+#if defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcept {
+    try {
+        if (cards.empty()) return enumerate_intel_gpu_pci_bdfs();
+        const auto gpus = enumerate_intel_gpus();
+        std::vector<std::string> bdfs;
+        for (const int c : cards) {
+            bdfs.push_back(c >= 0 && size_t(c) < gpus.size() ? l0_device_pci_bdf(gpus[c]) : std::string{});
+        }
+        return bdfs;
+    } catch (...) { return {}; }
+}
+#endif
+
 void engine_apply_xebit4_int8_prefill(QualityMode m) {
     set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));
 }

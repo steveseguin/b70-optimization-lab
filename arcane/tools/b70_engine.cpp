@@ -26,6 +26,7 @@
 #include "../src/models/muse_wide_cache_api.hpp"
 #include "../src/models/other_models_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
+#include "../include/runtime/muse_kv_layout.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
@@ -403,6 +404,11 @@ static const char* engine_kv_name(const CliInklingEngine& eng) {
 #endif
 }
 
+static std::string engine_actual_kv_layout(const b70::UniversalEngine& eng) { return eng.actual_kv_layout(); }
+static std::string engine_actual_kv_layout(const CliInklingEngine& eng) { return engine_kv_name(eng); }
+static std::string engine_actual_kv_scale(const b70::UniversalEngine& eng) { return eng.actual_kv_scale(); }
+static std::string engine_actual_kv_scale(const CliInklingEngine&) { return {}; }
+
 static bool serve_host_cache_active(const CliInklingEngine& eng) {
     return eng.host_cache_active();
 }
@@ -557,7 +563,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -570,11 +576,17 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
+    // Wave-2AO (#714): kv_layout= (and optional kv_scale=) report the loaded graph's actual KV layout
+    // separately from legacy requested/engine-level kv=.
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
     const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
     const char* kv_str = engine_kv_name(eng);
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
-                eng.cfg.arch.c_str(), eng.max_ctx, kv_str,
+    const std::string kv_layout_str = engine_actual_kv_layout(eng);
+    const std::string kv_scale_str = engine_actual_kv_scale(eng);
+    std::printf("@@READY arch=%s ctx=%d kv=%s kv_layout=%s",
+                eng.cfg.arch.c_str(), eng.max_ctx, kv_str, kv_layout_str.c_str());
+    if (!kv_scale_str.empty()) std::printf(" kv_scale=%s", kv_scale_str.c_str());
+    std::printf(" vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
@@ -2196,8 +2208,12 @@ int main(int argc, char** argv) {
     bool force_wide = false;
     bool print_dispatch = false;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
+    bool card_given = false;
     bool cards_given = false;
+    bool replica_cards_given = false;
+    bool pci_cards_given = false;
     std::string cards_csv;
+    std::string pci_cards_csv;
     int max_ctx = 8192;
     int slots = 1;
     int mtp_draft = -1;
@@ -2404,13 +2420,30 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-drop-tail") { mtp_adaptive.drop_tail = true; mtp_drop_tail_explicit = true; }
         else if (a == "--no-mtp-drop-tail") { mtp_adaptive.drop_tail = false; mtp_drop_tail_explicit = true; }
         else if (a == "--mtp-min-nd" && i + 1 < argc) int_arg(a, argv[++i], mtp_min_nd_cli);
-        else if (a == "--card" && i + 1 < argc) int_arg(a, argv[++i], card);
-        else if (a == "--cards" && i + 1 < argc) { cards_csv = argv[++i]; cards_given = true; }
+        else if (a == "--card") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --card needs a card number\n"); return 2; }
+            int_arg(a, argv[++i], card);
+            card_given = true;
+        }
+        else if (a == "--cards") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --cards needs a card list\n"); return 2; }
+            cards_csv = argv[++i];
+            cards_given = true;
+        }
+        else if (a == "--pci-cards") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --pci-cards needs a comma-separated list of full PCI BDFs (DDDD:BB:DD.F)\n");
+                return 2;
+            }
+            pci_cards_csv = argv[++i];
+            pci_cards_given = true;
+        }
         else if (a == "--replica-cards") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "ERROR: --replica-cards needs a card list\n");
                 return 2;
             }
+            replica_cards_given = true;
             // Check all groups together so parse_cards compares decimal IDs (1 == 01) across
             // group boundaries. Only the server starts replicas. Never turn their union into TP.
             std::string groups = argv[++i];
@@ -2625,7 +2658,7 @@ int main(int argc, char** argv) {
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64 (deepseek41: 1..128)] [--wide] [--kv f16|q8_0|fp4]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3 | --pci-cards DDDD:BB:DD.F,...] [--ctx 8192] [--slots 1..64 (deepseek41: 1..128)] [--wide] [--kv f16|q8_0|fp4]\n"
                 "                  [--replica-cards '0,1;2,3'] validates disjoint groups only. --card/--cards selects this worker.\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
@@ -2780,8 +2813,22 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[b70_engine] WARN: --prefix-cache-dir is used by --serve workers only; ignored\n");
     }
     // Cards, slots and sizes are checked before anything is printed or loaded (--print-dispatch included).
+    if (const std::string err = b70::check_pci_ordinal_exclusivity(pci_cards_given, card_given, cards_given, replica_cards_given);
+        !err.empty()) {
+        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return 2;
+    }
     std::vector<int> cards;
-    if (cards_given) {
+    std::vector<std::string> requested_pci_bdfs;
+    std::vector<std::string> resolved_pci_bdfs;
+    if (pci_cards_given) {
+        if (const std::string err = b70::parse_pci_cards(pci_cards_csv, requested_pci_bdfs); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        // Placeholders for pre-resolution count checks; replaced with exact runtime ordinals before dispatch/load.
+        cards.assign(requested_pci_bdfs.size(), 0);
+    } else if (cards_given) {
         if (const std::string err = b70::cli::parse_cards(cards_csv, cards); !err.empty()) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 2;
@@ -2989,10 +3036,43 @@ int main(int argc, char** argv) {
         if (mtp_draft < 0) mtp_draft = 0;
     }
 
+    // #680: resolve ordered full PCI BDFs from the exact runtime-visible device enumeration used to create queues.
+    if (pci_cards_given) {
+        std::vector<std::string> visible_bdfs;
+#ifdef ARCANE_DYNAMIC_PACKS
+        try {
+            const auto family = arcane::family_for_arch(detected_arch);
+            const auto* pack = arcane::load_pack(family);
+            visible_bdfs = pack->engine_card_bdfs({});
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERROR: --pci-cards: failed to enumerate runtime devices (%s)\n", e.what());
+            return 2;
+        }
+#else
+        visible_bdfs = b70::engine_card_bdfs({});
+#endif
+        b70::ResolvedPciCards resolved;
+        if (const std::string err = b70::resolve_pci_cards(requested_pci_bdfs, visible_bdfs, resolved); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        cards = std::move(resolved.ordinals);
+        resolved_pci_bdfs = std::move(resolved.bdfs);
+        if (!print_dispatch) {
+            std::fprintf(stderr, "[b70_engine] Selected PCI cards in rank order: %s\n",
+                         b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
+        }
+    }
+
     std::string cards_joined;
     for (size_t i = 0; i < cards.size(); ++i) {
         if (i) cards_joined += ",";
         cards_joined += std::to_string(cards[i]);
+    }
+    std::string pci_cards_joined;
+    for (size_t i = 0; i < resolved_pci_bdfs.size(); ++i) {
+        if (i) pci_cards_joined += ",";
+        pci_cards_joined += resolved_pci_bdfs[i];
     }
 
     // The native tokenizer for --serve / --prompt / --chat (required for the latter two).
@@ -3365,13 +3445,18 @@ int main(int argc, char** argv) {
         if (print_dispatch) {
             std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d "
                         "mode=%s tp_sums=%s nvfp4_dpas=%s "
-                        "p2p=%s kv=%s vision=%s cache_load=%s cache_save=%s\n",
+                        "p2p=%s kv=%s vision=%s cache_load=%s cache_save=%s",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
                         b70::quality_mode_name(ink_mode), ink_partial ? "partial" : "exact", ink_dpas ? "on" : "off", p2p_str,
                         ink_kv_fmt, vision_path.empty() ? "none" : vision_path.c_str(),
                         cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
+            if (pci_cards_given) {
+                std::printf(" pci_cards=%s pci_ranks=%s", pci_cards_joined.c_str(),
+                            b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
+            }
+            std::putchar('\n');
             return 0;
         }
 #if defined(__linux__)
@@ -3424,6 +3509,9 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                  ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
+            if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
+                throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+            }
             if (use_wide && eng.q8_kv) {
                 if (std::string_view(engine_kv_name(eng)) == "q4")
                     std::fprintf(stderr, "[b70_engine] mode=%s kv=q4; asymmetric Q4 KV overrides q8_0 for wide Inkling-2 (B70_INK_WIDE_KV_Q4=1, can change tokens)\n",
@@ -3555,6 +3643,21 @@ int main(int argc, char** argv) {
         q8_kv = kv_explicit && q8_kv;
         if (q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {
             std::fprintf(stderr, "ERROR: muse-glimmer --mode lossless requires --kv f16\n");
+            return 2;
+        }
+        // Wave-2AO (#714): preserve fail-closed FP4 KV guards before --print-dispatch and before weights load.
+        try {
+            const auto muse_fp4 = b70::muse::fp4kv::env_global_fp4();
+            const bool muse_lossless = (quality == b70::QualityMode::Lossless) ||
+                                       (mode_explicit && mode_requested == b70::QualityMode::Lossless);
+            b70::muse::fp4kv::check_global_fp4(muse_lossless, q8_kv, muse_fp4.has_value(), int(cards.size()));
+#ifdef B70_XE_LPG
+            if (muse_fp4) {
+                throw std::invalid_argument("Muse: B70_MUSE_GLOBAL_KV_FP4=1 is not available on Xe-LPG");
+            }
+#endif
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "ERROR: %s\n", e.what());
             return 2;
         }
         if (!dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||
@@ -3838,6 +3941,10 @@ int main(int argc, char** argv) {
             if (dsv41_spec_k > 0)
                 std::printf(" dspark_p_min_default=%.2f", double(b70::dsv41_speed_cone::kDsparkPMinSpeed));
         }
+        if (pci_cards_given) {
+            std::printf(" pci_cards=%s pci_ranks=%s", pci_cards_joined.c_str(),
+                        b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
+        }
         std::putchar('\n');
         return 0;
     }
@@ -3998,6 +4105,9 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
+        if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
+            throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+        }
         if (eng.cfg.arch == "deepseek41" && eng.mode != quality)
             throw std::runtime_error("deepseek41 graph did not activate the requested quality mode");
         if (lookup_explicit && !eng.set_runtime_option("prompt_lookup", lookup_k) && lookup_k > 0) {

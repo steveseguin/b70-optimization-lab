@@ -1433,6 +1433,12 @@ jobs:
             -DB70_SHARED_HOST_ONLY=1 \
             arcane/tests/test_muse_2d_q8p_int8_gpu.cpp -o "$RUNNER_TEMP/test_muse_2d_host"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2d_host"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_pci_bdf_selector_680_cpu.cpp -o "$RUNNER_TEMP/test_pci_bdf_selector_680_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_pci_bdf_selector_680_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_muse_kv_layout_714_cpu.cpp -o "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py

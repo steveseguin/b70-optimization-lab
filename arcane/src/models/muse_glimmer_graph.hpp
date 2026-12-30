@@ -888,6 +888,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
     bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Q8; }
     bool layer_fp4_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Fp4; }
+    muse::fp4kv::ActualKvLayout muse_actual_kv_info() const {
+        const int swa = int(std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true));
+        return muse::fp4kv::describe_actual_kv_layout(quality_.q8_kv, hybrid_kv_, global_fp4_, cfg_.n_layers, swa);
+    }
+    std::string actual_kv_layout() const override { return muse_actual_kv_info().layout; }
+    std::string actual_kv_scale() const override { return muse_actual_kv_info().scale; }
     muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
     std::vector<int> slot_pos_;                      // tokens in the K/V of each slot
@@ -3181,11 +3187,7 @@ public:
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
                          xmx_prefill_ ? "" : " (both unused: B70_XMX_PREFILL=0)");
-        std::string kv = quality_.q8_kv ? "q8_0" : "f16";
-        if (hybrid_kv_) {
-            const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
-            kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + (global_fp4_ ? "fp4)" : "q8)");
-        }
+        const std::string kv = actual_kv_layout();
         // Which layers run a kernel: those with FP16 K/V, those with Q8_0, or both.
         const bool has_f16 = hybrid_kv_ || !quality_.q8_kv, has_q8 = quality_.q8_kv && !global_fp4_;
         const auto on_kv = [&](bool f16, bool q8) {

@@ -1929,6 +1929,16 @@ inline std::vector<sycl::device> enumerate_intel_gpus() {
     return gpus;
 }
 
+// #680: enumerate PCI BDF addresses in the exact runtime-visible ordinal order of enumerate_intel_gpus()
+// used to open queues. Empty string marks a visible device whose backend/driver did not expose a PCI BDF.
+inline std::vector<std::string> enumerate_intel_gpu_pci_bdfs() {
+    const auto gpus = enumerate_intel_gpus();
+    std::vector<std::string> bdfs;
+    bdfs.reserve(gpus.size());
+    for (const auto& d : gpus) bdfs.push_back(l0_device_pci_bdf(d));
+    return bdfs;
+}
+
 // Construct an in-order SYCL queue bound directly to the device's dedicated hardware Blitter Copy
 // Engine (BCS, copy-only command queue group) via Level Zero immediate-command-list interop.
 // Works even when UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 is set process-wide (keeping primary
