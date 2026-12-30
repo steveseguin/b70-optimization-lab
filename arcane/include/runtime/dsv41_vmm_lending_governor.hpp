@@ -6,19 +6,25 @@
 //
 // Invariants enforced by construction:
 //   1. Strictly opt-in (default OFF) via parse_dsv41_vmm_lending_env(); bypassed on resident (non-offload) lanes.
-//   2. Explicit rank-local 2 MiB page state machine:
+//   2. Explicit rank-local 2 MiB page state machine + active map ledger:
 //        Free <-> Lent -> Loaded -> Published -> Removing -> Free -> KvCommitted
-//      Every transition bumps monotonic page_epoch (and VA mappings bump va_epoch); stale (page_id,
-//      page_epoch) or (slot_id, va_epoch) accesses/publications fail closed with StaleEpoch.
-//   3. Strict exclusions: NEVER lends live KvCommitted pages, staging buffers, live draft state,
-//      emergency KV reserve, or permanent hot-expert floor slots.
-//   4. Batch pinning + dual producer fence verification + quiescent boundary resize:
+//      Every lend attempt consumes a unique monotonic va_epoch immediately (never only on commit).
+//      An explicit map ledger tracks every currently mapped (page_id, va_epoch) pair; failed unmaps
+//      retain exact (page_id, va_epoch) identity in Removing + active_map_ledger until a retry unmap
+//      succeeds (NEVER zeroes va_epoch while mapped!). Every transition bumps monotonic page_epoch;
+//      stale (page_id, page_epoch) or (slot_id, va_epoch) accesses/publications fail closed with StaleEpoch.
+//   3. Strict exclusions: NEVER lends OR grows KV into protected staging buffers, live draft state,
+//      or emergency KV reserve (physical_non_kv_floor enforced separately during BOTH lending AND KV
+//      growth!), and NEVER revokes permanent hot-expert floor slots.
+//   4. Batch pinning + dual producer fence verification + quiescent boundary resize/teardown:
 //        - pin_routed_expert_batch() atomically pins ALL routed expert IDs for an active batch via RAII
 //          ExpertBatchPinLease (bound to governor_instance_id + generation + PoolCore weak_ptr).
-//        - Revocation/unmap/reclaim REFUSES unless at a quiescent committed batch boundary AND
-//          pin_count == 0 AND BOTH compute_fence AND bcs_fence have completed!
+//        - Revocation/unmap/reclaim AND shutdown()/configure()/restart() REFUSE unless at a quiescent
+//          committed batch boundary AND pin_count == 0 AND BOTH compute_fence AND bcs_fence have completed!
+//        - shutdown()/configure()/restart() unmap all Published/Removing pages before clearing, retaining
+//          failed-unmap ownership in Removing + active_map_ledger until retry succeeds.
 //        - Every page reclaimed into KvCommitted is explicitly zeroed on alloc (zeroed_for_kv == true,
-//          content_tag == 0) before exposing to KV.
+//          content_tag == 0) with exception-safe RAII rollback on false OR throw!
 //   5. Grow/reclaim hysteresis + fail-closed atomic rollback:
 //        - Partial map/load/import failure rolls back newly touched pages cleanly to Free (epoch bumped!).
 //        - Partial unmap failure leaves un-unmapped pages in Removing (NEVER hands a possibly mapped page
@@ -172,6 +178,7 @@ struct VmmGovernorStats {
     uint32_t loaded_pages = 0;
     uint32_t published_pages = 0;
     uint32_t removing_pages = 0;
+    uint32_t mapped_pages = 0; // Exact size of active_map_ledger (all pages currently mapped in VMM!)
     uint32_t permanent_hot_slots = 0;
     uint32_t lent_published_slots = 0;
     uint32_t active_batch_pins = 0;
@@ -243,6 +250,7 @@ struct GovernorCore {
 
     std::vector<PageRecord> pages;
     std::unordered_map<uint32_t, LentSlotRecord> slots; // slot_id -> record
+    std::unordered_map<uint32_t, uint64_t> active_map_ledger; // page_id -> exact mapped va_epoch
     uint32_t next_lent_slot_id = 0;
     VmmGovernorStats stats{};
 
@@ -335,21 +343,27 @@ public:
         configure(cfg, std::move(ops));
     }
 
-    ~Dsv41VmmLendingGovernor() { shutdown(); }
+    ~Dsv41VmmLendingGovernor() { (void)shutdown(); }
 
     Dsv41VmmLendingGovernor(const Dsv41VmmLendingGovernor&) = delete;
     Dsv41VmmLendingGovernor& operator=(const Dsv41VmmLendingGovernor&) = delete;
 
     uint64_t instance_id() const noexcept { return core_->instance_id; }
 
-    bool configure(const VmmLendingConfig& cfg, FakeVmmOps ops = {}) {
+    // Quiescently tears down any live state (refusing while active batch/leases/incomplete fences
+    // exist, and unmapping all Published/Removing pages — retaining failed-unmap ownership in
+    // active_map_ledger until retry succeeds!) before installing `cfg` and `ops`.
+    VmmLendStatus try_configure(const VmmLendingConfig& cfg, FakeVmmOps ops = {}) {
         std::lock_guard<std::mutex> lk(core_->mu);
-        ++core_->generation;
-        core_->enabled = false;
-        core_->in_active_batch = false;
-        core_->cancel_all.store(false, std::memory_order_release);
-        core_->pages.clear();
-        core_->slots.clear();
+        const VmmLendStatus td = quiescent_teardown_locked(/*cancel_flag_on_done=*/false);
+        if (td != VmmLendStatus::Ok) return td;
+
+        // Validate new config BEFORE mutating state (after clean teardown, keep disabled on invalid cfg).
+        const uint64_t phys_floor =
+            uint64_t(cfg.staging_protected_pages) +
+            uint64_t(cfg.draft_protected_pages) +
+            uint64_t(cfg.emergency_reserve_pages);
+
         core_->stats = VmmGovernorStats{};
         core_->active_batch_leases = 0;
         core_->completed_compute_fence = 0;
@@ -358,11 +372,17 @@ public:
         core_->config = cfg;
         core_->ops = std::move(ops);
 
-        if (!cfg.enabled || !cfg.rank_offloads || cfg.total_kv_vmm_pages == 0 || cfg.pages_per_expert_slot == 0) {
-            return false;
+        if (!cfg.enabled) {
+            return VmmLendStatus::Disabled;
         }
-        if (cfg.initial_kv_committed > cfg.total_kv_vmm_pages) {
-            return false;
+        if (!cfg.rank_offloads) {
+            return VmmLendStatus::ResidentLaneNoOffload;
+        }
+        if (cfg.total_kv_vmm_pages == 0 || cfg.pages_per_expert_slot == 0) {
+            return VmmLendStatus::InvalidInput;
+        }
+        if (uint64_t(cfg.initial_kv_committed) + phys_floor > uint64_t(cfg.total_kv_vmm_pages)) {
+            return VmmLendStatus::NoHeadroom;
         }
 
         // Preconstruct physical 2 MiB KV page table & permanent hot-expert floor!
@@ -396,11 +416,16 @@ public:
         core_->next_lent_slot_id = cfg.permanent_hot_floor_slots;
         core_->enabled = true;
         refresh_counts_locked();
-        return true;
+        return VmmLendStatus::Ok;
     }
 
-    // Clean restart (increments generation so all prior handles become stale ForeignGovernor/StaleEpoch!).
-    bool restart(uint32_t new_initial_kv_committed) {
+    bool configure(const VmmLendingConfig& cfg, FakeVmmOps ops = {}) {
+        return try_configure(cfg, std::move(ops)) == VmmLendStatus::Ok;
+    }
+
+    // Quiescent clean restart (refuses if active batch/lease/incomplete fence or unmap fails;
+    // increments generation on success so all prior handles become stale ForeignGovernor!).
+    VmmLendStatus try_restart(uint32_t new_initial_kv_committed) {
         VmmLendingConfig cfg_copy;
         FakeVmmOps ops_copy;
         {
@@ -409,19 +434,32 @@ public:
             ops_copy = core_->ops;
         }
         cfg_copy.initial_kv_committed = new_initial_kv_committed;
-        return configure(cfg_copy, std::move(ops_copy));
+        return try_configure(cfg_copy, std::move(ops_copy));
     }
 
-    void shutdown() noexcept {
+    bool restart(uint32_t new_initial_kv_committed) {
+        return try_restart(new_initial_kv_committed) == VmmLendStatus::Ok;
+    }
+
+    // Quiescent shutdown: refuses while active batch/leases or incomplete compute/BCS fences exist,
+    // unmaps all Published/Removing pages before clearing, and retains failed-unmap ownership in
+    // Removing + active_map_ledger until retry_removing_pages() + shutdown() succeeds!
+    VmmLendStatus shutdown() noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
-        ++core_->generation;
-        core_->enabled = false;
-        core_->in_active_batch = false;
-        core_->cancel_all.store(true, std::memory_order_release);
-        core_->slots.clear();
-        core_->pages.clear();
-        core_->active_batch_leases = 0;
-        refresh_counts_locked();
+        return quiescent_teardown_locked(/*cancel_flag_on_done=*/true);
+    }
+
+    // Read-only active map ledger queries for ownership verification.
+    size_t mapped_page_count() const noexcept {
+        std::lock_guard<std::mutex> lk(core_->mu);
+        return core_->active_map_ledger.size();
+    }
+
+    std::optional<uint64_t> mapped_va_epoch(uint32_t page_id) const noexcept {
+        std::lock_guard<std::mutex> lk(core_->mu);
+        auto it = core_->active_map_ledger.find(page_id);
+        if (it == core_->active_map_ledger.end()) return std::nullopt;
+        return it->second;
     }
 
     bool enabled() const noexcept {
@@ -487,18 +525,18 @@ public:
             return res;
         }
 
-        // Compute protected non-lendable floor + hysteresis BEFORE selecting any pages!
+        // Compute protected physical non-KV exclusion floor + grow hysteresis BEFORE selecting any pages!
         const uint32_t need = core_->config.pages_per_expert_slot;
         const uint64_t protected_floor =
-            uint64_t(core_->config.staging_protected_pages) +
-            uint64_t(core_->config.draft_protected_pages) +
-            uint64_t(core_->config.emergency_reserve_pages) +
-            uint64_t(core_->config.grow_hysteresis_pages);
+            physical_non_kv_floor_locked() + uint64_t(core_->config.grow_hysteresis_pages);
 
         std::vector<uint32_t> free_ids;
         free_ids.reserve(core_->pages.size());
         for (const auto& p : core_->pages) {
-            if (p.state == VmmPageState::Free) free_ids.push_back(p.page_id);
+            if (p.state == VmmPageState::Free &&
+                core_->active_map_ledger.find(p.page_id) == core_->active_map_ledger.end()) {
+                free_ids.push_back(p.page_id);
+            }
         }
         if (free_ids.size() < protected_floor + need) {
             ++core_->stats.no_headroom_refusals;
@@ -506,14 +544,15 @@ public:
             return res;
         }
 
-        // Preconstruct slot metadata BEFORE mutating page states!
+        // Consume a UNIQUE monotonic va_epoch immediately at lend attempt (never reused on retry!).
         const uint32_t cand_slot = core_->next_lent_slot_id;
-        const uint64_t va_ep = core_->next_va_epoch + 1;
+        const uint64_t va_ep = ++core_->next_va_epoch;
         std::vector<uint32_t> chosen(free_ids.begin(), free_ids.begin() + need);
         std::vector<uint32_t> mapped;
         mapped.reserve(need);
         std::vector<VmmPageToken> tokens;
         tokens.reserve(need);
+        core_->active_map_ledger.reserve(core_->active_map_ledger.size() + need);
 
         bool committed = false;
         struct LendRollbackGuard {
@@ -534,14 +573,17 @@ public:
                         }
                     }
                     ++p.page_epoch;
-                    p.va_epoch = 0;
                     p.slot_id = kInvalidSlot;
                     p.content_tag = kPoisonTag;
                     p.zeroed_for_kv = false;
                     if (unmapped_ok) {
+                        self->core_->active_map_ledger.erase(pid);
+                        p.va_epoch = 0;
                         p.state = VmmPageState::Free;
                     } else {
-                        // Fail-closed: NEVER return an un-unmapped page to Free!
+                        // Fail-closed: NEVER return an un-unmapped page to Free and NEVER zero va_epoch
+                        // while still mapped! Retain exact (pid, va_ep) identity in Removing + ledger!
+                        p.va_epoch = va_ep;
                         p.state = VmmPageState::Removing;
                         ++self->core_->stats.unmap_failure_retentions;
                     }
@@ -568,6 +610,7 @@ public:
             p.va_epoch = va_ep;
             p.slot_id = cand_slot;
             p.zeroed_for_kv = false;
+            core_->active_map_ledger[pid] = va_ep;
             mapped.push_back(pid);
         }
 
@@ -611,7 +654,6 @@ public:
 
         core_->slots.emplace(cand_slot, std::move(rec));
         core_->next_lent_slot_id = cand_slot + 1;
-        core_->next_va_epoch = va_ep;
         ++core_->stats.total_slots_lent;
         committed = true;
         refresh_counts_locked();
@@ -751,35 +793,27 @@ public:
         return revoke_slot_locked(it);
     }
 
-    // Retries unmapping any pages stuck in `Removing` from an earlier partial unmap failure.
+    // Retries unmapping any pages stuck in `Removing` from an earlier partial unmap failure,
+    // passing the exact retained `(page_id, va_epoch)` identity from the map ledger!
     VmmLendStatus retry_removing_pages() {
         std::lock_guard<std::mutex> lk(core_->mu);
-        if (!core_->enabled) return VmmLendStatus::Disabled;
-        bool any_failed = false;
-        for (auto& p : core_->pages) {
-            if (p.state != VmmPageState::Removing) continue;
-            if (core_->ops.unmap_page && !core_->ops.unmap_page(p.page_id, p.va_epoch)) {
-                any_failed = true;
-                continue;
-            }
-            p.state = VmmPageState::Free;
-            ++p.page_epoch;
-            p.va_epoch = 0;
-            p.slot_id = kInvalidSlot;
-            p.content_tag = kPoisonTag;
-            p.zeroed_for_kv = false;
-        }
-        refresh_counts_locked();
-        return any_failed ? VmmLendStatus::UnmapFailed : VmmLendStatus::Ok;
+        if (!core_->enabled && core_->active_map_ledger.empty()) return VmmLendStatus::Disabled;
+        return retry_removing_pages_locked();
     }
 
-    // Grows live committed KV by `add_kv_pages` (or restores prefix to `target_kv_pages`),
-    // automatically reclaiming LRU unpinned, fence-completed lent expert slots if Free pages are insufficient,
-    // and ZEROING every reclaimed page before exposing it as KvCommitted!
+    // Grows live committed KV to `target_kv_pages` (or shrinks at quiescent boundary),
+    // strictly enforcing the physical staging/draft/emergency exclusion floor (grow_kv can NEVER
+    // reclaim protected staging/draft/emergency pages!), reclaiming LRU unpinned fence-completed
+    // lent expert slots as needed, and ZEROING every newly committed KV page with exception-safe
+    // RAII rollback on false OR throw!
     VmmLendStatus grow_kv_committed(uint32_t target_kv_pages) {
         std::lock_guard<std::mutex> lk(core_->mu);
         if (!core_->enabled) return VmmLendStatus::Disabled;
-        if (target_kv_pages > core_->config.total_kv_vmm_pages) return VmmLendStatus::NoHeadroom;
+        const uint64_t phys_floor = physical_non_kv_floor_locked();
+        if (uint64_t(target_kv_pages) + phys_floor > uint64_t(core_->config.total_kv_vmm_pages)) {
+            ++core_->stats.no_headroom_refusals;
+            return VmmLendStatus::NoHeadroom;
+        }
 
         uint32_t cur_kv = 0;
         for (const auto& p : core_->pages) {
@@ -813,15 +847,21 @@ public:
         }
 
         const uint32_t need_more_kv = target_kv_pages - cur_kv;
-        auto count_free = [&]() -> uint32_t {
-            uint32_t f = 0;
-            for (const auto& p : core_->pages)
-                if (p.state == VmmPageState::Free) ++f;
+        const uint64_t required_free_before_zero = uint64_t(need_more_kv) + phys_floor;
+        auto count_free = [&]() -> uint64_t {
+            uint64_t f = 0;
+            for (const auto& p : core_->pages) {
+                if (p.state == VmmPageState::Free &&
+                    core_->active_map_ledger.find(p.page_id) == core_->active_map_ledger.end()) {
+                    ++f;
+                }
+            }
             return f;
         };
 
-        // Reclaim LRU lent slots until enough Free pages exist (NEVER touching permanent_hot_floor!).
-        while (count_free() < need_more_kv) {
+        // Reclaim LRU lent slots until enough Free pages exist ABOVE physical non-KV exclusion floor
+        // (NEVER touching permanent_hot_floor or staging/draft/emergency reserve!).
+        while (count_free() < required_free_before_zero) {
             auto victim = core_->slots.end();
             for (auto it = core_->slots.begin(); it != core_->slots.end(); ++it) {
                 if (it->second.permanent_hot || !it->second.published) continue;
@@ -837,21 +877,34 @@ public:
             if (rst != VmmLendStatus::Ok) return rst;
         }
 
-        // Zero-on-alloc every newly committed KV page (atomic rollback on zero_page failure)!
+        // Zero-on-alloc every newly committed KV page with exception-safe RAII rollback (false OR throw)!
         std::vector<uint32_t> newly_zeroed;
         newly_zeroed.reserve(need_more_kv);
+        bool zero_committed = false;
+        struct ZeroRollbackGuard {
+            Dsv41VmmLendingGovernor* self;
+            std::vector<uint32_t>* newly_zeroed;
+            bool* committed;
+            ~ZeroRollbackGuard() {
+                if (*committed) return;
+                for (uint32_t zp : *newly_zeroed) {
+                    auto& pg = self->core_->pages[zp];
+                    pg.state = VmmPageState::Free;
+                    pg.zeroed_for_kv = false;
+                    pg.content_tag = kPoisonTag;
+                    pg.va_epoch = 0;
+                    ++pg.page_epoch;
+                }
+                ++self->core_->stats.partial_failure_rollbacks;
+                self->refresh_counts_locked();
+            }
+        } zguard{this, &newly_zeroed, &zero_committed};
+
         for (auto& p : core_->pages) {
             if (newly_zeroed.size() == need_more_kv) break;
             if (p.state != VmmPageState::Free) continue;
+            if (core_->active_map_ledger.find(p.page_id) != core_->active_map_ledger.end()) continue;
             if (core_->ops.zero_page && !core_->ops.zero_page(p.page_id)) {
-                for (uint32_t zp : newly_zeroed) {
-                    core_->pages[zp].state = VmmPageState::Free;
-                    core_->pages[zp].zeroed_for_kv = false;
-                    core_->pages[zp].content_tag = kPoisonTag;
-                    ++core_->pages[zp].page_epoch;
-                }
-                ++core_->stats.partial_failure_rollbacks;
-                refresh_counts_locked();
                 return VmmLendStatus::ZeroFailed;
             }
             p.state = VmmPageState::KvCommitted;
@@ -859,10 +912,11 @@ public:
             p.content_tag = 0; // explicitly zeroed before exposing to KV!
             ++p.page_epoch;
             p.va_epoch = ++core_->next_va_epoch;
-            ++core_->stats.total_kv_pages_zeroed;
             newly_zeroed.push_back(p.page_id);
         }
 
+        core_->stats.total_kv_pages_zeroed += newly_zeroed.size();
+        zero_committed = true;
         refresh_counts_locked();
         return VmmLendStatus::Ok;
     }
@@ -889,13 +943,130 @@ public:
     }
 
 private:
+    uint64_t physical_non_kv_floor_locked() const noexcept {
+        return uint64_t(core_->config.staging_protected_pages) +
+               uint64_t(core_->config.draft_protected_pages) +
+               uint64_t(core_->config.emergency_reserve_pages);
+    }
+
     bool owns_handle_locked(const PublishedSlotHandle& h) const noexcept {
         return h.valid() &&
                h.governor_instance_id == core_->instance_id &&
                h.governor_generation == core_->generation;
     }
 
-    VmmLendStatus revoke_slot_locked(std::unordered_map<uint32_t, detail::LentSlotRecord>::iterator it) {
+    VmmLendStatus retry_removing_pages_locked() noexcept {
+        bool any_failed = false;
+        for (auto& p : core_->pages) {
+            if (p.state != VmmPageState::Removing) continue;
+            const uint64_t mapped_va = p.va_epoch;
+            bool ok = true;
+            if (core_->ops.unmap_page) {
+                try {
+                    ok = core_->ops.unmap_page(p.page_id, mapped_va);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                any_failed = true;
+                continue;
+            }
+            core_->active_map_ledger.erase(p.page_id);
+            p.state = VmmPageState::Free;
+            ++p.page_epoch;
+            p.va_epoch = 0;
+            p.slot_id = kInvalidSlot;
+            p.content_tag = kPoisonTag;
+            p.zeroed_for_kv = false;
+        }
+        refresh_counts_locked();
+        return any_failed ? VmmLendStatus::UnmapFailed : VmmLendStatus::Ok;
+    }
+
+    // Quiescent teardown used by shutdown(), try_configure(), and try_restart():
+    //   1. Refuse if active batch / active pin leases or incomplete compute/BCS fences exist!
+    //   2. Unmap ALL Published lent slots and ALL Removing pages via exact (page_id, va_epoch)!
+    //   3. If ANY unmap fails, retain failed-unmap ownership in Removing + active_map_ledger
+    //      and fail closed with UnmapFailed (NEVER drop/orphan live VMM mappings)!
+    //   4. Once active_map_ledger is empty, advance generation & clear state cleanly!
+    VmmLendStatus quiescent_teardown_locked(bool cancel_flag_on_done) noexcept {
+        if (!core_->enabled && core_->active_map_ledger.empty() &&
+            core_->slots.empty() && core_->pages.empty()) {
+            core_->cancel_all.store(cancel_flag_on_done, std::memory_order_release);
+            return VmmLendStatus::Ok;
+        }
+
+        if (core_->in_active_batch || core_->active_batch_leases > 0) {
+            ++core_->stats.non_quiescent_refusals;
+            return VmmLendStatus::NotQuiescent;
+        }
+        for (const auto& kv : core_->slots) {
+            const auto& s = kv.second;
+            if (s.batch_pins > 0) {
+                ++core_->stats.pinned_revocation_refusals;
+                return VmmLendStatus::SlotPinned;
+            }
+            if (!s.permanent_hot &&
+                (core_->completed_compute_fence < s.compute_fence_seq ||
+                 core_->completed_bcs_fence < s.bcs_fence_seq)) {
+                ++core_->stats.unfenced_revocation_refusals;
+                return VmmLendStatus::FenceNotCompleted;
+            }
+        }
+        for (const auto& p : core_->pages) {
+            if (p.batch_pins > 0) {
+                ++core_->stats.pinned_revocation_refusals;
+                return VmmLendStatus::SlotPinned;
+            }
+            if ((p.state == VmmPageState::Published || p.state == VmmPageState::Removing) &&
+                (core_->completed_compute_fence < p.compute_fence_seq ||
+                 core_->completed_bcs_fence < p.bcs_fence_seq)) {
+                ++core_->stats.unfenced_revocation_refusals;
+                return VmmLendStatus::FenceNotCompleted;
+            }
+        }
+
+        // First retry any previously stuck Removing pages.
+        bool any_unmap_failed = (retry_removing_pages_locked() != VmmLendStatus::Ok);
+
+        // Next revoke & unmap every Published lent slot (zero-alloc loop: revoke_slot_locked erases `next_it`!).
+        for (;;) {
+            auto next_it = core_->slots.end();
+            for (auto it = core_->slots.begin(); it != core_->slots.end(); ++it) {
+                if (!it->second.permanent_hot) {
+                    next_it = it;
+                    break;
+                }
+            }
+            if (next_it == core_->slots.end()) break;
+            const VmmLendStatus rst = revoke_slot_locked(next_it);
+            if (rst == VmmLendStatus::UnmapFailed) {
+                any_unmap_failed = true;
+            } else if (rst != VmmLendStatus::Ok) {
+                return rst;
+            }
+        }
+
+        if (any_unmap_failed || !core_->active_map_ledger.empty()) {
+            // Fail-closed: retain Removing pages & active_map_ledger until retry unmap succeeds!
+            refresh_counts_locked();
+            return VmmLendStatus::UnmapFailed;
+        }
+
+        ++core_->generation;
+        core_->enabled = false;
+        core_->in_active_batch = false;
+        core_->cancel_all.store(cancel_flag_on_done, std::memory_order_release);
+        core_->slots.clear();
+        core_->pages.clear();
+        core_->active_map_ledger.clear();
+        core_->active_batch_leases = 0;
+        refresh_counts_locked();
+        return VmmLendStatus::Ok;
+    }
+
+    VmmLendStatus revoke_slot_locked(std::unordered_map<uint32_t, detail::LentSlotRecord>::iterator it) noexcept {
         auto& s = it->second;
         if (s.permanent_hot) {
             ++core_->stats.hot_floor_refusals;
@@ -936,17 +1107,19 @@ private:
         bool any_unmap_failed = false;
         for (uint32_t pid : s.pages) {
             auto& p = core_->pages[pid];
+            const uint64_t mapped_va = p.va_epoch;
             p.state = VmmPageState::Removing;
             ++p.page_epoch;
             bool ok = true;
             if (core_->ops.unmap_page) {
                 try {
-                    ok = core_->ops.unmap_page(pid, p.va_epoch);
+                    ok = core_->ops.unmap_page(pid, mapped_va);
                 } catch (...) {
                     ok = false;
                 }
             }
             if (ok) {
+                core_->active_map_ledger.erase(pid);
                 p.state = VmmPageState::Free;
                 ++p.page_epoch;
                 p.va_epoch = 0;
@@ -954,7 +1127,9 @@ private:
                 p.content_tag = kPoisonTag;
                 p.zeroed_for_kv = false;
             } else {
-                // Fail-closed: keep page in Removing until retry_removing_pages() succeeds!
+                // Fail-closed: retain exact (pid, mapped_va) in Removing + active_map_ledger
+                // until retry_removing_pages() succeeds!
+                p.va_epoch = mapped_va;
                 any_unmap_failed = true;
                 ++core_->stats.unmap_failure_retentions;
             }
@@ -981,6 +1156,7 @@ private:
                 case VmmPageState::KvCommitted: ++st.kv_committed_pages; break;
             }
         }
+        st.mapped_pages = static_cast<uint32_t>(core_->active_map_ledger.size());
         st.permanent_hot_slots = st.lent_published_slots = 0;
         for (const auto& kv : core_->slots) {
             if (kv.second.permanent_hot) ++st.permanent_hot_slots;

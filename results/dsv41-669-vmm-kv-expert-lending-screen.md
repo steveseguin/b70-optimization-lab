@@ -3,6 +3,7 @@
 - **Date (UTC):** `2026-12-30`
 - **Audited files (read-only):** [xe2_vmm_kv.hpp](../arcane/include/runtime/xe2_vmm_kv.hpp), [dsv41_expert_tier.hpp](../arcane/include/runtime/dsv41_expert_tier.hpp), [dsv41_ep_types.hpp](../arcane/include/runtime/dsv41_ep_types.hpp), [dsv41_ep.hpp](../arcane/include/runtime/dsv41_ep.hpp), [deepseek41_graph.hpp](../arcane/src/models/deepseek41_graph.hpp)
 - **Stage 1 Oracle & Gate:** [dsv41_vmm_lending_governor.hpp](../arcane/include/runtime/dsv41_vmm_lending_governor.hpp) · [test_dsv41_vmm_lending_669_cpu.cpp](../arcane/tests/test_dsv41_vmm_lending_669_cpu.cpp)
+- **Status / Modeling Scope:** **Modeled Stage-1 opportunity screen only.** Current [deepseek41_graph.hpp](../arcane/src/models/deepseek41_graph.hpp) eagerly allocates full `max_ctx` compressed KV source and mirror buffers (it does **not** yet call `VmmKvPool` from [xe2_vmm_kv.hpp](../arcane/include/runtime/xe2_vmm_kv.hpp)). All headroom figures below model the opportunity **if** compressed KV slabs are migrated onto 2 MiB VMM backing in a later stage.
 - **Verdict:** **CONDITIONAL GO (4-card offloaded at 128K–256K or wide multi-slot ONLY; strict NO-OP / NO-GO on 6-card fully resident control and 4K single-slot!)**
 
 ## 1. Exact Per-Rank DeepSeek-V4.1 Geometry & Byte Math
@@ -11,12 +12,12 @@ Verified directly from source constants:
 - **Model dimensions ([dsv41_ep_types.hpp](../arcane/include/runtime/dsv41_ep_types.hpp#L17-L28), [deepseek41_graph.hpp](../arcane/src/models/deepseek41_graph.hpp#L553-L561)):**
   - `kLayers = 40`, `kExperts = 384`, `kTopK = 6`, `kEmbd = 5120`, `kFf = 2304`.
   - Compressed FP16 KV row width: `kCompRowHalfs = 640` (`512` latent + `128` index K in FP16) = **`1,280` B/compressed-row**.
-  - Compressed KV sources ([dsv41_ep.hpp](../arcane/include/runtime/dsv41_ep.hpp#L894-L895)): `kCompressedKvSources = {2, 8, 14, 20}` (compression `ratio = 2` → `640` B/token per source; `kKvMirrorSource = 20` mirrored on trailing ranks).
+  - Compressed KV sources ([dsv41_ep.hpp](../arcane/include/runtime/dsv41_ep.hpp#L894-L895)): `kCompressedKvSources = {2, 8, 14, 20}` (assuming compression `ratio = 2` → `1,280 / 2 = 640` B/token per source; `kKvMirrorSource = 20` mirrored on trailing ranks). Note that current `deepseek41_graph.hpp` eagerly allocates full `max_ctx` source and mirror buffers without `VmmKvPool`, so the 2 MiB uncommitted-page headroom below is strictly modeled.
   - VMM page granularity ([xe2_vmm_kv.hpp](../arcane/include/runtime/xe2_vmm_kv.hpp#L21)): **`2 MiB` (`2,097,152` B)**.
 - **Complete routed expert slot size (`gate + up + down` = `3 × 5120 × 2304 = 35,389,440` weights = `138,240` blocks of `256` weights per single expert per layer, [ggml_types.hpp](../arcane/include/loaders/ggml_types.hpp#L115-L156)):**
-  - **Pure `IQ2_XXS` (`66` B / 256 weights):** `138,240 × 66` = **`9,123,840` B (`8.701 MiB`)** per single-layer expert → **`5` × 2 MiB VMM pages (`10 MiB`)** per single-layer expert slot (`175` × 2 MiB pages = `350 MiB` for 1 full slot across all 40 layers).
-  - **Mixed UD-IQ2_XXS (`IQ2_XXS` gate/up + `IQ3_XXS` `98` B/256 down):** `46,080 × (66 + 66 + 98)` = **`10,598,400` B (`10.107 MiB`)** per single-layer expert → **`6` × 2 MiB VMM pages (`12 MiB`)** per single-layer expert slot (`203` × 2 MiB pages = `406 MiB` across all 40 layers).
-  - **Mixed high-precision down (`IQ2_XXS` gate/up + `Q4_K` `144` B/256 down):** `46,080 × (66 + 66 + 144)` = **`12,718,080` B (`12.129 MiB`)** per single-layer expert → **`7` × 2 MiB VMM pages (`14 MiB`)** per single-layer expert slot.
+  - **Pure `IQ2_XXS` (`66` B / 256 weights):** `138,240 × 66` = **`9,123,840` B (`8.701 MiB`)** per single-layer expert → **`5` × 2 MiB VMM pages (`10 MiB`)** per independent per-layer expert slot (`40 × 5 = 200` pages = **`400 MiB`** across 40 independent layers; or **`175` pages = `350 MiB`** if packed continuously across all 40 layers).
+  - **Mixed UD-IQ2_XXS (`IQ2_XXS` gate/up + `IQ3_XXS` `98` B/256 down):** `46,080 × (66 + 66 + 98)` = **`10,598,400` B (`10.107 MiB`)** per single-layer expert → **`6` × 2 MiB VMM pages (`12 MiB`)** per independent per-layer expert slot (`40 × 6 = 240` pages = **`480 MiB`** across 40 independent layers; or **`203` pages = `406 MiB`** if packed continuously across all 40 layers).
+  - **Mixed high-precision down (`IQ2_XXS` gate/up + `Q4_K` `144` B/256 down):** `46,080 × (66 + 66 + 144)` = **`12,718,080` B (`12.129 MiB`)** per single-layer expert → **`7` × 2 MiB VMM pages (`14 MiB`)** per independent per-layer expert slot (`40 × 7 = 280` pages = **`560 MiB`** across 40 independent layers; or **`243` pages = `486 MiB`** if packed continuously across all 40 layers).
 
 ## 2. Uncommitted FP16 KV Headroom & Whole Extra Expert Slots (After 2 MiB Rounding + 8 MiB Reserve)
 

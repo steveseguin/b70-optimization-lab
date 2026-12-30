@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -126,32 +128,42 @@ void test_growth_shrink_prefix_restore_restart_and_hot_floor() {
     CHECK(gov.revoke_lent_slot(*hot0) == VmmLendStatus::HotFloorProtected);
     CHECK(gov.stats().hot_floor_refusals == 1u);
 
-    // Prefix restore / KV growth from 2 -> 30 committed KV pages:
-    // Automatically reclaims 3 LRU lent slots (15 pages + 13 Free = 28 >= 28 needed), ZEROES all 28 new KV pages!
-    CHECK(gov.grow_kv_committed(30) == VmmLendStatus::Ok);
+    // Prefix restore / KV growth from 2 -> 25 committed KV pages:
+    // Physical non-KV exclusion floor is 2(staging) + 1(draft) + 4(emergency) = 7 pages.
+    // Need 23 more KV pages + 7 protected free = 30 Free; currently 13 Free -> reclaims 4 LRU lent slots
+    // (+20 pages = 33 Free >= 30), leaves 1 lent slot surviving + 10 Free >= 7 protected, ZEROES all 23 new KV pages!
+    CHECK(gov.grow_kv_committed(25) == VmmLendStatus::Ok);
     CHECK(gov.all_kv_committed_pages_zeroed());
     {
         const auto st = gov.stats();
-        CHECK(st.kv_committed_pages == 30u);
-        CHECK(st.lent_published_slots == 2u); // 3 revoked, 2 survived!
+        CHECK(st.kv_committed_pages == 25u);
+        CHECK(st.lent_published_slots == 1u); // 4 revoked, 1 survived!
+        CHECK(st.free_pages == 10u);          // >= 7 physical exclusion floor!
         CHECK(st.permanent_hot_slots == 4u);  // hot floor untouched!
-        CHECK(st.total_kv_pages_zeroed == 28u);
+        CHECK(st.total_kv_pages_zeroed == 23u);
     }
+    // Attempting to grow KV past total - physical_non_kv_floor (40 - 7 = 33 -> 34 fails!)
+    // MUST refuse NoHeadroom without reclaiming protected staging/draft/emergency pages!
+    CHECK(gov.grow_kv_committed(34) == VmmLendStatus::NoHeadroom);
+    CHECK(gov.stats().kv_committed_pages == 25u);
+    CHECK(gov.stats().lent_published_slots == 1u);
+
     // Revoked slot 0's page tokens & handle MUST now fail closed with StaleEpoch!
     CHECK(gov.validate_page_token(lent[0].page_tokens[0]) == VmmLendStatus::StaleEpoch);
     CHECK(gov.revoke_lent_slot(lent[0].handle) == VmmLendStatus::StaleEpoch);
 
-    // Shrink KV back down 30 -> 2 -> frees 28 pages cleanly so lending can regrow!
+    // Shrink KV back down 25 -> 2 -> frees 23 pages cleanly so lending can regrow!
     CHECK(gov.grow_kv_committed(2) == VmmLendStatus::Ok);
     CHECK(gov.stats().kv_committed_pages == 2u);
     CHECK(gov.lend_expert_slot(200).status == VmmLendStatus::Ok);
 
-    // Restart bumps generation -> ALL prior handles from previous generation fail closed as ForeignGovernor!
+    // Restart bumps generation -> unmaps live lent slots cleanly and invalidates prior handles as ForeignGovernor!
     CHECK(gov.restart(4));
     CHECK(gov.stats().kv_committed_pages == 4u);
     CHECK(gov.stats().lent_published_slots == 0u);
+    CHECK(gov.mapped_page_count() == 0u);
     CHECK(gov.revoke_lent_slot(lent[4].handle) == VmmLendStatus::ForeignGovernor);
-    gov.shutdown();
+    CHECK(gov.shutdown() == VmmLendStatus::Ok);
 }
 
 // Batch pinning, non-quiescent refusal, dual compute + BCS producer fence verification,
@@ -175,7 +187,7 @@ void test_pins_dual_fences_fault_rollbacks_foreign_and_tsan() {
         // Cannot lend, revoke, or resize KV while batch pin lease is active!
         CHECK(gov.lend_expert_slot(52).status == VmmLendStatus::NotQuiescent);
         CHECK(gov.revoke_lent_slot(s0.handle) == VmmLendStatus::NotQuiescent);
-        CHECK(gov.grow_kv_committed(25) == VmmLendStatus::NotQuiescent);
+        CHECK(gov.grow_kv_committed(20) == VmmLendStatus::NotQuiescent);
 
         // Record BOTH compute fence (seq 10) and BCS copy fence (seq 7) on s0, then release batch pin.
         CHECK(gov.record_producer_fences(s0.handle, /*compute=*/10, /*bcs=*/7) == VmmLendStatus::Ok);
@@ -198,7 +210,9 @@ void test_pins_dual_fences_fault_rollbacks_foreign_and_tsan() {
         // s0 now has BOTH compute(10>=10) AND BCS(7>=7) complete -> revocation succeeds!
         CHECK(gov.revoke_lent_slot(s0.handle) == VmmLendStatus::Ok);
         CHECK(gov.validate_page_token(s0.page_tokens[0]) == VmmLendStatus::StaleEpoch);
-        gov.shutdown();
+        // Complete s1's compute fence before quiescent shutdown!
+        gov.advance_completed_fences(15, 7);
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
     }
 
     // 2. Partial map / load / import / cancel / unmap / zero failure fail-closed rollbacks!
@@ -316,7 +330,247 @@ void test_pins_dual_fences_fault_rollbacks_foreign_and_tsan() {
         gov.advance_completed_fences(1000, 1000);
         CHECK(gov.revoke_lent_slot(s0.handle) == VmmLendStatus::Ok);
         CHECK(gov.revoke_lent_slot(s1.handle) == VmmLendStatus::Ok);
-        gov.shutdown();
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
+    }
+}
+
+// Wave AX post-audit hardening regressions:
+//   (a) Explicit external + internal (page, va_epoch) map ledger, unique monotonic va_epoch per lend attempt,
+//       exact (page, va_epoch) retention on failed unmap (even during rollback unwind!) until retry succeeds,
+//       and BOTH false AND throw faults at every map / load / import / unmap boundary + retry!
+//   (b) Quiescent shutdown() / configure() / restart(): refuses while active lease or incomplete compute/BCS
+//       fence exists, unmaps all Published/Removing pages before clearing, and retains failed-unmap ownership!
+//   (c) Physical staging/draft/emergency exclusion floor enforced on KV growth + exception-safe throwing
+//       zero_page RAII rollback!
+void test_wave_ax_map_ledger_quiescent_teardown_and_throwing_zero() {
+    // External Fake VMM Ledger strictly checking:
+    //   - no double-mapping of the same page_id,
+    //   - every map_page uses a strictly monotonic, never-reused va_epoch per attempt,
+    //   - every unmap_page MUST supply the exact (page_id, va_epoch) currently mapped in the ledger!
+    struct FakeVmmLedger {
+        std::map<uint32_t, uint64_t> mapped; // page_id -> va_epoch
+        std::set<uint64_t> seen_attempt_epochs;
+        int map_false_at = -1, map_throw_at = -1, map_calls = 0;
+        int load_false_at = -1, load_throw_at = -1, load_calls = 0;
+        bool import_false = false, import_throw = false;
+        int unmap_false_at = -1, unmap_throw_at = -1, unmap_calls = 0;
+        int zero_false_at = -1, zero_throw_at = -1, zero_calls = 0;
+        int bad_unmap_mismatches = 0;
+        int double_map_violations = 0;
+
+        FakeVmmOps ops() {
+            FakeVmmOps o{};
+            o.map_page = [this](uint32_t pid, uint64_t va_ep) -> bool {
+                const int c = map_calls++;
+                if (c == map_throw_at) throw std::runtime_error("map_page threw");
+                if (c == map_false_at) return false;
+                if (mapped.count(pid)) {
+                    ++double_map_violations;
+                    return false;
+                }
+                mapped[pid] = va_ep;
+                seen_attempt_epochs.insert(va_ep);
+                return true;
+            };
+            o.load_expert_page = [this](uint32_t, uint32_t, uint32_t pid) -> bool {
+                const int c = load_calls++;
+                if (c == load_throw_at) throw std::runtime_error("load_expert_page threw");
+                if (c == load_false_at) return false;
+                return mapped.count(pid) == 1u;
+            };
+            o.import_handle = [this](uint32_t, uint64_t) -> bool {
+                if (import_throw) throw std::runtime_error("import_handle threw");
+                return !import_false;
+            };
+            o.unmap_page = [this](uint32_t pid, uint64_t va_ep) -> bool {
+                const int c = unmap_calls++;
+                if (c == unmap_throw_at) throw std::runtime_error("unmap_page threw");
+                if (c == unmap_false_at) return false;
+                auto it = mapped.find(pid);
+                if (it == mapped.end() || it->second != va_ep || va_ep == 0) {
+                    ++bad_unmap_mismatches;
+                    return false;
+                }
+                mapped.erase(it);
+                return true;
+            };
+            o.zero_page = [this](uint32_t) -> bool {
+                const int c = zero_calls++;
+                if (c == zero_throw_at) throw std::runtime_error("zero_page threw");
+                if (c == zero_false_at) return false;
+                return true;
+            };
+            return o;
+        }
+
+        void verify_matches(const Dsv41VmmLendingGovernor& gov) const {
+            CHECK(double_map_violations == 0);
+            CHECK(bad_unmap_mismatches == 0);
+            CHECK(gov.mapped_page_count() == mapped.size());
+            CHECK(gov.stats().mapped_pages == mapped.size());
+            for (const auto& [pid, va] : mapped) {
+                const auto got = gov.mapped_va_epoch(pid);
+                CHECK(got.has_value() && *got == va && *got != 0);
+            }
+        }
+    };
+
+    // ---- (a) Map ledger, unique va_epoch per attempt, false/throw at every boundary + failed-unmap rollback retry ----
+    {
+        FakeVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+        const uint32_t free0 = gov.stats().free_pages;
+
+        // 1. map_page throws on 3rd page -> rolls back 2 mapped pages cleanly with unique va_epoch!
+        ledger.map_calls = 0; ledger.map_throw_at = 2;
+        bool caught = false;
+        try { (void)gov.lend_expert_slot(10); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+        ledger.map_throw_at = -1;
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty() && gov.stats().free_pages == free0);
+
+        // 2. load_expert_page throws on 3rd page AND unmap_page FAILS on 2nd rollback page!
+        //    The failed-unmap page MUST stay in Removing with its EXACT non-zero va_epoch in BOTH ledgers!
+        ledger.load_calls = 0; ledger.load_throw_at = 2;
+        ledger.unmap_calls = 0; ledger.unmap_false_at = 1;
+        caught = false;
+        try { (void)gov.lend_expert_slot(11); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+        ledger.load_throw_at = -1;
+        ledger.unmap_false_at = -1;
+        CHECK(ledger.mapped.size() == 1u);
+        CHECK(gov.stats().removing_pages == 1u);
+        ledger.verify_matches(gov);
+        const uint32_t stuck_pid = ledger.mapped.begin()->first;
+        const uint64_t stuck_va = ledger.mapped.begin()->second;
+        CHECK(stuck_va != 0);
+
+        // Retry while unmap throws -> STILL retains exact (stuck_pid, stuck_va)!
+        ledger.unmap_calls = 0; ledger.unmap_throw_at = 0;
+        CHECK(gov.retry_removing_pages() == VmmLendStatus::UnmapFailed);
+        ledger.unmap_throw_at = -1;
+        ledger.verify_matches(gov);
+        CHECK(gov.mapped_va_epoch(stuck_pid) == std::optional<uint64_t>(stuck_va));
+
+        // Retry succeeds -> unmaps exact (stuck_pid, stuck_va) and restores free0!
+        CHECK(gov.retry_removing_pages() == VmmLendStatus::Ok);
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty() && gov.stats().free_pages == free0);
+
+        // 3. import_handle throws -> rolls back all 5 pages cleanly; subsequent lend gets a brand-new va_epoch!
+        ledger.import_throw = true;
+        caught = false;
+        try { (void)gov.lend_expert_slot(12); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+        ledger.import_throw = false;
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty());
+
+        const size_t epochs_before = ledger.seen_attempt_epochs.size();
+        auto s_ok = gov.lend_expert_slot(13);
+        CHECK(s_ok.status == VmmLendStatus::Ok);
+        CHECK(ledger.seen_attempt_epochs.size() == epochs_before + 1u); // strictly unique new va_epoch!
+        CHECK(ledger.mapped.size() == 5u);
+        ledger.verify_matches(gov);
+
+        // Clean quiescent shutdown unmaps all 5 pages cleanly!
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty());
+    }
+
+    // ---- (b) Quiescent shutdown() / configure() / restart() refusals & unmap cleanup ----
+    {
+        FakeVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+        auto s0 = gov.lend_expert_slot(20);
+        CHECK(s0.status == VmmLendStatus::Ok);
+        CHECK(ledger.mapped.size() == 5u);
+
+        // 1. Active batch lease -> shutdown(), try_restart(), try_configure() MUST all refuse NotQuiescent!
+        const std::vector<PublishedSlotHandle> batch = {s0.handle};
+        auto pin = gov.pin_routed_expert_batch(batch);
+        CHECK(pin.status == VmmLendStatus::Ok);
+        CHECK(gov.shutdown() == VmmLendStatus::NotQuiescent);
+        CHECK(gov.try_restart(2) == VmmLendStatus::NotQuiescent);
+        CHECK(gov.try_configure(make_4card_128k_cfg(30, 2), ledger.ops()) == VmmLendStatus::NotQuiescent);
+        CHECK(gov.enabled() && ledger.mapped.size() == 5u);
+
+        // Record incomplete compute & BCS fences, then release lease!
+        CHECK(gov.record_producer_fences(s0.handle, /*compute=*/10, /*bcs=*/7) == VmmLendStatus::Ok);
+        pin.lease.reset();
+
+        // 2. Incomplete BCS fence -> shutdown(), try_restart(), try_configure() MUST refuse FenceNotCompleted!
+        gov.advance_completed_fences(10, 6);
+        CHECK(gov.shutdown() == VmmLendStatus::FenceNotCompleted);
+        CHECK(gov.try_restart(2) == VmmLendStatus::FenceNotCompleted);
+        CHECK(gov.try_configure(make_4card_128k_cfg(30, 2), ledger.ops()) == VmmLendStatus::FenceNotCompleted);
+        CHECK(gov.enabled() && ledger.mapped.size() == 5u);
+
+        // 3. Complete fences, then inject unmap failure during try_restart() -> fails closed UnmapFailed,
+        //    retaining the failed-unmap page in Removing + ledger until retry succeeds!
+        gov.advance_completed_fences(10, 7);
+        ledger.unmap_calls = 0; ledger.unmap_false_at = 2;
+        CHECK(gov.try_restart(4) == VmmLendStatus::UnmapFailed);
+        ledger.unmap_false_at = -1;
+        CHECK(ledger.mapped.size() == 1u);
+        CHECK(gov.stats().removing_pages == 1u);
+        ledger.verify_matches(gov);
+
+        // Shutdown also fails while unmap fails, then succeeds once unmap recovers!
+        ledger.unmap_calls = 0; ledger.unmap_false_at = 0;
+        CHECK(gov.shutdown() == VmmLendStatus::UnmapFailed);
+        CHECK(ledger.mapped.size() == 1u);
+        ledger.unmap_false_at = -1;
+
+        CHECK(gov.try_restart(4) == VmmLendStatus::Ok);
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty() && gov.stats().kv_committed_pages == 4u);
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
+    }
+
+    // ---- (c) Physical exclusion floor on KV growth + throwing zero_page RAII rollback ----
+    {
+        FakeVmmLedger ledger;
+        // total=20, init_kv=2, physical_non_kv_floor = 2(staging) + 1(draft) + 4(emergency) = 7 -> max KV = 13!
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(20, 2), ledger.ops());
+
+        // initial_kv_committed exceeding total - floor fails closed in try_configure!
+        {
+            Dsv41VmmLendingGovernor bad;
+            CHECK(bad.try_configure(make_4card_128k_cfg(20, 14)) == VmmLendStatus::NoHeadroom);
+            CHECK(!bad.enabled());
+        }
+
+        // grow_kv_committed(14) exceeds 20 - 7 = 13 -> MUST fail NoHeadroom!
+        CHECK(gov.grow_kv_committed(14) == VmmLendStatus::NoHeadroom);
+        CHECK(gov.stats().kv_committed_pages == 2u);
+
+        // Throwing zero_page on 3rd page -> RAII rolls back pages 0..1 cleanly to Free, 0 unzeroed pages!
+        ledger.zero_calls = 0; ledger.zero_throw_at = 2;
+        bool caught = false;
+        try { (void)gov.grow_kv_committed(8); } catch (const std::runtime_error&) { caught = true; }
+        CHECK(caught);
+        ledger.zero_throw_at = -1;
+        CHECK(gov.stats().kv_committed_pages == 2u);
+        CHECK(gov.stats().total_kv_pages_zeroed == 0u);
+        CHECK(gov.all_kv_committed_pages_zeroed());
+
+        // False zero_page on 2nd page -> also rolls back cleanly!
+        ledger.zero_calls = 0; ledger.zero_false_at = 1;
+        CHECK(gov.grow_kv_committed(8) == VmmLendStatus::ZeroFailed);
+        ledger.zero_false_at = -1;
+        CHECK(gov.stats().kv_committed_pages == 2u);
+        CHECK(gov.stats().total_kv_pages_zeroed == 0u);
+
+        // Clean growth to exact max boundary 13 (leaving 7 protected free pages!) succeeds!
+        CHECK(gov.grow_kv_committed(13) == VmmLendStatus::Ok);
+        CHECK(gov.stats().kv_committed_pages == 13u);
+        CHECK(gov.stats().free_pages == 7u);
+        CHECK(gov.stats().total_kv_pages_zeroed == 11u);
+        CHECK(gov.all_kv_committed_pages_zeroed());
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
     }
 }
 
@@ -326,6 +580,7 @@ int main() {
     test_default_off_env_and_6card_resident_bypass();
     test_growth_shrink_prefix_restore_restart_and_hot_floor();
     test_pins_dual_fences_fault_rollbacks_foreign_and_tsan();
+    test_wave_ax_map_ledger_quiescent_teardown_and_throwing_zero();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);
