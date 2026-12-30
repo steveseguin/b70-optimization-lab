@@ -13,7 +13,7 @@ Arcane is the lab's unified zero-oneAPI inference runtime for Intel Xe2 (Arc Pro
 
 ### 2. LFM2.5-24B-A2B DSpark Drafting (`#716`, `Wave-66` & `Wave-67`)
 - Integrated and vectorized/tiled LiquidAI's official 328M DSpark drafter (`--draft <DSpark-F16.gguf>`): `dspark_draft` dropped `8.547 → 4.540 ms/step` (`1.88×`).
-- **`P2048` Lossless (`1×` B70, `s7 pmin=0.35`):** **`165.51 tok/s`** (`+25.2%` vs W66 `132.24`, `1.150×` vs target-only `143.93`, `AL=4.410`, `100%` exact parity). **`P16K` `code`:** `59.39 tok/s` (`+23.0%`).
+- **`P2048` Lossless (`1×` B70, `s7 pmin=0.35`):** **`165.51 tok/s` decode-only** (`+14.99%` / `1.150×` decode-only vs target-only `143.93`, `+25.2%` vs W66 `132.24`, `AL=4.410`, `100%` exact parity; short-gen completed-token wall rate `-0.98%`, `41.44 → 41.04 tok/s`, TTFT `2,794.9 → 2,899.1 ms`). **`P16K` `code`:** `59.39 tok/s` (`+23.0%` vs Wave-66 DSpark `48.30`; `-33.1%` vs matched Wave-67 target-only `88.74 tok/s`).
 - **License caveat:** `LFM2.5-24B-A2B` and its DSpark drafter are released under **`lfm1.0`** (personal research/evaluation — **NOT unrestricted open source**).
 
 ### 3. IKC Phase 0a/0b Reliability & Live Bug Fixes (`#737`, `#735`, `#732`, `#717`, `#712`, `#713`)

@@ -72,9 +72,9 @@
 
 *\*`Q6KP_2P` also disables `1P` globally for `Q4_K`; vs W75M3B `TEAM_2P` (`3,199.5 / 3,330.1`), `Q6KP_2P` gained `+123.6 / +98.7 tok/s`.*
 
-## Phase 3 — `all_mandatory_gates_pass=True`, `rc=0`, `TOTAL_NEW_GPU_FAULTS=0`
-- **3A (`0-ULP` Lossless vs `ALL_OFF`):** **`8/8 exact_0_ulp`** (`cos=1.00000000`, `max_abs=0.000000`, `top1=True`) across `P2048`, ragged `P257`, `code_nothink`, `math_nothink` for both `ALL_ON` and `Q6KP_2P`.
-- **3B (Oracle Parity vs `llama.cpp-omni` `0f7114f0`):** **`14/14 pass=True`**. Lossless `multiturn_t2` bit-identical to W75M2/3A/3B (`3c525c70ff6b` / `f3e461e76243`, `recall_84=True`, `recall_Ottawa=True`). Balanced `multiturn_t2` `logits_cos=0.9994468`, `hidden_cos=0.9992974`, `recall_84=True`, `recall_Ottawa=True`.
+## Phase 3 — `all_mandatory_gates_pass=True` (Revised Multi-Turn Gate; `#782` Disclosure), `rc=0`, `TOTAL_NEW_GPU_FAULTS=0`
+- **3A (Same-Engine `0-ULP` Lossless vs Contemporaneous `ALL_OFF`):** **`8/8 exact_0_ulp`** (`cos=1.00000000`, `max_abs=0.000000`, `top1=True`) across `P2048`, ragged `P257`, `code_nothink`, `math_nothink` for both `ALL_ON` and `Q6KP_2P` (note: separate `vs_stage2_baseline` records math generated IDs differ despite identical tap hashes).
+- **3B (External Oracle Parity vs `llama.cpp-omni` `0f7114f0` — Dual Verdict):** **`14/14 pass=True` under revised multi-turn `hidden_cos_min=0.998`** (**`13/14` under original Stage 3A `0.999` gate**; single-turn remains `0.999`). Lossless `multiturn_t2` `hidden_cos=0.998947` (`0.998946667`, fails original `0.999`, passes revised `0.998`), logits/hidden SHA bit-identical to W75M2/3A/3B (`3c525c70ff6b` / `f3e461e76243`, **`21/48` external oracle token matches**, `recall_84=True`, `recall_Ottawa=True`). Balanced `multiturn_t2` `logits_cos=0.9994468`, `hidden_cos=0.9992974` (passes both `0.998` and `0.999`), `recall_84=True`, `recall_Ottawa=True`.
 - **3C (2-Proc Determinism):** **`3/3 pass=True`**.
 - **3D (VRAM Admission, `ALL_ON`, `kv=f16`):** `8K=20.04`, `32K=20.51`, **`131K=22.38 GiB`** (`+0.00 GiB`, `0` swap delta, `477 MB` RSS, `~9.6 GiB` free for Stage 4 omni).
 
