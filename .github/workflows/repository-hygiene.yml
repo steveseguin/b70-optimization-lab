@@ -1587,6 +1587,11 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
             arcane/tests/test_minicpmo_vision_host_w75m5g_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_vision_host_w75m5g_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_vision_host_w75m5g_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_QWEN35_VISION_CPU_ONLY \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_vision_shm_ring_consumer_cpu.cpp -o "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu" --unit
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
@@ -1606,6 +1611,7 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_stream_shm.py
+          python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py

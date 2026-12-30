@@ -324,6 +324,40 @@ inline bool buffer_ranges_alias_or_overflow(const WideD2DBufferRange& a,
     return false;
 }
 
+// Strict fail-closed containment check: `inner` must be valid, `outer` must be valid, they must
+// share the exact immutable physical backing `(allocation_id, rank_id, context_id)`, and `inner`'s
+// byte interval `[offset_bytes, offset_bytes + size_bytes)` (and virtual interval) must lie
+// completely within `outer`'s interval without overflow.
+inline bool buffer_range_contained_in(const WideD2DBufferRange& inner,
+                                      const WideD2DBufferRange& outer) noexcept {
+    if (!inner.valid(1u) || !outer.valid(1u)) return false;
+    if (inner.allocation_id != outer.allocation_id ||
+        inner.rank_id != outer.rank_id ||
+        inner.context_id != outer.context_id) {
+        return false;
+    }
+    uint64_t inner_end = 0u, outer_end = 0u;
+    if (!checked_add_u64(inner.offset_bytes, inner.size_bytes, inner_end) ||
+        !checked_add_u64(outer.offset_bytes, outer.size_bytes, outer_end)) {
+        return false;
+    }
+    if (inner.offset_bytes < outer.offset_bytes || inner_end > outer_end) {
+        return false;
+    }
+    uint64_t inner_va = 0u, inner_va_end = 0u, outer_va = 0u, outer_va_end = 0u;
+    if (!checked_add_u64(inner.device_handle, inner.offset_bytes, inner_va) ||
+        !checked_add_u64(inner_va, inner.size_bytes, inner_va_end) ||
+        !checked_add_u64(outer.device_handle, outer.offset_bytes, outer_va) ||
+        !checked_add_u64(outer_va, outer.size_bytes, outer_va_end)) {
+        return false;
+    }
+    if (inner.device_handle != outer.device_handle &&
+        (inner_va < outer_va || inner_va_end > outer_va_end)) {
+        return false;
+    }
+    return true;
+}
+
 inline bool resolve_buffer_range(const WideD2DBufferRange& raw,
                                  uint64_t legacy_handle,
                                  uint64_t legacy_capacity,
@@ -1405,24 +1439,34 @@ public:
             normalized_desc.recurrent_range = {};
         }
 
-        std::shared_ptr<wide_d2d_detail::DonorRecord> fresh_rec;
-        try {
-            fresh_rec = std::make_shared<wide_d2d_detail::DonorRecord>();
-            fresh_rec->desc = normalized_desc;
-            fresh_rec->kv_range = kv_range;
-            fresh_rec->rec_range = rec_range;
-            fresh_rec->alive = true;
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(core_->mu);
-            ++core_->metrics.alloc_failures;
-            return WideD2DStatus::AllocFailed;
-        }
-
-        // Verify descriptor compatibility against other active writers/donors BEFORE waiting on fence.
+        // Verify authoritative lease interval coverage (exact immutable (allocation_id, rank_id,
+        // context_id) + overflow-checked [offset, offset + size) containment for KV and any
+        // published recurrent plane) AND compatibility against other active writers/donors
+        // FAIL-CLOSED BEFORE allocating or invoking `wait_fence_fn`, keeping `lease` VALID on failure!
         {
             std::lock_guard<std::mutex> lk(core_->mu);
             if (!core_->enabled) return WideD2DStatus::Disabled;
             if (core_->closing) return WideD2DStatus::ShuttingDown;
+
+            const wide_d2d_detail::ActiveWriteReservation* active_res = nullptr;
+            for (const auto& w : core_->active_write_leases) {
+                if (w.reservation_id == lease.reservation_id() &&
+                    w.target_slot_id == desc.slot_id &&
+                    w.is_external_mutation) {
+                    active_res = &w;
+                    break;
+                }
+            }
+            if (!active_res) return WideD2DStatus::InvalidHandle;
+
+            if (!wide_d2d_detail::buffer_range_contained_in(kv_range, active_res->kv_range)) {
+                return WideD2DStatus::InvalidRequest;
+            }
+            if (has_rec &&
+                !wide_d2d_detail::buffer_range_contained_in(rec_range, active_res->rec_range)) {
+                return WideD2DStatus::InvalidRequest;
+            }
+
             if (core_->slot_is_quarantined_locked(desc.slot_id) ||
                 core_->range_is_quarantined_locked(kv_range) ||
                 core_->range_is_quarantined_locked(rec_range)) {
@@ -1435,6 +1479,19 @@ public:
                 ++core_->metrics.alias_rejections;
                 return WideD2DStatus::HandleAliased;
             }
+        }
+
+        std::shared_ptr<wide_d2d_detail::DonorRecord> fresh_rec;
+        try {
+            fresh_rec = std::make_shared<wide_d2d_detail::DonorRecord>();
+            fresh_rec->desc = normalized_desc;
+            fresh_rec->kv_range = kv_range;
+            fresh_rec->rec_range = rec_range;
+            fresh_rec->alive = true;
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.alloc_failures;
+            return WideD2DStatus::AllocFailed;
         }
 
         // Wait on completion fence OUTSIDE core_->mu while lease reservation remains HELD!

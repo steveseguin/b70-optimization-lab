@@ -21,6 +21,7 @@
 // Attention and projection scratch are sized for one spatial grid, including during video encoding.
 
 #include "dense_prefix_ckpt.hpp"
+#include "vision_shm_ring_consumer.hpp"
 
 #ifndef B70_QWEN35_VISION_CPU_ONLY
 #include "device.hpp"
@@ -128,9 +129,35 @@ inline std::string sha256_rgb_hex(const void* data, size_t n, bool force_scalar 
     return ::b70::pckpt::hex(d.data(), d.size());
 }
 
-// Exactly `bytes` bytes of an RGB file (regular, opened without blocking). std::invalid_argument otherwise.
+// Exactly `bytes` bytes of an RGB file (regular, opened without blocking), OR an active zero-tempfile
+// SHM ring slot bound by ScopedShmRgbSource (`IS` protocol). std::invalid_argument otherwise.
 inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes, uint64_t projector, int n_frames,
                                      int w, int h, std::string& digest, double* sha256_ms_out = nullptr) {
+    // Hash in place with a fixed-width footer so a long clip needs just one RGB allocation.
+    const std::array<uint64_t, 4> metadata{projector, uint64_t(n_frames), uint64_t(w), uint64_t(h)};
+    if (bytes > std::numeric_limits<size_t>::max() - sizeof(metadata))
+        throw std::invalid_argument("qwen35 vision: RGB file too large");
+
+    if (const auto* shm_src = ::b70::vision_shm::active_shm_rgb_source();
+        shm_src != nullptr && shm_src->token == path) {
+        if (shm_src->bytes != bytes) {
+            throw std::invalid_argument("vision shm ring: slot holds " + std::to_string(shm_src->bytes) +
+                                        " bytes, not the " + std::to_string(bytes) + " RGB bytes of the picture");
+        }
+        std::vector<uint8_t> out(bytes + sizeof(metadata));
+        if (bytes > 0) std::memcpy(out.data(), shm_src->data, bytes);
+        std::memcpy(out.data() + bytes, metadata.data(), sizeof(metadata));
+        if (sha256_ms_out) {
+            const auto t0 = std::chrono::steady_clock::now();
+            digest = sha256_rgb_hex(out.data(), out.size());
+            *sha256_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            digest = sha256_rgb_hex(out.data(), out.size());
+        }
+        out.resize(bytes);
+        return out;
+    }
+
 #ifdef _WIN32
     const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
     if (fd < 0) throw std::invalid_argument("cannot open " + path + ": " + std::strerror(errno));
@@ -149,10 +176,6 @@ inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes, uint
     if (st.st_size < 0 || uint64_t(st.st_size) != uint64_t(bytes))
         throw std::invalid_argument(path + " holds " + std::to_string(int64_t(st.st_size)) + " bytes, not the " +
                                     std::to_string(bytes) + " RGB bytes of the picture");
-    // Hash in place with a fixed-width footer so a long clip needs just one RGB allocation.
-    const std::array<uint64_t, 4> metadata{projector, uint64_t(n_frames), uint64_t(w), uint64_t(h)};
-    if (bytes > std::numeric_limits<size_t>::max() - sizeof(metadata))
-        throw std::invalid_argument("qwen35 vision: RGB file too large");
     std::vector<uint8_t> out(bytes + sizeof(metadata));
     for (size_t off = 0; off < bytes;) {
 #ifdef _WIN32

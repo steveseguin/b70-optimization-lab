@@ -1331,6 +1331,161 @@ void test_wave_cm_zero_size_uncertain_mutation_and_publish_authority() {
     CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
 }
 
+void test_wave_co_publish_with_lease_interval_containment() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 8;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+
+    // Reserve slot 5 with explicit non-zero offsets on BOTH KV and recurrent planes:
+    //   KV lease:  [64 MiB, 64 MiB + 160 MiB)
+    //   Rec lease: [16 MiB, 16 MiB + 65863680)
+    constexpr uint64_t kKvOff = 64ull << 20;
+    constexpr uint64_t kKvSz = 160ull << 20;
+    constexpr uint64_t kRecOff = 16ull << 20;
+    constexpr uint64_t kRecSz = 65863680ull;
+    const auto kv_lease_r = make_range(donor_kv_alloc_id(5), donor_kv_addr(5), kKvOff, kKvSz);
+    const auto rec_lease_r = make_range(donor_rec_alloc_id(5), donor_rec_addr(5), kRecOff, kRecSz);
+
+    auto make_covered_desc = [&]() {
+        auto d = make_donor_8k(5);
+        d.kv_range = kv_lease_r;
+        d.recurrent_range = rec_lease_r;
+        return d;
+    };
+
+    std::atomic<int> wait_calls{0};
+    auto counting_wait_ok = [&](uint64_t f) -> bool {
+        wait_calls.fetch_add(1, std::memory_order_relaxed);
+        return f != 0u;
+    };
+
+    // Part A: Lease covering BOTH KV and recurrent planes -> test Negatives 1 & 2, then Positive!
+    {
+        b70::TargetMutationLease lease;
+        CHECK(copier.acquire_target_mutation_lease(5, kv_lease_r, rec_lease_r, lease) ==
+              b70::WideD2DStatus::Ok);
+
+        // Negative 1a: same-slot wrong allocation_id (KV & rec) -> refused BEFORE wait_fence_fn, lease stays valid!
+        auto wrong_kv_alloc = make_covered_desc();
+        wrong_kv_alloc.kv_range.allocation_id = donor_kv_alloc_id(5) + 999u;
+        CHECK(copier.publish_donor_slot_with_lease(wrong_kv_alloc, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid() && copier.validate_target_mutation_lease(lease) == b70::WideD2DStatus::Ok);
+
+        auto wrong_rec_alloc = make_covered_desc();
+        wrong_rec_alloc.recurrent_range.allocation_id = donor_rec_alloc_id(5) + 999u;
+        CHECK(copier.publish_donor_slot_with_lease(wrong_rec_alloc, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid() && copier.validate_target_mutation_lease(lease) == b70::WideD2DStatus::Ok);
+
+        // Negative 1b: same-slot wrong rank_id and wrong context_id -> refused BEFORE wait_fence_fn, lease stays valid!
+        auto wrong_rank = make_covered_desc();
+        wrong_rank.kv_range.rank_id = kDefaultRankId + 1u;
+        CHECK(copier.publish_donor_slot_with_lease(wrong_rank, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        auto wrong_ctx = make_covered_desc();
+        wrong_ctx.kv_range.context_id = kDefaultContextId + 1u;
+        CHECK(copier.publish_donor_slot_with_lease(wrong_ctx, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        // Negative 2a: starts BEFORE lease offset (KV & rec) -> refused BEFORE wait_fence_fn, lease stays valid!
+        auto before_kv_off = make_covered_desc();
+        before_kv_off.kv_range.offset_bytes = kKvOff - 4096u;
+        CHECK(copier.publish_donor_slot_with_lease(before_kv_off, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        auto before_rec_off = make_covered_desc();
+        before_rec_off.recurrent_range.offset_bytes = kRecOff - 4096u;
+        CHECK(copier.publish_donor_slot_with_lease(before_rec_off, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        // Negative 2b: extends PAST lease.offset + lease.size (KV & rec) -> refused BEFORE wait_fence_fn, lease stays valid!
+        auto past_kv_end = make_covered_desc();
+        past_kv_end.kv_range.size_bytes = kKvSz + 4096u;
+        CHECK(copier.publish_donor_slot_with_lease(past_kv_end, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        auto shifted_past_kv_end = make_covered_desc();
+        shifted_past_kv_end.kv_range.offset_bytes = kKvOff + 4096u;
+        shifted_past_kv_end.kv_range.size_bytes = kKvSz;
+        CHECK(copier.publish_donor_slot_with_lease(shifted_past_kv_end, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid());
+
+        auto past_rec_end = make_covered_desc();
+        past_rec_end.recurrent_range.size_bytes = kRecSz + 4096u;
+        CHECK(copier.publish_donor_slot_with_lease(past_rec_end, lease, 9101u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(lease.valid() && copier.validate_target_mutation_lease(lease) == b70::WideD2DStatus::Ok);
+
+        // Positive: exact covered descriptor passes validation, invokes wait_fence_fn ONCE,
+        // releases lease, and publishes atomically!
+        auto good_desc = make_covered_desc();
+        CHECK(copier.publish_donor_slot_with_lease(good_desc, lease, 9102u, counting_wait_ok) ==
+              b70::WideD2DStatus::Ok);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 1);
+        CHECK(!lease.valid());
+        CHECK(copier.metrics().active_mutation_leases == 0u);
+
+        b70::WideD2DCloneReceipt rcpt{};
+        CHECK(copier.clone_prefix_d2d(make_req_8k(5, 2), rcpt) == b70::WideD2DStatus::Ok);
+        CHECK(copier.evict_or_cancel_slot(5) == b70::WideD2DStatus::Ok);
+        CHECK(copier.evict_or_cancel_slot(2) == b70::WideD2DStatus::Ok);
+    }
+
+    // Part B: Negative 3 — KV-only lease (missing recurrent plane) when desc publishes a recurrent plane!
+    {
+        wait_calls.store(0, std::memory_order_relaxed);
+        b70::TargetMutationLease kv_only_lease;
+        CHECK(copier.acquire_target_mutation_lease(5, kv_lease_r, /*rec_range=*/{}, kv_only_lease) ==
+              b70::WideD2DStatus::Ok);
+
+        // Descriptor WITH recurrent plane MUST be rejected BEFORE wait_fence_fn, keeping lease valid!
+        auto with_rec_desc = make_covered_desc();
+        CHECK(copier.publish_donor_slot_with_lease(with_rec_desc, kv_only_lease, 9103u, counting_wait_ok) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(kv_only_lease.valid() &&
+              copier.validate_target_mutation_lease(kv_only_lease) == b70::WideD2DStatus::Ok);
+
+        // Descriptor WITHOUT recurrent plane (strictly contained KV sub-slice) succeeds!
+        auto kv_only_desc = make_covered_desc();
+        kv_only_desc.has_recurrent_ckpt_at_prefix = false;
+        kv_only_desc.recurrent_ckpt_len = 0u;
+        kv_only_desc.recurrent_ckpt_gpu_handle = 0u;
+        kv_only_desc.recurrent_ckpt_bytes = 0u;
+        kv_only_desc.recurrent_range = {};
+        kv_only_desc.kv_range.offset_bytes = kKvOff + 4096u;
+        kv_only_desc.kv_range.size_bytes = kKvSz - 4096u;
+        kv_only_desc.kv_prefix_bytes = kKvSz - 4096u;
+        CHECK(copier.publish_donor_slot_with_lease(kv_only_desc, kv_only_lease, 9104u, counting_wait_ok) ==
+              b70::WideD2DStatus::Ok);
+        CHECK(wait_calls.load(std::memory_order_relaxed) == 1);
+        CHECK(!kv_only_lease.valid());
+    }
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
 } // namespace
 
 int main() {
@@ -1346,6 +1501,7 @@ int main() {
     test_paused_submit_cross_slot_overlap_and_third_slot_refusal();
     test_unpublished_target_mutation_lease_mutual_exclusion();
     test_wave_cm_zero_size_uncertain_mutation_and_publish_authority();
+    test_wave_co_publish_with_lease_interval_containment();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();
