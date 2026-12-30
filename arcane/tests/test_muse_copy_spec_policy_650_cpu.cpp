@@ -868,6 +868,365 @@ void test_stateful_host_replay_poison_checkpoint_and_stale_tickets() {
     CHECK(sess.neural_state().neural_rounds == neural_rounds_before);
 }
 
+// Cross-session A/B isolation: two independent sessions with identical
+// (request_generation, target_pos, proposal_ticket, checkpoint_id) MUST reject each other's
+// tickets and checkpoints fail-closed with zero state mutation via unique session_instance_id!
+void test_cross_session_ticket_and_checkpoint_isolation() {
+    MuseCopySpecSession sess_a(enabled_cfg(4, 3, 8));
+    MuseCopySpecSession sess_b(enabled_cfg(4, 3, 8));
+    CHECK(sess_a.session_instance_id() != 0);
+    CHECK(sess_b.session_instance_id() != 0);
+    CHECK(sess_a.session_instance_id() < sess_b.session_instance_id());
+
+    const std::vector<int32_t> prompt = {
+        1, 2, 3, 4, 10, 11, 12, 13, 14, 99,
+        1, 2, 3, 4
+    };
+    sess_a.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+    sess_b.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+    CHECK(sess_a.request_generation() == sess_b.request_generation());
+    CHECK(sess_a.target_pos() == sess_b.target_pos());
+
+    // 1. Cross-session Copy tickets (identical gen/pos/ticket/digest, differing ONLY in session_instance_id):
+    const auto ca = sess_a.select_copy_candidate({32, 512, 8});
+    const auto cb = sess_b.select_copy_candidate({32, 512, 8});
+    CHECK(ca.status == CopySelectStatus::CopyCandidate && cb.status == CopySelectStatus::CopyCandidate);
+    CHECK(ca.ticket.request_generation == cb.ticket.request_generation);
+    CHECK(ca.ticket.target_pos == cb.ticket.target_pos);
+    CHECK(ca.ticket.proposal_ticket == cb.ticket.proposal_ticket);
+    CHECK(ca.ticket.candidate_digest == cb.ticket.candidate_digest);
+    CHECK(ca.ticket.session_instance_id != cb.ticket.session_instance_id);
+
+    CHECK(!sess_b.record_copy_verification(ca.ticket, ca.tokens, /*accepted=*/2, /*bonus=*/777));
+    CHECK(sess_b.copy_stats().foreign_session_rejections == 1);
+    CHECK(sess_b.copy_stats().copy_rounds == 0);
+    CHECK(sess_b.target_pos() == prompt.size());
+    // Session B's own ticket was untouched and succeeds cleanly!
+    CHECK(sess_a.record_copy_verification(ca.ticket, ca.tokens, /*accepted=*/2, /*bonus=*/777));
+    CHECK(sess_b.record_copy_verification(cb.ticket, cb.tokens, /*accepted=*/2, /*bonus=*/777));
+
+    // 2. Cross-session AssistantSync tickets:
+    const auto sync_a = sess_a.prepare_assistant_sync();
+    const auto sync_b = sess_b.prepare_assistant_sync();
+    CHECK(sync_a.valid() && sync_b.valid());
+    CHECK(sync_a.request_generation == sync_b.request_generation);
+    CHECK(sync_a.target_pos == sync_b.target_pos);
+    CHECK(sync_a.proposal_ticket == sync_b.proposal_ticket);
+    CHECK(sync_a.session_instance_id != sync_b.session_instance_id);
+
+    bool cross_sync_cb_called = false;
+    CHECK(!sess_b.sync_assistant_kv(sync_a, [&](size_t, std::span<const int32_t>) {
+        cross_sync_cb_called = true;
+        return true;
+    }));
+    CHECK(!cross_sync_cb_called);
+    CHECK(sess_b.copy_stats().foreign_session_rejections == 2);
+    CHECK(!sess_b.assistant_synced());
+    CHECK(!sess_b.assistant_poisoned());
+
+    // 3. Cross-session AssistantPrecommitCheckpoint (identical checkpoint_id/gen/kv_pos/target_pos):
+    const auto ckpt_a = sess_a.capture_assistant_checkpoint();
+    const auto ckpt_b = sess_b.capture_assistant_checkpoint();
+    CHECK(ckpt_a.valid && ckpt_b.valid);
+    CHECK(ckpt_a.checkpoint_id == ckpt_b.checkpoint_id);
+    CHECK(ckpt_a.request_generation == ckpt_b.request_generation);
+    CHECK(ckpt_a.assistant_kv_pos == ckpt_b.assistant_kv_pos);
+    CHECK(ckpt_a.target_pos == ckpt_b.target_pos);
+    CHECK(ckpt_a.session_instance_id != ckpt_b.session_instance_id);
+
+    // Poison session B via failing sync:
+    CHECK(!sess_b.sync_assistant_kv(sync_b, [](size_t, std::span<const int32_t>) { return false; }));
+    CHECK(sess_b.assistant_poisoned());
+
+    // Foreign checkpoint from session A MUST be rejected without invoking restore_fn!
+    bool cross_restore_cb_called = false;
+    CHECK(!sess_b.restore_assistant_checkpoint(ckpt_a, [&](size_t) {
+        cross_restore_cb_called = true;
+        return true;
+    }));
+    CHECK(!cross_restore_cb_called);
+    CHECK(sess_b.assistant_poisoned());
+    CHECK(sess_b.copy_stats().foreign_session_rejections == 3);
+
+    // Forged checkpoint with session B's instance ID but unretained checkpoint_id MUST also be rejected!
+    AssistantPrecommitCheckpoint forged_ckpt = ckpt_b;
+    forged_ckpt.checkpoint_id += 99;
+    CHECK(!sess_b.restore_assistant_checkpoint(forged_ckpt, [&](size_t) {
+        cross_restore_cb_called = true;
+        return true;
+    }));
+    CHECK(!cross_restore_cb_called);
+    CHECK(sess_b.assistant_poisoned());
+
+    // Session B's own retained checkpoint clears poison cleanly!
+    CHECK(sess_b.restore_assistant_checkpoint(ckpt_b, [](size_t) { return true; }));
+    CHECK(!sess_b.assistant_poisoned());
+
+    // Sync both sessions cleanly, then test cross-session Neural tickets:
+    CHECK(sess_a.sync_assistant_kv(sync_a, [](size_t, std::span<const int32_t>) { return true; }));
+    CHECK(sess_b.sync_assistant_kv([](size_t, std::span<const int32_t>) { return true; }));
+
+    const auto na = sess_a.prepare_neural_proposal({32, 512, 8});
+    const auto nb = sess_b.prepare_neural_proposal({32, 512, 8});
+    CHECK(na.status == NeuralPrepareStatus::Ready && nb.status == NeuralPrepareStatus::Ready);
+    CHECK(na.ticket.request_generation == nb.ticket.request_generation);
+    CHECK(na.ticket.target_pos == nb.ticket.target_pos);
+    CHECK(na.ticket.proposal_ticket == nb.ticket.proposal_ticket);
+    CHECK(na.ticket.session_instance_id != nb.ticket.session_instance_id);
+
+    const std::vector<int32_t> draft = {501, 502, 503, 504, 505, 506};
+    ProposalTicket na_copy = na.ticket;
+    CHECK(!sess_b.bind_neural_proposal_candidate(na_copy, draft));
+    CHECK(!sess_b.record_neural_verification(na.ticket, draft, 4, 507));
+    CHECK(sess_b.neural_state().neural_rounds == 0);
+    CHECK(sess_b.copy_stats().foreign_session_rejections == 5);
+    // Session B's own neural ticket still succeeds!
+    ProposalTicket nb_bound = nb.ticket;
+    CHECK(sess_b.bind_neural_proposal_candidate(nb_bound, draft));
+    CHECK(sess_b.record_neural_verification(nb_bound, draft, 4, 507));
+    CHECK(sess_b.neural_state().neural_rounds == 1);
+}
+
+// Verifies issued candidate payload/digest binding, max_verified_rows, reserved output/context budget,
+// and explicit stop/EOS bonus semantics in BOTH Copy and Neural verification — ZERO silent clamping
+// and ZERO state mutation on rejection!
+void test_payload_digest_budget_max_rows_and_eos_bonus_enforcement() {
+    constexpr int32_t kEos = 200001;
+    const std::vector<int32_t> stops = {kEos};
+    MuseCopySpecSession sess(enabled_cfg(/*ngram=*/4, /*min_match=*/3, /*max_draft=*/8), stops);
+
+    const std::vector<int32_t> prompt = {
+        1, 2, 3, 4, 10, 11, 12, 13, 14, 99,
+        1, 2, 3, 4
+    };
+    sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+
+    // 1. Copy verification: reserved_output_budget = 4 -> max_verified_rows = 4
+    const auto c = sess.select_copy_candidate({/*remaining_output=*/4, /*remaining_context=*/512, /*verifier_budget=*/8});
+    CHECK(c.status == CopySelectStatus::CopyCandidate);
+    CHECK(c.tokens == std::vector<int32_t>({10, 11, 12, 13}));
+    CHECK(c.ticket.max_verified_rows == 4);
+    CHECK(c.ticket.reserved_output_budget == 4);
+    CHECK(c.ticket.reserved_context_budget == 512);
+    CHECK(c.ticket.expected_candidate_len == 4);
+    CHECK(c.ticket.candidate_digest == compute_token_span_digest(c.tokens));
+
+    auto verify_copy_state_unchanged = [&] {
+        CHECK(sess.target_pos() == prompt.size());
+        CHECK(sess.assistant_kv_pos() == prompt.size());
+        CHECK(sess.copy_stats().copy_rounds == 0);
+        CHECK(sess.pending_assistant_sync().empty());
+        CHECK(sess.active_proposal() == c.ticket);
+    };
+
+    // Wrong candidate token ID (1 token flipped) -> rejected BEFORE state mutation!
+    const std::vector<int32_t> wrong_tok = {10, 11, 999, 13};
+    CHECK(!sess.record_copy_verification(c.ticket, wrong_tok, 2, 777));
+    verify_copy_state_unchanged();
+
+    // Truncated / extended candidate spans -> rejected BEFORE state mutation!
+    const std::vector<int32_t> short_cand = {10, 11, 12};
+    const std::vector<int32_t> long_cand = {10, 11, 12, 13, 14};
+    CHECK(!sess.record_copy_verification(c.ticket, short_cand, 2, 777));
+    verify_copy_state_unchanged();
+    CHECK(!sess.record_copy_verification(c.ticket, long_cand, 2, 777));
+    verify_copy_state_unchanged();
+
+    // accepted_count > max_verified_rows (NO silent clamping!) -> rejected BEFORE state mutation!
+    CHECK(!sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/5, std::nullopt));
+    verify_copy_state_unchanged();
+
+    // Bonus token exceeding reserved_output_budget (4 accepted + 1 bonus = 5 > 4) -> rejected!
+    CHECK(!sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/4, /*bonus=*/777));
+    verify_copy_state_unchanged();
+    // Even an EOS bonus exceeding reserved_output_budget -> rejected!
+    CHECK(!sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/4, /*bonus=*/kEos));
+    verify_copy_state_unchanged();
+
+    // Invalid picture sentinel / OOB bonus token -> rejected!
+    CHECK(!sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/2, /*bonus=*/kPictureTokenId0 + 2));
+    verify_copy_state_unchanged();
+    CHECK(!sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/2, /*bonus=*/-5));
+    verify_copy_state_unchanged();
+
+    // Tampered candidate_digest on ticket -> rejected!
+    ProposalTicket bad_digest = c.ticket;
+    bad_digest.candidate_digest ^= 0x1ULL;
+    CHECK(!sess.record_copy_verification(bad_digest, c.tokens, /*accepted=*/2, /*bonus=*/777));
+    verify_copy_state_unchanged();
+
+    CHECK(sess.copy_stats().verification_payload_rejections == 8);
+
+    // Valid copy completion within reserved_output_budget (4 accepted, no bonus -> 4 <= 4) succeeds!
+    CHECK(sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/4, std::nullopt));
+    CHECK(sess.target_pos() == prompt.size() + 4);
+    CHECK(sess.sync_assistant_kv([](size_t, std::span<const int32_t>) { return true; }));
+
+    // 2. Context budget enforcement (remaining_context = 4):
+    sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+    const auto c_ctx = sess.select_copy_candidate({/*remaining_output=*/32, /*remaining_context=*/4, /*verifier_budget=*/8});
+    CHECK(c_ctx.status == CopySelectStatus::CopyCandidate && c_ctx.ticket.reserved_context_budget == 4);
+    CHECK(!sess.record_copy_verification(c_ctx.ticket, c_ctx.tokens, /*accepted=*/4, /*bonus=*/777));
+    CHECK(sess.target_pos() == prompt.size());
+    CHECK(sess.record_copy_verification(c_ctx.ticket, c_ctx.tokens, /*accepted=*/3, /*bonus=*/777));
+    CHECK(sess.target_pos() == prompt.size() + 4);
+    CHECK(sess.sync_assistant_kv([](size_t, std::span<const int32_t>) { return true; }));
+
+    // 3. Neural verification: candidate binding, wrong payload, accepted_count > planned,
+    //    EOS bonus semantics, and reserved budget enforcement (zero state mutation on rejection!):
+    const size_t pos_before_neural = sess.target_pos();
+    const auto nplan = sess.prepare_neural_proposal({/*remaining_output=*/4, /*remaining_context=*/512, /*verifier_budget=*/8});
+    CHECK(nplan.status == NeuralPrepareStatus::Ready);
+    CHECK(nplan.depth == 4 && nplan.ticket.max_verified_rows == 4 && nplan.ticket.reserved_output_budget == 4);
+
+    // Oversized neural draft (5 > max_verified_rows=4) rejected in bind AND verify!
+    ProposalTicket oversized_t = nplan.ticket;
+    const std::vector<int32_t> oversized_draft = {100, 101, 102, 103, 104};
+    CHECK(!sess.bind_neural_proposal_candidate(oversized_t, oversized_draft));
+    CHECK(!sess.record_neural_verification(nplan.ticket, oversized_draft, 4, std::nullopt));
+    CHECK(sess.neural_state().neural_rounds == 0 && sess.target_pos() == pos_before_neural);
+
+    // Bind exact neural draft containing EOS at index 2:
+    const std::vector<int32_t> draft_with_eos = {100, 101, kEos, 103};
+    ProposalTicket bound_nt = nplan.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(bound_nt, draft_with_eos));
+    CHECK(bound_nt.candidate_digest == compute_token_span_digest(draft_with_eos));
+    // Re-binding an already-bound ticket is rejected!
+    CHECK(!sess.bind_neural_proposal_candidate(bound_nt, draft_with_eos));
+    // Stale unbound copy of ticket is rejected!
+    CHECK(!sess.record_neural_verification(nplan.ticket, draft_with_eos, 2, 500));
+
+    auto verify_neural_unchanged = [&] {
+        CHECK(sess.neural_state().neural_rounds == 0);
+        CHECK(sess.target_pos() == pos_before_neural);
+        CHECK(sess.assistant_kv_pos() == pos_before_neural);
+        CHECK(sess.active_proposal() == bound_nt);
+    };
+
+    // Mismatched neural payload -> rejected BEFORE state mutation!
+    const std::vector<int32_t> mutated_draft = {100, 101, kEos, 999};
+    CHECK(!sess.record_neural_verification(bound_nt, mutated_draft, 2, 500));
+    verify_neural_unchanged();
+
+    // accepted_count > max_verified_rows -> rejected (NO silent clamping)!
+    CHECK(!sess.record_neural_verification(bound_nt, draft_with_eos, /*accepted=*/5, std::nullopt));
+    verify_neural_unchanged();
+
+    // Accepting tokens PAST EOS (index 2 is kEos, accepted=4 includes index 3) -> rejected!
+    CHECK(!sess.record_neural_verification(bound_nt, draft_with_eos, /*accepted=*/4, std::nullopt));
+    verify_neural_unchanged();
+
+    // Emitting a +1 bonus token AFTER accepted EOS (accepted=3 ends on kEos) -> rejected!
+    CHECK(!sess.record_neural_verification(bound_nt, draft_with_eos, /*accepted=*/3, /*bonus=*/555));
+    verify_neural_unchanged();
+
+    // Clean stop at EOS (accepted=3, bonus=nullopt) succeeds!
+    CHECK(sess.record_neural_verification(bound_nt, draft_with_eos, /*accepted=*/3, std::nullopt));
+    CHECK(sess.neural_state().neural_rounds == 1);
+    CHECK(sess.target_pos() == pos_before_neural + 3);
+    CHECK(sess.assistant_synced());
+
+    // Non-EOS neural draft hitting reserved_output_budget = 4: +1 bonus exceeds 4 -> rejected, 4+nullopt succeeds!
+    const size_t pos_before_n2 = sess.target_pos();
+    const auto nplan2 = sess.prepare_neural_proposal({/*remaining_output=*/4, /*remaining_context=*/512, /*verifier_budget=*/8});
+    CHECK(nplan2.status == NeuralPrepareStatus::Ready);
+    const std::vector<int32_t> clean_draft = {200, 201, 202, 203};
+    ProposalTicket bound_nt2 = nplan2.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(bound_nt2, clean_draft));
+    CHECK(!sess.record_neural_verification(bound_nt2, clean_draft, /*accepted=*/4, /*bonus=*/888));
+    CHECK(sess.neural_state().neural_rounds == 1 && sess.target_pos() == pos_before_n2);
+    CHECK(sess.record_neural_verification(bound_nt2, clean_draft, /*accepted=*/4, std::nullopt));
+    CHECK(sess.neural_state().neural_rounds == 2 && sess.target_pos() == pos_before_n2 + 4);
+}
+
+// Reentrancy & immutable-snapshot ASan/UBSan test:
+// Attempts reentrant append_tokens (with large reallocation payload), rewind, reset, sync, and proposal
+// calls INSIDE sync/restore/reconstruct callbacks, then reads every element of the original span
+// passed to the callback -> ZERO UAF / heap-buffer-overflow, fail-closed poison, clean recovery!
+void test_reentrant_callback_immutable_snapshot_and_guard() {
+    StatefulAssistantHostFixture host;
+    MuseCopySpecSession sess(enabled_cfg(4, 3, 8));
+    const std::vector<int32_t> prompt = {
+        1, 2, 3, 4, 10, 11, 12, 13, 14, 99,
+        1, 2, 3, 4
+    };
+    std::vector<int32_t> full_seq = prompt;
+    host.reset();
+    CHECK(host.commit_span(0, prompt));
+    sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+
+    const auto c = sess.select_copy_candidate({32, 512, 8});
+    CHECK(c.status == CopySelectStatus::CopyCandidate);
+    CHECK(sess.record_copy_verification(c.ticket, c.tokens, /*accepted=*/2, /*bonus=*/777));
+    full_seq.insert(full_seq.end(), {10, 11, 777});
+
+    const auto ckpt = sess.capture_assistant_checkpoint();
+    const auto host_snap = host.snapshot();
+    CHECK(ckpt.valid);
+
+    // 1. Reentrant append_tokens + reading old span inside sync_assistant_kv callback under ASan+UBSan:
+    const std::vector<int32_t> big_reentrant_append(2048, 42);
+    const bool sync_ok = sess.sync_assistant_kv([&](size_t st, std::span<const int32_t> toks) {
+        CHECK(sess.in_callback());
+        CHECK(st == prompt.size());
+        CHECK(toks.size() == 3 && toks[0] == 10 && toks[1] == 11 && toks[2] == 777);
+
+        // Attempt reentrant mutations that would reallocate/clear pending_sync_.tokens if unguarded!
+        CHECK(!sess.append_tokens(big_reentrant_append, /*assistant_also_synced=*/false));
+        CHECK(!sess.append_tokens(big_reentrant_append, /*assistant_also_synced=*/true));
+        sess.rewind(0);
+        sess.reset();
+        CHECK(sess.select_copy_candidate({32, 512, 8}).status == CopySelectStatus::AssistantPoisoned);
+        CHECK(sess.prepare_neural_proposal({32, 512, 8}).status == NeuralPrepareStatus::AssistantPoisoned);
+        CHECK(!sess.prepare_assistant_sync().valid());
+        CHECK(!sess.capture_assistant_checkpoint().valid);
+        CHECK(!sess.sync_assistant_kv([](size_t, std::span<const int32_t>) { return true; }));
+
+        // Read every element of `toks` AFTER all attempted reentrant mutations: must be live & intact!
+        int32_t sum = 0;
+        for (int32_t v : toks) sum += v;
+        CHECK(sum == 10 + 11 + 777);
+        CHECK(toks[0] == 10 && toks[1] == 11 && toks[2] == 777);
+        return true;
+    });
+    CHECK(!sync_ok); // Fail-closed on reentrancy violation!
+    CHECK(!sess.in_callback());
+    CHECK(sess.assistant_poisoned());
+    CHECK(sess.assistant_kv_pos() == prompt.size());
+    CHECK(sess.target_pos() == full_seq.size());
+    CHECK(sess.pending_assistant_sync().tokens == std::vector<int32_t>({10, 11, 777}));
+    CHECK(sess.copy_stats().reentrant_call_rejections >= 8);
+
+    // 2. Reentrant append_tokens inside restore_assistant_checkpoint callback fails closed & stays poisoned!
+    CHECK(!sess.restore_assistant_checkpoint(ckpt, [&](size_t) {
+        CHECK(sess.in_callback());
+        CHECK(!sess.append_tokens(std::vector<int32_t>{1, 2, 3}, /*assistant_also_synced=*/false));
+        return true;
+    }));
+    CHECK(!sess.in_callback());
+    CHECK(sess.assistant_poisoned());
+
+    // 3. Reentrant append_tokens inside reconstruct_assistant_state callback fails closed & stays poisoned!
+    CHECK(!sess.reconstruct_assistant_state([&](size_t) {
+        CHECK(sess.in_callback());
+        CHECK(!sess.append_tokens(std::vector<int32_t>{1, 2, 3}, /*assistant_also_synced=*/false));
+        return true;
+    }));
+    CHECK(!sess.in_callback());
+    CHECK(sess.assistant_poisoned());
+
+    // 4. Clean precommit checkpoint restore + clean sync recovers completely!
+    CHECK(sess.restore_assistant_checkpoint(ckpt, [&](size_t pos) {
+        return host.restore(host_snap, pos);
+    }));
+    CHECK(!sess.assistant_poisoned());
+    CHECK(sess.sync_assistant_kv([&](size_t st, std::span<const int32_t> toks) {
+        return host.commit_span(st, toks);
+    }));
+    CHECK(sess.assistant_synced());
+    CHECK(host.verify_arrays_match_history(full_seq));
+}
+
 // Multi-thread TSan isolation test: 6 concurrent independent request-local sessions prove ZERO
 // shared global state or cross-request corpus leakage, including concurrent poison/checkpoint restore!
 void test_request_local_multi_thread_isolation() {
@@ -924,6 +1283,9 @@ int main() {
     test_picture_sentinel_and_oob_exclusion();
     test_rejected_suffix_neural_independence_sync_invariants_and_rewind();
     test_stateful_host_replay_poison_checkpoint_and_stale_tickets();
+    test_cross_session_ticket_and_checkpoint_isolation();
+    test_payload_digest_budget_max_rows_and_eos_bonus_enforcement();
+    test_reentrant_callback_immutable_snapshot_and_guard();
     test_request_local_multi_thread_isolation();
 
     const int checks = g_checks.load(std::memory_order_relaxed);

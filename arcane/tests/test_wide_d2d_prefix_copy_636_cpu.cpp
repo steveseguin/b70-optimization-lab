@@ -41,17 +41,32 @@ void check_impl(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
 
-// Non-overlapping well-spaced GPU base addresses (each slot gets 1 GiB KV + 1 GiB Rec stride).
+// Non-overlapping well-spaced GPU base addresses & allocator-issued physical backing IDs.
+constexpr uint32_t kDefaultRankId = 0u;
+constexpr uint64_t kDefaultContextId = 1u;
 constexpr uint64_t kSlotStride = 0x100000000ull; // 4 GiB
 constexpr uint64_t donor_kv_addr(uint32_t slot) noexcept { return 0x1000000000ull + slot * kSlotStride; }
 constexpr uint64_t donor_rec_addr(uint32_t slot) noexcept { return 0x2000000000ull + slot * kSlotStride; }
 constexpr uint64_t target_kv_addr(uint32_t slot) noexcept { return 0x3000000000ull + slot * kSlotStride; }
 constexpr uint64_t target_rec_addr(uint32_t slot) noexcept { return 0x4000000000ull + slot * kSlotStride; }
 
+constexpr uint64_t donor_kv_alloc_id(uint32_t slot) noexcept { return 0x10000ull + slot; }
+constexpr uint64_t donor_rec_alloc_id(uint32_t slot) noexcept { return 0x20000ull + slot; }
+constexpr uint64_t target_kv_alloc_id(uint32_t slot) noexcept { return 0x30000ull + slot; }
+constexpr uint64_t target_rec_alloc_id(uint32_t slot) noexcept { return 0x40000ull + slot; }
+
+b70::WideD2DBufferRange make_range(uint64_t alloc_id, uint64_t handle,
+                                   uint64_t offset = 0u, uint64_t size = 0u,
+                                   uint32_t rank_id = kDefaultRankId,
+                                   uint64_t context_id = kDefaultContextId) noexcept {
+    return b70::WideD2DBufferRange{alloc_id, rank_id, context_id, handle, offset, size};
+}
+
 struct FakeD2DDriver {
     std::mutex mu;
     uint64_t next_bcs_fence = 4000;
     std::vector<std::string> event_log;
+    std::atomic<int> submit_calls{0};
 
     bool fail_donor_compute = false;
     bool throw_donor_compute = false;
@@ -61,6 +76,7 @@ struct FakeD2DDriver {
     bool fail_bcs = false;
     bool throw_bcs = false;
     bool inject_alloc_fail = false;
+    std::function<void()> on_submit_d2d_hook;
     std::function<void()> on_wait_bcs_hook;
 
     b70::WideD2DBackend make_backend() {
@@ -74,6 +90,13 @@ struct FakeD2DDriver {
         b.submit_d2d_copy = [this](uint64_t dkv, uint64_t tkv, uint64_t kvb,
                                    uint64_t drec, uint64_t trec, uint64_t recb,
                                    uint64_t& out_f) -> bool {
+            submit_calls.fetch_add(1, std::memory_order_relaxed);
+            std::function<void()> submit_hook;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                submit_hook = on_submit_d2d_hook;
+            }
+            if (submit_hook) submit_hook();
             std::lock_guard<std::mutex> lk(mu);
             event_log.push_back("d2d:" + std::to_string(dkv) + "->" + std::to_string(tkv) +
                                 ":" + std::to_string(kvb) + "+" + std::to_string(drec) +
@@ -124,6 +147,8 @@ b70::DonorSlotDescriptor make_donor_8k(uint32_t slot_id, uint64_t mode_ep = 1, u
     d.recurrent_ckpt_gpu_handle = donor_rec_addr(slot_id);
     d.recurrent_ckpt_bytes = 65863680ull; // ~62.81 MiB FP32 GDN ckpt
     d.donor_compute_fence_id = 700u + slot_id;
+    d.kv_range = make_range(donor_kv_alloc_id(slot_id), d.kv_gpu_handle, 0u, d.kv_prefix_bytes);
+    d.recurrent_range = make_range(donor_rec_alloc_id(slot_id), d.recurrent_ckpt_gpu_handle, 0u, d.recurrent_ckpt_bytes);
     return d;
 }
 
@@ -138,6 +163,8 @@ b70::WideD2DCloneRequest make_req_8k(uint32_t donor, uint32_t target,
     r.prefix_hash = 0xfeedface12345678ull;
     r.target_kv_gpu_handle = target_kv_addr(target);
     r.target_rec_gpu_handle = target_rec_addr(target);
+    r.target_kv_range = make_range(target_kv_alloc_id(target), r.target_kv_gpu_handle, 0u, 0u);
+    r.target_rec_range = make_range(target_rec_alloc_id(target), r.target_rec_gpu_handle, 0u, 0u);
     return r;
 }
 
@@ -200,6 +227,7 @@ void test_pin_protection_recurrent_alignment_and_provenance() {
     auto host_rec_req = make_req_8k(0, 2);
     host_rec_req.recurrent_mode = b70::RecurrentRestoreMode::HostRecurrentRestore;
     host_rec_req.target_rec_gpu_handle = 0u;
+    host_rec_req.target_rec_range = {};
     CHECK(copier.clone_prefix_d2d(host_rec_req, rcpt) == b70::WideD2DStatus::Ok);
     CHECK(rcpt.kv_bytes_copied == (160ull << 20) && rcpt.recurrent_bytes_copied == 0u &&
           rcpt.recurrent_mode == b70::RecurrentRestoreMode::HostRecurrentRestore);
@@ -237,6 +265,7 @@ void test_pin_protection_recurrent_alignment_and_provenance() {
 
     auto big = make_donor_8k(5);
     big.kv_prefix_bytes = 900ull << 20;
+    big.kv_range.size_bytes = 900ull << 20;
     CHECK(copier.publish_donor_slot(big) == b70::WideD2DStatus::Ok);
     CHECK(copier.clone_prefix_d2d(make_req_8k(5, 1), rcpt) == b70::WideD2DStatus::CopyOversize);
     CHECK(drv.event_log.empty());
@@ -262,18 +291,22 @@ void test_donor_target_quarantine_aliasing_and_exclusive_target_lease() {
     {
         auto alias_eq = make_req_8k(0, 1);
         alias_eq.target_kv_gpu_handle = donor_kv_addr(0); // identical base handle!
+        alias_eq.target_kv_range.device_handle = donor_kv_addr(0);
         CHECK(copier.clone_prefix_d2d(alias_eq, rcpt) == b70::WideD2DStatus::HandleAliased);
 
         auto alias_overlap = make_req_8k(0, 1);
         alias_overlap.target_kv_gpu_handle = donor_kv_addr(0) + (64ull << 20); // overlaps 160 MiB donor KV!
+        alias_overlap.target_kv_range.device_handle = alias_overlap.target_kv_gpu_handle;
         CHECK(copier.clone_prefix_d2d(alias_overlap, rcpt) == b70::WideD2DStatus::HandleAliased);
 
         auto alias_cross = make_req_8k(0, 1);
         alias_cross.target_rec_gpu_handle = donor_kv_addr(0) + 4096u; // target rec overlaps donor KV!
+        alias_cross.target_rec_range.device_handle = alias_cross.target_rec_gpu_handle;
         CHECK(copier.clone_prefix_d2d(alias_cross, rcpt) == b70::WideD2DStatus::HandleAliased);
 
         auto alias_self_target = make_req_8k(0, 1);
         alias_self_target.target_rec_gpu_handle = alias_self_target.target_kv_gpu_handle + 1024u;
+        alias_self_target.target_rec_range.device_handle = alias_self_target.target_rec_gpu_handle;
         CHECK(copier.clone_prefix_d2d(alias_self_target, rcpt) == b70::WideD2DStatus::HandleAliased);
 
         // Insufficient target capacity rejected fail-closed.
@@ -651,21 +684,33 @@ void test_mid_drain_visibility_and_lifecycle_serialization() {
     CHECK(copier.configure(cfg, drv.make_backend(), b70::WideD2DDrainMode::WaitForPinned) ==
           b70::WideD2DStatus::SlotQuarantined);
 
-    //   3. Alternate-slot same-handle reuse MUST be rejected (for both donor & target handles)!
+    //   3. Alternate-slot same-handle AND same-physical-backing reuse MUST be rejected
+    //      (for both donor & target handles, even under distinct logical device_handle aliases)!
     auto alt_pub_tgt_kv = make_donor_8k(4);
     alt_pub_tgt_kv.kv_gpu_handle = target_kv_addr(1); // same handle as quarantined target 1!
+    alt_pub_tgt_kv.kv_range.device_handle = target_kv_addr(1);
     CHECK(copier.publish_donor_slot(alt_pub_tgt_kv) == b70::WideD2DStatus::SlotQuarantined);
+
+    // Distinct logical device_handle, SAME physical backing (allocation_id, rank_id, context_id)!
+    auto alt_pub_tgt_phys_alias = make_donor_8k(4);
+    alt_pub_tgt_phys_alias.kv_gpu_handle = 0x7700000000ull;
+    alt_pub_tgt_phys_alias.kv_range = make_range(
+        target_kv_alloc_id(1), alt_pub_tgt_phys_alias.kv_gpu_handle, 0u, 160ull << 20);
+    CHECK(copier.publish_donor_slot(alt_pub_tgt_phys_alias) == b70::WideD2DStatus::SlotQuarantined);
 
     auto alt_pub_donor_kv = make_donor_8k(4);
     alt_pub_donor_kv.kv_gpu_handle = donor_kv_addr(0); // same handle as quarantined donor 0!
+    alt_pub_donor_kv.kv_range.device_handle = donor_kv_addr(0);
     CHECK(copier.publish_donor_slot(alt_pub_donor_kv) == b70::WideD2DStatus::SlotQuarantined);
 
     auto alt_clone_tgt_kv = make_req_8k(2, 5);
     alt_clone_tgt_kv.target_kv_gpu_handle = target_kv_addr(1); // alternate slot 5, quarantined handle!
+    alt_clone_tgt_kv.target_kv_range.device_handle = target_kv_addr(1);
     CHECK(copier.clone_prefix_d2d(alt_clone_tgt_kv, rcpt) == b70::WideD2DStatus::SlotQuarantined);
 
     auto alt_clone_donor_rec = make_req_8k(2, 5);
     alt_clone_donor_rec.target_rec_gpu_handle = donor_rec_addr(0); // alternate slot 5, quarantined donor rec handle!
+    alt_clone_donor_rec.target_rec_range.device_handle = donor_rec_addr(0);
     CHECK(copier.clone_prefix_d2d(alt_clone_donor_rec, rcpt) == b70::WideD2DStatus::SlotQuarantined);
 
     //   4. Donor slot mutation/eviction & concurrent second drain stay fail-closed!
@@ -739,6 +784,8 @@ void test_target_as_donor_invalidation_and_restore() {
         b.recurrent_ckpt_gpu_handle = target_rec_addr(1);
         b.recurrent_ckpt_bytes = 65863680ull;
         b.donor_compute_fence_id = 701u;
+        b.kv_range = make_range(target_kv_alloc_id(1), b.kv_gpu_handle, 0u, b.kv_prefix_bytes);
+        b.recurrent_range = make_range(target_rec_alloc_id(1), b.recurrent_ckpt_gpu_handle, 0u, b.recurrent_ckpt_bytes);
         return b;
     };
 
@@ -754,6 +801,8 @@ void test_target_as_donor_invalidation_and_restore() {
     req_b_old_to_c.prefix_hash = 0xbbbb999988887777ull;
     req_b_old_to_c.target_kv_gpu_handle = target_kv_addr(2);
     req_b_old_to_c.target_rec_gpu_handle = target_rec_addr(2);
+    req_b_old_to_c.target_kv_range = make_range(target_kv_alloc_id(2), target_kv_addr(2), 0u, 0u);
+    req_b_old_to_c.target_rec_range = make_range(target_rec_alloc_id(2), target_rec_addr(2), 0u, 0u);
 
     auto req_b_new_to_c = make_req_8k(1, 2);
     req_b_new_to_c.prefix_hash = donor_a.prefix_hash;
@@ -818,6 +867,7 @@ void test_target_as_donor_invalidation_and_restore() {
     auto req_a_to_b_host_rec = req_a_to_b;
     req_a_to_b_host_rec.recurrent_mode = b70::RecurrentRestoreMode::HostRecurrentRestore;
     req_a_to_b_host_rec.target_rec_gpu_handle = 0u;
+    req_a_to_b_host_rec.target_rec_range = {};
     CHECK(copier.clone_prefix_d2d(req_a_to_b_host_rec, rcpt) == b70::WideD2DStatus::Ok);
     CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
     CHECK(copier.clone_prefix_d2d(req_b_new_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
@@ -847,6 +897,264 @@ void test_target_as_donor_invalidation_and_restore() {
     CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
 }
 
+void test_allocator_identity_and_physical_alias_attacks() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 8;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+
+    b70::WideD2DCloneReceipt rcpt{};
+
+    // 1. Reject allocation_id == 0 fail-closed on publish, clone, and TargetMutationLease!
+    {
+        auto bad_donor_kv = make_donor_8k(0);
+        bad_donor_kv.kv_range.allocation_id = 0u;
+        CHECK(copier.publish_donor_slot(bad_donor_kv) == b70::WideD2DStatus::InvalidRequest);
+
+        auto bad_donor_rec = make_donor_8k(0);
+        bad_donor_rec.recurrent_range.allocation_id = 0u;
+        CHECK(copier.publish_donor_slot(bad_donor_rec) == b70::WideD2DStatus::InvalidRequest);
+
+        CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+        auto bad_req_kv = make_req_8k(0, 1);
+        bad_req_kv.target_kv_range.allocation_id = 0u;
+        CHECK(copier.clone_prefix_d2d(bad_req_kv, rcpt) == b70::WideD2DStatus::InvalidRequest);
+
+        auto bad_req_rec = make_req_8k(0, 1);
+        bad_req_rec.target_rec_range.allocation_id = 0u;
+        CHECK(copier.clone_prefix_d2d(bad_req_rec, rcpt) == b70::WideD2DStatus::InvalidRequest);
+
+        b70::TargetMutationLease bad_lease;
+        auto bad_kv = make_range(0u, target_kv_addr(3), 0u, 160ull << 20);
+        CHECK(copier.acquire_target_mutation_lease(3, bad_kv, {}, bad_lease) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(!bad_lease.valid());
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+    }
+
+    // 2. Same physical backing (allocation_id, rank_id, context_id) exposed via DISTINCT logical
+    //    device_handle IDs (alias attack!) -> REFUSED before dispatch!
+    {
+        // Donor 0 KV has (donor_kv_alloc_id(0), rank=0, ctx=1, [0, 160 MiB)).
+        // Attacker supplies a brand new logical device_handle 0x9900000000ull pointing into the
+        // SAME physical allocation at offset 64 MiB (overlapping [0, 160 MiB))!
+        auto phys_alias_req = make_req_8k(0, 1);
+        phys_alias_req.target_kv_gpu_handle = 0x9900000000ull;
+        phys_alias_req.target_kv_range = make_range(
+            donor_kv_alloc_id(0), phys_alias_req.target_kv_gpu_handle, 64ull << 20, 160ull << 20);
+        CHECK(copier.clone_prefix_d2d(phys_alias_req, rcpt) == b70::WideD2DStatus::HandleAliased);
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+
+        // Publish donor 2 on distinct allocation. Attempt clone 0 -> 1 whose target aliases
+        // live third published donor slot 2 via SAME physical allocation + DISTINCT device_handle!
+        CHECK(copier.publish_donor_slot(make_donor_8k(2)) == b70::WideD2DStatus::Ok);
+        auto third_slot_alias = make_req_8k(0, 1);
+        third_slot_alias.target_kv_gpu_handle = 0x9a00000000ull;
+        third_slot_alias.target_kv_range = make_range(
+            donor_kv_alloc_id(2), third_slot_alias.target_kv_gpu_handle, 0u, 160ull << 20);
+        CHECK(copier.clone_prefix_d2d(third_slot_alias, rcpt) == b70::WideD2DStatus::HandleAliased);
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+
+        // Publish third slot 4 aliasing live donor 2 via same physical backing + distinct handle -> REFUSED!
+        auto pub_alias_donor2 = make_donor_8k(4);
+        pub_alias_donor2.kv_gpu_handle = 0x9b00000000ull;
+        pub_alias_donor2.kv_range = make_range(
+            donor_kv_alloc_id(2), pub_alias_donor2.kv_gpu_handle, 32ull << 20, 160ull << 20);
+        CHECK(copier.publish_donor_slot(pub_alias_donor2) == b70::WideD2DStatus::HandleAliased);
+    }
+
+    // 3. Non-overlapping slices of the SAME slab allocation AND distinct (rank_id / context_id)
+    //    with distinct handles are ALLOWED!
+    {
+        auto non_overlap_slab = make_req_8k(0, 5);
+        non_overlap_slab.target_kv_gpu_handle = 0x9c00000000ull;
+        // Same allocation_id as donor 0, but offset [256 MiB, 416 MiB) is disjoint from [0, 160 MiB)!
+        non_overlap_slab.target_kv_range = make_range(
+            donor_kv_alloc_id(0), non_overlap_slab.target_kv_gpu_handle, 256ull << 20, 160ull << 20);
+        CHECK(copier.clone_prefix_d2d(non_overlap_slab, rcpt) == b70::WideD2DStatus::Ok);
+
+        // Same allocation_id + same offset [0, 160 MiB), but DIFFERENT rank_id (rank 1 vs rank 0)!
+        auto other_rank = make_req_8k(0, 6);
+        other_rank.target_kv_gpu_handle = 0x9d00000000ull;
+        other_rank.target_kv_range = make_range(
+            donor_kv_alloc_id(0), other_rank.target_kv_gpu_handle, 0u, 160ull << 20,
+            /*rank_id=*/1u, /*context_id=*/kDefaultContextId);
+        CHECK(copier.clone_prefix_d2d(other_rank, rcpt) == b70::WideD2DStatus::Ok);
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 2);
+    }
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
+void test_paused_submit_cross_slot_overlap_and_third_slot_refusal() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 8;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(2)) == b70::WideD2DStatus::Ok);
+
+    // Pause first submit (donor0 -> slot1) mid-callback using std::promise / std::future!
+    std::promise<void> in_submit;
+    std::promise<void> release_submit;
+    auto release_fut = release_submit.get_future().share();
+    std::atomic<bool> hooked_first{false};
+    drv.on_submit_d2d_hook = [&]() {
+        if (!hooked_first.exchange(true, std::memory_order_acq_rel)) {
+            in_submit.set_value();
+            release_fut.wait();
+        }
+    };
+
+    b70::WideD2DCloneReceipt rcpt1{};
+    std::atomic<b70::WideD2DStatus> st1{b70::WideD2DStatus::Disabled};
+    std::thread t1([&]() {
+        st1.store(copier.clone_prefix_d2d(make_req_8k(0, 1), rcpt1), std::memory_order_release);
+    });
+
+    in_submit.get_future().wait();
+    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
+
+    // WHILE donor0 -> slot1 IS PAUSED MID-SUBMIT:
+    b70::WideD2DCloneReceipt rcpt_fail{};
+
+    // 1. Overlapping target donor2 -> slot3 (distinct logical slot ID 3 vs 1, overlapping physical
+    //    target allocation via distinct logical device_handle!) -> REFUSED before dispatch!
+    auto overlap_target_phys = make_req_8k(2, 3);
+    overlap_target_phys.target_kv_gpu_handle = 0x8800000000ull;
+    overlap_target_phys.target_kv_range = make_range(
+        target_kv_alloc_id(1), overlap_target_phys.target_kv_gpu_handle, 32ull << 20, 160ull << 20);
+    CHECK(copier.clone_prefix_d2d(overlap_target_phys, rcpt_fail) == b70::WideD2DStatus::HandleAliased);
+
+    // Overlapping target via same device_handle on slot 3 -> REFUSED before dispatch!
+    auto overlap_target_handle = make_req_8k(2, 3);
+    overlap_target_handle.target_kv_gpu_handle = target_kv_addr(1) + (16ull << 20);
+    overlap_target_handle.target_kv_range.device_handle = overlap_target_handle.target_kv_gpu_handle;
+    CHECK(copier.clone_prefix_d2d(overlap_target_handle, rcpt_fail) == b70::WideD2DStatus::HandleAliased);
+
+    // 2. Attempt publish/pin/mutation on a third slot (slot 4) aliasing active destination slot 1
+    //    -> ALL REFUSED before dispatch!
+    auto pub_third_alias = make_donor_8k(4);
+    pub_third_alias.kv_gpu_handle = 0x8900000000ull;
+    pub_third_alias.kv_range = make_range(
+        target_kv_alloc_id(1), pub_third_alias.kv_gpu_handle, 0u, 160ull << 20);
+    CHECK(copier.publish_donor_slot(pub_third_alias) == b70::WideD2DStatus::HandleAliased);
+
+    b70::DonorPinLease pin_alias;
+    CHECK(copier.pin_donor_prefix(overlap_target_phys, pin_alias) == b70::WideD2DStatus::HandleAliased);
+    CHECK(!pin_alias.valid());
+
+    b70::TargetMutationLease mut_alias;
+    CHECK(copier.acquire_target_mutation_lease(
+              4, make_range(target_kv_alloc_id(1), 0x8a00000000ull, 0u, 160ull << 20), {}, mut_alias) ==
+          b70::WideD2DStatus::HandleAliased);
+    CHECK(!mut_alias.valid());
+
+    CHECK(!copier.is_target_safe_for_host_fallback(
+        3, make_range(target_kv_alloc_id(1), 0x8800000000ull, 0u, 160ull << 20)));
+
+    // Confirm ZERO additional dispatches reached the backend!
+    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
+
+    // Unblock first submit and wait for completion!
+    release_submit.set_value();
+    t1.join();
+    drv.on_submit_d2d_hook = nullptr;
+    CHECK(st1.load(std::memory_order_acquire) == b70::WideD2DStatus::Ok);
+
+    // Now slot 1 is a live published donor, so writing to slot 3 overlapping slot 1's physical
+    // allocation is STILL refused until slot 1 is evicted!
+    CHECK(copier.clone_prefix_d2d(overlap_target_phys, rcpt_fail) == b70::WideD2DStatus::HandleAliased);
+    CHECK(copier.evict_or_cancel_slot(1) == b70::WideD2DStatus::Ok);
+    CHECK(copier.clone_prefix_d2d(overlap_target_phys, rcpt_fail) == b70::WideD2DStatus::Ok);
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
+void test_unpublished_target_mutation_lease_mutual_exclusion() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 8;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+    // Slot 3 is completely UNPUBLISHED (never registered as a donor).
+    const auto kv3 = make_range(target_kv_alloc_id(3), target_kv_addr(3), 0u, 160ull << 20);
+    const auto rec3 = make_range(target_rec_alloc_id(3), target_rec_addr(3), 0u, 65863680ull);
+
+    b70::TargetMutationLease lease;
+    CHECK(copier.acquire_target_mutation_lease(3, kv3, rec3, lease) == b70::WideD2DStatus::Ok);
+    CHECK(lease.valid());
+    CHECK(copier.validate_target_mutation_lease(lease) == b70::WideD2DStatus::Ok);
+    CHECK(copier.metrics().active_mutation_leases == 1u);
+    CHECK(copier.metrics().active_target_writes == 1u);
+    CHECK(!copier.is_target_safe_for_host_fallback(3));
+    CHECK(!copier.is_target_safe_for_host_fallback(4, make_range(target_kv_alloc_id(3), 0x8b00000000ull, 0u, 160ull << 20)));
+
+    b70::WideD2DCloneReceipt rcpt{};
+
+    // While TargetMutationLease is held on unpublished slot 3:
+    //   1. clone_prefix_d2d targeting slot 3 -> TargetBusy (0 dispatches)!
+    CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::TargetBusy);
+
+    //   2. clone_prefix_d2d targeting DIFFERENT slot 4 whose physical allocation overlaps slot 3
+    //      (via distinct logical device_handle!) -> HandleAliased (0 dispatches)!
+    auto req_overlap_slot4 = make_req_8k(0, 4);
+    req_overlap_slot4.target_kv_gpu_handle = 0x8c00000000ull;
+    req_overlap_slot4.target_kv_range = make_range(
+        target_kv_alloc_id(3), req_overlap_slot4.target_kv_gpu_handle, 16ull << 20, 160ull << 20);
+    CHECK(copier.clone_prefix_d2d(req_overlap_slot4, rcpt) == b70::WideD2DStatus::HandleAliased);
+
+    //   3. publish_donor_slot on slot 3 -> TargetBusy; on slot 4 with overlapping physical range -> HandleAliased!
+    auto pub_slot3 = make_donor_8k(3);
+    CHECK(copier.publish_donor_slot(pub_slot3) == b70::WideD2DStatus::TargetBusy);
+
+    auto pub_slot4_overlap = make_donor_8k(4);
+    pub_slot4_overlap.kv_gpu_handle = 0x8d00000000ull;
+    pub_slot4_overlap.kv_range = make_range(
+        target_kv_alloc_id(3), pub_slot4_overlap.kv_gpu_handle, 0u, 160ull << 20);
+    CHECK(copier.publish_donor_slot(pub_slot4_overlap) == b70::WideD2DStatus::HandleAliased);
+
+    //   4. Second TargetMutationLease on slot 3 -> TargetBusy; on slot 4 overlapping -> HandleAliased!
+    b70::TargetMutationLease lease2;
+    CHECK(copier.acquire_target_mutation_lease(3, kv3, rec3, lease2) == b70::WideD2DStatus::TargetBusy);
+    CHECK(copier.acquire_target_mutation_lease(
+              4, make_range(target_kv_alloc_id(3), 0x8e00000000ull, 0u, 160ull << 20), {}, lease2) ==
+          b70::WideD2DStatus::HandleAliased);
+
+    //   5. FailIfPinned shutdown refuses while TargetMutationLease is active!
+    CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::BusyActivePins);
+    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+
+    // Release lease -> all operations now succeed cleanly!
+    CHECK(copier.release_target_mutation_lease(lease) == b70::WideD2DStatus::Ok);
+    CHECK(!lease.valid());
+    CHECK(copier.metrics().active_mutation_leases == 0u);
+    CHECK(copier.metrics().active_target_writes == 0u);
+    CHECK(copier.is_target_safe_for_host_fallback(3));
+
+    CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::Ok);
+    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
+
+    // Also verify published slot marked mutating=true via begin_slot_mutation() is refused as a clone target!
+    CHECK(copier.publish_donor_slot(make_donor_8k(5)) == b70::WideD2DStatus::Ok);
+    CHECK(copier.begin_slot_mutation(5) == b70::WideD2DStatus::Ok);
+    CHECK(copier.clone_prefix_d2d(make_req_8k(0, 5), rcpt) == b70::WideD2DStatus::TargetBusy);
+    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
 } // namespace
 
 int main() {
@@ -858,6 +1166,9 @@ int main() {
     test_partial_bcs_fence_throwing_copy_and_aba_incarnation();
     test_mid_drain_visibility_and_lifecycle_serialization();
     test_target_as_donor_invalidation_and_restore();
+    test_allocator_identity_and_physical_alias_attacks();
+    test_paused_submit_cross_slot_overlap_and_third_slot_refusal();
+    test_unpublished_target_mutation_lease_mutual_exclusion();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

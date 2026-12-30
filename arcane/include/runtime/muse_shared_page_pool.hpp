@@ -316,6 +316,8 @@ struct PagePoolStats {
     uint32_t total_physical_pages = 0;
     uint32_t free_physical_pages = 0;
     uint32_t allocated_physical_pages = 0;
+    uint32_t retained_cow_pages = 0;
+    uint32_t detached_shutdown_pages = 0;
     uint32_t pinned_physical_pages = 0;
     uint32_t active_live_sessions = 0;
     uint32_t preempted_sessions = 0;
@@ -608,6 +610,37 @@ struct PoolCore {
         return n;
     }
 
+    uint32_t live_unattached_versions_locked() const noexcept {
+        return retained_cow_group_count + detached_shutdown_group_count;
+    }
+
+    // Admissible physical pages remaining under the hard global physical page & VRAM byte cap:
+    //   allocated_physical_pages + retained_cow_group_count + detached_shutdown_group_count <= total_physical_pages
+    //   AND live_global_kv_bytes <= total_physical_pages * page_bytes.
+    uint32_t admissible_free_pages_locked() const noexcept {
+        if (!enabled || stop || stats.total_physical_pages == 0 || page_bytes == 0) return 0u;
+        const uint64_t total_cap = stats.total_physical_pages;
+        const uint64_t used_versions =
+            uint64_t(stats.allocated_physical_pages) + uint64_t(live_unattached_versions_locked());
+        if (used_versions >= total_cap) return 0u;
+        const uint64_t by_pages = total_cap - used_versions;
+
+        uint64_t max_bytes = 0;
+        if (!checked_mul_u64(total_cap, page_bytes, max_bytes)) return 0u;
+        if (stats.live_global_kv_bytes >= max_bytes) return 0u;
+        const uint64_t by_bytes = (max_bytes - stats.live_global_kv_bytes) / page_bytes;
+
+        const uint64_t avail = std::min<uint64_t>(std::min<uint64_t>(by_pages, by_bytes), uint64_t(freelist.size()));
+        return static_cast<uint32_t>(avail);
+    }
+
+    void sync_budget_stats_locked() noexcept {
+        stats.retained_cow_pages = retained_cow_group_count;
+        stats.detached_shutdown_pages = detached_shutdown_group_count;
+        stats.retained_cow_bytes = retained_cow_bytes;
+        stats.free_physical_pages = admissible_free_pages_locked();
+    }
+
     void update_live_local_bytes_locked() noexcept {
         const uint64_t n = static_cast<uint64_t>(stats.active_live_sessions);
         stats.live_local_swa_logical_bytes = n * local_swa_logical_bytes;
@@ -647,11 +680,11 @@ struct PoolCore {
                         unlink_group_locked(retained_cow_head, grp.get());
                         if (retained_cow_group_count > 0) --retained_cow_group_count;
                         if (retained_cow_bytes >= grp->page_bytes) retained_cow_bytes -= grp->page_bytes;
-                        stats.retained_cow_bytes = retained_cow_bytes;
                         if (stats.live_global_kv_bytes >= grp->page_bytes) {
                             stats.live_global_kv_bytes -= grp->page_bytes;
                         }
                         grp->state = PinGroupState::Released;
+                        sync_budget_stats_locked();
                     } else if (grp->state == PinGroupState::ShutdownDetached) {
                         unlink_group_locked(detached_shutdown_head, grp.get());
                         if (detached_shutdown_group_count > 0) --detached_shutdown_group_count;
@@ -660,6 +693,7 @@ struct PoolCore {
                             stats.live_global_kv_bytes -= grp->page_bytes;
                         }
                         grp->state = PinGroupState::Released;
+                        sync_budget_stats_locked();
                     }
                 }
             }
@@ -782,11 +816,17 @@ public:
         return core_->config_gen;
     }
 
-    bool configure(const MuseSharedPagePoolConfig& cfg) {
-        shutdown();
-
-        // Preconstruct pages & payloads outside the lock so no shared_ptr or heavy alloc holds core_->mu.
+    bool configure(const MuseSharedPagePoolConfig& cfg,
+                   const std::function<void()>& prealloc_hook = {}) {
+        // Preconstruct pages & payloads outside ALL locks so heavy alloc never holds lifecycle_mu_ or core_->mu,
+        // and any swapped/unused shared_ptrs destroy strictly AFTER unlocking!
         const bool will_enable = cfg.enabled && cfg.max_physical_pages > 0;
+        const uint64_t new_page_bytes = global_page_bytes(cfg.precision);
+        uint64_t new_budget_bytes = 0;
+        if (will_enable && !detail::checked_mul_u64(uint64_t(cfg.max_physical_pages), new_page_bytes, new_budget_bytes)) {
+            return false;
+        }
+
         std::vector<detail::PhysicalPage> new_pages;
         std::vector<uint32_t> new_freelist;
         if (will_enable) {
@@ -810,15 +850,45 @@ public:
                 }
             }
         }
+        if (prealloc_hook) prealloc_hook();
 
-        // Declared BEFORE lock so any swapped old state drops strictly AFTER unlocking core_->mu!
+        // Declared BEFORE locks so swapped old state drops strictly AFTER unlocking lifecycle_mu_ & core_->mu!
         std::vector<detail::PhysicalPage> old_pages;
         std::vector<uint32_t> old_freelist;
         std::unordered_map<uint64_t, detail::SessionState> old_sessions;
         PageAllocFaultFn old_fault_fn;
 
         {
+            // Strict lock order: lifecycle_mu_ -> core_->mu (never inverted; lease release only locks core_->mu).
+            std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
             std::lock_guard<std::mutex> lk(core_->mu);
+
+            if (will_enable) {
+                // Account ALL still-live physical versions (already retained/detached PLUS any currently attached
+                // pin groups that this reconfigure would displace into ShutdownDetached) BEFORE committing!
+                uint64_t displaced_groups = 0;
+                uint64_t displaced_bytes = 0;
+                for (const auto& p : core_->pages) {
+                    if (p.pin_group != nullptr) {
+                        ++displaced_groups;
+                        displaced_bytes += p.pin_group->page_bytes;
+                    }
+                }
+                const uint64_t total_carried_versions =
+                    uint64_t(core_->live_unattached_versions_locked()) + displaced_groups;
+                uint64_t total_carried_bytes = 0;
+                if (!detail::checked_add_u64(core_->retained_cow_bytes + core_->detached_shutdown_bytes,
+                                             displaced_bytes, total_carried_bytes) ||
+                    total_carried_versions > uint64_t(cfg.max_physical_pages) ||
+                    total_carried_bytes > new_budget_bytes) {
+                    // Fail closed without mutating or stranding any live pool state!
+                    return false;
+                }
+            }
+
+            // Atomically detach any currently-attached pin groups & clear displaced state (0-alloc noexcept!).
+            detach_and_clear_pages_locked(old_pages, old_freelist, old_sessions, old_fault_fn);
+
             const uint64_t retained_bytes = core_->retained_cow_bytes;
             const uint64_t detached_bytes = core_->detached_shutdown_bytes;
             const uint64_t carried_bytes = retained_bytes + detached_bytes;
@@ -831,16 +901,9 @@ public:
             core_->stats.peak_retained_cow_bytes = retained_bytes;
             core_->stats.active_pin_leases = carried_leases;
 
-            old_sessions.swap(core_->sessions);
-            old_pages.swap(core_->pages);
-            old_freelist.swap(core_->freelist);
-            old_fault_fn.swap(core_->alloc_fault_fn);
-
             core_->next_session_id = 0;
-            ++core_->config_gen;
-
             core_->config = cfg;
-            core_->page_bytes = global_page_bytes(cfg.precision);
+            core_->page_bytes = new_page_bytes;
             core_->local_swa_logical_bytes = cfg.local_swa_logical_bytes_per_slot;
             core_->local_swa_physical_bytes = cfg.local_swa_bytes_per_slot;
             core_->local_df2_logits_bytes = cfg.local_df2_logits_bytes_per_slot;
@@ -849,74 +912,38 @@ public:
             core_->stop = !will_enable;
             core_->cancel_all.store(false, std::memory_order_release);
 
-            if (!will_enable) return false;
+            if (!will_enable) {
+                core_->sync_budget_stats_locked();
+                return false;
+            }
 
             core_->pages.swap(new_pages);
             core_->freelist.swap(new_freelist);
             core_->stats.total_physical_pages = cfg.max_physical_pages;
-            core_->stats.free_physical_pages = cfg.max_physical_pages;
             core_->stats.page_bytes = core_->page_bytes;
+            core_->sync_budget_stats_locked();
         }
+        core_->drain_cv.notify_all();
         return true;
     }
 
     // Tears down pool safely: strictly 0-alloc noexcept!
+    // - Serializes with configure() via lifecycle_mu_ (strict order lifecycle_mu_ -> core_->mu);
     // - Poisons & frees all unleased pages;
     // - Any page still held by an outstanding PagePinLease is transitioned via 0-alloc intrusive
     //   list splice to ShutdownDetached (bytes stay accounted until consumer drops lease);
     // - NEVER destroys any shared_ptr while holding core_->mu (zero re-entrant deadlock!).
     void shutdown() noexcept {
-        // Declared BEFORE lock_guard so all shared_ptrs & containers destroy strictly AFTER unlock!
+        // Declared BEFORE locks so all shared_ptrs & containers destroy strictly AFTER unlock!
         std::vector<detail::PhysicalPage> old_pages;
         std::vector<uint32_t> old_freelist;
         std::unordered_map<uint64_t, detail::SessionState> old_sessions;
         PageAllocFaultFn old_fault_fn;
 
         {
+            std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
             std::lock_guard<std::mutex> lk(core_->mu);
-            core_->stop = true;
-            core_->enabled = false;
-            ++core_->config_gen;
-            core_->cancel_all.store(true, std::memory_order_release);
-
-            for (auto& p : core_->pages) {
-                if (p.pin_group != nullptr) {
-                    // 0-alloc intrusive transition: Attached -> ShutdownDetached!
-                    detail::PagePinGroup* grp = p.pin_group.get();
-                    grp->state = detail::PinGroupState::ShutdownDetached;
-                    detail::link_group_locked(core_->detached_shutdown_head, grp);
-                    ++core_->detached_shutdown_group_count;
-                    core_->detached_shutdown_bytes += grp->page_bytes;
-                } else if (p.allocated && p.payload != nullptr) {
-                    // Guaranteed uniquely owned when pin_group == nullptr under core_->mu.
-                    p.payload->row_tokens.fill(kPoisonMarker);
-                }
-                p.allocated = false;
-                p.poisoned = true;
-                p.alloc_incarnation = 0;
-                p.committed_rows = 0;
-                p.refcount = 0;
-                p.pin_leases = 0;
-            }
-
-            old_pages.swap(core_->pages);
-            old_freelist.swap(core_->freelist);
-            old_sessions.swap(core_->sessions);
-            old_fault_fn.swap(core_->alloc_fault_fn);
-
-            core_->stats.allocated_physical_pages = 0;
-            core_->stats.free_physical_pages = 0;
-            core_->stats.active_live_sessions = 0;
-            core_->stats.preempted_sessions = 0;
-            core_->stats.live_local_swa_logical_bytes = 0;
-            core_->stats.live_local_swa_physical_bytes = 0;
-            core_->stats.live_local_df2_logits_bytes = 0;
-            core_->stats.live_local_slot_bytes = 0;
-            core_->stats.ram_spill_global_kv_bytes = 0;
-            core_->stats.ram_spill_local_swa_df2_bytes = 0;
-            core_->stats.ram_spill_bytes = 0;
-            core_->stats.retained_cow_bytes = core_->retained_cow_bytes;
-            core_->stats.live_global_kv_bytes = core_->detached_shutdown_bytes + core_->retained_cow_bytes;
+            detach_and_clear_pages_locked(old_pages, old_freelist, old_sessions, old_fault_fn);
         }
         core_->drain_cv.notify_all();
     }
@@ -1066,8 +1093,12 @@ public:
         const bool tail_in_place_leased =
             has_old_tail && !need_cow_tail && (core_->pages[old_tail_addr.page_id].pin_leases > 0);
         const size_t pages_to_alloc = (new_pages - old_pages) + (need_cow_tail ? 1u : 0u);
+        // Include in-place leased-tail COW snapshot in the hard physical page/VRAM budget check
+        // BEFORE allocating ANY staging buffer or new page!
+        const size_t extra_phys_versions = pages_to_alloc + (tail_in_place_leased ? 1u : 0u);
 
-        if (pages_to_alloc > core_->freelist.size()) {
+        if (extra_phys_versions > core_->admissible_free_pages_locked() ||
+            pages_to_alloc > core_->freelist.size()) {
             ++core_->stats.out_of_pages_refusals;
             return PagePoolStatus::OutOfPages;
         }
@@ -1252,6 +1283,11 @@ public:
             auto& tail_addr = st.page_table[keep_pages - 1u];
             auto& tail_p = core_->pages[tail_addr.page_id];
             if (tail_p.refcount == 1 && new_tail_rows < tail_p.committed_rows && tail_p.pin_leases > 0) {
+                // Enforce global physical page/VRAM budget BEFORE allocating rollback COW staging buffer!
+                if (core_->admissible_free_pages_locked() < 1u) {
+                    ++core_->stats.out_of_pages_refusals;
+                    return PagePoolStatus::OutOfPages;
+                }
                 if (core_->alloc_fault_fn) core_->alloc_fault_fn("rollback_tail_cow_alloc");
                 staged_shrunk_payload = std::make_shared<detail::PagePayload>();
                 for (uint32_t r = 0; r < new_tail_rows; ++r) {
@@ -1516,7 +1552,7 @@ public:
         }
 
         const size_t need_pages = (st.total_rows + kPageRows - 1u) / kPageRows;
-        if (need_pages > core_->freelist.size()) {
+        if (need_pages > core_->admissible_free_pages_locked() || need_pages > core_->freelist.size()) {
             ++core_->stats.out_of_pages_refusals;
             return PagePoolStatus::OutOfPages;
         }
@@ -1644,6 +1680,9 @@ public:
     PagePoolStats stats() const noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
         PagePoolStats s = core_->stats;
+        s.retained_cow_pages = core_->retained_cow_group_count;
+        s.detached_shutdown_pages = core_->detached_shutdown_group_count;
+        s.free_physical_pages = core_->admissible_free_pages_locked();
         uint32_t pinned = core_->detached_shutdown_group_count + core_->retained_cow_group_count;
         for (const auto& p : core_->pages) {
             if (p.allocated && p.pin_leases > 0) ++pinned;
@@ -1653,6 +1692,56 @@ public:
     }
 
 private:
+    void detach_and_clear_pages_locked(
+        std::vector<detail::PhysicalPage>& old_pages,
+        std::vector<uint32_t>& old_freelist,
+        std::unordered_map<uint64_t, detail::SessionState>& old_sessions,
+        PageAllocFaultFn& old_fault_fn) noexcept {
+        core_->stop = true;
+        core_->enabled = false;
+        ++core_->config_gen;
+        core_->cancel_all.store(true, std::memory_order_release);
+
+        for (auto& p : core_->pages) {
+            if (p.pin_group != nullptr) {
+                // 0-alloc intrusive transition: Attached -> ShutdownDetached!
+                detail::PagePinGroup* grp = p.pin_group.get();
+                grp->state = detail::PinGroupState::ShutdownDetached;
+                detail::link_group_locked(core_->detached_shutdown_head, grp);
+                ++core_->detached_shutdown_group_count;
+                core_->detached_shutdown_bytes += grp->page_bytes;
+            } else if (p.allocated && p.payload != nullptr) {
+                // Guaranteed uniquely owned when pin_group == nullptr under core_->mu.
+                p.payload->row_tokens.fill(kPoisonMarker);
+            }
+            p.allocated = false;
+            p.poisoned = true;
+            p.alloc_incarnation = 0;
+            p.committed_rows = 0;
+            p.refcount = 0;
+            p.pin_leases = 0;
+        }
+
+        old_pages.swap(core_->pages);
+        old_freelist.swap(core_->freelist);
+        old_sessions.swap(core_->sessions);
+        old_fault_fn.swap(core_->alloc_fault_fn);
+
+        core_->stats.total_physical_pages = 0;
+        core_->stats.allocated_physical_pages = 0;
+        core_->stats.active_live_sessions = 0;
+        core_->stats.preempted_sessions = 0;
+        core_->stats.live_local_swa_logical_bytes = 0;
+        core_->stats.live_local_swa_physical_bytes = 0;
+        core_->stats.live_local_df2_logits_bytes = 0;
+        core_->stats.live_local_slot_bytes = 0;
+        core_->stats.ram_spill_global_kv_bytes = 0;
+        core_->stats.ram_spill_local_swa_df2_bytes = 0;
+        core_->stats.ram_spill_bytes = 0;
+        core_->stats.live_global_kv_bytes = core_->detached_shutdown_bytes + core_->retained_cow_bytes;
+        core_->stats.active_pin_leases = core_->count_unattached_leases_locked();
+        core_->sync_budget_stats_locked();
+    }
     bool owns_session_locked(const MuseSessionHandle& h) const noexcept {
         return h.valid() &&
                h.pool_ == this &&
@@ -1709,6 +1798,7 @@ private:
             std::max(core_->stats.peak_live_global_kv_bytes, core_->stats.live_global_kv_bytes);
         deferred_group_drop = std::move(p.pin_group);
         p.pin_leases = 0;
+        core_->sync_budget_stats_locked();
     }
 
     uint32_t alloc_page_locked(std::shared_ptr<detail::PagePayload> payload,
@@ -1725,12 +1815,12 @@ private:
         p.committed_rows = initial_committed_rows;
         p.payload = std::move(payload);
 
-        --core_->stats.free_physical_pages;
         ++core_->stats.allocated_physical_pages;
         ++core_->stats.total_page_allocs;
         core_->stats.live_global_kv_bytes += core_->page_bytes;
         core_->stats.peak_live_global_kv_bytes =
             std::max(core_->stats.peak_live_global_kv_bytes, core_->stats.live_global_kv_bytes);
+        core_->sync_budget_stats_locked();
         return pid;
     }
 
@@ -1751,12 +1841,12 @@ private:
         core_->freelist.push_back(pid);
 
         if (core_->stats.allocated_physical_pages > 0) --core_->stats.allocated_physical_pages;
-        ++core_->stats.free_physical_pages;
         ++core_->stats.total_page_frees;
         ++core_->stats.total_page_poisons;
         if (core_->stats.live_global_kv_bytes >= core_->page_bytes) {
             core_->stats.live_global_kv_bytes -= core_->page_bytes;
         }
+        core_->sync_budget_stats_locked();
     }
 
     void release_page_ref_locked(uint32_t pid) noexcept {
@@ -1810,6 +1900,7 @@ private:
         return {PagePoolStatus::Ok, PagePinLease(std::move(deferred_body))};
     }
 
+    std::mutex lifecycle_mu_; // Serializes configure() & shutdown() (strict order: lifecycle_mu_ -> core_->mu)
     std::shared_ptr<detail::PoolCore> core_;
 };
 

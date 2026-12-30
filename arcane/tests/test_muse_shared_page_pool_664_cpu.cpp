@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -669,6 +670,405 @@ void test_failed_leased_tail_extension_and_cow_accounting() {
     }
 }
 
+// Wave CI Fixture 1 & 2:
+// (1) max_physical_pages == 1 repeated append + pin COW cap (leased-tail COW + rollback COW refuse cleanly
+//     with OutOfPages once physical budget is full, never spawning unbounded retained physical versions, and
+//     recover cleanly once leases drop!).
+// (2) Reconfigure with retained/detached leases budget enforcement (rejects over-budget reconfigures by page
+//     count OR cross-precision byte budget, reduces admissible free pages by exact retained count on valid
+//     reconfigure, and credits capacity back cleanly as retained leases drop!).
+void test_physical_budget_cow_cap_and_reconfigure_retained_leases() {
+    const uint64_t q8_page = global_page_bytes(GlobalKvPrecision::Q8_0);
+
+    // 1a. max_physical_pages == 1: repeated append + pin MUST refuse COW once 1-page budget is occupied!
+    {
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 1;
+        cfg.precision = GlobalKvPrecision::Q8_0;
+
+        MuseSharedPagePool pool(cfg);
+        auto s = pool.create_session().handle;
+        CHECK(pool.append_rows(s, make_seq_tokens(501, 0, 10)) == PagePoolStatus::Ok);
+        CHECK(pool.stats().allocated_physical_pages == 1u);
+        CHECK(pool.stats().free_physical_pages == 0u);
+        CHECK(pool.stats().live_global_kv_bytes == q8_page);
+
+        auto lease1 = pool.pin_logical_page(s, 0);
+        CHECK(lease1.status == PagePoolStatus::Ok && lease1.lease.committed_rows() == 10u);
+
+        // Repeatedly attempt leased-tail COW append while 1/1 physical page is occupied -> MUST refuse OutOfPages!
+        for (int i = 0; i < 16; ++i) {
+            CHECK(pool.append_rows(s, make_seq_tokens(502, 10 + size_t(i), 1)) == PagePoolStatus::OutOfPages);
+        }
+        auto st = pool.stats();
+        CHECK(st.out_of_pages_refusals == 16u);
+        CHECK(st.allocated_physical_pages == 1u);
+        CHECK(st.retained_cow_pages == 0u);
+        CHECK(st.retained_cow_bytes == 0u);
+        CHECK(st.live_global_kv_bytes == q8_page);
+        CHECK(st.free_physical_pages == 0u);
+
+        // Rollback COW on pinned tail MUST also refuse OutOfPages under max_physical_pages == 1!
+        CHECK(pool.rollback_rows(s, 5) == PagePoolStatus::OutOfPages);
+        CHECK(pool.stats().retained_cow_pages == 0u);
+        CHECK(pool.stats().live_global_kv_bytes == q8_page);
+        SessionSnapshot sn{};
+        CHECK(pool.session_snapshot(s, sn) == PagePoolStatus::Ok && sn.total_rows == 10u);
+        CHECK(lease1.lease.row_token(9u) == ((501ull << 32) | 9ull));
+
+        // Release lease -> pool recovers cleanly for both append and rollback!
+        lease1.lease.reset();
+        CHECK(pool.append_rows(s, make_seq_tokens(503, 10, 5)) == PagePoolStatus::Ok);
+        CHECK(pool.session_snapshot(s, sn) == PagePoolStatus::Ok && sn.total_rows == 15u);
+        CHECK(pool.rollback_rows(s, 12) == PagePoolStatus::Ok);
+        CHECK(pool.session_snapshot(s, sn) == PagePoolStatus::Ok && sn.total_rows == 12u);
+
+        CHECK(pool.free_session(s) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        CHECK(pool.stats().free_physical_pages == 1u);
+        pool.shutdown();
+    }
+
+    // 1b. max_physical_pages == 2: admits 1 live + 1 retained COW version, refuses a 3rd version (append OR rollback),
+    //     and credits capacity back immediately when the retained COW lease drops!
+    {
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 2;
+        cfg.precision = GlobalKvPrecision::Q8_0;
+
+        MuseSharedPagePool pool(cfg);
+        auto s = pool.create_session().handle;
+        CHECK(pool.append_rows(s, make_seq_tokens(510, 0, 10)) == PagePoolStatus::Ok);
+
+        auto l1 = pool.pin_logical_page(s, 0);
+        CHECK(l1.status == PagePoolStatus::Ok);
+        // 1st leased-tail COW fits (1 live + 1 retained COW = 2 <= 2)!
+        CHECK(pool.append_rows(s, make_seq_tokens(511, 10, 5)) == PagePoolStatus::Ok);
+        auto st = pool.stats();
+        CHECK(st.allocated_physical_pages == 1u);
+        CHECK(st.retained_cow_pages == 1u);
+        CHECK(st.free_physical_pages == 0u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+
+        // Pin new 15-row version; now BOTH append-COW AND rollback-COW MUST refuse OutOfPages (would need 3rd version)!
+        auto l2 = pool.pin_logical_page(s, 0);
+        CHECK(l2.status == PagePoolStatus::Ok && l2.lease.committed_rows() == 15u);
+        CHECK(pool.append_rows(s, make_seq_tokens(512, 15, 5)) == PagePoolStatus::OutOfPages);
+        CHECK(pool.rollback_rows(s, 12) == PagePoolStatus::OutOfPages);
+        CHECK(pool.stats().retained_cow_pages == 1u);
+        CHECK(pool.stats().live_global_kv_bytes == 2u * q8_page);
+
+        // Drop l1 (RetainedCow) -> capacity credits back (free == 1)!
+        l1.lease.reset();
+        st = pool.stats();
+        CHECK(st.retained_cow_pages == 0u);
+        CHECK(st.retained_cow_bytes == 0u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == q8_page);
+
+        // Now rollback-COW with l2 still held succeeds cleanly (1 live + 1 retained COW = 2)!
+        CHECK(pool.rollback_rows(s, 12) == PagePoolStatus::Ok);
+        st = pool.stats();
+        CHECK(st.allocated_physical_pages == 1u);
+        CHECK(st.retained_cow_pages == 1u);
+        CHECK(st.free_physical_pages == 0u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+        CHECK(l2.lease.committed_rows() == 15u && l2.lease.row_token(14u) == ((511ull << 32) | 14ull));
+        uint64_t tok = 0;
+        CHECK(pool.read_row_token(s, 11u, tok) == PagePoolStatus::Ok && tok == ((511ull << 32) | 11ull));
+        CHECK(pool.read_row_token(s, 12u, tok) == PagePoolStatus::InvalidInput);
+
+        l2.lease.reset();
+        CHECK(pool.stats().retained_cow_pages == 0u);
+        CHECK(pool.stats().free_physical_pages == 1u);
+        CHECK(pool.stats().live_global_kv_bytes == q8_page);
+        CHECK(pool.free_session(s) == PagePoolStatus::Ok);
+        CHECK(pool.stats().free_physical_pages == 2u);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+
+    // 2. Reconfigure with retained/detached leases budget enforcement!
+    {
+        MuseSharedPagePoolConfig cfg4{};
+        cfg4.enabled = true;
+        cfg4.max_physical_pages = 4;
+        cfg4.precision = GlobalKvPrecision::Q8_0;
+
+        MuseSharedPagePool pool(cfg4);
+        auto s1 = pool.create_session().handle;
+        CHECK(pool.append_rows(s1, make_seq_tokens(600, 0, 128)) == PagePoolStatus::Ok); // 2 pages
+        auto d0 = pool.pin_logical_page(s1, 0);
+        auto d1 = pool.pin_logical_page(s1, 1);
+        CHECK(d0.status == PagePoolStatus::Ok && d1.status == PagePoolStatus::Ok);
+
+        // Live-pool shrink reconfigure below active pinned pages (1 < 2) fails closed WITHOUT tearing down pool!
+        MuseSharedPagePoolConfig cfg1 = cfg4;
+        cfg1.max_physical_pages = 1;
+        CHECK(!pool.configure(cfg1));
+        CHECK(pool.enabled());
+        uint64_t tok = 0;
+        CHECK(pool.read_row_token(s1, 127u, tok) == PagePoolStatus::Ok && tok == ((600ull << 32) | 127ull));
+
+        // Shutdown detaches both leases -> detached_shutdown_pages == 2, live_global_kv_bytes == 2 * q8_page!
+        pool.shutdown();
+        CHECK(pool.stats().detached_shutdown_pages == 2u);
+        CHECK(pool.stats().live_global_kv_bytes == 2u * q8_page);
+        CHECK(pool.stats().active_pin_leases == 2u);
+
+        // Reconfigure with max_physical_pages = 1 (< 2 retained) MUST fail closed!
+        CHECK(!pool.configure(cfg1));
+        CHECK(!pool.enabled());
+        CHECK(pool.stats().detached_shutdown_pages == 2u);
+        CHECK(pool.stats().live_global_kv_bytes == 2u * q8_page);
+
+        // Cross-precision byte budget check: 2 * Q8_0 (905,216 B) > 3 * Fp4 (718,848 B) -> MUST fail closed!
+        MuseSharedPagePoolConfig cfg_fp4_3{};
+        cfg_fp4_3.enabled = true;
+        cfg_fp4_3.max_physical_pages = 3;
+        cfg_fp4_3.precision = GlobalKvPrecision::Fp4;
+        CHECK(!pool.configure(cfg_fp4_3));
+        CHECK(!pool.enabled());
+
+        // Reconfigure with max_physical_pages = 3 (Q8_0) SUCCEEDS and charges 2 detached pages -> only 1 free!
+        MuseSharedPagePoolConfig cfg3 = cfg4;
+        cfg3.max_physical_pages = 3;
+        CHECK(pool.configure(cfg3));
+        auto st = pool.stats();
+        CHECK(st.total_physical_pages == 3u);
+        CHECK(st.detached_shutdown_pages == 2u);
+        CHECK(st.allocated_physical_pages == 0u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+        CHECK(st.active_pin_leases == 2u);
+
+        auto s2 = pool.create_session().handle;
+        // 2-page append exceeds admissible free (1) -> OutOfPages!
+        CHECK(pool.append_rows(s2, make_seq_tokens(601, 0, 128)) == PagePoolStatus::OutOfPages);
+        // 1-page append fits -> allocated=1, detached=2, free=0, live_bytes=3*q8_page!
+        CHECK(pool.append_rows(s2, make_seq_tokens(601, 0, 64)) == PagePoolStatus::Ok);
+        st = pool.stats();
+        CHECK(st.allocated_physical_pages == 1u);
+        CHECK(st.detached_shutdown_pages == 2u);
+        CHECK(st.free_physical_pages == 0u);
+        CHECK(st.live_global_kv_bytes == 3u * q8_page);
+        CHECK(pool.append_rows(s2, make_seq_tokens(601, 64, 1)) == PagePoolStatus::OutOfPages);
+
+        // Drop d0 -> credits 1 page back cleanly!
+        d0.lease.reset();
+        st = pool.stats();
+        CHECK(st.detached_shutdown_pages == 1u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+        CHECK(st.active_pin_leases == 1u);
+
+        // Now page 2 fits!
+        CHECK(pool.append_rows(s2, make_seq_tokens(601, 64, 64)) == PagePoolStatus::Ok);
+        CHECK(pool.stats().free_physical_pages == 0u);
+
+        // Drop d1 -> credits 2nd detached page back cleanly!
+        d1.lease.reset();
+        st = pool.stats();
+        CHECK(st.detached_shutdown_pages == 0u);
+        CHECK(st.allocated_physical_pages == 2u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+        CHECK(st.active_pin_leases == 0u);
+
+        CHECK(pool.free_session(s2) == PagePoolStatus::Ok);
+        CHECK(pool.stats().free_physical_pages == 3u);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+}
+
+// Wave CI Fixture 3: Concurrent configure() A/B barrier fixture + multi-thread lifecycle stress!
+// Thread A pauses during configure() preallocation outside locks while Thread B configures the pool & pins
+// a live lease; Thread A then resumes and atomically detaches & charges Thread B's live lease (0 stranded
+// groups, 0 leaks, 0 deadlocks, 0 TSan races!).
+void test_concurrent_configure_ab_barrier() {
+    const uint64_t q8_page = global_page_bytes(GlobalKvPrecision::Q8_0);
+
+    // 1. Accepted A/B barrier: Thread A (max_physical_pages = 4) resumes after Thread B pins 1 live lease ->
+    //    Thread B's lease is atomically detached & charged against Thread A's budget until release!
+    {
+        MuseSharedPagePool pool;
+        MuseSharedPagePoolConfig cfg_a{};
+        cfg_a.enabled = true;
+        cfg_a.max_physical_pages = 4;
+        cfg_a.precision = GlobalKvPrecision::Q8_0;
+
+        MuseSharedPagePoolConfig cfg_b = cfg_a;
+        cfg_b.max_physical_pages = 4;
+        cfg_b.shuffle_freelist = true;
+
+        std::promise<void> a_in_prealloc;
+        std::promise<void> resume_a;
+        auto a_in_prealloc_fut = a_in_prealloc.get_future();
+        auto resume_a_fut = resume_a.get_future();
+
+        std::atomic<bool> a_ok{false};
+        std::thread thread_a([&] {
+            const bool ok = pool.configure(cfg_a, [&] {
+                a_in_prealloc.set_value();
+                resume_a_fut.wait();
+            });
+            a_ok.store(ok, std::memory_order_release);
+        });
+
+        // Wait until Thread A is paused inside preallocation outside locks!
+        a_in_prealloc_fut.wait();
+
+        // Thread B configures the pool, populates 1 page, and pins a live lease!
+        CHECK(pool.configure(cfg_b));
+        auto sb = pool.create_session().handle;
+        CHECK(pool.append_rows(sb, make_seq_tokens(700, 0, 64)) == PagePoolStatus::Ok);
+        auto lease_b = pool.pin_logical_page(sb, 0);
+        CHECK(lease_b.status == PagePoolStatus::Ok && lease_b.lease.valid());
+        CHECK(pool.stats().active_pin_leases == 1u);
+        CHECK(pool.stats().live_global_kv_bytes == q8_page);
+
+        // Resume Thread A and wait for it to finish configure(cfg_a)!
+        resume_a.set_value();
+        thread_a.join();
+        CHECK(a_ok.load(std::memory_order_acquire));
+
+        // Thread B's lease MUST NOT be stranded: still valid, readable, and charged in pool stats!
+        CHECK(lease_b.lease.valid());
+        CHECK(lease_b.lease.row_token(63u) == ((700ull << 32) | 63ull));
+        auto st = pool.stats();
+        CHECK(st.total_physical_pages == 4u);
+        CHECK(st.allocated_physical_pages == 0u);
+        CHECK(st.detached_shutdown_pages == 1u);
+        CHECK(st.pinned_physical_pages == 1u);
+        CHECK(st.active_pin_leases == 1u);
+        CHECK(st.live_global_kv_bytes == q8_page);
+        CHECK(st.free_physical_pages == 3u); // 4 - 1 displaced live B lease!
+
+        // New pool under A can allocate 3 pages, 4th refuses OutOfPages until B's lease drops!
+        auto sa = pool.create_session().handle;
+        CHECK(pool.append_rows(sa, make_seq_tokens(701, 0, 192)) == PagePoolStatus::Ok); // 3 pages
+        CHECK(pool.stats().free_physical_pages == 0u);
+        CHECK(pool.append_rows(sa, make_seq_tokens(701, 192, 64)) == PagePoolStatus::OutOfPages);
+
+        // Release B's lease -> credits 1 page back cleanly with 0 stranded groups!
+        lease_b.lease.reset();
+        st = pool.stats();
+        CHECK(st.active_pin_leases == 0u);
+        CHECK(st.pinned_physical_pages == 0u);
+        CHECK(st.detached_shutdown_pages == 0u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == 3u * q8_page);
+
+        CHECK(pool.append_rows(sa, make_seq_tokens(701, 192, 64)) == PagePoolStatus::Ok); // 4th page now fits!
+        CHECK(pool.free_session(sa) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        CHECK(pool.stats().free_physical_pages == 4u);
+        pool.shutdown();
+    }
+
+    // 2. Over-budget A/B barrier: Thread A wants max_physical_pages=1 while Thread B pinned 2 live pages ->
+    //    Thread A's configure() MUST reject fail-closed without stranding or tearing down B's 2 live leases!
+    {
+        MuseSharedPagePool pool;
+        MuseSharedPagePoolConfig cfg_a{};
+        cfg_a.enabled = true;
+        cfg_a.max_physical_pages = 1;
+        cfg_a.precision = GlobalKvPrecision::Q8_0;
+
+        MuseSharedPagePoolConfig cfg_b = cfg_a;
+        cfg_b.max_physical_pages = 4;
+
+        std::promise<void> a_in_prealloc;
+        std::promise<void> resume_a;
+        auto a_in_prealloc_fut = a_in_prealloc.get_future();
+        auto resume_a_fut = resume_a.get_future();
+
+        std::atomic<bool> a_ok{true};
+        std::thread thread_a([&] {
+            const bool ok = pool.configure(cfg_a, [&] {
+                a_in_prealloc.set_value();
+                resume_a_fut.wait();
+            });
+            a_ok.store(ok, std::memory_order_release);
+        });
+
+        a_in_prealloc_fut.wait();
+        CHECK(pool.configure(cfg_b));
+        auto sb = pool.create_session().handle;
+        CHECK(pool.append_rows(sb, make_seq_tokens(710, 0, 128)) == PagePoolStatus::Ok); // 2 pages
+        auto lb0 = pool.pin_logical_page(sb, 0);
+        auto lb1 = pool.pin_logical_page(sb, 1);
+        CHECK(lb0.status == PagePoolStatus::Ok && lb1.status == PagePoolStatus::Ok);
+
+        resume_a.set_value();
+        thread_a.join();
+        CHECK(!a_ok.load(std::memory_order_acquire)); // Rejected fail-closed!
+
+        // B's pool & 2 live leases remain intact and accounted!
+        auto st = pool.stats();
+        CHECK(pool.enabled());
+        CHECK(st.allocated_physical_pages == 2u);
+        CHECK(st.active_pin_leases == 2u);
+        CHECK(st.pinned_physical_pages == 2u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+
+        lb0.lease.reset();
+        lb1.lease.reset();
+        CHECK(pool.free_session(sb) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+
+    // 3. Multi-thread concurrent configure() + shutdown() + pin/release TSan stress (0 deadlocks, 0 stranded groups)!
+    {
+        MuseSharedPagePool pool;
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 32;
+        cfg.precision = GlobalKvPrecision::Fp4;
+        CHECK(pool.configure(cfg));
+
+        std::atomic<bool> stop_workers{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 2; ++t) {
+            workers.emplace_back([&, t] {
+                for (int i = 0; i < 60 && !stop_workers.load(std::memory_order_acquire); ++i) {
+                    auto sr = pool.create_session();
+                    if (sr.status != PagePoolStatus::Ok) continue;
+                    if (pool.append_rows(sr.handle, make_seq_tokens(uint64_t(800 + t), 0, 64)) == PagePoolStatus::Ok) {
+                        auto pin = pool.pin_logical_page(sr.handle, 0);
+                        if (pin.status == PagePoolStatus::Ok) {
+                            CHECK(pin.lease.committed_rows() == 64u);
+                        }
+                    }
+                    (void)pool.free_session(sr.handle);
+                }
+            });
+        }
+        std::thread reconfigurer([&] {
+            for (int i = 0; i < 40; ++i) {
+                if ((i & 3) == 3) pool.shutdown();
+                else (void)pool.configure(cfg);
+            }
+        });
+
+        reconfigurer.join();
+        stop_workers.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+
+        pool.shutdown();
+        const auto st = pool.stats();
+        CHECK(st.active_pin_leases == 0u);
+        CHECK(st.pinned_physical_pages == 0u);
+        CHECK(st.detached_shutdown_pages == 0u);
+        CHECK(st.retained_cow_pages == 0u);
+        CHECK(st.live_global_kv_bytes == 0u);
+    }
+}
+
 // Foreign-handle rejection, retained PagePinLease across release/eviction/shutdown/dtor,
 // tracking allocation failure injection (zero deadlock!), concurrent last-release + shutdown() under TSan,
 // injected copy/cancel/alloc failure atomic rollback, and multi-thread TSan stress!
@@ -981,6 +1381,8 @@ int main() {
     test_uneven_1x962k_7x20k_and_8x125k_preemption_resume();
     test_boundaries_cow_fork_poison_and_stale_address_aba();
     test_failed_leased_tail_extension_and_cow_accounting();
+    test_physical_budget_cow_cap_and_reconfigure_retained_leases();
+    test_concurrent_configure_ab_barrier();
     test_foreign_handle_pin_leases_fault_rollback_and_tsan();
 
     const int checks = g_checks.load(std::memory_order_relaxed);

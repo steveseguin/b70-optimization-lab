@@ -6,7 +6,8 @@
 //
 // Invariants enforced by construction:
 //   1. Strictly opt-in (default OFF) and strictly REQUEST-LOCAL: each request owns its own
-//      MuseCopySpecSession; there is NO global/static cross-request corpus and NO disk storage.
+//      non-copyable MuseCopySpecSession carrying a process-wide atomic monotonic non-zero
+//      session_instance_id; there is NO global/static cross-request corpus and NO disk storage.
 //   2. Bounded exact-ID suffix lookup & copy-first candidate selection:
 //        - Caps candidate length by min(max_draft_len, remaining_output, remaining_context, verifier_budget).
 //        - Requires a validated non-empty candidate of length >= min_match before bypassing neural propose;
@@ -19,21 +20,31 @@
 //   3. Strict separation of neural adaptive depth & neural acceptance stats from copy rounds:
 //        - Copy rounds update CopySpecStats ONLY; NeuralAdaptiveState (depth, neural proposed/accepted/rounds)
 //          remains bit-for-bit unchanged across full/partial/zero copy accepts.
-//   4. Target-feature tap / assistant KV commit synchronization & poison/recovery invariants:
+//   4. Target-feature tap / assistant KV commit synchronization, poison/recovery & reentrancy invariants:
 //        - Every accepted copy round advances target_pos while keeping assistant_kv_pos lagging until
 //          sync_assistant_kv() commits the exact contiguous span [assistant_kv_pos, target_pos).
 //        - NEVER promotes assistant_kv_pos = target_pos when pending_sync is empty if positions differ;
 //          fails closed until explicit reconstruction/reset.
 //        - Rejects append_tokens(..., assistant_also_synced=true) whenever pending_sync is non-empty,
 //          assistant is poisoned, or assistant_kv_pos != target_pos.
-//        - If a sync/commit callback returns false OR throws (or drifts state re-entrantly), marks
+//        - Sync callbacks receive an immutable owned snapshot copy of the pending token span (never a
+//          dangling non-owning view over mutable pending_sync_.tokens) AND an active in_callback_
+//          reentrancy guard rejects any reentrant mutating call while poisoning the assistant fail-closed.
+//        - If a sync/commit callback returns false, throws, or triggers reentrancy/state drift, marks
 //          assistant state POISONED, refusing all further proposals & syncs until explicit precommit
-//          checkpoint restore or full reconstruction/reset clears the poison flag.
-//   5. Fail-closed ticket binding:
-//        - All verify/commit operations bind to (request_generation, target_pos, proposal_ticket, kind)
-//          so any reset, rewind, append, or superseding proposal rejects stale async completions cleanly.
+//          checkpoint restore (bound to session_instance_id + retained checkpoint_id) or full
+//          reconstruction/reset clears the poison flag.
+//   5. Fail-closed ticket, payload, budget & EOS-bonus binding:
+//        - All verify/commit operations bind to (session_instance_id, request_generation, target_pos,
+//          proposal_ticket, kind, max_verified_rows, reserved_output_budget, reserved_context_budget,
+//          expected_candidate_len, candidate_digest) plus exact active candidate token IDs.
+//        - Rejects foreign-session, stale, forged, duplicate, or mismatched candidate payloads,
+//          accepted_count > planned/max_verified_rows, committed count exceeding reserved output/context
+//          budget, accepted tokens past stop/EOS, or a +1 bonus token following an accepted stop/EOS —
+//          strictly BEFORE any state mutation (ZERO silent clamping!).
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
@@ -60,6 +71,27 @@ inline constexpr bool is_picture_sentinel(int32_t tok) noexcept {
 
 inline constexpr bool is_valid_text_token(int32_t tok, int32_t vocab_size) noexcept {
     return tok >= 0 && tok < vocab_size && !is_picture_sentinel(tok);
+}
+
+// Deterministic 64-bit FNV-1a digest over length + exact token ID sequence (non-zero when mixed).
+inline constexpr uint64_t compute_token_span_digest(std::span<const int32_t> tokens) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) noexcept {
+        for (int shift = 0; shift < 64; shift += 8) {
+            h ^= (v >> shift) & 0xFFu;
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_u64(static_cast<uint64_t>(tokens.size()));
+    for (int32_t tok : tokens) {
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(tok)));
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+inline uint64_t next_session_instance_id() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
 struct MuseCopySpecConfig {
@@ -151,19 +183,36 @@ enum class ProposalKind : uint8_t {
     AssistantSync = 3,
 };
 
+// Fail-closed ticket binding every verify/commit operation to:
+//   - owning session instance (session_instance_id)
+//   - request generation & exact target_pos
+//   - unique monotonic proposal_ticket & ProposalKind
+//   - max_verified_rows, reserved_output_budget, reserved_context_budget
+//   - expected_candidate_len & 64-bit candidate_digest (paired with exact token IDs on session)
 struct ProposalTicket {
+    uint64_t session_instance_id = 0;
     uint64_t request_generation = 0;
     size_t target_pos = 0;
     uint64_t proposal_ticket = 0;
     ProposalKind kind = ProposalKind::None;
+    size_t max_verified_rows = 0;
+    size_t reserved_output_budget = 0;
+    size_t reserved_context_budget = 0;
+    size_t expected_candidate_len = 0;
+    uint64_t candidate_digest = 0;
 
     bool valid() const noexcept {
-        return request_generation != 0 && proposal_ticket != 0 && kind != ProposalKind::None;
+        return session_instance_id != 0 &&
+               request_generation != 0 &&
+               proposal_ticket != 0 &&
+               kind != ProposalKind::None;
     }
     bool operator==(const ProposalTicket&) const = default;
 };
 
 struct AssistantPrecommitCheckpoint {
+    uint64_t session_instance_id = 0;
+    uint64_t checkpoint_id = 0;
     uint64_t request_generation = 0;
     size_t assistant_kv_pos = 0;
     size_t target_pos = 0;
@@ -242,6 +291,9 @@ struct CopySpecStats {
     uint64_t assistant_reconstructions = 0;
     uint64_t assistant_sync_invariant_rejects = 0;
     uint64_t stale_completion_rejections = 0;
+    uint64_t foreign_session_rejections = 0;
+    uint64_t verification_payload_rejections = 0;
+    uint64_t reentrant_call_rejections = 0;
 };
 
 struct PendingAssistantSync {
@@ -250,12 +302,13 @@ struct PendingAssistantSync {
     bool empty() const noexcept { return tokens.empty(); }
 };
 
-// Strictly request-local copy-first DFlash-2 speculative policy & assistant sync state machine.
+// Strictly request-local, non-copyable copy-first DFlash-2 speculative policy & assistant sync state machine.
 class MuseCopySpecSession {
 public:
     explicit MuseCopySpecSession(MuseCopySpecConfig cfg = {},
                                  std::span<const int32_t> stop_tokens = {})
-        : cfg_(cfg) {
+        : session_instance_id_(next_session_instance_id()),
+          cfg_(cfg) {
         cfg_.vocab_size = std::max<int32_t>(1, cfg_.vocab_size);
         cfg_.ngram_len = std::max<size_t>(1, cfg_.ngram_len);
         cfg_.max_draft_len = std::clamp<size_t>(cfg_.max_draft_len, 1, kMaxDflashDraftLen);
@@ -277,6 +330,12 @@ public:
         }
     }
 
+    MuseCopySpecSession(const MuseCopySpecSession&) = delete;
+    MuseCopySpecSession& operator=(const MuseCopySpecSession&) = delete;
+    MuseCopySpecSession(MuseCopySpecSession&&) = delete;
+    MuseCopySpecSession& operator=(MuseCopySpecSession&&) = delete;
+
+    uint64_t session_instance_id() const noexcept { return session_instance_id_; }
     bool enabled() const noexcept { return cfg_.enabled; }
     const MuseCopySpecConfig& config() const noexcept { return cfg_; }
     const NeuralAdaptiveState& neural_state() const noexcept { return neural_; }
@@ -285,6 +344,7 @@ public:
     size_t target_pos() const noexcept { return target_pos_; }
     size_t assistant_kv_pos() const noexcept { return assistant_kv_pos_; }
     bool assistant_poisoned() const noexcept { return assistant_poisoned_; }
+    bool in_callback() const noexcept { return in_callback_; }
     bool assistant_synced() const noexcept {
         return !assistant_poisoned_ && assistant_kv_pos_ == target_pos_ && pending_sync_.empty();
     }
@@ -295,8 +355,10 @@ public:
     const PendingAssistantSync& pending_assistant_sync() const noexcept { return pending_sync_; }
 
     // Full request reset (e.g. R command / new request).
-    // Bumps request_generation_, invalidates all outstanding tickets & checkpoints, and clears poison.
+    // Forbidden reentrantly while inside a sync/restore/reconstruct callback.
+    // Bumps request_generation_, invalidates all outstanding tickets & retained checkpoints, and clears poison.
     void reset() noexcept {
+        if (reject_if_reentrant()) return;
         history_.clear();
         rejected_at_pos_.clear();
         pending_sync_.tokens.clear();
@@ -304,7 +366,8 @@ public:
         target_pos_ = 0;
         assistant_kv_pos_ = 0;
         assistant_poisoned_ = false;
-        active_proposal_ = {};
+        clear_active_proposal();
+        retained_checkpoints_.clear();
         ++request_generation_;
     }
 
@@ -312,6 +375,7 @@ public:
     // Picture sentinels and out-of-vocab IDs are stored as barrier sentinel -1 so suffix lookup NEVER
     // matches across or emits a picture/OOB token!
     void reset_with_prefix(std::span<const int32_t> prefix_tokens, bool assistant_kv_restored = true) {
+        if (reject_if_reentrant()) return;
         reset();
         append_sanitized_history(prefix_tokens);
         target_pos_ = prefix_tokens.size();
@@ -326,14 +390,13 @@ public:
     }
 
     // Rewinds sequence to `new_target_pos` (e.g. branch rollback / partial restore), clearing stale
-    // rejected-suffix entries and invalidating all outstanding tickets/checkpoints.
+    // rejected-suffix entries and invalidating all outstanding tickets & retained checkpoints.
     // Note: rewind() NEVER clears assistant_poisoned_ — poisoned state requires explicit precommit
     // checkpoint restore or full reset/reconstruction!
-    // Passing assistant_kv_rewound=false preserves assistant_kv_pos_ (> new_target_pos) as an explicit
-    // unbridged desync that fails closed in sync_assistant_kv() until explicit reconstruction.
     void rewind(size_t new_target_pos, bool assistant_kv_rewound = true) noexcept {
+        if (reject_if_reentrant()) return;
         if (new_target_pos > target_pos_) return;
-        active_proposal_ = {};
+        clear_active_proposal();
         if (new_target_pos == target_pos_) return;
 
         const size_t drop = target_pos_ - new_target_pos;
@@ -346,7 +409,6 @@ public:
         if (assistant_kv_pos_ > new_target_pos && assistant_kv_rewound) {
             assistant_kv_pos_ = new_target_pos;
         }
-        // Trim or invalidate pending sync tokens past new_target_pos.
         if (!pending_sync_.empty()) {
             if (pending_sync_.start_pos >= new_target_pos || pending_sync_.start_pos != assistant_kv_pos_) {
                 pending_sync_.tokens.clear();
@@ -361,15 +423,18 @@ public:
             pending_sync_.start_pos = assistant_kv_pos_;
         }
         rejected_at_pos_.clear();
+        retained_checkpoints_.clear();
         ++request_generation_;
     }
 
     // Appends ordinary target tokens (e.g. unspeculated decode or prefill extension).
     // Fail-closed invariants:
+    //   - Forbidden reentrantly inside sync/restore/reconstruct callbacks (never mutates pending_sync_!).
     //   - Rejects (returns false without mutating state) `assistant_also_synced = true` whenever
     //     pending_sync_ is non-empty, assistant is poisoned, or assistant_kv_pos_ != target_pos_!
     //   - Invalidates any active proposal ticket on non-empty append.
     bool append_tokens(std::span<const int32_t> tokens, bool assistant_also_synced = true) {
+        if (reject_if_reentrant()) return false;
         if (assistant_also_synced) {
             if (assistant_poisoned_) {
                 ++copy_stats_.assistant_poison_blocks;
@@ -385,10 +450,6 @@ public:
         append_sanitized_history(tokens);
         if (!assistant_also_synced) {
             if (pending_sync_.empty()) {
-                // Only record a pending span when it starts contiguously at assistant_kv_pos_.
-                // If an unbridged gap already exists (assistant_kv_pos_ != target_pos_), keep
-                // pending_sync_ empty so sync_assistant_kv() continues to fail closed until
-                // explicit reconstruction.
                 if (assistant_kv_pos_ == target_pos_) {
                     pending_sync_.start_pos = target_pos_;
                     pending_sync_.tokens.insert(pending_sync_.tokens.end(), tokens.begin(), tokens.end());
@@ -404,19 +465,22 @@ public:
         if (assistant_also_synced) {
             assistant_kv_pos_ = target_pos_;
             pending_sync_.start_pos = target_pos_;
+            retained_checkpoints_.clear();
         }
         rejected_at_pos_.clear();
-        active_proposal_ = {};
+        clear_active_proposal();
         return true;
     }
 
     // Copy-first candidate selector:
-    // Searches the bounded request-local history for the most recent exact suffix match of length `ngram_len`,
-    // validates every copied token (valid text token, non-picture, non-OOB, non-stop/EOS), skips suffixes
-    // already rejected at `target_pos_`, caps length by `budget`, and requires length >= `min_match`.
-    // Refuses while assistant state is poisoned; issues a fresh ProposalTicket on CopyCandidate.
+    // Issues a ProposalTicket bound to session_instance_id, request_generation, target_pos,
+    // proposal_ticket, max_verified_rows, reserved output/context budget, and exact candidate payload!
     CopyCandidateDecision select_copy_candidate(const RoundBudget& budget) {
         CopyCandidateDecision dec{};
+        if (reject_if_reentrant()) {
+            dec.status = CopySelectStatus::AssistantPoisoned;
+            return dec;
+        }
         if (!cfg_.enabled) {
             ++copy_stats_.copy_skipped_disabled;
             dec.status = CopySelectStatus::Disabled;
@@ -424,7 +488,7 @@ public:
         }
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
-            active_proposal_ = {};
+            clear_active_proposal();
             dec.status = CopySelectStatus::AssistantPoisoned;
             return dec;
         }
@@ -432,7 +496,7 @@ public:
         const size_t cap = budget.max_candidate_len(cfg_.max_draft_len);
         if (cap == 0 || cap < cfg_.min_match) {
             ++copy_stats_.copy_skipped_no_room;
-            active_proposal_ = {};
+            clear_active_proposal();
             dec.status = CopySelectStatus::FallbackNeuralNoRoom;
             return dec;
         }
@@ -440,26 +504,22 @@ public:
         const size_t n = history_.size();
         if (n < cfg_.ngram_len + cfg_.min_match) {
             ++copy_stats_.copy_skipped_short_history;
-            active_proposal_ = {};
+            clear_active_proposal();
             dec.status = CopySelectStatus::FallbackNeuralShortHistory;
             return dec;
         }
 
-        // Current trailing suffix [n - ngram_len .. n): MUST contain only valid non-stop text tokens!
         const size_t suffix_start = n - cfg_.ngram_len;
         for (size_t k = 0; k < cfg_.ngram_len; ++k) {
             const int32_t t = history_[suffix_start + k];
             if (!is_copyable_token(t)) {
                 ++copy_stats_.copy_skipped_invalid_suffix;
-                active_proposal_ = {};
+                clear_active_proposal();
                 dec.status = CopySelectStatus::FallbackNeuralInvalidSuffix;
                 return dec;
             }
         }
 
-        // Search backward from most recent earlier anchor position so latest duplicate span wins.
-        // Overlap allowed: continuation starts at `anchor + ngram_len`, and may read up to `n`
-        // (matching standard prompt-lookup / self-overlapping copy continuation cleanly!).
         bool saw_short_match = false;
         bool saw_rejected_match = false;
 
@@ -484,7 +544,7 @@ public:
             cand.reserve(avail);
             for (size_t j = 0; j < avail; ++j) {
                 const int32_t tok = history_[cont_start + j];
-                if (!is_copyable_token(tok)) break; // stops before picture sentinel, OOB, or stop/EOS!
+                if (!is_copyable_token(tok)) break;
                 cand.push_back(tok);
             }
             if (cand.size() < cfg_.min_match) {
@@ -500,11 +560,16 @@ public:
             dec.tokens = std::move(cand);
             dec.match_source_index = cont_start;
             dec.bypass_neural_propose = true;
-            dec.ticket = issue_ticket(ProposalKind::Copy);
+            dec.ticket = issue_ticket(
+                ProposalKind::Copy,
+                /*max_verified_rows=*/dec.tokens.size(),
+                /*reserved_output_budget=*/budget.remaining_output,
+                /*reserved_context_budget=*/budget.remaining_context,
+                /*bound_candidate=*/std::span<const int32_t>(dec.tokens));
             return dec;
         }
 
-        active_proposal_ = {};
+        clear_active_proposal();
         if (saw_rejected_match) {
             ++copy_stats_.copy_skipped_rejected_suffix;
             dec.status = CopySelectStatus::FallbackNeuralRejectedSuffix;
@@ -519,46 +584,48 @@ public:
     }
 
     // Records the verification outcome of a copy-proposed round WITHOUT mutating NeuralAdaptiveState!
-    // Bound to (request_generation, target_pos, proposal_ticket, Copy): rejects stale, forged,
-    // cross-kind, duplicate, or poisoned completions cleanly (returns false with zero state mutation).
+    // Validates ticket identity (including session_instance_id), exact candidate token IDs & digest,
+    // accepted_count <= max_verified_rows (NO silent clamping!), reserved output/context budget,
+    // and explicit stop/EOS bonus semantics strictly BEFORE any state mutation.
     bool record_copy_verification(const ProposalTicket& ticket,
                                   std::span<const int32_t> proposed,
                                   size_t accepted_count,
                                   std::optional<int32_t> bonus_token) {
+        if (reject_if_reentrant()) return false;
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
             return false;
         }
-        if (!matches_active_ticket(ticket, ProposalKind::Copy)) {
-            ++copy_stats_.stale_completion_rejections;
+        if (!validate_active_ticket(ticket, ProposalKind::Copy)) {
             return false;
         }
-        active_proposal_ = {};
+        if (!validate_verification_payload(ticket, proposed, accepted_count, bonus_token)) {
+            ++copy_stats_.verification_payload_rejections;
+            return false;
+        }
+        clear_active_proposal();
 
-        const size_t acc = std::min(accepted_count, proposed.size());
         ++copy_stats_.copy_rounds;
         copy_stats_.copy_proposed += proposed.size();
-        copy_stats_.copy_accepted += acc;
-        if (acc == 0) {
+        copy_stats_.copy_accepted += accepted_count;
+        if (accepted_count == 0) {
             ++copy_stats_.copy_zero_accept_rounds;
-        } else if (acc < proposed.size()) {
+        } else if (accepted_count < proposed.size()) {
             ++copy_stats_.copy_partial_accept_rounds;
         }
 
         std::vector<int32_t> committed;
-        committed.reserve(acc + (bonus_token.has_value() ? 1u : 0u));
-        for (size_t i = 0; i < acc; ++i) committed.push_back(proposed[i]);
+        committed.reserve(accepted_count + (bonus_token.has_value() ? 1u : 0u));
+        for (size_t i = 0; i < accepted_count; ++i) committed.push_back(proposed[i]);
         if (bonus_token.has_value()) committed.push_back(*bonus_token);
 
         if (committed.empty()) {
-            // Pure rejection with no position advance: remember rejected candidate at current target_pos_!
             if (rejected_at_pos_.size() < cfg_.max_rejected_per_pos && !proposed.empty()) {
                 rejected_at_pos_.emplace_back(proposed.begin(), proposed.end());
             }
             return true;
         }
 
-        // Advance target_pos_ and enqueue committed tokens contiguously for assistant KV sync!
         if (pending_sync_.empty()) {
             if (assistant_kv_pos_ == target_pos_) {
                 pending_sync_.start_pos = target_pos_;
@@ -576,34 +643,51 @@ public:
         return true;
     }
 
-    // Captures a precommit checkpoint token bound to the current clean assistant KV state.
-    // Returns valid=false if assistant state is already poisoned or has an unbridged desync gap.
-    AssistantPrecommitCheckpoint capture_assistant_checkpoint() const noexcept {
-        if (assistant_poisoned_ || assistant_kv_pos_ > target_pos_) return {};
+    // Captures a precommit checkpoint token bound to session_instance_id, a unique monotonic
+    // checkpoint_id retained by this session, request_generation, assistant_kv_pos, and target_pos.
+    // Returns valid=false if inside a callback, already poisoned, or facing an unbridged desync gap.
+    AssistantPrecommitCheckpoint capture_assistant_checkpoint() {
+        if (in_callback_ || assistant_poisoned_ || assistant_kv_pos_ > target_pos_) return {};
         if (pending_sync_.empty()) {
             if (assistant_kv_pos_ != target_pos_) return {};
         } else if (!is_pending_contiguous_to_target()) {
             return {};
         }
-        return AssistantPrecommitCheckpoint{
+        AssistantPrecommitCheckpoint ckpt{
+            session_instance_id_,
+            next_checkpoint_id_++,
             request_generation_,
             assistant_kv_pos_,
             target_pos_,
             true,
         };
+        if (retained_checkpoints_.size() >= kMaxRetainedCheckpoints) {
+            retained_checkpoints_.erase(retained_checkpoints_.begin());
+        }
+        retained_checkpoints_.push_back(ckpt);
+        return ckpt;
     }
 
     // Restores physical assistant KV/taps/logits via `restore_fn(ckpt.assistant_kv_pos)` and clears
-    // assistant_poisoned_ ONLY when the checkpoint matches the current request generation & position
-    // invariants and `restore_fn` succeeds without throwing or drifting state.
+    // assistant_poisoned_ ONLY when `ckpt` belongs to this session_instance_id, matches a retained
+    // checkpoint_id, matches current generation & position invariants, and `restore_fn` succeeds
+    // without throwing or triggering reentrant mutations.
     bool restore_assistant_checkpoint(
         const AssistantPrecommitCheckpoint& ckpt,
         const std::function<bool(size_t restore_assistant_kv_pos)>& restore_fn) {
+        if (reject_if_reentrant()) return false;
         if (!ckpt.valid || !restore_fn) return false;
-        if (ckpt.request_generation != request_generation_ ||
+        if (ckpt.session_instance_id != session_instance_id_) {
+            ++copy_stats_.foreign_session_rejections;
+            ++copy_stats_.stale_completion_rejections;
+            return false;
+        }
+        if (ckpt.checkpoint_id == 0 ||
+            ckpt.request_generation != request_generation_ ||
             ckpt.assistant_kv_pos != assistant_kv_pos_ ||
             ckpt.assistant_kv_pos > target_pos_ ||
-            ckpt.target_pos > target_pos_) {
+            ckpt.target_pos > target_pos_ ||
+            !is_retained_checkpoint(ckpt)) {
             ++copy_stats_.stale_completion_rejections;
             return false;
         }
@@ -620,16 +704,21 @@ public:
         const uint64_t expected_gen = request_generation_;
         const size_t expected_kv_pos = assistant_kv_pos_;
         const size_t expected_target_pos = target_pos_;
+        callback_reentrancy_violation_ = false;
 
         bool ok = false;
-        try {
-            ok = restore_fn(ckpt.assistant_kv_pos);
-        } catch (...) {
-            assistant_poisoned_ = true;
-            ++copy_stats_.assistant_poison_events;
-            throw;
+        {
+            CallbackGuard guard(in_callback_);
+            try {
+                ok = restore_fn(ckpt.assistant_kv_pos);
+            } catch (...) {
+                assistant_poisoned_ = true;
+                ++copy_stats_.assistant_poison_events;
+                throw;
+            }
         }
-        if (!ok || request_generation_ != expected_gen || assistant_kv_pos_ != expected_kv_pos ||
+        if (!ok || callback_reentrancy_violation_ ||
+            request_generation_ != expected_gen || assistant_kv_pos_ != expected_kv_pos ||
             target_pos_ != expected_target_pos) {
             assistant_poisoned_ = true;
             ++copy_stats_.assistant_poison_events;
@@ -637,28 +726,33 @@ public:
         }
 
         assistant_poisoned_ = false;
-        active_proposal_ = {};
+        clear_active_proposal();
         ++copy_stats_.assistant_checkpoint_restores;
         return true;
     }
 
     // Explicit full assistant reconstruction to `target_pos_`:
-    // Resolves BOTH poisoned state and unbridged desync gaps (e.g., assistant_kv_pos_ != target_pos_
-    // with empty pending_sync_) once `reconstruct_fn(target_pos_)` succeeds cleanly.
+    // Resolves BOTH poisoned state and unbridged desync gaps once `reconstruct_fn(target_pos_)` succeeds.
     bool reconstruct_assistant_state(const std::function<bool(size_t target_pos)>& reconstruct_fn) {
+        if (reject_if_reentrant()) return false;
         if (!reconstruct_fn) return false;
         const uint64_t expected_gen = request_generation_;
         const size_t expected_target_pos = target_pos_;
+        callback_reentrancy_violation_ = false;
 
         bool ok = false;
-        try {
-            ok = reconstruct_fn(expected_target_pos);
-        } catch (...) {
-            assistant_poisoned_ = true;
-            ++copy_stats_.assistant_poison_events;
-            throw;
+        {
+            CallbackGuard guard(in_callback_);
+            try {
+                ok = reconstruct_fn(expected_target_pos);
+            } catch (...) {
+                assistant_poisoned_ = true;
+                ++copy_stats_.assistant_poison_events;
+                throw;
+            }
         }
-        if (!ok || request_generation_ != expected_gen || target_pos_ != expected_target_pos) {
+        if (!ok || callback_reentrancy_violation_ ||
+            request_generation_ != expected_gen || target_pos_ != expected_target_pos) {
             assistant_poisoned_ = true;
             ++copy_stats_.assistant_poison_events;
             return false;
@@ -668,14 +762,16 @@ public:
         pending_sync_.tokens.clear();
         pending_sync_.start_pos = target_pos_;
         assistant_poisoned_ = false;
-        active_proposal_ = {};
+        clear_active_proposal();
+        retained_checkpoints_.clear();
         ++copy_stats_.assistant_reconstructions;
         return true;
     }
 
-    // Issues a ticket bound to (request_generation, target_pos, proposal_ticket, AssistantSync)
-    // for committing the current contiguous pending assistant span [assistant_kv_pos_, target_pos_).
+    // Issues a ticket bound to (session_instance_id, request_generation, target_pos, proposal_ticket,
+    // AssistantSync, pending_span digest & tokens) for committing [assistant_kv_pos_, target_pos_).
     ProposalTicket prepare_assistant_sync() {
+        if (reject_if_reentrant()) return {};
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
             return {};
@@ -690,41 +786,50 @@ public:
             ++copy_stats_.assistant_sync_invariant_rejects;
             return {};
         }
-        return issue_ticket(ProposalKind::AssistantSync);
+        return issue_ticket(
+            ProposalKind::AssistantSync,
+            /*max_verified_rows=*/pending_sync_.tokens.size(),
+            /*reserved_output_budget=*/0,
+            /*reserved_context_budget=*/0,
+            /*bound_candidate=*/std::span<const int32_t>(pending_sync_.tokens));
     }
 
     // Ticket-bound assistant KV sync/commit:
-    // Rejects stale/mismatched tickets before invoking `commit_fn`, enforces exact contiguous
-    // [assistant_kv_pos_, target_pos_) span, and marks assistant state POISONED if `commit_fn`
-    // returns false, throws, or mutates session state re-entrantly.
+    // Rejects foreign-session/stale/mismatched tickets before invoking `commit_fn`, passes an
+    // immutable owned snapshot of the pending tokens to `commit_fn`, blocks reentrant mutations,
+    // and marks assistant state POISONED on callback failure/throw/reentrancy.
     bool sync_assistant_kv(
         const ProposalTicket& sync_ticket,
         const std::function<bool(size_t start_pos, std::span<const int32_t> tokens)>& commit_fn) {
+        if (reject_if_reentrant()) return false;
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
             return false;
         }
-        if (!matches_active_ticket(sync_ticket, ProposalKind::AssistantSync)) {
-            ++copy_stats_.stale_completion_rejections;
+        if (!validate_active_ticket(sync_ticket, ProposalKind::AssistantSync)) {
             return false;
         }
-        if (pending_sync_.empty() || !is_pending_contiguous_to_target()) {
+        if (pending_sync_.empty() || !is_pending_contiguous_to_target() ||
+            pending_sync_.tokens.size() != active_candidate_tokens_.size() ||
+            compute_token_span_digest(pending_sync_.tokens) != sync_ticket.candidate_digest ||
+            !std::equal(pending_sync_.tokens.begin(), pending_sync_.tokens.end(), active_candidate_tokens_.begin())) {
             ++copy_stats_.assistant_sync_invariant_rejects;
             return false;
         }
         if (!commit_fn) return false;
-        active_proposal_ = {};
+        clear_active_proposal();
         return execute_sync_commit(commit_fn);
     }
 
     // Synchronous convenience assistant KV sync/commit:
-    // - Refuses while poisoned.
+    // - Refuses reentrantly and while poisoned.
     // - When pending_sync_ is empty: returns true ONLY if assistant_kv_pos_ == target_pos_;
     //   NEVER silently promotes assistant_kv_pos_ = target_pos_ when positions differ (fails closed!).
     // - Enforces contiguous [start, start + count) spanning cleanly from assistant_kv_pos_ to target_pos_.
-    // - Marks assistant state POISONED on callback returning false, throwing, or re-entrant drift.
+    // - Passes an immutable owned snapshot copy to `commit_fn` and marks POISONED on false/throw/reentrancy.
     bool sync_assistant_kv(
         const std::function<bool(size_t start_pos, std::span<const int32_t> tokens)>& commit_fn) {
+        if (reject_if_reentrant()) return false;
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
             return false;
@@ -741,48 +846,55 @@ public:
             return false;
         }
         if (!commit_fn) return false;
-        active_proposal_ = {};
+        clear_active_proposal();
         return execute_sync_commit(commit_fn);
     }
 
     // Gate called BEFORE running a neural DFlash-2 proposal:
-    // Enforces poison & target-feature tap / assistant KV sync invariants and binds a ProposalTicket.
+    // Enforces poison & assistant KV sync invariants and binds a ProposalTicket with
+    // session_instance_id, max_verified_rows, reserved_output_budget, and reserved_context_budget.
     NeuralProposalPlan prepare_neural_proposal(const RoundBudget& budget) {
         NeuralProposalPlan plan{};
         plan.target_pos = target_pos_;
         plan.assistant_kv_pos = assistant_kv_pos_;
+        if (reject_if_reentrant()) {
+            plan.status = NeuralPrepareStatus::AssistantPoisoned;
+            return plan;
+        }
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
-            active_proposal_ = {};
+            clear_active_proposal();
             plan.status = NeuralPrepareStatus::AssistantPoisoned;
             return plan;
         }
         if (!assistant_synced()) {
             ++copy_stats_.assistant_desync_blocks;
-            active_proposal_ = {};
+            clear_active_proposal();
             plan.status = NeuralPrepareStatus::AssistantDesynced;
             return plan;
         }
         const size_t cap = budget.max_candidate_len(static_cast<size_t>(neural_.depth));
         if (cap == 0) {
-            active_proposal_ = {};
+            clear_active_proposal();
             plan.status = NeuralPrepareStatus::NoRoom;
             return plan;
         }
         plan.status = NeuralPrepareStatus::Ready;
         plan.depth = static_cast<int32_t>(cap);
-        plan.ticket = issue_ticket(ProposalKind::Neural);
+        plan.ticket = issue_ticket(
+            ProposalKind::Neural,
+            /*max_verified_rows=*/cap,
+            /*reserved_output_budget=*/budget.remaining_output,
+            /*reserved_context_budget=*/budget.remaining_context,
+            /*bound_candidate=*/std::span<const int32_t>{});
         return plan;
     }
 
-    // Records a NEURAL DFlash-2 verification round: updates adaptive depth & neural stats ONLY,
-    // without touching copy stats, and keeps assistant_kv_pos synchronized with target_pos.
-    // Bound to (request_generation, target_pos, proposal_ticket, Neural) and refuses if poisoned
-    // or unsynced (fail-closed, zero state mutation on rejection).
-    bool record_neural_verification(const ProposalTicket& ticket,
-                                    std::span<const int32_t> proposed,
-                                    size_t accepted_count,
-                                    std::optional<int32_t> bonus_token) {
+    // Binds the exact neural draft candidate token IDs & 64-bit digest onto an active neural
+    // ProposalTicket before verification (one-shot binding; fails closed with zero state mutation
+    // on invalid/foreign/stale ticket, empty/oversized draft, or invalid token IDs).
+    bool bind_neural_proposal_candidate(ProposalTicket& ticket, std::span<const int32_t> proposed) {
+        if (reject_if_reentrant()) return false;
         if (assistant_poisoned_) {
             ++copy_stats_.assistant_poison_blocks;
             return false;
@@ -791,26 +903,69 @@ public:
             ++copy_stats_.assistant_desync_blocks;
             return false;
         }
-        if (!matches_active_ticket(ticket, ProposalKind::Neural)) {
-            ++copy_stats_.stale_completion_rejections;
+        if (!validate_active_ticket(ticket, ProposalKind::Neural)) {
             return false;
         }
-        active_proposal_ = {};
+        if (active_proposal_.candidate_digest != 0 ||
+            proposed.empty() ||
+            proposed.size() > active_proposal_.max_verified_rows) {
+            ++copy_stats_.verification_payload_rejections;
+            return false;
+        }
+        for (int32_t tok : proposed) {
+            if (!is_valid_text_token(tok, cfg_.vocab_size)) {
+                ++copy_stats_.verification_payload_rejections;
+                return false;
+            }
+        }
+        const uint64_t digest = compute_token_span_digest(proposed);
+        active_proposal_.expected_candidate_len = proposed.size();
+        active_proposal_.candidate_digest = digest;
+        active_candidate_tokens_.assign(proposed.begin(), proposed.end());
+        ticket = active_proposal_;
+        return true;
+    }
 
-        const size_t acc = std::min(accepted_count, proposed.size());
+    // Records a NEURAL DFlash-2 verification round: updates adaptive depth & neural stats ONLY,
+    // without touching copy stats, and keeps assistant_kv_pos synchronized with target_pos.
+    // Validates session_instance_id, ticket binding, exact bound candidate IDs/digest (if bound),
+    // accepted_count <= proposed.size() <= max_verified_rows (NO silent clamping!), reserved
+    // output/context budget, and stop/EOS bonus rules strictly BEFORE any state mutation.
+    bool record_neural_verification(const ProposalTicket& ticket,
+                                    std::span<const int32_t> proposed,
+                                    size_t accepted_count,
+                                    std::optional<int32_t> bonus_token) {
+        if (reject_if_reentrant()) return false;
+        if (assistant_poisoned_) {
+            ++copy_stats_.assistant_poison_blocks;
+            return false;
+        }
+        if (!assistant_synced()) {
+            ++copy_stats_.assistant_desync_blocks;
+            return false;
+        }
+        if (!validate_active_ticket(ticket, ProposalKind::Neural)) {
+            return false;
+        }
+        if (!validate_verification_payload(ticket, proposed, accepted_count, bonus_token)) {
+            ++copy_stats_.verification_payload_rejections;
+            return false;
+        }
+        clear_active_proposal();
+
         ++neural_.neural_rounds;
         neural_.neural_proposed += proposed.size();
-        neural_.neural_accepted += acc;
+        neural_.neural_accepted += accepted_count;
 
         if (!proposed.empty()) {
-            if (acc == proposed.size()) {
+            if (accepted_count == proposed.size()) {
                 ++neural_.neural_full_accept_streak;
                 neural_.neural_low_accept_streak = 0;
                 if (neural_.neural_full_accept_streak >= 2 && neural_.depth < neural_.depth_hi) {
                     neural_.depth = std::min(neural_.depth_hi, neural_.depth + 1);
                     neural_.neural_full_accept_streak = 0;
                 }
-            } else if (acc * 2 < proposed.size()) {
+            } else if (accepted_count * 2 < proposed.size()) {
                 ++neural_.neural_low_accept_streak;
                 neural_.neural_full_accept_streak = 0;
                 if (neural_.neural_low_accept_streak >= 2 && neural_.depth > neural_.depth_lo) {
@@ -824,22 +979,45 @@ public:
         }
 
         std::vector<int32_t> committed;
-        committed.reserve(acc + (bonus_token.has_value() ? 1u : 0u));
-        for (size_t i = 0; i < acc; ++i) committed.push_back(proposed[i]);
+        committed.reserve(accepted_count + (bonus_token.has_value() ? 1u : 0u));
+        for (size_t i = 0; i < accepted_count; ++i) committed.push_back(proposed[i]);
         if (bonus_token.has_value()) committed.push_back(*bonus_token);
         if (!committed.empty()) {
             append_sanitized_history(committed);
             target_pos_ += committed.size();
             assistant_kv_pos_ = target_pos_;
             pending_sync_.start_pos = target_pos_;
+            retained_checkpoints_.clear();
             rejected_at_pos_.clear();
         }
         return true;
     }
 
 private:
+    static constexpr size_t kMaxRetainedCheckpoints = 16;
+
+    struct CallbackGuard {
+        bool& flag;
+        explicit CallbackGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~CallbackGuard() noexcept { flag = false; }
+        CallbackGuard(const CallbackGuard&) = delete;
+        CallbackGuard& operator=(const CallbackGuard&) = delete;
+    };
+
+    bool reject_if_reentrant() noexcept {
+        if (!in_callback_) return false;
+        ++copy_stats_.reentrant_call_rejections;
+        callback_reentrancy_violation_ = true;
+        assistant_poisoned_ = true;
+        return true;
+    }
+
+    bool is_stop_token(int32_t tok) const noexcept {
+        return stop_tokens_.find(tok) != stop_tokens_.end();
+    }
+
     bool is_copyable_token(int32_t tok) const noexcept {
-        return is_valid_text_token(tok, cfg_.vocab_size) && stop_tokens_.find(tok) == stop_tokens_.end();
+        return is_valid_text_token(tok, cfg_.vocab_size) && !is_stop_token(tok);
     }
 
     bool is_rejected_candidate(const std::vector<int32_t>& cand) const noexcept {
@@ -858,23 +1036,116 @@ private:
                start + count == target_pos_;
     }
 
-    ProposalTicket issue_ticket(ProposalKind kind) noexcept {
+    bool is_retained_checkpoint(const AssistantPrecommitCheckpoint& ckpt) const noexcept {
+        for (const auto& retained : retained_checkpoints_) {
+            if (retained == ckpt) return true;
+        }
+        return false;
+    }
+
+    void clear_active_proposal() noexcept {
+        active_proposal_ = {};
+        active_candidate_tokens_.clear();
+    }
+
+    ProposalTicket issue_ticket(ProposalKind kind,
+                                size_t max_verified_rows,
+                                size_t reserved_output_budget,
+                                size_t reserved_context_budget,
+                                std::span<const int32_t> bound_candidate) {
         ProposalTicket t{};
+        t.session_instance_id = session_instance_id_;
         t.request_generation = request_generation_;
         t.target_pos = target_pos_;
         t.proposal_ticket = next_proposal_ticket_++;
         t.kind = kind;
+        t.max_verified_rows = max_verified_rows;
+        t.reserved_output_budget = reserved_output_budget;
+        t.reserved_context_budget = reserved_context_budget;
+        if (!bound_candidate.empty()) {
+            t.expected_candidate_len = bound_candidate.size();
+            t.candidate_digest = compute_token_span_digest(bound_candidate);
+            active_candidate_tokens_.assign(bound_candidate.begin(), bound_candidate.end());
+        } else {
+            t.expected_candidate_len = 0;
+            t.candidate_digest = 0;
+            active_candidate_tokens_.clear();
+        }
         active_proposal_ = t;
         return t;
     }
 
-    bool matches_active_ticket(const ProposalTicket& ticket, ProposalKind expected_kind) const noexcept {
-        return ticket.valid() &&
-               ticket.kind == expected_kind &&
-               active_proposal_.valid() &&
-               ticket == active_proposal_ &&
-               ticket.request_generation == request_generation_ &&
-               ticket.target_pos == target_pos_;
+    bool validate_active_ticket(const ProposalTicket& ticket, ProposalKind expected_kind) noexcept {
+        if (ticket.session_instance_id != 0 && ticket.session_instance_id != session_instance_id_) {
+            ++copy_stats_.foreign_session_rejections;
+            ++copy_stats_.stale_completion_rejections;
+            return false;
+        }
+        const bool ok = ticket.valid() &&
+                        ticket.session_instance_id == session_instance_id_ &&
+                        ticket.kind == expected_kind &&
+                        active_proposal_.valid() &&
+                        ticket == active_proposal_ &&
+                        ticket.request_generation == request_generation_ &&
+                        ticket.target_pos == target_pos_;
+        if (!ok) {
+            ++copy_stats_.stale_completion_rejections;
+            return false;
+        }
+        return true;
+    }
+
+    // Strict payload, accepted_count, budget, and EOS-bonus validator (ZERO silent clamping!).
+    // Explicit EOS bonus semantics:
+    //   - Accepted tokens may NEVER extend past a stop/EOS token.
+    //   - A +1 bonus token is ONLY valid when no accepted token was stop/EOS, the bonus token itself
+    //     is a valid text token, and total committed tokens (accepted_count + 1) fit within BOTH
+    //     ticket.reserved_output_budget and ticket.reserved_context_budget.
+    bool validate_verification_payload(const ProposalTicket& ticket,
+                                       std::span<const int32_t> proposed,
+                                       size_t accepted_count,
+                                       std::optional<int32_t> bonus_token) const noexcept {
+        if (proposed.empty() || proposed.size() > ticket.max_verified_rows) {
+            return false;
+        }
+        if (active_proposal_.candidate_digest != 0) {
+            if (proposed.size() != active_proposal_.expected_candidate_len ||
+                proposed.size() != active_candidate_tokens_.size() ||
+                compute_token_span_digest(proposed) != active_proposal_.candidate_digest ||
+                !std::equal(proposed.begin(), proposed.end(), active_candidate_tokens_.begin())) {
+                return false;
+            }
+        } else {
+            for (int32_t tok : proposed) {
+                if (!is_valid_text_token(tok, cfg_.vocab_size)) return false;
+            }
+        }
+
+        if (accepted_count > proposed.size() || accepted_count > ticket.max_verified_rows) {
+            return false;
+        }
+
+        bool accepted_hit_stop = false;
+        for (size_t i = 0; i < accepted_count; ++i) {
+            if (is_stop_token(proposed[i])) {
+                if (i + 1 < accepted_count) return false; // cannot accept tokens past stop/EOS
+                accepted_hit_stop = true;
+            }
+        }
+
+        if (bonus_token.has_value()) {
+            if (accepted_hit_stop) return false; // no +1 bonus token after accepted stop/EOS
+            if (!is_valid_text_token(*bonus_token, cfg_.vocab_size)) return false;
+        }
+
+        const size_t bonus_count = bonus_token.has_value() ? 1u : 0u;
+        if (accepted_count > std::numeric_limits<size_t>::max() - bonus_count) return false;
+        const size_t committed_count = accepted_count + bonus_count;
+        if (committed_count > ticket.reserved_output_budget ||
+            committed_count > ticket.reserved_context_budget) {
+            return false;
+        }
+        return true;
     }
 
     bool execute_sync_commit(
@@ -883,16 +1154,25 @@ private:
         const size_t start = pending_sync_.start_pos;
         const size_t count = pending_sync_.tokens.size();
         const size_t expected_target_pos = target_pos_;
+        // Immutable owned copy passed to callback so even attempted reentrant mutations can NEVER
+        // invalidate or alias the span viewed by commit_fn!
+        const std::vector<int32_t> immutable_tokens_snapshot(pending_sync_.tokens.begin(),
+                                                             pending_sync_.tokens.end());
+        callback_reentrancy_violation_ = false;
 
         bool ok = false;
-        try {
-            ok = commit_fn(start, pending_sync_.tokens);
-        } catch (...) {
-            assistant_poisoned_ = true;
-            ++copy_stats_.assistant_poison_events;
-            throw;
+        {
+            CallbackGuard guard(in_callback_);
+            try {
+                ok = commit_fn(start, std::span<const int32_t>(immutable_tokens_snapshot));
+            } catch (...) {
+                assistant_poisoned_ = true;
+                ++copy_stats_.assistant_poison_events;
+                throw;
+            }
         }
-        if (!ok || assistant_poisoned_ || request_generation_ != expected_gen ||
+        if (!ok || callback_reentrancy_violation_ || assistant_poisoned_ ||
+            request_generation_ != expected_gen ||
             target_pos_ != expected_target_pos || assistant_kv_pos_ != start ||
             pending_sync_.start_pos != start || pending_sync_.tokens.size() != count ||
             count > std::numeric_limits<size_t>::max() - start || start + count != target_pos_) {
@@ -904,6 +1184,7 @@ private:
         assistant_kv_pos_ = start + count;
         pending_sync_.tokens.clear();
         pending_sync_.start_pos = assistant_kv_pos_;
+        retained_checkpoints_.clear();
         ++copy_stats_.assistant_syncs;
         copy_stats_.assistant_synced_tokens += count;
         return true;
@@ -921,6 +1202,7 @@ private:
         }
     }
 
+    uint64_t session_instance_id_ = 0;
     MuseCopySpecConfig cfg_{};
     std::unordered_set<int32_t> stop_tokens_;
     std::vector<int32_t> history_;
@@ -929,9 +1211,14 @@ private:
     size_t target_pos_ = 0;
     size_t assistant_kv_pos_ = 0;
     bool assistant_poisoned_ = false;
+    bool in_callback_ = false;
+    bool callback_reentrancy_violation_ = false;
     uint64_t request_generation_ = 1;
     uint64_t next_proposal_ticket_ = 1;
+    uint64_t next_checkpoint_id_ = 1;
     ProposalTicket active_proposal_{};
+    std::vector<int32_t> active_candidate_tokens_;
+    std::vector<AssistantPrecommitCheckpoint> retained_checkpoints_;
     NeuralAdaptiveState neural_{};
     CopySpecStats copy_stats_{};
 };
