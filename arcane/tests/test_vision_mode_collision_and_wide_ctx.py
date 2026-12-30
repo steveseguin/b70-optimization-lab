@@ -93,6 +93,7 @@ struct @name@ {
 CPP = r"""
 #include "dispatch_m.hpp"
 #include "inkling2_vision.hpp"
+#include "minicpmo_canvas.hpp"
 #include "safetensors.hpp"
 #include <cassert>
 #include <optional>
