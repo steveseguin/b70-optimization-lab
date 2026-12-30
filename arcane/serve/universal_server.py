@@ -14488,6 +14488,15 @@ def make_http_handler(
         if not (voice_token.isascii() and voice_token.isprintable()):
             # http.client would refuse it later, with an error message that quotes it.
             raise ValueError("the pairing token for the voice server must be printable ASCII")
+
+    def _ensure_voice_bridge() -> tuple[Any, Any] | None:
+        nonlocal ws, bridge
+        if ws is None or bridge is None:
+            try:
+                ws, bridge = _voice_bridge()
+            except ImportError:
+                return None
+        return ws, bridge
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
@@ -14909,15 +14918,18 @@ def make_http_handler(
                 "capabilities": capabilities,
             }, headers)
 
-        def _ws_refused(self) -> bool:
+        def _ws_refused(self, *, allow_without_voice_server: bool = False) -> bool:
             """Check everything that a WebSocket route needs before the 101. Sends the JSON error itself."""
             def refuse(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> bool:
                 self._json(status, {"error": {"code": code, "message": message, "type": "invalid_request_error"}},
                            headers)
                 return True
 
-            if not voice_server:
+            if not voice_server and not allow_without_voice_server:
                 return refuse(501, "voice_server_required", "This endpoint requires --voice-server http://HOST:PORT")
+            if _ensure_voice_bridge() is None:
+                return refuse(501, "voice_server_required",
+                              "Realtime WebSocket modules (ws_stdlib/realtime_bridge) are not installed in this bundle")
             try:
                 ws.check_upgrade(self.command, self.headers, self.request_version)
             except ws.HandshakeError as exc:
@@ -14968,11 +14980,53 @@ def make_http_handler(
                                      gen_tokens=turn.tokens if turn else 0, handle=lease.handle)
 
         def _realtime(self) -> None:
-            """GET /v1/realtime: a voice session over this server's models and --voice-server."""
-            if self._ws_refused():
-                return
-            entry, model = None, model_name
-            if registry is not None:
+            """GET /v1/realtime: a realtime session over this server's models (--voice-server or native omni)."""
+            def _has_native_omni_towers(eng: Any) -> bool:
+                return bool(
+                    eng is not None
+                    and getattr(eng, "vision", "")
+                    and getattr(eng, "audio", "")
+                    and getattr(eng, "tts", "")
+                    and getattr(eng, "token2wav", "")
+                )
+
+            def _resolve_target_omni(t_pool: Any, t_eng: Any, t_tok: Any, t_framing: str | None) -> tuple[Any, bool, bool]:
+                vf = (
+                    _resolve_omni_video_pipeline_factory(
+                        t_eng,
+                        video_pipeline_factory=omni_video_pipeline_factory,
+                        tok=t_tok,
+                        framing=t_framing,
+                    )
+                    if t_eng is not None and _pool_supports_pinned_video_ownership(t_pool)
+                    else None
+                )
+                video_ok = supports_omni_video(t_eng, video_pipeline_factory=vf) if t_eng is not None else False
+                return vf, video_ok, (_has_native_omni_towers(t_eng) or video_ok)
+
+            if registry is None:
+                target_pool = pool
+                target_eng = pool.primary.engine
+                target_video_factory, omni_video_ok, native_omni_ok = _resolve_target_omni(
+                    target_pool, target_eng, tok, active_framing
+                )
+                if self._ws_refused(allow_without_voice_server=native_omni_ok):
+                    return
+                entry, model = None, model_name
+            else:
+                studio_native_omni = False
+                if not voice_server:
+                    for reg_entry in registry.entries.values():
+                        ep = getattr(reg_entry, "pool", None)
+                        ee = getattr(getattr(ep, "primary", None), "engine", None)
+                        if ee is None:
+                            continue
+                        ef = _active_qwen35_framing(ee, reg_entry.spec.id, qwen35_chat_framing)
+                        if _resolve_target_omni(ep, ee, getattr(reg_entry, "tok", None), ef)[2]:
+                            studio_native_omni = True
+                            break
+                if self._ws_refused(allow_without_voice_server=studio_native_omni):
+                    return
                 try:
                     entry = realtime_entry(parse_qs(urlsplit(self.path).query).get("model", [""])[0].strip())
                 except residency.ModelNotFoundError as exc:
@@ -14984,9 +15038,6 @@ def make_http_handler(
                         "/v1/realtime", f"model {model!r} is a {entry.spec.kind} model and cannot generate text",
                         "invalid_request_error", "unsupported_model_kind"))
                     return
-            llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
-                                   _RealtimeTurn.generate)
-            if entry is not None:
                 entry_pool = getattr(entry, "pool", None)
                 target_pool = entry_pool
                 target_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
@@ -14996,26 +15047,18 @@ def make_http_handler(
                     if target_eng is not None
                     else None
                 )
-            else:
-                target_pool = pool
-                target_eng = pool.primary.engine
-                target_tok = tok
-                target_framing = active_framing
-            target_video_factory = (
-                _resolve_omni_video_pipeline_factory(
-                    target_eng,
-                    video_pipeline_factory=omni_video_pipeline_factory,
-                    tok=target_tok,
-                    framing=target_framing,
+                target_video_factory, omni_video_ok, native_omni_ok = _resolve_target_omni(
+                    target_pool, target_eng, target_tok, target_framing
                 )
-                if target_eng is not None and _pool_supports_pinned_video_ownership(target_pool)
-                else None
-            )
-            omni_video_ok = (
-                supports_omni_video(target_eng, video_pipeline_factory=target_video_factory)
-                if target_eng is not None
-                else False
-            )
+                if not voice_server and not native_omni_ok:
+                    self._json(501, {"error": {
+                        "code": "voice_server_required",
+                        "message": "This endpoint requires --voice-server http://HOST:PORT",
+                        "type": "invalid_request_error",
+                    }})
+                    return
+            llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
+                                   _RealtimeTurn.generate)
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
                 bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
