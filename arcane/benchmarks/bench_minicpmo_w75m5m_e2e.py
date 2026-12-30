@@ -1851,12 +1851,15 @@ def _run_suite_c_live_engine(
         "scope": "cached",
         "opt_in_non_default": True,
         "lossless_full_detail": True,
+        "cache_granularity": "whole_image_key_repeat",
+        "parity_basis": "rows_chunks_token_ids",
         "summary": {
             "n_frames": len(exact_cache_records),
             "total_cache_hits": exact_hits,
             "total_cache_misses": exact_misses,
             "steady_state_hit_rate": round(exact_hits / max(1, len(exact_cache_records)), 4),
-            "memcmp_parity_vs_full_all_frames": exact_parity_all if exact_hits > 0 else False,
+            "memcmp_parity_vs_full_all_frames": None,
+            "rows_chunks_token_parity_vs_full": exact_parity_all if exact_hits > 0 else False,
             "mean_frame_ms": round(statistics.mean(r["wall_ms"] for r in exact_cache_records), 4),
         },
         "records": exact_cache_records,
@@ -1908,6 +1911,9 @@ def _run_suite_c_live_engine(
         "suite": "C_w75m5m_video_3policy_matrix",
         "mode": "live_engine",
         "uses_synthetic_mock": False,
+        "cache_granularity": "whole_image_key_repeat",
+        "parity_basis": "rows_chunks_token_ids",
+        "per_slice_cache_verified": False,
         "native_slice_cache_supported": has_native_slice_cache,
         "native_slice_cache_verified": native_slice_cache_verified,
         "exact_cache_measured_hits": exact_hits,
@@ -2271,7 +2277,7 @@ def run_suite_d_796_realtime_ws(
                 and isinstance(rcpt2.get("frame_seq"), int)
                 and rcpt1["frame_seq"] < rcpt2["frame_seq"]
             )
-            consumed_registered_ids_ok = True
+            consumed_registered_ids_ok: bool | None = None
             if engine_inspector is not None and hasattr(engine_inspector, "fed_prompts"):
                 f2_id = meta2.get("first_id")
                 fed_recent = list(engine_inspector.fed_prompts[-2:])
@@ -2282,7 +2288,7 @@ def run_suite_d_796_realtime_ws(
                 "ok": (
                     ids_real
                     and seq_ordered
-                    and consumed_registered_ids_ok
+                    and (consumed_registered_ids_ok is not False)
                     and status1 == "completed"
                     and status2 == "completed"
                     and bool(text1.strip())
@@ -2392,7 +2398,7 @@ def run_suite_d_796_realtime_ws(
             cli.send(json.dumps({"type": "response.create"}))
             done_reset, _ = _ws_recv_until(cli, {"response.done"})
             reset_status = (done_reset.get("response") or {}).get("status")
-            negative_leakage_ok = True
+            negative_leakage_ok: bool | None = None
             if engine_inspector is not None and hasattr(engine_inspector, "fed_prompts"):
                 post_reset_prompts = list(engine_inspector.fed_prompts[fed_before_reset:])
                 negative_leakage_ok = bool(post_reset_prompts) and all(
@@ -2402,7 +2408,7 @@ def run_suite_d_796_realtime_ws(
                 reset_ev.get("type") == "input_video_buffer.reset"
                 and isinstance(reset_ev.get("cancel_epoch"), int)
                 and reset_status == "completed"
-                and negative_leakage_ok
+                and (negative_leakage_ok is not False)
             )
             live_checks["session_reset_epoch_isolation"] = {
                 "ok": reset_isolation_verified,
@@ -2445,12 +2451,17 @@ def run_suite_d_796_realtime_ws(
                 "post_turnover_status": turn_status,
             }
 
+        prompt_id_proof_verified = bool(
+            live_checks["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"] is True
+            and live_checks["session_reset_epoch_isolation"]["negative_leakage_ok"] is True
+        )
         return {
             "suite": "D_796_realtime_ws_adapter",
             "mode": "live_remote",
             "uses_synthetic_mock": False,
             "cancel_verified": bool(live_checks["response_cancellation_and_recovery"]["ok"]),
             "reset_isolation_verified": bool(live_checks["session_reset_epoch_isolation"]["ok"]),
+            "prompt_id_proof_verified": prompt_id_proof_verified,
             "ok": all(v["ok"] for v in live_checks.values()),
             "checks": live_checks,
         }
@@ -3009,10 +3020,14 @@ def main(argv: list[str] | None = None) -> int:
             suites_out.get("B", {}).get("http_stage_telemetry_qualified", False)
             and suites_out.get("B", {}).get("http_cap_scaling_ok", False)
         ),
-        "suite_c_native_exact_cache": bool(suites_out.get("C", {}).get("native_slice_cache_verified", False)),
+        "suite_c_native_exact_cache": bool(
+            suites_out.get("C", {}).get("native_slice_cache_verified", False)
+            and suites_out.get("C", {}).get("per_slice_cache_verified", False)
+        ),
         "suite_d_realtime_cancel_and_reset": bool(
             suites_out.get("D", {}).get("cancel_verified", False)
             and suites_out.get("D", {}).get("reset_isolation_verified", False)
+            and suites_out.get("D", {}).get("prompt_id_proof_verified", False)
         ),
     }
     full_live_complete = (

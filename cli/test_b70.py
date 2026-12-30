@@ -6701,5 +6701,172 @@ class TestSafetensorsDirInspectIssue640(unittest.TestCase):
         self.assertEqual(payload["gguf"]["context_length"], 8192)
 
 
+class TestMiniCpmO55LaunchFidelity(unittest.TestCase):
+    """Wave DT: MiniCPM-o 5.5 Balanced FP16 KV default, --omni sidecars, and --max-slice-nums=9."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.b70_home = self.root / "b70_home"
+        self.engine_dir = self.b70_home / "engines" / "b70-universal"
+        (self.engine_dir / "bin").mkdir(parents=True)
+        (self.engine_dir / "serve").mkdir(parents=True)
+        exe_name = "b70_engine.exe" if planner.WINDOWS else "b70_engine"
+        self.engine_bin = self.engine_dir / "bin" / exe_name
+        self.engine_bin.write_bytes(b"fake-b70-engine B70_VISION_PATH --mode --kv --vision --audio --tts --token2wav")
+        if not planner.WINDOWS:
+            self.engine_bin.chmod(0o755)
+        self.server_py = self.engine_dir / "serve" / "universal_server.py"
+        self.server_py.write_text(
+            'ap.add_argument("--mode")\n'
+            'ap.add_argument("--kv")\n'
+            'ap.add_argument("--vision")\n'
+            'ap.add_argument("--max-slice-nums")\n'
+            'ap.add_argument("--audio")\n'
+            'ap.add_argument("--tts")\n'
+            'ap.add_argument("--token2wav")\n',
+            encoding="utf-8",
+        )
+        self.model_dir = self.root / "minicpm-o-5.5"
+        (self.model_dir / "vision").mkdir(parents=True)
+        (self.model_dir / "audio").mkdir(parents=True)
+        (self.model_dir / "tts").mkdir(parents=True)
+        (self.model_dir / "token2wav-gguf").mkdir(parents=True)
+        self.main_gguf = _make_synthetic_gguf(
+            self.model_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", "qwen35moe", "MiniCPM-o 5.5", ctx_len=131072
+        )
+        self.vis_gguf = self.model_dir / "vision" / "MiniCPM-o-5_5-vision-F16.gguf"
+        self.vis_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.audio_gguf = self.model_dir / "audio" / "MiniCPM-o-5_5-audio-F16.gguf"
+        self.audio_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.tts_gguf = self.model_dir / "tts" / "MiniCPM-o-5_5-tts-F16.gguf"
+        self.tts_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
+            (self.model_dir / "token2wav-gguf" / fname).write_bytes(b"GGUF" + b"\x00" * 32)
+
+        self.entry = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        self.entry.local_path = str(self.main_gguf)
+        self.entry.vision_path = str(self.vis_gguf)
+        self.entry.size_bytes = 21166323776
+        self.report = _free_b70_report([0])
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _plan(self, opts: planner.LaunchOptions) -> planner.LaunchPlan:
+        with mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}):
+            return planner.build_launch_plan(self.entry, opts, self.report)
+
+    @staticmethod
+    def _flag_val(cmd: list[str], flag: str) -> str | None:
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+    def test_balanced_and_lossless_keep_fp16_kv_and_default_max_slice_nums_9(self):
+        # 1. Balanced default MUST keep --kv f16 (NEVER silently fall back to Q8!) and --max-slice-nums 9
+        p_bal = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_bal.command, "--mode"), "balanced")
+        self.assertEqual(self._flag_val(p_bal.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_bal.command, "--vision"), str(self.vis_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_bal.command, "--max-slice-nums"), "9")
+        self.assertIn("FP16 KV", p_bal.fidelity_badge)
+
+        # 2. Lossless keeps --kv f16 and --max-slice-nums 9, and refuses --kv q8_0
+        p_ll = self._plan(planner.LaunchOptions(quality="lossless", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_ll.command, "--mode"), "lossless")
+        self.assertEqual(self._flag_val(p_ll.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_ll.command, "--max-slice-nums"), "9")
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="lossless", kv="q8_0", use_vision="auto", cards=[0]))
+
+        # 3. Explicit opt-in --kv q8_0 in balanced succeeds; --kv fp4 rejected
+        p_q8 = self._plan(planner.LaunchOptions(quality="balanced", kv="q8_0", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_q8.command, "--kv"), "q8_0")
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="balanced", kv="fp4", use_vision="auto", cards=[0]))
+
+        # 4. Non-strict --quality speed falls back to balanced with FP16 KV (never Q8!)
+        p_spd = self._plan(planner.LaunchOptions(quality="speed", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_spd.command, "--mode"), "balanced")
+        self.assertEqual(self._flag_val(p_spd.command, "--kv"), "f16")
+
+    def test_omni_sidecars_max_slice_nums_override_and_fail_closed_guards(self):
+        # 1. --omni attaches vision + audio + tts + token2wav + quality-first max_slice_nums=9
+        p_omni = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        self.assertEqual(self._flag_val(p_omni.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_omni.command, "--vision"), str(self.vis_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--max-slice-nums"), "9")
+        self.assertEqual(self._flag_val(p_omni.command, "--audio"), str(self.audio_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--tts"), str(self.tts_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--token2wav"), str((self.model_dir / "token2wav-gguf").resolve()))
+        self.assertIn("omni", p_omni.topology_label)
+
+        # 2. Explicit opt-in --max-slice-nums 4 forwarded cleanly; out-of-range rejected
+        p_s4 = self._plan(planner.LaunchOptions(quality="balanced", use_vision=True, max_slice_nums=4, cards=[0]))
+        self.assertEqual(self._flag_val(p_s4.command, "--max-slice-nums"), "4")
+        for bad_ms in (0, 10):
+            with self.assertRaises(ValueError):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision=True, max_slice_nums=bad_ms, cards=[0]))
+
+        # 3. --omni with --no-vision or missing sidecars fails closed with actionable error
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="balanced", use_vision=False, use_omni=True, cards=[0]))
+        self.audio_gguf.unlink()
+        with self.assertRaises(ValueError) as ctx:
+            self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        self.assertIn("b70 pull minicpm-o-5.5 --omni", str(ctx.exception))
+
+    def test_cli_parser_and_opts_plumb_omni_and_max_slice_nums(self):
+        parser = main.build_parser()
+        args = parser.parse_args([
+            "serve", "minicpm-o-5.5", "--quality", "balanced", "--omni", "--max-slice-nums", "9", "--kv", "f16",
+        ])
+        opts = main._opts_from_args(args)
+        self.assertTrue(opts.use_omni)
+        self.assertEqual(opts.max_slice_nums, 9)
+        self.assertEqual(opts.kv, "f16")
+        self.assertEqual(opts.quality, "balanced")
+
+    def test_daemon_load_payload_preserves_minicpmo_kv_omni_and_max_slice_nums(self):
+        from b70_cli import daemon as b70_daemon
+        captured: list[planner.LaunchOptions] = []
+
+        def _fake_build(entry, opts, report=None, free_cards=None):
+            captured.append(opts)
+            return self._plan(opts)
+
+        ctrl = b70_daemon.DaemonController("127.0.0.1", 8001)
+        fake_handle = mock.Mock()
+        fake_handle.plan = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        fake_handle.started_at = 0.0
+        fake_handle.base_url.return_value = "http://127.0.0.1:18199"
+        fake_handle.ctxkeeper_url.return_value = None
+        fake_handle.process.pid = 4242
+        fake_handle.log_path = self.b70_home / "worker.log"
+        fake_handle.health_details = {}
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}),
+            mock.patch.object(b70_daemon, "run_doctor", return_value=self.report),
+            mock.patch.object(b70_daemon, "discover_models", return_value=[self.entry]),
+            mock.patch.object(b70_daemon, "resolve_model", return_value=self.entry),
+            mock.patch.object(b70_daemon, "pick_free_port", return_value=18199),
+            mock.patch.object(b70_daemon, "build_launch_plan", side_effect=_fake_build),
+            mock.patch.object(b70_daemon, "start_worker", return_value=fake_handle),
+        ):
+            ctrl.load_model({
+                "model": "minicpm-o-5.5",
+                "quality": "balanced",
+                "kv": "f16",
+                "use_vision": "auto",
+                "use_omni": True,
+                "max_slice_nums": 9,
+                "cards": [0],
+            })
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].kv, "f16")
+        self.assertTrue(captured[0].use_omni)
+        self.assertEqual(captured[0].max_slice_nums, 9)
+        self.assertEqual(captured[0].quality, "balanced")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

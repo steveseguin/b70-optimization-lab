@@ -29,6 +29,7 @@ from .planner import (
     LaunchOptions,
     LaunchPlan,
     WorkerHandle,
+    _is_minicpmo55_entry,
     _server_supports_flag,
     build_launch_plan,
     normalize_dflash_dir,
@@ -621,8 +622,12 @@ class DaemonController:
                 entry = replace(entry, drafter_path=None)
         opts = LaunchOptions(
             quality=str(payload.get("quality") or ("balanced" if kv in ("q8_0", "fp4") else "lossless")),
-            kv=kv if kv is not None and (kv == "fp4" or Inkling2Adapter.supports(entry) or
-                                       (entry.architecture or "").lower() == "deepseek41") else None,
+            kv=kv if kv is not None and (
+                kv == "fp4"
+                or Inkling2Adapter.supports(entry)
+                or (entry.architecture or "").lower() in ("deepseek41", "muse-glimmer")
+                or _is_minicpmo55_entry(entry)
+            ) else None,
             strict_quality=bool(payload.get("strict_quality", False)),
             tool_dialect=payload.get("tool_dialect", "auto"),
             strict_params=payload.get("strict_params", False),
@@ -636,6 +641,8 @@ class DaemonController:
             port=upstream_port,
             use_drafter=bool(payload.get("use_drafter", True)),
             use_vision=use_vision,
+            use_omni=_payload_bool(payload.get("use_omni", False), "use_omni"),
+            max_slice_nums=payload.get("max_slice_nums"),
             ctxkeeper=ck_enabled,
             ctxkeeper_port=ck_port,
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),

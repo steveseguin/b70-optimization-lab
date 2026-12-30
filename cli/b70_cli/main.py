@@ -225,6 +225,19 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     vision.add_argument("--no-vision", dest="vision", action="store_false",
                         help="Disable the native vision projector.")
     p.add_argument(
+        "--omni",
+        action="store_true",
+        default=False,
+        help="Enable full native omni sidecars for MiniCPM-o 5.5 (vision + audio + TTS + token2wav; requires --slots 1).",
+    )
+    p.add_argument(
+        "--max-slice-nums",
+        type=int,
+        default=None,
+        metavar="1..9",
+        help="MiniCPM-o 5.5 vision slice cap (1..9; defaults to 9 full-detail lossless, never silently reduced).",
+    )
+    p.add_argument(
         "--vision-helper",
         default=None,
         metavar="URL_OR_SPEC",
@@ -309,6 +322,8 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         port=port if port is not None else args.port,
         use_drafter=not args.no_drafter,
         use_vision=args.vision,
+        use_omni=bool(getattr(args, "omni", False)),
+        max_slice_nums=getattr(args, "max_slice_nums", None),
         ctxkeeper=args.ctxkeeper,
         ctxkeeper_port=args.ctxkeeper_port,
         ctxkeeper_budget=args.ctxkeeper_budget,
@@ -783,6 +798,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if not args.model and (
         args.tool_dialect != "auto"
         or args.strict_params
+        or bool(getattr(args, "omni", False))
+        or getattr(args, "max_slice_nums", None) is not None
         or getattr(args, "vision_helper", None) is not None
         or getattr(args, "vision_helper_card", None) is not None
         or getattr(args, "vision_helper_mode", "auto") != "auto"
@@ -808,6 +825,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctx_per_session": args.ctx_per_session,
             "use_drafter": opts.use_drafter,
             "use_vision": opts.use_vision,
+            "use_omni": opts.use_omni,
+            "max_slice_nums": opts.max_slice_nums,
             "ctxkeeper": args.ctxkeeper,
             "ctxkeeper_port": args.ctxkeeper_port,
             "ctxkeeper_budget": args.ctxkeeper_budget,
@@ -899,6 +918,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(deepseek41_flags(opts))
         if args.vision != "auto":
             cmd.append("--vision" if args.vision else "--no-vision")
+        if getattr(args, "omni", False):
+            cmd.append("--omni")
+        if getattr(args, "max_slice_nums", None) is not None:
+            cmd.extend(["--max-slice-nums", str(args.max_slice_nums)])
         if getattr(args, "vision_helper", None) is not None:
             cmd.extend(["--vision-helper", args.vision_helper])
         if getattr(args, "vision_helper_card", None) is not None:
@@ -1002,6 +1025,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctx_per_session": args.ctx_per_session,
         "use_drafter": not args.no_drafter,
         "use_vision": args.vision,
+        "use_omni": bool(getattr(args, "omni", False)),
+        "max_slice_nums": getattr(args, "max_slice_nums", None),
         "ctxkeeper": args.ctxkeeper,
         "ctxkeeper_port": args.ctxkeeper_port,
         "ctxkeeper_budget": args.ctxkeeper_budget,

@@ -146,6 +146,8 @@ class LaunchOptions:
     port: int = 8001
     use_drafter: bool = True
     use_vision: bool | str = False  # CLI and daemon opt into "auto".
+    use_omni: bool = False          # Native omni towers (e.g. MiniCPM-o 5.5 vision + audio + tts + token2wav)
+    max_slice_nums: int | None = None  # MiniCPM-o 5.5 vision slice cap 1..9 (None = quality-first default 9)
     ctxkeeper: bool = False
     ctxkeeper_port: int | None = None
     ctxkeeper_budget: int = 24576
@@ -1773,7 +1775,56 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
     return root, unified, unified is not None and inkling_native_serve_supported(root)
 
 
+def _is_minicpmo55_entry(entry: ModelEntry) -> bool:
+    """Identify MiniCPM-o 5.5 (4-tower Qwen3.5-MoE omni stack, 16-bit KV default in Balanced)."""
+    arch_low = (entry.architecture or "").lower()
+    if arch_low == "minicpmo55":
+        return True
+    if getattr(entry, "modality", "") == "omni" and arch_low in ("qwen35", "qwen35moe"):
+        return True
+    for raw in (entry.id, entry.name, entry.local_path or "", entry.vision_path or ""):
+        low = str(raw).lower()
+        if "minicpm-o" in low or "minicpmo" in low:
+            return True
+    return False
+
+
+def _minicpmo55_omni_sidecars(entry: ModelEntry) -> dict[str, Path | None]:
+    """Locate colocated MiniCPM-o 5.5 omni tower files (audio, tts, token2wav dir) on Linux & Windows."""
+    out: dict[str, Path | None] = {"audio": None, "tts": None, "token2wav": None}
+    if not entry.local_path:
+        return out
+    model_dir = Path(entry.local_path).expanduser().resolve().parent
+    files = list(getattr(entry, "files", None) or ())
+
+    def _find_role_file(role: str, fallback_names: tuple[str, ...], fallback_subdir: str) -> Path | None:
+        for spec in files:
+            if spec.role == role:
+                for cand in (
+                    (model_dir / spec.hf_subdir / spec.filename) if spec.hf_subdir else None,
+                    model_dir / spec.filename,
+                ):
+                    if cand is not None and cand.is_file():
+                        return cand.resolve()
+        for name in fallback_names:
+            for cand in (model_dir / fallback_subdir / name, model_dir / name):
+                if cand.is_file():
+                    return cand.resolve()
+        return None
+
+    out["audio"] = _find_role_file("audio", ("MiniCPM-o-5_5-audio-F16.gguf",), "audio")
+    out["tts"] = _find_role_file("tts", ("MiniCPM-o-5_5-tts-F16.gguf",), "tts")
+
+    t2w_required = ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf")
+    for cand_dir in (model_dir / "token2wav-gguf", model_dir):
+        if cand_dir.is_dir() and all((cand_dir / fname).is_file() for fname in t2w_required):
+            out["token2wav"] = cand_dir.resolve()
+            break
+    return out
+
+
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
+    is_minicpmo55 = _is_minicpmo55_entry(entry)
     if opts.kv is not None:
         if entry.architecture.lower() == DEEPSEEK41_ARCH:
             if opts.kv not in ("f16", "fp4"):
@@ -1783,8 +1834,25 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
                 raise ValueError("--kv for muse-glimmer must be f16 or q8_0")
             if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
                 raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
+        elif is_minicpmo55:
+            if opts.kv not in ("f16", "q8", "q8_0"):
+                raise ValueError("--kv for minicpm-o-5.5 must be f16 or q8_0")
+            if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
+                raise ValueError("minicpm-o-5.5 --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         elif _select_adapter(entry).name != "inkling2":
             raise ValueError("--kv overrides are supported for Inkling-2 only")
+    if type(opts.use_omni) is not bool:
+        raise ValueError("Invalid use_omni setting")
+    if opts.use_omni:
+        if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
+            raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
+        if opts.use_vision is False:
+            raise ValueError("--omni cannot be combined with --no-vision")
+    if opts.max_slice_nums is not None:
+        if type(opts.max_slice_nums) is not int or not 1 <= opts.max_slice_nums <= 9:
+            raise ValueError(f"--max-slice-nums must be an integer from 1 to 9 (got {opts.max_slice_nums!r})")
+        if not is_minicpmo55:
+            raise ValueError(f"--max-slice-nums is supported for MiniCPM-o 5.5 only (got '{entry.id}')")
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
         raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
     if (opts.xeh is not None or opts.prefill_borrow is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
@@ -2700,19 +2768,32 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--dflash-spec"):
                 raise ValueError("Installed Arcane bundle does not support --dflash-spec; update the B70 runtime release.")
 
+        is_minicpmo55 = _is_minicpmo55_entry(entry)
         quality_warning: str | None = None
-        if arch_low == "muse-glimmer":
+        if arch_low == "muse-glimmer" or is_minicpmo55:
+            kv_label = "muse-glimmer" if arch_low == "muse-glimmer" else "minicpm-o-5.5"
             if opts.kv not in (None, "f16", "q8", "q8_0"):
-                raise ValueError(f"--kv for muse-glimmer must be f16 or q8_0 (got {opts.kv!r})")
+                raise ValueError(f"--kv for {kv_label} must be f16 or q8_0 (got {opts.kv!r})")
             if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
-                raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
+                raise ValueError(f"{kv_label} --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         if opts.quality == "lossless":
             kv_arg = "f16"
             mode_arg = "lossless"
             effective_quality = "lossless"
             fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
-        elif arch_low == "muse-glimmer":
-            mode_arg = effective_quality = opts.quality
+        elif arch_low == "muse-glimmer" or is_minicpmo55:
+            if opts.quality == "speed" and is_minicpmo55:
+                if opts.strict_quality:
+                    raise ValueError(
+                        "Engine 'b70-universal' supports lossless (FP16 KV) and balanced (FP16 KV default) "
+                        "for minicpm-o-5.5; speed tier is qwen4exp-only (--strict-quality set)."
+                    )
+                mode_arg = effective_quality = "balanced"
+                quality_warning = (
+                    "minicpm-o-5.5 runs 'balanced' with FP16 KV by default for --quality speed."
+                )
+            else:
+                mode_arg = effective_quality = opts.quality
             if opts.kv in ("q8", "q8_0"):
                 kv_arg = "q8_0"
                 fidelity_badge = f"{mode_arg.upper()} | Q8_0 KV | Arcane Xe2"
@@ -2944,14 +3025,25 @@ class B70UniversalAdapter:
                 if not _server_supports_flag(server_py, "--spec"):
                     raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
                 cmd.extend(["--spec", str(muse_depth)])
+        if opts.use_omni:
+            if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
+                raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
+            if opts.use_vision is False:
+                raise ValueError("--omni cannot be combined with --no-vision")
+            if eff_slots != 1:
+                raise ValueError(
+                    f"--omni runs one sequence per replica (--slots 1); got {eff_slots} slots. "
+                    "Use --profile single/long-ctx, or --slots 1."
+                )
         native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
-        if opts.use_vision is True and not native_vision:
+        eff_vision_opts = replace(opts, use_vision=True) if opts.use_omni else opts
+        if eff_vision_opts.use_vision is True and not native_vision:
             raise ValueError(
                 "--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, "
                 "LFM2-VL or muse-glimmer); "
                 f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
             )
-        projector = _vision_projector(entry, opts, eligible=native_vision and eff_slots == 1)
+        projector = _vision_projector(entry, eff_vision_opts, eligible=native_vision and eff_slots == 1)
         if projector:
             if eff_slots != 1:
                 raise ValueError(
@@ -2960,8 +3052,33 @@ class B70UniversalAdapter:
                 )
             if _server_supports_flag(server_py, "--vision"):
                 cmd.extend(["--vision", str(projector.resolve())])
-            elif opts.use_vision is True:
+            elif eff_vision_opts.use_vision is True:
                 raise ValueError(f"Installed Arcane bundle does not support --vision. {BUNDLE_UPGRADE}")
+        if is_minicpmo55 and "--vision" in cmd:
+            target_slices = 9 if opts.max_slice_nums is None else opts.max_slice_nums
+            if _server_supports_flag(server_py, "--max-slice-nums"):
+                cmd.extend(["--max-slice-nums", str(target_slices)])
+            elif opts.max_slice_nums is not None:
+                raise ValueError(
+                    f"Installed universal_server.py does not support --max-slice-nums. {BUNDLE_UPGRADE}"
+                )
+        elif opts.max_slice_nums is not None:
+            raise ValueError("--max-slice-nums requires MiniCPM-o 5.5 with native --vision enabled")
+
+        omni_attached = False
+        if opts.use_omni:
+            sidecars = _minicpmo55_omni_sidecars(entry)
+            missing_towers = [k for k in ("audio", "tts", "token2wav") if sidecars[k] is None]
+            if missing_towers:
+                raise ValueError(
+                    f"--omni for '{entry.id}' requires local {', '.join(missing_towers)} sidecars; "
+                    f"run: b70 pull {entry.id} --omni"
+                )
+            for flag, key in (("--audio", "audio"), ("--tts", "tts"), ("--token2wav", "token2wav")):
+                tower_path = sidecars[key]
+                if tower_path is not None and _server_supports_flag(server_py, flag):
+                    cmd.extend([flag, str(tower_path)])
+            omni_attached = True
         _preflight_universal_bundle(
             entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
             draft=draft_path is not None, muse_tp=muse_tp,
@@ -3011,6 +3128,10 @@ class B70UniversalAdapter:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
             extra_lbl.append(f"lookup={opts.lookup}")
+        if omni_attached:
+            extra_lbl.append("omni")
+        if is_minicpmo55 and "--vision" in cmd:
+            extra_lbl.append(f"max_slice_nums={9 if opts.max_slice_nums is None else opts.max_slice_nums}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
 
         num_replicas = max(1, len(replica_groups))

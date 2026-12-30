@@ -271,8 +271,31 @@ def route_single_pass_decision(
         )
     if calibration is None:
         raise D1ContractError("Missing calibration.json metadata; refusing uncalibrated decision")
+    if (
+        not isinstance(calibration.accept_threshold, (int, float))
+        or isinstance(calibration.accept_threshold, bool)
+        or not math.isfinite(calibration.accept_threshold)
+        or not (0.0 < float(calibration.accept_threshold) <= 1.0)
+    ):
+        raise D1ContractError(
+            f"accept_threshold must be finite and in (0, 1], got {calibration.accept_threshold!r}"
+        )
+    if (
+        not isinstance(calibration.min_margin, (int, float))
+        or isinstance(calibration.min_margin, bool)
+        or not math.isfinite(calibration.min_margin)
+        or not (0.0 < float(calibration.min_margin) <= 1.0)
+    ):
+        raise D1ContractError(
+            f"min_margin must be finite and in (0, 1], got {calibration.min_margin!r}"
+        )
     if len(option_labels) < 2 or len(option_labels) != len(answer_code_ids) or len(option_labels) != len(raw_logits):
         raise D1ContractError("option_labels, answer_code_ids, and raw_logits must align with >= 2 options")
+    uniform_floor = 1.0 / len(option_labels)
+    if float(calibration.accept_threshold) <= uniform_floor:
+        raise D1ContractError(
+            f"accept_threshold={calibration.accept_threshold} must exceed uniform tie probability {uniform_floor:.4f}"
+        )
     if len(set(option_labels)) != len(option_labels) or len(set(answer_code_ids)) != len(answer_code_ids):
         raise D1ContractError("Duplicate option labels or answer_code_ids are forbidden")
     if any(not isinstance(tid, int) or isinstance(tid, bool) or tid < 0 for tid in answer_code_ids):
@@ -295,10 +318,10 @@ def route_single_pass_decision(
         else top_prob
     )
 
-    if calibrated_conf >= calibration.accept_threshold and margin >= calibration.min_margin:
+    if calibrated_conf >= calibration.accept_threshold and margin > 0.0 and margin >= calibration.min_margin:
         action = "accept"
         abstain_reason = None
-    elif margin < calibration.min_margin:
+    elif margin <= 0.0 or margin < calibration.min_margin:
         action = "escalate"
         abstain_reason = "ambiguous_near_tie_margin"
     else:
@@ -546,6 +569,39 @@ class TestD12BCalibrationAndSetMask791(unittest.TestCase):
                 raw_logits=[3.0, 0.0],
                 calibration=cfg,
             )
+
+        # #791 auditor residual: invalid/negative/zero/NaN/Inf thresholds MUST fail closed,
+        # and exact tied logits MUST NEVER be accepted regardless of lexical option order!
+        for bad_cfg in (
+            D1CalibrationConfig(accept_threshold=-1.0, min_margin=-1.0),
+            D1CalibrationConfig(accept_threshold=0.5, min_margin=0.1),   # <= 1/2 uniform tie floor
+            D1CalibrationConfig(accept_threshold=0.8, min_margin=0.0),   # non-positive margin
+            D1CalibrationConfig(accept_threshold=float("nan"), min_margin=0.1),
+            D1CalibrationConfig(accept_threshold=0.8, min_margin=float("inf")),
+            D1CalibrationConfig(accept_threshold=1.5, min_margin=0.1),
+        ):
+            with self.assertRaises(D1ContractError):
+                route_single_pass_decision(
+                    endpoint="/v1/system_one",
+                    question_type="yes_no",
+                    option_labels=["yes", "no"],
+                    answer_code_ids=[10, 11],
+                    raw_logits=[1.0, 1.0],
+                    calibration=bad_cfg,
+                )
+
+        # Exact tie under valid config strictly abstains & escalates
+        res_exact_tie = route_single_pass_decision(
+            endpoint="/v1/system_one",
+            question_type="yes_no",
+            option_labels=["alpha", "beta"],
+            answer_code_ids=[10, 11],
+            raw_logits=[2.0, 2.0],
+            calibration=cfg,
+        )
+        self.assertEqual(res_exact_tie["action"], "escalate")
+        self.assertIsNone(res_exact_tie["selected_option"])
+        self.assertEqual(res_exact_tie["abstain_reason"], "ambiguous_near_tie_margin")
 
     def test_06_repo_anchors_lfm3_reuse_non_promotion_and_zero_sleep_hygiene(self) -> None:
         # Confirm real repo anchors referenced by docs/d1-2b-intake-791-plan.md

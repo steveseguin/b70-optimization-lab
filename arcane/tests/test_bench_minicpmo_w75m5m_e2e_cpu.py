@@ -833,10 +833,49 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
 
         self.assertTrue(res_real["native_slice_cache_supported"])
         self.assertTrue(res_real["native_slice_cache_verified"])
+        self.assertFalse(res_real["per_slice_cache_verified"])
+        self.assertEqual(res_real["cache_granularity"], "whole_image_key_repeat")
+        self.assertEqual(res_real["parity_basis"], "rows_chunks_token_ids")
+        self.assertIsNone(res_real["cohorts"][1]["summary"]["memcmp_parity_vs_full_all_frames"])
+        self.assertTrue(res_real["cohorts"][1]["summary"]["rows_chunks_token_parity_vs_full"])
         self.assertEqual(res_real["exact_cache_measured_hits"], 2)
         self.assertTrue(res_real["exact_cache_parity_ok"])
         self.assertEqual(len(res_real["cohorts"]), 3)
         self.assertTrue(res_real["ok"])
+
+    def test_wave_dt_796_suite_d_absent_inspector_reports_unknown_and_not_proven(self) -> None:
+        """#796 residual: live Suite D without engine_inspector reports unknown/unverified prompt-ID proof."""
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-w75m5m-live-ws-no-insp",
+            pid=9302,
+            tok=tok,
+            max_cache_pictures=16,
+        )
+
+        def _adapter_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            return us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok).as_callbacks()
+
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
+            eng, omni_video_pipeline_factory=_adapter_factory
+        )
+        try:
+            res = harness.run_suite_d_796_realtime_ws(
+                server_url=f"http://{addr}",
+                allow_offline_stub=False,
+                engine_inspector=None,
+            )
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+        self.assertTrue(res["cancel_verified"])
+        self.assertTrue(res["reset_isolation_verified"])
+        self.assertFalse(res["prompt_id_proof_verified"])
+        self.assertIsNone(res["checks"]["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"])
+        self.assertIsNone(res["checks"]["session_reset_epoch_isolation"]["negative_leakage_ok"])
 
 
 if __name__ == "__main__":
