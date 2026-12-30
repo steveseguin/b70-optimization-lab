@@ -6,15 +6,15 @@
 //
 // Format specification (Q4_F — 132 bytes / 256 weights = 4.125 bits/weight):
 //   - Group size: 256 weights per block (matches Meta's official Muse-Glimmer-1.5-30B-INT4
-//     group-256 checkpoint with fractional zero-point offsets!).
-//   - Exact binary layout (132 bytes total, natural 2-byte alignment, zero trailing padding):
-//       uint8_t  qs[128]   : 256 unsigned 4-bit nibbles q_i in [0, 15], packed 2 per byte:
+//     group-256 checkpoint with fractional zero-point offsets & upstream llama.cpp #35521 ggml-common.h).
+//   - Exact upstream wire layout (132 bytes total, natural 2-byte alignment, zero trailing padding):
+//       uint16_t d         : bytes 0..1   — IEEE-754 binary16 scale (`ggml_half d`)
+//       uint16_t o         : bytes 2..3   — IEEE-754 binary16 fractional offset (`ggml_half o`)
+//       uint8_t  qs[128]   : bytes 4..131 — 256 unsigned 4-bit nibbles q_i in [0, 15], packed 2 per byte:
 //                              even index (2*k)     -> low nibble  (qs[k] & 0x0Fu)
 //                              odd  index (2*k + 1) -> high nibble (qs[k] >> 4)
-//       uint16_t d_fp16    : IEEE-754 binary16 scale (`scale`)
-//       uint16_t off_fp16  : IEEE-754 binary16 fractional offset (`offset`, e.g. -7.5 or fractional zp)
 //   - Exact dequantization law:
-//       w_i = (float(q_i) + fp16_to_fp32(off_fp16)) * fp16_to_fp32(d_fp16)
+//       w_i = (float(q_i) + fp16_to_fp32(o)) * fp16_to_fp32(d)
 //     where fp16_to_fp32 / fp32_to_fp16 implement exact IEEE-754 binary16 round-to-nearest-even
 //     including signed zero, subnormals, max finite 65504.0f, Inf, and quiet NaN propagation.
 
@@ -34,11 +34,14 @@ inline constexpr uint32_t kBlockBytes = 132u; // 128 B nibbles + 2 B fp16 scale 
 inline constexpr double kBitsPerWeight = (static_cast<double>(kBlockBytes) * 8.0) / static_cast<double>(kBlockElems); // 4.125
 
 struct BlockQ4F {
-    uint8_t qs[kNibbleBytes]{};
-    uint16_t d_fp16 = 0u;
-    uint16_t off_fp16 = 0u;
+    uint16_t d = 0u;              // bytes 0..1: IEEE-754 binary16 scale (ggml_half d)
+    uint16_t o = 0u;              // bytes 2..3: IEEE-754 binary16 fractional offset (ggml_half o)
+    uint8_t qs[kNibbleBytes]{};   // bytes 4..131: 256 unsigned 4-bit nibbles
 };
 
+static_assert(offsetof(BlockQ4F, d) == 0u, "BlockQ4F::d must be at byte offset 0 (upstream ggml-common.h)");
+static_assert(offsetof(BlockQ4F, o) == 2u, "BlockQ4F::o must be at byte offset 2 (upstream ggml-common.h)");
+static_assert(offsetof(BlockQ4F, qs) == 4u, "BlockQ4F::qs must be at byte offset 4 (upstream ggml-common.h)");
 static_assert(sizeof(BlockQ4F) == kBlockBytes, "BlockQ4F must be strictly 132 bytes (4.125 bpw)");
 static_assert(alignof(BlockQ4F) == 2u, "BlockQ4F alignment must be 2 bytes");
 
@@ -127,7 +130,7 @@ inline constexpr bool fp16_is_subnormal(uint16_t h) noexcept {
 }
 
 inline constexpr bool block_headers_finite(const BlockQ4F& blk) noexcept {
-    return fp16_is_finite(blk.d_fp16) && fp16_is_finite(blk.off_fp16);
+    return fp16_is_finite(blk.d) && fp16_is_finite(blk.o);
 }
 
 // ---- Exact Bit-Level Pack / Unpack ----
@@ -149,8 +152,8 @@ inline constexpr void set_nibble(BlockQ4F& blk, uint32_t idx, uint8_t q4) noexce
 // Pack 256 unsigned 4-bit codes q[0..255] + FP16 scale & FP16 fractional offset directly (0 loss).
 inline BlockQ4F pack_exact_codes(const uint8_t* codes256, uint16_t d_fp16, uint16_t off_fp16) noexcept {
     BlockQ4F blk{};
-    blk.d_fp16 = d_fp16;
-    blk.off_fp16 = off_fp16;
+    blk.d = d_fp16;
+    blk.o = off_fp16;
     for (uint32_t k = 0; k < kNibbleBytes; ++k) {
         const uint8_t lo = static_cast<uint8_t>(codes256[2u * k] & 0x0Fu);
         const uint8_t hi = static_cast<uint8_t>(codes256[2u * k + 1u] & 0x0Fu);
@@ -174,25 +177,25 @@ inline BlockQ4F quantize_block_q4f(const float* w256) noexcept {
     if (!(span > 0.0f) || !std::isfinite(span)) {
         // Constant block: scale = 1.0 (if non-zero constant) or 0.0, offset = w_min, q = 0.
         if (w_min == 0.0f || !std::isfinite(w_min)) {
-            blk.d_fp16 = fp32_to_fp16_rne(0.0f);
-            blk.off_fp16 = fp32_to_fp16_rne(0.0f);
+            blk.d = fp32_to_fp16_rne(0.0f);
+            blk.o = fp32_to_fp16_rne(0.0f);
         } else {
-            blk.d_fp16 = fp32_to_fp16_rne(1.0f);
-            blk.off_fp16 = fp32_to_fp16_rne(w_min);
+            blk.d = fp32_to_fp16_rne(1.0f);
+            blk.o = fp32_to_fp16_rne(w_min);
         }
         return blk;
     }
     const uint16_t d_h = fp32_to_fp16_rne(span / 15.0f);
     const float d = fp16_to_fp32(d_h);
     if (!(d > 0.0f) || !std::isfinite(d)) {
-        blk.d_fp16 = 0u;
-        blk.off_fp16 = 0u;
+        blk.d = 0u;
+        blk.o = 0u;
         return blk;
     }
     const uint16_t off_h = fp32_to_fp16_rne(w_min / d);
     const float off = fp16_to_fp32(off_h);
-    blk.d_fp16 = d_h;
-    blk.off_fp16 = off_h;
+    blk.d = d_h;
+    blk.o = off_h;
 
     const float inv_d = 1.0f / d;
     for (uint32_t i = 0; i < kBlockElems; ++i) {
@@ -205,8 +208,8 @@ inline BlockQ4F quantize_block_q4f(const float* w256) noexcept {
 
 // Exact dequantization of 256 weights: w_i = (float(q_i) + offset) * scale.
 inline void dequantize_block_q4f(const BlockQ4F& blk, float* out256) noexcept {
-    const float d = fp16_to_fp32(blk.d_fp16);
-    const float off = fp16_to_fp32(blk.off_fp16);
+    const float d = fp16_to_fp32(blk.d);
+    const float off = fp16_to_fp32(blk.o);
     for (uint32_t k = 0; k < kNibbleBytes; ++k) {
         const uint8_t b = blk.qs[k];
         const float q0 = static_cast<float>(b & 0x0Fu);
@@ -218,8 +221,8 @@ inline void dequantize_block_q4f(const BlockQ4F& blk, float* out256) noexcept {
 
 // Exact FP64 dot-product reference against FP32 activation vector x[256].
 inline double dot_block_q4f_fp64(const BlockQ4F& blk, const float* x256) noexcept {
-    const double d = static_cast<double>(fp16_to_fp32(blk.d_fp16));
-    const double off = static_cast<double>(fp16_to_fp32(blk.off_fp16));
+    const double d = static_cast<double>(fp16_to_fp32(blk.d));
+    const double off = static_cast<double>(fp16_to_fp32(blk.o));
     double acc = 0.0;
     for (uint32_t k = 0; k < kNibbleBytes; ++k) {
         const uint8_t b = blk.qs[k];
@@ -234,8 +237,8 @@ inline double dot_block_q4f_fp64(const BlockQ4F& blk, const float* x256) noexcep
 // Factored FP32 dot product suitable for GPU GEMV/DPAS:
 //   dot = d * (sum_i (q_i * x_i) + off * sum_i x_i)
 inline float dot_block_q4f_factored_fp32(const BlockQ4F& blk, const float* x256) noexcept {
-    const float d = fp16_to_fp32(blk.d_fp16);
-    const float off = fp16_to_fp32(blk.off_fp16);
+    const float d = fp16_to_fp32(blk.d);
+    const float off = fp16_to_fp32(blk.o);
     float qx = 0.0f;
     float xsum = 0.0f;
     for (uint32_t k = 0; k < kNibbleBytes; ++k) {
@@ -251,8 +254,8 @@ inline float dot_block_q4f_factored_fp32(const BlockQ4F& blk, const float* x256)
 
 // Direct dequantized FP32 dot product: sum_i ((q_i + off) * d) * x_i.
 inline float dot_block_q4f_direct_fp32(const BlockQ4F& blk, const float* x256) noexcept {
-    const float d = fp16_to_fp32(blk.d_fp16);
-    const float off = fp16_to_fp32(blk.off_fp16);
+    const float d = fp16_to_fp32(blk.d);
+    const float off = fp16_to_fp32(blk.o);
     float acc = 0.0f;
     for (uint32_t k = 0; k < kNibbleBytes; ++k) {
         const uint8_t b = blk.qs[k];

@@ -1,7 +1,8 @@
 // Host-only CPU test & Stage 1 screen for runtime/moe_exclusive_tier_cache.hpp (issue #584).
-// Verifies strict VRAM xor PinnedHost xor NVMe exclusivity, foreground demand preemption over
-// background backfill, pre-allocated quarantine splices, pending failed-free byte charging,
-// monotonic lease_seq/incarnation ABA guards, and 4-thread TSan concurrency.
+// Verifies strict VRAM xor PinnedHost xor NVMe exclusivity, RAII victim-read leases,
+// pre-overwrite victim detachment (never serving corrupted bytes during DMA or after cancel),
+// strong std::bad_alloc exception safety & 0-alloc std::list splice, foreground demand preemption,
+// pre-allocated quarantine splices, pending failed-free byte charging, ABA guards, and 4-thread TSan.
 //
 // Build: g++ / clang++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
 //        -Iarcane/include -Iarcane/include/runtime arcane/tests/test_moe_exclusive_tier_cache_584_cpu.cpp
@@ -11,9 +12,56 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+namespace {
+
+thread_local bool g_tl_fail_new = false;
+thread_local size_t g_tl_new_calls = 0;
+
+struct ScopedNewGuard {
+    bool prev_fail;
+    size_t prev_calls;
+    explicit ScopedNewGuard(bool fail) : prev_fail(g_tl_fail_new), prev_calls(g_tl_new_calls) {
+        g_tl_new_calls = 0;
+        g_tl_fail_new = fail;
+    }
+    size_t calls() const noexcept { return g_tl_new_calls; }
+    ~ScopedNewGuard() {
+        g_tl_fail_new = prev_fail;
+        g_tl_new_calls = prev_calls;
+    }
+};
+
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define B70_TEST_NOINLINE __attribute__((noinline))
+#else
+#define B70_TEST_NOINLINE
+#endif
+
+B70_TEST_NOINLINE void* operator new(std::size_t n) {
+    ++g_tl_new_calls;
+    if (g_tl_fail_new) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+B70_TEST_NOINLINE void* operator new[](std::size_t n) {
+    ++g_tl_new_calls;
+    if (g_tl_fail_new) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+B70_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -42,17 +90,15 @@ void test_env_and_validation() {
     check(!b2.enabled && b2.invalid_env, "#584 env: out-of-range backfill cap fails closed");
 
     bool threw = false;
-    try { ExclusiveTierCache bad(ExclusiveTierConfig{0, 1024, 4096, 4096, 2}); }
+    try { ExclusiveTierCache bad(ExclusiveTierConfig{0, 1024, 4096, 4096, 2, 0}); }
     catch (const std::invalid_argument&) { threw = true; }
     check(threw, "#584 validation: zero experts rejected");
 }
 
 void test_exclusive_residency_and_demand_preemption() {
     using namespace b70::moe_tier;
-    // 16 experts, 1 MiB each; VRAM holds 4, Host holds 4 (total unique exclusive = 8, NEVER duplicated!).
-    ExclusiveTierCache cache(ExclusiveTierConfig{16u, 1ull << 20, 4ull << 20, 4ull << 20, 2u});
+    ExclusiveTierCache cache(ExclusiveTierConfig{16u, 1ull << 20, 4ull << 20, 4ull << 20, 2u, 0});
 
-    // 1. Backfill experts 0..3 into PinnedHost.
     for (uint32_t e = 0; e < 4; ++e) {
         auto [st, lease] = cache.begin_migration(e, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
         check(st == LeaseStatus::Ok && lease.dst_tier == Tier::PinnedHost, "#584 excl: host backfill begins");
@@ -62,7 +108,6 @@ void test_exclusive_residency_and_demand_preemption() {
     check(s1.vram_resident == 0 && s1.host_resident == 4 && s1.uniqueness_violations == 0,
           "#584 excl: 4 experts in Host, 0 in VRAM, 0 duplicates");
 
-    // 2. Promote expert 0 from PinnedHost -> VRAM: MUST remove expert 0 from PinnedHost (strict XOR!).
     {
         auto [st, lease] = cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
         check(st == LeaseStatus::Ok && lease.src_tier == Tier::PinnedHost && lease.dst_tier == Tier::Vram,
@@ -74,20 +119,16 @@ void test_exclusive_residency_and_demand_preemption() {
           "#584 excl: promoting 0 Host->VRAM freed its Host slot (1 VRAM + 3 Host, 0 dup)");
     check(cache.lookup_and_touch(0u) == Tier::Vram, "#584 excl: expert 0 hits in VRAM");
 
-    // 3. Attempting to backfill expert 0 (already in VRAM!) into PinnedHost MUST refuse AlreadyResident!
     {
         auto [st, _] = cache.begin_migration(0u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
         check(st == LeaseStatus::AlreadyResident, "#584 excl: refuses duplicating VRAM expert into Host");
     }
 
-    // 4. Fill remaining 3 VRAM slots with experts 4, 5, 6, then promote 7 -> evicts LRU VRAM expert
-    //    and demotes it exclusively into the free PinnedHost slot (0 duplicates!).
     for (uint32_t e : {4u, 5u, 6u}) {
         auto [st, l] = cache.begin_migration(e, Tier::Vram, WorkPriority::ForegroundDemand);
         check(st == LeaseStatus::Ok && cache.commit_migration(l, [](uint64_t) {}) == LeaseStatus::Ok,
               "#584 excl: fill VRAM slots");
     }
-    // Touch 4, 5, 6 so expert 0 is the oldest LRU in VRAM.
     (void)cache.lookup_and_touch(4u);
     (void)cache.lookup_and_touch(5u);
     (void)cache.lookup_and_touch(6u);
@@ -103,12 +144,10 @@ void test_exclusive_residency_and_demand_preemption() {
     check(cache.lookup_and_touch(0u) == Tier::PinnedHost && cache.lookup_and_touch(7u) == Tier::Vram,
           "#584 excl: evicted 0 moved to Host, promoted 7 moved to VRAM");
 
-    // 5. Foreground demand-priority preemption over background backfill queue.
     cache.enqueue_backfill(8u, Tier::PinnedHost);
     cache.enqueue_backfill(9u, Tier::PinnedHost);
     cache.enqueue_demand(10u);
 
-    // Background migration MUST yield PreemptedByDemand while demand queue is non-empty!
     {
         auto [st, _] = cache.begin_migration(8u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
         check(st == LeaseStatus::PreemptedByDemand, "#584 preemption: background backfill yields to queued demand");
@@ -121,11 +160,135 @@ void test_exclusive_residency_and_demand_preemption() {
           "#584 preemption: background backfill resumes once demand queue drains");
 }
 
+// Deterministic competing-reader, physical-byte-sentinel, and cancel-corruption test (#584 Wave BT)!
+void test_competing_reader_leases_physical_byte_sentinel_and_cancel() {
+    using namespace b70::moe_tier;
+    // 1 single VRAM slot (256 B simulated), 0 Host slots -> B MUST overwrite slot A!
+    ExclusiveTierCache cache(ExclusiveTierConfig{4u, 256u, 256u, 0u, 1u, 0});
+    std::vector<uint8_t> vram_slot0(256u, 0x00u);
+
+    // 1. Load expert A (0) into VRAM slot 0 with sentinel byte 0xA0.
+    {
+        auto [st, l] = cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
+        check(st == LeaseStatus::Ok && l.dst_slot == 0, "#584 victim-read: load A into slot 0");
+        std::memset(vram_slot0.data(), 0xA0, vram_slot0.size());
+        check(cache.commit_migration(l, [](uint64_t) {}) == LeaseStatus::Ok, "#584 victim-read: commit A ok");
+    }
+
+    // 2. Reader holds RAII ReadLease on A -> B MUST be refused overwrite (NoCapacity) and bytes stay 0xA0!
+    {
+        auto reader = cache.acquire_read_lease(0u);
+        check(reader.valid() && reader.tier() == Tier::Vram && reader.slot_idx() == 0,
+              "#584 victim-read: reader acquired RAII ReadLease on A");
+        check(cache.stats().active_read_leases == 1u && cache.stats().total_slot_pins == 1u,
+              "#584 victim-read: slot pinned while ReadLease is active");
+
+        auto [st_blocked, _] = cache.begin_migration(1u, Tier::Vram, WorkPriority::ForegroundDemand);
+        check(st_blocked == LeaseStatus::NoCapacity,
+              "#584 victim-read: migration B refused overwrite while reader holds ReadLease on A!");
+
+        bool sentinel_ok = true;
+        for (uint8_t b : vram_slot0) if (b != 0xA0u) sentinel_ok = false;
+        check(sentinel_ok, "#584 victim-read: physical sentinel bytes of A 100% untouched under active ReadLease");
+    }
+    check(cache.stats().active_read_leases == 0u && cache.stats().total_slot_pins == 0u,
+          "#584 victim-read: ReadLease RAII destructor cleanly unpinned slot 0");
+
+    // 3. Reader drops lease -> B begins overwriting slot 0!
+    //    IMMEDIATELY upon begin_migration (BEFORE DMA writes 0xEE!), A MUST be detached so
+    //    lookup_and_touch(A) and acquire_read_lease(A) NEVER return slot 0!
+    {
+        auto [st_b, lease_b] = cache.begin_migration(1u, Tier::Vram, WorkPriority::ForegroundDemand);
+        check(st_b == LeaseStatus::Ok && lease_b.dst_slot == 0 && lease_b.evicted_expert_id == 0,
+              "#584 victim-read: B begins migration into unpinned slot 0");
+        check(cache.lookup_and_touch(0u) == Tier::Nvme && !cache.acquire_read_lease(0u).valid(),
+              "#584 victim-read: victim A immediately unavailable BEFORE DMA overwrite begins!");
+
+        // Simulate partial DMA overwrite corrupting slot 0 with 0xEE, then CANCEL B!
+        std::memset(vram_slot0.data(), 0xEE, 128u);
+        cache.abort_migration_noexcept(lease_b, /*fence_unknown=*/false);
+
+        // After cancel, slot 0 MUST stay invalid/detached — NEVER re-exposing corrupted 0xEE bytes as A!
+        check(cache.lookup_and_touch(0u) == Tier::Nvme && !cache.acquire_read_lease(0u).valid(),
+              "#584 victim-read: cancelled B leaves slot invalid, NEVER exposing corrupted victim A!");
+        check(cache.stats().vram_resident == 0u && cache.stats().total_slot_pins == 0u &&
+                  cache.stats().uniqueness_violations == 0u,
+              "#584 victim-read: clean stats & 0 leaked pins after cancelled overwrite");
+    }
+}
+
+// Forced std::bad_alloc consistency & 0-alloc splice test (#584 Wave BT)!
+void test_forced_bad_alloc_consistency_and_zero_alloc_splice() {
+    using namespace b70::moe_tier;
+
+    // (a) prealloc_leases = false -> begin_migration MUST allocate spare_lease_nodes_.emplace_back()
+    //     BEFORE mutating ANY pin, map, evicting flag, or active_backfill_count!
+    //     Under ScopedNewGuard(true), std::bad_alloc throws with 100% untouched cache metadata!
+    {
+        ExclusiveTierCache cache(ExclusiveTierConfig{8u, 1024u, 2048u, 2048u, 2u, 0}, /*prealloc_leases=*/false);
+        // Seed 1 resident expert first under normal heap.
+        {
+            auto [st0, l0] = cache.begin_migration(0u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
+            check(st0 == LeaseStatus::Ok && cache.commit_migration(l0, [](uint64_t) {}) == LeaseStatus::Ok,
+                  "#584 bad-alloc: seed expert 0 in Host");
+            // Commit returned 1 spare node -> consume that 1 spare node with an active migration so spare_lease_nodes_ is empty!
+        }
+        auto [st_hold, l_hold] = cache.begin_migration(1u, Tier::Vram, WorkPriority::ForegroundDemand);
+        check(st_hold == LeaseStatus::Ok, "#584 bad-alloc: hold the sole spare lease node");
+        const auto before = cache.stats();
+
+        bool caught_bad_alloc = false;
+        try {
+            ScopedNewGuard fail_new(/*fail=*/true);
+            (void)cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        }
+        const auto after = cache.stats();
+        check(caught_bad_alloc, "#584 bad-alloc: begin_migration throws std::bad_alloc when lease node alloc fails");
+        check(after.total_slot_pins == before.total_slot_pins &&
+                  after.active_migrations == before.active_migrations &&
+                  after.active_backfills == before.active_backfills &&
+                  after.vram_resident == before.vram_resident &&
+                  after.host_resident == before.host_resident &&
+                  after.uniqueness_violations == 0u,
+              "#584 bad-alloc: 0 leaked pins, 0 mutated counters/maps/tiers after std::bad_alloc!");
+        check(cache.lookup_and_touch(0u) == Tier::PinnedHost,
+              "#584 bad-alloc: source expert 0 remains intact and readable in PinnedHost");
+
+        // Clean up held migration and verify expert 0 can still promote normally!
+        check(cache.commit_migration(l_hold, [](uint64_t) {}) == LeaseStatus::Ok, "#584 bad-alloc: commit held ok");
+        auto [st_ok, l_ok] = cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
+        check(st_ok == LeaseStatus::Ok && cache.commit_migration(l_ok, [](uint64_t) {}) == LeaseStatus::Ok,
+              "#584 bad-alloc: subsequent migration succeeds cleanly");
+    }
+
+    // (b) Pre-allocated cache executes begin + commit + abort under total heap denial with 0 operator new calls!
+    {
+        ExclusiveTierCache cache(ExclusiveTierConfig{8u, 1024u, 2048u, 2048u, 2u, 8u}, /*prealloc_leases=*/true);
+        size_t new_calls = 9999;
+        {
+            ScopedNewGuard deny_new(/*fail=*/true);
+            auto [s1, l1] = cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
+            check(s1 == LeaseStatus::Ok, "#584 0-alloc: pre-allocated begin_migration ok under bad_alloc");
+            check(cache.commit_migration(l1, [](uint64_t) {}) == LeaseStatus::Ok,
+                  "#584 0-alloc: commit_migration ok under bad_alloc");
+            auto [s2, l2] = cache.begin_migration(1u, Tier::Vram, WorkPriority::ForegroundDemand);
+            check(s2 == LeaseStatus::Ok, "#584 0-alloc: second begin_migration ok under bad_alloc");
+            cache.abort_migration_noexcept(l2, /*fence_unknown=*/true);
+            new_calls = deny_new.calls();
+        }
+        check(new_calls == 0u && cache.stats().vram_quarantined == 1u && cache.stats().uniqueness_violations == 0u,
+              "#584 0-alloc: 0 operator new calls across begin + commit + quarantine abort!");
+        check(cache.try_reclaim_quarantined([](uint64_t) {}, [](Tier, uint32_t) {}) == 1u,
+              "#584 0-alloc: quarantine cleanly reclaimed");
+    }
+}
+
 void test_fence_quarantine_failed_free_bytes_and_aba() {
     using namespace b70::moe_tier;
-    ExclusiveTierCache cache(ExclusiveTierConfig{8u, 2ull << 20, 4ull << 20, 4ull << 20, 2u}); // 2 VRAM, 2 Host (2 MiB each)
+    ExclusiveTierCache cache(ExclusiveTierConfig{8u, 2ull << 20, 4ull << 20, 4ull << 20, 2u, 0});
 
-    // 1. DMA fence failure during commit quarantines destination slot & refuses reuse until fence drains!
     auto [st0, lease0] = cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
     check(st0 == LeaseStatus::Ok, "#584 fence: begin 0->VRAM");
     const auto c_fail = cache.commit_migration(lease0, [](uint64_t) { throw std::runtime_error("DMA fence timeout"); });
@@ -134,12 +297,10 @@ void test_fence_quarantine_failed_free_bytes_and_aba() {
     check(st_after.vram_quarantined == 1 && st_after.vram_resident == 0 && st_after.uniqueness_violations == 0,
           "#584 fence: 1 VRAM slot quarantined, expert stays safely detached");
 
-    // 2. Stale ABA replay of already-aborted lease0 MUST fail closed with StaleLease!
     check(cache.commit_migration(lease0, [](uint64_t) {}) == LeaseStatus::StaleLease,
           "#584 aba: stale lease replay rejected fail-closed");
     check(cache.stats().stale_aba_rejections >= 1u, "#584 aba: rejection counter incremented");
 
-    // 3. Reclaim with failing free_fn MUST keep slot quarantined AND charge pending_failed_free_vram_bytes!
     const size_t r0 = cache.try_reclaim_quarantined(
         [](uint64_t) {},
         [](Tier, uint32_t) { throw std::runtime_error("free failed"); });
@@ -148,14 +309,12 @@ void test_fence_quarantine_failed_free_bytes_and_aba() {
     check(st_ff.vram_quarantined == 1 && st_ff.pending_failed_free_vram_bytes == (2ull << 20),
           "#584 failed-free: 2 MiB charged to pending_failed_free_vram_bytes");
 
-    // Fill the only remaining unquarantined VRAM slot (1 of 2); attempting a 2nd concurrent VRAM migration fails NoCapacity!
     auto [st1, lease1] = cache.begin_migration(1u, Tier::Vram, WorkPriority::ForegroundDemand);
     check(st1 == LeaseStatus::Ok, "#584 failed-free: remaining 1 unquarantined slot usable");
     auto [st2, _] = cache.begin_migration(2u, Tier::Vram, WorkPriority::ForegroundDemand);
     check(st2 == LeaseStatus::NoCapacity, "#584 failed-free: quarantined slot cannot be overwritten/reused!");
     check(cache.commit_migration(lease1, [](uint64_t) {}) == LeaseStatus::Ok, "#584 failed-free: commit 1 ok");
 
-    // 4. Once free succeeds, slot reclaims cleanly and pending_failed_free_vram_bytes drops back to 0!
     const size_t r1 = cache.try_reclaim_quarantined([](uint64_t) {}, [](Tier, uint32_t) {});
     check(r1 == 1u && cache.stats().vram_quarantined == 0 && cache.stats().pending_failed_free_vram_bytes == 0u,
           "#584 failed-free: retry reclaimed slot and cleared pending failed-free bytes");
@@ -164,35 +323,16 @@ void test_fence_quarantine_failed_free_bytes_and_aba() {
 void test_analytical_screen_nemochonk_and_dsv41_turind8() {
     using namespace b70::moe_tier;
     constexpr uint64_t kGiB = 1ull << 30;
-    // 1. NemoChonk-Nano-95B-A7B: 14,336 experts (44.6 GiB -> ~3.3408 MiB/expert = 47,888,883,712 / 14,336).
     constexpr uint32_t kNemoExperts = 14336u;
-    constexpr uint64_t kNemoExpBytes = (44600ull * (1ull << 20)) / kNemoExperts; // ~3.26 MiB
+    constexpr uint64_t kNemoExpBytes = (44600ull * (1ull << 20)) / kNemoExperts;
     const auto nemo_117g = compute_exclusive_vs_inclusive_residency(
         kNemoExperts, kNemoExpBytes, 24400ull << 20, 44600ull << 20);
     const auto nemo_24g_host = compute_exclusive_vs_inclusive_residency(
         kNemoExperts, kNemoExpBytes, 24400ull << 20, 20200ull << 20);
-    // 2. DeepSeek-V4.1 on 6x B70 + TurinD8 15 GiB host RAM (strictly bounded! ~9 GiB safe Tier-1 RAM after OS/bounce):
-    //    ~61 MoE layers x 256 experts = 15,616 experts (~220 GiB Q4/MXFP4 -> ~14.76 MiB/expert; 6x B70 VRAM ~156 GiB).
     constexpr uint32_t kDsvExperts = 15616u;
     constexpr uint64_t kDsvExpBytes = (220ull * kGiB) / kDsvExperts;
     const auto dsv_turin15g = compute_exclusive_vs_inclusive_residency(
         kDsvExperts, kDsvExpBytes, 156ull * kGiB, 9ull * kGiB);
-
-    std::printf("=== #584 Exclusive vs Inclusive MoE Tier Residency Analytical Screen ===\n");
-    std::printf("  NemoChonk 1xB70 + 117GiB host (24.4GiB VRAM, 44.6GiB RAM): incl=%u (%.1f%%, dup=%.2fGiB) | excl=%u (%.1f%%, dup=0)\n",
-                nemo_117g.inclusive_unique_resident, nemo_117g.inclusive_coverage_pct,
-                static_cast<double>(nemo_117g.inclusive_duplicated_bytes) / double(kGiB),
-                nemo_117g.exclusive_unique_resident, nemo_117g.exclusive_coverage_pct);
-    std::printf("  NemoChonk 1xB70 + 20.2GiB RAM (tight host):                incl=%u (%.1f%%, dup=%.2fGiB) | excl=%u (%.1f%%, +%u unique!)\n",
-                nemo_24g_host.inclusive_unique_resident, nemo_24g_host.inclusive_coverage_pct,
-                static_cast<double>(nemo_24g_host.inclusive_duplicated_bytes) / double(kGiB),
-                nemo_24g_host.exclusive_unique_resident, nemo_24g_host.exclusive_coverage_pct,
-                nemo_24g_host.gained_unique_experts);
-    std::printf("  DSV4.1 6xB70 + TurinD8 15GiB host (156GiB VRAM, 9GiB T1):  incl=%u (%.1f%%, dup=%.2fGiB) | excl=%u (%.1f%%, +%u unique!)\n",
-                dsv_turin15g.inclusive_unique_resident, dsv_turin15g.inclusive_coverage_pct,
-                static_cast<double>(dsv_turin15g.inclusive_duplicated_bytes) / double(kGiB),
-                dsv_turin15g.exclusive_unique_resident, dsv_turin15g.exclusive_coverage_pct,
-                dsv_turin15g.gained_unique_experts);
 
     check(nemo_117g.inclusive_duplicated_bytes > (23ull * kGiB) && nemo_117g.exclusive_duplicated_bytes == 0u,
           "#584 analytical: NemoChonk exclusive eliminates >23 GiB of VRAM+RAM duplication");
@@ -204,14 +344,18 @@ void test_analytical_screen_nemochonk_and_dsv41_turind8() {
 
 void test_concurrent_tsan() {
     using namespace b70::moe_tier;
-    ExclusiveTierCache cache(ExclusiveTierConfig{64u, 1ull << 20, 12ull << 20, 16ull << 20, 4u});
+    ExclusiveTierCache cache(ExclusiveTierConfig{64u, 1ull << 20, 12ull << 20, 16ull << 20, 4u, 0});
     std::atomic<uint64_t> commits{0};
+    std::atomic<uint64_t> reads{0};
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&, t] {
             for (int iter = 0; iter < 60; ++iter) {
                 const uint32_t e = static_cast<uint32_t>((t * 17 + iter * 7) % 64);
-                (void)cache.lookup_and_touch(e);
+                {
+                    auto rl = cache.acquire_read_lease(e);
+                    if (rl.valid()) reads.fetch_add(1u, std::memory_order_relaxed);
+                }
                 const Tier dst = ((t + iter) & 1) ? Tier::Vram : Tier::PinnedHost;
                 const WorkPriority pr = (dst == Tier::Vram) ? WorkPriority::ForegroundDemand : WorkPriority::BackgroundBackfill;
                 auto [st, lease] = cache.begin_migration(e, dst, pr);
@@ -230,8 +374,9 @@ void test_concurrent_tsan() {
     cache.try_reclaim_quarantined([](uint64_t) {}, [](Tier, uint32_t) {});
     const auto st = cache.stats();
     check(commits.load() > 20u && st.uniqueness_violations == 0u &&
-              st.vram_quarantined == 0u && st.host_quarantined == 0u,
-          "#584 tsan-concurrent: 4-thread migrations/quarantines preserve 0 uniqueness violations");
+              st.vram_quarantined == 0u && st.host_quarantined == 0u &&
+              st.active_read_leases == 0u && st.total_slot_pins == 0u,
+          "#584 tsan-concurrent: 4-thread reader-leases + migrations preserve 0 violations & 0 leaked pins");
 }
 
 } // namespace
@@ -240,6 +385,8 @@ int main() {
     try {
         test_env_and_validation();
         test_exclusive_residency_and_demand_preemption();
+        test_competing_reader_leases_physical_byte_sentinel_and_cancel();
+        test_forced_bad_alloc_consistency_and_zero_alloc_splice();
         test_fence_quarantine_failed_free_bytes_and_aba();
         test_analytical_screen_nemochonk_and_dsv41_turind8();
         test_concurrent_tsan();

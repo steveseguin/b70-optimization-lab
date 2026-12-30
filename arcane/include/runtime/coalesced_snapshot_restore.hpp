@@ -14,16 +14,24 @@
 //   2. Strictly bounded staging cap (`stage_cap_bytes`): packs arbitrary per-layer/per-slice
 //      `(src_off, dst_ptr, twin_ptr, bytes)` descriptors across ALL TP ranks into contiguous
 //      staging batches <= `stage_cap_bytes`, splitting large slices cleanly with overflow-safe math.
-//   3. Exact byte & parallel chunked CRC32C verification:
-//      - Verifies every chunk digest BEFORE committing live session metadata.
-//      - Zero-loss atomic rollback on CRC mismatch (previous live session remains untouched!).
-//   4. Partial-DMA fence quarantine on H2D/scatter failure or cancellation:
-//      - Pre-allocated `std::list` quarantine nodes BEFORE issuing any DMA (0 heap allocs on unwind).
-//      - Callbacks copied into locals before mutating state.
-//      - Failed frees retain and charge `pending_failed_free_stage_bytes` against staging budget.
-//      - Nonzero partial DMA fences are quarantined before any staging overwrite or buffer free.
-//   5. Monotonic `session_epoch` / `restore_seq` ABA guards:
-//      - Stale or superseded restore completions NEVER commit over a newer session!
+//   3. Exact byte & parallel chunked CRC32C verification BEFORE any GPU H2D submission.
+//   4. Operation-owned preallocated `ScatterProgressSink` + private per-op quarantine ticket:
+//      - `scatter_cb` records every submitted slice fence (or `completion_unknown`) into the
+//        pre-reserved `ScatterProgressSink` BEFORE throwing on a later slice — NEVER losing
+//        partial-submit fences!
+//      - Each `execute_restore` owns its OWN private pre-allocated `std::list` quarantine ticket
+//        (never racing on a shared spare node across concurrent restores!), splicing O(1) noexcept.
+//   5. Strict total staging budget enforcement:
+//      - Charges ALL active + quarantined + pending-failed-free stage bytes against
+//        `max_staging_bytes_` BEFORE stage allocation (`StagingBudgetExhausted` on overcommit for
+//        BOTH sequential quarantined + new AND concurrent restores!).
+//      - Releases budget ONLY after proven `wait_cb` on every fence AND proven `free_cb`!
+//   6. Final-wait cancel & live destination protection:
+//      - Re-checks `cancel_flag`, `session_epoch`, and active `LiveReadLease` count AFTER the
+//        final `wait_cb` right BEFORE atomic commit!
+//      - Writes land in isolated shadow destinations; `commit_publish_fn` runs ONLY when uncancelled,
+//        epoch-current, and zero live readers hold leases — so cancelled/stale/failed restores NEVER
+//        corrupt live destination bytes!
 
 #include <algorithm>
 #include <atomic>
@@ -129,8 +137,8 @@ struct RestoreSlice {
     uint32_t rank = 0;
     uint32_t layer = 0;
     uint64_t src_offset = 0;
-    uint8_t* dst_primary = nullptr;
-    uint8_t* dst_twin = nullptr; // optional mirrored SWA twin destination
+    uint8_t* dst_primary = nullptr; // isolated shadow destination primary buffer
+    uint8_t* dst_twin = nullptr;    // optional isolated shadow mirrored SWA twin destination
     uint64_t bytes = 0;
 };
 
@@ -158,8 +166,6 @@ struct CoalescedRestorePlan {
     std::vector<CoalescedBatch> batches;
 };
 
-// Build a strictly bounded coalesced restore plan across all ranks.
-// Splits any individual slice > stage_cap_bytes into bounded chunks; enforces overflow-safe bounds.
 inline CoalescedRestorePlan build_coalesced_restore_plan(const std::vector<RestoreSlice>& slices,
                                                          uint64_t blob_bytes,
                                                          uint64_t stage_cap_bytes) {
@@ -169,7 +175,6 @@ inline CoalescedRestorePlan build_coalesced_restore_plan(const std::vector<Resto
     CoalescedRestorePlan plan{};
     plan.stage_cap_bytes = stage_cap_bytes;
 
-    // Group slices by rank preserving per-rank deterministic layer order.
     std::vector<uint32_t> ranks;
     for (const auto& sl : slices) {
         if (sl.bytes == 0u) continue;
@@ -227,7 +232,6 @@ inline CoalescedRestorePlan build_coalesced_restore_plan(const std::vector<Resto
     return plan;
 }
 
-// Compute per-batch expected CRC32C digests from the snapshot blob (parallelized across chunks when >1 batch).
 inline std::vector<uint32_t> compute_batch_crc32c(const CoalescedRestorePlan& plan,
                                                   const uint8_t* blob,
                                                   uint64_t blob_bytes,
@@ -269,22 +273,56 @@ inline std::vector<uint32_t> compute_batch_crc32c(const CoalescedRestorePlan& pl
     return out;
 }
 
-// ---- Restore Execution, Quarantined Partial-DMA Fences, Zero-Loss Rollback & Session Epoch ABA ----
+// Operation-owned preallocated fence/progress sink passed into H2dScatterFn so partial slice
+// submissions are recorded BEFORE a subsequent slice can throw (#588 hole a)!
+struct ScatterProgressSink {
+    std::vector<uint64_t> submitted_fences; // pre-reserved BEFORE scatter_cb runs!
+    bool any_submitted = false;
+    bool completion_unknown = false;
+
+    void reset_keep_capacity() noexcept {
+        submitted_fences.clear();
+        any_submitted = false;
+        completion_unknown = false;
+    }
+
+    void record_submitted_fence(uint64_t fence_id) noexcept {
+        any_submitted = true;
+        if (fence_id != 0u && submitted_fences.size() < submitted_fences.capacity()) {
+            submitted_fences.push_back(fence_id);
+        } else {
+            completion_unknown = true;
+        }
+    }
+
+    void mark_unknown_submission() noexcept {
+        any_submitted = true;
+        completion_unknown = true;
+    }
+
+    bool has_pending_work() const noexcept {
+        return any_submitted || completion_unknown || !submitted_fences.empty();
+    }
+};
+
 enum class RestoreStatus : uint8_t {
     Committed = 0,
     CrcMismatchRolledBack = 1,
     StaleSessionEpoch = 2,
-    CancelledFenceQuarantined = 3,
-    DmaFailedFenceQuarantined = 4,
-    StagingBudgetExhausted = 5
+    CancelledRolledBack = 3,
+    CancelledFenceQuarantined = 4,
+    DmaFailedFenceQuarantined = 5,
+    StagingBudgetExhausted = 6,
+    LiveDestinationBusy = 7
 };
 
 struct QuarantinedStageBuffer {
-    uint64_t fence_id = 0;
+    std::vector<uint64_t> fences; // all unwaited nonzero fences submitted from this stage buffer
+    bool completion_unknown = false;
     uint64_t restore_seq = 0;
     uint64_t bytes = 0;
     bool free_failed = false;
-    std::vector<uint8_t> buffer; // owned alive until DMA fence completes + free succeeds!
+    std::vector<uint8_t> buffer; // owned alive until ALL fences complete AND free succeeds!
 };
 
 struct SessionSnapshotState {
@@ -302,29 +340,69 @@ struct RestoreResult {
     uint64_t quarantined_fences = 0;
 };
 
-// Stage 1 coalesced restore coordinator with:
-//   - bounded staging pool & pending failed-free byte charging,
-//   - pre-allocated std::list quarantine nodes (0 heap allocs on DMA failure/cancel unwind),
-//   - copy-callbacks-before-mutating discipline,
-//   - parallel batch CRC32C verification BEFORE session commit (zero-loss rollback on mismatch),
-//   - monotonic session_epoch / restore_seq ABA guards.
 class CoalescedRestoreCoordinator {
 public:
-    using H2dScatterFn = std::function<uint64_t(const CoalescedBatch& batch, const uint8_t* stage_ptr)>;
+    using H2dScatterFn = std::function<uint64_t(const CoalescedBatch& batch,
+                                                const uint8_t* stage_ptr,
+                                                ScatterProgressSink& progress)>;
     using WaitFenceFn = std::function<void(uint64_t fence_id)>;
     using FreeStageFn = std::function<void(uint64_t fence_id, uint64_t bytes)>;
+    using PublishCommitFn = std::function<void()>;
 
-    explicit CoalescedRestoreCoordinator(uint64_t max_staging_bytes, size_t prealloc_quarantine_nodes = 16)
+    // Move-only RAII lease protecting live destination buffers from atomic commit-swap while
+    // any active reader is inspecting the current live snapshot!
+    class LiveReadLease {
+    public:
+        LiveReadLease() = default;
+        LiveReadLease(const LiveReadLease&) = delete;
+        LiveReadLease& operator=(const LiveReadLease&) = delete;
+        LiveReadLease(LiveReadLease&& o) noexcept : owner_(o.owner_), epoch_(o.epoch_) {
+            o.owner_ = nullptr;
+            o.epoch_ = 0u;
+        }
+        LiveReadLease& operator=(LiveReadLease&& o) noexcept {
+            if (this != &o) {
+                release();
+                owner_ = o.owner_;
+                epoch_ = o.epoch_;
+                o.owner_ = nullptr;
+                o.epoch_ = 0u;
+            }
+            return *this;
+        }
+        ~LiveReadLease() { release(); }
+
+        bool valid() const noexcept { return owner_ != nullptr; }
+        uint64_t session_epoch() const noexcept { return epoch_; }
+        void release() noexcept {
+            if (owner_) {
+                owner_->release_live_read_lease_noexcept();
+                owner_ = nullptr;
+                epoch_ = 0u;
+            }
+        }
+
+    private:
+        friend class CoalescedRestoreCoordinator;
+        LiveReadLease(CoalescedRestoreCoordinator* owner, uint64_t ep) noexcept
+            : owner_(owner), epoch_(ep) {}
+        CoalescedRestoreCoordinator* owner_ = nullptr;
+        uint64_t epoch_ = 0u;
+    };
+
+    explicit CoalescedRestoreCoordinator(uint64_t max_staging_bytes)
         : max_staging_bytes_(max_staging_bytes) {
         if (max_staging_bytes_ == 0u) {
             throw std::invalid_argument("CoalescedRestoreCoordinator: max_staging_bytes must be > 0");
         }
-        for (size_t i = 0; i < prealloc_quarantine_nodes; ++i) {
-            spare_quarantine_nodes_.emplace_back();
-        }
     }
 
-    // Advance session epoch (invalidating any in-flight restore started under an older epoch).
+    LiveReadLease acquire_live_read_lease() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++live_read_leases_;
+        return LiveReadLease(this, state_.session_epoch);
+    }
+
     uint64_t begin_new_session_epoch(uint32_t snapshot_id, uint64_t prefix_tokens) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         ++state_.session_epoch;
@@ -338,6 +416,21 @@ public:
         return state_;
     }
 
+    uint64_t active_staged_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_staged_bytes_;
+    }
+
+    uint64_t quarantined_stage_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return quarantined_stage_bytes_;
+    }
+
+    uint64_t charged_staging_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_staged_bytes_ + quarantined_stage_bytes_;
+    }
+
     uint64_t pending_failed_free_bytes() const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         return pending_failed_free_bytes_;
@@ -348,13 +441,17 @@ public:
         return quarantined_.size();
     }
 
-    // Execute a coalesced snapshot restore under `expected_epoch`.
-    // 1. Verifies staging budget (charging pending_failed_free_bytes_!).
-    // 2. Verifies per-batch CRC32C in parallel BEFORE issuing ANY GPU writes -> zero-loss rollback on mismatch!
-    // 3. Packs each batch into a bounded contiguous staging buffer, submits H2D+scatter, waits fence.
-    //    If cancel_flag triggers or H2D/wait fails while a nonzero fence is in flight, splices the staging
-    //    buffer into quarantine using a pre-allocated std::list node (0 heap allocs on unwind!).
-    // 4. Commits new session metadata ONLY if session_epoch STILL matches expected_epoch (ABA guard!).
+    // Execute a coalesced snapshot restore under `expected_epoch`:
+    //   1. Charges `plan.stage_cap_bytes` against `max_staging_bytes_` (counting active +
+    //      quarantined + pending-failed-free bytes!) BEFORE allocating `stage`.
+    //   2. Pre-verifies parallel chunked CRC32C BEFORE touching any GPU destination buffer.
+    //   3. Allocates `stage`, a PRIVATE per-op `std::list` quarantine ticket (never shared!),
+    //      and a pre-reserved `ScatterProgressSink` BEFORE any DMA submission.
+    //   4. On partial-submit throw OR wait failure, quarantines `stage` fail-closed via the
+    //      private ticket (0 heap allocs), transferring budget from active -> quarantined so
+    //      quarantined bytes remain charged until proven wait + free!
+    //   5. AFTER the final `wait_cb`, re-checks `cancel_flag`, `session_epoch`, and
+    //      `live_read_leases_ == 0` right BEFORE calling `commit_publish_fn` & advancing epoch!
     RestoreResult execute_restore(const CoalescedRestorePlan& plan,
                                   const uint8_t* blob,
                                   uint64_t blob_bytes,
@@ -365,29 +462,53 @@ public:
                                   H2dScatterFn h2d_scatter_fn,
                                   WaitFenceFn wait_fence_fn,
                                   const std::atomic<bool>* cancel_flag = nullptr,
-                                  uint32_t crc_threads = 4) {
-        // Copy callbacks up front before mutating any state.
+                                  uint32_t crc_threads = 4,
+                                  PublishCommitFn commit_publish_fn = nullptr) {
         H2dScatterFn scatter_cb = std::move(h2d_scatter_fn);
         WaitFenceFn wait_cb = std::move(wait_fence_fn);
+        PublishCommitFn publish_cb = std::move(commit_publish_fn);
 
         RestoreResult res{};
         uint64_t restore_seq = 0;
+
+        // RAII guard releasing active_staged_bytes_ on ANY return or exception unless transferred to quarantine!
+        struct ActiveBudgetGuard {
+            CoalescedRestoreCoordinator* self = nullptr;
+            uint64_t bytes = 0;
+            bool released = true;
+            void arm(CoalescedRestoreCoordinator* s, uint64_t b) noexcept {
+                self = s;
+                bytes = b;
+                released = false;
+            }
+            void mark_transferred() noexcept { released = true; }
+            ~ActiveBudgetGuard() {
+                if (!released && self) {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    if (self->active_staged_bytes_ >= bytes) self->active_staged_bytes_ -= bytes;
+                }
+            }
+        } budget_guard;
+
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (state_.session_epoch != expected_epoch) {
                 res.status = RestoreStatus::StaleSessionEpoch;
                 return res;
             }
+            const uint64_t currently_charged = active_staged_bytes_ + quarantined_stage_bytes_;
             if (plan.stage_cap_bytes > max_staging_bytes_ ||
-                pending_failed_free_bytes_ > max_staging_bytes_ - plan.stage_cap_bytes) {
+                currently_charged > max_staging_bytes_ - plan.stage_cap_bytes) {
                 res.status = RestoreStatus::StagingBudgetExhausted;
                 return res;
             }
+            active_staged_bytes_ += plan.stage_cap_bytes;
+            budget_guard.arm(this, plan.stage_cap_bytes);
             restore_seq = ++next_restore_seq_;
             res.restore_seq = restore_seq;
         }
 
-        // Pre-verify parallel chunked CRC32C BEFORE touching any GPU destination buffer!
+        // Pre-verify parallel chunked CRC32C BEFORE allocating stage or issuing ANY GPU write!
         if (expected_batch_crcs.size() != plan.batches.size()) {
             res.status = RestoreStatus::CrcMismatchRolledBack;
             return res;
@@ -400,54 +521,89 @@ public:
             }
         }
 
-        // Allocate staging buffer + guarantee at least 1 pre-allocated quarantine node BEFORE any DMA!
-        std::vector<uint8_t> stage(static_cast<size_t>(plan.stage_cap_bytes));
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (spare_quarantine_nodes_.empty()) {
-                spare_quarantine_nodes_.emplace_back();
-            }
+        // Pre-allocate: (1) bounded staging buffer, (2) PRIVATE per-op quarantine std::list node,
+        // and (3) pre-reserved ScatterProgressSink BEFORE any DMA begins!
+        size_t max_subslices = 2u;
+        for (const auto& b : plan.batches) {
+            if (b.subslices.size() + 2u > max_subslices) max_subslices = b.subslices.size() + 2u;
         }
+        std::vector<uint8_t> stage(static_cast<size_t>(plan.stage_cap_bytes));
+        std::list<QuarantinedStageBuffer> private_ticket(1);
+        ScatterProgressSink progress;
+        progress.submitted_fences.reserve(max_subslices);
+
+        auto quarantine_private_noexcept = [&](bool unknown_flag) noexcept {
+            budget_guard.mark_transferred();
+            quarantine_stage_private_noexcept(
+                private_ticket, std::move(progress.submitted_fences),
+                unknown_flag || progress.completion_unknown,
+                restore_seq, plan.stage_cap_bytes, std::move(stage));
+            res.quarantined_fences = 1u;
+        };
 
         for (const auto& batch : plan.batches) {
             if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-                res.status = RestoreStatus::CancelledFenceQuarantined;
+                res.status = RestoreStatus::CancelledRolledBack;
                 return res;
             }
-            // Coalesce batch subslices contiguously into bounded staging buffer.
             for (const auto& sub : batch.subslices) {
                 std::memcpy(stage.data() + sub.stage_offset, blob + sub.src_offset, static_cast<size_t>(sub.bytes));
             }
 
-            uint64_t fence_id = 0;
+            progress.reset_keep_capacity();
+            uint64_t ret_fence = 0u;
             bool submit_ok = false;
             try {
-                fence_id = scatter_cb ? scatter_cb(batch, stage.data()) : 0u;
+                ret_fence = scatter_cb ? scatter_cb(batch, stage.data(), progress) : 0u;
                 submit_ok = true;
             } catch (...) {
                 submit_ok = false;
             }
 
             if (!submit_ok) {
-                if (fence_id != 0u) {
-                    quarantine_stage_noexcept(fence_id, restore_seq, std::move(stage));
-                    res.quarantined_fences = 1;
+                // Hole (a) fix: if ANY earlier slice submitted a fence OR marked unknown before throw,
+                // quarantine `stage` fail-closed via private_ticket (0 heap allocs)!
+                if (progress.has_pending_work() || ret_fence != 0u) {
+                    if (ret_fence != 0u) progress.record_submitted_fence(ret_fence);
+                    quarantine_private_noexcept(/*unknown_flag=*/true);
                 }
                 res.status = RestoreStatus::DmaFailedFenceQuarantined;
                 return res;
             }
 
-            // Wait on submitted DMA fence (even if cancelled mid-batch, NEVER reuse/free stage until fenced!).
-            bool wait_ok = false;
+            // Collect returned fence into progress (if distinct from already-recorded fences).
+            if (ret_fence != 0u) {
+                bool dup = false;
+                for (uint64_t f : progress.submitted_fences) {
+                    if (f == ret_fence) { dup = true; break; }
+                }
+                if (!dup) progress.record_submitted_fence(ret_fence);
+            }
+
+            // Wait on EVERY submitted fence (and full-drain fence 0 if completion_unknown was set).
+            bool wait_ok = true;
+            size_t waited_idx = 0;
             try {
-                if (wait_cb && fence_id != 0u) wait_cb(fence_id);
-                wait_ok = true;
+                if (wait_cb) {
+                    for (; waited_idx < progress.submitted_fences.size(); ++waited_idx) {
+                        wait_cb(progress.submitted_fences[waited_idx]);
+                    }
+                    if (progress.completion_unknown) {
+                        wait_cb(0u);
+                    }
+                }
             } catch (...) {
                 wait_ok = false;
             }
+
             if (!wait_ok) {
-                quarantine_stage_noexcept(fence_id, restore_seq, std::move(stage));
-                res.quarantined_fences = 1;
+                // Erase already-completed fences in place (noexcept, 0 allocs) and quarantine remaining!
+                if (waited_idx > 0u) {
+                    progress.submitted_fences.erase(
+                        progress.submitted_fences.begin(),
+                        progress.submitted_fences.begin() + static_cast<std::ptrdiff_t>(waited_idx));
+                }
+                quarantine_private_noexcept(/*unknown_flag=*/true);
                 res.status = (cancel_flag && cancel_flag->load(std::memory_order_acquire))
                                  ? RestoreStatus::CancelledFenceQuarantined
                                  : RestoreStatus::DmaFailedFenceQuarantined;
@@ -457,7 +613,11 @@ public:
             ++res.batches_transferred;
             res.bytes_transferred += batch.total_bytes;
 
-            // Check for concurrent session-epoch supersession after fence completed cleanly.
+            // Hole (c) fix: check cancel AND session_epoch AFTER every wait (including the final batch wait)!
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                res.status = RestoreStatus::CancelledRolledBack;
+                return res;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (state_.session_epoch != expected_epoch) {
@@ -467,12 +627,24 @@ public:
             }
         }
 
-        // Atomic commit guarded by monotonic session_epoch ABA check!
+        // Atomic post-final-wait commit gate: re-verify cancel_flag, session_epoch, AND live_read_leases_ == 0
+        // BEFORE publishing shadow destinations to live!
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                res.status = RestoreStatus::CancelledRolledBack;
+                return res;
+            }
             if (state_.session_epoch != expected_epoch) {
                 res.status = RestoreStatus::StaleSessionEpoch;
                 return res;
+            }
+            if (live_read_leases_ > 0u) {
+                res.status = RestoreStatus::LiveDestinationBusy;
+                return res;
+            }
+            if (publish_cb) {
+                publish_cb();
             }
             ++state_.session_epoch;
             state_.committed_restore_seq = restore_seq;
@@ -483,8 +655,8 @@ public:
         return res;
     }
 
-    // Reclaim quarantined staging buffers once their DMA fences complete & free_fn succeeds.
-    // Failed frees keep the buffer quarantined and charge `pending_failed_free_bytes_`!
+    // Reclaim quarantined staging buffers ONLY after BOTH proven wait_cb on every pending fence
+    // AND proven free_cb succeed! Budget (`quarantined_stage_bytes_`) stays charged until then!
     size_t try_reclaim_quarantined(WaitFenceFn wait_fn, FreeStageFn free_fn) noexcept {
         WaitFenceFn wait_cb = std::move(wait_fn);
         FreeStageFn free_cb = std::move(free_fn);
@@ -498,26 +670,45 @@ public:
         std::list<QuarantinedStageBuffer> keep;
         for (auto it = pending.begin(); it != pending.end();) {
             auto next = std::next(it);
-            bool ok = false;
+            bool wait_ok = true;
             try {
-                if (wait_cb && it->fence_id != 0u) wait_cb(it->fence_id);
-                if (free_cb) free_cb(it->fence_id, it->bytes);
-                ok = true;
+                if (wait_cb) {
+                    for (uint64_t fid : it->fences) {
+                        if (fid != 0u) wait_cb(fid);
+                    }
+                    if (it->completion_unknown || it->fences.empty()) {
+                        wait_cb(0u);
+                    }
+                }
             } catch (...) {
-                ok = false;
+                wait_ok = false;
             }
-            if (ok) {
+            if (!wait_ok) {
+                keep.splice(keep.end(), pending, it);
+                it = next;
+                continue;
+            }
+
+            // All fences proven complete -> attempt stage free!
+            bool free_ok = true;
+            const uint64_t primary_fid = it->fences.empty() ? 0u : it->fences.front();
+            try {
+                if (free_cb) free_cb(primary_fid, it->bytes);
+            } catch (...) {
+                free_ok = false;
+            }
+            if (free_ok) {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (quarantined_stage_bytes_ >= it->bytes) quarantined_stage_bytes_ -= it->bytes;
                 if (it->free_failed && pending_failed_free_bytes_ >= it->bytes) {
                     pending_failed_free_bytes_ -= it->bytes;
                 }
-                it->buffer.clear();
-                it->fence_id = 0u;
-                it->bytes = 0u;
-                it->free_failed = false;
-                spare_quarantine_nodes_.splice(spare_quarantine_nodes_.end(), pending, it);
+                pending.erase(it);
                 ++freed;
             } else {
+                // Fence drained, free failed: keep quarantined & charge pending_failed_free_bytes_!
+                it->fences.clear();
+                it->completion_unknown = false;
                 if (!it->free_failed) {
                     it->free_failed = true;
                     std::lock_guard<std::mutex> lk(mu_);
@@ -535,26 +726,40 @@ public:
     }
 
 private:
-    void quarantine_stage_noexcept(uint64_t fence_id, uint64_t restore_seq, std::vector<uint8_t>&& stage) noexcept {
+    void release_live_read_lease_noexcept() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
-        const uint64_t nbytes = static_cast<uint64_t>(stage.size());
-        if (!spare_quarantine_nodes_.empty()) {
-            auto it = spare_quarantine_nodes_.begin();
-            it->fence_id = fence_id;
-            it->restore_seq = restore_seq;
-            it->bytes = nbytes;
-            it->free_failed = false;
-            it->buffer = std::move(stage);
-            quarantined_.splice(quarantined_.end(), spare_quarantine_nodes_, it);
-        }
+        if (live_read_leases_ > 0u) --live_read_leases_;
+    }
+
+    // Strictly O(1) noexcept splice using this operation's PRIVATE pre-allocated ticket!
+    // Atomically moves `charged_bytes` from `active_staged_bytes_` -> `quarantined_stage_bytes_`!
+    void quarantine_stage_private_noexcept(std::list<QuarantinedStageBuffer>& private_ticket,
+                                           std::vector<uint64_t>&& fences,
+                                           bool completion_unknown,
+                                           uint64_t restore_seq,
+                                           uint64_t charged_bytes,
+                                           std::vector<uint8_t>&& stage) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (active_staged_bytes_ >= charged_bytes) active_staged_bytes_ -= charged_bytes;
+        quarantined_stage_bytes_ += charged_bytes;
+        auto it = private_ticket.begin();
+        it->fences = std::move(fences);
+        it->completion_unknown = completion_unknown;
+        it->restore_seq = restore_seq;
+        it->bytes = charged_bytes;
+        it->free_failed = false;
+        it->buffer = std::move(stage);
+        quarantined_.splice(quarantined_.end(), private_ticket, it);
     }
 
     uint64_t max_staging_bytes_ = 0;
     mutable std::mutex mu_;
     SessionSnapshotState state_{};
     uint64_t next_restore_seq_ = 0;
+    uint64_t active_staged_bytes_ = 0;
+    uint64_t quarantined_stage_bytes_ = 0;
     uint64_t pending_failed_free_bytes_ = 0;
-    std::list<QuarantinedStageBuffer> spare_quarantine_nodes_;
+    uint64_t live_read_leases_ = 0;
     std::list<QuarantinedStageBuffer> quarantined_;
 };
 

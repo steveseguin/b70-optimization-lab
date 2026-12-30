@@ -10,8 +10,10 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -31,8 +33,36 @@ void check(bool ok, const char* msg) {
 
 void test_layout_and_nibble_pack_unpack() {
     using namespace b70::quant::q4f;
+    static_assert(offsetof(BlockQ4F, d) == 0u && offsetof(BlockQ4F, o) == 2u &&
+                  offsetof(BlockQ4F, qs) == 4u && sizeof(BlockQ4F) == 132u,
+                  "Exact upstream llama.cpp #35521 ggml-common.h wire layout");
+    check(offsetof(BlockQ4F, d) == 0u && offsetof(BlockQ4F, o) == 2u && offsetof(BlockQ4F, qs) == 4u,
+          "#592 wire-layout: exact upstream offsets (d@0, o@2, qs@4)");
     check(sizeof(BlockQ4F) == 132u, "#592 layout: BlockQ4F is strictly 132 bytes");
     check(std::abs(kBitsPerWeight - 4.125) < 1e-12, "#592 layout: exact 4.125 bpw");
+
+    // Exact little-endian upstream static byte fixture (llama.cpp #35521 ggml-common.h):
+    //   bytes 0..1 = 00 3c -> d = 0x3C00 = 1.0f
+    //   bytes 2..3 = 60 c7 -> o = 0xC760 = -7.375f
+    //   byte  4    = 21    -> qs[0] = 0x21 (q0 = 1, q1 = 2), remaining qs[1..127] = 0x00
+    //   first decoded value: (1.0f + (-7.375f)) * 1.0f == -6.375f!
+    std::array<uint8_t, kBlockBytes> wire_fixture{};
+    wire_fixture[0] = 0x00u;
+    wire_fixture[1] = 0x3Cu;
+    wire_fixture[2] = 0x60u;
+    wire_fixture[3] = 0xC7u;
+    wire_fixture[4] = 0x21u;
+    BlockQ4F wire_blk{};
+    std::memcpy(&wire_blk, wire_fixture.data(), kBlockBytes);
+    check(wire_blk.d == 0x3C00u && wire_blk.o == 0xC760u && wire_blk.qs[0] == 0x21u,
+          "#592 wire-fixture: exact little-endian header & first nibble byte decoded");
+    float wire_out[kBlockElems]{};
+    dequantize_block_q4f(wire_blk, wire_out);
+    check(std::bit_cast<uint32_t>(wire_out[0]) == std::bit_cast<uint32_t>(-6.375f),
+          "#592 wire-fixture: first decoded value == exact -6.375f (0 ULP)");
+    check(std::bit_cast<uint32_t>(wire_out[1]) == std::bit_cast<uint32_t>(-5.375f) &&
+              std::bit_cast<uint32_t>(wire_out[2]) == std::bit_cast<uint32_t>(-7.375f),
+          "#592 wire-fixture: high nibble (-5.375f) and zero tail (-7.375f) bit-exact");
 
     std::array<uint8_t, kBlockElems> codes{};
     for (uint32_t i = 0; i < kBlockElems; ++i) {
@@ -107,9 +137,9 @@ void test_ieee754_binary16_boundaries() {
     check(all_63488_exact, "#592 fp16: exhaustive 63,488/63,488 finite binary16 bit-patterns round-trip bit-exact!");
 
     // NaN/Inf header boundary check + subnormal dequantization check.
-    BlockQ4F bad_d{}; bad_d.d_fp16 = 0x7C00u; bad_d.off_fp16 = 0x0000u;
-    BlockQ4F bad_off{}; bad_off.d_fp16 = 0x3C00u; bad_off.off_fp16 = 0x7E01u;
-    BlockQ4F sub_blk{}; sub_blk.d_fp16 = 0x0001u; sub_blk.off_fp16 = fp32_to_fp16_rne(-7.5f);
+    BlockQ4F bad_d{}; bad_d.d = 0x7C00u; bad_d.o = 0x0000u;
+    BlockQ4F bad_off{}; bad_off.d = 0x3C00u; bad_off.o = 0x7E01u;
+    BlockQ4F sub_blk{}; sub_blk.d = 0x0001u; sub_blk.o = fp32_to_fp16_rne(-7.5f);
     check(!block_headers_finite(bad_d) && !block_headers_finite(bad_off) && block_headers_finite(sub_blk),
           "#592 headers: Inf/NaN scale or offset rejected fail-closed; subnormal finite accepted");
     float sub_out[kBlockElems]{};

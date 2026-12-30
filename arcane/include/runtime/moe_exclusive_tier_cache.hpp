@@ -8,22 +8,23 @@
 //   1. Strictly default-OFF (`B70_MOE_EXCLUSIVE_TIER_CACHE=0` default); core class never reads env vars.
 //   2. Strict exclusive residency: every expert is authoritatively in AT MOST ONE tier
 //      (`Nvme` XOR `PinnedHost` XOR `Vram`), never duplicated in both VRAM and PinnedHost
-//      (eliminating inclusive VRAM+RAM duplication!). Bounded in-flight migrations hold an explicit
-//      RAII/token-guarded `MigrationLease` that pins both source and destination slots until the
-//      DMA fence completes and `commit_migration()` atomically transfers residency.
-//   3. Foreground demand-priority preemption over background backfill:
-//      `next_work()` ALWAYS schedules foreground demand misses before background backfill jobs;
-//      an arriving foreground demand miss can preempt/cancel queued background backfill cleanly.
-//   4. Battle-tested memory/exception/ABA safety:
-//      - Pre-allocated `std::list` quarantine nodes BEFORE issuing DMA/eviction (0 heap allocs on
-//        noexcept failure/unwind rollback).
-//      - Callbacks copied into locals BEFORE mutating internal state (never invoking user code
-//        under mutex or leaving half-mutated state on throw).
-//      - Failed frees retain and charge `pending_failed_free_vram_bytes` / `pending_failed_free_host_bytes`
-//        against the respective tier capacity so VRAM/host budgets can NEVER overcommit.
-//      - Nonzero partial/in-flight DMA/BCS fences are quarantined before any slot overwrite or free.
-//      - Monotonic `lease_seq` / `slot_incarnation` ABA guards reject stale commits/releases fail-closed.
-//      - Overflow-safe capacity arithmetic & strict finite bandwidth/cost inputs.
+//      (eliminating inclusive VRAM+RAM duplication!).
+//   3. Concurrent victim-read safety (RAII ReadLease + pre-overwrite victim detachment):
+//      - Readers acquire an RAII `ReadLease` that pins the resident slot (`read_pin_count > 0`);
+//        `begin_migration()` NEVER evicts or overwrites a slot while ANY reader holds a `ReadLease`.
+//      - Once an unpinned victim slot A is chosen for overwrite by B, victim A is IMMEDIATELY
+//        detached (`evicting=true`, `expert_tier_[A]=Nvme`, `expert_slot_[A]=-1`, `slot.expert_id=-1`,
+//        `++incarnation`) BEFORE DMA overwrite begins — so `lookup_and_touch(A)` and
+//        `acquire_read_lease(A)` NEVER expose partially overwritten bytes of A during DMA or
+//        after cancellation/abort!
+//   4. Strong exception safety & 0-alloc splice discipline:
+//      - `active_leases_` is a `std::list<MigrationLease>` backed by `spare_lease_nodes_`.
+//      - `begin_migration()` ensures a spare lease node exists BEFORE mutating ANY pin, map,
+//        evicting flag, or counter; if host `std::bad_alloc` occurs, ZERO state is mutated!
+//      - Once pre-allocated, `begin_migration()`, `commit_migration()`, and `abort_migration_noexcept()`
+//        splice lease & quarantine nodes in O(1) with 0 heap allocations.
+//   5. Foreground demand-priority preemption, pending failed-free byte charging, quarantine of
+//      nonzero partial DMA/BCS fences, and monotonic `lease_seq` / `slot_incarnation` ABA guards.
 
 #include <algorithm>
 #include <cctype>
@@ -130,6 +131,7 @@ struct ExclusiveTierConfig {
     uint64_t vram_budget_bytes = 0;
     uint64_t host_budget_bytes = 0;
     uint32_t max_inflight_backfill = 2;
+    uint32_t prealloc_lease_nodes = 0; // 0 = auto (vram_slots + host_slots); set explicitly in fault-injection tests
 
     bool valid() const noexcept {
         if (n_experts == 0u || expert_bytes == 0u) return false;
@@ -142,10 +144,12 @@ struct ExclusiveTierConfig {
 struct SlotMeta {
     Tier tier = Tier::Vram;
     uint32_t slot_idx = 0;
-    int32_t expert_id = -1;       // -1 = free
+    int32_t expert_id = -1;       // -1 = free / detached during overwrite
     uint64_t incarnation = 1;     // monotonic ABA guard
     uint64_t last_touch_tick = 0;
-    uint32_t pin_count = 0;       // >0 while read/migrated -> CANNOT be evicted
+    uint32_t pin_count = 0;       // >0 while read or migrated -> CANNOT be evicted
+    uint32_t read_pin_count = 0;  // active RAII ReadLease holders on this slot
+    bool evicting = false;        // true while DMA overwrite is in flight -> NEVER readable
     bool quarantined = false;     // true if DMA/BCS fence failed or free failed -> NEVER reused until drained!
     bool free_failed = false;
     uint64_t active_fence_id = 0; // nonzero while DMA/BCS copy is in flight or unknown
@@ -186,6 +190,10 @@ struct TierStats {
     uint32_t host_slots_total = 0;
     uint32_t vram_quarantined = 0;
     uint32_t host_quarantined = 0;
+    uint32_t active_read_leases = 0;
+    uint32_t active_migrations = 0;
+    uint32_t active_backfills = 0;
+    uint32_t total_slot_pins = 0;
     uint64_t pending_failed_free_vram_bytes = 0;
     uint64_t pending_failed_free_host_bytes = 0;
     uint64_t vram_hits = 0;
@@ -206,7 +214,7 @@ struct BackfillWorkItem {
 };
 
 // Stage 1 analytical capacity model comparing Inclusive (VRAM+RAM duplicate) vs Exclusive (VRAM xor RAM)
-// residency under exact VRAM & host RAM budgets (e.g. NemoChonk 1xB70+117GiB, DeepSeek-V4.1 6xB70+15GiB TurinD8).
+// residency under exact VRAM & host RAM budgets.
 struct ExclusiveAnalyticalComparison {
     uint32_t total_experts = 0;
     uint32_t vram_capacity_experts = 0;
@@ -233,10 +241,8 @@ inline ExclusiveAnalyticalComparison compute_exclusive_vs_inclusive_residency(
     const uint32_t host_cap = static_cast<uint32_t>(
         std::min<uint64_t>(total_experts, host_expert_budget_bytes / expert_bytes));
 
-    // Inclusive cache: host caches top hot experts including VRAM-resident ones -> unique coverage is max(vram, host).
     const uint32_t incl_unique = std::min<uint32_t>(total_experts, std::max(vram_cap, host_cap));
     const uint32_t incl_dup = std::min(vram_cap, host_cap);
-    // Exclusive cache: VRAM and Host hold strictly disjoint experts -> unique coverage is min(total, vram + host)!
     const uint32_t excl_unique = static_cast<uint32_t>(
         std::min<uint64_t>(total_experts, static_cast<uint64_t>(vram_cap) + static_cast<uint64_t>(host_cap)));
 
@@ -254,14 +260,72 @@ inline ExclusiveAnalyticalComparison compute_exclusive_vs_inclusive_residency(
     return r;
 }
 
-// Exclusive VRAM + Pinned-Host MoE residency coordinator with demand-priority backfill,
-// pre-allocated rollback/quarantine list nodes, pending failed-free byte charging, and ABA guards.
 class ExclusiveTierCache {
 public:
     using WaitFenceFn = std::function<void(uint64_t fence_id)>;
     using FreeSlotFn = std::function<void(Tier tier, uint32_t slot_idx)>;
 
-    explicit ExclusiveTierCache(ExclusiveTierConfig cfg) : cfg_(cfg) {
+    // Move-only RAII read lease pinning a resident VRAM or PinnedHost slot so no migration can
+    // evict or overwrite the slot while any reader holds a live ReadLease.
+    class ReadLease {
+    public:
+        ReadLease() = default;
+        ReadLease(const ReadLease&) = delete;
+        ReadLease& operator=(const ReadLease&) = delete;
+        ReadLease(ReadLease&& o) noexcept
+            : owner_(o.owner_), expert_id_(o.expert_id_), tier_(o.tier_),
+              slot_idx_(o.slot_idx_), slot_incarnation_(o.slot_incarnation_) {
+            o.owner_ = nullptr;
+            o.tier_ = Tier::Nvme;
+            o.slot_idx_ = -1;
+            o.slot_incarnation_ = 0u;
+        }
+        ReadLease& operator=(ReadLease&& o) noexcept {
+            if (this != &o) {
+                release();
+                owner_ = o.owner_;
+                expert_id_ = o.expert_id_;
+                tier_ = o.tier_;
+                slot_idx_ = o.slot_idx_;
+                slot_incarnation_ = o.slot_incarnation_;
+                o.owner_ = nullptr;
+                o.tier_ = Tier::Nvme;
+                o.slot_idx_ = -1;
+                o.slot_incarnation_ = 0u;
+            }
+            return *this;
+        }
+        ~ReadLease() { release(); }
+
+        bool valid() const noexcept { return owner_ != nullptr && slot_idx_ >= 0 && tier_ != Tier::Nvme; }
+        Tier tier() const noexcept { return tier_; }
+        int32_t slot_idx() const noexcept { return slot_idx_; }
+        uint32_t expert_id() const noexcept { return expert_id_; }
+        uint64_t slot_incarnation() const noexcept { return slot_incarnation_; }
+
+        void release() noexcept {
+            if (owner_ && slot_idx_ >= 0 && tier_ != Tier::Nvme) {
+                owner_->release_read_lease_noexcept(tier_, slot_idx_, slot_incarnation_);
+            }
+            owner_ = nullptr;
+            tier_ = Tier::Nvme;
+            slot_idx_ = -1;
+            slot_incarnation_ = 0u;
+        }
+
+    private:
+        friend class ExclusiveTierCache;
+        ReadLease(ExclusiveTierCache* owner, uint32_t exp, Tier tier, int32_t slot, uint64_t inc) noexcept
+            : owner_(owner), expert_id_(exp), tier_(tier), slot_idx_(slot), slot_incarnation_(inc) {}
+
+        ExclusiveTierCache* owner_ = nullptr;
+        uint32_t expert_id_ = 0u;
+        Tier tier_ = Tier::Nvme;
+        int32_t slot_idx_ = -1;
+        uint64_t slot_incarnation_ = 0u;
+    };
+
+    explicit ExclusiveTierCache(ExclusiveTierConfig cfg, bool prealloc_leases = true) : cfg_(cfg) {
         if (!cfg_.valid()) {
             throw std::invalid_argument("ExclusiveTierCache: invalid config");
         }
@@ -272,40 +336,78 @@ public:
 
         vram_slots_.resize(vram_slots);
         for (uint32_t i = 0; i < vram_slots; ++i) {
-            vram_slots_[i] = SlotMeta{Tier::Vram, i, -1, 1u, 0u, 0u, false, false, 0u};
+            vram_slots_[i] = SlotMeta{Tier::Vram, i, -1, 1u, 0u, 0u, 0u, false, false, false, 0u};
         }
         host_slots_.resize(host_slots);
         for (uint32_t i = 0; i < host_slots; ++i) {
-            host_slots_[i] = SlotMeta{Tier::PinnedHost, i, -1, 1u, 0u, 0u, false, false, 0u};
+            host_slots_[i] = SlotMeta{Tier::PinnedHost, i, -1, 1u, 0u, 0u, 0u, false, false, false, 0u};
         }
         expert_tier_.assign(cfg_.n_experts, Tier::Nvme);
         expert_slot_.assign(cfg_.n_experts, -1);
         expert_inflight_lease_.assign(cfg_.n_experts, 0u);
 
-        // Pre-allocate quarantine std::list nodes for every slot up front so failure/unwind
-        // quarantine commits are strictly O(1) noexcept splice with 0 heap allocations!
         const size_t total_slots = static_cast<size_t>(vram_slots) + static_cast<size_t>(host_slots);
         for (size_t i = 0; i < total_slots; ++i) {
             spare_quarantine_nodes_.emplace_back();
         }
+        if (prealloc_leases) {
+            const size_t n_lease_nodes = cfg_.prealloc_lease_nodes
+                ? static_cast<size_t>(cfg_.prealloc_lease_nodes)
+                : std::max<size_t>(total_slots, 4u);
+            for (size_t i = 0; i < n_lease_nodes; ++i) {
+                spare_lease_nodes_.emplace_back();
+            }
+        }
     }
 
-    // Read-only lookup + touch (updates LRU tick & hit counters; returns current authoritative tier).
+    // Acquire an RAII read lease on `expert_id`. If resident in Vram or PinnedHost (and not
+    // evicting/quarantined), pins the slot so no migration can overwrite it until the lease drops!
+    ReadLease acquire_read_lease(uint32_t expert_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (expert_id >= cfg_.n_experts) throw std::out_of_range("acquire_read_lease: invalid expert_id");
+        ++tick_;
+        const Tier t = expert_tier_[expert_id];
+        const int32_t idx = expert_slot_[expert_id];
+        if ((t == Tier::Vram || t == Tier::PinnedHost) && idx >= 0) {
+            auto& pool = (t == Tier::Vram) ? vram_slots_ : host_slots_;
+            auto& sl = pool[static_cast<size_t>(idx)];
+            if (!sl.quarantined && !sl.evicting && sl.expert_id == static_cast<int32_t>(expert_id)) {
+                sl.last_touch_tick = tick_;
+                ++sl.read_pin_count;
+                ++sl.pin_count;
+                if (t == Tier::Vram) ++vram_hits_;
+                else ++host_hits_;
+                return ReadLease(this, expert_id, t, idx, sl.incarnation);
+            }
+        }
+        ++nvme_misses_;
+        return ReadLease{};
+    }
+
+    // Read-only lookup + touch (returns Tier::Nvme if expert is detached/evicting/quarantined).
     Tier lookup_and_touch(uint32_t expert_id) {
         std::lock_guard<std::mutex> lk(mu_);
         if (expert_id >= cfg_.n_experts) throw std::out_of_range("lookup_and_touch: invalid expert_id");
         ++tick_;
         const Tier t = expert_tier_[expert_id];
-        if (t == Tier::Vram) {
-            ++vram_hits_;
-            vram_slots_[static_cast<size_t>(expert_slot_[expert_id])].last_touch_tick = tick_;
-        } else if (t == Tier::PinnedHost) {
-            ++host_hits_;
-            host_slots_[static_cast<size_t>(expert_slot_[expert_id])].last_touch_tick = tick_;
-        } else {
-            ++nvme_misses_;
+        const int32_t idx = expert_slot_[expert_id];
+        if (t == Tier::Vram && idx >= 0) {
+            auto& sl = vram_slots_[static_cast<size_t>(idx)];
+            if (!sl.quarantined && !sl.evicting && sl.expert_id == static_cast<int32_t>(expert_id)) {
+                ++vram_hits_;
+                sl.last_touch_tick = tick_;
+                return Tier::Vram;
+            }
+        } else if (t == Tier::PinnedHost && idx >= 0) {
+            auto& sl = host_slots_[static_cast<size_t>(idx)];
+            if (!sl.quarantined && !sl.evicting && sl.expert_id == static_cast<int32_t>(expert_id)) {
+                ++host_hits_;
+                sl.last_touch_tick = tick_;
+                return Tier::PinnedHost;
+            }
         }
-        return t;
+        ++nvme_misses_;
+        return Tier::Nvme;
     }
 
     // Queue a foreground demand promotion (always preempts background backfill queue).
@@ -343,9 +445,11 @@ public:
     }
 
     // Begin a migration of `expert_id` into `dst_tier` (Vram or PinnedHost).
-    // Pins source slot (if resident in Host/Vram), picks an unpinned non-quarantined destination slot
-    // (evicting LRU victim, optionally demoting VRAM victim exclusively to a free Host slot!), and
-    // returns an ABA-guarded MigrationLease with a monotonic lease_seq & nonzero DMA fence_id.
+    // Strong exception safety: pre-allocates/reserves the std::list lease node BEFORE mutating
+    // ANY pin, map, evicting flag, or counter! If `std::bad_alloc` throws, ZERO state changes!
+    // Victim safety: refuses any slot with active ReadLeases (`read_pin_count > 0`), and
+    // IMMEDIATELY detaches the chosen unpinned victim A BEFORE DMA overwrite begins so lookup()
+    // NEVER exposes partially overwritten bytes of A during DMA or after cancellation/abort!
     std::pair<LeaseStatus, MigrationLease> begin_migration(uint32_t expert_id,
                                                            Tier dst_tier,
                                                            WorkPriority prio,
@@ -355,7 +459,6 @@ public:
         if (expert_id >= cfg_.n_experts || dst_tier == Tier::Nvme) {
             return {LeaseStatus::InvalidExpert, lease};
         }
-        // Background backfill yields immediately if foreground demand is waiting or backfill cap reached!
         if (prio == WorkPriority::BackgroundBackfill) {
             if (!demand_queue_.empty()) {
                 ++demand_preemptions_;
@@ -370,26 +473,28 @@ public:
         }
         const Tier cur_tier = expert_tier_[expert_id];
         if (cur_tier == dst_tier || (dst_tier == Tier::PinnedHost && cur_tier == Tier::Vram)) {
-            // Exclusive invariant: NEVER backfill an expert into PinnedHost if it is ALREADY in VRAM!
             return {LeaseStatus::AlreadyResident, lease};
         }
 
-        // Enforce pending failed-free byte accounting: quarantined/failed-free slots reduce usable capacity!
+        // Pick an unpinned (read_pin_count == 0, pin_count == 0), non-quarantined, non-evicting slot!
         auto& dst_pool = (dst_tier == Tier::Vram) ? vram_slots_ : host_slots_;
         const int32_t dst_idx = pick_victim_slot_locked(dst_pool);
         if (dst_idx < 0) {
             return {LeaseStatus::NoCapacity, lease};
         }
 
-        // Check whether an evicted VRAM expert can be demoted cleanly to an unpinned Host slot.
         int32_t demote_host_idx = -1;
         const int32_t evicted_exp = dst_pool[static_cast<size_t>(dst_idx)].expert_id;
         if (dst_tier == Tier::Vram && evicted_exp >= 0 && allow_vram_to_host_demote) {
-            // Prefer an empty host slot first so demotion doesn't thrash warm host slots.
             demote_host_idx = pick_free_slot_locked(host_slots_);
         }
 
-        // Pin source slot if resident in PinnedHost/Vram.
+        // STRONG EXCEPTION SAFETY: allocate spare std::list lease node BEFORE ANY state mutation!
+        if (spare_lease_nodes_.empty()) {
+            spare_lease_nodes_.emplace_back(); // may throw std::bad_alloc -> ZERO state mutated!
+        }
+
+        // ---- Strictly noexcept commit block from here down (0 heap allocations!) ----
         int32_t src_idx = expert_slot_[expert_id];
         uint64_t src_inc = 0;
         if (cur_tier == Tier::PinnedHost && src_idx >= 0) {
@@ -407,12 +512,26 @@ public:
         const uint64_t fence = ++next_fence_id_;
 
         auto& dslot = dst_pool[static_cast<size_t>(dst_idx)];
+        // IMMEDIATELY detach victim A BEFORE DMA overwrite begins so no reader/lookup can ever
+        // observe partially overwritten bytes of A during DMA or after cancel/abort!
+        if (evicted_exp >= 0) {
+            const uint32_t vic = static_cast<uint32_t>(evicted_exp);
+            if (expert_tier_[vic] == dst_tier && expert_slot_[vic] == dst_idx) {
+                expert_tier_[vic] = Tier::Nvme;
+                expert_slot_[vic] = -1;
+            }
+            dslot.expert_id = -1;
+        }
+        dslot.evicting = true;
+        ++dslot.incarnation;
         ++dslot.pin_count;
         dslot.active_fence_id = fence;
 
         uint64_t demote_inc = 0;
         if (demote_host_idx >= 0) {
             auto& hslot = host_slots_[static_cast<size_t>(demote_host_idx)];
+            hslot.evicting = true;
+            ++hslot.incarnation;
             ++hslot.pin_count;
             hslot.active_fence_id = fence;
             demote_inc = hslot.incarnation;
@@ -437,15 +556,14 @@ public:
         lease.priority = prio;
         lease.active = true;
 
-        active_leases_.push_back(lease);
+        auto node_it = spare_lease_nodes_.begin();
+        *node_it = lease;
+        active_leases_.splice(active_leases_.end(), spare_lease_nodes_, node_it);
         return {LeaseStatus::Ok, lease};
     }
 
     // Commit a completed migration atomically after DMA fence completion.
-    // Preserves strict exclusivity: removes expert from old tier BEFORE publishing in new tier,
-    // bumps slot incarnations, and rejects stale ABA leases fail-closed!
     LeaseStatus commit_migration(const MigrationLease& lease, WaitFenceFn wait_fn) {
-        // Copy callback locally; wait OUTSIDE lock so DMA waits never stall foreground lookups!
         WaitFenceFn wait_cb = std::move(wait_fn);
         bool fence_ok = false;
         try {
@@ -474,24 +592,24 @@ public:
         }
 
         ++tick_;
-        // 1. Handle victim evicted from dst_slot (either demote exclusively to Host or drop to Nvme).
-        if (dslot.expert_id >= 0 && static_cast<uint32_t>(dslot.expert_id) != cur.expert_id) {
-            const uint32_t vic = static_cast<uint32_t>(dslot.expert_id);
-            if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
-                auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
+        // 1. If evicted victim A was demoted to Host, publish A exclusively in demote_host_slot!
+        //    (Otherwise victim A was already detached to Nvme before DMA overwrite began.)
+        if (cur.evicted_expert_id >= 0 && cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
+            const uint32_t vic = static_cast<uint32_t>(cur.evicted_expert_id);
+            auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
+            hslot.evicting = false;
+            hslot.active_fence_id = 0u;
+            if (hslot.pin_count > 0u) --hslot.pin_count;
+            if (expert_tier_[vic] == Tier::Nvme && expert_inflight_lease_[vic] == 0u) {
                 hslot.expert_id = static_cast<int32_t>(vic);
                 hslot.last_touch_tick = tick_;
-                hslot.active_fence_id = 0u;
-                if (hslot.pin_count > 0u) --hslot.pin_count;
                 ++hslot.incarnation;
                 expert_tier_[vic] = Tier::PinnedHost;
                 expert_slot_[vic] = cur.demote_host_slot;
-            } else {
-                expert_tier_[vic] = Tier::Nvme;
-                expert_slot_[vic] = -1;
             }
         } else if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
             auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
+            hslot.evicting = false;
             hslot.active_fence_id = 0u;
             if (hslot.pin_count > 0u) --hslot.pin_count;
         }
@@ -513,9 +631,10 @@ public:
             }
         }
 
-        // 3. Publish expert in destination slot & clear active fence.
+        // 3. Publish expert in destination slot & clear evicting/fence.
         dslot.expert_id = static_cast<int32_t>(cur.expert_id);
         dslot.last_touch_tick = tick_;
+        dslot.evicting = false;
         dslot.active_fence_id = 0u;
         if (dslot.pin_count > 0u) --dslot.pin_count;
         ++dslot.incarnation;
@@ -527,14 +646,13 @@ public:
             if (active_backfill_count_ > 0u) --active_backfill_count_;
             ++backfill_commits_;
         }
-        active_leases_.erase(it);
+        spare_lease_nodes_.splice(spare_lease_nodes_.end(), active_leases_, it);
         return LeaseStatus::Ok;
     }
 
-    // Strictly noexcept abort/cancel of an in-flight migration.
-    // If `fence_unknown == true` (DMA/BCS wait failed or cancelled mid-DMA), quarantines destination
-    // (and demote/source) slots using pre-allocated std::list nodes (0 heap allocations!) so no
-    // active DMA buffer can ever be overwritten or freed!
+    // Strictly noexcept abort/cancel of an in-flight migration (0 heap allocations!).
+    // Victim A was already detached before DMA overwrite began, so cancel leaves dst_slot
+    // invalid/empty (or quarantined) — NEVER exposing partially overwritten bytes of victim A!
     void abort_migration_noexcept(const MigrationLease& lease, bool fence_unknown) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = find_active_lease_locked(lease.lease_seq);
@@ -547,7 +665,6 @@ public:
         auto& dslot = dst_pool[static_cast<size_t>(cur.dst_slot)];
 
         if (fence_unknown) {
-            // Quarantine dst_slot (and any demote/source slots touched by the unknown DMA fence) via O(1) splice!
             quarantine_slot_noexcept_locked(dslot, cur.fence_id, /*free_failed=*/false);
             if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
                 quarantine_slot_noexcept_locked(
@@ -561,13 +678,17 @@ public:
                     vram_slots_[static_cast<size_t>(cur.src_slot)], cur.fence_id, /*free_failed=*/false);
             }
         } else {
-            // Clean pre-DMA cancellation: simply unpin slots without touching live resident state!
+            // dst_slot stays detached (expert_id == -1) so overwritten bytes are NEVER exposed as victim A!
+            dslot.evicting = false;
             dslot.active_fence_id = 0u;
             if (dslot.pin_count > 0u) --dslot.pin_count;
+            ++dslot.incarnation;
             if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
                 auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
+                hslot.evicting = false;
                 hslot.active_fence_id = 0u;
                 if (hslot.pin_count > 0u) --hslot.pin_count;
+                ++hslot.incarnation;
             }
             if (cur.src_tier == Tier::PinnedHost && cur.src_slot >= 0) {
                 auto& sslot = host_slots_[static_cast<size_t>(cur.src_slot)];
@@ -583,12 +704,9 @@ public:
             if (active_backfill_count_ > 0u) --active_backfill_count_;
             ++backfill_cancelled_;
         }
-        active_leases_.erase(it);
+        spare_lease_nodes_.splice(spare_lease_nodes_.end(), active_leases_, it);
     }
 
-    // Drain/reclaim quarantined slots once DMA fences complete AND free_fn (if provided) succeeds.
-    // If free_fn throws, slot stays quarantined with free_failed=true and pending_failed_free_*_bytes
-    // remains charged against tier capacity so memory budgets NEVER overcommit!
     size_t try_reclaim_quarantined(WaitFenceFn wait_fn, FreeSlotFn free_fn) noexcept {
         WaitFenceFn wait_cb = std::move(wait_fn);
         FreeSlotFn free_cb = std::move(free_fn);
@@ -622,15 +740,15 @@ public:
                         pending_failed_free_host_bytes_ -= it->charged_bytes;
                 }
                 slot.quarantined = false;
+                slot.evicting = false;
                 slot.free_failed = false;
                 slot.active_fence_id = 0u;
-                slot.pin_count = 0u;
+                slot.pin_count = slot.read_pin_count;
                 slot.expert_id = -1;
                 ++slot.incarnation;
                 spare_quarantine_nodes_.splice(spare_quarantine_nodes_.end(), candidates, it);
                 ++reclaimed;
             } else {
-                // Charge pending failed-free bytes (only once per entry) and re-quarantine via splice!
                 if (!it->free_failed) {
                     it->free_failed = true;
                     std::lock_guard<std::mutex> lk(mu_);
@@ -650,12 +768,13 @@ public:
         return reclaimed;
     }
 
-    // Verify strict exclusive invariant across ALL slots & experts and return full stats snapshot.
     TierStats stats() const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         TierStats s{};
         s.vram_slots_total = static_cast<uint32_t>(vram_slots_.size());
         s.host_slots_total = static_cast<uint32_t>(host_slots_.size());
+        s.active_migrations = static_cast<uint32_t>(active_leases_.size());
+        s.active_backfills = active_backfill_count_;
         s.pending_failed_free_vram_bytes = pending_failed_free_vram_bytes_;
         s.pending_failed_free_host_bytes = pending_failed_free_host_bytes_;
         s.vram_hits = vram_hits_;
@@ -669,8 +788,10 @@ public:
 
         std::vector<uint8_t> seen(cfg_.n_experts, 0u);
         for (const auto& sl : vram_slots_) {
+            s.active_read_leases += sl.read_pin_count;
+            s.total_slot_pins += sl.pin_count;
             if (sl.quarantined) ++s.vram_quarantined;
-            if (!sl.quarantined && sl.expert_id >= 0) {
+            if (!sl.quarantined && !sl.evicting && sl.expert_id >= 0) {
                 const uint32_t e = static_cast<uint32_t>(sl.expert_id);
                 if (seen[e]++ > 0u) ++s.uniqueness_violations;
                 if (expert_tier_[e] != Tier::Vram || expert_slot_[e] != static_cast<int32_t>(sl.slot_idx))
@@ -679,8 +800,10 @@ public:
             }
         }
         for (const auto& sl : host_slots_) {
+            s.active_read_leases += sl.read_pin_count;
+            s.total_slot_pins += sl.pin_count;
             if (sl.quarantined) ++s.host_quarantined;
-            if (!sl.quarantined && sl.expert_id >= 0) {
+            if (!sl.quarantined && !sl.evicting && sl.expert_id >= 0) {
                 const uint32_t e = static_cast<uint32_t>(sl.expert_id);
                 if (seen[e]++ > 0u) ++s.uniqueness_violations;
                 if (expert_tier_[e] != Tier::PinnedHost || expert_slot_[e] != static_cast<int32_t>(sl.slot_idx))
@@ -695,9 +818,20 @@ public:
     }
 
 private:
+    void release_read_lease_noexcept(Tier tier, int32_t slot_idx, uint64_t expected_inc) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& pool = (tier == Tier::Vram) ? vram_slots_ : host_slots_;
+        if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= pool.size()) return;
+        auto& sl = pool[static_cast<size_t>(slot_idx)];
+        if (sl.incarnation != expected_inc) return;
+        if (sl.read_pin_count > 0u) --sl.read_pin_count;
+        if (sl.pin_count > 0u) --sl.pin_count;
+    }
+
     int32_t pick_free_slot_locked(const std::vector<SlotMeta>& pool) const noexcept {
         for (const auto& s : pool) {
-            if (!s.quarantined && s.pin_count == 0u && s.active_fence_id == 0u && s.expert_id < 0) {
+            if (!s.quarantined && !s.evicting && s.pin_count == 0u && s.read_pin_count == 0u &&
+                s.active_fence_id == 0u && s.expert_id < 0) {
                 return static_cast<int32_t>(s.slot_idx);
             }
         }
@@ -710,7 +844,10 @@ private:
         int32_t best = -1;
         uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
         for (const auto& s : pool) {
-            if (s.quarantined || s.pin_count > 0u || s.active_fence_id != 0u) continue;
+            if (s.quarantined || s.evicting || s.pin_count > 0u || s.read_pin_count > 0u ||
+                s.active_fence_id != 0u) {
+                continue;
+            }
             if (s.last_touch_tick < oldest_tick) {
                 oldest_tick = s.last_touch_tick;
                 best = static_cast<int32_t>(s.slot_idx);
@@ -721,7 +858,6 @@ private:
 
     void quarantine_slot_noexcept_locked(SlotMeta& slot, uint64_t fence_id, bool free_failed) noexcept {
         if (slot.quarantined) return;
-        // Detach any resident expert safely to Nvme so no reader can access a quarantined/corrupt slot.
         if (slot.expert_id >= 0) {
             const uint32_t e = static_cast<uint32_t>(slot.expert_id);
             if (expert_tier_[e] == slot.tier && expert_slot_[e] == static_cast<int32_t>(slot.slot_idx)) {
@@ -731,6 +867,7 @@ private:
             slot.expert_id = -1;
         }
         slot.quarantined = true;
+        slot.evicting = false;
         slot.free_failed = free_failed;
         slot.active_fence_id = fence_id;
         ++slot.incarnation;
@@ -743,7 +880,7 @@ private:
         }
     }
 
-    std::vector<MigrationLease>::iterator find_active_lease_locked(uint64_t seq) noexcept {
+    std::list<MigrationLease>::iterator find_active_lease_locked(uint64_t seq) noexcept {
         return std::find_if(active_leases_.begin(), active_leases_.end(),
                             [seq](const MigrationLease& l) { return l.lease_seq == seq; });
     }
@@ -757,7 +894,8 @@ private:
     std::vector<uint64_t> expert_inflight_lease_;
     std::deque<BackfillWorkItem> demand_queue_;
     std::deque<BackfillWorkItem> backfill_queue_;
-    std::vector<MigrationLease> active_leases_;
+    std::list<MigrationLease> spare_lease_nodes_;
+    std::list<MigrationLease> active_leases_;
     std::list<QuarantineRecord> spare_quarantine_nodes_;
     std::list<QuarantineRecord> quarantined_;
 

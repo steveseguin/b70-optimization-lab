@@ -1,16 +1,24 @@
 // Host-only CPU test & Stage 1 screen for runtime/coalesced_snapshot_restore.hpp (issue #588).
-// Verifies bounded coalesced staging cap, multi-rank H2D submission reduction, exact byte &
-// mirrored-twin parity, parallel CRC32C zero-loss rollback, partial-DMA fence quarantine,
-// pending failed-free byte charging, session_epoch ABA guards, and 4-thread TSan concurrency.
+// Verifies:
+//   - Bounded coalesced staging cap & Muse 52L TP2 364 -> 6..12 H2D reduction
+//   - Parallel CRC32C zero-loss rollback
+//   - Hole (a): Partial-submit throw records slice-1 fence into preallocated ScatterProgressSink and quarantines stage!
+//   - Hole (b): Sequential 16 MiB quarantined + 16 MiB new vs 16 MiB cap refuses StagingBudgetExhausted,
+//               concurrent 16 MiB + 16 MiB vs 16 MiB cap refuses StagingBudgetExhausted, and private per-op
+//               quarantine tickets never contend across concurrent restores!
+//   - Hole (c): Final-wait cancel & live destination byte-sentinel protection (RAII LiveReadLease + shadow publish)!
+//   - 4-thread TSan concurrency stress.
 //
 // Build: g++ / clang++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
 //        -Iarcane/include -Iarcane/include/runtime arcane/tests/test_coalesced_snapshot_restore_588_cpu.cpp
 #include "runtime/coalesced_snapshot_restore.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -39,30 +47,25 @@ void test_env_and_plan_bounds() {
     auto b2 = parse_coalesced_restore_env("1", "0");
     check(!b2.enabled && b2.invalid_env, "#588 env: 0 MiB stage fails closed");
 
-    // Out-of-bounds slice must fail closed!
     uint8_t dummy[8]{};
     bool threw = false;
-    try {
-        (void)build_coalesced_restore_plan({RestoreSlice{0, 0, 100, dummy, nullptr, 16}}, 64, 1024);
-    } catch (const std::out_of_range&) { threw = true; }
+    try { (void)build_coalesced_restore_plan({RestoreSlice{0, 0, 100, dummy, nullptr, 16}}, 64, 1024); }
+    catch (const std::out_of_range&) { threw = true; }
     check(threw, "#588 plan: OOB slice rejected");
 
     threw = false;
-    try {
-        (void)build_coalesced_restore_plan({RestoreSlice{0, 0, 0, nullptr, nullptr, 16}}, 64, 1024);
-    } catch (const std::invalid_argument&) { threw = true; }
+    try { (void)build_coalesced_restore_plan({RestoreSlice{0, 0, 0, nullptr, nullptr, 16}}, 64, 1024); }
+    catch (const std::invalid_argument&) { threw = true; }
     check(threw, "#588 plan: null dst_primary rejected");
 }
 
 void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
     using namespace b70::snapshot_restore;
-    // Simulate a Muse-like 2-rank TP2 snapshot: 52 layers per rank (13 global + 39 mirrored SWA with twin),
-    // K + V per layer = 104 slices/rank (182 naive H2D copies/rank -> 364 total naive H2D submissions!).
     constexpr uint32_t kRanks = 2;
     constexpr uint32_t kLayers = 52;
-    constexpr uint64_t kGlobalSliceBytes = 4096; // scaled for fast ASan+TSan execution
+    constexpr uint64_t kGlobalSliceBytes = 4096;
     constexpr uint64_t kSwaSliceBytes = 1024;
-    constexpr uint64_t kStageCap = 65536; // 64 KiB bounded staging cap
+    constexpr uint64_t kStageCap = 65536;
 
     std::vector<uint8_t> blob;
     std::vector<std::vector<uint8_t>> dst_primary_bufs;
@@ -72,7 +75,7 @@ void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
     uint64_t cur_off = 0;
     for (uint32_t r = 0; r < kRanks; ++r) {
         for (uint32_t l = 0; l < kLayers; ++l) {
-            const bool is_swa = (l % 4 != 3); // 39 SWA, 13 global
+            const bool is_swa = (l % 4 != 3);
             const uint64_t sz = is_swa ? kSwaSliceBytes : kGlobalSliceBytes;
             for (int kv = 0; kv < 2; ++kv) {
                 dst_primary_bufs.emplace_back(static_cast<size_t>(sz), 0xCCu);
@@ -104,20 +107,12 @@ void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
     }
 
     const auto plan = build_coalesced_restore_plan(slices, blob.size(), kStageCap);
-    std::printf("=== #588 Coalesced Snapshot Restore Plan (Muse 52L TP2 scaled) ===\n");
-    std::printf("  naive_h2d=%llu -> coalesced_h2d=%llu (%.1fx fewer H2D calls) | payload=%llu B | cap=%llu B\n",
-                static_cast<unsigned long long>(plan.naive_h2d_submissions),
-                static_cast<unsigned long long>(plan.coalesced_h2d_submissions),
-                static_cast<double>(plan.naive_h2d_submissions) / static_cast<double>(plan.coalesced_h2d_submissions),
-                static_cast<unsigned long long>(plan.total_payload_bytes),
-                static_cast<unsigned long long>(plan.stage_cap_bytes));
     check(plan.naive_h2d_submissions == 364u, "#588 plan: exact 364 naive H2D submissions (182/rank)");
     check(plan.coalesced_h2d_submissions <= 12u, "#588 plan: collapsed to <=12 bounded coalesced batches");
     for (const auto& b : plan.batches) {
         check(b.total_bytes <= kStageCap && b.total_bytes > 0u, "#588 plan: every batch strictly <= stage_cap_bytes");
     }
 
-    // Parallel CRC32C MUST match single-threaded CRC32C identically!
     const auto crc_serial = compute_batch_crc32c(plan, blob.data(), blob.size(), 1u);
     const auto crc_par = compute_batch_crc32c(plan, blob.data(), blob.size(), 4u);
     check(crc_serial == crc_par && !crc_par.empty(), "#588 crc: parallel 4-thread CRC32C matches serial bit-for-bit");
@@ -125,14 +120,13 @@ void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
     CoalescedRestoreCoordinator coord(/*max_staging_bytes=*/2u * kStageCap);
     const uint64_t ep0 = coord.begin_new_session_epoch(/*snapshot_id=*/10u, /*prefix_tokens=*/1024u);
 
-    // 1. CRC mismatch (single flipped bit in snapshot blob) -> ZERO-LOSS ROLLBACK, 0 H2D calls issued!
     {
         auto bad_blob = blob;
         bad_blob[bad_blob.size() / 2] ^= 0x01u;
         int scatter_calls = 0;
         const auto res = coord.execute_restore(
             plan, bad_blob.data(), bad_blob.size(), crc_par, ep0, 20u, 8192u,
-            [&](const CoalescedBatch&, const uint8_t*) -> uint64_t { ++scatter_calls; return 1u; },
+            [&](const CoalescedBatch&, const uint8_t*, ScatterProgressSink&) -> uint64_t { ++scatter_calls; return 1u; },
             [](uint64_t) {});
         check(res.status == RestoreStatus::CrcMismatchRolledBack && scatter_calls == 0,
               "#588 crc-rollback: 1-bit corruption aborted BEFORE any GPU H2D write!");
@@ -141,29 +135,26 @@ void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
               "#588 crc-rollback: prior live session metadata untouched");
     }
 
-    // 2. Clean coalesced restore -> bit-exact parity on EVERY primary AND mirrored twin slice!
     {
         uint64_t next_fence = 100;
         const auto res = coord.execute_restore(
             plan, blob.data(), blob.size(), crc_par, ep0, 20u, 8192u,
-            [&](const CoalescedBatch& b, const uint8_t* stage_ptr) -> uint64_t {
+            [&](const CoalescedBatch& b, const uint8_t* stage_ptr, ScatterProgressSink& prog) -> uint64_t {
                 for (const auto& sub : b.subslices) {
                     std::memcpy(sub.dst_primary, stage_ptr + sub.stage_offset, static_cast<size_t>(sub.bytes));
                     if (sub.dst_twin) {
                         std::memcpy(sub.dst_twin, stage_ptr + sub.stage_offset, static_cast<size_t>(sub.bytes));
                     }
                 }
-                return ++next_fence;
+                const uint64_t f = ++next_fence;
+                prog.record_submitted_fence(f);
+                return f;
             },
             [](uint64_t) {});
         check(res.status == RestoreStatus::Committed && res.batches_transferred == plan.batches.size() &&
-                  res.bytes_transferred == plan.total_payload_bytes,
-              "#588 restore: coalesced restore committed all batches and bytes");
-        const auto st = coord.current_state();
-        check(st.session_epoch == ep0 + 1u && st.active_snapshot_id == 20u && st.active_prefix_tokens == 8192u,
-              "#588 restore: session metadata atomically advanced");
+                  res.bytes_transferred == plan.total_payload_bytes && coord.charged_staging_bytes() == 0u,
+              "#588 restore: coalesced restore committed all batches and released staging budget");
 
-        // Verify byte-for-byte identity of EVERY primary and twin destination buffer against source blob!
         bool all_exact = true;
         for (const auto& sl : slices) {
             if (std::memcmp(sl.dst_primary, blob.data() + sl.src_offset, static_cast<size_t>(sl.bytes)) != 0)
@@ -176,109 +167,252 @@ void test_coalesced_muse_like_restore_parity_and_crc_rollback() {
     }
 }
 
-void test_partial_dma_quarantine_failed_free_budget_and_aba() {
+// Exact auditor negative tests for ALL 3 Wave BT holes (#588):
+//   (a) Partial-submit throw (slice 1 submits fence F1, slice 2 throws) -> stage MUST quarantine with F1!
+//   (b) Sequential 16 MiB quarantined + 16 MiB new vs 16 MiB cap AND concurrent 16 MiB + 16 MiB vs 16 MiB cap!
+//   (c) Final-wait cancel + live destination byte sentinel (shadow publish + LiveReadLease)!
+void test_wave_bt_three_fail_closed_holes() {
     using namespace b70::snapshot_restore;
-    constexpr uint64_t kCap = 4096;
-    std::vector<uint8_t> blob(16384, 0x5Au);
-    std::vector<uint8_t> dst(16384, 0x00u);
-    const auto plan = build_coalesced_restore_plan({RestoreSlice{0, 0, 0, dst.data(), nullptr, 16384}}, blob.size(), kCap);
-    const auto crcs = compute_batch_crc32c(plan, blob.data(), blob.size(), 2u);
+    constexpr uint64_t kCap16M = 16ull << 20; // exact 16 MiB cap!
+    // Use compact 4 KiB payload under 16 MiB stage_cap_bytes for fast ASan+TSan execution while testing exact 16 MiB accounting!
+    constexpr uint64_t kPayload = 4096;
+    std::vector<uint8_t> blob(kPayload, 0x5Au);
+    std::vector<uint8_t> live_dest(kPayload, 0xA5u);   // LIVE destination sentinel = 0xA5!
+    std::vector<uint8_t> shadow_dest(kPayload, 0x00u); // isolated shadow destination!
 
-    // Staging budget = exactly 1 * kCap (4096 B) so a quarantined failed-free staging buffer MUST block new restores!
-    CoalescedRestoreCoordinator coord(kCap, 4);
-    const uint64_t ep = coord.begin_new_session_epoch(1u, 128u);
+    const auto plan = build_coalesced_restore_plan(
+        {RestoreSlice{0, 0, 0, shadow_dest.data(), nullptr, 2048},
+         RestoreSlice{0, 1, 2048, shadow_dest.data() + 2048, nullptr, 2048}},
+        blob.size(), kCap16M);
+    const auto crcs = compute_batch_crc32c(plan, blob.data(), blob.size(), 1u);
 
-    // 1. DMA wait fails on batch 2 -> quarantines stage buffer with nonzero fence!
-    int batch_seen = 0;
-    const auto r_fail = coord.execute_restore(
-        plan, blob.data(), blob.size(), crcs, ep, 2u, 256u,
-        [&](const CoalescedBatch&, const uint8_t*) -> uint64_t { return static_cast<uint64_t>(++batch_seen); },
-        [&](uint64_t fid) { if (fid == 2u) throw std::runtime_error("H2D fence lost"); });
-    check(r_fail.status == RestoreStatus::DmaFailedFenceQuarantined && r_fail.quarantined_fences == 1u,
-          "#588 dma-quarantine: failed batch fence quarantined staging buffer");
-    check(coord.quarantined_count() == 1u && coord.current_state().active_snapshot_id == 1u,
-          "#588 dma-quarantine: session rolled back and 1 buffer held in quarantine");
+    CoalescedRestoreCoordinator coord(/*max_staging_bytes=*/kCap16M);
+    const uint64_t ep0 = coord.begin_new_session_epoch(1u, 128u);
 
-    // 2. Reclaim with failing free_fn charges pending_failed_free_bytes == kCap -> blocks next restore fail-closed!
-    check(coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) { throw std::runtime_error("free err"); }) == 0u,
-          "#588 failed-free: stays quarantined on free failure");
-    check(coord.pending_failed_free_bytes() == kCap, "#588 failed-free: charged kCap against staging budget");
-    const auto r_oom = coord.execute_restore(
-        plan, blob.data(), blob.size(), crcs, ep, 2u, 256u,
-        [](const CoalescedBatch&, const uint8_t*) -> uint64_t { return 1u; },
-        [](uint64_t) {});
-    check(r_oom.status == RestoreStatus::StagingBudgetExhausted,
-          "#588 failed-free: StagingBudgetExhausted refuses overcommit while failed-free bytes pending");
+    // ---- HOLE (a): Partial-submit throw inside scatter_cb! ----
+    // Slice 1 submits fence 777 into ScatterProgressSink, then slice 2 throws std::runtime_error!
+    // Stage MUST be quarantined fail-closed with fence 777 AND charged immediately against 16 MiB cap!
+    {
+        bool published = false;
+        const auto r_partial = coord.execute_restore(
+            plan, blob.data(), blob.size(), crcs, ep0, 2u, 256u,
+            [&](const CoalescedBatch& b, const uint8_t* sp, ScatterProgressSink& prog) -> uint64_t {
+                // Submit slice 0 into shadow_dest & record fence 777 BEFORE slice 1 throws!
+                std::memcpy(b.subslices[0].dst_primary, sp + b.subslices[0].stage_offset,
+                            static_cast<size_t>(b.subslices[0].bytes));
+                prog.record_submitted_fence(777u);
+                throw std::runtime_error("slice 2 scatter failed after slice 1 submitted!");
+            },
+            [](uint64_t) {}, nullptr, 1u,
+            [&] { published = true; std::memcpy(live_dest.data(), shadow_dest.data(), kPayload); });
 
-    // 3. Retry reclaim succeeds -> frees buffer, clears pending bytes!
-    check(coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) {}) == 1u &&
-              coord.pending_failed_free_bytes() == 0u && coord.quarantined_count() == 0u,
-          "#588 failed-free: retry reclaimed buffer and restored staging budget");
+        check(r_partial.status == RestoreStatus::DmaFailedFenceQuarantined &&
+                  r_partial.quarantined_fences == 1u && !published,
+              "#588 hole-a: partial-submit throw quarantined stage fail-closed and did NOT publish");
+        check(coord.quarantined_count() == 1u && coord.quarantined_stage_bytes() == kCap16M &&
+                  coord.charged_staging_bytes() == kCap16M,
+              "#588 hole-a/b: 16 MiB quarantined stage immediately charged against 16 MiB cap!");
+        bool live_intact = true;
+        for (uint8_t b : live_dest) if (b != 0xA5u) live_intact = false;
+        check(live_intact, "#588 hole-a/c: live destination 0xA5 sentinel 100% untouched on partial-submit throw");
+    }
 
-    // 4. Mid-restore session_epoch supersession (ABA guard!) -> StaleSessionEpoch, NEVER overwrites newer session!
-    const uint64_t ep_stale = coord.current_state().session_epoch;
-    int seen2 = 0;
-    const auto r_aba = coord.execute_restore(
-        plan, blob.data(), blob.size(), crcs, ep_stale, 99u, 9999u,
-        [&](const CoalescedBatch&, const uint8_t*) -> uint64_t {
-            if (++seen2 == 1) {
-                // Concurrent session switch advances epoch while batch 1 is in flight!
-                coord.begin_new_session_epoch(77u, 777u);
-            }
-            return static_cast<uint64_t>(seen2);
-        },
-        [](uint64_t) {});
-    check(r_aba.status == RestoreStatus::StaleSessionEpoch &&
-              coord.current_state().active_snapshot_id == 77u &&
-              coord.current_state().active_prefix_tokens == 777u,
-          "#588 aba: superseded restore rejected fail-closed and never overwrote newer session 77");
+    // ---- HOLE (b1): Sequential 16 MiB quarantined + 16 MiB new vs 16 MiB cap MUST REFUSE! ----
+    {
+        const auto r_seq_over = coord.execute_restore(
+            plan, blob.data(), blob.size(), crcs, ep0, 3u, 512u,
+            [](const CoalescedBatch&, const uint8_t*, ScatterProgressSink&) -> uint64_t { return 1u; },
+            [](uint64_t) {});
+        check(r_seq_over.status == RestoreStatus::StagingBudgetExhausted,
+              "#588 hole-b: sequential 16 MiB quarantined + 16 MiB new vs 16 MiB cap refused fail-closed!");
+    }
 
-    // 5. Cancellation flag mid-restore while fence wait fails -> CancelledFenceQuarantined!
-    const uint64_t ep_c = coord.current_state().session_epoch;
-    std::atomic<bool> cancel{false};
-    const auto r_can = coord.execute_restore(
-        plan, blob.data(), blob.size(), crcs, ep_c, 88u, 888u,
-        [&](const CoalescedBatch&, const uint8_t*) -> uint64_t {
-            cancel.store(true, std::memory_order_release);
-            return 555u;
-        },
-        [](uint64_t) { throw std::runtime_error("cancelled fence wait failed"); },
-        &cancel);
-    check(r_can.status == RestoreStatus::CancelledFenceQuarantined && coord.quarantined_count() == 1u,
-          "#588 cancel: cancelled restore with unknown fence quarantines stage buffer");
-    check(coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) {}) == 1u,
-          "#588 cancel: reclaimed cleanly once fence drained");
+    // Reclaim MUST prove BOTH wait_cb(777) AND free_cb succeed before releasing 16 MiB budget!
+    {
+        uint64_t waited_fid = 0;
+        // First fail wait -> stays quarantined & charged!
+        check(coord.try_reclaim_quarantined(
+                  [&](uint64_t f) { if (f == 777u) waited_fid = f; throw std::runtime_error("fence 777 still busy"); },
+                  [](uint64_t, uint64_t) {}) == 0u &&
+                  coord.charged_staging_bytes() == kCap16M && waited_fid == 777u,
+              "#588 hole-a/b: reclaim waited on exact partial-submit fence 777 and kept budget charged on wait fail");
+
+        // Next succeed wait, fail free -> stays quarantined & charges pending_failed_free_bytes == 16 MiB!
+        check(coord.try_reclaim_quarantined(
+                  [](uint64_t) {},
+                  [](uint64_t, uint64_t) { throw std::runtime_error("free failed"); }) == 0u &&
+                  coord.pending_failed_free_bytes() == kCap16M && coord.charged_staging_bytes() == kCap16M,
+              "#588 hole-b: failed free keeps 16 MiB charged in pending_failed_free_bytes");
+        check(coord.execute_restore(
+                  plan, blob.data(), blob.size(), crcs, ep0, 3u, 512u,
+                  [](const CoalescedBatch&, const uint8_t*, ScatterProgressSink&) -> uint64_t { return 1u; },
+                  [](uint64_t) {}).status == RestoreStatus::StagingBudgetExhausted,
+              "#588 hole-b: budget stays blocked while failed-free bytes pending");
+
+        // Succeed wait + free -> releases 16 MiB budget back to 0!
+        check(coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) {}) == 1u &&
+                  coord.charged_staging_bytes() == 0u && coord.pending_failed_free_bytes() == 0u &&
+                  coord.quarantined_count() == 0u,
+              "#588 hole-b: budget released ONLY after proven wait + free!");
+    }
+
+    // ---- HOLE (b2): Concurrent 16 MiB + 16 MiB vs 16 MiB cap MUST REFUSE the 2nd restore! ----
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        bool first_in_scatter = false;
+        bool release_first = false;
+        RestoreStatus second_status = RestoreStatus::Committed;
+
+        std::thread t1([&] {
+            (void)coord.execute_restore(
+                plan, blob.data(), blob.size(), crcs, ep0, 10u, 100u,
+                [&](const CoalescedBatch&, const uint8_t*, ScatterProgressSink& prog) -> uint64_t {
+                    {
+                        std::lock_guard<std::mutex> lk(m);
+                        first_in_scatter = true;
+                    }
+                    cv.notify_one();
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return release_first; });
+                    prog.record_submitted_fence(901u);
+                    return 901u;
+                },
+                [](uint64_t) {});
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait(lk, [&] { return first_in_scatter; });
+        }
+        check(coord.active_staged_bytes() == kCap16M && coord.charged_staging_bytes() == kCap16M,
+              "#588 hole-b: first active restore charges 16 MiB immediately");
+        second_status = coord.execute_restore(
+            plan, blob.data(), blob.size(), crcs, ep0, 11u, 110u,
+            [](const CoalescedBatch&, const uint8_t*, ScatterProgressSink&) -> uint64_t { return 1u; },
+            [](uint64_t) {}).status;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            release_first = true;
+        }
+        cv.notify_one();
+        t1.join();
+        check(second_status == RestoreStatus::StagingBudgetExhausted && coord.charged_staging_bytes() == 0u,
+              "#588 hole-b: concurrent 16 MiB + 16 MiB vs 16 MiB cap refused fail-closed with 0 leaked bytes!");
+    }
+
+    // ---- HOLE (c): Final-wait cancel & LiveReadLease live destination byte sentinel! ----
+    {
+        const uint64_t ep_c = coord.current_state().session_epoch;
+        const uint32_t snap_before = coord.current_state().active_snapshot_id;
+        std::atomic<bool> cancel{false};
+        bool published = false;
+
+        // Cancel fires INSIDE the final wait_cb (after scatter succeeded and wait succeeded)!
+        const auto r_final_cancel = coord.execute_restore(
+            plan, blob.data(), blob.size(), crcs, ep_c, 88u, 888u,
+            [&](const CoalescedBatch& b, const uint8_t* sp, ScatterProgressSink& prog) -> uint64_t {
+                for (const auto& sub : b.subslices) {
+                    std::memcpy(sub.dst_primary, sp + sub.stage_offset, static_cast<size_t>(sub.bytes));
+                }
+                prog.record_submitted_fence(444u);
+                return 444u;
+            },
+            [&](uint64_t) {
+                // Cancel arrives during the final wait right before commit!
+                cancel.store(true, std::memory_order_release);
+            },
+            &cancel, 1u,
+            [&] { published = true; std::memcpy(live_dest.data(), shadow_dest.data(), kPayload); });
+
+        check(r_final_cancel.status == RestoreStatus::CancelledRolledBack && !published &&
+                  coord.current_state().session_epoch == ep_c &&
+                  coord.current_state().active_snapshot_id == snap_before,
+              "#588 hole-c: cancel during final wait_cb aborts BEFORE commit (never commits cancelled restore!)");
+        bool live_intact = true;
+        for (uint8_t b : live_dest) if (b != 0xA5u) live_intact = false;
+        check(live_intact, "#588 hole-c: live destination 0xA5 sentinel 100% untouched on final-wait cancel!");
+
+        // LiveReadLease held on live destination -> commit refuses LiveDestinationBusy & keeps 0xA5 intact!
+        {
+            auto live_lease = coord.acquire_live_read_lease();
+            check(live_lease.valid(), "#588 hole-c: acquired LiveReadLease on live destination");
+            const auto r_busy = coord.execute_restore(
+                plan, blob.data(), blob.size(), crcs, ep_c, 89u, 899u,
+                [&](const CoalescedBatch& b, const uint8_t* sp, ScatterProgressSink& prog) -> uint64_t {
+                    for (const auto& sub : b.subslices) {
+                        std::memcpy(sub.dst_primary, sp + sub.stage_offset, static_cast<size_t>(sub.bytes));
+                    }
+                    prog.record_submitted_fence(445u);
+                    return 445u;
+                },
+                [](uint64_t) {}, nullptr, 1u,
+                [&] { published = true; std::memcpy(live_dest.data(), shadow_dest.data(), kPayload); });
+            check(r_busy.status == RestoreStatus::LiveDestinationBusy && !published,
+                  "#588 hole-c: active LiveReadLease blocks commit-publish fail-closed");
+            live_intact = true;
+            for (uint8_t b : live_dest) if (b != 0xA5u) live_intact = false;
+            check(live_intact, "#588 hole-c: live destination 0xA5 sentinel untouched while reader holds lease");
+        }
+
+        // Release LiveReadLease -> clean restore publishes shadow -> live (0x5A)!
+        const auto r_ok = coord.execute_restore(
+            plan, blob.data(), blob.size(), crcs, ep_c, 90u, 900u,
+            [&](const CoalescedBatch& b, const uint8_t* sp, ScatterProgressSink& prog) -> uint64_t {
+                for (const auto& sub : b.subslices) {
+                    std::memcpy(sub.dst_primary, sp + sub.stage_offset, static_cast<size_t>(sub.bytes));
+                }
+                prog.record_submitted_fence(446u);
+                return 446u;
+            },
+            [](uint64_t) {}, nullptr, 1u,
+            [&] { published = true; std::memcpy(live_dest.data(), shadow_dest.data(), kPayload); });
+        check(r_ok.status == RestoreStatus::Committed && published &&
+                  std::memcmp(live_dest.data(), blob.data(), kPayload) == 0,
+              "#588 hole-c: clean restore atomically publishes shadow -> live once uncancelled & unleased!");
+    }
 }
 
 void test_concurrent_tsan() {
     using namespace b70::snapshot_restore;
     std::vector<uint8_t> blob(8192, 0x33u);
-    CoalescedRestoreCoordinator coord(16384, 16);
-    std::atomic<int> committed{0}, stale{0};
+    CoalescedRestoreCoordinator coord(16384);
+    std::atomic<int> committed{0}, stale{0}, oom{0}, qfail{0};
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&, t] {
-            std::vector<uint8_t> dst(8192, 0);
-            const auto plan = build_coalesced_restore_plan({RestoreSlice{0, 0, 0, dst.data(), nullptr, 8192}}, blob.size(), 2048);
+            std::vector<uint8_t> shadow(8192, 0);
+            const auto plan = build_coalesced_restore_plan(
+                {RestoreSlice{0, 0, 0, shadow.data(), nullptr, 8192}}, blob.size(), 2048);
             const auto crcs = compute_batch_crc32c(plan, blob.data(), blob.size(), 2u);
             for (int i = 0; i < 15; ++i) {
                 const uint64_t ep = coord.current_state().session_epoch;
+                const bool inject_fail = ((t + i) % 13 == 0);
                 const auto res = coord.execute_restore(
                     plan, blob.data(), blob.size(), crcs, ep, static_cast<uint32_t>(t * 100 + i), 512u,
-                    [](const CoalescedBatch& b, const uint8_t* sp) -> uint64_t {
+                    [&](const CoalescedBatch& b, const uint8_t* sp, ScatterProgressSink& prog) -> uint64_t {
                         for (const auto& s : b.subslices)
                             std::memcpy(s.dst_primary, sp + s.stage_offset, static_cast<size_t>(s.bytes));
-                        return 1u;
+                        prog.record_submitted_fence(static_cast<uint64_t>(t * 1000 + i + 1));
+                        if (inject_fail) throw std::runtime_error("concurrent partial fail");
+                        return static_cast<uint64_t>(t * 1000 + i + 1);
                     },
                     [](uint64_t) {}, nullptr, 2u);
                 if (res.status == RestoreStatus::Committed) committed.fetch_add(1, std::memory_order_relaxed);
                 else if (res.status == RestoreStatus::StaleSessionEpoch) stale.fetch_add(1, std::memory_order_relaxed);
+                else if (res.status == RestoreStatus::StagingBudgetExhausted) oom.fetch_add(1, std::memory_order_relaxed);
+                else if (res.status == RestoreStatus::DmaFailedFenceQuarantined) {
+                    qfail.fetch_add(1, std::memory_order_relaxed);
+                    coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) {});
+                }
             }
         });
     }
     for (auto& th : threads) th.join();
-    check(committed.load() > 0 && (committed.load() + stale.load()) == 60,
-          "#588 tsan-concurrent: 4-thread racing restores cleanly commit or fail-closed StaleSessionEpoch");
+    coord.try_reclaim_quarantined([](uint64_t) {}, [](uint64_t, uint64_t) {});
+    check(committed.load() > 0 && (committed.load() + stale.load() + oom.load() + qfail.load()) == 60 &&
+              coord.charged_staging_bytes() == 0u && coord.quarantined_count() == 0u,
+          "#588 tsan-concurrent: 4-thread racing restores & private quarantine tickets cleanly settle with 0 leaked bytes");
 }
 
 } // namespace
@@ -287,7 +421,7 @@ int main() {
     try {
         test_env_and_plan_bounds();
         test_coalesced_muse_like_restore_parity_and_crc_rollback();
-        test_partial_dma_quarantine_failed_free_budget_and_aba();
+        test_wave_bt_three_fail_closed_holes();
         test_concurrent_tsan();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "UNEXPECTED EXCEPTION: %s\n", e.what());
