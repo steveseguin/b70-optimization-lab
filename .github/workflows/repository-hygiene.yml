@@ -69,10 +69,10 @@ jobs:
           bash -n arcane/scripts/make-release.sh
           bash -n scripts/make-b70-runtime-release.sh
           python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
-      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, and CLI #684/#640
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, daemon burst, and CLI #684/#640
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640
+        run: python3 -B -m unittest -v test_b70.TestDaemonControlPlane test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1625,6 +1625,7 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_stream_shm.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_797_cache_id_cpu.py
           python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py
           python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
           python3 -B -m unittest -v arcane/tests/test_lfm3_nonmoe_xmx_dispatch_794_cpu.py
@@ -1634,6 +1635,7 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_muse_wave1a_baseline_consistency.py
           python3 -B tools/check_site_theme.py
           python3 -B -m unittest -v tools/test_check_site_theme.py
+          python3 -B -m unittest -v arcane/tests/test_v211_site_sync_readiness_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest
