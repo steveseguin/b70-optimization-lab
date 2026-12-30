@@ -17,6 +17,7 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
+#include "../src/models/qwen35_tap.hpp"   // SYCL-free (--dump-logits / --dump-hidden)
 #include "../include/runtime/muse_df2_validate.hpp"   // pure-CPU DFlash-2 GGUF admission (shared host-only header)
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
@@ -203,6 +204,64 @@ static void set_json_command(const std::vector<std::string_view>& fields, b70::E
     } else {
         json.json_object(std::move(stops));
     }
+}
+
+// --dump-logits / --dump-hidden files: raw float32 in host byte order, no header.
+static bool write_f32_file(const char* flag, const std::string& path, const std::vector<float>& values) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
+    f.close();
+    if (!f) {
+        std::fprintf(stderr, "ERROR: %s: cannot write %s\n", flag, path.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "[b70_engine] %s: wrote %zu float32 values to %s\n", flag, values.size(), path.c_str());
+    return true;
+}
+static bool paths_refer_to_same_target(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path pa(a), pb(b);
+    if (std::filesystem::exists(pa, ec) && !ec && std::filesystem::exists(pb, ec) && !ec) {
+        if (std::filesystem::equivalent(pa, pb, ec) && !ec) return true;
+        ec.clear();
+    }
+    ec.clear();
+    auto ca = std::filesystem::weakly_canonical(pa, ec);
+    if (ec) { ec.clear(); ca = pa.lexically_normal(); }
+    auto cb = std::filesystem::weakly_canonical(pb, ec);
+    if (ec) { ec.clear(); cb = pb.lexically_normal(); }
+    return ca == cb;
+}
+// Call between the prompt's last chunk and the first decode step, which replaces the row. False: reported on stderr.
+template <class Engine>
+static bool dump_prompt_tap(Engine& eng, const std::string& logits_path, const std::string& hidden_path) {
+    if (logits_path.empty() && hidden_path.empty()) return true;
+    b70::Qwen35TapInterface* tap = nullptr;
+    if constexpr (requires { eng.graph; }) tap = dynamic_cast<b70::Qwen35TapInterface*>(eng.graph.get());
+    if (!tap) {
+        std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a qwen35 or qwen35moe model\n");
+        return false;
+    }
+    std::vector<float> logits, hidden;
+    if (!logits_path.empty()) {
+        logits.resize(tap->tap_vocab_size());
+        if (!tap->copy_last_logits(logits.data(), logits.size())) {
+            std::fprintf(stderr, "ERROR: --dump-logits: no raw logits for the last prompt row (sampling flags change "
+                                 "them in place; use greedy decoding)\n");
+            return false;
+        }
+    }
+    if (!hidden_path.empty()) {
+        hidden.resize(tap->tap_hidden_size());
+        if (!tap->copy_last_hidden_state(hidden.data(), hidden.size())) {
+            std::fprintf(stderr, "ERROR: --dump-hidden: no hidden state for the last prompt row\n");
+            return false;
+        }
+    }
+    if (!logits_path.empty() && !write_f32_file("--dump-logits", logits_path, logits)) return false;
+    if (!hidden_path.empty() && !write_f32_file("--dump-hidden", hidden_path, hidden)) return false;
+    return true;
 }
 
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -1716,6 +1775,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_path;
     std::string mtp_weights;
+    std::string dump_logits_path, dump_hidden_path;
     if (const char* path = std::getenv("B70_MTP_WEIGHTS")) mtp_weights = path;
     std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
@@ -1898,6 +1958,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             (a == "--mtp-weights" ? mtp_weights : dflash_dir) = argv[++i];
+        }
+        else if (a == "--dump-logits" || a == "--dump-hidden") {
+            if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: %s needs a path\n", a.c_str());
+                return 2;
+            }
+            (a == "--dump-logits" ? dump_logits_path : dump_hidden_path) = argv[++i];
         }
         else if (a == "--spec") {
             if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --spec needs an integer\n"); return 2; }
@@ -2188,6 +2255,9 @@ int main(int argc, char** argv) {
                 "                     Muse ATEM accepts low|medium|high|xhigh, defaults to xhigh and maps off to low |\n"
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
+                "                  [--dump-logits <path>] [--dump-hidden <path>] (qwen35 / qwen35moe, one prompt)\n"
+                "                    write the last prompt row before decoding as raw float32 without a header:\n"
+                "                    vocab_size logits (greedy only), or n_embd hidden values after output_norm\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
                 "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp), Gemma-4 12B (gemma4uv),\n"
                 "                    Muse Glimmer 1.5 (muse-glimmer, optional --draft DFlash-2 GGUF) or\n"
@@ -2226,6 +2296,22 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
+    }
+    if (!dump_logits_path.empty() || !dump_hidden_path.empty()) {
+        if (serve || wide_bench > 0 || tokenize_only) {
+            std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a single prompt run "
+                                 "(not --serve, --wide-bench or --tokenize-only)\n");
+            return 2;
+        }
+        if (paths_refer_to_same_target(dump_logits_path, dump_hidden_path)) {
+            std::fprintf(stderr, "ERROR: --dump-logits and --dump-hidden need different files\n");
+            return 2;
+        }
+        if (paths_refer_to_same_target(dump_logits_path, model_path) ||
+            paths_refer_to_same_target(dump_hidden_path, model_path)) {
+            std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden must not overwrite --model\n");
+            return 2;
+        }
     }
     if (prefix_cache_max_given && prefix_cache_dir.empty()) {
         std::fprintf(stderr, "ERROR: --prefix-cache-max-bytes needs --prefix-cache-dir <dir>\n");
@@ -2536,6 +2622,7 @@ int main(int argc, char** argv) {
         int32_t next_tok = eng.prefill(prompt);
         auto t1 = std::chrono::steady_clock::now();
         double pref_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (!dump_prompt_tap(eng, dump_logits_path, dump_hidden_path)) return 1;
 
         std::vector<int32_t> stops = chat_stops;
         auto add_stop = [&](int32_t id) {
