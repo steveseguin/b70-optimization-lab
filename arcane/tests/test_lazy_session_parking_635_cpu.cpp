@@ -249,9 +249,60 @@ void test_dma_quarantine_pending_failed_free_and_host_budget() {
               coord.stats().quarantined_entries == 0u,
           "#635 failed-free: retry frees host buffer and clears pending_failed_free_host_bytes");
 
-    // Cleanly close session 10 (frees the 1 spilled page host buffer).
+    // Close session 10 (frees the 1 spilled page host buffer).
     check(coord.close_session(hp) && be.live_host_bufs.empty() && be.double_free_violations == 0u,
           "#635 cleanup: zero leaked host buffers and zero double frees");
+
+    // 6. (#635 Wave BV proactive self-audit):
+    //    (a) Blank ParkingCallbacks rejected fail-closed in constructor.
+    //    (b) Blank wait_fence_fn in drain_quarantine fails closed (retains quarantine & charges bytes!).
+    //    (c) Active SessionReadLease prevents park_session() and close_session() until released,
+    //        and releases cleanly with 0 leaked pins!
+    {
+        ParkingCallbacks bad_cb = be.make_callbacks();
+        bad_cb.copy_d2h = nullptr;
+        bool threw = false;
+        try { LazySessionParkingCoordinator bad(cfg, bad_cb); }
+        catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "#635 bv-audit: null copy_d2h callback rejected fail-closed");
+
+        ParkingCallbacks bad_free = be.make_callbacks();
+        bad_free.free_host = nullptr;
+        threw = false;
+        try { LazySessionParkingCoordinator bad(cfg, bad_free); }
+        catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "#635 bv-audit: null free_host callback rejected fail-closed");
+
+        const auto ha = coord.create_active_session(77u, 2u, 0xFACE1234ULL);
+        {
+            auto rlease = coord.acquire_session_read_lease(ha);
+            check(rlease.valid() && coord.stats().active_read_leases == 1u,
+                  "#635 bv-audit: acquired RAII SessionReadLease");
+            check(!coord.park_session(ha),
+                  "#635 bv-audit: park_session refused while SessionReadLease is active");
+            check(!coord.close_session(ha),
+                  "#635 bv-audit: close_session refused while SessionReadLease is active");
+        }
+        check(coord.stats().active_read_leases == 0u,
+              "#635 bv-audit: SessionReadLease destructor released cleanly (0 leaked pins)");
+        SessionHandle h77p{};
+        check(coord.park_session(ha, &h77p), "#635 bv-audit: park succeeds once SessionReadLease dropped");
+
+        // Trigger DMA failure -> blank std::function<bool(uint64_t)> in drain_quarantine MUST fail closed!
+        be.next_d2h_status = -3;
+        check(coord.reclaim_one_parked_global_page().quarantined_on_dma_fail,
+              "#635 bv-audit: quarantined page on DMA failure");
+        std::function<bool(uint64_t)> blank_wait;
+        check(coord.drain_quarantine(blank_wait) == 0u && coord.stats().quarantined_entries == 1u &&
+                  coord.stats().pending_failed_free_host_bytes == pbytes &&
+                  coord.stats().pending_failed_free_vram_bytes == pbytes,
+              "#635 bv-audit: blank wait_fence_fn fails closed and retains quarantine + byte charges!");
+        check(coord.drain_quarantine([](uint64_t) { return true; }) == 1u &&
+                  coord.stats().quarantined_entries == 0u,
+              "#635 bv-audit: real wait_fence_fn drains cleanly");
+        check(coord.close_session(h77p) && be.live_host_bufs.empty(),
+              "#635 bv-audit: clean close after drain");
+    }
 }
 
 void test_h2d_resume_failure_rollback_and_incarnation_aba() {

@@ -215,6 +215,82 @@ void test_competing_reader_leases_physical_byte_sentinel_and_cancel() {
                   cache.stats().uniqueness_violations == 0u,
               "#584 victim-read: clean stats & 0 leaked pins after cancelled overwrite");
     }
+
+    // 4. (#584 Wave BV exact auditor test): Source ReadLease held across Host->VRAM migration
+    //    SUCCESS and FAILURE + reclaim attempt!
+    {
+        // 1 VRAM slot + 1 Host slot so any leaked pin or premature reuse is immediately exposed!
+        ExclusiveTierCache src_cache(ExclusiveTierConfig{4u, 512u, 512u, 512u, 1u, 0});
+        // Seed A (0) in Host slot 0.
+        {
+            auto [s, l] = src_cache.begin_migration(0u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
+            check(s == LeaseStatus::Ok && src_cache.commit_migration(l, [](uint64_t) {}) == LeaseStatus::Ok,
+                  "#584 src-readlease: seed A in Host slot 0");
+        }
+        // (a) Hold Host ReadLease on A THROUGH successful A Host->VRAM promotion!
+        {
+            auto src_reader = src_cache.acquire_read_lease(0u);
+            check(src_reader.valid() && src_reader.tier() == Tier::PinnedHost && src_reader.slot_idx() == 0,
+                  "#584 src-readlease-ok: acquired Host ReadLease on A");
+            auto [sp, lp] = src_cache.begin_migration(0u, Tier::Vram, WorkPriority::ForegroundDemand);
+            check(sp == LeaseStatus::Ok && lp.src_tier == Tier::PinnedHost && lp.src_slot == 0,
+                  "#584 src-readlease-ok: begin A Host->VRAM while source reader active");
+            check(src_cache.commit_migration(lp, [](uint64_t) {}) == LeaseStatus::Ok,
+                  "#584 src-readlease-ok: commit A Host->VRAM succeeds");
+            // While src_reader is STILL alive, Host slot 0 MUST stay pinned (cannot be reused by expert 2)!
+            check(src_cache.stats().active_read_leases == 1u && src_cache.stats().total_slot_pins == 1u,
+                  "#584 src-readlease-ok: source Host slot remains read-pinned while ReadLease alive");
+            auto [s_busy, _] = src_cache.begin_migration(2u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
+            check(s_busy == LeaseStatus::NoCapacity,
+                  "#584 src-readlease-ok: Host slot 0 refused reuse while source ReadLease still held");
+        }
+        // Now src_reader dropped -> MUST decrement cleanly via stable read_epoch -> 0 leaked pins & reusable!
+        check(src_cache.stats().active_read_leases == 0u && src_cache.stats().total_slot_pins == 0u,
+              "#584 src-readlease-ok: destructor released source pin cleanly (0 leaked pins!)");
+        {
+            auto [s_reuse, l_reuse] = src_cache.begin_migration(2u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
+            check(s_reuse == LeaseStatus::Ok && l_reuse.dst_slot == 0 &&
+                      src_cache.commit_migration(l_reuse, [](uint64_t) {}) == LeaseStatus::Ok,
+                  "#584 src-readlease-ok: Host slot 0 cleanly reused after source ReadLease dropped");
+        }
+
+        // (b) Hold Host ReadLease on expert 2 THROUGH FAILED migration + reclaim attempt!
+        int free_host_calls = 0;
+        {
+            auto src_reader2 = src_cache.acquire_read_lease(2u);
+            check(src_reader2.valid() && src_reader2.tier() == Tier::PinnedHost,
+                  "#584 src-readlease-fail: acquired Host ReadLease on expert 2");
+            // Also ensure VRAM slot 0 is free (or unpinned) so migration starts cleanly.
+            auto [sf, lf] = src_cache.begin_migration(2u, Tier::Vram, WorkPriority::ForegroundDemand, false);
+            check(sf == LeaseStatus::Ok && lf.src_tier == Tier::PinnedHost && lf.src_slot == 0,
+                  "#584 src-readlease-fail: begin expert 2 Host->VRAM");
+            // Fail DMA wait -> both VRAM dst AND Host src quarantined!
+            check(src_cache.commit_migration(lf, [](uint64_t) { throw std::runtime_error("dma err"); }) ==
+                      LeaseStatus::FenceQuarantined,
+                  "#584 src-readlease-fail: failed migration quarantined src & dst slots");
+            // Reclaim attempt while src_reader2 is STILL alive:
+            // VRAM dst (0 readers) may reclaim, BUT Host src slot MUST NOT be freed or reclaimed!
+            const size_t rec1 = src_cache.try_reclaim_quarantined(
+                [](uint64_t) {},
+                [&](Tier t, uint32_t) { if (t == Tier::PinnedHost) ++free_host_calls; });
+            check(rec1 == 1u && free_host_calls == 0 && src_cache.stats().host_quarantined == 1u &&
+                      src_cache.stats().active_read_leases == 1u,
+                  "#584 src-readlease-fail: reclaim refused freeing/reusing Host src while ReadLease active!");
+        }
+        // Now src_reader2 dropped -> read_pin_count == 0 -> next reclaim frees Host src cleanly!
+        check(src_cache.stats().active_read_leases == 0u && src_cache.stats().total_slot_pins == 0u,
+              "#584 src-readlease-fail: source ReadLease dropped cleanly with 0 leaked pins");
+        const size_t rec2 = src_cache.try_reclaim_quarantined(
+            [](uint64_t) {},
+            [&](Tier t, uint32_t) { if (t == Tier::PinnedHost) ++free_host_calls; });
+        check(rec2 == 1u && free_host_calls == 1 && src_cache.stats().host_quarantined == 0u &&
+                  src_cache.stats().total_slot_pins == 0u,
+              "#584 src-readlease-fail: Host src reclaimed exactly once after reader drained");
+        // Verify Host slot 0 is now reusable!
+        auto [s_final, l_final] = src_cache.begin_migration(3u, Tier::PinnedHost, WorkPriority::BackgroundBackfill);
+        check(s_final == LeaseStatus::Ok && src_cache.commit_migration(l_final, [](uint64_t) {}) == LeaseStatus::Ok,
+              "#584 src-readlease-fail: Host slot 0 cleanly reused after post-reader reclaim");
+    }
 }
 
 // Forced std::bad_alloc consistency & 0-alloc splice test (#584 Wave BT)!

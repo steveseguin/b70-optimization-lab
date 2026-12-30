@@ -43,6 +43,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -195,6 +196,7 @@ struct ParkingConfig {
 struct ParkingStats {
     uint64_t active_sessions = 0;
     uint64_t parked_sessions = 0;
+    uint64_t active_read_leases = 0;
     uint64_t total_parks = 0;
     uint64_t zero_copy_resumes = 0;
     uint64_t delta_resumes = 0;
@@ -230,6 +232,57 @@ struct ReclaimReport {
 
 class LazySessionParkingCoordinator {
 public:
+    // Move-only RAII read lease pinning an active session so park_session() / close_session()
+    // cannot move or free VRAM pages while an active reader holds a lease. Bound to immutable
+    // `session_incarnation` so lease_seq updates never strand the pin (#635 Wave BV self-audit).
+    class SessionReadLease {
+    public:
+        SessionReadLease() = default;
+        SessionReadLease(const SessionReadLease&) = delete;
+        SessionReadLease& operator=(const SessionReadLease&) = delete;
+        SessionReadLease(SessionReadLease&& o) noexcept
+            : owner_(o.owner_), session_id_(o.session_id_), incarnation_(o.incarnation_) {
+            o.owner_ = nullptr;
+            o.session_id_ = 0u;
+            o.incarnation_ = 0u;
+        }
+        SessionReadLease& operator=(SessionReadLease&& o) noexcept {
+            if (this != &o) {
+                release();
+                owner_ = o.owner_;
+                session_id_ = o.session_id_;
+                incarnation_ = o.incarnation_;
+                o.owner_ = nullptr;
+                o.session_id_ = 0u;
+                o.incarnation_ = 0u;
+            }
+            return *this;
+        }
+        ~SessionReadLease() { release(); }
+
+        bool valid() const noexcept { return owner_ != nullptr && session_id_ != 0u; }
+        uint64_t session_id() const noexcept { return session_id_; }
+        uint64_t session_incarnation() const noexcept { return incarnation_; }
+
+        void release() noexcept {
+            if (owner_ && session_id_ != 0u) {
+                owner_->release_session_read_lease_noexcept(session_id_, incarnation_);
+            }
+            owner_ = nullptr;
+            session_id_ = 0u;
+            incarnation_ = 0u;
+        }
+
+    private:
+        friend class LazySessionParkingCoordinator;
+        SessionReadLease(LazySessionParkingCoordinator* owner, uint64_t sid, uint64_t inc) noexcept
+            : owner_(owner), session_id_(sid), incarnation_(inc) {}
+
+        LazySessionParkingCoordinator* owner_ = nullptr;
+        uint64_t session_id_ = 0u;
+        uint64_t incarnation_ = 0u;
+    };
+
     LazySessionParkingCoordinator(ParkingConfig cfg, ParkingCallbacks cb)
         : cfg_(cfg), cb_(std::move(cb)) {
         if (cfg_.vram_global_page_pool == 0u || cfg_.vram_swa_slot_pool == 0u) {
@@ -237,6 +290,10 @@ public:
         }
         if (cfg_.geom.swa_ring_rows != 2u * cfg_.geom.swa_cap) {
             throw std::invalid_argument("LazySessionParkingCoordinator: SWA ring must be 2 * swa_cap mirrored rows");
+        }
+        // Fail closed up front if any required DMA/host callback is null (never fake zero-copy success!).
+        if (!cb_.alloc_host || !cb_.free_host || !cb_.copy_d2h || !cb_.copy_h2d) {
+            throw std::invalid_argument("LazySessionParkingCoordinator: all ParkingCallbacks must be non-null");
         }
         vram_pages_.resize(cfg_.vram_global_page_pool);
         for (uint32_t i = 0; i < cfg_.vram_global_page_pool; ++i) {
@@ -247,6 +304,15 @@ public:
             vram_swa_slots_[i].vram_id = static_cast<int32_t>(i);
         }
         ensure_spare_nodes_locked(cfg_.prealloc_spare_nodes);
+    }
+
+    // Acquire an RAII read lease on an Active session; prevents parking or closing until released!
+    SessionReadLease acquire_session_read_lease(const SessionHandle& handle) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto* rec = validate_handle_locked(handle, SessionState::Active);
+        if (!rec) return SessionReadLease{};
+        ++rec->active_read_leases;
+        return SessionReadLease(this, rec->session_id, rec->incarnation);
     }
 
     // Create an active Muse session occupying `n_global_pages` physical global KV pages + 1 mirrored SWA slot.
@@ -325,6 +391,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         auto* rec = validate_handle_locked(handle, SessionState::Active);
         if (!rec) return false;
+        if (rec->active_read_leases > 0u) return false; // cannot park while active readers hold lease!
         if (!rec->swa.dual_half_mirror_verified()) return false;
 
         rec->lease_seq = ++next_lease_seq_;
@@ -410,9 +477,13 @@ public:
         try {
             host_buf = cb_copy.alloc_host ? cb_copy.alloc_host(page_bytes) : 0u;
             if (host_buf != 0u) {
-                dma = cb_copy.copy_d2h ? cb_copy.copy_d2h(host_buf, phys_id, page_bytes, /*is_swa=*/false)
-                                       : DmaResult{0, 0};
-                dma_ok = (dma.status == 0);
+                if (!cb_copy.copy_d2h) {
+                    dma = DmaResult{-1, 0};
+                    dma_ok = false;
+                } else {
+                    dma = cb_copy.copy_d2h(host_buf, phys_id, page_bytes, /*is_swa=*/false);
+                    dma_ok = (dma.status == 0);
+                }
             }
         } catch (...) {
             dma.status = -1;
@@ -530,9 +601,13 @@ public:
         try {
             host_buf = cb_copy.alloc_host ? cb_copy.alloc_host(swa_bytes) : 0u;
             if (host_buf != 0u) {
-                dma = cb_copy.copy_d2h ? cb_copy.copy_d2h(host_buf, swa_id, swa_bytes, /*is_swa=*/true)
-                                       : DmaResult{0, 0};
-                dma_ok = (dma.status == 0);
+                if (!cb_copy.copy_d2h) {
+                    dma = DmaResult{-1, 0};
+                    dma_ok = false;
+                } else {
+                    dma = cb_copy.copy_d2h(host_buf, swa_id, swa_bytes, /*is_swa=*/true);
+                    dma_ok = (dma.status == 0);
+                }
             }
         } catch (...) {
             dma.status = -1;
@@ -711,7 +786,7 @@ public:
             try {
                 const DmaResult r = cb_copy.copy_h2d
                     ? cb_copy.copy_h2d(item.dst_vram_id, item.host_buf_id, item.bytes, item.is_swa)
-                    : DmaResult{0, 0};
+                    : DmaResult{-1, 0};
                 if (r.status != 0) {
                     all_ok = false;
                     failed_at = i;
@@ -776,7 +851,7 @@ public:
         std::vector<FreeOutcome> free_outcomes;
         free_outcomes.reserve(restore_items.size());
         for (const auto& item : restore_items) {
-            bool freed = true;
+            bool freed = false;
             if (cb_copy.free_host) {
                 try {
                     freed = cb_copy.free_host(item.host_buf_id, item.bytes);
@@ -882,6 +957,7 @@ public:
                 return false;
             }
             auto& rec = it->second;
+            if (rec.active_read_leases > 0u) return false; // cannot close while active readers hold lease!
             // Fail closed if any page/SWA slot of this session currently has an in-flight DMA.
             if (rec.swa.vram_swa_slot >= 0 &&
                 vram_swa_slots_[static_cast<size_t>(rec.swa.vram_swa_slot)].state == PhysSlotState::DmaInFlight) {
@@ -931,7 +1007,7 @@ public:
 
         std::vector<std::pair<uint64_t, uint64_t>> failed_frees;
         for (const auto& [bid, bytes] : host_to_free) {
-            bool freed = true;
+            bool freed = false;
             if (cb_copy.free_host) {
                 try { freed = cb_copy.free_host(bid, bytes); }
                 catch (...) { freed = false; }
@@ -972,8 +1048,15 @@ public:
             auto next = std::next(it);
             bool fence_done = true;
             if (it->dma_unknown) {
-                try { fence_done = wait_fence_fn(it->fence_id); }
-                catch (...) { fence_done = false; }
+                fence_done = false;
+                bool has_wait = true;
+                if constexpr (std::is_convertible_v<WaitFenceFn, bool>) {
+                    has_wait = static_cast<bool>(wait_fence_fn);
+                }
+                if (has_wait) {
+                    try { fence_done = wait_fence_fn(it->fence_id); }
+                    catch (...) { fence_done = false; }
+                }
             }
             if (!fence_done) {
                 keep.splice(keep.end(), batch, it);
@@ -1000,7 +1083,7 @@ public:
                 it->dma_unknown = false;
             }
             if (it->host_buf_id != 0u) {
-                bool freed = true;
+                bool freed = false;
                 if (cb_copy.free_host) {
                     try { freed = cb_copy.free_host(it->host_buf_id, it->host_bytes); }
                     catch (...) { freed = false; }
@@ -1031,9 +1114,11 @@ public:
         ParkingStats s = stats_;
         s.active_sessions = 0;
         s.parked_sessions = 0;
+        s.active_read_leases = 0;
         for (const auto& [_, rec] : sessions_) {
             if (rec.state == SessionState::Active) ++s.active_sessions;
             else if (rec.state == SessionState::Parked) ++s.parked_sessions;
+            s.active_read_leases += rec.active_read_leases;
         }
         s.quarantined_entries = quarantine_.size();
         return s;
@@ -1103,10 +1188,18 @@ private:
         uint64_t incarnation = 0;
         uint64_t lease_seq = 0;
         uint64_t park_order = 0;
+        uint32_t active_read_leases = 0;
         SessionState state = SessionState::Closed;
         SwaRingState swa{};
         std::vector<GlobalPageMeta> global_pages;
     };
+
+    void release_session_read_lease_noexcept(uint64_t session_id, uint64_t expected_inc) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = sessions_.find(session_id);
+        if (it == sessions_.end() || it->second.incarnation != expected_inc) return;
+        if (it->second.active_read_leases > 0u) --it->second.active_read_leases;
+    }
 
     void ensure_spare_nodes_locked(size_t needed) {
         while (spare_nodes_.size() < needed) {

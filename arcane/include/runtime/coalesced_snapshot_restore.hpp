@@ -274,20 +274,24 @@ inline std::vector<uint32_t> compute_batch_crc32c(const CoalescedRestorePlan& pl
 }
 
 // Operation-owned preallocated fence/progress sink passed into H2dScatterFn so partial slice
-// submissions are recorded BEFORE a subsequent slice can throw (#588 hole a)!
+// submissions are recorded BEFORE a subsequent slice can throw (#588 hole a), AND explicit
+// synchronous completion is distinguished from async/unknown work (#588 Wave BV)!
 struct ScatterProgressSink {
     std::vector<uint64_t> submitted_fences; // pre-reserved BEFORE scatter_cb runs!
     bool any_submitted = false;
     bool completion_unknown = false;
+    bool sync_completed = false; // set ONLY when scatter_cb completed synchronously with 0 async fences
 
     void reset_keep_capacity() noexcept {
         submitted_fences.clear();
         any_submitted = false;
         completion_unknown = false;
+        sync_completed = false;
     }
 
     void record_submitted_fence(uint64_t fence_id) noexcept {
         any_submitted = true;
+        sync_completed = false;
         if (fence_id != 0u && submitted_fences.size() < submitted_fences.capacity()) {
             submitted_fences.push_back(fence_id);
         } else {
@@ -297,11 +301,22 @@ struct ScatterProgressSink {
 
     void mark_unknown_submission() noexcept {
         any_submitted = true;
+        sync_completed = false;
         completion_unknown = true;
+    }
+
+    void mark_sync_completed() noexcept {
+        if (submitted_fences.empty() && !completion_unknown) {
+            sync_completed = true;
+        }
     }
 
     bool has_pending_work() const noexcept {
         return any_submitted || completion_unknown || !submitted_fences.empty();
+    }
+
+    bool has_async_or_unknown() const noexcept {
+        return !submitted_fences.empty() || completion_unknown || !sync_completed;
     }
 };
 
@@ -313,7 +328,9 @@ enum class RestoreStatus : uint8_t {
     CancelledFenceQuarantined = 4,
     DmaFailedFenceQuarantined = 5,
     StagingBudgetExhausted = 6,
-    LiveDestinationBusy = 7
+    LiveDestinationBusy = 7,
+    InvalidPublishCallback = 8,
+    PublishFailedRolledBack = 9
 };
 
 struct QuarantinedStageBuffer {
@@ -347,7 +364,9 @@ public:
                                                 ScatterProgressSink& progress)>;
     using WaitFenceFn = std::function<void(uint64_t fence_id)>;
     using FreeStageFn = std::function<void(uint64_t fence_id, uint64_t bytes)>;
-    using PublishCommitFn = std::function<void()>;
+    // Required atomic shadow->live publish callback: returns true on atomic commit, false or throw
+    // on failure (with no partial swap — coordinator rolls back metadata cleanly!).
+    using PublishCommitFn = std::function<bool()>;
 
     // Move-only RAII lease protecting live destination buffers from atomic commit-swap while
     // any active reader is inspecting the current live snapshot!
@@ -461,14 +480,20 @@ public:
                                   uint64_t target_prefix_tokens,
                                   H2dScatterFn h2d_scatter_fn,
                                   WaitFenceFn wait_fence_fn,
+                                  PublishCommitFn commit_publish_fn,
                                   const std::atomic<bool>* cancel_flag = nullptr,
-                                  uint32_t crc_threads = 4,
-                                  PublishCommitFn commit_publish_fn = nullptr) {
+                                  uint32_t crc_threads = 4) {
         H2dScatterFn scatter_cb = std::move(h2d_scatter_fn);
         WaitFenceFn wait_cb = std::move(wait_fence_fn);
         PublishCommitFn publish_cb = std::move(commit_publish_fn);
 
         RestoreResult res{};
+        // Hole (b) fix (#588 Wave BV): REQUIRE non-null atomic commit_publish_fn up front so
+        // metadata can NEVER be committed without publishing isolated shadow destinations!
+        if (!publish_cb) {
+            res.status = RestoreStatus::InvalidPublishCallback;
+            return res;
+        }
         uint64_t restore_seq = 0;
 
         // RAII guard releasing active_staged_bytes_ on ANY return or exception unless transferred to quarantine!
@@ -580,20 +605,28 @@ public:
                 if (!dup) progress.record_submitted_fence(ret_fence);
             }
 
-            // Wait on EVERY submitted fence (and full-drain fence 0 if completion_unknown was set).
-            bool wait_ok = true;
+            // Hole (a) fix (#588 Wave BV): distinguish explicit sync completion (`sync_completed == true`
+            // with 0 fences and `!completion_unknown`) from async/unknown work!
+            // If ANY async fence or completion_unknown exists (or sync_completed was not proven),
+            // REQUIRE a non-null wait_cb — blank wait_cb FAILS CLOSED and quarantines stage!
+            bool wait_ok = false;
             size_t waited_idx = 0;
-            try {
-                if (wait_cb) {
+            if (!progress.has_async_or_unknown()) {
+                wait_ok = true; // explicit synchronous completion with zero async fences
+            } else if (!wait_cb) {
+                wait_ok = false; // blank wait_cb with async/unknown fence -> MUST fail closed & quarantine!
+            } else {
+                wait_ok = true;
+                try {
                     for (; waited_idx < progress.submitted_fences.size(); ++waited_idx) {
                         wait_cb(progress.submitted_fences[waited_idx]);
                     }
-                    if (progress.completion_unknown) {
+                    if (progress.completion_unknown || progress.submitted_fences.empty()) {
                         wait_cb(0u);
                     }
+                } catch (...) {
+                    wait_ok = false;
                 }
-            } catch (...) {
-                wait_ok = false;
             }
 
             if (!wait_ok) {
@@ -643,8 +676,15 @@ public:
                 res.status = RestoreStatus::LiveDestinationBusy;
                 return res;
             }
-            if (publish_cb) {
-                publish_cb();
+            bool publish_ok = false;
+            try {
+                publish_ok = publish_cb();
+            } catch (...) {
+                publish_ok = false;
+            }
+            if (!publish_ok) {
+                res.status = RestoreStatus::PublishFailedRolledBack;
+                return res;
             }
             ++state_.session_epoch;
             state_.committed_restore_seq = restore_seq;
@@ -656,7 +696,7 @@ public:
     }
 
     // Reclaim quarantined staging buffers ONLY after BOTH proven wait_cb on every pending fence
-    // AND proven free_cb succeed! Budget (`quarantined_stage_bytes_`) stays charged until then!
+    // AND proven free_cb succeed! Blank wait_cb FAILS CLOSED whenever fences/completion_unknown exist!
     size_t try_reclaim_quarantined(WaitFenceFn wait_fn, FreeStageFn free_fn) noexcept {
         WaitFenceFn wait_cb = std::move(wait_fn);
         FreeStageFn free_cb = std::move(free_fn);
@@ -670,18 +710,20 @@ public:
         std::list<QuarantinedStageBuffer> keep;
         for (auto it = pending.begin(); it != pending.end();) {
             auto next = std::next(it);
-            bool wait_ok = true;
-            try {
-                if (wait_cb) {
+            const bool needs_wait = it->completion_unknown || !it->fences.empty();
+            bool wait_ok = !needs_wait;
+            if (needs_wait && wait_cb) {
+                wait_ok = true;
+                try {
                     for (uint64_t fid : it->fences) {
                         if (fid != 0u) wait_cb(fid);
                     }
                     if (it->completion_unknown || it->fences.empty()) {
                         wait_cb(0u);
                     }
+                } catch (...) {
+                    wait_ok = false;
                 }
-            } catch (...) {
-                wait_ok = false;
             }
             if (!wait_ok) {
                 keep.splice(keep.end(), pending, it);

@@ -145,14 +145,17 @@ struct SlotMeta {
     Tier tier = Tier::Vram;
     uint32_t slot_idx = 0;
     int32_t expert_id = -1;       // -1 = free / detached during overwrite
-    uint64_t incarnation = 1;     // monotonic ABA guard
+    uint64_t incarnation = 1;     // monotonic slot write/ABA guard
+    uint64_t read_epoch = 1;      // stable across source migration while read_pin_count > 0; bumped ONLY when read_pin_count == 0!
     uint64_t last_touch_tick = 0;
-    uint32_t pin_count = 0;       // >0 while read or migrated -> CANNOT be evicted
+    uint32_t mig_pin_count = 0;   // >0 while migration DMA holds this slot
     uint32_t read_pin_count = 0;  // active RAII ReadLease holders on this slot
     bool evicting = false;        // true while DMA overwrite is in flight -> NEVER readable
     bool quarantined = false;     // true if DMA/BCS fence failed or free failed -> NEVER reused until drained!
     bool free_failed = false;
     uint64_t active_fence_id = 0; // nonzero while DMA/BCS copy is in flight or unknown
+
+    uint32_t total_pins() const noexcept { return mig_pin_count + read_pin_count; }
 };
 
 struct MigrationLease {
@@ -274,11 +277,11 @@ public:
         ReadLease& operator=(const ReadLease&) = delete;
         ReadLease(ReadLease&& o) noexcept
             : owner_(o.owner_), expert_id_(o.expert_id_), tier_(o.tier_),
-              slot_idx_(o.slot_idx_), slot_incarnation_(o.slot_incarnation_) {
+              slot_idx_(o.slot_idx_), slot_read_epoch_(o.slot_read_epoch_) {
             o.owner_ = nullptr;
             o.tier_ = Tier::Nvme;
             o.slot_idx_ = -1;
-            o.slot_incarnation_ = 0u;
+            o.slot_read_epoch_ = 0u;
         }
         ReadLease& operator=(ReadLease&& o) noexcept {
             if (this != &o) {
@@ -287,11 +290,11 @@ public:
                 expert_id_ = o.expert_id_;
                 tier_ = o.tier_;
                 slot_idx_ = o.slot_idx_;
-                slot_incarnation_ = o.slot_incarnation_;
+                slot_read_epoch_ = o.slot_read_epoch_;
                 o.owner_ = nullptr;
                 o.tier_ = Tier::Nvme;
                 o.slot_idx_ = -1;
-                o.slot_incarnation_ = 0u;
+                o.slot_read_epoch_ = 0u;
             }
             return *this;
         }
@@ -301,28 +304,28 @@ public:
         Tier tier() const noexcept { return tier_; }
         int32_t slot_idx() const noexcept { return slot_idx_; }
         uint32_t expert_id() const noexcept { return expert_id_; }
-        uint64_t slot_incarnation() const noexcept { return slot_incarnation_; }
+        uint64_t slot_read_epoch() const noexcept { return slot_read_epoch_; }
 
         void release() noexcept {
             if (owner_ && slot_idx_ >= 0 && tier_ != Tier::Nvme) {
-                owner_->release_read_lease_noexcept(tier_, slot_idx_, slot_incarnation_);
+                owner_->release_read_lease_noexcept(tier_, slot_idx_, slot_read_epoch_);
             }
             owner_ = nullptr;
             tier_ = Tier::Nvme;
             slot_idx_ = -1;
-            slot_incarnation_ = 0u;
+            slot_read_epoch_ = 0u;
         }
 
     private:
         friend class ExclusiveTierCache;
-        ReadLease(ExclusiveTierCache* owner, uint32_t exp, Tier tier, int32_t slot, uint64_t inc) noexcept
-            : owner_(owner), expert_id_(exp), tier_(tier), slot_idx_(slot), slot_incarnation_(inc) {}
+        ReadLease(ExclusiveTierCache* owner, uint32_t exp, Tier tier, int32_t slot, uint64_t read_epoch) noexcept
+            : owner_(owner), expert_id_(exp), tier_(tier), slot_idx_(slot), slot_read_epoch_(read_epoch) {}
 
         ExclusiveTierCache* owner_ = nullptr;
         uint32_t expert_id_ = 0u;
         Tier tier_ = Tier::Nvme;
         int32_t slot_idx_ = -1;
-        uint64_t slot_incarnation_ = 0u;
+        uint64_t slot_read_epoch_ = 0u;
     };
 
     explicit ExclusiveTierCache(ExclusiveTierConfig cfg, bool prealloc_leases = true) : cfg_(cfg) {
@@ -336,11 +339,11 @@ public:
 
         vram_slots_.resize(vram_slots);
         for (uint32_t i = 0; i < vram_slots; ++i) {
-            vram_slots_[i] = SlotMeta{Tier::Vram, i, -1, 1u, 0u, 0u, 0u, false, false, false, 0u};
+            vram_slots_[i] = SlotMeta{Tier::Vram, i, -1, 1u, 1u, 0u, 0u, 0u, false, false, false, 0u};
         }
         host_slots_.resize(host_slots);
         for (uint32_t i = 0; i < host_slots; ++i) {
-            host_slots_[i] = SlotMeta{Tier::PinnedHost, i, -1, 1u, 0u, 0u, 0u, false, false, false, 0u};
+            host_slots_[i] = SlotMeta{Tier::PinnedHost, i, -1, 1u, 1u, 0u, 0u, 0u, false, false, false, 0u};
         }
         expert_tier_.assign(cfg_.n_experts, Tier::Nvme);
         expert_slot_.assign(cfg_.n_experts, -1);
@@ -374,10 +377,9 @@ public:
             if (!sl.quarantined && !sl.evicting && sl.expert_id == static_cast<int32_t>(expert_id)) {
                 sl.last_touch_tick = tick_;
                 ++sl.read_pin_count;
-                ++sl.pin_count;
                 if (t == Tier::Vram) ++vram_hits_;
                 else ++host_hits_;
-                return ReadLease(this, expert_id, t, idx, sl.incarnation);
+                return ReadLease(this, expert_id, t, idx, sl.read_epoch);
             }
         }
         ++nvme_misses_;
@@ -499,11 +501,11 @@ public:
         uint64_t src_inc = 0;
         if (cur_tier == Tier::PinnedHost && src_idx >= 0) {
             auto& s = host_slots_[static_cast<size_t>(src_idx)];
-            ++s.pin_count;
+            ++s.mig_pin_count;
             src_inc = s.incarnation;
         } else if (cur_tier == Tier::Vram && src_idx >= 0) {
             auto& s = vram_slots_[static_cast<size_t>(src_idx)];
-            ++s.pin_count;
+            ++s.mig_pin_count;
             src_inc = s.incarnation;
         }
 
@@ -524,7 +526,7 @@ public:
         }
         dslot.evicting = true;
         ++dslot.incarnation;
-        ++dslot.pin_count;
+        ++dslot.mig_pin_count;
         dslot.active_fence_id = fence;
 
         uint64_t demote_inc = 0;
@@ -532,7 +534,7 @@ public:
             auto& hslot = host_slots_[static_cast<size_t>(demote_host_idx)];
             hslot.evicting = true;
             ++hslot.incarnation;
-            ++hslot.pin_count;
+            ++hslot.mig_pin_count;
             hslot.active_fence_id = fence;
             demote_inc = hslot.incarnation;
         }
@@ -599,11 +601,12 @@ public:
             auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
             hslot.evicting = false;
             hslot.active_fence_id = 0u;
-            if (hslot.pin_count > 0u) --hslot.pin_count;
+            if (hslot.mig_pin_count > 0u) --hslot.mig_pin_count;
             if (expert_tier_[vic] == Tier::Nvme && expert_inflight_lease_[vic] == 0u) {
                 hslot.expert_id = static_cast<int32_t>(vic);
                 hslot.last_touch_tick = tick_;
                 ++hslot.incarnation;
+                if (hslot.read_pin_count == 0u) ++hslot.read_epoch;
                 expert_tier_[vic] = Tier::PinnedHost;
                 expert_slot_[vic] = cur.demote_host_slot;
             }
@@ -611,23 +614,28 @@ public:
             auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
             hslot.evicting = false;
             hslot.active_fence_id = 0u;
-            if (hslot.pin_count > 0u) --hslot.pin_count;
+            if (hslot.mig_pin_count > 0u) --hslot.mig_pin_count;
         }
 
-        // 2. STRICT EXCLUSIVITY: release old source slot BEFORE publishing expert in dst_slot!
+        // 2. STRICT EXCLUSIVITY: detach old source slot BEFORE publishing expert in dst_slot!
+        //    IMPORTANT (#584): NEVER bump `sslot.read_epoch` while `sslot.read_pin_count > 0`, so
+        //    any active source ReadLease still cleanly decrements `read_pin_count` on destruction
+        //    and `sslot` stays protected from reuse until ALL source readers drain!
         if (cur.src_tier == Tier::PinnedHost && cur.src_slot >= 0) {
             auto& sslot = host_slots_[static_cast<size_t>(cur.src_slot)];
-            if (sslot.pin_count > 0u) --sslot.pin_count;
+            if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
             if (sslot.expert_id == static_cast<int32_t>(cur.expert_id)) {
                 sslot.expert_id = -1;
                 ++sslot.incarnation;
+                if (sslot.read_pin_count == 0u) ++sslot.read_epoch;
             }
         } else if (cur.src_tier == Tier::Vram && cur.src_slot >= 0) {
             auto& sslot = vram_slots_[static_cast<size_t>(cur.src_slot)];
-            if (sslot.pin_count > 0u) --sslot.pin_count;
+            if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
             if (sslot.expert_id == static_cast<int32_t>(cur.expert_id)) {
                 sslot.expert_id = -1;
                 ++sslot.incarnation;
+                if (sslot.read_pin_count == 0u) ++sslot.read_epoch;
             }
         }
 
@@ -636,8 +644,9 @@ public:
         dslot.last_touch_tick = tick_;
         dslot.evicting = false;
         dslot.active_fence_id = 0u;
-        if (dslot.pin_count > 0u) --dslot.pin_count;
+        if (dslot.mig_pin_count > 0u) --dslot.mig_pin_count;
         ++dslot.incarnation;
+        if (dslot.read_pin_count == 0u) ++dslot.read_epoch;
         expert_tier_[cur.expert_id] = cur.dst_tier;
         expert_slot_[cur.expert_id] = cur.dst_slot;
 
@@ -665,37 +674,41 @@ public:
         auto& dslot = dst_pool[static_cast<size_t>(cur.dst_slot)];
 
         if (fence_unknown) {
+            if (dslot.mig_pin_count > 0u) --dslot.mig_pin_count;
             quarantine_slot_noexcept_locked(dslot, cur.fence_id, /*free_failed=*/false);
             if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
-                quarantine_slot_noexcept_locked(
-                    host_slots_[static_cast<size_t>(cur.demote_host_slot)], cur.fence_id, /*free_failed=*/false);
+                auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
+                if (hslot.mig_pin_count > 0u) --hslot.mig_pin_count;
+                quarantine_slot_noexcept_locked(hslot, cur.fence_id, /*free_failed=*/false);
             }
             if (cur.src_tier == Tier::PinnedHost && cur.src_slot >= 0) {
-                quarantine_slot_noexcept_locked(
-                    host_slots_[static_cast<size_t>(cur.src_slot)], cur.fence_id, /*free_failed=*/false);
+                auto& sslot = host_slots_[static_cast<size_t>(cur.src_slot)];
+                if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
+                quarantine_slot_noexcept_locked(sslot, cur.fence_id, /*free_failed=*/false);
             } else if (cur.src_tier == Tier::Vram && cur.src_slot >= 0) {
-                quarantine_slot_noexcept_locked(
-                    vram_slots_[static_cast<size_t>(cur.src_slot)], cur.fence_id, /*free_failed=*/false);
+                auto& sslot = vram_slots_[static_cast<size_t>(cur.src_slot)];
+                if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
+                quarantine_slot_noexcept_locked(sslot, cur.fence_id, /*free_failed=*/false);
             }
         } else {
             // dst_slot stays detached (expert_id == -1) so overwritten bytes are NEVER exposed as victim A!
             dslot.evicting = false;
             dslot.active_fence_id = 0u;
-            if (dslot.pin_count > 0u) --dslot.pin_count;
+            if (dslot.mig_pin_count > 0u) --dslot.mig_pin_count;
             ++dslot.incarnation;
             if (cur.demote_evicted_to_host && cur.demote_host_slot >= 0) {
                 auto& hslot = host_slots_[static_cast<size_t>(cur.demote_host_slot)];
                 hslot.evicting = false;
                 hslot.active_fence_id = 0u;
-                if (hslot.pin_count > 0u) --hslot.pin_count;
+                if (hslot.mig_pin_count > 0u) --hslot.mig_pin_count;
                 ++hslot.incarnation;
             }
             if (cur.src_tier == Tier::PinnedHost && cur.src_slot >= 0) {
                 auto& sslot = host_slots_[static_cast<size_t>(cur.src_slot)];
-                if (sslot.pin_count > 0u) --sslot.pin_count;
+                if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
             } else if (cur.src_tier == Tier::Vram && cur.src_slot >= 0) {
                 auto& sslot = vram_slots_[static_cast<size_t>(cur.src_slot)];
-                if (sslot.pin_count > 0u) --sslot.pin_count;
+                if (sslot.mig_pin_count > 0u) --sslot.mig_pin_count;
             }
         }
 
@@ -721,15 +734,47 @@ public:
         std::list<QuarantineRecord> keep;
         for (auto it = candidates.begin(); it != candidates.end();) {
             auto next = std::next(it);
-            bool ok = false;
-            try {
-                if (wait_cb && it->fence_id != 0u) wait_cb(it->fence_id);
-                if (free_cb) free_cb(it->tier, it->slot_idx);
-                ok = true;
-            } catch (...) {
-                ok = false;
+            // 1. Wait for migration DMA fence first (fail closed if fence nonzero and wait_cb missing or throws!).
+            bool wait_ok = false;
+            if (it->fence_id == 0u) {
+                wait_ok = true;
+            } else if (wait_cb) {
+                try {
+                    wait_cb(it->fence_id);
+                    wait_ok = true;
+                } catch (...) {
+                    wait_ok = false;
+                }
             }
-            if (ok) {
+            if (!wait_ok) {
+                keep.splice(keep.end(), candidates, it);
+                it = next;
+                continue;
+            }
+            it->fence_id = 0u; // DMA fence proven complete
+
+            // 2. (#584 Wave BV): NEVER free or reclaim a quarantined source slot while active source
+            //    ReadLeases still pin it (`read_pin_count > 0` or `mig_pin_count > 0`)!
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const auto& pool = (it->tier == Tier::Vram) ? vram_slots_ : host_slots_;
+                const auto& slot = pool[static_cast<size_t>(it->slot_idx)];
+                if (slot.read_pin_count > 0u || slot.mig_pin_count > 0u) {
+                    keep.splice(keep.end(), candidates, it);
+                    it = next;
+                    continue;
+                }
+            }
+
+            // 3. Both DMA fence AND all active readers have drained -> safe to invoke free_cb!
+            bool free_ok = false;
+            try {
+                if (free_cb) free_cb(it->tier, it->slot_idx);
+                free_ok = true;
+            } catch (...) {
+                free_ok = false;
+            }
+            if (free_ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto& pool = (it->tier == Tier::Vram) ? vram_slots_ : host_slots_;
                 auto& slot = pool[static_cast<size_t>(it->slot_idx)];
@@ -743,9 +788,9 @@ public:
                 slot.evicting = false;
                 slot.free_failed = false;
                 slot.active_fence_id = 0u;
-                slot.pin_count = slot.read_pin_count;
                 slot.expert_id = -1;
                 ++slot.incarnation;
+                if (slot.read_pin_count == 0u) ++slot.read_epoch;
                 spare_quarantine_nodes_.splice(spare_quarantine_nodes_.end(), candidates, it);
                 ++reclaimed;
             } else {
@@ -789,7 +834,7 @@ public:
         std::vector<uint8_t> seen(cfg_.n_experts, 0u);
         for (const auto& sl : vram_slots_) {
             s.active_read_leases += sl.read_pin_count;
-            s.total_slot_pins += sl.pin_count;
+            s.total_slot_pins += sl.total_pins();
             if (sl.quarantined) ++s.vram_quarantined;
             if (!sl.quarantined && !sl.evicting && sl.expert_id >= 0) {
                 const uint32_t e = static_cast<uint32_t>(sl.expert_id);
@@ -801,7 +846,7 @@ public:
         }
         for (const auto& sl : host_slots_) {
             s.active_read_leases += sl.read_pin_count;
-            s.total_slot_pins += sl.pin_count;
+            s.total_slot_pins += sl.total_pins();
             if (sl.quarantined) ++s.host_quarantined;
             if (!sl.quarantined && !sl.evicting && sl.expert_id >= 0) {
                 const uint32_t e = static_cast<uint32_t>(sl.expert_id);
@@ -818,19 +863,21 @@ public:
     }
 
 private:
-    void release_read_lease_noexcept(Tier tier, int32_t slot_idx, uint64_t expected_inc) noexcept {
+    void release_read_lease_noexcept(Tier tier, int32_t slot_idx, uint64_t expected_read_epoch) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         auto& pool = (tier == Tier::Vram) ? vram_slots_ : host_slots_;
         if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= pool.size()) return;
         auto& sl = pool[static_cast<size_t>(slot_idx)];
-        if (sl.incarnation != expected_inc) return;
+        if (sl.read_epoch != expected_read_epoch) return;
         if (sl.read_pin_count > 0u) --sl.read_pin_count;
-        if (sl.pin_count > 0u) --sl.pin_count;
+        if (sl.read_pin_count == 0u && sl.expert_id < 0 && !sl.quarantined) {
+            ++sl.read_epoch;
+        }
     }
 
     int32_t pick_free_slot_locked(const std::vector<SlotMeta>& pool) const noexcept {
         for (const auto& s : pool) {
-            if (!s.quarantined && !s.evicting && s.pin_count == 0u && s.read_pin_count == 0u &&
+            if (!s.quarantined && !s.evicting && s.mig_pin_count == 0u && s.read_pin_count == 0u &&
                 s.active_fence_id == 0u && s.expert_id < 0) {
                 return static_cast<int32_t>(s.slot_idx);
             }
@@ -844,7 +891,7 @@ private:
         int32_t best = -1;
         uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
         for (const auto& s : pool) {
-            if (s.quarantined || s.evicting || s.pin_count > 0u || s.read_pin_count > 0u ||
+            if (s.quarantined || s.evicting || s.mig_pin_count > 0u || s.read_pin_count > 0u ||
                 s.active_fence_id != 0u) {
                 continue;
             }
