@@ -17,6 +17,7 @@
 #include "../../include/kernels/registry/q8_0_planar_v0.hpp"
 #include "../../include/tier_b/arcane_tier_b_q8p.h"
 #include "../../include/tier_b/tier_b_q8p_kernels.hpp"
+#include "../../src/tier_b/tier_b_zebin_abi.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,15 +30,34 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace tb = tier_b_q8p;
 namespace planar = b70::kernels::registry::q8_0_planar_v0;
+namespace abi = arcane_tb_internal;
 
 static_assert(ARCANE_TB_KERNEL_Q8_PLANAR_GEMM == 8 && ARCANE_TB_KERNEL_RMS_NORM_Q8_PLANAR_QKV == 16);
 static_assert(ARCANE_TB_Q8P_SHORTLIST == 1 && ARCANE_TB_Q8P_GENERALIZED == 2);
 static_assert(ARCANE_TB_Q8P_BIAS == 1 && ARCANE_TB_Q8P_ADD_TO_Y == 2);
 static_assert(sizeof(arcane_tb_q8_planar_gemm_desc_t) == 40 && sizeof(arcane_tb_rms_norm_q8_planar_qkv_desc_t) == 40);
+
+// A handle of one library is no argument for the other, in either direction.
+template <class T, class U>
+constexpr bool kUnrelated = !std::is_same_v<T, U> && !std::is_convertible_v<T*, U*> && !std::is_convertible_v<U*, T*> &&
+                            !std::is_convertible_v<T**, U**> && !std::is_convertible_v<U**, T**>;
+static_assert(kUnrelated<arcane_tb_module_t, arcane_tb_q8p_module_t> && kUnrelated<arcane_tb_plan_t, arcane_tb_q8p_plan_t>);
+static_assert(kUnrelated<arcane_tb_q8p_module_t, arcane_tb_q8p_plan_t>);
+template <class Handle, class F>
+constexpr bool kAccepts = std::is_invocable_v<F, Handle*>;
+static_assert(kAccepts<arcane_tb_q8p_module_t, decltype(&arcane_tb_q8p_module_destroy)> &&
+              !kAccepts<arcane_tb_module_t, decltype(&arcane_tb_q8p_module_destroy)>);
+static_assert(kAccepts<arcane_tb_module_t, decltype(&arcane_tb_module_destroy)> &&
+              !kAccepts<arcane_tb_q8p_module_t, decltype(&arcane_tb_module_destroy)>);
+static_assert(kAccepts<arcane_tb_q8p_plan_t, decltype(&arcane_tb_q8p_plan_destroy)> &&
+              !kAccepts<arcane_tb_plan_t, decltype(&arcane_tb_q8p_plan_destroy)>);
+static_assert(kAccepts<arcane_tb_plan_t, decltype(&arcane_tb_plan_destroy)> &&
+              !kAccepts<arcane_tb_q8p_plan_t, decltype(&arcane_tb_plan_destroy)>);
 
 namespace {
 
@@ -407,9 +427,9 @@ struct Buffer {
     Buffer(const Buffer&) = delete;
 };
 
-arcane_tb_module_t* make_module(const std::vector<KernelId>& ids = kKernels) {
+arcane_tb_q8p_module_t* make_module(const std::vector<KernelId>& ids = kKernels) {
     const std::vector<uint8_t> z = zebin(ze_info(ids));
-    arcane_tb_module_t* m = nullptr;
+    arcane_tb_q8p_module_t* m = nullptr;
     EXPECT(arcane_tb_q8p_module_create(&kOpsTable, ze_ctx, ze_dev, z.data(), z.size(), &m), ARCANE_TB_OK);
     return m;
 }
@@ -424,22 +444,22 @@ Qkv qkv(uint32_t n_q, uint32_t n_k, uint32_t n_v, uint32_t k, uint32_t m, float 
     return {sizeof(Qkv), n_q, n_k, n_v, k, m, eps, 0};
 }
 
-Status create(arcane_tb_module_t* m, const Gemm& d, arcane_tb_plan_t** p) {
+Status create(arcane_tb_q8p_module_t* m, const Gemm& d, arcane_tb_q8p_plan_t** p) {
     return arcane_tb_plan_create_q8_planar_gemm(m, &d, p);
 }
-Status create(arcane_tb_module_t* m, const Qkv& d, arcane_tb_plan_t** p) {
+Status create(arcane_tb_q8p_module_t* m, const Qkv& d, arcane_tb_q8p_plan_t** p) {
     return arcane_tb_plan_create_rms_norm_q8_planar_qkv(m, &d, p);
 }
 template <class Desc>
-arcane_tb_plan_t* make_plan(arcane_tb_module_t* m, const Desc& d) {
-    arcane_tb_plan_t* p = nullptr;
+arcane_tb_q8p_plan_t* make_plan(arcane_tb_q8p_module_t* m, const Desc& d) {
+    arcane_tb_q8p_plan_t* p = nullptr;
     EXPECT(create(m, d, &p), ARCANE_TB_OK);
     return p;
 }
 
 // One append. Operands are addresses in argument order; 0 is null.
 struct Call {
-    arcane_tb_plan_t* plan;
+    arcane_tb_q8p_plan_t* plan;
     bool qkv;
     std::vector<uintptr_t> p;
     List* list = &compute_list;
@@ -624,6 +644,152 @@ void test_zebin_check() {
     }
 }
 
+// The .ze_info of one kernel, built from a contract and a fingerprint. Only for the tests of the layers: the fixtures
+// above stay written out by hand.
+std::string encoded(const abi::LogicalKernelSpec& spec, const abi::CompilerZebinFingerprint& fp) {
+    const std::string group = "[ " + std::to_string(spec.group_size) + ", 1, 1 ]\n";
+    std::string s = "  - name:            " + std::string(fp.symbol_prefix) + std::string(spec.name) +
+                    "\n    execution_env:\n      barrier_count:   " + (spec.needs_barrier ? "1" : "0") +
+                    "\n      grf_count:       128\n      simd_size:       " + std::to_string(spec.simd_size) +
+                    "\n      slm_size:        " + std::to_string(spec.min_slm_bytes) + "\n";
+    if (fp.require_wg_size_in_zeinfo) s += "      required_work_group_size: " + group;
+    s += "    payload_arguments:\n";
+    const auto entry = [&](std::string_view type, uint32_t offset, uint32_t size) {
+        s += "      - arg_type:        " + std::string(type) + "\n        offset:          " + std::to_string(offset) +
+             "\n        size:            " + std::to_string(size) + "\n";
+    };
+    uint32_t at = static_cast<uint32_t>(fp.explicit_arg_base_offset);
+    for (uint32_t i = 0; i < spec.pointers + spec.scalars; ++i) {
+        const bool pointer = i < spec.pointers;
+        entry(pointer ? "arg_bypointer" : "arg_byvalue", at, pointer ? 8 : 4);
+        s += "        arg_index:       " + std::to_string(i) + "\n";
+        if (pointer) s += "        addrmode:        stateless\n        addrspace:       global\n        access_type:     readwrite\n";
+        at += pointer ? 8 : 4;
+    }
+    for (const abi::ImplicitArg& a : fp.implicit_args)
+        entry(a.type, static_cast<uint32_t>(a.offset), static_cast<uint32_t>(a.size));
+    s += "    per_thread_payload_arguments:\n";
+    if (fp.local_ids == abi::LocalIds::kPacked) entry("packed_local_ids", 0, 6);
+    else entry("local_id", 0, 6 * spec.simd_size);
+    return s;
+}
+std::string document(const std::string& kernels) { return "---\nversion:         '1.73'\nkernels:\n" + kernels + "...\n"; }
+
+// One operation, several compilers: the logical contract and the encoding are judged separately.
+void test_contract_layers() {
+    using Fingerprints = std::vector<const abi::CompilerZebinFingerprint*>;
+    CHECK(std::size(abi::kKnownFingerprints) == 4);
+    std::set<std::string_view> profiles;
+    for (const auto* const fp : abi::kKnownFingerprints) profiles.insert(fp->profile_name);
+    CHECK(profiles == (std::set<std::string_view>{"icpx-2026-simt", "icpx-2026-esimd-functor", "icpx-2026-esimd-free-fn",
+                                                  "opencl-c-30"}));
+    CHECK(abi::kIcpx2026Simt.symbol_prefix == "__sycl_kernel_" && abi::kOpenClC30.symbol_prefix.empty());
+    CHECK(abi::kIcpx2026EsimdFreeFn.required_grf_count == 128 && abi::kIcpx2026Simt.required_grf_count == 0);
+
+    abi::LogicalKernelSpec simt, esimd;
+    simt.name = "arcane_tb_layer_a";
+    simt.op_mask = 1, simt.pointers = 2, simt.scalars = 1, simt.group_size = 32, simt.simd_size = 16;
+    simt.min_slm_bytes = 64, simt.needs_barrier = true;
+    esimd = simt;
+    esimd.name = "arcane_tb_layer_b";
+    esimd.op_mask = 2, esimd.simd_size = 1;
+
+    const auto status = [](const std::string& kernels, std::span<const abi::KernelContract> contracts,
+                           abi::ZebinMatch* out = nullptr) {
+        const std::string text = document(kernels);
+        return abi::guarded([&] {
+            const abi::ZebinMatch m = abi::check_ze_info(text, contracts);
+            if (out) *out = m;
+        });
+    };
+    // Every encoding is accepted by its own fingerprint, by a list that holds it, and by no other fingerprint.
+    for (const abi::LogicalKernelSpec& spec : {simt, esimd})
+        for (const auto* const written : abi::kKnownFingerprints) {
+            const std::string text = encoded(spec, *written);
+            for (const auto* const allowed : abi::kKnownFingerprints) {
+                const Fingerprints one{allowed};
+                const abi::KernelContract contract[] = {{spec, one}};
+                check_at(status(text, contract) == (written == allowed ? ARCANE_TB_OK : ARCANE_TB_ERR_ABI_MISMATCH),
+                         std::string(written->profile_name) + " read as " + std::string(allowed->profile_name), __LINE__);
+            }
+            const abi::KernelContract contract[] = {{spec, abi::kKnownFingerprints}};
+            abi::ZebinMatch match;
+            EXPECT(status(text, contract, &match), ARCANE_TB_OK);
+            CHECK(match.found == 1 && match.fingerprint == written);
+            const Fingerprints none;
+            const abi::KernelContract closed[] = {{spec, none}};
+            EXPECT(status(text, closed), ARCANE_TB_ERR_ABI_MISMATCH);  // ours by name, but no encoding is reviewed
+
+            // What breaks the operation is refused whichever compiler wrote it, by layer 2 alone.
+            const auto logical = [&](const std::string& kernel) {
+                const std::string whole = document(kernel);
+                return abi::guarded([&] { abi::check_logical(abi::parse_ze_info(whole).at(0), spec); });
+            };
+            EXPECT(logical(text), ARCANE_TB_OK);
+            const std::string grf = "      grf_count:       128\n", args = "    payload_arguments:\n";
+            const std::string simd = "simd_size:       " + std::to_string(spec.simd_size) + "\n";
+            for (const std::string& bad :
+                 {replaced(text, simd, "simd_size:       8\n"), replaced(text, "slm_size:        64", "slm_size:        63"),
+                  replaced(text, "barrier_count:   1", "barrier_count:   0"), replaced(text, grf, grf + "      spill_size: 64\n"),
+                  replaced(text, grf, grf + "      private_size: 1\n"), replaced(text, grf, grf + "      scratch_mem_size: 64\n"),
+                  replaced(text, args, "    per_thread_memory_buffers:\n      - type: scratch\n        size: 64\n" + args),
+                  replaced(text, args, "    user_attributes:\n      reqd_work_group_size: [ 16, 1, 1 ]\n" + args)}) {
+                EXPECT(logical(bad), ARCANE_TB_ERR_ABI_MISMATCH);
+                EXPECT(status(bad, contract), ARCANE_TB_ERR_ABI_MISMATCH);
+            }
+            // What only breaks the encoding passes layer 2 and is refused by layer 3.
+            const std::string last = "offset:          " + std::to_string(written->explicit_arg_base_offset + 16) + "\n";
+            for (const std::string& bad :
+                 {replaced(text, last, "offset:          100\n"), replaced(text, grf, ""),
+                  replaced(text, grf, "      grf_count:       0\n"), replaced(text, grf, grf + "      has_stack_calls: true\n"),
+                  replaced(text, args, "    binding_table_indices:\n      - bti_value: 0\n" + args)}) {
+                EXPECT(logical(bad), ARCANE_TB_OK);
+                EXPECT(status(bad, contract), ARCANE_TB_ERR_ABI_MISMATCH);
+            }
+            const std::string grf256 = replaced(text, grf, "      grf_count:       256\n");
+            EXPECT(logical(grf256), ARCANE_TB_OK);
+            EXPECT(status(grf256, contract), written->required_grf_count ? ARCANE_TB_ERR_ABI_MISMATCH : ARCANE_TB_OK);
+        }
+
+    // One image, one fingerprint, even where both operations allow both.
+    const abi::KernelContract both[] = {{simt, abi::kKnownFingerprints}, {esimd, abi::kKnownFingerprints}};
+    for (const auto* const a : abi::kKnownFingerprints)
+        for (const auto* const b : abi::kKnownFingerprints)
+            check_at(status(encoded(simt, *a) + encoded(esimd, *b), both) ==
+                         (a == b ? ARCANE_TB_OK : ARCANE_TB_ERR_ABI_MISMATCH),
+                     std::string(a->profile_name) + " with " + std::string(b->profile_name), __LINE__);
+}
+
+// The shipped contracts allow the free-function encoding only.
+void test_shipped_fingerprint() {
+    abi::LogicalKernelSpec spec;
+    spec.name = "arcane_tb_q8_planar_gemm_shortlist_rc4_nt1_wg16";
+    spec.pointers = 4, spec.scalars = 5, spec.group_size = 16, spec.simd_size = 1;
+    spec.min_slm_bytes = 64 * 4 * 16, spec.needs_barrier = true;
+    for (const auto* const fp : abi::kKnownFingerprints)
+        check_at(check_text(document(encoded(spec, *fp))) ==
+                     (fp == &abi::kIcpx2026EsimdFreeFn ? ARCANE_TB_OK : ARCANE_TB_ERR_ABI_MISMATCH),
+                 std::string(fp->profile_name), __LINE__);
+}
+
+void test_status_strings() {
+    const std::pair<Status, const char*> texts[] = {
+        {ARCANE_TB_OK, "ok"},
+        {ARCANE_TB_ERR_INVALID_ARG, "invalid argument"},
+        {ARCANE_TB_ERR_ALIGNMENT, "buffer is not 64-byte aligned"},
+        {ARCANE_TB_ERR_OVERLAP, "output overlaps another operand"},
+        {ARCANE_TB_ERR_AFFINITY, "object belongs to another context, device or queue kind"},
+        {ARCANE_TB_ERR_SHAPE, "unsupported shape or buffer too small"},
+        {ARCANE_TB_ERR_KERNEL_MISSING, "kernel is not in the module"},
+        {ARCANE_TB_ERR_ABI_MISMATCH, "module does not match the kernel contract"},
+        {ARCANE_TB_ERR_L0_RUNTIME, "Level Zero call failed"},
+        {ARCANE_TB_ERR_OUT_OF_MEMORY, "out of memory"}};
+    CHECK(std::size(texts) == ARCANE_TB_ERR_OUT_OF_MEMORY + 1);
+    for (const auto& [status, text] : texts) CHECK(!std::strcmp(arcane_tb_q8p_status_string(status), text));
+    for (const Status s : {-1, 10, INT32_MIN, INT32_MAX})
+        CHECK(!std::strcmp(arcane_tb_q8p_status_string(s), "unknown status"));
+}
+
 // ---- modules and plans ------------------------------------------------------------------------------------------
 
 const std::pair<ze_result_t, Status> kMapped[] = {
@@ -639,8 +805,8 @@ const std::pair<ze_result_t, Status> kMapped[] = {
 
 void test_module() {
     const std::vector<uint8_t> z = zebin(ze_info({{false, true, 4, 1, 16}, {true, true, 4, 1, 16}}));
-    arcane_tb_module_t* const junk = reinterpret_cast<arcane_tb_module_t*>(&ctx);
-    arcane_tb_module_t* m = junk;
+    arcane_tb_q8p_module_t* const junk = reinterpret_cast<arcane_tb_q8p_module_t*>(&ctx);
+    arcane_tb_q8p_module_t* m = junk;
     const auto make = [&](const arcane_tb_l0_ops_t* ops) {
         m = junk;
         return arcane_tb_q8p_module_create(ops, ze_ctx, ze_dev, z.data(), z.size(), &m);
@@ -693,13 +859,13 @@ void test_module() {
     CHECK(mask == (ARCANE_TB_KERNEL_Q8_PLANAR_GEMM | ARCANE_TB_KERNEL_RMS_NORM_Q8_PLANAR_QKV) && mock.kernels.empty());
     EXPECT(arcane_tb_q8p_module_kernels(m, nullptr), ARCANE_TB_ERR_INVALID_ARG);
     EXPECT(arcane_tb_q8p_module_kernels(nullptr, &mask), ARCANE_TB_ERR_INVALID_ARG);
-    arcane_tb_plan_t* const p = make_plan(m, shortlist(16, 1024, 1, 16));
+    arcane_tb_q8p_plan_t* const p = make_plan(m, shortlist(16, 1024, 1, 16));
     EXPECT(arcane_tb_q8p_module_destroy(m), ARCANE_TB_ERR_INVALID_ARG);  // a plan still uses it
     // Objects that are not of this library, here the start of a v0 module, and a plan taken for a module.
     size_t v0[32] = {sizeof(arcane_tb_l0_ops_t)};
-    EXPECT(arcane_tb_q8p_module_destroy(reinterpret_cast<arcane_tb_module_t*>(v0)), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_q8p_plan_destroy(reinterpret_cast<arcane_tb_plan_t*>(v0)), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_q8p_module_kernels(reinterpret_cast<arcane_tb_module_t*>(p), &mask), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_q8p_module_destroy(reinterpret_cast<arcane_tb_q8p_module_t*>(v0)), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_q8p_plan_destroy(reinterpret_cast<arcane_tb_q8p_plan_t*>(v0)), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_q8p_module_kernels(reinterpret_cast<arcane_tb_q8p_module_t*>(p), &mask), ARCANE_TB_ERR_INVALID_ARG);
     EXPECT(arcane_tb_q8p_plan_destroy(p), ARCANE_TB_OK);
     EXPECT(arcane_tb_q8p_module_destroy(m), ARCANE_TB_OK);
     EXPECT(arcane_tb_q8p_module_destroy(nullptr), ARCANE_TB_OK);
@@ -708,10 +874,10 @@ void test_module() {
 }
 
 void test_plans() {
-    arcane_tb_module_t* const m = make_module();
-    arcane_tb_plan_t* p = nullptr;
+    arcane_tb_q8p_module_t* const m = make_module();
+    arcane_tb_q8p_plan_t* p = nullptr;
     const auto refuse = [&](const auto& d, Status want, const std::string& what) {
-        p = reinterpret_cast<arcane_tb_plan_t*>(&ctx);
+        p = reinterpret_cast<arcane_tb_q8p_plan_t*>(&ctx);
         const int created = mock.calls["zeKernelCreate"];
         expect_at(create(m, d, &p), want, what, __LINE__);
         check_at(p == nullptr && mock.calls["zeKernelCreate"] == created, what + ": side effect", __LINE__);
@@ -811,7 +977,7 @@ void test_plans() {
     EXPECT(arcane_tb_q8p_module_destroy(m), ARCANE_TB_OK);
 
     // The operation is there, the variant is not: other contract, row tile, work-group size or operation.
-    arcane_tb_module_t* const one = make_module({{false, true, 4, 1, 16}});
+    arcane_tb_q8p_module_t* const one = make_module({{false, true, 4, 1, 16}});
     EXPECT(create(one, shortlist(32, 1024, 5, 64), &p), ARCANE_TB_ERR_KERNEL_MISSING);
     EXPECT(create(one, shortlist(32, 512, 4, 64), &p), ARCANE_TB_ERR_KERNEL_MISSING);
     EXPECT(create(one, generalized(32, 1024, 4, 64), &p), ARCANE_TB_ERR_KERNEL_MISSING);
@@ -825,7 +991,7 @@ void test_plans() {
 
 // Extents that are no multiple of 64 bytes appear in the first two shapes, so there an allocation ends inside a line.
 template <class Desc>
-void guards(arcane_tb_module_t* m, const Desc& desc, arcane_tb_plan_t* other_op) {
+void guards(arcane_tb_q8p_module_t* m, const Desc& desc, arcane_tb_q8p_plan_t* other_op) {
     constexpr bool kQkv = std::is_same_v<Desc, Qkv>;
     const std::vector<size_t> size = extents(desc);
     Event done{&pool};
@@ -933,9 +1099,9 @@ void guards(arcane_tb_module_t* m, const Desc& desc, arcane_tb_plan_t* other_op)
 }
 
 void test_append_guards() {
-    arcane_tb_module_t* const m = make_module();
-    arcane_tb_plan_t* const any_gemm = make_plan(m, shortlist(16, 256, 1, 16));
-    arcane_tb_plan_t* const any_qkv = make_plan(m, qkv(16, 16, 16, 256, 1));
+    arcane_tb_q8p_module_t* const m = make_module();
+    arcane_tb_q8p_plan_t* const any_gemm = make_plan(m, shortlist(16, 256, 1, 16));
+    arcane_tb_q8p_plan_t* const any_qkv = make_plan(m, qkv(16, 16, 16, 256, 1));
     guards(m, shortlist(20, 256, 3, 21), any_qkv);
     guards(m, generalized(17, 64, 1, 40, ARCANE_TB_Q8P_BIAS), any_qkv);
     guards(m, shortlist(32, 1024, 8, 64, ARCANE_TB_Q8P_BIAS | ARCANE_TB_Q8P_ADD_TO_Y), any_qkv);
@@ -972,7 +1138,7 @@ void test_append_guards() {
 
 // What reaches Level Zero: kernel, group size, group count and scalars.
 void test_launches() {
-    arcane_tb_module_t* const m = make_module();
+    arcane_tb_q8p_module_t* const m = make_module();
     struct Case { Gemm d; const char* kernel; uint32_t group, count; };
     const Case cases[] = {
         {shortlist(33, 1024, 1, 100), "q8_planar_gemm_shortlist_rc4_nt1_wg16", 16, 3},
@@ -1006,7 +1172,7 @@ void test_launches() {
 // ---- append: group C -------------------------------------------------------------------------------------------------
 
 template <class Desc>
-void driver_failures(arcane_tb_module_t* m, const Desc& desc) {
+void driver_failures(arcane_tb_q8p_module_t* m, const Desc& desc) {
     const auto make_call = [&] {
         Call c{make_plan(m, desc), std::is_same_v<Desc, Qkv>, {}};
         for (const size_t n : extents(desc)) c.p.push_back(n ? reserve(n) : 0);
@@ -1073,7 +1239,7 @@ void driver_failures(arcane_tb_module_t* m, const Desc& desc) {
 }
 
 void test_append_driver_failures() {
-    arcane_tb_module_t* const m = make_module();
+    arcane_tb_q8p_module_t* const m = make_module();
     driver_failures(m, shortlist(32, 1024, 2, 64));
     driver_failures(m, shortlist(32, 1024, 2, 64, ARCANE_TB_Q8P_BIAS));
     driver_failures(m, generalized(33, 320, 5, 40, ARCANE_TB_Q8P_BIAS));
@@ -1084,9 +1250,9 @@ void test_append_driver_failures() {
 // One plan, two threads, each with its own list and buffers: no launch may mix their pointers.
 void test_shared_plan() {
     constexpr int kLaunches = 500;
-    arcane_tb_module_t* const m = make_module();
+    arcane_tb_q8p_module_t* const m = make_module();
     const Gemm d = shortlist(32, 1024, 2, 64, ARCANE_TB_Q8P_BIAS);
-    arcane_tb_plan_t* const plan = make_plan(m, d);
+    arcane_tb_q8p_plan_t* const plan = make_plan(m, d);
     List lists[2] = {{&ctx, &dev, 0}, {&ctx, &dev, 0}};
     std::vector<Call> calls;
     for (List& list : lists) {
@@ -1337,7 +1503,7 @@ void test_qkv_math() {
 // The whole path on real memory: descriptor, plan, append, mock launch, result.
 void test_append_results() {
     mock.execute = true;
-    arcane_tb_module_t* const m = make_module();
+    arcane_tb_q8p_module_t* const m = make_module();
     const auto address = [](const auto& b) { return reinterpret_cast<uintptr_t>(b.data); };
     for (const Gemm& d : {shortlist(32, 1024, 3, 64), shortlist(32, 1024, 5, 64, ARCANE_TB_Q8P_BIAS),
                           generalized(35, 320, 2, 35, ARCANE_TB_Q8P_BIAS | ARCANE_TB_Q8P_ADD_TO_Y)}) {
@@ -1377,6 +1543,9 @@ void test_append_results() {
 int main() {
     test_selection();
     test_zebin_check();
+    test_contract_layers();
+    test_shipped_fingerprint();
+    test_status_strings();
     test_module();
     test_plans();
     test_append_guards();

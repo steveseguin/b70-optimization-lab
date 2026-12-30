@@ -172,6 +172,7 @@ ze_result_t m_kernel_properties(ze_kernel_handle_t h, ze_kernel_properties_t* p)
     p->numKernelArgs = abi.pointers + abi.scalars;
     p->requiredGroupSizeX = abi.esimd ? 0 : abi.group_size;
     p->requiredGroupSizeY = p->requiredGroupSizeZ = abi.esimd ? 0 : 1;
+    p->localMemSize = abi.esimd ? 0 : 128;
     if (mock.edit_properties) mock.edit_properties(*p);
     return ZE_RESULT_SUCCESS;
 }
@@ -887,6 +888,33 @@ void test_zebin_check() {
     std::string swapped = replaced(ze_info({kRms}), "arg_index:       0\n", "arg_index:       A\n");
     swapped = replaced(replaced(swapped, "arg_index:       1\n", "arg_index:       0\n"), "arg_index:       A\n", "arg_index:       1\n");
     EXPECT(check_text(swapped), ARCANE_TB_ERR_ABI_MISMATCH);
+
+    // Each kernel in the encoding of the other compilation mode: explicit arguments moved by the implicit ones.
+    for (Op op : {kRms, kVec, kFused}) {
+        const std::string implicit = local_size + private_base;
+        std::string text = op == kVec ? replaced(ze_info({op}), implicit, "")
+                                      : replaced(ze_info({op}), end_of_payload, implicit + end_of_payload);
+        for (uint32_t i = 0; i < kAbi[op].pointers + kAbi[op].scalars; ++i) {
+            const uint32_t p = kAbi[op].pointers, at = i < p ? 8 * i : 8 * p + 4 * (i - p);
+            const std::string tail = i < p ? "\n        size:            8\n        arg_index:       "
+                                           : "\n        size:            4\n        arg_index:       ";
+            const auto line = [&](uint32_t base) { return "offset:          " + std::to_string(base + at) + tail + std::to_string(i) + "\n"; };
+            text = replaced(text, line(op == kVec ? 24 : 0), line(op == kVec ? 0 : 24));
+        }
+        EXPECT(check_text(text), ARCANE_TB_ERR_ABI_MISMATCH);
+    }
+    // The bare name an OpenCL C compiler would give: known by its name, but no such encoding is allowed.
+    for (Op op : {kRms, kVec, kFused}) {
+        spoil(op, "__sycl_kernel_", "");
+        spoil(op, "grf_count:       128\n", "grf_count:       0\n");
+        spoil(op, "      grf_count:       128\n", "");
+    }
+    for (Op op : {kRms, kFused}) {
+        spoil(op, "      slm_size:        128\n", "");
+        spoil(op, "slm_size:        128\n", "slm_size:        124\n");
+    }
+    // A Q8 planar kernel belongs to the other library.
+    spoil(kVec, "arcane_tb_vec_scale_add", "arcane_tb_q8_planar_gemm_shortlist_rc4_nt1_wg16");
 
     spoil(kVec, "grf_count:       128\n", "grf_count:       128\n      required_work_group_size: [ 16, 1, 1 ]\n");
     EXPECT(check_text(replaced(ze_info({kVec}), "grf_count:       128\n",

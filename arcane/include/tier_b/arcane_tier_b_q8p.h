@@ -10,9 +10,11 @@
  * cannot check holds here too, and so do its status codes. This library needs neither libsycl nor the Level Zero loader
  * at link time.
  *
- * Objects. The handle types are those of v0, but the objects are not interchangeable. Modules and plans made by the
- * functions below go only to the functions below; handing one to a v0 function is an error v0 cannot detect. The
- * functions below refuse a v0 object with ARCANE_TB_ERR_INVALID_ARG.
+ * Handles. Modules and plans have their own opaque types here, unrelated to those of v0, so passing an object of one
+ * library to the other is a type error: ill-formed in C++, a constraint violation in C (older C compilers only warn; use
+ * -Werror=incompatible-pointer-types). An object of v0 that arrives through a cast is still refused with
+ * ARCANE_TB_ERR_INVALID_ARG. The status codes and arcane_tb_l0_ops_t are plain data, shared with v0. Nothing else is:
+ * this library does not need libarcane_tier_b_v0.so, and a program may link both.
  *
  * Quality. Both operations are BOUNDED, never lossless: activations are clamped to +-65504 and rounded to FP16 before
  * the matrix unit. The library cannot see the engine's quality mode, so an engine in Lossless mode must not create these
@@ -30,6 +32,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct arcane_tb_q8p_module arcane_tb_q8p_module_t;
+typedef struct arcane_tb_q8p_plan arcane_tb_q8p_plan_t;
+
+/* The text of arcane_tb_status_string, from this library. Never NULL; "unknown status" for any other number. */
+ARCANE_TB_API const char* arcane_tb_q8p_status_string(arcane_tb_status_t status);
 
 /* Bits of the kernel mask, continuing those of v0. One bit per operation: a .zebin may hold only some of the variants
  * of an operation, and a plan that needs a missing one gets ARCANE_TB_ERR_KERNEL_MISSING. */
@@ -90,30 +98,32 @@ ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_zebin_check(const uint8_t* zebin,
 ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_module_create(const arcane_tb_l0_ops_t* ops_or_null,
                                                              ze_context_handle_t context, ze_device_handle_t device,
                                                              const uint8_t* zebin, size_t zebin_bytes,
-                                                             arcane_tb_module_t** out_module);
+                                                             arcane_tb_q8p_module_t** out_module);
 
-ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_module_kernels(const arcane_tb_module_t* module,
+ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_module_kernels(const arcane_tb_q8p_module_t* module,
                                                               uint32_t* out_kernels);
 
 /* As arcane_tb_module_destroy: NULL is accepted, and a module with plans is refused and stays intact. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_module_destroy(arcane_tb_module_t* module);
+ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_module_destroy(arcane_tb_q8p_module_t* module);
 
 /* ---- plans ------------------------------------------------------------------------------------------------- */
 
 /* On failure *out_plan is NULL. struct_size too small: ARCANE_TB_ERR_ABI_MISMATCH. Unknown contract or flag, bad eps:
  * ARCANE_TB_ERR_INVALID_ARG. Any size, including weight_rows and geometry_rows, that breaks the rules above:
  * ARCANE_TB_ERR_SHAPE. Variant not in the .zebin: ARCANE_TB_ERR_KERNEL_MISSING. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_plan_create_q8_planar_gemm(arcane_tb_module_t* module,
+ARCANE_TB_API arcane_tb_status_t arcane_tb_plan_create_q8_planar_gemm(arcane_tb_q8p_module_t* module,
                                                                       const arcane_tb_q8_planar_gemm_desc_t* desc,
-                                                                      arcane_tb_plan_t** out_plan);
+                                                                      arcane_tb_q8p_plan_t** out_plan);
 ARCANE_TB_API arcane_tb_status_t arcane_tb_plan_create_rms_norm_q8_planar_qkv(
-    arcane_tb_module_t* module, const arcane_tb_rms_norm_q8_planar_qkv_desc_t* desc, arcane_tb_plan_t** out_plan);
+    arcane_tb_q8p_module_t* module, const arcane_tb_rms_norm_q8_planar_qkv_desc_t* desc,
+    arcane_tb_q8p_plan_t** out_plan);
 
 /* Scratch the caller has to provide: 0 for both operations. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_plan_workspace_bytes(const arcane_tb_plan_t* plan, size_t* out_bytes);
+ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_plan_workspace_bytes(const arcane_tb_q8p_plan_t* plan,
+                                                                    size_t* out_bytes);
 
 /* As arcane_tb_plan_destroy. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_plan_destroy(arcane_tb_plan_t* plan);
+ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_plan_destroy(arcane_tb_q8p_plan_t* plan);
 
 /* ---- append ------------------------------------------------------------------------------------------------ */
 
@@ -121,7 +131,8 @@ ARCANE_TB_API arcane_tb_status_t arcane_tb_q8p_plan_destroy(arcane_tb_plan_t* pl
 
 /* w: weight_rows * (k/32) * 34 bytes. x: m*k floats. y: m*n floats. bias: n floats, or NULL exactly when the plan has no
  * ARCANE_TB_Q8P_BIAS. y must not overlap w, x or bias. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_append_q8_planar_gemm(arcane_tb_plan_t* plan, ze_command_list_handle_t list,
+ARCANE_TB_API arcane_tb_status_t arcane_tb_append_q8_planar_gemm(arcane_tb_q8p_plan_t* plan,
+                                                                 ze_command_list_handle_t list,
                                                                  const uint8_t* w, const float* x, float* y,
                                                                  const float* bias, ze_event_handle_t signal_event,
                                                                  uint32_t num_wait_events,
@@ -130,7 +141,7 @@ ARCANE_TB_API arcane_tb_status_t arcane_tb_append_q8_planar_gemm(arcane_tb_plan_
 /* x: m*k floats, not normalised. gamma: k floats. w_*: n_* * (k/32) * 34 bytes. y_*: m * n_* floats. No output may
  * overlap x, gamma, a weight or another output. */
 ARCANE_TB_API arcane_tb_status_t arcane_tb_append_rms_norm_q8_planar_qkv(
-    arcane_tb_plan_t* plan, ze_command_list_handle_t list, const float* x, const float* gamma, const uint8_t* w_q,
+    arcane_tb_q8p_plan_t* plan, ze_command_list_handle_t list, const float* x, const float* gamma, const uint8_t* w_q,
     const uint8_t* w_k, const uint8_t* w_v, float* y_q, float* y_k, float* y_v, ze_event_handle_t signal_event,
     uint32_t num_wait_events, ze_event_handle_t* wait_events);
 

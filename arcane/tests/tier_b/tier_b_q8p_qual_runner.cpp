@@ -656,10 +656,9 @@ void ze(ze_result_t r, const char* what) {
     throw std::runtime_error(what + std::string(code));
 }
 #define ZE_CALL(fn, ...) ze(fn(__VA_ARGS__), #fn)
-// The number, because arcane_tb_status_string is in libarcane_tier_b_v0.so and this runner links only the Q8 planar library.
 void facade(arcane_tb_status_t s, const char* what) {
     if (s != ARCANE_TB_OK)
-        throw std::runtime_error(std::string(what) + ": arcane_tb_status_t " + std::to_string(s) + " (arcane_tier_b_v0.h)");
+        throw std::runtime_error(std::string(what) + ": " + arcane_tb_q8p_status_string(s) + " (" + std::to_string(s) + ")");
 }
 #define TB_CALL(fn, ...) facade(fn(__VA_ARGS__), #fn)
 
@@ -800,7 +799,7 @@ public:
             arcane_tb_rms_norm_q8_planar_qkv_desc_t d{};
             d.struct_size = sizeof d;
             d.n_q = f.n[0], d.n_k = f.n[1], d.n_v = f.n[2], d.k = f.k, d.m = m, d.eps = f.eps;
-            arcane_tb_plan_t* p = nullptr;
+            arcane_tb_q8p_plan_t* p = nullptr;
             TB_CALL(arcane_tb_plan_create_rms_norm_q8_planar_qkv, module_, &d, &p);
             fused_plans_[m] = keep(p);
         }
@@ -896,7 +895,7 @@ private:
     void own_list(ze_command_list_handle_t l) {
         teardown_.add("zeCommandListDestroy", [l] { return zeCommandListDestroy(l) == ZE_RESULT_SUCCESS; });
     }
-    arcane_tb_plan_t* keep(arcane_tb_plan_t* p) {
+    arcane_tb_q8p_plan_t* keep(arcane_tb_q8p_plan_t* p) {
         teardown_.add("arcane_tb_q8p_plan_destroy", [p] { return arcane_tb_q8p_plan_destroy(p) == ARCANE_TB_OK; });
         size_t scratch = 1;
         TB_CALL(arcane_tb_q8p_plan_workspace_bytes, p, &scratch);
@@ -910,7 +909,7 @@ private:
         d.contract = ARCANE_TB_Q8P_SHORTLIST;
         d.n = n, d.k = f_.k, d.m = m;
         d.weight_rows = d.geometry_rows = f_.n[t];
-        arcane_tb_plan_t* p = nullptr;
+        arcane_tb_q8p_plan_t* p = nullptr;
         TB_CALL(arcane_tb_plan_create_q8_planar_gemm, module_, &d, &p);
         gemm_plans_[{t, n, m}] = keep(p);
     }
@@ -1013,9 +1012,9 @@ private:
     size_t staging_bytes_ = 0;
     float *x_ = nullptr, *gamma_ = nullptr, *y_[3] = {};
     uint8_t* w_[3] = {};
-    arcane_tb_module_t* module_ = nullptr;
-    std::map<std::tuple<int, uint32_t, uint32_t>, arcane_tb_plan_t*> gemm_plans_;  // tensor, n, m
-    std::map<uint32_t, arcane_tb_plan_t*> fused_plans_;
+    arcane_tb_q8p_module_t* module_ = nullptr;
+    std::map<std::tuple<int, uint32_t, uint32_t>, arcane_tb_q8p_plan_t*> gemm_plans_;  // tensor, n, m
+    std::map<uint32_t, arcane_tb_q8p_plan_t*> fused_plans_;
     ze_command_list_handle_t copies_ = nullptr;
     Lane lanes_[2] = {{"imm"}, {"reg"}};
     std::vector<ze_event_handle_t> events_;
