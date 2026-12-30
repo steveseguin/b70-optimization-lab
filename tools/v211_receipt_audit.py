@@ -106,11 +106,20 @@ class FileAuditResult:
     arithmetic_checks: int = 0
     arithmetic_passed: int = 0
     arithmetic_findings: list[AuditFinding] = field(default_factory=list)
+    verified_metrics: list[dict[str, Any]] = field(default_factory=list)
     vision_checked: bool = False
     vision_checks: int = 0
     vision_findings: list[AuditFinding] = field(default_factory=list)
     json_findings: list[AuditFinding] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def arithmetic_status(self) -> str:
+        if self.arithmetic_findings:
+            return "FAIL"
+        if self.arithmetic_checks == 0:
+            return "UNVERIFIED_SCHEMA"
+        return "PASS"
 
     @property
     def all_findings(self) -> list[AuditFinding]:
@@ -140,9 +149,11 @@ class FileAuditResult:
             "passed": self.passed,
             "strict_json_ok": self.strict_json_ok,
             "path_leak_count": len(self.path_leaks),
+            "arithmetic_status": self.arithmetic_status,
             "arithmetic_checks": self.arithmetic_checks,
             "arithmetic_passed": self.arithmetic_passed,
             "arithmetic_discrepancy_count": len(self.arithmetic_findings),
+            "verified_metrics": self.verified_metrics,
             "vision_checked": self.vision_checked,
             "vision_checks": self.vision_checks,
             "vision_violation_count": len(self.vision_findings),
@@ -247,6 +258,19 @@ def _extract_req_completion_tokens(rec: dict[str, Any]) -> int | None:
     return None
 
 
+def _extract_req_prompt_tokens(rec: dict[str, Any]) -> int | None:
+    for key in ("prompt_tokens", "pt", "in_tokens", "input_tokens"):
+        val = rec.get(key)
+        if _is_int(val) and val >= 0:
+            return int(val)
+    usage = rec.get("usage")
+    if isinstance(usage, dict):
+        val = usage.get("prompt_tokens")
+        if _is_int(val) and val >= 0:
+            return int(val)
+    return None
+
+
 def _extract_req_passed(rec: dict[str, Any]) -> bool | None:
     for key in ("passed", "pass", "ok", "graded_pass"):
         val = rec.get(key)
@@ -284,11 +308,196 @@ def _first_present_num(container: dict[str, Any], keys: tuple[str, ...]) -> tupl
     return None
 
 
-def _first_present_int(container: dict[str, Any], keys: tuple[str, ...]) -> tuple[str, int] | None:
+def _all_present_nums(container: dict[str, Any], keys: tuple[str, ...]) -> list[tuple[str, float]]:
+    out: list[tuple[str, float]] = []
+    for key in keys:
+        if key in container and _is_num(container[key]):
+            out.append((key, float(container[key])))
+    return out
+
+
+def _all_present_ints(container: dict[str, Any], keys: tuple[str, ...]) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
     for key in keys:
         if key in container and _is_int(container[key]):
-            return key, int(container[key])
-    return None
+            out.append((key, int(container[key])))
+    return out
+
+
+_TOTAL_REQ_KEYS = ("total_count", "total_reqs", "total_requests", "n_requests")
+_CT_SUM_KEYS = ("total_completion_tokens", "sum_completion_tokens", "completion_tokens_total", "total_ct")
+_PT_SUM_KEYS = ("total_prompt_tokens", "sum_prompt_tokens", "prompt_tokens_total", "total_pt")
+_WALL_S_KEYS = ("burst_wall_s", "wall_s", "elapsed_s", "total_wall_s")
+_COMPLETION_RATE_KEYS = (
+    "aggregate_tok_s",
+    "aggregate_completion_tok_s",
+    "agg_completion_tok_s",
+    "agg_tok_s",
+    "goodput_tok_s",
+    "completion_goodput_tok_s",
+    "aggregate_usage_tok_s",
+    "completion_tok_s",
+)
+# Note: prompt aggregate rate = sum(prompt_tokens) / wall_s (end-to-end input goodput, NOT isolated prefill rate).
+_PROMPT_RATE_KEYS = (
+    "agg_prompt_tok_s",
+    "aggregate_prompt_tok_s",
+    "prompt_goodput_tok_s",
+    "e2e_input_goodput_tok_s",
+)
+_PASS_COUNT_KEYS = ("pass_count", "passed_count", "ok_count", "graded_pass_count")
+_HTTP_200_KEYS = ("http_200_count", "http_ok_count")
+_ERROR_COUNT_KEYS = ("error_count", "failed_count", "client_errors")
+
+
+def _check_duplicate_aliases_consistent(
+    matches: list[tuple[str, float]] | list[tuple[str, int]],
+    loc: str,
+    label: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    *,
+    is_float: bool = False,
+) -> None:
+    """Reject contradictory duplicate aliases on the same container (#799)."""
+    if len(matches) < 2:
+        return
+    k0, v0 = matches[0]
+    for k_i, v_i in matches[1:]:
+        stats["checks"] += 1
+        if is_float:
+            tol = max(0.05, 0.005 * max(abs(float(v0)), abs(float(v_i))))
+            ok = abs(float(v_i) - float(v0)) <= tol
+        else:
+            ok = int(v_i) == int(v0)
+        if ok:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k_i}",
+                    message=f"Contradictory duplicate {label} aliases: {k0}={v0} vs {k_i}={v_i}",
+                    details={"first_key": k0, "first_value": v0, "other_key": k_i, "other_value": v_i},
+                )
+            )
+
+
+def _check_rate_aliases(
+    container: dict[str, Any],
+    rate_keys: tuple[str, ...],
+    wall_matches: list[tuple[str, float]],
+    token_sum: int,
+    loc: str,
+    metric_label: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify EVERY present rate alias against token_sum / wall_s; fail invalid/missing wall if rate asserted."""
+    rate_matches = _all_present_nums(container, rate_keys)
+    if not rate_matches:
+        return
+    _check_duplicate_aliases_consistent(rate_matches, loc, metric_label, stats, findings, is_float=True)
+
+    # Check whether wall denominator is missing or non-positive when a rate is asserted (#799).
+    valid_walls = [(wk, wv) for wk, wv in wall_matches if wv > 0.0]
+    if not valid_walls:
+        for rk, rv in rate_matches:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{rk}",
+                    message=(
+                        f"Asserted {metric_label} ({rk}={rv}) has missing or non-positive wall denominator "
+                        f"(observed walls={wall_matches})"
+                    ),
+                    details={"reported": rv, "walls": wall_matches},
+                )
+            )
+        return
+
+    wall_key, wall_s = valid_walls[0]
+    recomputed = token_sum / wall_s
+    for rk, reported in rate_matches:
+        tol = max(0.05, 0.005 * abs(reported))
+        stats["checks"] += 1
+        if abs(recomputed - reported) <= tol:
+            stats["passed"] += 1
+            verified.append({
+                "location": f"{loc}.{rk}",
+                "metric": metric_label,
+                "reported": reported,
+                "recomputed": round(recomputed, 4),
+            })
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{rk}",
+                    message=(
+                        f"{metric_label} mismatch: reported {reported:.4f} != "
+                        f"{token_sum}/{wall_key} ({wall_s:.4f}s) = {recomputed:.4f}"
+                    ),
+                    details={
+                        "reported": reported,
+                        "recomputed": round(recomputed, 6),
+                        "token_sum": token_sum,
+                        "wall_s": wall_s,
+                        "tolerance": round(tol, 6),
+                    },
+                )
+            )
+
+
+def _derive_summary_prefixes(top_container_key: str) -> list[str]:
+    """Derive matching top-level `$.summary` prefixes for a top-level raw container key (#799)."""
+    if top_container_key == "raw":
+        return [""]
+    prefixes: list[str] = []
+    # Strip common raw/hash/qualifier suffixes cleanly.
+    candidates = [top_container_key]
+    for suffix in ("_raw", "_unstaggered"):
+        if top_container_key.endswith(suffix):
+            candidates.append(top_container_key[: -len(suffix)])
+    # Also strip trailing `_<8-hex>` commit suffix (e.g. pre_fix_15ms_staggered_bf705ae6 -> pre_fix_15ms_staggered)
+    m_hex = re.match(r"^(.+)_[0-9a-f]{7,12}$", top_container_key)
+    if m_hex:
+        candidates.append(m_hex.group(1))
+    for c in candidates:
+        pref = c if c.endswith("_") else f"{c}_"
+        if pref not in prefixes:
+            prefixes.append(pref)
+    return prefixes
+
+
+def _extract_prefixed_summary_view(top_summary: dict[str, Any], prefixes: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build a normalized dict of matching summary keys plus map normalized_key -> original summary key."""
+    view: dict[str, Any] = {}
+    orig_key_map: dict[str, str] = {}
+    all_target_keys = (
+        _TOTAL_REQ_KEYS
+        + _CT_SUM_KEYS
+        + _PT_SUM_KEYS
+        + _WALL_S_KEYS
+        + _COMPLETION_RATE_KEYS
+        + _PROMPT_RATE_KEYS
+        + _PASS_COUNT_KEYS
+        + _HTTP_200_KEYS
+        + _ERROR_COUNT_KEYS
+        + ("pass",)
+    )
+    for pref in prefixes:
+        for base_k in all_target_keys:
+            full_k = f"{pref}{base_k}"
+            if full_k in top_summary and base_k not in view:
+                view[base_k] = top_summary[full_k]
+                orig_key_map[base_k] = full_k
+    return view, orig_key_map
 
 
 def _recompute_container_vs_records(
@@ -297,14 +506,17 @@ def _recompute_container_vs_records(
     loc: str,
     stats: dict[str, int],
     findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
     extra_summary: dict[str, Any] | None = None,
+    summary_key_map: dict[str, str] | None = None,
+    summary_loc: str = "$.summary",
 ) -> None:
-    """Recompute totals, pass/HTTP/error counts, and aggregate tok/s against summary fields."""
+    """Recompute totals, pass/HTTP/error counts, and ALL completion & prompt aggregate rate aliases."""
     if not records:
         return
-    # Avoid checking single-element or unrelated non-request arrays.
     has_req_signal = any(
         _extract_req_completion_tokens(r) is not None
+        or _extract_req_prompt_tokens(r) is not None
         or _extract_req_passed(r) is not None
         or _extract_req_http_status(r) is not None
         for r in records
@@ -313,13 +525,14 @@ def _recompute_container_vs_records(
         return
 
     n = len(records)
-    # 1. Total count check
-    total_match = _first_present_int(container, ("total_count", "total_reqs", "total_requests", "n_requests"))
-    if total_match is not None:
-        k, reported_total = total_match
+    # 1. Total count checks (all present aliases)
+    total_matches = _all_present_ints(container, _TOTAL_REQ_KEYS)
+    _check_duplicate_aliases_consistent(total_matches, loc, "total_reqs", stats, findings)
+    for k, reported_total in total_matches:
         stats["checks"] += 1
         if reported_total == n:
             stats["passed"] += 1
+            verified.append({"location": f"{loc}.{k}", "metric": "total_reqs", "reported": reported_total, "recomputed": n})
         else:
             findings.append(
                 AuditFinding(
@@ -331,19 +544,26 @@ def _recompute_container_vs_records(
                 )
             )
 
-    # 2. Completion token sum + aggregate tok/s check
-    cts = [_extract_req_completion_tokens(r) for r in records]
-    if all(v is not None for v in cts):
-        sum_ct = sum(int(v) for v in cts if v is not None)
-        ct_match = _first_present_int(
-            container,
-            ("total_completion_tokens", "sum_completion_tokens", "completion_tokens_total", "total_ct"),
+    # Wall denominators (check all aliases + consistency with burst_wall_ms when both present)
+    wall_matches = _all_present_nums(container, _WALL_S_KEYS)
+    _check_duplicate_aliases_consistent(wall_matches, loc, "wall_s", stats, findings, is_float=True)
+    if wall_matches and "burst_wall_ms" in container and _is_num(container["burst_wall_ms"]):
+        w_ms = float(container["burst_wall_ms"]) / 1000.0
+        _check_duplicate_aliases_consistent(
+            [wall_matches[0], ("burst_wall_ms/1000", w_ms)], loc, "wall_s", stats, findings, is_float=True
         )
-        if ct_match is not None:
-            k, reported_ct = ct_match
+
+    # 2. Completion token sum + ALL completion rate aliases
+    cts = [_extract_req_completion_tokens(r) for r in records]
+    sum_ct: int | None = sum(int(v) for v in cts if v is not None) if all(v is not None for v in cts) else None
+    if sum_ct is not None:
+        ct_matches = _all_present_ints(container, _CT_SUM_KEYS)
+        _check_duplicate_aliases_consistent(ct_matches, loc, "total_completion_tokens", stats, findings)
+        for k, reported_ct in ct_matches:
             stats["checks"] += 1
             if reported_ct == sum_ct:
                 stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "total_completion_tokens", "reported": reported_ct, "recomputed": sum_ct})
             else:
                 findings.append(
                     AuditFinding(
@@ -354,61 +574,62 @@ def _recompute_container_vs_records(
                         details={"reported": reported_ct, "recomputed": sum_ct},
                     )
                 )
+        _check_rate_aliases(
+            container,
+            _COMPLETION_RATE_KEYS,
+            wall_matches,
+            sum_ct,
+            loc,
+            "aggregate_completion_tok_s",
+            stats,
+            findings,
+            verified,
+        )
 
-        # Aggregate tok/s = sum(ct) / burst_wall_s
-        wall_match = _first_present_num(
-            container,
-            ("burst_wall_s", "wall_s", "elapsed_s", "total_wall_s"),
-        )
-        toks_match = _first_present_num(
-            container,
-            (
-                "aggregate_tok_s",
-                "aggregate_completion_tok_s",
-                "agg_tok_s",
-                "goodput_tok_s",
-                "completion_goodput_tok_s",
-            ),
-        )
-        if wall_match is not None and toks_match is not None:
-            wall_key, wall_s = wall_match
-            toks_key, reported_tok_s = toks_match
-            if wall_s > 0:
-                recomputed = sum_ct / wall_s
-                tol = max(0.05, 0.005 * abs(reported_tok_s))
-                stats["checks"] += 1
-                if abs(recomputed - reported_tok_s) <= tol:
-                    stats["passed"] += 1
-                else:
-                    findings.append(
-                        AuditFinding(
-                            check="arithmetic",
-                            severity="error",
-                            location=f"{loc}.{toks_key}",
-                            message=(
-                                f"Aggregate tok/s mismatch: reported {reported_tok_s:.4f} != "
-                                f"sum(ct)/{wall_key} ({sum_ct}/{wall_s:.4f} = {recomputed:.4f})"
-                            ),
-                            details={
-                                "reported": reported_tok_s,
-                                "recomputed": round(recomputed, 6),
-                                "sum_ct": sum_ct,
-                                "wall_s": wall_s,
-                                "tolerance": round(tol, 6),
-                            },
-                        )
+    # 2b. Prompt token sum + ALL prompt end-to-end input goodput rate aliases (NOT isolated prefill!)
+    pts = [_extract_req_prompt_tokens(r) for r in records]
+    sum_pt: int | None = sum(int(v) for v in pts if v is not None) if all(v is not None for v in pts) else None
+    if sum_pt is not None:
+        pt_matches = _all_present_ints(container, _PT_SUM_KEYS)
+        _check_duplicate_aliases_consistent(pt_matches, loc, "total_prompt_tokens", stats, findings)
+        for k, reported_pt in pt_matches:
+            stats["checks"] += 1
+            if reported_pt == sum_pt:
+                stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "total_prompt_tokens", "reported": reported_pt, "recomputed": sum_pt})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"Prompt token sum mismatch: reported {reported_pt} != sum(pt) {sum_pt}",
+                        details={"reported": reported_pt, "recomputed": sum_pt},
                     )
+                )
+        _check_rate_aliases(
+            container,
+            _PROMPT_RATE_KEYS,
+            wall_matches,
+            sum_pt,
+            loc,
+            "e2e_input_goodput_tok_s",
+            stats,
+            findings,
+            verified,
+        )
 
-    # 3. Pass count check
+    # 3. Pass count checks (all present aliases)
     passes = [_extract_req_passed(r) for r in records]
-    if all(v is not None for v in passes):
-        recomputed_pass = sum(1 for v in passes if v is True)
-        pass_match = _first_present_int(container, ("pass_count", "passed_count", "ok_count", "graded_pass_count"))
-        if pass_match is not None:
-            k, reported_pass = pass_match
+    recomputed_pass: int | None = sum(1 for v in passes if v is True) if all(v is not None for v in passes) else None
+    if recomputed_pass is not None:
+        pass_matches = _all_present_ints(container, _PASS_COUNT_KEYS)
+        _check_duplicate_aliases_consistent(pass_matches, loc, "pass_count", stats, findings)
+        for k, reported_pass in pass_matches:
             stats["checks"] += 1
             if reported_pass == recomputed_pass:
                 stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "pass_count", "reported": reported_pass, "recomputed": recomputed_pass})
             else:
                 findings.append(
                     AuditFinding(
@@ -420,16 +641,17 @@ def _recompute_container_vs_records(
                     )
                 )
 
-    # 4. HTTP 200 count check
+    # 4. HTTP 200 count checks
     statuses = [_extract_req_http_status(r) for r in records]
-    if all(v is not None for v in statuses):
-        recomputed_200 = sum(1 for v in statuses if v == 200)
-        http_match = _first_present_int(container, ("http_200_count", "http_ok_count"))
-        if http_match is not None:
-            k, reported_200 = http_match
+    recomputed_200: int | None = sum(1 for v in statuses if v == 200) if all(v is not None for v in statuses) else None
+    if recomputed_200 is not None:
+        http_matches = _all_present_ints(container, _HTTP_200_KEYS)
+        _check_duplicate_aliases_consistent(http_matches, loc, "http_200_count", stats, findings)
+        for k, reported_200 in http_matches:
             stats["checks"] += 1
             if reported_200 == recomputed_200:
                 stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "http_200_count", "reported": reported_200, "recomputed": recomputed_200})
             else:
                 findings.append(
                     AuditFinding(
@@ -441,13 +663,13 @@ def _recompute_container_vs_records(
                     )
                 )
 
-    # 5. Error count check
+    # 5. Error count checks
     errs = [_extract_req_has_error(r) for r in records]
-    if all(v is not None for v in errs):
-        recomputed_err = sum(1 for v in errs if v is True)
-        err_match = _first_present_int(container, ("error_count", "failed_count", "client_errors"))
-        if err_match is not None:
-            k, reported_err = err_match
+    recomputed_err: int | None = sum(1 for v in errs if v is True) if all(v is not None for v in errs) else None
+    if recomputed_err is not None:
+        err_matches = _all_present_ints(container, _ERROR_COUNT_KEYS)
+        _check_duplicate_aliases_consistent(err_matches, loc, "error_count", stats, findings)
+        for k, reported_err in err_matches:
             stats["checks"] += 1
             if reported_err == recomputed_err:
                 stats["passed"] += 1
@@ -462,95 +684,163 @@ def _recompute_container_vs_records(
                     )
                 )
 
-    # 6. Cross-check paired summary block (top-level `summary` or sibling `burst_summary`/`summary`)
-    if isinstance(extra_summary, dict):
-        if all(v is not None for v in cts):
-            sum_ct = sum(int(v) for v in cts if v is not None)
-            ct_m = _first_present_int(
-                extra_summary,
-                ("total_completion_tokens", "sum_completion_tokens", "completion_tokens_total", "total_ct"),
-            )
-            if ct_m is not None:
+    # 6. Cross-check paired summary block (top-level prefixed/unprefixed `$.summary` OR sibling `burst_summary`)
+    if isinstance(extra_summary, dict) and extra_summary:
+        kmap = summary_key_map or {}
+
+        def _s_loc(norm_k: str) -> str:
+            return f"{summary_loc}.{kmap.get(norm_k, norm_k)}"
+
+        sum_wall_matches = _all_present_nums(extra_summary, _WALL_S_KEYS)
+        _check_duplicate_aliases_consistent(sum_wall_matches, summary_loc, "summary_wall_s", stats, findings, is_float=True)
+        # If BOTH summary wall and container wall exist, they MUST agree!
+        if sum_wall_matches and wall_matches:
+            swk, swv = sum_wall_matches[0]
+            cwk, cwv = wall_matches[0]
+            stats["checks"] += 1
+            if abs(swv - cwv) <= max(0.01, 0.002 * max(abs(swv), abs(cwv))):
+                stats["passed"] += 1
+                verified.append({"location": _s_loc(swk), "metric": "summary_wall_s", "reported": swv, "recomputed": cwv})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(swk),
+                        message=f"Summary wall_s contradicts {loc}.{cwk}: summary={swv} vs raw={cwv}",
+                        details={"summary": swv, "raw": cwv},
+                    )
+                )
+
+        eff_walls = sum_wall_matches if sum_wall_matches else wall_matches
+
+        if sum_ct is not None:
+            for k, rep_ct in _all_present_ints(extra_summary, _CT_SUM_KEYS):
                 stats["checks"] += 1
-                if ct_m[1] == sum_ct:
+                if rep_ct == sum_ct:
                     stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_completion_tokens", "reported": rep_ct, "recomputed": sum_ct})
                 else:
                     findings.append(
                         AuditFinding(
                             check="arithmetic",
                             severity="error",
-                            location=f"{loc}.summary.{ct_m[0]}",
-                            message=f"Summary completion token sum mismatch: reported {ct_m[1]} != sum(ct) {sum_ct}",
-                            details={"reported": ct_m[1], "recomputed": sum_ct},
+                            location=_s_loc(k),
+                            message=f"Summary completion token sum mismatch: reported {rep_ct} != sum(ct) {sum_ct}",
+                            details={"reported": rep_ct, "recomputed": sum_ct},
                         )
                     )
-            wall_match = _first_present_num(
-                extra_summary, ("burst_wall_s", "wall_s", "elapsed_s", "post_fix_barrier48_wall_s")
-            ) or _first_present_num(container, ("burst_wall_s", "wall_s", "elapsed_s"))
-            toks_match = _first_present_num(
-                extra_summary,
-                ("aggregate_tok_s", "aggregate_usage_tok_s", "goodput_tok_s", "completion_tok_s", "agg_tok_s"),
-            )
-            if wall_match is not None and toks_match is not None and wall_match[1] > 0:
-                recomputed = sum_ct / wall_match[1]
-                reported = toks_match[1]
-                tol = max(0.05, 0.005 * abs(reported))
+            sum_ct_rates = _all_present_nums(extra_summary, _COMPLETION_RATE_KEYS)
+            if sum_ct_rates:
+                # Re-map keys so findings/verified cite exact summary field names!
+                remapped = {kmap.get(k, k): v for k, v in sum_ct_rates}
+                _check_rate_aliases(
+                    remapped,
+                    tuple(remapped.keys()),
+                    eff_walls,
+                    sum_ct,
+                    summary_loc,
+                    "summary_aggregate_completion_tok_s",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        if sum_pt is not None:
+            for k, rep_pt in _all_present_ints(extra_summary, _PT_SUM_KEYS):
                 stats["checks"] += 1
-                if abs(recomputed - reported) <= tol:
+                if rep_pt == sum_pt:
                     stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_prompt_tokens", "reported": rep_pt, "recomputed": sum_pt})
                 else:
                     findings.append(
                         AuditFinding(
                             check="arithmetic",
                             severity="error",
-                            location=f"{loc}.summary.{toks_match[0]}",
-                            message=(
-                                f"Summary tok/s mismatch: reported {reported:.4f} != "
-                                f"sum(ct)/wall ({sum_ct}/{wall_match[1]:.4f} = {recomputed:.4f})"
-                            ),
-                            details={"reported": reported, "recomputed": round(recomputed, 6)},
+                            location=_s_loc(k),
+                            message=f"Summary prompt token sum mismatch: reported {rep_pt} != sum(pt) {sum_pt}",
+                            details={"reported": rep_pt, "recomputed": sum_pt},
                         )
                     )
-        if all(v is not None for v in passes):
-            recomputed_pass = sum(1 for v in passes if v is True)
-            pass_m = _first_present_int(extra_summary, ("pass_count", "passed_count", "ok_count", "graded_pass_count"))
-            if pass_m is not None:
+            sum_pt_rates = _all_present_nums(extra_summary, _PROMPT_RATE_KEYS)
+            if sum_pt_rates:
+                remapped_p = {kmap.get(k, k): v for k, v in sum_pt_rates}
+                _check_rate_aliases(
+                    remapped_p,
+                    tuple(remapped_p.keys()),
+                    eff_walls,
+                    sum_pt,
+                    summary_loc,
+                    "summary_e2e_input_goodput_tok_s",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        if recomputed_pass is not None:
+            for k, rep_pass in _all_present_ints(extra_summary, _PASS_COUNT_KEYS):
                 stats["checks"] += 1
-                if pass_m[1] == recomputed_pass:
+                if rep_pass == recomputed_pass:
                     stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_pass_count", "reported": rep_pass, "recomputed": recomputed_pass})
                 else:
                     findings.append(
                         AuditFinding(
                             check="arithmetic",
                             severity="error",
-                            location=f"{loc}.summary.{pass_m[0]}",
-                            message=f"Summary pass count mismatch: reported {pass_m[1]} != recomputed {recomputed_pass}",
-                            details={"reported": pass_m[1], "recomputed": recomputed_pass},
+                            location=_s_loc(k),
+                            message=f"Summary pass count mismatch: reported {rep_pass} != recomputed {recomputed_pass}",
+                            details={"reported": rep_pass, "recomputed": recomputed_pass},
                         )
                     )
-        if all(v is not None for v in statuses):
-            recomputed_200 = sum(1 for v in statuses if v == 200)
-            http_m = _first_present_int(extra_summary, ("http_200_count", "http_ok_count"))
-            if http_m is not None:
+            # Check string `"K/N"` summary pass ratio (e.g. `part2_dp6_pass = "6/6"`, `post_fix_barrier48_pass = "48/48"`)
+            if isinstance(extra_summary.get("pass"), str):
+                m_ratio = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", extra_summary["pass"])
+                if m_ratio:
+                    rep_p, rep_n = int(m_ratio.group(1)), int(m_ratio.group(2))
+                    stats["checks"] += 1
+                    if rep_p == recomputed_pass and rep_n == n:
+                        stats["passed"] += 1
+                        verified.append({
+                            "location": _s_loc("pass"),
+                            "metric": "summary_pass_ratio",
+                            "reported": extra_summary["pass"],
+                            "recomputed": f"{recomputed_pass}/{n}",
+                        })
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=_s_loc("pass"),
+                                message=f"Summary pass ratio mismatch: reported {extra_summary['pass']!r} != {recomputed_pass}/{n}",
+                                details={"reported": extra_summary["pass"], "recomputed": f"{recomputed_pass}/{n}"},
+                            )
+                        )
+
+        if recomputed_200 is not None:
+            for k, rep_200 in _all_present_ints(extra_summary, _HTTP_200_KEYS):
                 stats["checks"] += 1
-                if http_m[1] == recomputed_200:
+                if rep_200 == recomputed_200:
                     stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_http_200_count", "reported": rep_200, "recomputed": recomputed_200})
                 else:
                     findings.append(
                         AuditFinding(
                             check="arithmetic",
                             severity="error",
-                            location=f"{loc}.summary.{http_m[0]}",
-                            message=f"Summary HTTP 200 count mismatch: reported {http_m[1]} != recomputed {recomputed_200}",
-                            details={"reported": http_m[1], "recomputed": recomputed_200},
+                            location=_s_loc(k),
+                            message=f"Summary HTTP 200 count mismatch: reported {rep_200} != recomputed {recomputed_200}",
+                            details={"reported": rep_200, "recomputed": recomputed_200},
                         )
                     )
 
 
-def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding]]:
-    """Walk JSON and independently recompute per-request aggregates and counts."""
+def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
+    """Walk JSON and independently recompute per-request aggregates, counts, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
     findings: list[AuditFinding] = []
+    verified: list[dict[str, Any]] = []
 
     top_summary = data.get("summary") if isinstance(data, dict) and isinstance(data.get("summary"), dict) else None
 
@@ -575,8 +865,33 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding]]:
             ):
                 val = node.get(list_key)
                 if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
-                    extra = sibling_summary if sibling_summary is not None else (top_summary if loc in ("$", "$.raw") else None)
-                    _recompute_container_vs_records(node, val, loc, stats, findings, extra_summary=extra)
+                    extra: dict[str, Any] | None = None
+                    s_map: dict[str, str] | None = None
+                    s_loc = f"{loc}.burst_summary" if isinstance(node.get("burst_summary"), dict) else f"{loc}.summary"
+                    if sibling_summary is not None:
+                        extra = sibling_summary
+                    elif top_summary is not None and loc == "$":
+                        extra = top_summary
+                        s_loc = "$.summary"
+                    elif top_summary is not None and loc.startswith("$.") and loc.count(".") == 1:
+                        top_key = loc[2:]
+                        prefixes = _derive_summary_prefixes(top_key)
+                        view, orig_map = _extract_prefixed_summary_view(top_summary, prefixes)
+                        if view:
+                            extra = view
+                            s_map = orig_map
+                            s_loc = "$.summary"
+                    _recompute_container_vs_records(
+                        node,
+                        val,
+                        loc,
+                        stats,
+                        findings,
+                        verified,
+                        extra_summary=extra,
+                        summary_key_map=s_map,
+                        summary_loc=s_loc,
+                    )
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -584,7 +899,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding]]:
                 _walk(item, f"{loc}[{i}]")
 
     _walk(data, "$")
-    return stats["checks"], stats["passed"], findings
+    return stats["checks"], stats["passed"], findings, verified
 
 
 def _is_vision_receipt(rel_path: str, data: Any) -> bool:
@@ -865,7 +1180,7 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
         return res
 
     path_leaks = scan_path_leaks(data)
-    arith_checks, arith_passed, arith_findings = check_arithmetic(data)
+    arith_checks, arith_passed, arith_findings, verified_metrics = check_arithmetic(data)
     vision_checked, vision_checks, vision_findings = check_vision_cohorts(rel, data)
 
     return FileAuditResult(
@@ -876,6 +1191,7 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
         arithmetic_checks=arith_checks,
         arithmetic_passed=arith_passed,
         arithmetic_findings=arith_findings,
+        verified_metrics=verified_metrics,
         vision_checked=vision_checked,
         vision_checks=vision_checks,
         vision_findings=vision_findings,
@@ -963,6 +1279,8 @@ def run_audit(
     total_path_leaks = sum(len(r.path_leaks) for r in file_results)
     total_arith_checks = sum(r.arithmetic_checks for r in file_results)
     total_arith_passed = sum(r.arithmetic_passed for r in file_results)
+    arith_verified_files = [r for r in file_results if r.arithmetic_status == "PASS"]
+    arith_unverified_files = [r for r in file_results if r.arithmetic_status == "UNVERIFIED_SCHEMA"]
     arith_fail_files = [r for r in file_results if r.arithmetic_findings]
     total_arith_discrepancies = sum(len(r.arithmetic_findings) for r in file_results)
     vision_files = [r for r in file_results if r.vision_checked]
@@ -979,6 +1297,8 @@ def run_audit(
                 "files": 0,
                 "passed": 0,
                 "path_leak_files": 0,
+                "arith_verified_files": 0,
+                "arith_unverified_files": 0,
                 "arith_checks": 0,
                 "arith_discrepancies": 0,
                 "vision_files": 0,
@@ -991,6 +1311,10 @@ def run_audit(
             cat["passed"] += 1
         if r.path_leaks:
             cat["path_leak_files"] += 1
+        if r.arithmetic_status == "PASS":
+            cat["arith_verified_files"] += 1
+        elif r.arithmetic_status == "UNVERIFIED_SCHEMA":
+            cat["arith_unverified_files"] += 1
         cat["arith_checks"] += r.arithmetic_checks
         cat["arith_discrepancies"] += len(r.arithmetic_findings)
         if r.vision_checked:
@@ -1009,6 +1333,8 @@ def run_audit(
             "strict_json_fail": strict_json_fail,
             "path_leak_file_count": len(path_leak_files),
             "path_leak_total_hits": total_path_leaks,
+            "arithmetic_verified_files": len(arith_verified_files),
+            "arithmetic_unverified_files": len(arith_unverified_files),
             "arithmetic_checks": total_arith_checks,
             "arithmetic_passed": total_arith_passed,
             "arithmetic_discrepancy_files": len(arith_fail_files),
@@ -1028,11 +1354,22 @@ def run_audit(
 def render_summary_markdown(report: dict[str, Any]) -> str:
     """Render a paste-ready Wave 8 `arcane-v2.11-universal` release-notes staging report."""
     s = report["summary"]
+    arith_gate_status = (
+        "FAIL"
+        if s["arithmetic_discrepancies"] > 0
+        else ("PASS" if s["arithmetic_checks"] > 0 else "UNVERIFIED")
+    )
+    vision_gate_status = (
+        "FAIL"
+        if s["vision_violations"] > 0
+        else ("PASS" if s["vision_checks"] > 0 else "UNVERIFIED")
+    )
     lines: list[str] = [
         "# Arcane v2.11 Receipt Cross-Validation Staging Report",
         "",
         f"- **Discovery source:** `{report['discovery_source']}`",
         f"- **Receipts audited:** `{s['total_files']}` (`{s['files_clean']}` clean, `{s['files_with_errors']}` with findings)",
+        f"- **Arithmetic coverage:** `{s['arithmetic_verified_files']}` files verified (`{s['arithmetic_checks']}` checks), `{s['arithmetic_unverified_files']}` unverified schema (no per-request array)",
         f"- **Overall audit status:** `{'PASS (all clean)' if s['all_clean'] else 'FINDINGS DETECTED'}`",
         "",
         "## Automated Auditor Gate Summary",
@@ -1041,19 +1378,37 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---|",
         f"| (a) Strict JSON (no NaN/Infinity) | {s['total_files']} files | {s['strict_json_pass']} | {s['strict_json_fail']} | {'PASS' if s['strict_json_fail'] == 0 else 'FAIL'} |",
         f"| (b) Zero local path leaks (`/home/`, `/mnt/`, `C:\\Users\\`, ...) | {s['total_files']} files | {s['total_files'] - s['path_leak_file_count']} | {s['path_leak_total_hits']} hits in {s['path_leak_file_count']} files | {'PASS' if s['path_leak_total_hits'] == 0 else 'FAIL'} |",
-        f"| (c) Per-request arithmetic recomputation (`sum(ct)/wall`, counts) | {s['arithmetic_checks']} checks | {s['arithmetic_passed']} | {s['arithmetic_discrepancies']} | {'PASS' if s['arithmetic_discrepancies'] == 0 else 'FAIL'} |",
-        f"| (d) `#790`/`#795` Vision FPS separation & cohort non-mixing | {s['vision_checks']} checks ({s['vision_files_checked']} files) | {s['vision_checks'] - s['vision_violations']} | {s['vision_violations']} | {'PASS' if s['vision_violations'] == 0 else 'FAIL'} |",
+        f"| (c) Per-request arithmetic recomputation (`sum(ct)/wall`, `sum(pt)/wall` e2e input goodput, counts, summary copies) | {s['arithmetic_checks']} checks ({s['arithmetic_verified_files']} verified / {s['arithmetic_unverified_files']} unverified files) | {s['arithmetic_passed']} | {s['arithmetic_discrepancies']} | {arith_gate_status} |",
+        f"| (d) `#790`/`#795` Vision FPS separation & cohort non-mixing | {s['vision_checks']} checks ({s['vision_files_checked']} files) | {s['vision_checks'] - s['vision_violations']} | {s['vision_violations']} | {vision_gate_status} |",
         "",
         "## Coverage by Wave 8 Release Category",
         "",
-        "| Category | Receipts | Clean | Path-Leak Files | Arith Checks | Arith Discrep. | Vision Files | Vision Viol. |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Category | Receipts | Clean | Path-Leak Files | Arith Verified / Unverified | Arith Checks | Arith Discrep. | Vision Files | Vision Viol. |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for cat_name, c in report["categories"].items():
         lines.append(
             f"| {cat_name} | {c['files']} | {c['passed']} | {c['path_leak_files']} | "
+            f"{c['arith_verified_files']} / {c['arith_unverified_files']} | "
             f"{c['arith_checks']} | {c['arith_discrepancies']} | {c['vision_files']} | {c['vision_violations']} |"
         )
+
+    # Verified release-facing headline rates & pass counts (from $.summary)
+    headline_rows: list[tuple[str, str, str, Any, Any]] = []
+    for f in report["files"]:
+        for vm in f.get("verified_metrics") or []:
+            if str(vm.get("location", "")).startswith("$.summary."):
+                headline_rows.append((f["rel_path"], vm["location"], vm["metric"], vm["reported"], vm["recomputed"]))
+    if headline_rows:
+        lines.extend([
+            "",
+            "## Verified Release-Facing Headlines (`$.summary` Cross-Checked Against Raw Requests)",
+            "",
+            "| Receipt | Summary Field | Metric | Reported | Recomputed |",
+            "|---|---|---|---:|---:|",
+        ])
+        for rel_p, loc_s, met_s, rep_v, rec_v in headline_rows:
+            lines.append(f"| `{rel_p}` | `{loc_s}` | `{met_s}` | `{rep_v}` | `{rec_v}` |")
 
     flagged = [f for f in report["files"] if f["error_count"] > 0]
     lines.append("")

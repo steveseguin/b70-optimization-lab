@@ -97,10 +97,11 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 ],
             },
         }
-        checks, passed, findings = audit.check_arithmetic(good_doc)
+        checks, passed, findings, verified = audit.check_arithmetic(good_doc)
         self.assertGreaterEqual(checks, 10)
         self.assertEqual(checks, passed)
         self.assertEqual(findings, [])
+        self.assertGreater(len(verified), 0)
 
         # Tamper headline aggregate_tok_s, pass_count, and total_completion_tokens
         bad_doc = json.loads(json.dumps(good_doc))
@@ -108,9 +109,94 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         bad_doc["pass_count"] = 3  # true = 2
         bad_doc["nested"]["burst_summary"]["total_completion_tokens"] = 999  # true = 200
         bad_doc["error_count"] = 0  # true = 1
-        checks2, passed2, findings2 = audit.check_arithmetic(bad_doc)
+        checks2, passed2, findings2, _ = audit.check_arithmetic(bad_doc)
         self.assertEqual(len(findings2), 4)
         self.assertEqual(checks2 - passed2, 4)
+
+    def test_799_muse_actual_shape_agg_rates_headline_duplicates_and_bad_walls(self) -> None:
+        """Seal #799: Muse DP6 agg_completion/prompt rates, nested $.summary copies, dual aliases, bad walls, unverified."""
+        base_muse = {
+            "summary": {
+                "part2_dp6_pass": "6/6",
+                "part2_dp6_total_prompt_tokens": 216295,
+                "part2_dp6_total_completion_tokens": 2272,
+                "part2_dp6_wall_s": 34.527,
+                "part2_dp6_agg_prompt_tok_s": 6264.5,
+                "part2_dp6_agg_completion_tok_s": 65.8,
+            },
+            "pre_fix_null_repro": {
+                "burst_wall_s": None,
+                "goodput_tok_s": None,
+                "requests": [],
+            },
+            "part2_dp6_raw": {
+                "burst_wall_s": 34.527,
+                "http_200_count": 6,
+                "pass_count": 6,
+                "total_reqs": 6,
+                "total_prompt_tokens": 216295,
+                "total_completion_tokens": 2272,
+                "agg_prompt_tok_s": 6264.5,
+                "agg_completion_tok_s": 65.8,
+                "requests": [
+                    {"prompt_tokens": 36049, "completion_tokens": 379, "passed": True, "http_status": 200},
+                    {"prompt_tokens": 36049, "completion_tokens": 379, "passed": True, "http_status": 200},
+                    {"prompt_tokens": 36049, "completion_tokens": 379, "passed": True, "http_status": 200},
+                    {"prompt_tokens": 36049, "completion_tokens": 379, "passed": True, "http_status": 200},
+                    {"prompt_tokens": 36049, "completion_tokens": 378, "passed": True, "http_status": 200},
+                    {"prompt_tokens": 36050, "completion_tokens": 378, "passed": True, "http_status": 200},
+                ],
+            },
+        }
+        checks, passed, findings, verified = audit.check_arithmetic(base_muse)
+        self.assertEqual(findings, [])
+        self.assertEqual(checks, passed)
+        v_locs = {v["location"] for v in verified}
+        for must_have in (
+            "$.part2_dp6_raw.agg_completion_tok_s",
+            "$.part2_dp6_raw.agg_prompt_tok_s",
+            "$.summary.part2_dp6_agg_completion_tok_s",
+            "$.summary.part2_dp6_agg_prompt_tok_s",
+            "$.summary.part2_dp6_wall_s",
+            "$.summary.part2_dp6_pass",
+        ):
+            self.assertIn(must_have, v_locs)
+
+        # Negative cases — every single #799 mutation MUST fail closed!
+        mutations = {
+            "wrong_raw_completion_rate": lambda d: d["part2_dp6_raw"].__setitem__("agg_completion_tok_s", 9999.0),
+            "wrong_raw_prompt_rate": lambda d: d["part2_dp6_raw"].__setitem__("agg_prompt_tok_s", 9999.0),
+            "wrong_summary_completion_rate": lambda d: d["summary"].__setitem__("part2_dp6_agg_completion_tok_s", 9999.0),
+            "wrong_summary_prompt_rate": lambda d: d["summary"].__setitem__("part2_dp6_agg_prompt_tok_s", 9999.0),
+            "wrong_summary_wall": lambda d: d["summary"].__setitem__("part2_dp6_wall_s", 10.0),
+            "wrong_summary_pass_ratio": lambda d: d["summary"].__setitem__("part2_dp6_pass", "5/6"),
+            "contradictory_dual_alias": lambda d: d["part2_dp6_raw"].__setitem__("goodput_tok_s", 999.0),
+            "zero_wall_with_asserted_rate": lambda d: (
+                d["part2_dp6_raw"].__setitem__("burst_wall_s", 0.0),
+                d["summary"].__setitem__("part2_dp6_wall_s", 0.0),
+            ),
+            "missing_wall_with_asserted_rate": lambda d: (
+                d["part2_dp6_raw"].pop("burst_wall_s"),
+                d["summary"].pop("part2_dp6_wall_s"),
+            ),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(mutation=label):
+                doc = json.loads(json.dumps(base_muse))
+                mutate(doc)
+                _, _, f_mut, _ = audit.check_arithmetic(doc)
+                self.assertGreater(len(f_mut), 0, f"Mutation {label} must fail closed")
+
+        # Unknown schema with 0 per-request checks must report UNVERIFIED_SCHEMA (never PASS on 0 checks!)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "unknown_schema.json"
+            p.write_text(json.dumps({"host": "ai5090", "headline_tok_s": 123.4}), encoding="utf-8")
+            rep = audit.run_audit([(p, "results/unknown_schema.json")], "unit")
+            self.assertEqual(rep["files"][0]["arithmetic_status"], "UNVERIFIED_SCHEMA")
+            self.assertEqual(rep["summary"]["arithmetic_verified_files"], 0)
+            self.assertEqual(rep["summary"]["arithmetic_unverified_files"], 1)
+            md = audit.render_summary_markdown(rep)
+            self.assertIn("| UNVERIFIED |", md)
 
     def test_vision_790_795_cohort_separation_and_fps_ordering(self) -> None:
         good_vision = {
@@ -274,9 +360,36 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertEqual(s["vision_violations"], 0)
         self.assertGreater(s["arithmetic_checks"], 0)
         self.assertGreater(s["vision_checks"], 0)
+
+        # Verify actual flagship release-facing headlines are explicitly recomputed (#799)
+        by_path = {f["rel_path"]: f for f in report["files"]}
+        if "results/muse-longctx-128k-lossless-dp-turind8.json" in by_path:
+            muse_f = by_path["results/muse-longctx-128k-lossless-dp-turind8.json"]
+            self.assertEqual(muse_f["arithmetic_status"], "PASS")
+            mlocs = {v["location"] for v in muse_f["verified_metrics"]}
+            for req_loc in (
+                "$.part2_dp6_raw.agg_completion_tok_s",
+                "$.part2_dp6_raw.agg_prompt_tok_s",
+                "$.summary.part2_dp6_agg_completion_tok_s",
+                "$.summary.part2_dp6_agg_prompt_tok_s",
+                "$.summary.part2_dp6_pass",
+            ):
+                self.assertIn(req_loc, mlocs)
+        for flagship, summary_key in (
+            ("results/muse-dp-48burst-unstaggered-turind8.json", "$.summary.post_fix_barrier48_goodput_tok_s"),
+            ("results/deepseek41-64burst-managed-cli-turind8.json", "$.summary.goodput_tok_s"),
+            ("results/deepseek41-ep4-longctx-16burst-turind8.json", "$.summary.part2_16burst_goodput_tok_s"),
+        ):
+            if flagship in by_path:
+                fdoc = by_path[flagship]
+                self.assertEqual(fdoc["arithmetic_status"], "PASS")
+                flocs = {v["location"] for v in fdoc["verified_metrics"]}
+                self.assertIn(summary_key, flocs)
+
         md = audit.render_summary_markdown(report)
         self.assertIn("## Automated Auditor Gate Summary", md)
         self.assertIn("## Coverage by Wave 8 Release Category", md)
+        self.assertIn("## Verified Release-Facing Headlines", md)
         # Ensure strict JSON serialization (allow_nan=False) always succeeds on real report
         serialized = json.dumps(report, allow_nan=False)
         self.assertIn("arcane-v211-receipt-audit/v1", serialized)
