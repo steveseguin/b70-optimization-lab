@@ -27,6 +27,7 @@
 //   - Wave-75M3B, one card, chunks of M >= 32 rows, raw Q4_K / Q6_K projections (qwen35_dense_prefill_fast.hpp):
 //     B70_QWEN35_DENSE_PF_TEAM (default 1): SLM-staged teams, up to four matrices per launch. Lossless keeps its bits.
 //     B70_QWEN35_DENSE_PF_1PLANE (default 1): Balanced/Speed teams read x as one BF16 plane (lossy; Lossless never does).
+//   - Wave-75M3C: B70_QWEN35_DENSE_PF_Q6KP (default 1): the teams also take planar Q6_K_P projections. Lossless keeps its bits.
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -47,7 +48,7 @@
 #include "xe2_vmm_kv.hpp"
 #endif
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
-#include "qwen35_dense_prefill_fast.hpp"   // Wave-75M3B: raw Q4_K / Q6_K prefill teams
+#include "qwen35_dense_prefill_fast.hpp"   // Wave-75M3B/C: Q4_K / Q6_K / Q6_K_P prefill teams
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 #include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits
 
@@ -417,6 +418,7 @@ public:
     // Wave-75M3B (see the file header).
     const bool dense_pf_team_enabled = env_flag("B70_QWEN35_DENSE_PF_TEAM", true);
     const bool dense_pf_1plane_enabled = env_flag("B70_QWEN35_DENSE_PF_1PLANE", true);
+    const bool dense_pf_q6kp_enabled = env_flag("B70_QWEN35_DENSE_PF_Q6KP", true);   // Wave-75M3C
     int prefill_chunk_ = MAX_PREFILL_CHUNK;   // rows per forward_chunk; set once before the scratch, lowered by a drafter
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
@@ -636,10 +638,11 @@ public:
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y, reuse_p);
     }
 
-    // ---- Wave-75M3B: raw Q4_K / Q6_K prefill teams.
+    // ---- Wave-75M3B: raw Q4_K / Q6_K prefill teams. Wave-75M3C: planar Q6_K_P too.
     bool dense_pf_1plane_active() const noexcept {
         return dense_pf_team_enabled && dense_pf_1plane_enabled && quality_mode != QualityMode::Lossless;
     }
+    bool dense_pf_q6kp_active() const noexcept { return dense_pf_team_enabled && dense_pf_q6kp_enabled; }
     bool dense_pf_team_active(int M) const noexcept {
         return dense_pf_team_enabled && tp == 1 && !prism_active && !verify_mode_on() && M >= 32;
     }
@@ -667,7 +670,7 @@ public:
         float* y;
         int n;
     };
-    // One team launch for these projections of x, all of one raw type. False: nothing was submitted, and the caller takes the
+    // One team launch for these projections of x, all of one type. False: nothing was submitted, and the caller takes the
     // launches it had before. need_sx: a later Q4_K launch under the same split follows a Q6_K one.
     bool launch_dense_pf_team(sycl::queue& q, DensePfSplit& split, std::initializer_list<DensePfOut> outs, const float* x,
                               int K, int M, bool add_to_y = false, bool need_sx = false) const {
@@ -676,7 +679,7 @@ public:
         const GemvPlan gemv = kernel_plan::gemv_runtime_plan();
         if (!gemv.xmx_prefill || gemv.verify) return false;
         const int type = static_cast<int>(outs.begin()->w.type);
-        if (type != GGML_Q4_K && type != GGML_Q6_K) return false;
+        if (type != GGML_Q4_K && type != GGML_Q6_K && !(type == GGML_Q6_K_P && dense_pf_q6kp_active())) return false;
         pf::RawTeamArgs a;
         int i = 0;
         for (const DensePfOut& o : outs) {
@@ -2028,6 +2031,8 @@ public:
             std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
         // Mode-specific projections affect full-attention K/V as well as recurrent state.
         key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        // One-plane teams change the bits of a Q6_K_P projection; two-plane teams do not. Bit 2 is above every QualityMode.
+        if (dense_pf_1plane_active() && dense_pf_q6kp_active()) key.quality_mode |= 4;
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -2487,7 +2492,9 @@ public:
                     const DensePfOut alpha{lw.w_ssm_alpha, rk.d_alpha_raw, hv_local}, beta{lw.w_ssm_beta, rk.d_beta_raw, hv_local};
                     team = launch_dense_pf_team(q, split, {qkv, z, alpha, beta}, rk.d_norm, cfg.n_embd, M);
                     if (!team && launch_dense_pf_team(q, split, {z, alpha, beta}, rk.d_norm, cfg.n_embd, M)) {
-                        launch_prism_gemm(q, rk, lw.wqkv, rk.d_norm, qkv_rows, conv_dim_loc, cfg.n_embd, M);
+                        // qkv of another type (planar Q6_K_P): its own team on the split that is already there.
+                        if (!(lw.wqkv.type == GGML_Q6_K_P && launch_dense_pf_team(q, split, {qkv}, rk.d_norm, cfg.n_embd, M)))
+                            launch_prism_gemm(q, rk, lw.wqkv, rk.d_norm, qkv_rows, conv_dim_loc, cfg.n_embd, M);
                         team = true;
                     }
                     split.clear();   // launch_gemm() may have used the scratch

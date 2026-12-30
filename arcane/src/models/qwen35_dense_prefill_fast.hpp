@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT-0
 #pragma once
 // Wave-75M3B: raw-layout, SLM-staged dense prefill teams for Q4_K and Q6_K on Xe2 (Qwen 3.5 family, MiniCPM-o 5.5).
+// Wave-75M3C: the same team for the load-time planar Q6_K_P.
 //
 // One launch projects up to four matrices of one type that read the same x. The weights stay in their GGUF rows
-// (Q4_K: 144 B, Q6_K: 210 B per 256 columns). The threads of a work-group unpack each piece once into BF16 VNNI tiles in SLM
+// (Q4_K: 144 B, Q6_K: 210 B per 256 columns) or, for Q6_K_P, in the four planes of repack_kquant_dev_weight(): with nb = K / 256
+// and b_tot = N * nb blocks, ql at 0 (128 B per block), qh at b_tot * 128 (64 B), scales at b_tot * 192 (16 B), d at b_tot * 208
+// (2 B), each in the order row * nb + block. The threads of a work-group unpack each piece once into BF16 VNNI tiles in SLM
 // (three buffers and a split barrier, the team of muse_glimmer_exact_team.hpp), and all of them read the tiles from there.
 //
 // Arithmetic, two planes: bit for bit XmxExactGemmKernel<type, MT, NSG, false, false> of xe2_gemv.hpp, for each output:
@@ -11,13 +14,14 @@
 //                          tot = fma(d_sub, c, fma(-dm_sub, sx, tot))
 //   Q6_K, per 16 columns:  c = dpas(hi), dpas(lo), from zero;  tot = fma(d * scale, c, tot)
 //                          pieces in the order (half, is, l, nibble), columns half * 128 + (l + 2 * nibble) * 32 + is * 16
+//   Q6_K_P: as Q6_K. Only the loads differ.
 // One plane (lossy, never for Lossless): the same without the lo DPAS. sx still holds the FP32 sums of the unsplit x.
 //
 // P and sx have the layout of launch_xmx_split_x<2>: P[plane][Mpad][K] and sx[K / 32][Mpad]. One plane reads P[0] alone, which
 // launch_hi_plane_split() writes. launch_xmx_split_x<1> does NOT fit: it writes FP16, not BF16.
 //
 // This file does not depend on xe2_gemv.hpp and reads no environment variable: the caller passes a DensePrefillTeamPlan.
-// Kernels: four teams (type x planes), each grf_size<128>, sub_group_size<1>, at most 27 KiB SLM; and the SIMT split.
+// Kernels: six teams (three types x planes), each grf_size<128>, sub_group_size<1>, at most 27 KiB SLM; and the SIMT split.
 
 #if !defined(B70_SHARED_HOST_ONLY) || __has_include(<sycl/sycl.hpp>)
 #include <sycl/sycl.hpp>
@@ -67,14 +71,17 @@ inline constexpr int kBandRows = 256;              // rows per launch, so that t
 inline bool aligned_ptr(const void* p, uintptr_t alignment) noexcept {
     return p && (reinterpret_cast<uintptr_t>(p) & (alignment - 1u)) == 0;
 }
-inline constexpr bool team_type(int wtype) noexcept { return wtype == int(GGML_Q4_K) || wtype == int(GGML_Q6_K); }
+inline constexpr bool team_type(int wtype) noexcept {
+    return wtype == int(GGML_Q4_K) || wtype == int(GGML_Q6_K) || wtype == int(GGML_Q6_K_P);
+}
 inline constexpr int64_t raw_row_bytes(int wtype, int K) noexcept {
     return int64_t(K / 256) * (wtype == int(GGML_Q4_K) ? 144 : 210);
 }
 // Q4_K and Q6_K matrix bases must be dword-aligned (GGUF tensors are 32B-aligned).
 // Inside a Q6_K matrix, 210 B blocks can land on 2 mod 4 on odd rows; ql/qh stay within bytes [0, 207],
 // while scales [192, 207] and d [208, 209] use 2-byte VS=1 gathers so no load ever reads before start or past byte 209.
-inline constexpr uintptr_t raw_weight_alignment(int wtype) noexcept { (void)wtype; return 4u; }
+// Q6_K_P: N is a multiple of 16, so with a 64B-aligned base all four planes start on a cache line.
+inline constexpr uintptr_t raw_weight_alignment(int wtype) noexcept { return wtype == int(GGML_Q6_K_P) ? 64u : 4u; }
 
 inline bool matrix_ok(const void* w, const float* y, int n, uintptr_t wa) noexcept {
     return n >= 16 && n % 16 == 0 && n <= kMaxSurfaceBytes / 4 && aligned_ptr(w, wa) && aligned_ptr(y, 64);
@@ -96,6 +103,14 @@ inline bool raw_team_ok(int wtype, const RawTeamArgs& a, bool one_plane = false)
     if (a.n1 != 0 && !matrix_ok(a.w1, a.y1, a.n1, wa)) return false;
     if (a.n2 != 0 && !matrix_ok(a.w2, a.y2, a.n2, wa)) return false;
     if (a.n3 != 0 && !matrix_ok(a.w3, a.y3, a.n3, wa)) return false;
+    if (wtype == int(GGML_Q6_K_P)) {
+        const size_t nb = size_t(a.K / 256);
+        const int ns[4] = {a.n0, a.n1, a.n2, a.n3};
+        for (const int n : ns)
+            if (size_t(n) > std::numeric_limits<size_t>::max() / 210u / nb) return false;   // byte offsets of the planes
+        // The 32-bit gather offsets of 16 rows of scales (implied by the row limit above).
+        if (uint64_t(nb) * 16u * 15u + 8u > std::numeric_limits<uint32_t>::max()) return false;
+    }
     return team_width(a) <= std::numeric_limits<int>::max() - 32;
 }
 inline bool raw_team_ok(int wtype, const RawTeamArgs& a, const DensePrefillTeamPlan& plan) noexcept {
@@ -123,7 +138,7 @@ using U64 = es::simd<uint32_t, 64>;
 // MT * 8 = 16 rows and NT * 16 = 32 columns per thread. The two columns of a thread may belong to different matrices.
 template <uint32_t WT, bool ONE_PLANE>
 struct RawTeamKernel {
-    static_assert(WT == GGML_Q4_K || WT == GGML_Q6_K);
+    static_assert(WT == GGML_Q4_K || WT == GGML_Q6_K || WT == GGML_Q6_K_P);
     static constexpr int MT = 2, NT = 2, ROWS = MT * 8, COLS = NT * 16;
     static constexpr int KC = ONE_PLANE ? 128 : 64;   // columns of K per buffer: about the same DPAS count between barriers
     static constexpr int NB = 3, KB = KC / 32, KG = KC / 64, UNITS = NT * KG;
@@ -180,6 +195,14 @@ struct RawTeamKernel {
         const uintptr_t at = reinterpret_cast<uintptr_t>(p);
         return esx::lsc_load_2d<uint32_t, DW, 16, 1, true, false, es::cache_hint::cached, es::cache_hint::cached>(
             reinterpret_cast<const uint32_t*>(at & ~uintptr_t(63)), 127u, 15u, pitch - 1u, int((at & 63u) / 4u), 0);
+    }
+
+    // 16 B at p, inside one cache line, in each of 16 rows of a 64B-aligned plane whose pitch is a multiple of 64 B, as
+    // [dword][row]. The surface is that one line wide, so nothing past it is read, also when a row is one line (qh at K = 256).
+    ESIMD_INLINE static U64 load_line16(const uint8_t* p, unsigned pitch) SYCL_ESIMD_FUNCTION {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false, es::cache_hint::cached, es::cache_hint::cached>(
+            reinterpret_cast<const uint32_t*>(at & ~uintptr_t(63)), 63u, 15u, pitch - 1u, int((at & 63u) / 4u), 0);
     }
 
     ESIMD_INLINE void put(uint32_t buf, int on, int h, es::simd<bf16, 256> w) const SYCL_ESIMD_FUNCTION {
@@ -276,6 +299,41 @@ struct RawTeamKernel {
         }
     }
 
+    // stage_q6 from the planes of Q6_K_P. Every load stays inside its own row's blocks: ql and qh in one cache line, the scales
+    // in the 8 B of this half (a row of them can be under 64 B, too narrow for a 2D surface), d in its 2 B.
+    ESIMD_INLINE void stage_q6_planar(const Column& p, int c, int g, int step, uint32_t buf) const SYCL_ESIMD_FUNCTION {
+        constexpr auto cached = es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+        const size_t nb = size_t(a.K / 256), b_tot = size_t(p.N) * nb;
+        const int k64 = step * KG + g, half = (k64 >> 1) & 1, is = k64 & 1;
+        const size_t bid0 = size_t(p.n) * nb + size_t(k64 >> 2);
+        const uint8_t* const ql_blk = p.w + bid0 * 128u;
+        const uint8_t* const qh_blk = p.w + b_tot * 128u + bid0 * 64u;
+        const auto* const sc_half = reinterpret_cast<const uint32_t*>(p.w + b_tot * 192u + bid0 * 16u + size_t(half * 8));
+        const auto* const d_blk = reinterpret_cast<const uint16_t*>(p.w + b_tot * 208u + bid0 * 2u);
+
+        const U16 row(0u, 1u);
+        const U16 off_sc = row * (uint32_t(nb) * 16u), off_d = row * (uint32_t(nb) * 2u);
+        const U16 sc_lo = es::gather<uint32_t, 16>(sc_half, off_sc, cached);
+        const U16 sc_hi = es::gather<uint32_t, 16>(sc_half, U16(off_sc + 4u), cached);
+        const F16 d = half_to_float(U16(es::gather<uint16_t, 16>(d_blk, off_d, cached)));
+        const U64 qh = load_line16(qh_blk + half * 32 + is * 16, unsigned(nb) * 64u);
+        #pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const U64 ql = load_line16(ql_blk + half * 64 + l * 32 + is * 16, unsigned(nb) * 128u);
+            const int on = (g * 2 + l) * NT + c;
+            #pragma unroll
+            for (int nib = 0; nib < 2; ++nib) {
+                const U16 sc = nib == 0 ? sc_lo : sc_hi;
+                const es::simd<int32_t, 16> up = sc << uint32_t(24 - 8 * (l * 2 + is));
+                const F16 ds = d * F16(es::simd<int32_t, 16>(up >> 24));
+                const U64 q = ((ql >> uint32_t(nib * 4)) & 0x0F0F0F0Fu) |
+                              (((qh >> uint32_t((l + nib * 2) * 2)) & 0x03030303u) << 4u);
+                put(buf, on, nib, pack_bf16<int8_t>(((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u));   // q - 32
+                put_d(buf + DOFF + uint32_t(on * 2 + nib) * 64u, ds);
+            }
+        }
+    }
+
     ESIMD_INLINE void stage(int col0, int width, int t, int wg, int step, uint32_t buf) const SYCL_ESIMD_FUNCTION {
         const int u = (t + step * UNITS) & (wg - 1);
         if (u >= UNITS) return;
@@ -283,6 +341,7 @@ struct RawTeamKernel {
         const int c_col = col0 + c * 16 < width - 16 ? col0 + c * 16 : width - 16;
         const Column p = column_at(c_col);   // past an odd width: any valid column, not stored
         if constexpr (WT == GGML_Q4_K) stage_q4(p, c, g, step, buf);
+        else if constexpr (WT == GGML_Q6_K_P) stage_q6_planar(p, c, g, step, buf);
         else stage_q6(p, c, g, step, buf);
     }
 
@@ -506,6 +565,9 @@ inline void launch_hi_plane_split(sycl::queue& q, const float* x, sycl::ext::one
         if (wtype == int(GGML_Q4_K)) {
             if (plan.one_plane) submit.template operator()<GGML_Q4_K, true>(b);
             else submit.template operator()<GGML_Q4_K, false>(b);
+        } else if (wtype == int(GGML_Q6_K_P)) {
+            if (plan.one_plane) submit.template operator()<GGML_Q6_K_P, true>(b);
+            else submit.template operator()<GGML_Q6_K_P, false>(b);
         } else {
             if (plan.one_plane) submit.template operator()<GGML_Q6_K, true>(b);
             else submit.template operator()<GGML_Q6_K, false>(b);

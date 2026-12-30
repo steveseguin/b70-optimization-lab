@@ -453,6 +453,7 @@ struct Graph {
     size_t gdn_conv_bytes() const { return 4; }
     size_t gdn_ssm_bytes() const { return 4; }
     void invalidate_rotation(RankState&) const {}
+    static constexpr uint32_t GGML_Q6_K_P = 1014;
     struct DensePfSplit { void clear() noexcept {} };
     struct DensePfOut { const DevWeight& w; float* y; int n; };
     bool dense_pf_team_active(int) const noexcept { return false; }
