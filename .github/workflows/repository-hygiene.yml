@@ -1443,6 +1443,7 @@ jobs:
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py
           python3 -B -m unittest -v arcane/tests/test_muse_wave1a_baseline_consistency.py
           python3 -B tools/check_site_theme.py
