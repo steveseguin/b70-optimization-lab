@@ -274,12 +274,16 @@ struct WideD2DCloneReceipt {
 struct DonorPinToken {
     uint64_t copier_instance_id = 0;
     uint64_t copier_epoch = 0;
+    uint64_t donor_incarnation = 0;
+    uint64_t pin_generation = 0;
     uint32_t donor_slot_id = 0;
     uint64_t prefix_len = 0;
     uint64_t prefix_hash = 0;
 
     bool valid() const noexcept {
-        return copier_instance_id != 0u && copier_epoch != 0u && prefix_len != 0u && prefix_hash != 0u;
+        return copier_instance_id != 0u && copier_epoch != 0u &&
+               donor_incarnation != 0u && pin_generation != 0u &&
+               prefix_len != 0u && prefix_hash != 0u;
     }
 };
 
@@ -313,6 +317,8 @@ namespace wide_d2d_detail {
 
 struct DonorRecord {
     DonorSlotDescriptor desc{};
+    uint64_t donor_incarnation = 0;
+    uint64_t pin_generation = 0;
     bool alive = false;
     bool mutating = false;
     bool canceled_or_evicted = false;
@@ -330,6 +336,8 @@ struct CopierCore {
     uint64_t epoch = 1;
     uint32_t max_slots = 0;
     uint64_t max_copy_bytes = 0;
+    uint64_t next_donor_incarnation = 0;
+    uint64_t next_pin_generation = 0;
     uint64_t active_pins_total = 0;
     uint64_t inflight_copies = 0;
 
@@ -362,6 +370,8 @@ public:
           rec_(std::move(other.rec_)),
           copier_instance_id_(other.copier_instance_id_),
           copier_epoch_(other.copier_epoch_),
+          donor_incarnation_(other.donor_incarnation_),
+          pin_generation_(other.pin_generation_),
           donor_slot_id_(other.donor_slot_id_),
           prefix_len_(other.prefix_len_),
           prefix_hash_(other.prefix_hash_) {
@@ -375,6 +385,8 @@ public:
             rec_ = std::move(other.rec_);
             copier_instance_id_ = other.copier_instance_id_;
             copier_epoch_ = other.copier_epoch_;
+            donor_incarnation_ = other.donor_incarnation_;
+            pin_generation_ = other.pin_generation_;
             donor_slot_id_ = other.donor_slot_id_;
             prefix_len_ = other.prefix_len_;
             prefix_hash_ = other.prefix_hash_;
@@ -388,20 +400,25 @@ public:
     }
 
     bool valid() const noexcept {
-        return core_ != nullptr && rec_ != nullptr && prefix_len_ != 0u;
+        return core_ != nullptr && rec_ != nullptr &&
+               donor_incarnation_ != 0u && pin_generation_ != 0u && prefix_len_ != 0u;
     }
 
     explicit operator bool() const noexcept { return valid(); }
 
     uint64_t copier_instance_id() const noexcept { return copier_instance_id_; }
     uint64_t copier_epoch() const noexcept { return copier_epoch_; }
+    uint64_t donor_incarnation() const noexcept { return donor_incarnation_; }
+    uint64_t pin_generation() const noexcept { return pin_generation_; }
     uint32_t donor_slot_id() const noexcept { return donor_slot_id_; }
     uint64_t prefix_len() const noexcept { return prefix_len_; }
     uint64_t prefix_hash() const noexcept { return prefix_hash_; }
 
     DonorPinToken token() const noexcept {
         if (!valid()) return {};
-        return DonorPinToken{copier_instance_id_, copier_epoch_, donor_slot_id_, prefix_len_, prefix_hash_};
+        return DonorPinToken{
+            copier_instance_id_, copier_epoch_, donor_incarnation_, pin_generation_,
+            donor_slot_id_, prefix_len_, prefix_hash_};
     }
 
     void release() noexcept {
@@ -420,6 +437,8 @@ private:
                   std::shared_ptr<wide_d2d_detail::DonorRecord> rec,
                   uint64_t instance_id,
                   uint64_t epoch,
+                  uint64_t donor_incarnation,
+                  uint64_t pin_generation,
                   uint32_t donor_slot_id,
                   uint64_t prefix_len,
                   uint64_t prefix_hash) noexcept
@@ -427,6 +446,8 @@ private:
           rec_(std::move(rec)),
           copier_instance_id_(instance_id),
           copier_epoch_(epoch),
+          donor_incarnation_(donor_incarnation),
+          pin_generation_(pin_generation),
           donor_slot_id_(donor_slot_id),
           prefix_len_(prefix_len),
           prefix_hash_(prefix_hash) {}
@@ -434,6 +455,8 @@ private:
     void clear_fields_noexcept() noexcept {
         copier_instance_id_ = 0;
         copier_epoch_ = 0;
+        donor_incarnation_ = 0;
+        pin_generation_ = 0;
         donor_slot_id_ = 0;
         prefix_len_ = 0;
         prefix_hash_ = 0;
@@ -443,6 +466,8 @@ private:
     std::shared_ptr<wide_d2d_detail::DonorRecord> rec_;
     uint64_t copier_instance_id_ = 0;
     uint64_t copier_epoch_ = 0;
+    uint64_t donor_incarnation_ = 0;
+    uint64_t pin_generation_ = 0;
     uint32_t donor_slot_id_ = 0;
     uint64_t prefix_len_ = 0;
     uint64_t prefix_hash_ = 0;
@@ -563,12 +588,15 @@ public:
                 return WideD2DStatus::DonorPinnedBusy;
             }
             it->second->desc = desc;
+            it->second->donor_incarnation = ++core_->next_donor_incarnation;
+            it->second->pin_generation = 0;
             it->second->alive = true;
             it->second->mutating = false;
             it->second->canceled_or_evicted = false;
             return WideD2DStatus::Ok;
         }
         try {
+            fresh_rec->donor_incarnation = ++core_->next_donor_incarnation;
             core_->donors.emplace(desc.slot_id, std::move(fresh_rec));
         } catch (...) {
             ++core_->metrics.alloc_failures;
@@ -652,19 +680,27 @@ public:
             return WideD2DStatus::CopyOversize;
         }
 
+        if (rec->active_pins == 0u) {
+            rec->pin_generation = ++core_->next_pin_generation;
+        }
         ++rec->active_pins;
         ++core_->active_pins_total;
         core_->metrics.active_donor_pins = core_->active_pins_total;
         out_pin = DonorPinLease(
-            core_, rec, core_->instance_id, core_->epoch, req.donor_slot_id, req.prefix_len, req.prefix_hash);
+            core_, rec, core_->instance_id, core_->epoch,
+            rec->donor_incarnation, rec->pin_generation,
+            req.donor_slot_id, req.prefix_len, req.prefix_hash);
         return WideD2DStatus::Ok;
     }
 
     // End-to-end live-slot D2D prefix clone:
     //   1. Acquires RAII DonorPinLease (fails closed to FallbackToHostCache on any mismatch!).
-    //   2. Waits on WaitDonorComputeFenceFn if donor has pending compute fence.
-    //   3. Submits D2D copy of FP16 KV prefix + aligned recurrent/SSM checkpoint.
-    //   4. Waits on WaitBcsCopyDoneFn before releasing pin and returning WideD2DCloneReceipt.
+    //   2. Copies backend inside try/catch BEFORE incrementing inflight_copies!
+    //   3. Waits on WaitDonorComputeFenceFn if donor has pending compute fence.
+    //   4. Submits D2D copy of FP16 KV prefix + aligned recurrent/SSM checkpoint; if submit fails
+    //      or throws AFTER writing a nonzero partial bcs_fence_id, drains wait_bcs_copy_done BEFORE
+    //      releasing the donor pin so donor VRAM is never unpinned with an in-flight BCS DMA!
+    //   5. Waits on WaitBcsCopyDoneFn before releasing pin and returning WideD2DCloneReceipt.
     WideD2DStatus clone_prefix_d2d(const WideD2DCloneRequest& req, WideD2DCloneReceipt& out_receipt) {
         out_receipt = {};
         DonorPinLease pin;
@@ -675,8 +711,13 @@ public:
         WideD2DBackend backend_copy{};
         {
             std::lock_guard<std::mutex> lk(core_->mu);
+            try {
+                backend_copy = core_->backend;
+            } catch (...) {
+                ++core_->metrics.alloc_failures;
+                return WideD2DStatus::AllocFailed;
+            }
             d_copy = pin.rec_->desc;
-            backend_copy = core_->backend;
             ++core_->inflight_copies;
         }
 
@@ -728,9 +769,28 @@ public:
         } catch (...) {
             copy_ok = false;
             copy_threw = true;
-            bcs_fence_id = 0;
+            // Do NOT zero bcs_fence_id: if backend submitted DMA and wrote a nonzero fence
+            // before returning false or throwing, we MUST drain wait_bcs_copy_done while
+            // DonorPinLease still protects donor VRAM!
         }
         if (!copy_ok) {
+            if (bcs_fence_id != 0u) {
+                bool partial_bcs_ok = false;
+                bool partial_bcs_threw = false;
+                try {
+                    partial_bcs_ok = backend_copy.wait_bcs_copy_done(bcs_fence_id);
+                } catch (...) {
+                    partial_bcs_ok = false;
+                    partial_bcs_threw = true;
+                }
+                std::lock_guard<std::mutex> lk(core_->mu);
+                if (partial_bcs_ok) {
+                    ++core_->metrics.bcs_fences_waited;
+                } else {
+                    ++core_->metrics.bcs_fence_failures;
+                    if (partial_bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+                }
+            }
             std::lock_guard<std::mutex> lk(core_->mu);
             ++core_->metrics.d2d_copy_failures;
             if (copy_threw) ++core_->metrics.d2d_copy_exceptions;
@@ -772,7 +832,7 @@ public:
         return WideD2DStatus::Ok;
     }
 
-    // Foreign-copier & stale-epoch validation / release with zero mutation to foreign handles.
+    // Foreign-copier, stale-epoch, and monotonic donor_incarnation + pin_generation ABA validation.
     WideD2DStatus validate_pin(const DonorPinLease& pin) const noexcept {
         if (!pin.valid()) return WideD2DStatus::InvalidHandle;
         std::lock_guard<std::mutex> lk(core_->mu);
@@ -783,6 +843,14 @@ public:
         if (pin.copier_epoch() != core_->epoch) {
             ++core_->metrics.stale_epoch_rejections;
             return WideD2DStatus::StaleEpoch;
+        }
+        auto it = core_->donors.find(pin.donor_slot_id());
+        if (it == core_->donors.end() ||
+            it->second != pin.rec_ ||
+            it->second->active_pins == 0u ||
+            it->second->donor_incarnation != pin.donor_incarnation() ||
+            it->second->pin_generation != pin.pin_generation()) {
+            return WideD2DStatus::InvalidHandle;
         }
         return WideD2DStatus::Ok;
     }
@@ -797,6 +865,15 @@ public:
         if (tok.copier_epoch != core_->epoch) {
             ++core_->metrics.stale_epoch_rejections;
             return WideD2DStatus::StaleEpoch;
+        }
+        auto it = core_->donors.find(tok.donor_slot_id);
+        if (it == core_->donors.end() ||
+            it->second->active_pins == 0u ||
+            it->second->donor_incarnation != tok.donor_incarnation ||
+            it->second->pin_generation != tok.pin_generation ||
+            it->second->desc.prefix_len != tok.prefix_len ||
+            it->second->desc.prefix_hash != tok.prefix_hash) {
+            return WideD2DStatus::InvalidHandle;
         }
         return WideD2DStatus::Ok;
     }

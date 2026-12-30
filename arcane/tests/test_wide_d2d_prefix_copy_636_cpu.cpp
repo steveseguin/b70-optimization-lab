@@ -45,9 +45,11 @@ struct FakeD2DDriver {
     bool throw_donor_compute = false;
     bool fail_d2d = false;
     bool throw_d2d = false;
+    bool write_partial_bcs_fence_on_d2d_fail = false;
     bool fail_bcs = false;
     bool throw_bcs = false;
     bool inject_alloc_fail = false;
+    std::function<void()> on_wait_bcs_hook;
 
     b70::WideD2DBackend make_backend() {
         b70::WideD2DBackend b{};
@@ -64,16 +66,28 @@ struct FakeD2DDriver {
             event_log.push_back("d2d:" + std::to_string(dkv) + "->" + std::to_string(tkv) +
                                 ":" + std::to_string(kvb) + "+" + std::to_string(drec) +
                                 "->" + std::to_string(trec) + ":" + std::to_string(recb));
-            if (throw_d2d) throw std::runtime_error("injected d2d copy throw");
-            if (fail_d2d) return false;
+            if (throw_d2d || fail_d2d) {
+                if (write_partial_bcs_fence_on_d2d_fail) {
+                    out_f = ++next_bcs_fence;
+                    event_log.push_back("partial_bcs_fence:" + std::to_string(out_f));
+                }
+                if (throw_d2d) throw std::runtime_error("injected d2d copy throw");
+                return false;
+            }
             out_f = ++next_bcs_fence;
             return true;
         };
         b.wait_bcs_copy_done = [this](uint64_t f) -> bool {
-            std::lock_guard<std::mutex> lk(mu);
-            event_log.push_back("wait_bcs:" + std::to_string(f));
-            if (throw_bcs) throw std::runtime_error("injected bcs throw");
-            return !fail_bcs;
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                event_log.push_back("wait_bcs:" + std::to_string(f));
+                hook = on_wait_bcs_hook;
+                if (throw_bcs) throw std::runtime_error("injected bcs throw");
+                if (fail_bcs) return false;
+            }
+            if (hook) hook();
+            return true;
         };
         b.inject_prealloc_failure = [this]() -> bool {
             std::lock_guard<std::mutex> lk(mu);
@@ -302,6 +316,153 @@ void test_concurrent_tsan_stress() {
     CHECK(clones_ok.load() > 0u);
 }
 
+struct ThrowOnCopyWaitBcs {
+    using Fn = decltype(b70::WideD2DBackend::wait_bcs_copy_done);
+    std::shared_ptr<std::atomic<bool>> arm_throw;
+    Fn inner;
+
+    ThrowOnCopyWaitBcs(std::shared_ptr<std::atomic<bool>> arm, Fn fn)
+        : arm_throw(std::move(arm)), inner(std::move(fn)) {}
+
+    ThrowOnCopyWaitBcs(const ThrowOnCopyWaitBcs& other)
+        : arm_throw(other.arm_throw), inner(other.inner) {
+        if (arm_throw && arm_throw->load(std::memory_order_relaxed)) {
+            throw std::bad_alloc();
+        }
+    }
+    ThrowOnCopyWaitBcs(ThrowOnCopyWaitBcs&&) noexcept = default;
+    ThrowOnCopyWaitBcs& operator=(const ThrowOnCopyWaitBcs&) = default;
+    ThrowOnCopyWaitBcs& operator=(ThrowOnCopyWaitBcs&&) noexcept = default;
+
+    bool operator()(uint64_t f) const {
+        return inner(f);
+    }
+};
+
+void test_partial_bcs_fence_throwing_copy_and_aba_incarnation() {
+    const b70::WideD2DCloneRequest req{0, 1, 1, 1, 8192, 0xfeedface12345678ull, 9001, 9002};
+
+    // 1. Partial BCS fence drain on submit_d2d_copy return-false & throw:
+    //    MUST call wait_bcs_copy_done(partial_fence) WHILE DonorPinLease is STILL active!
+    {
+        FakeD2DDriver drv;
+        b70::WideD2DPrefixCopier copier;
+        b70::WideD2DPrefixCopyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_slots = 4;
+        cfg.max_copy_bytes = 512ull << 20;
+        CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+        CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+        uint64_t pins_seen_during_bcs_wait = 0;
+        drv.on_wait_bcs_hook = [&]() {
+            pins_seen_during_bcs_wait = copier.metrics().active_donor_pins;
+        };
+
+        // (a) Partial BCS fence + return false
+        drv.write_partial_bcs_fence_on_d2d_fail = true;
+        drv.fail_d2d = true;
+        drv.event_log.clear();
+        b70::WideD2DCloneReceipt rcpt{};
+        CHECK(copier.clone_prefix_d2d(req, rcpt) == b70::WideD2DStatus::D2DCopyFailed);
+        CHECK(pins_seen_during_bcs_wait == 1u);
+        CHECK(copier.metrics().active_donor_pins == 0u);
+        CHECK(copier.metrics().bcs_fences_waited == 1u);
+        CHECK(drv.event_log.size() == 4u);
+        CHECK(drv.event_log[2].rfind("partial_bcs_fence:", 0) == 0);
+        CHECK(drv.event_log[3].rfind("wait_bcs:", 0) == 0);
+
+        // (b) Partial BCS fence + throw
+        pins_seen_during_bcs_wait = 0;
+        drv.fail_d2d = false;
+        drv.throw_d2d = true;
+        drv.event_log.clear();
+        CHECK(copier.clone_prefix_d2d(req, rcpt) == b70::WideD2DStatus::D2DCopyFailed);
+        CHECK(pins_seen_during_bcs_wait == 1u);
+        CHECK(copier.metrics().active_donor_pins == 0u);
+        CHECK(copier.metrics().bcs_fences_waited == 2u);
+        CHECK(copier.metrics().d2d_copy_exceptions == 1u);
+
+        drv.on_wait_bcs_hook = nullptr;
+        CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+    }
+
+    // 2. Throwing std::function copy constructor in clone_prefix_d2d(): zero leaked pins/inflight!
+    {
+        FakeD2DDriver drv;
+        b70::WideD2DPrefixCopier copier;
+        b70::WideD2DPrefixCopyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_slots = 4;
+        cfg.max_copy_bytes = 512ull << 20;
+
+        auto arm = std::make_shared<std::atomic<bool>>(false);
+        auto backend = drv.make_backend();
+        backend.wait_bcs_copy_done = ThrowOnCopyWaitBcs(arm, std::move(backend.wait_bcs_copy_done));
+        CHECK(copier.configure(cfg, std::move(backend)) == b70::WideD2DStatus::Ok);
+        CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+        arm->store(true, std::memory_order_relaxed);
+        b70::WideD2DCloneReceipt rcpt{};
+        CHECK(copier.clone_prefix_d2d(req, rcpt) == b70::WideD2DStatus::AllocFailed);
+        CHECK(copier.metrics().active_donor_pins == 0u);
+        CHECK(copier.metrics().alloc_failures == 1u);
+
+        // Disarm -> immediate clone & shutdown prove zero leaked inflight_copies or pins!
+        arm->store(false, std::memory_order_relaxed);
+        CHECK(copier.clone_prefix_d2d(req, rcpt) == b70::WideD2DStatus::Ok);
+        CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+    }
+
+    // 3. Monotonic donor_incarnation + pin_generation ABA guard on same-epoch slot reuse!
+    {
+        FakeD2DDriver drv;
+        b70::WideD2DPrefixCopier copier;
+        b70::WideD2DPrefixCopyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_slots = 4;
+        cfg.max_copy_bytes = 512ull << 20;
+        CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+        CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+        b70::DonorPinLease p1;
+        CHECK(copier.pin_donor_prefix(req, p1) == b70::WideD2DStatus::Ok);
+        const auto tok1 = p1.token();
+        CHECK(tok1.valid());
+        CHECK(copier.validate_token(tok1) == b70::WideD2DStatus::Ok);
+        CHECK(copier.release_pin(p1) == b70::WideD2DStatus::Ok);
+        // Released token MUST fail immediately while active_pins == 0!
+        CHECK(copier.validate_token(tok1) == b70::WideD2DStatus::InvalidHandle);
+
+        // Re-pin EXACT SAME donor slot 0 in SAME epoch WITHOUT republishing -> new pin_generation!
+        b70::DonorPinLease p2;
+        CHECK(copier.pin_donor_prefix(req, p2) == b70::WideD2DStatus::Ok);
+        const auto tok2 = p2.token();
+        CHECK(tok2.copier_epoch == tok1.copier_epoch);
+        CHECK(tok2.donor_incarnation == tok1.donor_incarnation);
+        CHECK(tok2.pin_generation != tok1.pin_generation);
+        CHECK(copier.validate_token(tok1) == b70::WideD2DStatus::InvalidHandle);
+        CHECK(copier.validate_token(tok2) == b70::WideD2DStatus::Ok);
+        CHECK(copier.release_pin(p2) == b70::WideD2DStatus::Ok);
+
+        // Republish slot 0 with identical descriptor in SAME epoch -> new donor_incarnation!
+        CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+        b70::DonorPinLease p3;
+        CHECK(copier.pin_donor_prefix(req, p3) == b70::WideD2DStatus::Ok);
+        const auto tok3 = p3.token();
+        CHECK(tok3.copier_epoch == tok1.copier_epoch);
+        CHECK(tok3.donor_incarnation != tok1.donor_incarnation);
+        CHECK(tok3.pin_generation != tok2.pin_generation);
+        CHECK(copier.validate_token(tok1) == b70::WideD2DStatus::InvalidHandle);
+        CHECK(copier.validate_token(tok2) == b70::WideD2DStatus::InvalidHandle);
+        CHECK(copier.validate_token(tok3) == b70::WideD2DStatus::Ok);
+        CHECK(copier.validate_pin(p3) == b70::WideD2DStatus::Ok);
+
+        CHECK(copier.release_pin(p3) == b70::WideD2DStatus::Ok);
+        CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -309,6 +470,7 @@ int main() {
     test_pin_protection_recurrent_alignment_and_fallbacks();
     test_rollbacks_and_foreign_handle_rejection();
     test_concurrent_tsan_stress();
+    test_partial_bcs_fence_throwing_copy_and_aba_incarnation();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

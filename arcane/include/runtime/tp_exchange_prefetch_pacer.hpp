@@ -284,6 +284,7 @@ struct PrefetchWindowTicket {
     uint64_t pacer_instance_id = 0;
     uint64_t pacer_epoch = 0;
     uint64_t window_seq = 0;
+    uint64_t ticket_seq = 0;
     uint32_t layer_id = 0;
     PrefetchLayerFormat format = PrefetchLayerFormat::Unknown;
     uint64_t granted_bytes = 0;
@@ -291,15 +292,22 @@ struct PrefetchWindowTicket {
     uint64_t due_time_ns = 0;
 
     bool valid() const noexcept {
-        return pacer_instance_id != 0u && pacer_epoch != 0u && window_seq != 0u && granted_bytes != 0u;
+        return pacer_instance_id != 0u && pacer_epoch != 0u &&
+               window_seq != 0u && ticket_seq != 0u && granted_bytes != 0u;
     }
 };
 
 struct Int4CorrectionAllocation {
     uint64_t pacer_instance_id = 0;
     uint64_t pacer_epoch = 0;
+    uint64_t correction_seq = 0;
     uint32_t layer_id = 0;
     uint64_t correction_bytes = 0;
+
+    bool valid() const noexcept {
+        return pacer_instance_id != 0u && pacer_epoch != 0u &&
+               correction_seq != 0u && correction_bytes != 0u;
+    }
 };
 
 struct TpPrefetchPacerMetrics {
@@ -364,6 +372,8 @@ public:
         window_start_ns_ = 0;
         window_deadline_ns_ = 0;
         window_pacing_due_ns_ = 0;
+        window_first_ticket_seq_ = next_ticket_seq_ + 1u;
+        epoch_first_correction_seq_ = next_correction_seq_ + 1u;
         ++epoch_;
         return TpPrefetchPacerStatus::Ok;
     }
@@ -379,7 +389,24 @@ public:
         window_start_ns_ = 0;
         window_deadline_ns_ = 0;
         window_pacing_due_ns_ = 0;
+        window_first_ticket_seq_ = next_ticket_seq_ + 1u;
+        epoch_first_correction_seq_ = next_correction_seq_ + 1u;
         ++epoch_;
+        return TpPrefetchPacerStatus::Ok;
+    }
+
+    // Explicitly close the active exchange window so any tickets from that window
+    // immediately fail validation even before the next window opens.
+    TpPrefetchPacerStatus close_exchange_window() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return TpPrefetchPacerStatus::Disabled;
+        active_window_seq_ = 0;
+        window_budget_bytes_ = 0;
+        window_bytes_used_ = 0;
+        window_start_ns_ = 0;
+        window_deadline_ns_ = 0;
+        window_pacing_due_ns_ = 0;
+        window_first_ticket_seq_ = next_ticket_seq_ + 1u;
         return TpPrefetchPacerStatus::Ok;
     }
 
@@ -416,6 +443,7 @@ public:
         }
 
         active_window_seq_ = ++next_window_seq_;
+        window_first_ticket_seq_ = next_ticket_seq_ + 1u;
         window_budget_bytes_ = effective_budget;
         window_bytes_used_ = 0;
         window_start_ns_ = now_ns;
@@ -494,11 +522,13 @@ public:
         metrics_.total_bytes_paced = next_total_bytes;
         metrics_.total_wait_ns_accum = next_total_wait;
         ++metrics_.slices_paced;
+        const uint64_t tseq = ++next_ticket_seq_;
 
         out_ticket = PrefetchWindowTicket{
             instance_id_,
             epoch_,
             active_window_seq_,
+            tseq,
             req.layer_id,
             req.format,
             grant_bytes,
@@ -538,12 +568,13 @@ public:
         }
         ++metrics_.int4_corrections_granted;
         metrics_.total_int4_correction_bytes = next_total;
-        out_alloc = Int4CorrectionAllocation{instance_id_, epoch_, layer_id, corr_bytes};
+        const uint64_t cseq = ++next_correction_seq_;
+        out_alloc = Int4CorrectionAllocation{instance_id_, epoch_, cseq, layer_id, corr_bytes};
         return TpPrefetchPacerStatus::Ok;
     }
 
-    // Validate a PrefetchWindowTicket against this pacer instance and active epoch.
-    // Foreign-pacer and stale-epoch tickets fail closed with zero state mutations!
+    // Validate a PrefetchWindowTicket against this pacer instance, active epoch,
+    // active window_seq, and monotonic ticket_seq range (anti-forgery & ABA guard!).
     TpPrefetchPacerStatus validate_ticket(const PrefetchWindowTicket& ticket) const noexcept {
         if (!ticket.valid()) return TpPrefetchPacerStatus::InvalidTicket;
         std::lock_guard<std::mutex> lk(mu_);
@@ -558,12 +589,16 @@ public:
         if (active_window_seq_ == 0u || ticket.window_seq != active_window_seq_) {
             return TpPrefetchPacerStatus::StaleEpoch;
         }
+        if (ticket.ticket_seq < window_first_ticket_seq_ || ticket.ticket_seq > next_ticket_seq_) {
+            return TpPrefetchPacerStatus::InvalidTicket;
+        }
         return TpPrefetchPacerStatus::Ok;
     }
 
-    // Validate an Int4CorrectionAllocation handle against this pacer instance and active epoch.
+    // Validate an Int4CorrectionAllocation handle against this pacer instance, active epoch,
+    // and monotonic correction_seq range (anti-forgery & ABA guard!).
     TpPrefetchPacerStatus validate_correction(const Int4CorrectionAllocation& alloc) const noexcept {
-        if (alloc.pacer_instance_id == 0u || alloc.pacer_epoch == 0u || alloc.correction_bytes == 0u) {
+        if (!alloc.valid()) {
             return TpPrefetchPacerStatus::InvalidTicket;
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -574,6 +609,9 @@ public:
         if (alloc.pacer_epoch != epoch_) {
             ++metrics_.stale_epoch_rejections;
             return TpPrefetchPacerStatus::StaleEpoch;
+        }
+        if (alloc.correction_seq < epoch_first_correction_seq_ || alloc.correction_seq > next_correction_seq_) {
+            return TpPrefetchPacerStatus::InvalidTicket;
         }
         return TpPrefetchPacerStatus::Ok;
     }
@@ -589,6 +627,10 @@ private:
 
     uint64_t next_window_seq_ = 0;
     uint64_t active_window_seq_ = 0;
+    uint64_t next_ticket_seq_ = 0;
+    uint64_t window_first_ticket_seq_ = 1;
+    uint64_t next_correction_seq_ = 0;
+    uint64_t epoch_first_correction_seq_ = 1;
     uint64_t window_budget_bytes_ = 0;
     uint64_t window_bytes_used_ = 0;
     uint64_t window_start_ns_ = 0;

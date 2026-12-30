@@ -273,13 +273,14 @@ struct LayerStageToken {
     uint64_t stager_instance_id = 0;
     uint64_t config_epoch = 0;
     uint64_t kv_epoch = 0;
+    uint64_t lease_seq = 0;
     uint32_t layer_id = 0;
     uint64_t gpu_scratch_handle = 0;
     uint64_t bytes = 0;
 
     bool valid() const noexcept {
         return stager_instance_id != 0u && config_epoch != 0u && kv_epoch != 0u &&
-               gpu_scratch_handle != 0u && bytes != 0u;
+               lease_seq != 0u && gpu_scratch_handle != 0u && bytes != 0u;
     }
 };
 
@@ -415,7 +416,9 @@ public:
 
     LayerStageToken token() const noexcept {
         if (!valid()) return {};
-        return LayerStageToken{stager_instance_id_, config_epoch_, kv_epoch_, layer_id_, gpu_scratch_handle_, bytes_};
+        return LayerStageToken{
+            stager_instance_id_, config_epoch_, kv_epoch_, lease_seq_,
+            layer_id_, gpu_scratch_handle_, bytes_};
     }
 
     void release() noexcept {
@@ -560,8 +563,16 @@ public:
         }
 
         uint64_t new_gpu_handle = 0;
+        std::list<host_kv_stage_detail::PendingScratchFree> rollback_node;
         if (cfg.enabled) {
-            if (backend.inject_prealloc_failure && backend.inject_prealloc_failure()) {
+            try {
+                if (backend.inject_prealloc_failure && backend.inject_prealloc_failure()) {
+                    std::lock_guard<std::mutex> lk(core_->mu);
+                    ++core_->metrics.alloc_failures;
+                    return HostKvStageStatus::AllocFailed;
+                }
+                rollback_node.emplace_back();
+            } catch (...) {
                 std::lock_guard<std::mutex> lk(core_->mu);
                 ++core_->metrics.alloc_failures;
                 return HostKvStageStatus::AllocFailed;
@@ -572,9 +583,30 @@ public:
                            (new_gpu_handle != 0u);
             } catch (...) {
                 alloc_ok = false;
-                new_gpu_handle = 0;
+                // Do NOT zero new_gpu_handle: if backend wrote a nonzero partial handle
+                // before returning false or throwing, free or retain it fail-closed below!
             }
             if (!alloc_ok) {
+                if (new_gpu_handle != 0u) {
+                    bool freed = false;
+                    bool free_threw = false;
+                    try {
+                        freed = backend.free_gpu_scratch && backend.free_gpu_scratch(new_gpu_handle);
+                    } catch (...) {
+                        freed = false;
+                        free_threw = true;
+                    }
+                    if (!freed) {
+                        std::lock_guard<std::mutex> lk(core_->mu);
+                        ++core_->metrics.free_failures;
+                        if (free_threw) ++core_->metrics.free_exceptions;
+                        rollback_node.front().gpu_scratch_handle = new_gpu_handle;
+                        rollback_node.front().failed_attempts = 1;
+                        core_->pending_gpu_frees.splice(core_->pending_gpu_frees.end(), rollback_node);
+                        // Move backend noexcept so retry_pending_frees() can reclaim this handle!
+                        core_->backend = std::move(backend);
+                    }
+                }
                 std::lock_guard<std::mutex> lk(core_->mu);
                 ++core_->metrics.gpu_alloc_failures;
                 return HostKvStageStatus::GpuAllocFailed;
@@ -725,14 +757,20 @@ public:
                 return HostKvStageStatus::ReusedStaged;
             }
 
-            // Miss / invalidated / different layer: claim exclusive staging ownership!
+            // Miss / invalidated / different layer: copy backend BEFORE claiming
+            // stage_op_in_flight so a throwing std::function copy mutates zero state!
+            try {
+                backend_copy = core_->backend;
+            } catch (...) {
+                ++core_->metrics.alloc_failures;
+                return HostKvStageStatus::AllocFailed;
+            }
             core_->stage_op_in_flight = true;
             gpu_handle = core_->gpu_scratch_handle;
             wait_compute_fence = core_->pending_compute_fence_id;
             captured_cfg_epoch = core_->config_epoch;
             captured_kv_epoch = core_->kv_epoch;
             captured_layer_ver = cur_ver;
-            backend_copy = core_->backend;
         }
 
         // Step 1: Wait on prior consumer's compute-done fence BEFORE overwriting GPU scratch!
@@ -878,13 +916,16 @@ public:
         }
         if (!core_->lease_active ||
             core_->active_lease_seq != lease.lease_seq_ ||
+            !core_->staged_valid ||
+            core_->staged_layer_id != lease.layer_id() ||
             core_->gpu_scratch_handle != lease.gpu_scratch_handle()) {
             return HostKvStageStatus::InvalidHandle;
         }
         return HostKvStageStatus::Ok;
     }
 
-    // Validate a copyable LayerStageToken against this stager, config_epoch, and kv_epoch.
+    // Validate a copyable LayerStageToken against this stager, config_epoch, kv_epoch,
+    // and monotonic lease_seq (ABA guard against same-epoch scratch/layer reuse!).
     HostKvStageStatus validate_token(const LayerStageToken& tok) const noexcept {
         if (!tok.valid()) return HostKvStageStatus::InvalidHandle;
         std::lock_guard<std::mutex> lk(core_->mu);
@@ -896,7 +937,9 @@ public:
             ++core_->metrics.stale_epoch_rejections;
             return HostKvStageStatus::StaleEpoch;
         }
-        if (!core_->staged_valid ||
+        if (!core_->lease_active ||
+            core_->active_lease_seq != tok.lease_seq ||
+            !core_->staged_valid ||
             core_->staged_layer_id != tok.layer_id ||
             core_->gpu_scratch_handle != tok.gpu_scratch_handle) {
             return HostKvStageStatus::InvalidHandle;
@@ -935,8 +978,8 @@ private:
         {
             std::lock_guard<std::mutex> lk(core_->mu);
             if (core_->pending_gpu_frees.empty()) return HostKvStageStatus::Ok;
-            backend_copy = core_->backend;
             try {
+                backend_copy = core_->backend;
                 handles.reserve(core_->pending_gpu_frees.size());
                 for (const auto& r : core_->pending_gpu_frees) handles.push_back(r.gpu_scratch_handle);
             } catch (...) {
@@ -1001,16 +1044,16 @@ private:
             compute_fence = core_->pending_compute_fence_id;
             bcs_fence = core_->pending_bcs_fence_id;
             gpu_handle = core_->gpu_scratch_handle;
-            backend_copy = core_->backend;
-            if (gpu_handle != 0u) {
-                try {
+            try {
+                backend_copy = core_->backend;
+                if (gpu_handle != 0u) {
                     spare_node.emplace_back();
-                } catch (...) {
-                    core_->closing = false;
-                    ++core_->metrics.alloc_failures;
-                    core_->state_cv.notify_all();
-                    return HostKvStageStatus::AllocFailed;
                 }
+            } catch (...) {
+                core_->closing = false;
+                ++core_->metrics.alloc_failures;
+                core_->state_cv.notify_all();
+                return HostKvStageStatus::AllocFailed;
             }
         }
 

@@ -53,6 +53,7 @@ struct FakeKvDriver {
 
     bool fail_alloc = false;
     bool throw_alloc = false;
+    bool write_partial_scratch_handle_on_fail = false;
     bool fail_h2d = false;
     bool throw_h2d = false;
     bool fail_bcs = false;
@@ -67,8 +68,16 @@ struct FakeKvDriver {
         b70::HostKvLayerStageBackend b{};
         b.alloc_gpu_scratch = [this](uint64_t bytes, uint64_t& out_h) -> bool {
             std::lock_guard<std::mutex> lk(mu);
-            if (throw_alloc) throw std::runtime_error("injected scratch alloc throw");
-            if (fail_alloc) return false;
+            if (throw_alloc || fail_alloc) {
+                if (write_partial_scratch_handle_on_fail) {
+                    const uint64_t h = ++next_scratch_h;
+                    live_scratch_handles.insert(h);
+                    event_log.push_back("partial_alloc_scratch:" + std::to_string(h));
+                    out_h = h;
+                }
+                if (throw_alloc) throw std::runtime_error("injected scratch alloc throw");
+                return false;
+            }
             const uint64_t h = ++next_scratch_h;
             live_scratch_handles.insert(h);
             event_log.push_back("alloc_scratch:" + std::to_string(bytes));
@@ -417,6 +426,135 @@ void test_concurrent_tsan_stress() {
     CHECK(ok_ops.load() > 0u);
 }
 
+struct ThrowOnCopyH2D {
+    using Fn = decltype(b70::HostKvLayerStageBackend::submit_h2d_copy);
+    std::shared_ptr<std::atomic<bool>> arm_throw;
+    Fn inner;
+
+    ThrowOnCopyH2D(std::shared_ptr<std::atomic<bool>> arm, Fn fn)
+        : arm_throw(std::move(arm)), inner(std::move(fn)) {}
+
+    ThrowOnCopyH2D(const ThrowOnCopyH2D& other)
+        : arm_throw(other.arm_throw), inner(other.inner) {
+        if (arm_throw && arm_throw->load(std::memory_order_relaxed)) {
+            throw std::bad_alloc();
+        }
+    }
+    ThrowOnCopyH2D(ThrowOnCopyH2D&&) noexcept = default;
+    ThrowOnCopyH2D& operator=(const ThrowOnCopyH2D&) = default;
+    ThrowOnCopyH2D& operator=(ThrowOnCopyH2D&&) noexcept = default;
+
+    bool operator()(uint64_t host_h, uint64_t gpu_h, uint64_t bytes, uint64_t& out_f) const {
+        return inner(host_h, gpu_h, bytes, out_f);
+    }
+};
+
+void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
+    // 1. Partial GPU scratch handle retention in configure() (return-false, throw, free-fail)!
+    {
+        FakeKvDriver drv;
+        b70::HostKvLayerStager stager;
+        b70::HostKvLayerStageConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_scratch_bytes = 64ull << 20;
+
+        drv.write_partial_scratch_handle_on_fail = true;
+        drv.fail_alloc = true;
+        CHECK(stager.configure(cfg, drv.make_backend()) == b70::HostKvStageStatus::GpuAllocFailed);
+        CHECK(drv.live_scratch_count() == 0u);
+        CHECK(stager.pending_gpu_free_handles().empty());
+
+        drv.fail_alloc = false;
+        drv.throw_alloc = true;
+        CHECK(stager.configure(cfg, drv.make_backend()) == b70::HostKvStageStatus::GpuAllocFailed);
+        CHECK(drv.live_scratch_count() == 0u);
+        CHECK(stager.pending_gpu_free_handles().empty());
+
+        drv.fail_free = true;
+        CHECK(stager.configure(cfg, drv.make_backend()) == b70::HostKvStageStatus::GpuAllocFailed);
+        CHECK(drv.live_scratch_count() == 1u);
+        CHECK(stager.pending_gpu_free_handles().size() == 1u);
+
+        drv.fail_free = false;
+        drv.throw_alloc = false;
+        drv.write_partial_scratch_handle_on_fail = false;
+        CHECK(stager.retry_pending_frees() == b70::HostKvStageStatus::Ok);
+        CHECK(drv.live_scratch_count() == 0u);
+        CHECK(stager.pending_gpu_free_handles().empty());
+    }
+
+    // 2. Throwing std::function copy constructor in stage_or_reuse_layer(): zero leaked stage_op_in_flight!
+    {
+        FakeKvDriver drv;
+        b70::HostKvLayerStager stager;
+        b70::HostKvLayerStageConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_scratch_bytes = 64ull << 20;
+
+        auto arm = std::make_shared<std::atomic<bool>>(false);
+        auto backend = drv.make_backend();
+        backend.submit_h2d_copy = ThrowOnCopyH2D(arm, std::move(backend.submit_h2d_copy));
+        CHECK(stager.configure(cfg, std::move(backend)) == b70::HostKvStageStatus::Ok);
+        const uint64_t ep = stager.kv_epoch();
+
+        arm->store(true, std::memory_order_relaxed);
+        b70::LayerStageLease l_fail;
+        CHECK(stager.stage_or_reuse_layer({0, 100, 4096, 16ull << 20, ep}, l_fail) ==
+              b70::HostKvStageStatus::AllocFailed);
+        CHECK(!l_fail.valid());
+        CHECK(stager.metrics().alloc_failures == 1u);
+
+        // Disarm -> immediate fresh stage & clean shutdown prove stage_op_in_flight was NOT leaked!
+        arm->store(false, std::memory_order_relaxed);
+        b70::LayerStageLease l_ok;
+        CHECK(stager.stage_or_reuse_layer({0, 100, 4096, 16ull << 20, ep}, l_ok) ==
+              b70::HostKvStageStatus::StagedFresh);
+        CHECK(stager.release_lease_with_compute_fence(l_ok, 88u) == b70::HostKvStageStatus::Ok);
+        CHECK(stager.shutdown() == b70::HostKvStageStatus::Ok);
+        CHECK(drv.live_scratch_count() == 0u);
+    }
+
+    // 3. Monotonic lease_seq ABA guard on LayerStageToken across same-epoch scratch/layer reuse!
+    {
+        FakeKvDriver drv;
+        b70::HostKvLayerStager stager;
+        b70::HostKvLayerStageConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_scratch_bytes = 64ull << 20;
+        CHECK(stager.configure(cfg, drv.make_backend()) == b70::HostKvStageStatus::Ok);
+        const uint64_t ep = stager.kv_epoch();
+
+        b70::LayerStageLease l1;
+        CHECK(stager.stage_or_reuse_layer({0, 100, 4096, 16ull << 20, ep}, l1) ==
+              b70::HostKvStageStatus::StagedFresh);
+        const auto tok1 = l1.token();
+        CHECK(tok1.valid());
+        CHECK(stager.validate_token(tok1) == b70::HostKvStageStatus::Ok);
+        CHECK(stager.release_lease_with_compute_fence(l1, 91u) == b70::HostKvStageStatus::Ok);
+        // Released token with no active lease MUST fail validation immediately!
+        CHECK(stager.validate_token(tok1) == b70::HostKvStageStatus::InvalidHandle);
+
+        // Reuse exact same layer 0, gpu_scratch_handle, config_epoch, kv_epoch -> new lease_seq!
+        b70::LayerStageLease l2;
+        CHECK(stager.stage_or_reuse_layer({0, 100, 4096, 16ull << 20, ep}, l2) ==
+              b70::HostKvStageStatus::ReusedStaged);
+        const auto tok2 = l2.token();
+        CHECK(tok2.config_epoch == tok1.config_epoch);
+        CHECK(tok2.kv_epoch == tok1.kv_epoch);
+        CHECK(tok2.layer_id == tok1.layer_id);
+        CHECK(tok2.gpu_scratch_handle == tok1.gpu_scratch_handle);
+        CHECK(tok2.lease_seq != tok1.lease_seq);
+
+        // Old token MUST be rejected by lease_seq ABA guard while new token passes!
+        CHECK(stager.validate_token(tok1) == b70::HostKvStageStatus::InvalidHandle);
+        CHECK(stager.validate_token(tok2) == b70::HostKvStageStatus::Ok);
+
+        CHECK(stager.release_lease_with_compute_fence(l2, 92u) == b70::HostKvStageStatus::Ok);
+        CHECK(stager.shutdown() == b70::HostKvStageStatus::Ok);
+        CHECK(drv.live_scratch_count() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -424,6 +562,7 @@ int main() {
     test_layer_once_reuse_fences_and_host_invalidation();
     test_rollbacks_free_retention_and_foreign_rejection();
     test_concurrent_tsan_stress();
+    test_partial_alloc_throwing_copy_and_aba_lease_seq();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

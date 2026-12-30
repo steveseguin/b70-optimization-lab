@@ -292,6 +292,80 @@ void test_concurrent_tsan_stress() {
     CHECK(paced_ok.load() > 0u);
 }
 
+void test_monotonic_seq_anti_forgery_window_close_and_rollback() {
+    b70::TpExchangePrefetchPacer pacer;
+    b70::TpPrefetchPacerConfig cfg{};
+    cfg.enabled = true;
+    cfg.rate_bytes_per_sec = 500'000'000'000ull;
+    cfg.l2_budget_bytes = 12ull << 20;
+    cfg.max_slice_bytes = 6ull << 20;
+    cfg.max_wait_ns = 100'000ull;
+    CHECK(pacer.configure(cfg) == b70::TpPrefetchPacerStatus::Ok);
+
+    uint64_t w1 = 0;
+    CHECK(pacer.begin_exchange_window(1'000'000ull, 40'000ull, w1) == b70::TpPrefetchPacerStatus::Ok);
+    b70::PrefetchWindowTicket tk1{};
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 1'000'000ull, false}, tk1) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk1.valid() && tk1.ticket_seq == 1u);
+    CHECK(pacer.validate_ticket(tk1) == b70::TpPrefetchPacerStatus::Ok);
+
+    // Forged future ticket_seq or zero ticket_seq MUST be rejected fail-closed!
+    auto tk_forged_future = tk1;
+    tk_forged_future.ticket_seq = 999u;
+    CHECK(pacer.validate_ticket(tk_forged_future) == b70::TpPrefetchPacerStatus::InvalidTicket);
+    auto tk_forged_zero = tk1;
+    tk_forged_zero.ticket_seq = 0u;
+    CHECK(pacer.validate_ticket(tk_forged_zero) == b70::TpPrefetchPacerStatus::InvalidTicket);
+
+    // Rejected/overflowing plan_and_pace MUST NOT mutate window_bytes_used or slices_paced!
+    const auto m_before = pacer.metrics();
+    b70::PrefetchWindowTicket tk_rej{};
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 10ull << 20, 1'000'000ull, false}, tk_rej) ==
+          b70::TpPrefetchPacerStatus::BudgetExhausted);
+    CHECK(!tk_rej.valid());
+    const auto m_after = pacer.metrics();
+    CHECK(m_after.window_bytes_used == m_before.window_bytes_used);
+    CHECK(m_after.slices_paced == m_before.slices_paced);
+    CHECK(m_after.total_bytes_paced == m_before.total_bytes_paced);
+
+    // close_exchange_window() immediately invalidates tk1 before next window even opens!
+    CHECK(pacer.close_exchange_window() == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.validate_ticket(tk1) == b70::TpPrefetchPacerStatus::StaleEpoch);
+
+    // Open window 2 in SAME pacer_epoch: forging window_seq=w2 onto old ticket_seq=1 MUST fail!
+    uint64_t w2 = 0;
+    CHECK(pacer.begin_exchange_window(2'000'000ull, 40'000ull, w2) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(w2 == w1 + 1u);
+    auto tk_spoof_win = tk1;
+    tk_spoof_win.window_seq = w2;
+    CHECK(pacer.validate_ticket(tk_spoof_win) == b70::TpPrefetchPacerStatus::InvalidTicket);
+
+    b70::PrefetchWindowTicket tk2{};
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 2'000'000ull, false}, tk2) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk2.ticket_seq > tk1.ticket_seq);
+    CHECK(pacer.validate_ticket(tk2) == b70::TpPrefetchPacerStatus::Ok);
+
+    // Monotonic correction_seq anti-forgery & epoch-boundary rejection!
+    b70::Int4CorrectionAllocation c1{};
+    CHECK(pacer.plan_int4_correction(1, b70::PrefetchLayerFormat::Int4Packed, 128, 16, c1) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(c1.valid() && c1.correction_seq == 1u);
+    CHECK(pacer.validate_correction(c1) == b70::TpPrefetchPacerStatus::Ok);
+    auto c_forged = c1;
+    c_forged.correction_seq = 500u;
+    CHECK(pacer.validate_correction(c_forged) == b70::TpPrefetchPacerStatus::InvalidTicket);
+
+    // Reconfigure bumps epoch: spoofing new epoch onto old correction_seq=1 MUST fail!
+    CHECK(pacer.configure(cfg) == b70::TpPrefetchPacerStatus::Ok);
+    auto c_spoof_ep = c1;
+    c_spoof_ep.pacer_epoch = pacer.epoch();
+    CHECK(pacer.validate_correction(c_spoof_ep) == b70::TpPrefetchPacerStatus::InvalidTicket);
+
+    CHECK(pacer.shutdown() == b70::TpPrefetchPacerStatus::Ok);
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +373,7 @@ int main() {
     test_overflow_safe_pacing_ceilings_and_budget();
     test_strict_layer_format_guard_and_foreign_rejection();
     test_concurrent_tsan_stress();
+    test_monotonic_seq_anti_forgery_window_close_and_rollback();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();
