@@ -618,6 +618,7 @@ Style genome (duotone-hixffp):
         <tbody>
             <tr><th scope="row"><a href="#speed-video">MiniMax-H3</a><small>Video + stereo sound</small></th><td><ul><li>BF16 (pruned) with an INT8 text encoder · <strong>2 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-video">LTX 2.5 22B</a><small>Video + stereo sound</small></th><td><ul><li>BF16 distilled · <strong>4 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
+            <tr><th scope="row"><a href="#speeds">MiniCPM-o 5.5</a><small>Text chat only so far. Tested on a build newer than v2.9</small></th><td><ul><li>Q4_K_M · <strong>1 card</strong></li></ul></td><td></td><td>Runs</td></tr>
             <tr><th scope="row"><a href="#speed-nemochonk">NemoChonk Nano 95B-A7B Preview</a><small>Chat. Needs v2.8 or newer, about 45 GiB of system RAM and the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>UD-Q4_K_XL · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speed-muse">Muse Glimmer 1.5 30B</a><small>Chat, images</small></th><td><ul><li>INT4 Q4_K · <strong>1, 2 or 4 cards</strong></li><li>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-deepseek">DeepSeek V4.1 Flash 1214 748B</a><small>Chat, code</small></th><td><ul><li>UD-IQ2_XXS · <strong>1 to 6 cards</strong></li><li>UD-Q3_K_XL · <strong>4 or 6 cards</strong></li><li>GSQ-RCO-IQ2_XXS · <strong>6 cards</strong></li></ul><small>DSpark is fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">on hold</a>: use <code style="white-space:nowrap">--no-drafter</code> unless you are testing the draft.</small></td><td>DSpark</td><td>Deep</td></tr>
@@ -1022,7 +1023,7 @@ b70 run lfm3-1.7b</pre></div>
           <div>
             <h4>LTX 2.5 <small>4 B70s</small></h4>
             <p class="arrival"><strong>5.03</strong> s</p>
-            <p class="bench-note">A six-second clip at 256×256 on Arcane v2.8. ComfyUI took 5.24 s on the same cards. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">Test details</a></p>
+            <p class="bench-note">A six-second clip at 256×256, tested with the v2.8 release. ComfyUI took 5.24 s on the same cards. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">Test details</a></p>
           </div>
         </div>
       </article>
@@ -1086,6 +1087,11 @@ b70 run lfm3-1.7b</pre></div>
               <th scope="row">Muse Glimmer 1.5 30B<br><small>GSQ-RCO-IQ3_XXS + DFlash-2 · 1 card</small></th>
               <td>233.1 / 652.1*<br><small>8K prompt</small></td>
               <td><strong>64.5 Lossless</strong><br>141.9 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">12 prompts, Dec 27</a></small></td>
+            </tr>
+            <tr>
+              <th scope="row">MiniCPM-o 5.5<br><small>Q4_K_M, no draft · 1 card</small></th>
+              <td>1,871.9 / 2,515.9<br><small>8K prompt</small></td>
+              <td><strong>131.8 Lossless</strong><br>134.5 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">Three short prompts, Dec 30</a></small></td>
             </tr>
             <tr>
               <th scope="row">LFM2.5 2.6B<br><small>Q8_0, no draft · 1 card</small></th>
