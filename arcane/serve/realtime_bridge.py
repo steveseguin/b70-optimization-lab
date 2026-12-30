@@ -550,6 +550,9 @@ class _Turn:
     status: str = "in_progress"
     spec: _ResponseSpec = field(default_factory=_ResponseSpec)
     source_items: tuple[_Item, ...] = ()
+    committed_text: list[Clause] = field(default_factory=list)
+    text_sealed: bool = False
+    text_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def clauses(self) -> list[Clause]:
@@ -1945,6 +1948,10 @@ class RealtimeSession:
         self.turn_epoch += 1
         turn.llm_cancel_ev.set()
         self.ws.drop_queued(turn.tag)
+        # Total order with ws._writer's on_dequeue() under ws._cond: every delta popped before
+        # drop_queued() is already in turn.committed_text; sealing here prevents any late append (#803).
+        with turn.text_lock:
+            turn.text_sealed = True
         call, tx, turn.tx = turn.tts_call, turn.tx, None
         if call is not None:
             self._post.append(call.abort)
@@ -1967,7 +1974,13 @@ class RealtimeSession:
         if self._video_session is not None:
             self._video_session.audio_gate.set_audio_busy(False)
         turn.status = status
-        heard_ms = float("inf") if (status == "completed" or self._tts is None) else turn.delivered * 1000 // TTS_RATE
+        if self._tts is None:
+            with turn.text_lock:
+                turn.text_sealed = True
+                turn.clauses[:] = list(turn.committed_text)
+            heard_ms = float("inf")
+        else:
+            heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
         turn.item.cut(heard_ms if truncate_ms is None else min(heard_ms, truncate_ms))
         if not turn.clauses and turn.store_in_conversation:  # the client has never heard of this item
             self.items = [item for item in self.items if item is not turn.item]
@@ -2169,15 +2182,30 @@ class RealtimeSession:
                     self._end_turn(turn, "failed", exc)
 
     def _emit_text(self, turn: _Turn, text: str) -> bool:
-        """Emit text-only streaming delta when running /v1/realtime without external --voice-server TTS."""
+        """Emit text-only streaming delta when running /v1/realtime without external --voice-server TTS.
+
+        Commits the text clause at the WebSocket writer dequeue boundary (via ``on_dequeue``) rather
+        than before queueing, so a cancelled turn never resurrects a dropped delta into ``response.*.done``
+        or subsequent conversation history (#803). Uses leaf lock ``turn.text_lock`` (never acquires
+        ``self._lock``) to preserve strict ``ws._cond -> turn.text_lock`` lock ordering.
+        """
         text_delta = "response.output_text.delta" if turn.ga else "response.text.delta"
         with self._section():
             if turn.halted or self._turn is not turn:
                 return False
-            turn.clauses.append(Clause(text, 0, 0, 0))
             message = json.dumps({"type": text_delta, "event_id": _id("event"), **turn.ref, "delta": text})
-        return self.ws.send(message, tag=turn.tag,
-                            guard=lambda: self.turn_epoch == turn.epoch and not turn.halted)
+
+        def on_dequeue(t: _Turn = turn, txt: str = text) -> None:
+            with t.text_lock:
+                if not t.text_sealed and not t.halted:
+                    t.committed_text.append(Clause(txt, 0, 0, 0))
+
+        return self.ws.send(
+            message,
+            tag=turn.tag,
+            guard=lambda: self.turn_epoch == turn.epoch and not turn.halted,
+            on_dequeue=on_dequeue,
+        )
 
     def _speak(self, turn: _Turn, text: str, pcm: bytes, *, first: bool = True) -> bool:
         ref = turn.ref

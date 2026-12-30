@@ -2174,7 +2174,7 @@ def run_suite_c_w75m5m_video_matrix(
 def _extract_ws_response_text(events: list[dict[str, Any]], done_event: dict[str, Any]) -> str:
     parts: list[str] = []
     for ev in events:
-        if ev.get("type") == "response.text.delta" and isinstance(ev.get("delta"), str):
+        if ev.get("type") in ("response.text.delta", "response.output_text.delta") and isinstance(ev.get("delta"), str):
             parts.append(ev["delta"])
     if parts:
         return "".join(parts)
@@ -2220,7 +2220,9 @@ def run_suite_d_796_realtime_ws(
         b64s = [base64.b64encode(f.rgb_bytes).decode("ascii") for f in frames]
         live_checks: dict[str, Any] = {}
         with ws.ws_connect(ws_url, protocols=("realtime",), timeout=20.0) as cli:
-            _ws_recv_until(cli, {"session.created"})
+            created_ev, _ = _ws_recv_until(cli, {"session.created"})
+            session_modalities = list((created_ev.get("session") or {}).get("modalities") or [])
+            has_audio_stt = "audio" in session_modalities
 
             # Check 1: Ordered multi-frame timestamps + real adapter IDs + 2 committed turns
             cli.send(json.dumps({
@@ -2418,11 +2420,12 @@ def run_suite_d_796_realtime_ws(
                 "negative_leakage_ok": negative_leakage_ok,
             }
 
-            # Check 5: Multi-frame cache turnover + audio buffer interleave
+            # Check 5: Multi-frame cache turnover + audio buffer interleave (when --voice-server audio is active)
             pcm_b64 = base64.b64encode(b"\x00\x00" * 480).decode("ascii")
             turnover_ids: list[int] = []
             for idx, ts_ms in ((5, 600), (6, 700), (7, 800)):
-                cli.send(json.dumps({"type": "input_audio_buffer.append", "audio": pcm_b64}))
+                if has_audio_stt:
+                    cli.send(json.dumps({"type": "input_audio_buffer.append", "audio": pcm_b64}))
                 cli.send(json.dumps({
                     "type": "input_video_buffer.append",
                     "width": frames[idx].width, "height": frames[idx].height,
@@ -2432,7 +2435,8 @@ def run_suite_d_796_realtime_ws(
                 pm = (p_ev.get("commit_receipt") or {}).get("metadata") or {}
                 if isinstance(pm.get("first_id"), int):
                     turnover_ids.append(pm["first_id"])
-            cli.send(json.dumps({"type": "input_audio_buffer.clear"}))
+            if has_audio_stt:
+                cli.send(json.dumps({"type": "input_audio_buffer.clear"}))
             cli.send(json.dumps({
                 "type": "conversation.item.create",
                 "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize latest frame after turnover."}]},
@@ -2447,6 +2451,7 @@ def run_suite_d_796_realtime_ws(
                     and len(set(turnover_ids)) == 3
                     and turn_status == "completed"
                 ),
+                "audio_interleave_active": has_audio_stt,
                 "turnover_first_ids": turnover_ids,
                 "post_turnover_status": turn_status,
             }
