@@ -1376,6 +1376,7 @@ jobs:
             -Iarcane/include/runtime \
             arcane/tests/test_graphprof_timeline_cpu.cpp -o "$RUNNER_TEMP/test_graphprof_timeline_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_graphprof_timeline_cpu"
+          python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest
