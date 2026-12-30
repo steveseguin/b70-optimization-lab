@@ -18,6 +18,10 @@
 //   - blocks 7..26 on P / 4 tokens, post LayerNorm;
 //   - mm: concat of 2 x 2 tokens [P / 16][4608] -> LayerNorm -> 4608 -> GELU (erf) -> proj_dim.
 //
+// Wave-75M5H: chunks of one picture with the same size run as one batch of rows. Row-local work (LayerNorm, GEMMs,
+// gathers, merges) is launched once for all of them; full attention is launched per chunk, so no chunk ever attends to
+// another and every row keeps the bits of a chunk encoded alone.
+//
 // The part before B70_MINICPMO_CPU_ONLY needs the C++ standard library only. This header reads no process environment:
 // the caller passes fast_fp16. Every kernel requests 128 GRFs. Host staging uses ordinary pageable vectors.
 
@@ -48,10 +52,15 @@ inline constexpr int MAX_SLICES = 9;
 inline constexpr int KP = 3 * PATCH * PATCH;   // 588 values per patch
 inline constexpr int KP_PAD = 592;             // the same, rounded up to the GEMM's 16-column tiles
 inline constexpr int MAX_IMAGE_SIDE = 65536;
-// Device scratch is allocated for RESERVED_PATCHES and grows up to MAX_CHUNK_PATCHES. The planner keeps ordinary
-// pictures near 1024 patches; a very elongated one (one side rounded up to 56) can need several times that.
+// Device scratch is allocated for RESERVED_PATCHES and grows up to MAX_BATCH_PATCHES (6144). The planner keeps ordinary
+// pictures near 1024 patches; a very elongated single chunk (one side rounded up to 56) is capped at MAX_CHUNK_PATCHES (4096).
 inline constexpr int RESERVED_PATCHES = 2048;
 inline constexpr int MAX_CHUNK_PATCHES = 4096;
+// Limits of one batch of equally sized chunks: chosen from BMG-G31 timing where B=8 regresses +19.7 ms vs B=4 on 1080p
+// Balanced while balanced splits (1080p: 4+4, 720p: 6, 896: 5) hit peak throughput with ~93 MiB less scratch (~280 MiB at 6144p).
+inline constexpr int MAX_BATCH_PATCHES = 6144;
+inline constexpr int MAX_BATCH_CHUNKS = 6;
+static_assert(MAX_BATCH_PATCHES >= MAX_CHUNK_PATCHES);
 
 struct SliceBox { int x, y, w, h; };
 
@@ -246,20 +255,43 @@ inline int checked_patches(int nx, int ny) {
     return int(patches);
 }
 
-// [ny][nx][3] -> [patches][stride]: raster patches, each [channel][ky][kx], zero-filled past KP.
-inline std::vector<float> patchify_hwc(const float* hwc, int nx, int ny, int stride = KP_PAD) {
-    if (!hwc || stride < KP) throw std::invalid_argument("minicpmo vision: bad patch arguments");
-    const int patches = checked_patches(nx, ny), gw = nx / PATCH;
-    std::vector<float> out(size_t(patches) * size_t(stride), 0.0f);
+// [ny][nx][3] -> [patches][stride]: raster patches, each [channel][ky][kx]. Columns past KP are not written.
+inline void patchify_hwc_into(const float* hwc, int nx, int ny, int stride, float* out) {
+    if (!hwc || !out || stride < KP) throw std::invalid_argument("minicpmo vision: bad patch arguments");
+    checked_patches(nx, ny);
+    const int gw = nx / PATCH;
     for (int y = 0; y < ny; ++y) {
         const float* row = hwc + size_t(y) * size_t(nx) * 3;
         for (int x = 0; x < nx; ++x) {
-            float* dst = out.data() + (size_t(y / PATCH) * size_t(gw) + size_t(x / PATCH)) * size_t(stride) +
+            float* dst = out + (size_t(y / PATCH) * size_t(gw) + size_t(x / PATCH)) * size_t(stride) +
                          size_t(y % PATCH) * PATCH + size_t(x % PATCH);
             for (int c = 0; c < 3; ++c) dst[c * PATCH * PATCH] = row[size_t(x) * 3 + size_t(c)];
         }
     }
+}
+
+// The same into a new buffer, zero-filled past KP.
+inline std::vector<float> patchify_hwc(const float* hwc, int nx, int ny, int stride = KP_PAD) {
+    if (!hwc || stride < KP) throw std::invalid_argument("minicpmo vision: bad patch arguments");
+    std::vector<float> out(size_t(checked_patches(nx, ny)) * size_t(stride), 0.0f);
+    patchify_hwc_into(hwc, nx, ny, stride, out.data());
     return out;
+}
+
+// The chunks still to encode that share chunk `first`'s size, balanced evenly so large counts split as 4+4 / 5+4
+// instead of leaving a short tail. first is not done.
+template <class Chunk>
+std::vector<size_t> next_batch(const std::vector<Chunk>& chunks, const std::vector<bool>& done, size_t first) {
+    const int nx = chunks[first].nx, ny = chunks[first].ny;
+    const size_t cap = size_t(std::min(MAX_BATCH_CHUNKS, MAX_BATCH_PATCHES / checked_patches(nx, ny)));
+    std::vector<size_t> same;
+    for (size_t i = first; i < chunks.size(); ++i)
+        if (!done[i] && chunks[i].nx == nx && chunks[i].ny == ny) same.push_back(i);
+    if (same.empty()) return {};
+    const size_t n_batches = (same.size() + cap - 1) / cap;
+    const size_t bsz = (same.size() + n_batches - 1) / n_batches;
+    if (same.size() > bsz) same.resize(bsz);
+    return same;
 }
 
 }  // namespace detail
@@ -691,6 +723,11 @@ struct Props {
     }
 };
 
+// Gather indices of a grid of n patches: position [n], window [n], inverse window [n], first merge [4][n / 4], second
+// merge [4][n / 16].
+inline constexpr size_t index_count(size_t n) { return 4 * n + n / 4; }
+inline constexpr size_t INDEX_SLOT_BYTES = index_count(MAX_CHUNK_PATCHES) * sizeof(int32_t);   // 69632
+
 inline float wg_sum(sycl::nd_item<1> it, float v, float* slm) {
     const auto sg = it.get_sub_group();
     for (int o = SG / 2; o > 0; o >>= 1) v = v + sycl::permute_group_by_xor(sg, v, o);
@@ -727,38 +764,42 @@ struct LayerNormKernel : Props {
     }
 };
 
-// y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats.
+// y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats. All chunks of a batch share idx [rows]: chunk b writes
+// y rows b * rows + t and reads x rows b * x_rows + idx[t] (x_rows = 0: every chunk reads the same table).
 template <bool Add>
 struct GatherRowsKernel : Props {
     const float* x;
     const int32_t* idx;
     float* y;
-    void operator()(sycl::nd_item<2> it) const {
-        const size_t t = it.get_global_id(0), c = it.get_global_id(1);
-        const float v = x[size_t(idx[t]) * C + c];
-        float* out = y + t * C + c;
+    int rows, x_rows;
+    void operator()(sycl::nd_item<3> it) const {
+        const size_t b = it.get_global_id(0), t = it.get_global_id(1), c = it.get_global_id(2);
+        const float v = x[(b * size_t(x_rows) + size_t(idx[t])) * C + c];
+        float* out = y + (b * size_t(rows) + t) * C + c;
         if constexpr (Add) *out = *out + v;
         else *out = v;
     }
 };
 
-// cat[t] = the four rows x[idx[p][t]] side by side; mean[t] = their average when Mean. idx is [4][n].
+// cat[t] = the four rows x[idx[p][t]] side by side; mean[t] = their average when Mean. idx is [4][rows] and shared by
+// all chunks of a batch: chunk b reads x rows from b * rows * WIN and writes rows from b * rows.
 template <bool Mean>
 struct Concat4Kernel : Props {
     const float* x;
     const int32_t* idx;
     float *cat, *mean;
-    int n;
-    void operator()(sycl::nd_item<2> it) const {
-        const size_t t = it.get_global_id(0), c = it.get_global_id(1);
+    int rows;
+    void operator()(sycl::nd_item<3> it) const {
+        const size_t b = it.get_global_id(0), t = it.get_global_id(1), c = it.get_global_id(2);
+        const size_t x0 = b * size_t(rows) * WIN, out = b * size_t(rows) + t;
         float sum = 0.0f;
 #pragma unroll
         for (int p = 0; p < WIN; ++p) {
-            const float v = x[size_t(idx[size_t(p) * n + t]) * C + c];
-            cat[(t * WIN + p) * C + c] = v;
+            const float v = x[(x0 + size_t(idx[size_t(p) * rows + t])) * C + c];
+            cat[(out * WIN + p) * C + c] = v;
             sum = p == 0 ? v : sum + v;
         }
-        if constexpr (Mean) mean[t * C + c] = sum * 0.25f;
+        if constexpr (Mean) mean[out * C + c] = sum * 0.25f;
     }
 };
 
@@ -920,20 +961,35 @@ public:
         EncodedImage image;
         image.grid_x = plan.grid_x;
         image.grid_y = plan.grid_y;
-        image.chunks.reserve(chunks.size());
-        for (PreprocChunk& chunk : chunks) {
-            EncodedChunk out;
-            out.nx = chunk.nx;
-            out.ny = chunk.ny;
-            out.grid_x = chunk.nx / ALIGN;
-            out.grid_y = chunk.ny / ALIGN;
+        image.chunks.resize(chunks.size());
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            EncodedChunk& out = image.chunks[i];
+            out.nx = chunks[i].nx;
+            out.ny = chunks[i].ny;
+            out.grid_x = out.nx / ALIGN;
+            out.grid_y = out.ny / ALIGN;
             out.n_tokens = out.grid_x * out.grid_y;
-            out.is_slice = chunk.is_slice;
-            out.embd = encode_preproc_chunk(chunk.rgb_hwc.data(), chunk.nx, chunk.ny, fast_fp16,
-                                            timing ? &local_t : nullptr);
-            if (keep_preproc) out.preproc_rgb = std::move(chunk.rgb_hwc);
-            else std::vector<float>().swap(chunk.rgb_hwc);
-            image.chunks.push_back(std::move(out));
+            out.is_slice = chunks[i].is_slice;
+        }
+        // Equally sized chunks share a pass; each result returns to its chunk's own place.
+        std::vector<bool> done(chunks.size(), false);
+        for (size_t first = 0; first < chunks.size(); ++first) {
+            if (done[first]) continue;
+            std::vector<size_t> members = detail::next_batch(chunks, done, first);
+            const int nx = chunks[first].nx, ny = chunks[first].ny;
+            members.resize(size_t(reserve_batch(detail::checked_patches(nx, ny), int(members.size()))));
+            std::vector<const float*> pixels;
+            std::vector<std::vector<float>*> rows;
+            for (size_t i : members) {
+                pixels.push_back(chunks[i].rgb_hwc.data());
+                rows.push_back(&image.chunks[i].embd);
+            }
+            encode_batch(pixels, nx, ny, fast_fp16, rows, timing ? &local_t : nullptr);
+            for (size_t i : members) {
+                if (keep_preproc) image.chunks[i].preproc_rgb = std::move(chunks[i].rgb_hwc);
+                else std::vector<float>().swap(chunks[i].rgb_hwc);
+                done[i] = true;
+            }
         }
         local_t.chunks = int(image.chunks.size());
         if (timers) {
@@ -960,48 +1016,26 @@ public:
     std::vector<float> encode_preproc_chunk(const float* preproc_hwc, int nx, int ny, bool fast_fp16 = false,
                                             StageTimers* timers = nullptr) {
         if (!preproc_hwc) throw std::invalid_argument("minicpmo vision: no chunk");
-        const int patches = detail::checked_patches(nx, ny);
-        std::vector<float> pixels;
-        if (timers) {
-            const auto t0 = std::chrono::steady_clock::now();
-            pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
-            timers->patchify_hwc_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        } else {
-            pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
-        }
-        std::vector<float> out(size_t(patches / (MERGE * MERGE)) * size_t(proj));
-        const detail::DrainOnThrow drain(q);   // declared after the host buffers: drains before they are freed
-        reserve_scratch(patches);
-        if (timers) {
-            const auto t_idx = std::chrono::steady_clock::now();
-            prepare_indices(nx / PATCH, ny / PATCH);
-            timers->index_upload_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx).count();
-            const auto t_h2d = std::chrono::steady_clock::now();
-            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
-            q.wait_and_throw();
-            timers->d2h_h2d_handoff_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_h2d).count();
-            const auto t_vit = std::chrono::steady_clock::now();
-            forward(patches, fast_fp16);
-            q.wait_and_throw();
-            timers->vit_gpu_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vit).count();
-            const auto t_d2h = std::chrono::steady_clock::now();
-            q.memcpy(out.data(), d_out, out.size() * sizeof(float));
-            q.wait_and_throw();
-            timers->d2h_h2d_handoff_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d2h).count();
-        } else {
-            prepare_indices(nx / PATCH, ny / PATCH);
-            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
-            q.wait_and_throw();
-            forward(patches, fast_fp16);
-            q.memcpy(out.data(), d_out, out.size() * sizeof(float));
-            q.wait_and_throw();
-        }
+        std::vector<float> out;
+        encode_batch({preproc_hwc}, nx, ny, fast_fp16, {&out}, timers);
         return out;
+    }
+
+    // Batch of equally sized normalized chunks, each [ny][nx][3] -> [(nx / 56) * (ny / 56)][proj_dim].
+    std::vector<std::vector<float>> encode_preproc_batch(const std::vector<const float*>& chunks_hwc, int nx, int ny,
+                                                         bool fast_fp16 = false, StageTimers* timers = nullptr) {
+        if (chunks_hwc.empty()) throw std::invalid_argument("minicpmo vision: empty batch");
+        const int n_chunk = detail::checked_patches(nx, ny);
+        if (chunks_hwc.size() > size_t(MAX_BATCH_CHUNKS) || int64_t(chunks_hwc.size()) * n_chunk > MAX_BATCH_PATCHES)
+            throw std::invalid_argument("minicpmo vision: batch exceeds MAX_BATCH limits");
+        for (const float* p : chunks_hwc)
+            if (!p) throw std::invalid_argument("minicpmo vision: null chunk in batch");
+        std::vector<std::vector<float>> outs(chunks_hwc.size());
+        std::vector<std::vector<float>*> ptrs;
+        ptrs.reserve(outs.size());
+        for (auto& o : outs) ptrs.push_back(&o);
+        encode_batch(chunks_hwc, nx, ny, fast_fp16, ptrs, timers);
+        return outs;
     }
 
 private:
@@ -1023,11 +1057,18 @@ private:
     Norm merger_ln, ds_ln, post_ln, input_norm;
     Linear merger_qkv, merger_o, ds_up, ds_down, mm_up, mm_down;
 
-    int scratch_patches = 0, cached_gw = 0, cached_gh = 0;
+    // The packed gather indices of one patch grid. Two slots, because a sliced picture alternates between its overview's
+    // and its slices' grid.
+    struct IndexSlot { int gw = 0, gh = 0; int32_t* data = nullptr; };
+    std::array<IndexSlot, 2> index_slots{};
+    size_t index_slot = 0;   // the slot used last; a miss replaces the other one
+
+    int scratch_patches = 0;
     size_t ff_bytes = 0;
     float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
     float* d_out = nullptr;
-    int32_t *d_pos_idx = nullptr, *d_win_idx = nullptr, *d_inv_idx = nullptr, *d_ds_idx = nullptr, *d_final_idx = nullptr;
+    const int32_t *d_pos_idx = nullptr, *d_win_idx = nullptr, *d_inv_idx = nullptr, *d_ds_idx = nullptr;
+    const int32_t* d_final_idx = nullptr;   // the five point into the slot used last
 
     // ---- loading ----
 
@@ -1250,10 +1291,33 @@ private:
 
     // ---- scratch ----
 
+    // Scratch for a batch of `count` chunks of n_chunk patches. When the card cannot hold it, the batch is halved until
+    // it fits; only a single chunk that does not fit is an error. Returns the batch size. Queue idle.
+    int reserve_batch(int n_chunk, int count) {
+        for (;; count /= 2) {
+            try {
+                reserve_scratch(n_chunk * count);
+                return count;
+            } catch (const std::bad_alloc&) {
+                if (count <= 1) throw;
+            } catch (const sycl::exception& e) {
+                if (count <= 1 || e.code() != sycl::errc::memory_allocation) throw;
+            } catch (const std::runtime_error& e) {
+                const std::string_view msg(e.what());
+                const bool oom = msg.find("VRAM") != std::string_view::npos || msg.find("OOM") != std::string_view::npos;
+                if (count <= 1 || !oom) throw;
+            }
+        }
+    }
+
     // Only called with the queue idle. After a failed growth the encoder has no scratch and the next call retries.
+    // `patches` counts all chunks of a batch. 6144 patches take 47232 + proj / 4 bytes each: ~280 MiB at proj = 2048.
     void reserve_scratch(int patches) {
         if (patches <= scratch_patches) return;
-        scratch_patches = cached_gw = cached_gh = 0;
+        if (patches > MAX_BATCH_PATCHES) throw std::logic_error("minicpmo vision: batch too large");
+        scratch_patches = 0;
+        index_slots = {};
+        index_slot = 0;
         d_pix = d_x = d_xn = d_att = d_qkv = d_ff = d_out = nullptr;
         d_pos_idx = d_win_idx = d_inv_idx = d_ds_idx = d_final_idx = nullptr;
         ff_bytes = 0;
@@ -1271,36 +1335,81 @@ private:
         const size_t pix = take(p * KP_PAD * sizeof(float)), x = take(row), xn = take(row), att = take(row);
         const size_t qkv = take(3 * row), ff = take(hidden);
         const size_t out = take((p + 15) / 16 * size_t(proj) * sizeof(float));
-        const size_t idx = p * sizeof(int32_t);
-        const size_t pos_i = take(idx), win_i = take(idx), inv_i = take(idx), ds_i = take(idx), final_i = take(idx);
+        const std::array<size_t, 2> idx{take(detail::INDEX_SLOT_BYTES), take(detail::INDEX_SLOT_BYTES)};
         uint8_t* base = scratch.reserve(device, used);
         auto f32 = [&](size_t off) { return reinterpret_cast<float*>(base + off); };
-        auto i32 = [&](size_t off) { return reinterpret_cast<int32_t*>(base + off); };
         d_pix = f32(pix); d_x = f32(x); d_xn = f32(xn); d_att = f32(att); d_qkv = f32(qkv); d_ff = f32(ff);
         d_out = f32(out);
-        d_pos_idx = i32(pos_i); d_win_idx = i32(win_i); d_inv_idx = i32(inv_i); d_ds_idx = i32(ds_i);
-        d_final_idx = i32(final_i);
+        for (size_t i = 0; i < idx.size(); ++i) index_slots[i].data = reinterpret_cast<int32_t*>(base + idx[i]);
         ff_bytes = hidden;
         scratch_patches = patches;
     }
 
+    // Points d_*_idx at the indices of a gw x gh patch grid; one upload when neither slot holds them.
     void prepare_indices(int gw, int gh) {
-        if (gw == cached_gw && gh == cached_gh) return;   // the chunks of one picture mostly share a grid
-        cached_gw = cached_gh = 0;
-        auto put = [&](int32_t* dst, const std::vector<int32_t>& v) {
-            q.memcpy(dst, v.data(), v.size() * sizeof(int32_t));
+        const size_t n = size_t(gw) * size_t(gh);
+        size_t at = index_slot;
+        if (index_slots[at].gw != gw || index_slots[at].gh != gh) at ^= 1;
+        IndexSlot& slot = index_slots[at];
+        if (slot.gw != gw || slot.gh != gh) {
+            slot.gw = slot.gh = 0;   // stays empty when the upload fails
+            std::vector<int32_t> packed;
+            packed.reserve(detail::index_count(n));
+            auto put = [&](const std::vector<int32_t>& v) { packed.insert(packed.end(), v.begin(), v.end()); };
+            put(build_pos_indices(gw, gh, POS_GRID));
+            const MergerIndices m = build_window_and_ds_indices(gw, gh);
+            put(m.window_idx);
+            put(m.inv_window_idx);
+            for (const auto& v : m.vit_ds_idx) put(v);
+            for (const auto& v : m.final_ds_idx) put(v);
+            if (packed.size() != detail::index_count(n) || packed.size() * sizeof(int32_t) > detail::INDEX_SLOT_BYTES)
+                throw std::logic_error("minicpmo vision: bad index layout");
+            q.memcpy(slot.data, packed.data(), packed.size() * sizeof(int32_t));
             q.wait_and_throw();
-        };
-        put(d_pos_idx, build_pos_indices(gw, gh, POS_GRID));
-        const MergerIndices m = build_window_and_ds_indices(gw, gh);
-        put(d_win_idx, m.window_idx);
-        put(d_inv_idx, m.inv_window_idx);
-        for (size_t p = 0; p < WIN; ++p) {
-            put(d_ds_idx + p * m.vit_ds_idx[p].size(), m.vit_ds_idx[p]);
-            put(d_final_idx + p * m.final_ds_idx[p].size(), m.final_ds_idx[p]);
+            slot.gw = gw;
+            slot.gh = gh;
         }
-        cached_gw = gw;
-        cached_gh = gh;
+        index_slot = at;
+        d_pos_idx = slot.data;
+        d_win_idx = d_pos_idx + n;
+        d_inv_idx = d_win_idx + n;
+        d_ds_idx = d_inv_idx + n;
+        d_final_idx = d_ds_idx + n;
+    }
+
+    // Normalized chunks of one size, each [ny][nx][3] -> (*out[b]) [(nx / 56) * (ny / 56)][proj_dim].
+    void encode_batch(const std::vector<const float*>& chunks, int nx, int ny, bool fast,
+                      const std::vector<std::vector<float>*>& out, StageTimers* timers) {
+        // With timers every stage ends with a wait, so its time includes the device work.
+        auto stage = [&](double StageTimers::*ms, auto&& work) {
+            if (!timers) { work(); return; }
+            const auto t0 = std::chrono::steady_clock::now();
+            work();
+            q.wait_and_throw();
+            timers->*ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        const int n_chunk = detail::checked_patches(nx, ny), batch = int(chunks.size());
+        const size_t in_floats = size_t(n_chunk) * KP_PAD, out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+        std::vector<float> pixels;
+        stage(&StageTimers::patchify_hwc_ms, [&] {
+            pixels.assign(chunks.size() * in_floats, 0.0f);
+            for (size_t b = 0; b < chunks.size(); ++b)
+                detail::patchify_hwc_into(chunks[b], nx, ny, KP_PAD, pixels.data() + b * in_floats);
+        });
+        for (std::vector<float>* rows : out) rows->resize(out_floats);
+        const detail::DrainOnThrow drain(q);   // declared after the host buffers: drains before they are freed
+        reserve_scratch(batch * n_chunk);
+        stage(&StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
+        stage(&StageTimers::d2h_h2d_handoff_ms, [&] {
+            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
+            q.wait_and_throw();
+        });
+        stage(&StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, batch, fast); });
+        stage(&StageTimers::d2h_h2d_handoff_ms, [&] {
+            for (size_t b = 0; b < out.size(); ++b)
+                q.memcpy(out[b]->data(), d_out + b * out_floats, out_floats * sizeof(float));
+            q.wait_and_throw();
+        });
     }
 
     // ---- graph ----
@@ -1317,18 +1426,28 @@ private:
                 Activation act = Activation::none) {
         ::b70::vit_xe2::matmul<hf>(q, w.w, x, y, w.b, nullptr, w.rows, w.cols, n, add, act, fast);
     }
-    static sycl::nd_range<2> row_range(int n) { return {{size_t(n), size_t(C)}, {1, size_t(detail::GATHER_WG)}}; }
+    // [batch][rows][C]
+    static sycl::nd_range<3> row_range(int batch, int rows) {
+        return {{size_t(batch), size_t(rows), size_t(C)}, {1, 1, size_t(detail::GATHER_WG)}};
+    }
     template <bool Add>
-    void gather(const float* x, const int32_t* idx, float* y, int n) {
-        q.parallel_for(row_range(n), detail::GatherRowsKernel<Add>{{}, x, idx, y});
+    void gather(const float* x, const int32_t* idx, float* y, int batch, int rows, int x_rows) {
+        q.parallel_for(row_range(batch, rows), detail::GatherRowsKernel<Add>{{}, x, idx, y, rows, x_rows});
     }
 
-    // One pre-LN transformer block, in place on x. att is a [n][C] temporary.
-    void block(const Block& b, float* x, float* att, int n, bool fast) {
+    // One pre-LN transformer block, in place on x: `batch` chunks of n_chunk rows. att is a [batch * n_chunk][C] temporary.
+    void block(const Block& b, float* x, float* att, int n_chunk, int batch, bool fast) {
+        const int n = batch * n_chunk;
         norm(x, b.ln1, d_xn, n, C);
         linear(b.qkv, d_xn, d_qkv, n, fast);
-        ::b70::vit_xe2::launch_attention<HD>(q, d_qkv, d_qkv + C, d_qkv + 2 * C, att, n, NH, 3 * C, attention_scale(),
-                                             d_ff, ff_bytes);
+        // One sequence per chunk. The in-order queue lets them take turns with the packed tiles in d_ff; n_chunk is a
+        // multiple of 4 here, so every chunk's rows start on a 64-byte boundary.
+        for (int c = 0; c < batch; ++c) {
+            const size_t row = size_t(c) * size_t(n_chunk);
+            const float* qkv = d_qkv + row * 3 * C;
+            ::b70::vit_xe2::launch_attention<HD>(q, qkv, qkv + C, qkv + 2 * C, att + row * C, n_chunk, NH, 3 * C,
+                                                 attention_scale(), d_ff, ff_bytes);
+        }
         linear(b.o, att, x, n, fast, true);
         norm(x, b.ln2, d_xn, n, C);
         linear(b.up, d_xn, d_ff, n, fast, false, Activation::gelu_tanh);
@@ -1336,35 +1455,40 @@ private:
     }
     static float attention_scale() { return 1.0f / std::sqrt(float(HD)); }
 
-    // d_pix [n][KP_PAD] -> d_out [n / 16][proj].
-    void forward(int n, bool fast) {
-        const int n_ds = n / WIN, n_out = n_ds / WIN;
-        float *x = d_x, *tmp = d_att;
-        gather<false>(pos_table, d_pos_idx, x, n);
-        linear(patch, d_pix, x, n, fast, true);   // (conv + bias) + position
-        for (int l = 0; l <= MERGER_LAYER; ++l) block(blocks[size_t(l)], x, tmp, n, fast);
+    void forward(int n, bool fast) { forward_batch(n, 1, fast); }
 
-        // Window attention: tokens in window order between the two gathers.
+    // d_pix [batch * n_chunk][KP_PAD] -> d_out [batch * n_chunk / 16][proj], chunk after chunk.
+    void forward_batch(int n_chunk, int batch, bool fast) {
+        if (batch < 1 || n_chunk < 1 || n_chunk % (WIN * WIN) || int64_t(batch) * n_chunk > scratch_patches)
+            throw std::logic_error("minicpmo vision: bad batch");
+        const int n_ds_c = n_chunk / WIN, n_out_c = n_ds_c / WIN;
+        const int n = batch * n_chunk, n_ds = batch * n_ds_c, n_out = batch * n_out_c;
+        float *x = d_x, *tmp = d_att;
+        gather<false>(pos_table, d_pos_idx, x, batch, n_chunk, 0);
+        linear(patch, d_pix, x, n, fast, true);   // (conv + bias) + position
+        for (int l = 0; l <= MERGER_LAYER; ++l) block(blocks[size_t(l)], x, tmp, n_chunk, batch, fast);
+
+        // Window attention: tokens in window order between the two gathers. Each window lies inside one chunk.
         norm(x, merger_ln, d_xn, n, C);
-        gather<false>(d_xn, d_win_idx, tmp, n);
+        gather<false>(d_xn, d_win_idx, tmp, batch, n_chunk, n_chunk);
         linear(merger_qkv, tmp, d_qkv, n, fast);
         q.parallel_for(sycl::nd_range<2>({size_t(n_ds), size_t(NH)}, {1, size_t(NH)}),
                        detail::WindowAttentionKernel{{}, d_qkv, d_xn, attention_scale()});
         linear(merger_o, d_xn, tmp, n, fast);
-        gather<true>(tmp, d_inv_idx, x, n);
+        gather<true>(tmp, d_inv_idx, x, batch, n_chunk, n_chunk);
 
         // 2 x 2 merge. The mean goes to tmp, which becomes the token buffer; [n_ds][CAT] fills d_xn exactly.
-        q.parallel_for(row_range(n_ds), detail::Concat4Kernel<true>{{}, x, d_ds_idx, d_xn, tmp, n_ds});
+        q.parallel_for(row_range(batch, n_ds_c), detail::Concat4Kernel<true>{{}, x, d_ds_idx, d_xn, tmp, n_ds_c});
         norm(d_xn, ds_ln, d_xn, n_ds, CAT);
         linear(ds_up, d_xn, d_ff, n_ds, fast, false, Activation::gelu_tanh);
         linear(ds_down, d_ff, tmp, n_ds, fast, true);
         std::swap(x, tmp);
 
-        for (int l = MERGER_LAYER + 1; l < NL; ++l) block(blocks[size_t(l)], x, tmp, n_ds, fast);
+        for (int l = MERGER_LAYER + 1; l < NL; ++l) block(blocks[size_t(l)], x, tmp, n_ds_c, batch, fast);
         norm(x, post_ln, x, n_ds, C);
 
         // Second 2 x 2 merge and projection. This GELU is the erf form.
-        q.parallel_for(row_range(n_out), detail::Concat4Kernel<false>{{}, x, d_final_idx, d_xn, nullptr, n_out});
+        q.parallel_for(row_range(batch, n_out_c), detail::Concat4Kernel<false>{{}, x, d_final_idx, d_xn, nullptr, n_out_c});
         norm(d_xn, input_norm, d_xn, n_out, CAT);
         linear(mm_up, d_xn, d_ff, n_out, fast, false, Activation::gelu_erf);
         linear(mm_down, d_ff, d_out, n_out, fast);
