@@ -504,10 +504,14 @@ class NvidiaOfflineProfileTests(unittest.TestCase):
         local = b"Function k_gemm:\n  REG:64 STACK:0 SHARED:1024 LOCAL:32 CONSTANT[0]:364\n"
         incomplete = b"Function k_gemm:\n  REG:64\n"
         self.assertEqual(self.mod.probe(clean)[0], 0)
-        self.assertEqual(self.mod.probe(dirty)[0], 0)
-        self.assertEqual(self.mod.probe(dirty)[1]["status"], "warn")
-        self.assertEqual(self.mod.probe(local)[0], 0)
-        self.assertEqual(self.mod.probe(local)[1]["status"], "warn")
+        self.assertEqual(self.mod.probe(clean)[1]["spill_bytes"], {"value": 0, "status": "pass"})
+        code_d, row_d = self.mod.probe(dirty)
+        self.assertEqual((code_d, row_d["status"]), (0, "warn"))
+        # Non-zero cuobjdump STACK/LOCAL cannot separate spills from stack frames: never fabricate 0.
+        self.assertEqual(row_d["spill_bytes"], UNSUPPORTED_SPILL)
+        code_l, row_l = self.mod.probe(local)
+        self.assertEqual((code_l, row_l["status"]), (0, "warn"))
+        self.assertEqual(row_l["spill_bytes"], UNSUPPORTED_SPILL)
         self.assert_unsupported(*self.mod.probe(incomplete))
         err_log = (FIXTURES / "ptxas_clean.log").read_bytes() + b"ptxas error    : Out of memory\n"
         self.assertEqual(self.mod.probe(err_log)[0], 1)

@@ -103,8 +103,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 109,322 bytes (106.8 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>e95dc8ed15dc3ae96a408a191b19922ca1e17db0f71a12fc8c50cb4264d53542</code></p>
+          <strong>ikc.pyz · 109,520 bytes (107.0 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>b66a8e391de7cbabd4d9cec75613639a3ba4beaf677a0b3aa20949c91784dd33</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -169,8 +169,8 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
         <p>Swappable per-GPU calibration sheets (bandwidth, caches, launch cost, toolchain ceilings) paired with offline spill scanning and honest A/B timing plans.</p>
         <ul>
           <li><a href="../playbook/hardware/intel-bmg-g31.md">Intel Arc Pro B70 sheet (live)</a></li>
-          <li>AMD &amp; NVIDIA live profiles (Windows pass next)</li>
-          <li>Vulkan B70 profile (live verified)</li>
+          <li><a href="../playbook/hardware/nvidia-titan-rtx.md">NVIDIA TITAN RTX</a> &amp; <a href="../playbook/hardware/amd-rx-9060-xt.md">AMD RX 9060 XT</a> sheets (live)</li>
+          <li><a href="../results/ikc-windows-nvidia-amd.md">Windows NVIDIA + AMD cross-vendor proof</a></li>
         </ul>
       </article>
     </div>
@@ -194,26 +194,26 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
           <tr>
             <td><code>intel-xe</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI, calibrated B70 sheet.</td>
-            <td>Windows <code>LoadLibraryA("ze_loader.dll")</code> loader; B50/B60/Xe-LPG live sheets.</td>
+            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryA("ze_loader.dll")</code> verified), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70 sheet</a>.</td>
+            <td>B50/B60/Xe-LPG live calibrated sheets.</td>
           </tr>
           <tr>
             <td><code>vulkan</code></td>
             <td><strong>Live verified</strong></td>
-            <td><code>L</code> bijection, <code>N</code> FP64 bounds, <code>P-method</code> ABBA timing, and <code>VK_KHR_pipeline_executable_properties</code> stats on Mesa ANV (<code>spill_count=0</code>; <code>spill_bytes=null/unsupported</code>).</td>
-            <td>Additional vendors (Windows AMD/NVIDIA Vulkan statistics).</td>
+            <td><code>L</code> bijection, <code>N</code> FP64 bounds, <code>P-method</code> ABBA timing, and <code>VK_KHR_pipeline_executable_properties</code> stats on Mesa ANV (<code>spill_count=0</code>; <code>spill_bytes=null/unsupported</code>). Extension presence confirmed on Windows NVIDIA 1.4.341 &amp; AMD 1.4.329 LLPC.</td>
+            <td>Live Windows AMD/NVIDIA Vulkan shader statistics capture (requires <code>glslc</code>).</td>
           </tr>
           <tr>
             <td><code>amd-rocm</code></td>
-            <td><strong>Offline ready</strong></td>
-            <td>Pure-stdlib HSACO/ELF AMDGPU metadata parser with checked-in fixtures (zero hardware needed).</td>
-            <td>Live Windows AMD hardware verification &amp; calibrated sheet.</td>
+            <td><strong>Live verified</strong></td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
           </tr>
           <tr>
             <td><code>nvidia-cuda</code></td>
-            <td><strong>Offline ready</strong></td>
-            <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> spill and stack log scanner with checked-in fixtures.</td>
-            <td>Live Windows NVIDIA hardware verification &amp; calibrated sheet.</td>
+            <td><strong>Live verified</strong></td>
+            <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> scanner verified live on Windows NVIDIA TITAN RTX (<code>sm_75</code>, CUDA 12.9: clean=PASS, 2,088 B spill=FAIL, stack=WARN; honest <code>spill_bytes=null/unsupported</code> on nonzero <code>cuobjdump</code> STACK/LOCAL), calibrated <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Ada / Blackwell live calibrated sheets.</td>
           </tr>
         </tbody>
       </table>

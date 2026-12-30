@@ -1429,7 +1429,7 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": False, "error": doc.get("phase2d2_status"), "out": None}, indent=2))
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2))
     return 0
 

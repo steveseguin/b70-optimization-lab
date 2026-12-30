@@ -32,7 +32,7 @@
       "deepseek41": 32,
       "inkling2": 11,
       "gemma4": 10,
-      "qwen35": 5,
+      "qwen35": 6,
       "lfm3": 12,
       "dense": 2,
       "mla_moe": 2,
@@ -798,10 +798,8 @@
       "header": "arcane/include/kernels/dpas/xe_lpg_muse_tiles.hpp",
       "header_path_sha256": "5002480cb4501dd879de4e7db0ad73e963434c8c79503aaf5e779326bafd7c9f",
       "is_registry_layout_header": false,
-      "direct_include_families": [
-        "muse_glimmer"
-      ],
-      "direct_include_count": 1,
+      "direct_include_families": [],
+      "direct_include_count": 0,
       "transitive_include_families": [
         "muse_glimmer"
       ],

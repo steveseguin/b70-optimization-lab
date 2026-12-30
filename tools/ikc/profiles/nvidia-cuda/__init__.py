@@ -133,15 +133,22 @@ def _parse_log(text):
             if k["registers"] is None or k["cuobj_stack"] is None or k["cuobj_local"] is None:
                 return None
             stack_bytes = k["cuobj_stack"] + k["cuobj_local"]
-            stores, loads = 0, 0
             fmt = "cuobjdump"
+            # cuobjdump -res-usage reports REG/STACK/LOCAL without separating
+            # register spills from explicit stack/local frames. Only STACK=0
+            # and LOCAL=0 proves 0 spill bytes; nonzero STACK/LOCAL keeps
+            # spill_bytes=None/unsupported rather than fabricating 0.
+            if stack_bytes == 0:
+                stores, loads, spill_sum = 0, 0, 0
+            else:
+                stores, loads, spill_sum = None, None, None
         else:
             if (not k["header"] and not k["ptxas_info"]) or any(k[f] is None for f in _PTXAS_FIELDS):
                 return None
             stores, loads, stack_bytes = k["spill_stores_bytes"], k["spill_loads_bytes"], k["stack_frame_bytes"]
+            spill_sum = stores + loads
             fmt = "ptxas"
-        spill_sum = stores + loads
-        status = "fail" if spill_sum else ("warn" if stack_bytes else "pass")
+        status = "fail" if (spill_sum or 0) else ("warn" if stack_bytes else "pass")
         rows.append(dict(name=k["name"], format=fmt, registers=k["registers"],
                          spill_stores_bytes=stores, spill_loads_bytes=loads,
                          stack_frame_bytes=stack_bytes, spill_bytes=spill_sum,
@@ -163,7 +170,7 @@ def probe(blob, exit_code=None):
     if not blob or b"\x00" in blob or blob[:4] in (b"\x7fELF", b"\x03\x02\x23\x07", b"\x07\x23\x02\x03"):
         return _unsupported("input is empty, binary, or an ELF/SPIR-V image rather than a build log")
     try:
-        text = blob.decode("utf-8", errors="strict")
+        text = blob.decode("utf-8", errors="strict").lstrip("\ufeff")
     except UnicodeDecodeError:
         return _unsupported("log is not valid UTF-8 text")
     parsed = _parse_log(text)
@@ -182,9 +189,13 @@ def probe(blob, exit_code=None):
     warns = [r for r in rows if r["status"] == "warn"]
     code = 1 if bad else 0
     status = "fail" if bad else ("warn" if warns else "pass")
-    spill_status = "fail" if bad else "pass"
+    if any(r["spill_bytes"] is None for r in rows):
+        spill_bytes = dict(value=None, status="fail" if bad else "unsupported")
+    else:
+        spill_bytes = dict(value=sum(r["spill_bytes"] for r in rows),
+                           status="fail" if bad else "pass")
     result = dict(status=status,
-                  spill_bytes=dict(value=sum(r["spill_bytes"] for r in rows), status=spill_status),
+                  spill_bytes=spill_bytes,
                   stack_frame_bytes=sum(r["stack_frame_bytes"] for r in rows),
                   spills=len(bad), scratch_warnings=len(warns),
                   spill_kernels=bad, scratch_warning_kernels=warns,

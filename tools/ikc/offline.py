@@ -45,7 +45,8 @@ def scan(args):
             message=dict(text=row.get("error") or str(status or "finding")),
             locations=[dict(physicalLocation=dict(artifactLocation=dict(uri=args.artifact.resolve().as_uri())))])]
         sarif = dict(version="2.1.0", runs=[dict(tool=dict(driver=dict(name="IKC")), results=findings)])
-        sarif_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n")
+        sarif_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n",
+                              encoding="utf-8", newline="\n")
     return code, row
 
 
@@ -428,7 +429,7 @@ def cmd_plan(args):
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-                            encoding="utf-8")
+                            encoding="utf-8", newline="\n")
     return 0, doc
 
 
