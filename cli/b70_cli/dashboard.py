@@ -173,7 +173,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <label>Tool dialect
             <select id="f-tool_dialect">
               <option>auto</option><option>chatml_qwen</option><option>gemma4</option><option>inkling2</option>
-              <option>lfm3</option><option>mistral_deepseek</option><option>generic_json</option><option>off</option>
+              <option>lfm3</option><option>muse_atem</option><option>mistral_deepseek</option><option>deepseek_dsml</option><option>generic_json</option><option>off</option>
             </select>
           </label>
           <label>Host cache (MB)<input id="f-host_cache_mb" type="number" min="0" placeholder="Engine default"></label>

@@ -88,7 +88,10 @@ from .hardware import (
 VALID_QUALITIES = ("lossless", "balanced", "speed")
 VALID_PROFILES = ("single", "concurrent", "long-ctx")
 TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
-                 "mistral_deepseek", "generic_json", "off")
+                 "muse_atem", "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
+_LEGACY_FLAG_ONLY_TOOL_DIALECTS = frozenset({
+    "auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "mistral_deepseek", "generic_json", "off",
+})
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
 NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({
@@ -1047,6 +1050,79 @@ def _validate_muse_multislot_pair(engine_root: Path | None, requested_slots: int
         )
 
 
+def _extract_str_choices(node: ast.AST, top_assigns: dict[str, ast.AST]) -> frozenset[str] | None:
+    if isinstance(node, ast.Name) and node.id in top_assigns:
+        node = top_assigns[node.id]
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if len(vals) == len(node.elts):
+            return frozenset(vals)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_str_choices(node.left, top_assigns)
+        right = _extract_str_choices(node.right, top_assigns)
+        if left is not None and right is not None:
+            return left | right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("tuple", "list", "set", "frozenset") and len(node.args) == 1:
+        return _extract_str_choices(node.args[0], top_assigns)
+    return None
+
+
+def _server_supported_tool_dialects_ast(tree: ast.AST) -> tuple[bool, frozenset[str] | None]:
+    """Inspect universal_server.py AST for --tool-dialect flag presence and its declared choices (#684).
+
+    Returns (flag_present, declared_choices). declared_choices is a frozenset of exact strings when
+    choices= is statically resolvable on add_argument('--tool-dialect', ...), or None for a legacy
+    flag-only wrapper without explicit choices.
+    """
+    top_assigns: dict[str, ast.AST] = {}
+    if isinstance(tree, ast.Module):
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        top_assigns[tgt.id] = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                top_assigns[stmt.target.id] = stmt.value
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            options = {arg.value for arg in node.args
+                       if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+            if "--tool-dialect" in options:
+                for kw in node.keywords:
+                    if kw.arg == "choices":
+                        return True, _extract_str_choices(kw.value, top_assigns)
+                return True, None
+    return False, None
+
+
+def _server_supports_tool_dialect(server_py: Path, dialect: str) -> tuple[bool, str | None]:
+    """Verify the selected universal_server.py actually supports the requested --tool-dialect value (#684)."""
+    if not server_py.is_file():
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    flag_present, choices = _server_supported_tool_dialects_ast(tree)
+    if not flag_present:
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    if choices is not None:
+        if dialect in choices:
+            return True, None
+        supported = ", ".join(sorted(choices))
+        return False, (
+            f"Installed Arcane bundle supports --tool-dialect but does not support {dialect!r} "
+            f"(supported: {supported}). {BUNDLE_UPGRADE}"
+        )
+    # Legacy flag-only wrapper (no explicit choices=): never claim support for newer native dialects.
+    if dialect in _LEGACY_FLAG_ONLY_TOOL_DIALECTS:
+        return True, None
+    return False, (
+        f"Installed Arcane bundle declares --tool-dialect without explicit choices and cannot be verified "
+        f"for native dialect {dialect!r}. {BUNDLE_UPGRADE}"
+    )
+
+
 def _server_supports_flag(server_py: Path, flag: str) -> bool:
     if not server_py.is_file():
         return False
@@ -1556,8 +1632,14 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if vhelper and opts.use_vision is not True and urlsplit(vhelper).scheme not in ("http", "https"):
         if "--vision-helper-card" not in check_flags:
             check_flags.append("--vision-helper-card")
+    server_py = bundle / "serve" / "universal_server.py"
     for flag in check_flags:
-        if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
+        if flag == "--tool-dialect":
+            ok, err = _server_supports_tool_dialect(server_py, opts.tool_dialect)
+            if not ok:
+                raise ValueError(err)
+            continue
+        if not _server_supports_flag(server_py, flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}. {BUNDLE_UPGRADE}")
     for name, option in check_files.items():
         if not (bundle / "serve" / name).is_file():

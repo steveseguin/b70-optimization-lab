@@ -329,6 +329,102 @@ class TestServingFlags(unittest.TestCase):
                 stop.assert_not_called()
                 doctor.assert_not_called()
 
+    def test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks(self):
+        """#684: expose muse_atem and deepseek_dsml in CLI/planner and capability-check actual wrapper choices."""
+        parser = main.build_parser()
+        self.assertIn("muse_atem", planner.TOOL_DIALECTS)
+        self.assertIn("deepseek_dsml", planner.TOOL_DIALECTS)
+        real_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
+        self.assertTrue(real_server.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            entry = catalog.resolve_model(str(_make_synthetic_gguf(bundle / "model.gguf", "lfm3", "LFM3")))
+            script = bundle / "serve" / "universal_server.py"
+            script.parent.mkdir()
+
+            # 1. Current real universal_server.py wrapper supports muse_atem, deepseek_dsml, generic_json, off, auto.
+            script.write_text(real_server.read_text(encoding="utf-8"), encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for dialect in ("muse_atem", "deepseek_dsml", "generic_json", "off"):
+                    opts = main._opts_from_args(parser.parse_args(["run", entry.id, "--tool-dialect", dialect]))
+                    plan = planner.build_launch_plan(entry, opts, free_cards=[0])
+                    i = plan.command.index("--tool-dialect")
+                    self.assertEqual(plan.command[i:i + 2], ["--tool-dialect", dialect])
+                # Default auto omits --tool-dialect.
+                auto_opts = main._opts_from_args(parser.parse_args(["run", entry.id]))
+                self.assertEqual(auto_opts.tool_dialect, "auto")
+                auto_plan = planner.build_launch_plan(entry, auto_opts, free_cards=[0])
+                self.assertNotIn("--tool-dialect", auto_plan.command)
+
+            # 2. Older wrapper missing BOTH muse_atem and deepseek_dsml rejects them before model load.
+            script.write_text(
+                'TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",\n'
+                '                        "mistral_deepseek", "generic_json", "off")\n'
+                'ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto")\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for missing in ("muse_atem", "deepseek_dsml"):
+                    with self.assertRaisesRegex(ValueError, missing):
+                        planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=missing), free_cards=[0])
+                for ok_dialect in ("generic_json", "off"):
+                    plan = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=ok_dialect), free_cards=[0])
+                    self.assertIn(ok_dialect, plan.command)
+                # Daemon rejects unsupported dialect before unloading active slot.
+                ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
+                active = mock.Mock()
+                ctrl.slots["current"] = active
+                with (mock.patch.object(daemon, "resolve_model", return_value=entry),
+                      mock.patch.object(daemon, "stop_worker") as stop):
+                    with self.assertRaisesRegex(ValueError, "deepseek_dsml"):
+                        ctrl.load_model({"model": entry.id, "tool_dialect": "deepseek_dsml"})
+                    self.assertIs(ctrl.slots["current"], active)
+                    stop.assert_not_called()
+
+            # 3. Older wrapper having muse_atem but missing deepseek_dsml accepts muse_atem and rejects deepseek_dsml.
+            script.write_text(
+                'TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",\n'
+                '                        "muse_atem", "mistral_deepseek", "generic_json", "off")\n'
+                'ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto")\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                plan_muse = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="muse_atem"), free_cards=[0])
+                self.assertIn("muse_atem", plan_muse.command)
+                with self.assertRaisesRegex(ValueError, "deepseek_dsml"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="deepseek_dsml"), free_cards=[0])
+
+            # 4. Legacy flag-only fixture (no choices=) rejects newer native dialects muse_atem/deepseek_dsml
+            #    while preserving generic_json/off backward compatibility.
+            script.write_text('ap.add_argument("--tool-dialect")\n', encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for newer in ("muse_atem", "deepseek_dsml"):
+                    with self.assertRaisesRegex(ValueError, newer):
+                        planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=newer), free_cards=[0])
+                for legacy in ("generic_json", "off"):
+                    plan = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=legacy), free_cards=[0])
+                    self.assertIn(legacy, plan.command)
+
+            # 5. Invalid values rejected cleanly by both argparse and programmatic planner.
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(["run", entry.id, "--tool-dialect", "not_a_real_dialect"])
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                with self.assertRaisesRegex(ValueError, "Invalid tool dialect"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="not_a_real_dialect"), free_cards=[0])
+
+        # 6. CLI serve/load/switch payload pass-through for muse_atem and deepseek_dsml.
+        for dialect in ("muse_atem", "deepseek_dsml"):
+            with (tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}),
+                  mock.patch.object(main, "_ensure_model_present", return_value=mock.Mock(id="fixture")),
+                  mock.patch("sys.stdout"), mock.patch.object(main, "_http_json", return_value={}) as http,
+                  mock.patch.object(main, "run_daemon", return_value=0) as run):
+                self.assertEqual(main.main(["serve", "fixture", "--tool-dialect", dialect]), 0)
+                self.assertEqual(run.call_args.kwargs["initial_load"]["tool_dialect"], dialect)
+                for command in ("load", "switch"):
+                    self.assertEqual(main.main([command, "fixture", "--tool-dialect", dialect]), 0)
+                    self.assertEqual(http.call_args.kwargs["payload"]["tool_dialect"], dialect)
+
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
     def test_lfm3_concurrent_preset_uses_replicas_not_wide_slots(self):

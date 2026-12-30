@@ -458,6 +458,31 @@ ink_qualities = {
     ),
 }
 
+def probe_tool_dialects(server_py):
+    import ast as _ast
+    if not server_py.is_file():
+        return []
+    tree = _ast.parse(server_py.read_text(encoding="utf-8"))
+    assigns = {}
+    for stmt in tree.body:
+        if isinstance(stmt, _ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, _ast.Name):
+                    assigns[t.id] = stmt.value
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute) and node.func.attr == "add_argument":
+            opts = {a.value for a in node.args if isinstance(a, _ast.Constant) and isinstance(a.value, str)}
+            if "--tool-dialect" in opts:
+                for kw in node.keywords:
+                    if kw.arg == "choices":
+                        v = assigns.get(kw.value.id, kw.value) if isinstance(kw.value, _ast.Name) else kw.value
+                        if isinstance(v, (_ast.Tuple, _ast.List)):
+                            vals = [e.value for e in v.elts if isinstance(e, _ast.Constant) and isinstance(e.value, str)]
+                            return [d for d in vals if d not in ("auto", "off")]
+    return []
+
+probed_tool_dialects = probe_tool_dialects(stage / "serve" / "universal_server.py")
+
 manifest = {
     "format": "b70-runtime-release-v1",
     "engine": "arcane",
@@ -496,7 +521,7 @@ manifest = {
             "version": univ_ver,
             "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "nemochonk"],
             "vision_architectures": ["muse-glimmer", "qwen4exp", "qwen35", "qwen35moe", "gemma4", "inkling2", "lfm2"],
-            "tool_dialects": ["chatml_qwen", "gemma4", "inkling2", "muse_atem"],
+            "tool_dialects": probed_tool_dialects,
             "tensor_parallel": [1, 2, 4, 6],
             "expert_parallel": [1, 2, 3, 4, 5, 6, 7, 8],
             "wide_batch_max_slots": 64,

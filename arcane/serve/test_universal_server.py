@@ -4330,6 +4330,190 @@ class DeepSeekDsmlDialectTest(unittest.TestCase):
         self.assertEqual((calls, "".join(content)), ([], cut))
         self.assertIn("could not be decoded", warning)
 
+    def test_literal_dsml_tags_inside_string_and_typed_arguments_round_trip(self):
+        """#679: preserve literal DSML delimiter/closing tag text across non-streaming and arbitrary streaming splits."""
+        noop_tool = {
+            "type": "function",
+            "function": {
+                "name": "record_note",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "doc": {"type": "string"},
+                        "meta": {"type": "object"},
+                        "count": {"type": "integer"},
+                    },
+                },
+            },
+        }
+
+        def _param(k, v, string="true"):
+            attr = f' string="{string}"' if string is not None else ""
+            return f'<｜DSML｜ parameter name="{k}"{attr}>{v}</｜DSML｜ parameter>'
+
+        nested_example = (
+            "Example:\n<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="inner_noop">\n'
+            '<｜DSML｜ parameter name="x" string="true">hello — 日本語\nline2</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>\nEnd."
+        )
+        literal_cases = [
+            ("closing parameter tag", "Use </｜DSML｜ parameter> to close a parameter.\nNext line — café."),
+            ("closing invoke tag", "Close invoke with </｜DSML｜ invoke> here."),
+            ("closing calls tag", "Close frame with </｜DSML｜ calls> at end."),
+            ("opening calls tag only", "Start a frame with <｜DSML｜ calls> prefix."),
+            ("inline param pair", 'Literal <｜DSML｜ parameter name="a" string="true">v</｜DSML｜ parameter> text.'),
+            ("param pair at tail", 'Tail quote:\n<｜DSML｜ parameter name="a" string="true">1</｜DSML｜ parameter>'),
+            ("full nested DSML block", nested_example),
+            ("multiple closing tags", "Tags: </｜DSML｜ parameter> then </｜DSML｜ invoke> then </｜DSML｜ calls> still inside!"),
+        ]
+        for label, doc_val in literal_cases:
+            body = (
+                "Prose before.\n"
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("title", "Guide — " + label) + "\n"
+                + _param("doc", doc_val, "true") + "\n"
+                + _param("meta", '{"tag": "</｜DSML｜ parameter>", "ok": true}', "false") + "\n"
+                + _param("count", "42", "false") + "\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"
+                "Prose after."
+            )
+            for chunk_size in (len(body), 1, 2, 3, 7, 19):
+                chunks = [body[i:i + chunk_size] for i in range(0, len(body), chunk_size)]
+                with self.subTest(case=label, chunk_size=chunk_size):
+                    content, calls, warning = _dsml_run(chunks, tools=(noop_tool,))
+                    self.assertEqual("".join(content), "Prose before.\n\nProse after.")
+                    self.assertIsNone(warning)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["function"]["name"], "record_note")
+                    self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {
+                        "title": "Guide — " + label,
+                        "doc": doc_val,
+                        "meta": {"tag": "</｜DSML｜ parameter>", "ok": True},
+                        "count": 42,
+                    })
+
+        # Parallel invokes (parallel_tool_calls True vs False) when both contain literal DSML closers.
+        par_body = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "first </｜DSML｜ parameter> ok") + "\n"
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "second </｜DSML｜ calls> ok") + "\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([par_body[i:i + 5] for i in range(0, len(par_body), 5)], tools=(noop_tool,))
+        self.assertEqual(("".join(content), warning), ("", None))
+        self.assertEqual([json.loads(c["function"]["arguments"])["doc"] for c in calls],
+                         ["first </｜DSML｜ parameter> ok", "second </｜DSML｜ calls> ok"])
+        p_single = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, [noop_tool], parallel_tool_calls=False)
+        evs = []
+        for i in range(0, len(par_body), 5):
+            evs.extend(p_single.feed(par_body[i:i + 5]))
+        evs.extend(p_single.finish("stop"))
+        single_calls = [c for e in evs for c in e.get("tool_calls", [])]
+        self.assertEqual(len(single_calls), 1)
+        self.assertEqual(json.loads(single_calls[0]["function"]["arguments"])["doc"], "first </｜DSML｜ parameter> ok")
+
+        # Duplicate parameter and stray text between parameters/invokes are rejected cleanly as text (no partial call);
+        # malformed frame followed by valid frame returns frame 1 as text and decodes frame 2 cleanly.
+        dup = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "a </｜DSML｜ parameter> b") + "\n"
+            + _param("doc", "dup") + "\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([dup], tools=(noop_tool,))
+        self.assertEqual((calls, "".join(content)), ([], dup))
+        self.assertIn("could not be decoded", warning)
+
+        for malformed_label, bad_frame in (
+            ("stray between params", (
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("title", "one") + "\nstray\n"
+                + _param("doc", "two") + "\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            )),
+            ("stray between invokes", (
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("doc", "one") + "\n</｜DSML｜ invoke>\nstray\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("doc", "two") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            )),
+        ):
+            with self.subTest(malformed=malformed_label):
+                content, calls, warning = _dsml_run([bad_frame], tools=(noop_tool,))
+                self.assertEqual((calls, "".join(content)), ([], bad_frame))
+                self.assertIn("could not be decoded", warning)
+
+        bad_then_good = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n<｜DSML｜ parameter name="doc" string="true">broken\n</｜DSML｜ calls>\n'
+            'between\n'
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n' + _param("doc", "clean </｜DSML｜ calls> ok") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([bad_then_good[i:i + 11] for i in range(0, len(bad_then_good), 11)], tools=(noop_tool,))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"doc": "clean </｜DSML｜ calls> ok"})
+        self.assertIn("broken", "".join(content))
+        self.assertIn("between", "".join(content))
+        self.assertIn("could not be decoded", warning)
+
+        # Length-truncated frame containing literal </｜DSML｜ calls> returns full raw text with no partial tool call.
+        trunc = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">Quote </｜DSML｜ calls> end</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>"
+        )
+        content_len, calls_len, _ = _dsml_run(list(trunc), finish_reason="length", tools=(noop_tool,))
+        self.assertEqual((calls_len, "".join(content_len)), ([], trunc))
+        content_stop, calls_stop, _ = _dsml_run(list(trunc), finish_reason="stop", tools=(noop_tool,))
+        self.assertEqual(("".join(content_stop), len(calls_stop)), ("", 1))
+        self.assertEqual(json.loads(calls_stop[0]["function"]["arguments"]), {"doc": "Quote </｜DSML｜ calls> end"})
+
+        # Bounded O(n) performance check on large benign prose and many repeated literal closers (no backtracking blowup).
+        import time as _time
+        large_prose = ("This is ordinary benign explanatory prose without DSML tags.\n" * 4000)
+        t0 = _time.monotonic()
+        content_big, calls_big, _ = _dsml_run([large_prose[i:i + 1024] for i in range(0, len(large_prose), 1024)], tools=(noop_tool,))
+        self.assertEqual((calls_big, len("".join(content_big))), ([], len(large_prose)))
+        self.assertLess(_time.monotonic() - t0, 1.0)
+
+        many_tags = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">'
+            + ("x </｜DSML｜ parameter> y " * 300)
+            + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        t1 = _time.monotonic()
+        content_many, calls_many, warning_many = _dsml_run([many_tags], tools=(noop_tool,))
+        self.assertEqual(("".join(content_many), warning_many, len(calls_many)), ("", None, 1))
+        self.assertEqual(json.loads(calls_many[0]["function"]["arguments"])["doc"], "x </｜DSML｜ parameter> y " * 300)
+        self.assertLess(_time.monotonic() - t1, 1.0)
+
+        many_calls_closers = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">'
+            + ("a </｜DSML｜ calls> </｜DSML｜ parameter> b " * 300)
+            + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        t2 = _time.monotonic()
+        content_mc, calls_mc, warning_mc = _dsml_run(
+            [many_calls_closers[i:i + 17] for i in range(0, len(many_calls_closers), 17)],
+            tools=(noop_tool,),
+        )
+        self.assertEqual(("".join(content_mc), warning_mc, len(calls_mc)), ("", None, 1))
+        self.assertEqual(
+            json.loads(calls_mc[0]["function"]["arguments"])["doc"],
+            "a </｜DSML｜ calls> </｜DSML｜ parameter> b " * 300,
+        )
+        self.assertLess(_time.monotonic() - t2, 1.0)
+
     def test_think_split_then_dsml_parse_in_every_chunking(self):
         # The streaming handler's order: ThinkStreamSplitter first, then the tool parser on the answer part.
         text = "Weather needs a lookup.</think>\n\n" + _DS_CALL_TEXT

@@ -682,6 +682,20 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
 
 _DSML_INVOKE_HEAD = re.compile(re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">')
 _DSML_PARAMETER_HEAD = re.compile(re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>')
+_DSML_STRUCT_TAG = re.compile(
+    r"(?P<inv_open>" + re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">)'
+    r"|(?P<inv_close>" + re.escape(_DSML_INVOKE[1]) + r")"
+    r"|(?P<param_open>" + re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>)'
+    r"|(?P<param_close>" + re.escape(_DSML_PARAMETER[1]) + r")"
+)
+_DSML_DEFER_BOUNDARIES = (_DSML_PARAMETER[1], _DSML_INVOKE[1], _DSML_CALLS[0])
+_DSML_DEFER_BOUNDARY = re.compile("|".join(map(re.escape, _DSML_DEFER_BOUNDARIES)))
+_DSML_MAX_TAGS = 4096
+_DSML_MAX_DEFERRED_CHARS = 262144
+
+
+class _DsmlDuplicateParameterError(ValueError):
+    """Raised when a DSML invoke repeats a parameter name (never recovered as literal text)."""
 
 
 def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> Any:
@@ -703,14 +717,8 @@ def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> A
     return value
 
 
-def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
-    """Decode the inside of one <｜DSML｜ calls> frame.
-
-    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
-    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
-    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
-    anything else rejects the whole frame (it is then returned as text).
-    """
+def _dsml_calls_strict(body: str, schemas: dict | None = None) -> list[dict]:
+    """Fast linear pass for ordinary DSML frames with no literal closing tags inside parameter values."""
     calls: list[dict] = []
     pos = 0
     while True:
@@ -735,7 +743,7 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                 raise ValueError("invalid or unterminated DSML invoke block")
             key = param[1]
             if key in args:
-                raise ValueError("duplicate parameter " + key)
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
             close = body.find(_DSML_PARAMETER[1], param.end())
             if close < 0:
                 raise ValueError("unterminated DSML parameter")
@@ -743,6 +751,131 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                                               params.get(key) if isinstance(params, dict) else None)
             pos = close + len(_DSML_PARAMETER[1])
         calls.append({"name": name, "arguments": args})
+
+
+def _dsml_calls_literal_safe(body: str, schemas: dict | None = None) -> list[dict]:
+    """O(n) non-backtracking DP parser preserving literal DSML delimiter/closing tags inside parameter values (#679).
+
+    Every invoke and parameter must still be explicitly closed, parameter names are unique per invoke, and
+    only whitespace may appear between structural tags. A literal </｜DSML｜ parameter> inside a parameter body
+    is skipped when it cannot lead to a valid complete frame to len(body).
+    """
+    events: list[tuple[int, int, str, re.Match[str]]] = []
+    for m in _DSML_STRUCT_TAG.finditer(body):
+        kind = m.lastgroup
+        if kind is not None:
+            events.append((m.start(), m.end(), kind, m))
+            if len(events) > _DSML_MAX_TAGS:
+                raise ValueError("DSML structural tag limit exceeded")
+    if not events:
+        raise ValueError("empty or invalid DSML calls block")
+
+    n_body = len(body)
+    can_inv: dict[int, bool] = {}
+    can_param: dict[int, bool] = {}
+    chosen_close: dict[int, int] = {}
+    nearest_valid_pclose = -1
+
+    # Single right-to-left sweep: O(K) with zero recursion or exponential backtracking.
+    for i in range(len(events) - 1, -1, -1):
+        start, end, kind, _ = events[i]
+        if kind == "inv_close":
+            nxt = _skip_space(body, end)
+            can_param[start] = (nxt == n_body) or can_inv.get(nxt, False)
+        elif kind == "param_close":
+            nxt = _skip_space(body, end)
+            if can_param.get(nxt, False):
+                nearest_valid_pclose = i
+        elif kind == "param_open":
+            if nearest_valid_pclose >= 0:
+                can_param[start] = True
+                chosen_close[start] = nearest_valid_pclose
+        elif kind == "inv_open":
+            nxt = _skip_space(body, end)
+            can_inv[start] = can_param.get(nxt, False)
+
+    pos = _skip_space(body, 0)
+    if pos == n_body or not can_inv.get(pos, False):
+        raise ValueError("invalid or unterminated DSML calls block")
+
+    event_idx_at = {ev[0]: idx for idx, ev in enumerate(events)}
+    calls: list[dict] = []
+    while pos < n_body:
+        inv_idx = event_idx_at.get(pos)
+        if inv_idx is None or events[inv_idx][2] != "inv_open":
+            raise ValueError("invalid DSML invoke tag")
+        _, pos, _, head = events[inv_idx]
+        name = head.group(2)
+        params = (schemas or {}).get(name) or {}
+        args: dict[str, Any] = {}
+        while True:
+            pos = _skip_space(body, pos)
+            p_idx = event_idx_at.get(pos)
+            if p_idx is None:
+                raise ValueError("invalid or unterminated DSML invoke block")
+            ev = events[p_idx]
+            if ev[2] == "inv_close":
+                pos = _skip_space(body, ev[1])
+                break
+            if ev[2] != "param_open":
+                raise ValueError("invalid or unterminated DSML invoke block")
+            p_start, p_end, _, param = ev
+            key = param.group(5)
+            if key in args:
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
+            c_idx = chosen_close.get(p_start)
+            if c_idx is None:
+                raise ValueError("unterminated DSML parameter")
+            inner_depth = 0
+            saw_unmatched_close = False
+            for inner_ev in events[p_idx + 1:c_idx]:
+                if inner_ev[2] == "param_open":
+                    inner_depth += 1
+                elif inner_ev[2] == "param_close":
+                    if inner_depth > 0:
+                        inner_depth -= 1
+                    else:
+                        saw_unmatched_close = True
+            if saw_unmatched_close and inner_depth > 0:
+                raise ValueError("ambiguous or malformed text between DSML parameters")
+            c_start, c_end, _, _ = events[c_idx]
+            args[key] = _dsml_parameter_value(body[p_end:c_start], param.group(6),
+                                              params.get(key) if isinstance(params, dict) else None)
+            pos = c_end
+        calls.append({"name": name, "arguments": args})
+    if not calls:
+        raise ValueError("empty DSML calls block")
+    return calls
+
+
+def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
+    """Decode the inside of one <｜DSML｜ calls> frame.
+
+    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
+    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
+    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
+    literal DSML closing tags inside parameter values are preserved via bounded O(n) boundary matching.
+    """
+    try:
+        return _dsml_calls_strict(body, schemas)
+    except _DsmlDuplicateParameterError:
+        raise
+    except ValueError:
+        if _DSML_PARAMETER[1] not in body:
+            raise
+        return _dsml_calls_literal_safe(body, schemas)
+
+
+def _dsml_body_valid(body: str, schemas: dict | None = None) -> bool:
+    """True when a candidate DSML frame body is already complete and decodable."""
+    stripped = body.strip()
+    if not stripped or not stripped.endswith(_DSML_INVOKE[1]):
+        return False
+    try:
+        _dsml_calls(stripped, schemas)
+        return True
+    except ValueError:
+        return False
 
 
 def _schema_json_types(schema: Any) -> set[str]:
@@ -1066,6 +1199,9 @@ class ToolCallParser:
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
         self.deferred = None   # index in parts of an ambiguous </tool_call>
+        self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parameter_scan = 0  # skip text through the last resolved parameter boundary
         self.parts = []
         self.depth = 0
@@ -1178,6 +1314,31 @@ class ToolCallParser:
             return False
         return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
 
+    @staticmethod
+    def _parts_end_with_stripped(parts: list[str], extra: str, suffix: str) -> bool:
+        """O(len(suffix)) check for whether (''.join(parts) + extra).rstrip().endswith(suffix)."""
+        need = len(suffix)
+        tail_chunks: list[str] = []
+        collected = 0
+        skipping_ws = True
+        for chunk in [extra, *reversed(parts)]:
+            if not chunk:
+                continue
+            if skipping_ws:
+                stripped = chunk.rstrip()
+                if not stripped:
+                    continue
+                skipping_ws = False
+                chunk = stripped
+            take = min(len(chunk), need - collected)
+            tail_chunks.append(chunk[len(chunk) - take:])
+            collected += take
+            if collected >= need:
+                break
+        if collected < need:
+            return False
+        return "".join(reversed(tail_chunks)) == suffix
+
     def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
         if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
             body = prefix + body + end
@@ -1194,6 +1355,9 @@ class ToolCallParser:
         body = "".join(self.parts)
         self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parts.clear()
         if (self.dialect == "chatml_qwen" and prefix == "<tool_call>" and closed
                 and len(body) <= _BARE_ARGS_SPACE_LIMIT and not body.strip()):
@@ -1276,6 +1440,9 @@ class ToolCallParser:
                 self.json_frame = None
                 self.qwen_tag = ""
                 self.deferred = None
+                self.dsml_deferred = None
+                self.dsml_await_boundary = False
+                self.dsml_deferred_chars = 0
                 self.parameter_scan = 0
                 continue
             if self.bare == "name":
@@ -1343,6 +1510,36 @@ class ToolCallParser:
                 self.deferred = None
                 text = text[boundary.end():]
                 continue
+            if self.dsml_await_boundary and self.dsml_deferred is not None:
+                # A preceding </｜DSML｜ calls> may be literal text inside a parameter or the end of a
+                # malformed/nested frame. Inspect only new text until an inner closer or a new calls opener decides.
+                boundary = _DSML_DEFER_BOUNDARY.search(text)
+                if boundary is None:
+                    keep = self._suffix(text, _DSML_DEFER_BOUNDARIES)
+                    frag = text[:len(text) - keep]
+                    self.parts.append(frag)
+                    self.dsml_deferred_chars += len(frag)
+                    self.pending = text[len(text) - keep:]
+                    if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                        tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+                        del self.parts[self.dsml_deferred:]
+                        self.pending = ""
+                        events.extend(self._complete(end))
+                        text = tail
+                        continue
+                    break
+                if boundary[0] == _DSML_CALLS[0]:
+                    tail = "".join(self.parts[self.dsml_deferred + 1:])
+                    del self.parts[self.dsml_deferred:]
+                    events.extend(self._complete(end))
+                    text = tail + text
+                    continue
+                frag = text[:boundary.end()]
+                self.parts.append(frag)
+                self.dsml_deferred_chars += len(frag)
+                self.dsml_await_boundary = False
+                text = text[boundary.end():]
+                continue
             if end:
                 pos = text.find(end)
                 if pos < 0:
@@ -1350,12 +1547,45 @@ class ToolCallParser:
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
+                    if self.dsml_deferred is not None:
+                        self.dsml_deferred_chars += len(fragment)
+                        if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                            tail = "".join(self.parts[self.dsml_deferred + 1:]) + text[len(text) - keep:]
+                            del self.parts[self.dsml_deferred:]
+                            events.extend(self._complete(end))
+                            text = tail
+                            continue
                     self.pending = text[len(text) - keep:]
                     break
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
                     continue
+                if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+                    duplicate_err = False
+                    valid_now = False
+                    body_len = sum(map(len, self.parts)) + pos
+                    if self._parts_end_with_stripped(self.parts, text[:pos], _DSML_INVOKE[1]):
+                        candidate = "".join(self.parts) + text[:pos]
+                        nested_open = candidate.count(_DSML_CALLS[0]) > candidate.count(_DSML_CALLS[1])
+                        if not nested_open:
+                            stripped = candidate.strip()
+                            try:
+                                _dsml_calls(stripped, self.schemas)
+                                valid_now = True
+                            except _DsmlDuplicateParameterError:
+                                duplicate_err = True
+                            except ValueError:
+                                pass
+                    if not valid_now and not duplicate_err and body_len <= _DSML_MAX_DEFERRED_CHARS:
+                        self.parts.append(text[:pos])
+                        if self.dsml_deferred is None:
+                            self.dsml_deferred = len(self.parts)
+                        self.parts.append(end)
+                        self.dsml_await_boundary = True
+                        self.dsml_deferred_chars = 0
+                        text = text[pos + len(end):]
+                        continue
                 if self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0] \
                         and not self.json_frame:
                     body = "".join(self.parts[self.parameter_scan:]) + text[:pos]
@@ -1386,12 +1616,28 @@ class ToolCallParser:
         parsed again. Anything else is returned as text.
         """
         events = []
-        if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0] and finish_reason != "length":
-            # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
-            self.parts.append(self.pending)
+        while self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+            if self.dsml_deferred is None:
+                if finish_reason != "length":
+                    # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+                break
+            if finish_reason != "length":
+                full_body = "".join(self.parts) + self.pending
+                if _dsml_body_valid(full_body, self.schemas):
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+            dsml_close = _DSML_CALLS[1]
+            tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+            del self.parts[self.dsml_deferred:]
             self.pending = ""
-            events.extend(self._complete("", closed=False))
-            return events
+            events.extend(self._complete(dsml_close))
+            events.extend(self.feed(tail))
         close = _TOOL_FRAMES["chatml_qwen"][1]
         while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
                and finish_reason != "length"):
@@ -1409,6 +1655,9 @@ class ToolCallParser:
         self.parts.clear()
         self.pending = self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         if tail or self.empty_marker:
             events.append(self._content(tail))
         return events
