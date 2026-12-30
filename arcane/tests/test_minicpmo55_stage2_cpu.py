@@ -668,13 +668,13 @@ class Stage2(unittest.TestCase):
     # ---- A2
     def test_tap_header_is_small_and_host_only(self):
         text = TAP.read_text(encoding="utf-8")
-        self.assertLess(len(text.splitlines()), 40)
-        self.assertEqual(re.findall(r"#\s*include\s*(\S+)", text), ["<cstddef>", "<vector>"])
+        self.assertLess(len(text.splitlines()), 60)
+        self.assertEqual(re.findall(r"#\s*include\s*(\S+)", text), ["<cstddef>", "<stdexcept>", "<string>", "<vector>"])
         self.run_program("tap-header")
 
     def test_tap_reads_only_the_live_row(self):
         self.run_program("tap")
-        self.assertIn("class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface {", GRAPH)
+        self.assertIn("class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface {", GRAPH)
         fc = method("    int32_t forward_chunk(")
         self.assertLess(fc.index("hidden_sink_->reserve("), fc.index("run_trunk("))
 

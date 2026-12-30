@@ -1,8 +1,11 @@
 #pragma once
-// models/qwen35_tap.hpp — Host-only read-out of Qwen35Graph's last forward_chunk() (oracle checks, omni consumers).
-// The CLI finds it with dynamic_cast on ModelGraphBase, so it must stay free of SYCL and of the graph header.
+// models/qwen35_tap.hpp — Host-only read-out of Qwen35Graph's last forward_chunk() (oracle checks, omni consumers),
+// and its audio input. The CLI finds both with dynamic_cast on ModelGraphBase, so they must stay free of SYCL and of the
+// graph header.
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace b70 {
@@ -24,6 +27,19 @@ struct Qwen35TapInterface {
 
     virtual size_t tap_hidden_size() const = 0;
     virtual size_t tap_vocab_size() const = 0;
+};
+
+// The serve loop answers it with "@@ERR no_audio" (NoVisionError's counterpart).
+struct NoAudioError : std::runtime_error {
+    NoAudioError() : std::runtime_error("audio encoder not loaded") {}
+};
+
+struct Qwen35AudioInterface {
+    virtual ~Qwen35AudioInterface() = default;
+    virtual bool supports_audio() const = 0;
+    // Encodes a 16 kHz WAV and registers its rows under key, like ModelGraphBase::add_picture. Audio and picture keys are
+    // separate; the row ids come from one range. reply: "@@AUD <key> <rows> <first id> <seconds>[ cached]".
+    virtual void add_audio(int key, const std::string& wav_path, std::string& reply) = 0;
 };
 
 } // namespace b70

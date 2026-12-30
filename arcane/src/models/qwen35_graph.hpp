@@ -50,7 +50,9 @@
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 #include "qwen35_dense_prefill_fast.hpp"   // Wave-75M3B/C: Q4_K / Q6_K / Q6_K_P prefill teams
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
-#include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits
+#include "minicpmo_vision.hpp" // Wave-75M4A: MiniCPM-o 5.5 image encoder (--vision, clip.projector_type minicpmo5)
+#include "minicpmo_audio.hpp"  // Wave-75M4A: MiniCPM-o 5.5 audio encoder (--audio <audio.gguf>)
+#include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits, and the audio interface
 
 #include <algorithm>
 #include <array>
@@ -60,6 +62,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <limits>
@@ -204,7 +208,7 @@ inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
     return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
 }
 
-class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface {
+class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
@@ -1963,7 +1967,9 @@ public:
     // valid at exactly pos, which the shared full-prefix match guarantees.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
-    bool supports_host_prefill() const override { return hc.active(1) || vision_; }
+    bool supports_host_prefill() const override {
+        return hc.active(1) || vision_ || minicpmo_vision_ || minicpmo_audio_;
+    }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     // Lossless keeps 256-row chunks so ragged prompt tails (e.g. 257 = 256 + 1) stay bit-exact vs Wave-75M2.
     int max_prefill_chunk() const override {
@@ -1983,7 +1989,7 @@ public:
                 const auto row = picture_rows.find(t);
                 if (row == picture_rows.end()) throw std::out_of_range("Qwen35 invalid prompt token " + std::to_string(t));
                 // Check the whole prompt before any earlier chunk can advance the recurrent state.
-                require_picture_mode(row->second.key);
+                require_row_mode(row->second.key, row->second.is_audio);
                 has_picture = true;
             }
         }
@@ -2353,7 +2359,9 @@ public:
                     int count = 1;
                     while (i + count < M && count < row->second.end_id - t && tokens[i + count] == t + count) ++count;
                     std::fill_n(pic_clean.data() + i, count, 0);
-                    spans.push_back({i, count, row->second.data, &row->second.pic, row->second.key});
+                    // Audio has no grid: M-RoPE (Qwen3-VL pictures in the same prompt) places its rows like text.
+                    spans.push_back({i, count, row->second.data, row->second.is_audio ? nullptr : &row->second.pic,
+                                     row->second.key, row->second.is_audio});
                     i += count - 1;
                 }
             }
@@ -2377,7 +2385,7 @@ public:
             }
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             // Direct forward_chunk callers can bypass prefill_tokens.
-            for (const auto& span : spans) require_picture_mode(span.key);
+            for (const auto& span : spans) require_row_mode(span.key, span.is_audio);
             prepare_kv_append(size_t(M)); // direct forward_chunk and verifier, before any layer writes
             try {
                 for (int r = 0; r < tp; ++r) {
@@ -3058,12 +3066,12 @@ public:
     // usable rope.dimension_sections, keeps the Phase-1 1D sequential positions. Registered pictures survive reset() and
     // finish_request(). B70_VISION_DEV_MB bounds the device slab. B70_QWEN35_VISION_HOST_MB bounds pageable
     // fallback and peer shadows. Both default to 256 MiB. Reusing a key for different content is refused.
+    // Wave-75M4A2: MiniCPM-o 5.5 pictures (a "minicpmo5" projector) and audio (attach_audio, serve `A`) take ids from the
+    // same range. Their rows stay in pageable host memory (no slab) and rotate at the 1D sequential positions. Audio keys
+    // are separate from picture keys, and B70_QWEN35_VISION_HOST_MB bounds the audio rows on their own.
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
-    void attach_vision(const std::string& mmproj) {
-        if (vision_) throw std::logic_error("Qwen35Graph: an image encoder is attached already");
-        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
-            throw std::runtime_error("Qwen35Graph: --vision is not supported with a Prism model");
+    size_t parse_host_mb_cap() const {
         size_t cap = picture_host_cap_;
         const char* mb = std::getenv("B70_QWEN35_VISION_HOST_MB");
         if (mb && *mb) {
@@ -3072,6 +3080,18 @@ public:
             if (!end || *end != '\0' || v < 16 || v > 65536)
                 throw std::invalid_argument("B70_QWEN35_VISION_HOST_MB must be 16..65536");
             cap = size_t(v) << 20;
+        }
+        return cap;
+    }
+    void attach_vision(const std::string& mmproj) {
+        if (vision_ || minicpmo_vision_) throw std::logic_error("Qwen35Graph: an image encoder is attached already");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
+            throw std::runtime_error("Qwen35Graph: --vision is not supported with a Prism model");
+        const size_t cap = parse_host_mb_cap();
+        if (is_minicpmo_projector(mmproj)) {
+            attach_minicpmo_vision(mmproj);
+            picture_host_cap_ = cap;
+            return;
         }
         const int device_mb = env_int("B70_VISION_DEV_MB", 256);
         if (device_mb < 0 || device_mb > 65536) throw std::invalid_argument("B70_VISION_DEV_MB must be 0..65536");
@@ -3152,15 +3172,72 @@ public:
             std::fprintf(stderr, "[Qwen35] picture rows: Phase-1 1D positions (%s)\n",
                          mrope_req ? why.c_str() : "B70_QWEN35_MROPE=0");
     }
-    bool has_vision() const { return bool(vision_); }
-    size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float) : 0; }
-    int max_picture_rows() const { return vision_ ? vision_->max_picture_rows() : 0; }
-    bool supports_vision() const override { return vision_ != nullptr; }
-    bool supports_video() const override { return static_cast<bool>(vision_); }
-    // The wire parser checks registration here. Report stale mode separately during prefill.
+    void attach_audio(const std::string& gguf_path) {
+        if (minicpmo_audio_) throw std::logic_error("Qwen35Graph: an audio encoder is attached already");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
+            throw std::runtime_error("Qwen35Graph: --audio is not supported with a Prism model");
+        const size_t cap = parse_host_mb_cap();
+        for (const auto& d : devs)
+            if (!d.q.is_in_order()) throw std::invalid_argument("Qwen35Graph audio requires in-order queues");
+        auto encoder = std::make_unique<minicpmo_audio::MiniCpmOAudioEncoder>(devs[0], gguf_path);
+        require_projection_dim("audio", encoder->proj_dim());
+        minicpmo_audio_ = std::move(encoder);
+        picture_host_cap_ = cap;
+    }
+    bool has_vision() const { return bool(vision_ || minicpmo_vision_); }
+    bool is_minicpmo_vision() const { return bool(minicpmo_vision_); }
+    // Both encoders and the slab are already part of devs[0].total_vram_bytes: these two are for the load report only.
+    size_t vision_vram_bytes() const {
+        return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float)
+                       : (minicpmo_vision_ ? minicpmo_vision_->vram_bytes() : 0);
+    }
+    size_t audio_vram_bytes() const { return minicpmo_audio_ ? minicpmo_audio_->vram_bytes() : 0; }
+    int max_picture_rows() const {
+        constexpr int minicpmo_rows = (minicpmo_vision::MAX_CHUNK_PATCHES / (minicpmo_vision::MERGE * minicpmo_vision::MERGE)) *
+                                      (minicpmo_vision::MAX_SLICES + 1);
+        return vision_ ? vision_->max_picture_rows() : (minicpmo_vision_ ? minicpmo_rows : 0);
+    }
+    bool supports_vision() const override { return has_vision(); }
+    bool supports_video() const override { return static_cast<bool>(vision_); }   // MiniCPM-o takes still pictures only
+    bool supports_audio() const override { return bool(minicpmo_audio_); }
+    // Registered picture and audio rows. The wire parser checks registration here; prefill reports a stale mode.
     bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (picture_handler_) return picture_handler_(key, w, h, path, reply);
         add_video(key, 1, w, h, path, reply);
+    }
+    void add_audio(int key, const std::string& wav_path, std::string& reply) override {
+        if (!minicpmo_audio_) throw NoAudioError();
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("audio key must be 0.." + std::to_string(picture_span - 1));
+        constexpr uintmax_t max_bytes = uintmax_t(64) << 20;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(wav_path, ec) || ec)
+            throw std::invalid_argument(wav_path + " is not a regular file");
+        const uintmax_t bytes = std::filesystem::file_size(wav_path, ec);
+        if (ec || bytes == 0 || bytes > max_bytes)
+            throw std::invalid_argument(wav_path + " must hold 1 byte to 64 MiB");
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        Pic pic;
+        // Read & hash once from the immutable buffer (no TOCTOU reopen).
+        const auto wav_bytes = q35_vision::read_rgb(wav_path, size_t(bytes), 0, 1, 0, 0, pic.raw_content);
+        pic.projector_id = minicpmo_identity(kMiniCpmOAudioId, fast);
+        const uint32_t ukey = uint32_t(key);
+        const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/true);
+        const bool cached = held != nullptr;
+        double seconds = 0.0;
+        if (!cached) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto enc = minicpmo_audio_->encode_wav_bytes(wav_bytes.data(), wav_bytes.size(), fast, false);
+            seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            pic.count = enc.n_tokens;
+            pic.rows = std::move(enc.embd);
+            held = &store_host_rows(ukey, std::move(pic), /*is_audio=*/true);
+        }
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@AUD %d %d %d %.3f%s", key, held->count, held->first_id, seconds,
+                      cached ? " cached" : "");
+        reply = b;
     }
     void add_video(int key, int n_frames, int w, int h, const std::string& path, std::string& reply) override {
         if (!vision_) throw NoVisionError();
@@ -3288,17 +3365,169 @@ private:
         std::string raw_content;
         uint64_t projector_id = 0;
         uint64_t used = 0;
+        std::vector<int> chunk_counts;   // MiniCPM-o pictures: rows of the overview, then of each slice
     };
+    // Replaces the Qwen3-VL add_picture path; attach_minicpmo_vision sets it.
+    std::function<void(int key, int w, int h, const std::string& path, std::string& reply)> picture_handler_;
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
+    std::unique_ptr<minicpmo_vision::MiniCpmOVisionEncoder> minicpmo_vision_;   // instead of vision_; charges devs[0]
+    std::unique_ptr<minicpmo_audio::MiniCpmOAudioEncoder> minicpmo_audio_;      // charges devs[0]
     std::string vision_path_;
     std::unordered_map<uint32_t, Pic> pics_;
-    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; };
-    struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; uint32_t key = 0; };
+    std::unordered_map<uint32_t, Pic> auds_;   // audio rows by audio key (d_rows stays null)
+    size_t audio_bytes_ = 0;
+    // is_audio: key names an auds_ entry, not a pics_ one.
+    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; bool is_audio = false; };
+    struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; uint32_t key = 0; bool is_audio = false; };
     std::unordered_map<int32_t, PictureRow> picture_rows;
     void require_picture_mode(uint32_t key) const {
         const auto& pic = pics_.at(key);
         if (!vision_ || pic.projector_id != vision_->projector_identity())
             throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
+    }
+    void require_row_mode(uint32_t key, bool is_audio) const {
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        if (is_audio) {
+            if (!minicpmo_audio_ || auds_.at(key).projector_id != minicpmo_identity(kMiniCpmOAudioId, fast))
+                throw std::invalid_argument("audio-mode-stale: re-register audio after quality mode change");
+        } else if (minicpmo_vision_) {
+            if (pics_.at(key).projector_id != minicpmo_identity(kMiniCpmOVisionId, fast))
+                throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
+        } else {
+            require_picture_mode(key);
+        }
+    }
+
+    // ---- Wave-75M4A2: MiniCPM-o 5.5 pictures and audio.
+    static constexpr uint64_t kMiniCpmOVisionId = 0x4d43504f35564953ull;   // "MCPO5VIS"
+    static constexpr uint64_t kMiniCpmOAudioId = 0x4d43504f35415544ull;    // "MCPO5AUD"
+    static constexpr uint64_t minicpmo_identity(uint64_t base, bool fast) noexcept {
+        return fast ? ::b70::vit_fast_fp16_identity(base) : base;
+    }
+    static bool is_minicpmo_projector(const std::string& mmproj) {
+        const GGUFFile g(mmproj, GGUFFile::SingleFileOnly{});
+        const auto it = g.meta_s.find("clip.projector_type");
+        return it != g.meta_s.end() && it->second == "minicpmo5";
+    }
+    void require_projection_dim(const char* what, int dim) const {
+        if (dim != cfg.n_embd)
+            throw std::runtime_error(std::string("Qwen35Graph: the MiniCPM-o ") + what + " encoder projects to " +
+                                     std::to_string(dim) + " values, the model needs n_embd=" + std::to_string(cfg.n_embd));
+    }
+    // attach_vision has checked that no encoder is attached and that this is no Prism model.
+    void attach_minicpmo_vision(const std::string& mmproj) {
+        for (const auto& d : devs)
+            if (!d.q.is_in_order()) throw std::invalid_argument("Qwen35Graph vision requires in-order queues");
+        auto encoder = std::make_unique<minicpmo_vision::MiniCpmOVisionEncoder>(devs[0], mmproj);
+        require_projection_dim("image", encoder->proj_dim());
+        picture_handler_ = [this](int key, int w, int h, const std::string& path, std::string& reply) {
+            add_minicpmo_picture(key, w, h, path, reply);
+        };
+        vision_path_ = mmproj;
+        minicpmo_vision_ = std::move(encoder);
+        // MiniCPM-o 5.5 rotates picture rows at 1D sequential positions, whatever rope sections the model's GGUF lists.
+        mrope_on_ = false;
+        mrope_.reset();
+        std::fprintf(stderr, "[Qwen35] picture rows: MiniCPM-o 1D sequential positions\n");
+    }
+    void add_minicpmo_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        constexpr int max_side = minicpmo_vision::MAX_IMAGE_SIDE;
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
+        if (w < 1 || h < 1 || w > max_side || h > max_side)
+            throw std::invalid_argument("picture sides must be 1.." + std::to_string(max_side));
+        constexpr size_t max_rgb_bytes = size_t(256) << 20;
+        if (size_t(w) > max_rgb_bytes / 3 || size_t(h) > (max_rgb_bytes / 3) / size_t(w))
+            throw std::invalid_argument("picture RGB buffer exceeds 256 MiB host limit");
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        Pic pic;
+        const auto rgb = q35_vision::read_rgb(path, size_t(w) * size_t(h) * 3, 0, 1, w, h, pic.raw_content);
+        pic.projector_id = minicpmo_identity(kMiniCpmOVisionId, fast);
+        const uint32_t ukey = uint32_t(key);
+        const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/false);
+        const bool cached = held != nullptr;
+        double seconds = 0.0;
+        if (!cached) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto enc = minicpmo_vision_->encode_rgb(rgb.data(), w, h, fast, false);
+            seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            size_t total_elems = 0;
+            for (const auto& chunk : enc.chunks) total_elems += chunk.embd.size();
+            pic.rows.reserve(total_elems);
+            pic.chunk_counts.reserve(enc.chunks.size());
+            for (const auto& chunk : enc.chunks) {
+                pic.rows.insert(pic.rows.end(), chunk.embd.begin(), chunk.embd.end());
+                pic.chunk_counts.push_back(chunk.n_tokens);
+                pic.count += chunk.n_tokens;
+            }
+            held = &store_host_rows(ukey, std::move(pic), /*is_audio=*/false);
+        }
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s chunks=", key, held->count, held->first_id, seconds,
+                      cached ? " cached" : "");
+        std::string out = b;
+        for (size_t i = 0; i < held->chunk_counts.size(); ++i)
+            out += (i ? "," : "") + std::to_string(held->chunk_counts[i]);
+        reply = std::move(out);
+    }
+    // The rows this key holds in want's precision, or nullptr when they must be encoded. As in add_video, a key never
+    // changes its content (raw_content also covers the picture's width and height).
+    const Pic* find_host_rows(uint32_t key, const Pic& want, bool is_audio) {
+        auto& store = is_audio ? auds_ : pics_;
+        const auto it = store.find(key);
+        if (it == store.end()) return nullptr;
+        if (it->second.raw_content != want.raw_content)
+            throw std::invalid_argument((is_audio ? "audio-id-collision: key " : "image-id-collision: key ") +
+                                        std::to_string(key) + (is_audio ? " holds another clip" : " holds another picture"));
+        if (it->second.projector_id != want.projector_id) return nullptr;
+        it->second.used = ++picture_clock_;
+        return &it->second;
+    }
+    // Registers freshly encoded host rows. As in add_video, a key encoded again after a mode switch keeps its ids.
+    const Pic& store_host_rows(uint32_t key, Pic&& pic, bool is_audio) {
+        auto& store = is_audio ? auds_ : pics_;
+        const size_t E = size_t(cfg.n_embd), bytes = pic.rows.size() * sizeof(float);
+        if (pic.count < 1 || pic.rows.size() != size_t(pic.count) * E)
+            throw std::logic_error("Qwen35Graph: encoder row count does not match its rows");
+        if (const auto it = store.find(key); it != store.end()) {
+            Pic& held = it->second;
+            if (held.count != pic.count || held.chunk_counts != pic.chunk_counts)
+                throw std::logic_error("Qwen35Graph: encoded row count changed on mode switch");
+            for (auto& dv : devs) dv.q.wait_and_throw();
+            std::memcpy(held.rows.data(), pic.rows.data(), bytes);   // the registered addresses stay valid
+            held.projector_id = pic.projector_id;
+            held.used = ++picture_clock_;
+            return held;
+        }
+        if (bytes > picture_host_cap_)
+            throw std::invalid_argument("encoded rows exceed B70_QWEN35_VISION_HOST_MB");
+        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            throw std::runtime_error("Qwen35Graph: picture ID space exhausted");
+        pic.first_id = next_picture_id_;
+        const auto entry = store.emplace(key, std::move(pic)).first;
+        Pic& held = entry->second;
+        const int32_t end_id = held.first_id + held.count;
+        const q35_vision::MropePicture grid{held.first_id, 1, 1, held.count};   // unused: these rows rotate at 1D positions
+        int32_t id = held.first_id;
+        try {
+            for (; id < end_id; ++id)
+                picture_rows.emplace(id, PictureRow{held.rows.data() + size_t(id - held.first_id) * E, end_id, grid, key,
+                                                    is_audio});
+        } catch (...) {
+            while (id > held.first_id) picture_rows.erase(--id);
+            store.erase(entry);
+            throw;
+        }
+        held.used = ++picture_clock_;
+        next_picture_id_ = end_id;
+        if (is_audio) {
+            audio_bytes_ += bytes;
+            trim_audio_host_cache();
+        } else {
+            picture_bytes_ += bytes;
+            trim_picture_host_cache();
+        }
+        return held;   // the newest entry fits the cap, so the trim never evicts it
     }
     int32_t next_picture_id_ = picture_id0;
     bool last_prefill_had_picture_ = false;
@@ -3386,6 +3615,18 @@ private:
         }
     }
 
+    void trim_audio_host_cache() {
+        while (audio_bytes_ > picture_host_cap_) {
+            const auto oldest = std::min_element(auds_.begin(), auds_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            const Pic& old = oldest->second;
+            for (int i = 0; i < old.count; ++i) picture_rows.erase(old.first_id + i);
+            audio_bytes_ -= old.rows.size() * sizeof(float);
+            auds_.erase(oldest);
+        }
+    }
+
     float* plan_picture_rows(size_t elements, std::vector<Pic*>& victims) {
         if (elements > picture_slab_count_) return nullptr;
         std::vector<Pic*> residents;
@@ -3413,7 +3654,7 @@ private:
         bool device_run = false;
         for (size_t i = 0; i < spans.size(); ++i) {
             auto& span = spans[i];
-            auto& pic = pics_.at(span.key);
+            auto& pic = (span.is_audio ? auds_ : pics_).at(span.key);
             if (r == 0) pic.used = ++picture_clock_;
             if (r == 1 && pic.d_rows) {
                 // Ranks are visited in order. Switch to the pageable address once for every peer.

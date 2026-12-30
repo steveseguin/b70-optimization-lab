@@ -17,7 +17,7 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
-#include "../src/models/qwen35_tap.hpp"   // SYCL-free (--dump-logits / --dump-hidden)
+#include "../src/models/qwen35_tap.hpp"   // SYCL-free (--dump-logits / --dump-hidden / DUMP, --audio / A)
 #include "../include/runtime/muse_df2_validate.hpp"   // pure-CPU DFlash-2 GGUF admission (shared host-only header)
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
@@ -465,7 +465,8 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
-                           b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr) {
+                           b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr,
+                           const std::vector<std::string>& protected_paths = {}) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     // Built again for the new graph after UNPARK, and never used while the model is parked.
@@ -540,17 +541,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                               b70::env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true) &&
                               !env_is_zero("B70_DSV41_WIDE_CONE");
     const bool video_ok = eng.graph->supports_video();
+    const auto* audio_cap = dynamic_cast<const b70::Qwen35AudioInterface*>(eng.graph.get());
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
                 json_state->supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
                 wide_sampling_ok() ? 1 : 0, fork_kv_ok() ? 1 : 0, park_ok() ? 1 : 0,
+                audio_cap && audio_cap->supports_audio() ? 1 : 0,
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -571,6 +574,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
     int32_t pending_tok = -1;
     bool needs_reset = false;
+    bool prompt_tap_ready = false;
     // Token ids behind KV rows [0, cur_pos); empty with cur_pos > 0 after a wide command, which KP answers with a reset.
     std::vector<int32_t> live_tokens;
     std::atomic<bool> active_cancel{false};
@@ -597,6 +601,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         auto fields = b70::cli::split_fields(line);
         if (fields.empty()) continue;
         const std::string cmd(fields[0]);
+        if (cmd != "DUMP" && cmd != "I" && cmd != "A" && cmd != "D" && cmd != "E")
+            prompt_tap_ready = false;
         auto reply = [](const std::string& text) {
             std::printf("%s\n", text.c_str());
             std::fflush(stdout);
@@ -845,6 +851,76 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 reply("@@ERR failed I: " + one_line(e.what()));
             }
+        } else if (cmd == "A") {
+            // A <key> <wav file>: encode a 16 kHz WAV with the --audio encoder and register its rows, as I does for a
+            // picture; F prompts take the ids first .. first + rows - 1. Audio keys are separate from picture keys.
+            // "@@AUD <key> <rows> <first id> <seconds>[ cached]"; nothing in the sequence changes.
+            auto* audio_if = dynamic_cast<b70::Qwen35AudioInterface*>(eng.graph.get());
+            if (!audio_if || !audio_if->supports_audio()) {
+                reply("@@ERR no_audio");
+                continue;
+            }
+            int key = 0;
+            if (fields.size() != 3 || !b70::cli::parse_int(fields[1], key) || key < 0) {
+                reply("@@ERR bad_request A: A <key> <wav file>");
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            try {
+                std::string out;
+                audio_if->add_audio(key, std::string(fields[2]), out);
+                reply(is_cancelled() ? "@@ERR cancelled" : out);   // as for I: the rows stay registered
+            } catch (const b70::NoAudioError&) {
+                reply("@@ERR no_audio");
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_request A: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                reply("@@ERR failed A: " + one_line(e.what()));
+            }
+        } else if (cmd == "DUMP") {
+            // DUMP <logits file> <hidden file>: --dump-logits / --dump-hidden for the last row of the previous F.
+            if (fields.size() != 3) {
+                reply("@@ERR bad_request DUMP: DUMP <logits file> <hidden file>");
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            if (!prompt_tap_ready) {
+                reply("@@ERR bad_request DUMP: no fresh prompt tap (run F first)");
+                continue;
+            }
+            const std::string lp(fields[1]), hp(fields[2]);
+            if (paths_refer_to_same_target(lp, hp)) {
+                reply("@@ERR bad_request DUMP: logits and hidden paths must differ");
+                continue;
+            }
+            bool hits_loaded = false;
+            for (const auto& pp : protected_paths) {
+                if (!pp.empty() && (paths_refer_to_same_target(lp, pp) || paths_refer_to_same_target(hp, pp))) {
+                    hits_loaded = true;
+                    break;
+                }
+            }
+            if (hits_loaded) {
+                reply("@@ERR bad_request DUMP: output path must not overwrite loaded model/encoder");
+                continue;
+            }
+            try {
+                reply(dump_prompt_tap(eng, lp, hp)
+                          ? "@@DUMP ok" : "@@ERR failed DUMP: nothing to write or a file error (see stderr)");
+            } catch (const std::exception& e) {
+                prompt_tap_ready = false;
+                failed(e);
+            }
         } else if (cmd == "F" || cmd == "KP") {
             // KP <whole prompt>: like R + F, but rows already live stay in place when they are a prefix of the prompt.
             const bool keep_prefix = cmd == "KP";
@@ -941,6 +1017,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 if (cancelled) pending_tok = -1;
                 else if (json_state->active() && (pending_tok < 0 || pending_tok >= vocab_limit))
                     throw b70::sampler::JsonDeadEnd();
+                prompt_tap_ready = !cancelled && pending_tok >= 0;
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 // The elapsed time covers the whole command, including any reset or prefix restore.
@@ -1754,6 +1831,7 @@ int main(int argc, char** argv) {
     }
     // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder (any platform).
     unset_env_var("B70_QWEN35_VISION_PATH");
+    unset_env_var("B70_QWEN35_AUDIO_PATH");
     unset_env_var("B70_GEMMA4_VISION_PATH");
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
@@ -1780,6 +1858,7 @@ int main(int argc, char** argv) {
     std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
     std::string vision_path;
+    std::string audio_path;   // Wave-75M4A2: MiniCPM-o 5.5 audio encoder GGUF
     std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
     // Wave-18N (#416): Dense --serve exact-prefix checkpoint directory and byte budget (PC save|load).
     std::string prefix_cache_dir;
@@ -1925,9 +2004,10 @@ int main(int argc, char** argv) {
             }
             draft_path = argv[++i];
         }
-        else if (a == "--vision" || a == "--cache-load" || a == "--cache-save") {
+        else if (a == "--vision" || a == "--audio" || a == "--cache-load" || a == "--cache-save") {
             // A file path must follow (not missing, empty, or another option): exit 2 before anything else.
-            std::string& out = a == "--vision" ? vision_path : a == "--cache-load" ? cache_load : cache_save;
+            std::string& out = a == "--vision" ? vision_path : a == "--audio" ? audio_path
+                             : a == "--cache-load" ? cache_load : cache_save;
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
                 std::fprintf(stderr, "ERROR: %s needs a file path\n", a.c_str());
                 return 2;
@@ -2192,6 +2272,7 @@ int main(int argc, char** argv) {
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--audio <audio.gguf>]   (qwen35: MiniCPM-o 5.5; one sequence, no --draft, --spec, --mtp or --lookup)\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--draft <mtp-NemoChonk-*.gguf> [--spec 1..3]]   (nemochonk blk.40 MTP; default k=3; B70_NEMOCHONK_MTP=0 turns it off)\n"
@@ -2264,6 +2345,8 @@ int main(int argc, char** argv) {
                 "                    LFM2-VL (lfm2 / lfm2moe / lfm3, clip.projector_type lfm2), one sequence.\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
+                "                  --audio <audio.gguf>: the MiniCPM-o 5.5 audio encoder, on the first card. In serve mode,\n"
+                "                    A <key> <wav file> registers a 16 kHz WAV of up to 30 s and F prompts take its ids.\n"
                 "                  Inkling-2 only: INK_IMAGE_TEST=<rgb>:<w>:<h>:<out> encodes one and stops.\n"
                 "                    --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
@@ -2441,7 +2524,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument(has_pfx ? e.what() : ("--mtp-weights " + std::string(e.what())));
             }
         } else if (!tokenize_only && b70::is_safetensors_dir(model_path)) {
-            if (!mtp_weights.empty() || !vision_path.empty() || print_dispatch || lookup_explicit)
+            if (!mtp_weights.empty() || !vision_path.empty() || !audio_path.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only) {
             detected_arch = peek_gguf_architecture(model_path);
@@ -2585,8 +2668,12 @@ int main(int argc, char** argv) {
                                          "--cache-save / --cache-load files\n", eng.cfg.arch.c_str());
                 }
             }
+            std::vector<std::string> protected_paths = {model_path};
+            if (!vision_path.empty()) protected_paths.push_back(vision_path);
+            if (!audio_path.empty()) protected_paths.push_back(audio_path);
             run_serve_loop(eng, tok, prefix_ckpt.get(),
-                           eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr);
+                           eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr,
+                           protected_paths);
             return 0;
         }
 
@@ -2757,6 +2844,28 @@ int main(int argc, char** argv) {
         (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
         std::fprintf(stderr, "ERROR: --lookup cannot be combined with --mtp > 0, --dflash, or --draft\n");
         return 2;
+    }
+
+    // Wave-75M4A2: checked before any architecture branch, so no model silently ignores --audio.
+    if (!audio_path.empty()) {
+        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+            std::fprintf(stderr, "ERROR: --audio requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        if (!readable_nonempty_file(audio_path)) {
+            std::fprintf(stderr, "ERROR: --audio %s must be a readable, non-empty regular file\n", audio_path.c_str());
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: qwen35 --audio runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+        if (!draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0 ||
+            (lookup_explicit && lookup_k > 0)) {
+            std::fprintf(stderr, "ERROR: --audio cannot be combined with --draft, --dflash, --spec, --mtp > 0 or --lookup > 0\n");
+            return 2;
+        }
     }
 
     // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7). M9 retired the
@@ -3301,7 +3410,7 @@ int main(int argc, char** argv) {
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
             : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s lookup=%d%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"), serve ? 1 : 0,
@@ -3309,6 +3418,7 @@ int main(int argc, char** argv) {
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
+                    audio_path.empty() ? "none" : audio_path.c_str(),
                     effective_lookup_k, prefix_disp.c_str());
         if (lfm_dspark_k > 0) std::printf(" draft=%s", draft_path.c_str());
         if (detected_arch == "deepseek41") {
@@ -3465,7 +3575,10 @@ int main(int argc, char** argv) {
         struct EnvClearGuard {
             const char* key;
             ~EnvClearGuard() { if (key) unset_env_var(key); }
-        } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"};
+        } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"}, audio_path_guard{"B70_QWEN35_AUDIO_PATH"};
+        unset_env_var("B70_QWEN35_AUDIO_PATH");
+        if (!audio_path.empty() && !set_env_var("B70_QWEN35_AUDIO_PATH", audio_path.c_str()))
+            throw std::runtime_error("failed to pass --audio path to model factory");
         unset_env_var("B70_DSV41_INITIAL_MODE");
         if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
             throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");

@@ -1,0 +1,1041 @@
+#pragma once
+// models/minicpmo_vision.hpp — Wave-75M4A1: the MiniCPM-o 5.5 image encoder (GGUF clip.projector_type "minicpmo5").
+// An 8-bit RGB picture -> an overview chunk plus up to nine slices, each -> n_tokens rows of proj_dim floats.
+//
+// Clean-room. The math follows the published MiniCPM-V 4.6 / o 5 vision tower and llama.cpp-omni tools/omni/vision.cpp
+// (build_minicpm_o_5, llava_uhd). P = patches of a chunk, C = 1152:
+//   - slicing: LLaVA-UHD grid search, every chunk side a multiple of 56 = patch 14 x merge 4, Pillow BICUBIC (22-bit
+//     fixed point, horizontal then vertical, uint8 in between), (v / 255 - mean) / std;
+//   - patches in raster order. GGUF ne (14, 14, 3, 1152) is row-major [out][channel][ky][kx], so a patch row is
+//     channel-major, then ky, then kx (ggml im2col order). Weights and pixels are zero-padded from 588 to 592 columns,
+//     because the XMX GEMM reads K in tiles of 16;
+//   - + learned 70 x 70 position table, bucket floor(70 i / grid_h) * 70 + floor(70 j / grid_w), no interpolation;
+//   - blocks 0..6 on P tokens: LayerNorm -> Q/K/V (+bias) -> full attention -> O (+bias) + residual; LayerNorm -> up ->
+//     GELU (tanh) -> down + residual;
+//   - vit_merger: LayerNorm -> reorder to 2 x 2 windows -> Q/K/V -> attention inside each window of 4 -> O -> inverse
+//     reorder + residual; then concat of 2 x 2 tokens [P / 4][4608] -> LayerNorm -> 17216 -> GELU (tanh) -> 1152 + the
+//     mean of the four tokens;
+//   - blocks 7..26 on P / 4 tokens, post LayerNorm;
+//   - mm: concat of 2 x 2 tokens [P / 16][4608] -> LayerNorm -> 4608 -> GELU (erf) -> proj_dim.
+//
+// The part before B70_MINICPMO_CPU_ONLY needs the C++ standard library only. This header reads no process environment:
+// the caller passes fast_fp16. Every kernel requests 128 GRFs. Host staging uses ordinary pageable vectors.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace b70::minicpmo_vision {
+
+inline constexpr int PATCH = 14;               // pixels per patch side
+inline constexpr int MERGE = 4;                // patches per output token side (two 2 x 2 merges)
+inline constexpr int ALIGN = PATCH * MERGE;    // 56 pixels per output token side
+inline constexpr int POS_GRID = 70;            // the learned position table is 70 x 70
+inline constexpr int IMAGE_SIZE = 448;
+inline constexpr int MAX_SLICES = 9;
+inline constexpr int KP = 3 * PATCH * PATCH;   // 588 values per patch
+inline constexpr int KP_PAD = 592;             // the same, rounded up to the GEMM's 16-column tiles
+inline constexpr int MAX_IMAGE_SIDE = 65536;
+// Device scratch is allocated for RESERVED_PATCHES and grows up to MAX_CHUNK_PATCHES. The planner keeps ordinary
+// pictures near 1024 patches; a very elongated one (one side rounded up to 56) can need several times that.
+inline constexpr int RESERVED_PATCHES = 2048;
+inline constexpr int MAX_CHUNK_PATCHES = 4096;
+
+struct SliceBox { int x, y, w, h; };
+
+// overview: the whole picture resized. refined: the resize the slices are cut from (0 x 0 when there are none).
+// grid_x x grid_y slices in raster order (0 x 0 when there are none).
+struct SlicePlan {
+    int overview_w = 0, overview_h = 0, refined_w = 0, refined_h = 0, grid_x = 0, grid_y = 0;
+    std::vector<SliceBox> slices;
+};
+
+// nx x ny pixels, normalized, [ny][nx][3].
+struct PreprocChunk {
+    int nx = 0, ny = 0;
+    bool is_slice = false;
+    std::vector<float> rgb_hwc;
+};
+
+// nx x ny pixels; grid_x x grid_y = n_tokens output tokens in raster order; embd [n_tokens][proj_dim].
+struct EncodedChunk {
+    int nx = 0, ny = 0, grid_x = 0, grid_y = 0, n_tokens = 0;
+    bool is_slice = false;
+    std::vector<float> preproc_rgb;   // filled only when the caller keeps it
+    std::vector<float> embd;
+};
+
+// grid_x x grid_y is the slice grid (0 x 0 without slices). chunks[0] is the overview, then the slices in raster order.
+struct EncodedImage {
+    int grid_x = 0, grid_y = 0;
+    std::vector<EncodedChunk> chunks;
+};
+
+struct MergerIndices {
+    std::vector<int32_t> window_idx, inv_window_idx;       // [P]
+    std::array<std::vector<int32_t>, 4> vit_ds_idx;        // [P / 4] each, into the P tokens
+    std::array<std::vector<int32_t>, 4> final_ds_idx;      // [P / 16] each, into the P / 4 tokens
+};
+
+namespace detail {
+
+struct Size { int w = 0, h = 0; };
+
+// Python round(): halves go to the even neighbour. x >= 0.
+inline int py_round(double x) {
+    const double lower = std::floor(x), rest = x - lower;
+    const int i = int(lower);
+    if (rest != 0.5) return rest > 0.5 ? i + 1 : i;
+    return i % 2 == 0 ? i : i + 1;
+}
+
+inline int round_to_multiple(double length, int unit) {
+    return std::max(py_round(length / double(unit)) * unit, unit);
+}
+
+// find_best_resize of the reference image processor. The truncations to int are part of its result.
+inline Size best_resize(double width, double height, int resolution, int divisor, bool allow_upscale) {
+    if (allow_upscale || width * height > double(resolution) * resolution) {
+        const double ratio = width / height;
+        height = int(double(resolution) / std::sqrt(ratio));
+        width = int(height * ratio);
+    }
+    return {round_to_multiple(width, divisor), round_to_multiple(height, divisor)};
+}
+
+// The slice grid whose aspect ratio is closest to the picture's; {0, 0} when the picture is not sliced.
+inline Size best_grid(int width, int height, int resolution, int max_slices) {
+    const double log_ratio = std::log(double(width) / height);
+    const double area = double(width) * height / (double(resolution) * resolution);
+    const int wanted = int(std::min(std::ceil(area), double(max_slices)));
+    if (wanted <= 1) return {0, 0};
+    Size best{1, 1};
+    double best_error = std::numeric_limits<double>::infinity();
+    for (int count = wanted - 1; count <= wanted + 1; ++count) {
+        if (count == 1 || count > max_slices) continue;
+        for (int columns = 1; columns <= count; ++columns) {
+            if (count % columns) continue;
+            const int rows = count / columns;
+            const double error = std::abs(log_ratio - std::log(double(columns) / rows));
+            if (error < best_error) {   // strict: the first of equal candidates wins
+                best = {columns, rows};
+                best_error = error;
+            }
+        }
+    }
+    return best;
+}
+
+// Pillow's precomputed BICUBIC (Keys a = -0.5) coefficients for one axis, 22-bit fixed point. The support widens when
+// shrinking. The floating-point expressions keep Pillow's evaluation order, so the integers match it exactly.
+struct ResizeAxis {
+    static constexpr int BITS = 32 - 8 - 2;
+    struct Span { int first, count; };
+    int stride = 0;                  // weights per output position
+    std::vector<Span> spans;
+    std::vector<int32_t> weights;
+
+    ResizeAxis(int input, int output) {
+        const double scale = double(input) / output;
+        const double filter_scale = std::max(scale, 1.0), support = 2.0 * filter_scale;
+        const double inv_scale = 1.0 / filter_scale;
+        stride = int(std::ceil(support)) * 2 + 1;
+        spans.resize(size_t(output));
+        weights.assign(size_t(output) * size_t(stride), 0);
+        std::vector<double> raw(static_cast<size_t>(stride));
+        for (int i = 0; i < output; ++i) {
+            const double center = (i + 0.5) * scale;
+            const int first = std::max(int(center - support + 0.5), 0);
+            const int count = std::min(int(center + support + 0.5), input) - first;
+            double total = 0.0;
+            for (int j = 0; j < count; ++j) {
+                raw[size_t(j)] = cubic((j + first - center + 0.5) * inv_scale);
+                total += raw[size_t(j)];
+            }
+            int32_t* out = weights.data() + size_t(i) * size_t(stride);
+            for (int j = 0; j < count; ++j) {
+                const double v = total != 0.0 ? raw[size_t(j)] / total : raw[size_t(j)];
+                out[j] = v < 0 ? int32_t(-0.5 + v * (1 << BITS)) : int32_t(0.5 + v * (1 << BITS));
+            }
+            spans[size_t(i)] = {first, count};
+        }
+    }
+
+    // The weighted sum of one output position for three interleaved channels; `step` bytes between input positions.
+    void apply(const uint8_t* line, size_t step, int position, int origin, uint8_t* out) const {
+        const Span span = spans[size_t(position)];
+        const int32_t* w = weights.data() + size_t(position) * size_t(stride);
+        const uint8_t* p = line + size_t(span.first - origin) * step;
+        int32_t sum[3] = {1 << (BITS - 1), 1 << (BITS - 1), 1 << (BITS - 1)};
+        for (int k = 0; k < span.count; ++k) {
+            const uint8_t* pk = p + size_t(k) * step;
+            for (int c = 0; c < 3; ++c) sum[c] += pk[c] * w[k];
+        }
+        for (int c = 0; c < 3; ++c) out[c] = uint8_t(std::clamp(sum[c] >> BITS, 0, 255));
+    }
+
+private:
+    static double cubic(double x) {
+        constexpr double a = -0.5;
+        x = std::abs(x);
+        if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
+        if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+        return 0.0;
+    }
+};
+
+// Pillow Image.resize(..., BICUBIC) on RGB8. An axis whose size does not change is not filtered.
+inline std::vector<uint8_t> pil_bicubic_resize(const uint8_t* rgb, int w, int h, int out_w, int out_h) {
+    if (w == out_w && h == out_h) return std::vector<uint8_t>(rgb, rgb + size_t(w) * size_t(h) * 3);
+    const size_t out_stride = size_t(out_w) * 3;
+    const uint8_t* rows = rgb;
+    int first_row = 0;
+    std::vector<uint8_t> horizontal;
+    if (out_h == h) {
+        const ResizeAxis x_axis(w, out_w);
+        horizontal.resize(size_t(h) * out_stride);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < out_w; ++x)
+                x_axis.apply(rgb + size_t(y) * size_t(w) * 3, 3, x, 0,
+                             horizontal.data() + size_t(y) * out_stride + size_t(x) * 3);
+        return horizontal;
+    }
+    const ResizeAxis y_axis(h, out_h);
+    if (w != out_w) {
+        // Only the source rows that the vertical pass reads.
+        first_row = y_axis.spans.front().first;
+        const int last_row = y_axis.spans.back().first + y_axis.spans.back().count;
+        const ResizeAxis x_axis(w, out_w);
+        horizontal.resize(size_t(last_row - first_row) * out_stride);
+        for (int y = first_row; y < last_row; ++y)
+            for (int x = 0; x < out_w; ++x)
+                x_axis.apply(rgb + size_t(y) * size_t(w) * 3, 3, x, 0,
+                             horizontal.data() + size_t(y - first_row) * out_stride + size_t(x) * 3);
+        rows = horizontal.data();
+    }
+    std::vector<uint8_t> out(size_t(out_h) * out_stride);
+    for (int y = 0; y < out_h; ++y)
+        for (int x = 0; x < out_w; ++x)
+            y_axis.apply(rows + size_t(x) * 3, out_stride, y, first_row,
+                         out.data() + size_t(y) * out_stride + size_t(x) * 3);
+    return out;
+}
+
+// Patches of a chunk of nx x ny pixels, or std::invalid_argument when the encoder cannot take it.
+inline int checked_patches(int nx, int ny) {
+    if (nx <= 0 || ny <= 0 || nx % ALIGN || ny % ALIGN)
+        throw std::invalid_argument("minicpmo vision: chunk " + std::to_string(nx) + " x " + std::to_string(ny) +
+                                    " is not a positive multiple of " + std::to_string(ALIGN) + " pixels");
+    const int64_t patches = int64_t(nx / PATCH) * int64_t(ny / PATCH);
+    if (patches > MAX_CHUNK_PATCHES)
+        throw std::invalid_argument("minicpmo vision: chunk " + std::to_string(nx) + " x " + std::to_string(ny) +
+                                    " has " + std::to_string(patches) + " patches, more than " +
+                                    std::to_string(MAX_CHUNK_PATCHES) + " (picture too elongated)");
+    return int(patches);
+}
+
+// [ny][nx][3] -> [patches][stride]: raster patches, each [channel][ky][kx], zero-filled past KP.
+inline std::vector<float> patchify_hwc(const float* hwc, int nx, int ny, int stride = KP_PAD) {
+    if (!hwc || stride < KP) throw std::invalid_argument("minicpmo vision: bad patch arguments");
+    const int patches = checked_patches(nx, ny), gw = nx / PATCH;
+    std::vector<float> out(size_t(patches) * size_t(stride), 0.0f);
+    for (int y = 0; y < ny; ++y) {
+        const float* row = hwc + size_t(y) * size_t(nx) * 3;
+        for (int x = 0; x < nx; ++x) {
+            float* dst = out.data() + (size_t(y / PATCH) * size_t(gw) + size_t(x / PATCH)) * size_t(stride) +
+                         size_t(y % PATCH) * PATCH + size_t(x % PATCH);
+            for (int c = 0; c < 3; ++c) dst[c * PATCH * PATCH] = row[size_t(x) * 3 + size_t(c)];
+        }
+    }
+    return out;
+}
+
+}  // namespace detail
+
+// Sizes of the overview and of the slices for a w x h picture. Chunk sides are multiples of 4 * patch_size.
+inline SlicePlan plan_slices(int w, int h, int scale_resolution = IMAGE_SIZE, int patch_size = PATCH,
+                             int max_slice_nums = MAX_SLICES) {
+    if (w < 1 || h < 1 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE)
+        throw std::invalid_argument("minicpmo vision: bad picture size " + std::to_string(w) + " x " + std::to_string(h));
+    if (scale_resolution < 1 || scale_resolution > 4096 || patch_size < 1 || patch_size > 1024 || max_slice_nums < 0 ||
+        max_slice_nums > 256)
+        throw std::invalid_argument("minicpmo vision: bad slicing settings");
+    const int divisor = patch_size * MERGE;
+    const detail::Size grid = detail::best_grid(w, h, scale_resolution, max_slice_nums);
+    const bool sliced = grid.w > 0;
+    // A picture that is not sliced is scaled up to the full resolution; the overview of a sliced one is not.
+    const detail::Size overview = detail::best_resize(w, h, scale_resolution, divisor, !sliced);
+    SlicePlan plan;
+    plan.overview_w = overview.w;
+    plan.overview_h = overview.h;
+    if (!sliced) return plan;
+    const detail::Size cell = detail::best_resize(double(detail::round_to_multiple(w, grid.w)) / grid.w,
+                                                  double(detail::round_to_multiple(h, grid.h)) / grid.h,
+                                                  scale_resolution, divisor, true);
+    plan.grid_x = grid.w;
+    plan.grid_y = grid.h;
+    plan.refined_w = cell.w * grid.w;
+    plan.refined_h = cell.h * grid.h;
+    plan.slices.reserve(size_t(grid.w) * size_t(grid.h));
+    for (int row = 0; row < grid.h; ++row)
+        for (int column = 0; column < grid.w; ++column)
+            plan.slices.push_back({column * cell.w, row * cell.h, cell.w, cell.h});
+    return plan;
+}
+
+// The overview, then the slices: resized, cropped and normalized. rgb is [h][w][3].
+inline std::vector<PreprocChunk> slice_and_preprocess_rgb(const uint8_t* rgb, int w, int h, const SlicePlan& plan,
+                                                          const float mean[3], const float std_v[3]) {
+    if (!rgb || !mean || !std_v || w < 1 || h < 1 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE)
+        throw std::invalid_argument("minicpmo vision: bad picture");
+    if (plan.overview_w < 1 || plan.overview_h < 1 || (!plan.slices.empty() && (plan.refined_w < 1 || plan.refined_h < 1)))
+        throw std::invalid_argument("minicpmo vision: bad slice plan");
+    for (const SliceBox& s : plan.slices)
+        if (s.x < 0 || s.y < 0 || s.w < 1 || s.h < 1 || s.w > plan.refined_w - s.x || s.h > plan.refined_h - s.y)
+            throw std::invalid_argument("minicpmo vision: slice outside the refined picture");
+    for (int c = 0; c < 3; ++c)
+        if (!std::isfinite(mean[c]) || !std::isfinite(std_v[c]) || std_v[c] <= 0.0f)
+            throw std::invalid_argument("minicpmo vision: bad normalization");
+
+    std::array<std::array<float, 256>, 3> table;
+    for (int c = 0; c < 3; ++c)
+        for (int v = 0; v < 256; ++v) {
+            const float val = (float(v) / 255.0f - mean[c]) / std_v[c];
+            if (!std::isfinite(val)) throw std::invalid_argument("minicpmo vision: non-finite normalized value");
+            table[size_t(c)][size_t(v)] = val;
+        }
+    auto crop = [&](const std::vector<uint8_t>& image, int image_w, const SliceBox& box, bool is_slice) {
+        PreprocChunk chunk;
+        chunk.nx = box.w;
+        chunk.ny = box.h;
+        chunk.is_slice = is_slice;
+        chunk.rgb_hwc.resize(size_t(box.w) * size_t(box.h) * 3);
+        float* dst = chunk.rgb_hwc.data();
+        for (int y = 0; y < box.h; ++y) {
+            const uint8_t* src = image.data() + (size_t(box.y + y) * size_t(image_w) + size_t(box.x)) * 3;
+            for (int x = 0; x < box.w; ++x)
+                for (int c = 0; c < 3; ++c) *dst++ = table[size_t(c)][*src++];
+        }
+        return chunk;
+    };
+
+    std::vector<PreprocChunk> chunks;
+    chunks.reserve(1 + plan.slices.size());
+    {
+        const auto overview = detail::pil_bicubic_resize(rgb, w, h, plan.overview_w, plan.overview_h);
+        chunks.push_back(crop(overview, plan.overview_w, {0, 0, plan.overview_w, plan.overview_h}, false));
+    }
+    if (!plan.slices.empty()) {
+        const auto refined = detail::pil_bicubic_resize(rgb, w, h, plan.refined_w, plan.refined_h);
+        for (const SliceBox& s : plan.slices) chunks.push_back(crop(refined, plan.refined_w, s, true));
+    }
+    return chunks;
+}
+
+// The position-table row of every patch in raster order.
+inline std::vector<int32_t> build_pos_indices(int grid_w, int grid_h, int pos_grid = POS_GRID) {
+    if (grid_w < 1 || grid_h < 1 || pos_grid < 1 || pos_grid > 32768 ||
+        int64_t(grid_w) * grid_h > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("minicpmo vision: bad position grid");
+    auto bucket = [pos_grid](int i, int extent) { return int32_t(std::floor(double(pos_grid) * i / extent)); };
+    std::vector<int32_t> columns(static_cast<size_t>(grid_w)), out;
+    for (int j = 0; j < grid_w; ++j) columns[size_t(j)] = bucket(j, grid_w);
+    out.reserve(size_t(grid_w) * size_t(grid_h));
+    for (int i = 0; i < grid_h; ++i) {
+        const int32_t row = bucket(i, grid_h) * pos_grid;
+        for (int32_t column : columns) out.push_back(row + column);
+    }
+    return out;
+}
+
+// Gather indices of both merges for a pos_w x pos_h patch grid (both multiples of 4). Inside a 2 x 2 cell the order is
+// top-left, top-right, bottom-left, bottom-right.
+inline MergerIndices build_window_and_ds_indices(int pos_w, int pos_h) {
+    if (pos_w < 1 || pos_h < 1 || pos_w % MERGE || pos_h % MERGE ||
+        int64_t(pos_w) * pos_h > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("minicpmo vision: patch grid must be a positive multiple of 4 on each side");
+    auto cells = [](int width, int height) {
+        std::array<std::vector<int32_t>, 4> idx;
+        for (int p = 0; p < 4; ++p) {
+            idx[size_t(p)].reserve(size_t(width / 2) * size_t(height / 2));
+            for (int i = 0; i < height / 2; ++i)
+                for (int j = 0; j < width / 2; ++j)
+                    idx[size_t(p)].push_back((2 * i + p / 2) * width + 2 * j + p % 2);
+        }
+        return idx;
+    };
+    MergerIndices out;
+    out.vit_ds_idx = cells(pos_w, pos_h);
+    out.final_ds_idx = cells(pos_w / 2, pos_h / 2);
+    const size_t n = size_t(pos_w) * size_t(pos_h);
+    out.window_idx.resize(n);
+    out.inv_window_idx.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t token = out.vit_ds_idx[i % 4][i / 4];   // window-major order: the four cells interleaved
+        out.window_idx[i] = token;
+        out.inv_window_idx[size_t(token)] = int32_t(i);
+    }
+    return out;
+}
+
+}  // namespace b70::minicpmo_vision
+
+#ifndef B70_MINICPMO_CPU_ONLY
+
+#include "device.hpp"
+#include "gguf.hpp"
+#include "kernels/dpas/xe2_vit_ops.hpp"
+#include "kernels/dpas/xe2_vit_preproc.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/sycl.hpp>
+
+#include <cstring>
+#include <exception>
+#include <functional>
+
+namespace b70::minicpmo_vision {
+
+inline constexpr int C = 1152, NH = 16, HD = 72, FF = 4304, NL = 27;
+inline constexpr int MERGER_LAYER = 6;      // the vit_merger follows this block
+inline constexpr int WIN = 4;               // tokens per attention window and per 2 x 2 merge
+inline constexpr int CAT = C * WIN;         // 4608: four concatenated tokens
+inline constexpr int DS_FF = 17216;
+inline constexpr float EPS = 1.0e-6f;
+static_assert(NH * HD == C && FF % 16 == 0 && DS_FF % 16 == 0 && KP_PAD % 16 == 0);
+
+namespace detail {
+
+using hf = sycl::half;
+namespace es = sycl::ext::intel::esimd;
+inline constexpr int SG = 16, NORM_WG = 256, GATHER_WG = 128;
+static_assert(C % GATHER_WG == 0);
+
+struct Props {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+};
+
+inline float wg_sum(sycl::nd_item<1> it, float v, float* slm) {
+    const auto sg = it.get_sub_group();
+    for (int o = SG / 2; o > 0; o >>= 1) v = v + sycl::permute_group_by_xor(sg, v, o);
+    if (sg.get_local_linear_id() == 0) slm[sg.get_group_linear_id()] = v;
+    sycl::group_barrier(it.get_group());
+    float total = 0.0f;
+    for (int i = 0; i < NORM_WG / SG; ++i) total = total + slm[i];
+    sycl::group_barrier(it.get_group());   // the next sum reuses slm
+    return total;
+}
+
+// LayerNorm of rows of `cols` floats, one work-group per row. y may be x: each item writes only what it read, after
+// the row's mean and variance are known.
+struct LayerNormKernel : Props {
+    const float *x, *w, *b;
+    float* y;
+    int cols;
+    sycl::local_accessor<float, 1> slm;
+    void operator()(sycl::nd_item<1> it) const {
+        const int l = int(it.get_local_id(0));
+        const size_t row = size_t(it.get_group(0)) * size_t(cols);
+        const float* xr = x + row;
+        float* yr = y + row;
+        float s = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) s = s + xr[i];
+        const float mean = wg_sum(it, s, &slm[0]) / float(cols);
+        float s2 = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) {
+            const float d = xr[i] - mean;
+            s2 = sycl::fma(d, d, s2);
+        }
+        const float scale = 1.0f / sycl::sqrt(wg_sum(it, s2, &slm[0]) / float(cols) + EPS);
+        for (int i = l; i < cols; i += NORM_WG) yr[i] = ((xr[i] - mean) * scale) * w[i] + b[i];
+    }
+};
+
+// y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats.
+template <bool Add>
+struct GatherRowsKernel : Props {
+    const float* x;
+    const int32_t* idx;
+    float* y;
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t t = it.get_global_id(0), c = it.get_global_id(1);
+        const float v = x[size_t(idx[t]) * C + c];
+        float* out = y + t * C + c;
+        if constexpr (Add) *out = *out + v;
+        else *out = v;
+    }
+};
+
+// cat[t] = the four rows x[idx[p][t]] side by side; mean[t] = their average when Mean. idx is [4][n].
+template <bool Mean>
+struct Concat4Kernel : Props {
+    const float* x;
+    const int32_t* idx;
+    float *cat, *mean;
+    int n;
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t t = it.get_global_id(0), c = it.get_global_id(1);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < WIN; ++p) {
+            const float v = x[size_t(idx[size_t(p) * n + t]) * C + c];
+            cat[(t * WIN + p) * C + c] = v;
+            sum = p == 0 ? v : sum + v;
+        }
+        if constexpr (Mean) mean[t * C + c] = sum * 0.25f;
+    }
+};
+
+// Attention inside each window of 4 consecutive tokens; one work-item per (window, head). Everything stays FP32: Q, K
+// and V are 18 registers each, scores and softmax are 4 x 4. qkv is [n][3 C] (Q, K, V side by side), out is [n][C].
+struct WindowAttentionKernel : ::b70::vit_xe2::EsimdProps {
+    const float* qkv;
+    float* out;
+    float scale;
+
+    static ESIMD_INLINE es::simd<float, HD> load_head(const float* p) SYCL_ESIMD_FUNCTION {
+        es::simd<float, HD> v;
+#pragma unroll
+        for (int d = 0; d < HD / 16; ++d) v.template select<16, 1>(d * 16) = es::block_load<float, 16>(p + d * 16);
+        v.template select<8, 1>(64) = es::block_load<float, 8>(p + 64);
+        return v;
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        static_assert(HD == 72 && WIN == 4);
+        const size_t token0 = size_t(it.get_global_id(0)) * WIN, head = size_t(it.get_global_id(1)) * HD;
+        es::simd<float, WIN * HD> query, key, value;
+#pragma unroll
+        for (int r = 0; r < WIN; ++r) {
+            const float* row = qkv + (token0 + r) * (3 * C) + head;
+            query.template select<HD, 1>(r * HD) = load_head(row);
+            key.template select<HD, 1>(r * HD) = load_head(row + C);
+            value.template select<HD, 1>(r * HD) = load_head(row + 2 * C);
+        }
+#pragma unroll
+        for (int r = 0; r < WIN; ++r) {
+            es::simd<float, WIN> score;
+#pragma unroll
+            for (int k = 0; k < WIN; ++k) {
+                es::simd<float, 8> dot = 0.0f;
+#pragma unroll
+                for (int d = 0; d < HD; d += 8)
+                    dot += query.template select<8, 1>(r * HD + d).read() * key.template select<8, 1>(k * HD + d).read();
+                score[k] = es::reduce<float>(dot, std::plus<>{}) * scale;
+            }
+            const float top = es::hmax<float>(score);
+            es::simd<float, WIN> prob = es::exp(score - top);
+            const float inv = 1.0f / es::reduce<float>(prob, std::plus<>{});
+            prob *= inv;
+            es::simd<float, HD> sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < WIN; ++k) {
+                const float p = prob[k];
+                sum += value.template select<HD, 1>(k * HD).read() * p;
+            }
+            float* dst = out + (token0 + r) * C + head;
+#pragma unroll
+            for (int d = 0; d < HD / 16; ++d) es::block_store(dst + d * 16, sum.template select<16, 1>(d * 16).read());
+            es::block_store(dst + 64, sum.template select<8, 1>(64).read());
+        }
+    }
+};
+
+// Lays the weights out in one allocation. The same load code runs twice: without a base it only adds up sizes, with a
+// base it uploads. Offsets are therefore identical in both passes.
+class Arena {
+public:
+    Arena(DeviceContext& context, uint8_t* device_base) : dc(context), base(device_base) {}
+    bool uploading() const { return base != nullptr; }
+    size_t bytes() const { return used; }
+    size_t take(size_t n) {
+        const size_t off = (used + 255) & ~size_t(255);
+        used = off + n;
+        return off;
+    }
+    void upload(size_t off, const void* src, size_t n, const MappedFile* file) {
+        if (!base) return;
+        if (stage.empty()) stage.resize(size_t(8) << 20);
+        dc.upload_bytes_staged(base + off, static_cast<const uint8_t*>(src), n, stage, file);
+    }
+    template <class T>
+    const T* at(size_t off) const { return base ? reinterpret_cast<const T*>(base + off) : nullptr; }
+
+private:
+    DeviceContext& dc;
+    uint8_t* base;
+    size_t used = 0;
+    std::vector<uint8_t> stage;   // allocated lazily on upload pass; ordinary pageable memory
+};
+
+// Finishes queued work before unwinding, so no kernel still uses the scratch when it is reallocated or freed.
+class DrainOnThrow {
+public:
+    explicit DrainOnThrow(sycl::queue& queue) : q(queue) {}
+    DrainOnThrow(const DrainOnThrow&) = delete;
+    DrainOnThrow& operator=(const DrainOnThrow&) = delete;
+    ~DrainOnThrow() {
+        if (std::uncaught_exceptions() > pending) {
+            try { q.wait(); } catch (...) {}
+        }
+    }
+
+private:
+    sycl::queue& q;
+    int pending = std::uncaught_exceptions();
+};
+
+}  // namespace detail
+
+// Owns its device memory (one weight and one scratch allocation, charged to dc). dc must outlive the encoder and must
+// not be moved. Not thread-safe: one encode at a time.
+class MiniCpmOVisionEncoder {
+public:
+    MiniCpmOVisionEncoder(DeviceContext& dc, const std::string& gguf_path) : device(dc), q(dc.q) {
+        if (!q.is_in_order()) throw std::invalid_argument("minicpmo vision: queue must be in-order");
+        const GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
+        check_metadata(g);
+        detail::Arena sizes(device, nullptr);
+        load(g, sizes);
+        detail::Arena upload(device, weights.reserve(device, sizes.bytes()));
+        load(g, upload);
+        if (upload.bytes() != sizes.bytes()) throw std::logic_error("minicpmo vision: weight layout changed");
+        reserve_scratch(RESERVED_PATCHES);
+    }
+    MiniCpmOVisionEncoder(const MiniCpmOVisionEncoder&) = delete;
+    MiniCpmOVisionEncoder& operator=(const MiniCpmOVisionEncoder&) = delete;
+    ~MiniCpmOVisionEncoder() {
+        try { q.wait(); } catch (...) {}   // the allocations are freed after this
+    }
+
+    size_t vram_bytes() const { return weights.capacity_bytes() + scratch.capacity_bytes(); }
+    int proj_dim() const { return proj; }
+    int patch_size() const { return PATCH; }
+    int image_size() const { return IMAGE_SIZE; }
+
+    // rgb is [h][w][3]. fast_fp16: single-pass GEMMs with activations rounded to FP16; otherwise the exact two-pass ones.
+    EncodedImage encode_rgb(const uint8_t* rgb, int w, int h, bool fast_fp16 = false, bool keep_preproc = false) {
+        if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, MAX_SLICES);
+        // Refuse a chunk the encoder cannot take before resizing anything.
+        detail::checked_patches(plan.overview_w, plan.overview_h);
+        for (const SliceBox& s : plan.slices) detail::checked_patches(s.w, s.h);
+        std::vector<PreprocChunk> chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
+        EncodedImage image;
+        image.grid_x = plan.grid_x;
+        image.grid_y = plan.grid_y;
+        image.chunks.reserve(chunks.size());
+        for (PreprocChunk& chunk : chunks) {
+            EncodedChunk out;
+            out.nx = chunk.nx;
+            out.ny = chunk.ny;
+            out.grid_x = chunk.nx / ALIGN;
+            out.grid_y = chunk.ny / ALIGN;
+            out.n_tokens = out.grid_x * out.grid_y;
+            out.is_slice = chunk.is_slice;
+            out.embd = encode_preproc_chunk(chunk.rgb_hwc.data(), chunk.nx, chunk.ny, fast_fp16);
+            if (keep_preproc) out.preproc_rgb = std::move(chunk.rgb_hwc);
+            else std::vector<float>().swap(chunk.rgb_hwc);
+            image.chunks.push_back(std::move(out));
+        }
+        return image;
+    }
+
+    // One normalized chunk [ny][nx][3] -> [(nx / 56) * (ny / 56)][proj_dim].
+    std::vector<float> encode_preproc_chunk(const float* preproc_hwc, int nx, int ny, bool fast_fp16 = false) {
+        if (!preproc_hwc) throw std::invalid_argument("minicpmo vision: no chunk");
+        const int patches = detail::checked_patches(nx, ny);
+        const std::vector<float> pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
+        std::vector<float> out(size_t(patches / (MERGE * MERGE)) * size_t(proj));
+        const detail::DrainOnThrow drain(q);   // declared after the host buffers: drains before they are freed
+        reserve_scratch(patches);
+        prepare_indices(nx / PATCH, ny / PATCH);
+        q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
+        q.wait_and_throw();
+        forward(patches, fast_fp16);
+        q.memcpy(out.data(), d_out, out.size() * sizeof(float));
+        q.wait_and_throw();
+        return out;
+    }
+
+private:
+    using hf = sycl::half;
+    using Activation = ::b70::vit_xe2::Activation;
+    struct Norm { const float *w = nullptr, *b = nullptr; };
+    struct Linear { const hf* w = nullptr; const float* b = nullptr; int rows = 0, cols = 0; };
+    struct Block { Norm ln1, ln2; Linear qkv, o, up, down; };
+
+    DeviceContext& device;
+    sycl::queue& q;
+    ::b70::vit_preproc::DeviceBytes weights, scratch;
+    float mean[3] = {}, stdv[3] = {};
+    int proj = 0;
+
+    Linear patch;
+    const float* pos_table = nullptr;
+    std::array<Block, NL> blocks{};
+    Norm merger_ln, ds_ln, post_ln, input_norm;
+    Linear merger_qkv, merger_o, ds_up, ds_down, mm_up, mm_down;
+
+    int scratch_patches = 0, cached_gw = 0, cached_gh = 0;
+    size_t ff_bytes = 0;
+    float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
+    float* d_out = nullptr;
+    int32_t *d_pos_idx = nullptr, *d_win_idx = nullptr, *d_inv_idx = nullptr, *d_ds_idx = nullptr, *d_final_idx = nullptr;
+
+    // ---- loading ----
+
+    [[noreturn]] static void bad_file(const std::string& what) { throw std::runtime_error("minicpmo vision: " + what); }
+
+    // Bounded, typed GGUF KV walk (GGUFFile skips FP32 arrays). Requires unique F32[3].
+    static void read_float3(const GGUFFile& g, const std::string& want_key, float out[3]) {
+        const uint8_t* data = g.file.data;
+        const size_t size = g.file.size;
+        if (!data || size < 24 || std::memcmp(data, "GGUF", 4) != 0) bad_file("invalid GGUF header");
+        size_t pos = 4;
+        auto pod = [&](auto& v) {
+            if (sizeof(v) > size - pos) bad_file("truncated GGUF metadata");
+            std::memcpy(&v, data + pos, sizeof(v));
+            pos += sizeof(v);
+        };
+        auto read_str = [&]() -> std::string {
+            uint64_t len = 0;
+            pod(len);
+            if (len > size - pos) bad_file("truncated GGUF string");
+            std::string s(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(len));
+            pos += static_cast<size_t>(len);
+            return s;
+        };
+        auto scalar_w = [](uint32_t t) -> size_t {
+            switch (t) {
+                case 0: case 1: case 7: return 1;
+                case 2: case 3: return 2;
+                case 4: case 5: case 6: return 4;
+                case 10: case 11: case 12: return 8;
+                default: bad_file("unknown GGUF scalar type");
+            }
+        };
+        auto skip_val = [&](uint32_t t) {
+            if (t == 8) { (void)read_str(); return; }
+            if (t != 9) {
+                const size_t w = scalar_w(t);
+                if (w > size - pos) bad_file("truncated GGUF scalar");
+                pos += w;
+                return;
+            }
+            uint32_t et = 0; uint64_t cnt = 0;
+            pod(et); pod(cnt);
+            if (et == 8) {
+                for (uint64_t j = 0; j < cnt; ++j) (void)read_str();
+                return;
+            }
+            const size_t w = scalar_w(et);
+            if (cnt > (size - pos) / w) bad_file("truncated GGUF array");
+            pos += static_cast<size_t>(cnt) * w;
+        };
+        uint32_t ver = 0; uint64_t n_t = 0, n_kv = 0;
+        pod(ver); pod(n_t); pod(n_kv);
+        if (ver < 2 || ver > 3) bad_file("unsupported GGUF version");
+        bool found = false;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string key = read_str();
+            uint32_t vtype = 0;
+            pod(vtype);
+            if (key != want_key) { skip_val(vtype); continue; }
+            if (found) bad_file("duplicate " + want_key);
+            if (vtype != 9) bad_file(want_key + " is not an array");
+            uint32_t et = 0; uint64_t cnt = 0;
+            pod(et); pod(cnt);
+            if (et != 6 || cnt != 3) bad_file(want_key + " is not an F32[3] array");
+            if (3 * sizeof(float) > size - pos) bad_file("truncated " + want_key);
+            std::memcpy(out, data + pos, 3 * sizeof(float));
+            pos += 3 * sizeof(float);
+            found = true;
+        }
+        if (!found) bad_file("missing " + want_key);
+        for (int c = 0; c < 3; ++c)
+            if (!std::isfinite(out[c])) bad_file("bad " + want_key);
+    }
+
+    // The tower's shape is fixed at compile time; anything else in the file is refused.
+    void check_metadata(const GGUFFile& g) {
+        auto text = [&](const char* key, const char* want) {
+            const auto it = g.meta_s.find(key);
+            if (it == g.meta_s.end() || it->second != want) bad_file(std::string(key) + " is not " + want);
+        };
+        auto number = [&](const char* key, int64_t want) {
+            const auto it = g.meta_i.find(key);
+            if (it == g.meta_i.end() || it->second != want)
+                bad_file(std::string(key) + " is not " + std::to_string(want));
+        };
+        text("general.architecture", "clip");
+        text("clip.projector_type", "minicpmo5");
+        number("clip.vision.image_size", IMAGE_SIZE);
+        number("clip.vision.patch_size", PATCH);
+        number("clip.vision.embedding_length", C);
+        number("clip.vision.feed_forward_length", FF);
+        number("clip.vision.attention.head_count", NH);
+        number("clip.vision.block_count", NL);
+        number("clip.vision.projector.scale_factor", MERGE);
+        const auto eps = g.meta_f.find("clip.vision.attention.layer_norm_epsilon");
+        if (eps == g.meta_f.end() || float(eps->second) != EPS) bad_file("layer_norm_epsilon is not 1e-6");
+        const auto wa = g.meta_ia.find("clip.vision.wa_layer_indexes");
+        if (wa == g.meta_ia.end() || wa->second != std::vector<int64_t>{MERGER_LAYER})
+            bad_file("clip.vision.wa_layer_indexes is not [6]");
+        read_float3(g, "clip.vision.image_mean", mean);
+        read_float3(g, "clip.vision.image_std", stdv);
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(stdv[c]) || stdv[c] <= 0.0f) bad_file("clip.vision.image_std must be finite and positive");
+            if (!std::isfinite((0.0f - mean[c]) / stdv[c]) || !std::isfinite((1.0f - mean[c]) / stdv[c]))
+                bad_file("clip.vision normalization overflows float");
+        }
+        if (const auto it = g.meta_i.find("clip.use_gelu"); it != g.meta_i.end() && it->second != 1)
+            bad_file("clip.use_gelu must be true");
+        if (const auto it = g.meta_i.find("clip.use_silu"); it != g.meta_i.end() && it->second != 0)
+            bad_file("clip.use_silu is unsupported");
+        if (g.find("v.pre_ln.weight")) bad_file("unsupported tensor v.pre_ln.weight");
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            for (const char* suffix : {"ls1.weight", "ls2.weight", "ffn_gate.weight"})
+                if (g.find(p + suffix)) bad_file("unsupported tensor " + p + suffix);
+        }
+        // projection_dim is 0 in the released file, so the last matrix decides.
+        const TensorInfo& down = g.require("mm.down.weight");
+        if (down.n_dims != 2 || down.ne[1] < 16 || down.ne[1] > 65536 || down.ne[1] % 16)
+            bad_file("mm.down.weight has an unexpected shape");
+        proj = int(down.ne[1]);
+        const auto pd = g.meta_i.find("clip.vision.projection_dim");
+        if (pd != g.meta_i.end() && pd->second != 0 && pd->second != proj)
+            bad_file("clip.vision.projection_dim does not match mm.down.weight");
+    }
+
+    static const TensorInfo& tensor(const GGUFFile& g, const std::string& name, uint32_t type,
+                                    std::initializer_list<uint64_t> shape) {
+        const TensorInfo& t = g.require(name);
+        size_t bytes = type == GGML_F16 ? 2 : 4, i = 0;
+        bool ok = t.type == type && t.n_dims == shape.size();
+        for (uint64_t ne : shape) {
+            ok = ok && t.ne[i++] == ne;
+            bytes *= size_t(ne);
+        }
+        if (!ok || t.nbytes != bytes || !t.host_ptr) bad_file(name + " has an unexpected type or shape");
+        return t;
+    }
+
+    static const float* load_vector(const GGUFFile& g, detail::Arena& a, const std::string& name, int n) {
+        const TensorInfo& t = tensor(g, name, GGML_F32, {uint64_t(n)});
+        const size_t off = a.take(t.nbytes);
+        a.upload(off, t.host_ptr, t.nbytes, t.file_ptr);
+        return a.at<float>(off);
+    }
+    static Norm load_norm(const GGUFFile& g, detail::Arena& a, const std::string& name, int n) {
+        return {load_vector(g, a, name + ".weight", n), load_vector(g, a, name + ".bias", n)};
+    }
+    static Linear load_linear(const GGUFFile& g, detail::Arena& a, const std::string& name, int cols, int rows) {
+        const TensorInfo& t = tensor(g, name + ".weight", GGML_F16, {uint64_t(cols), uint64_t(rows)});
+        const size_t off = a.take(t.nbytes);
+        a.upload(off, t.host_ptr, t.nbytes, t.file_ptr);
+        return {a.at<hf>(off), load_vector(g, a, name + ".bias", rows), rows, cols};
+    }
+    // Q, K and V stacked into one [3 C][C] matrix: one GEMM writes them side by side, with the same bits as three.
+    static Linear load_qkv(const GGUFFile& g, detail::Arena& a, const std::string& prefix) {
+        const size_t matrix = size_t(C) * C * sizeof(hf), vector = size_t(C) * sizeof(float);
+        const size_t w = a.take(3 * matrix), b = a.take(3 * vector);
+        size_t part = 0;
+        for (const char* name : {"attn_q", "attn_k", "attn_v"}) {
+            const TensorInfo& tw = tensor(g, prefix + name + ".weight", GGML_F16, {uint64_t(C), uint64_t(C)});
+            const TensorInfo& tb = tensor(g, prefix + name + ".bias", GGML_F32, {uint64_t(C)});
+            a.upload(w + part * matrix, tw.host_ptr, matrix, tw.file_ptr);
+            a.upload(b + part * vector, tb.host_ptr, vector, tb.file_ptr);
+            ++part;
+        }
+        return {a.at<hf>(w), a.at<float>(b), 3 * C, C};
+    }
+
+    void load(const GGUFFile& g, detail::Arena& a) {
+        {
+            const TensorInfo& t = tensor(g, "v.patch_embd.weight", GGML_F16,
+                                         {uint64_t(PATCH), uint64_t(PATCH), 3, uint64_t(C)});
+            const size_t bytes = size_t(C) * KP_PAD * sizeof(uint16_t), off = a.take(bytes);
+            if (a.uploading()) {
+                std::vector<uint16_t> padded(size_t(C) * KP_PAD, 0);
+                for (size_t r = 0; r < size_t(C); ++r)
+                    std::memcpy(padded.data() + r * KP_PAD, t.host_ptr + r * KP * sizeof(uint16_t), KP * sizeof(uint16_t));
+                a.upload(off, padded.data(), bytes, nullptr);
+            }
+            patch = {a.at<hf>(off), load_vector(g, a, "v.patch_embd.bias", C), C, KP_PAD};
+        }
+        {
+            constexpr int count = POS_GRID * POS_GRID * C;
+            const TensorInfo& t = tensor(g, "v.position_embd.weight", GGML_F16,
+                                         {uint64_t(C), uint64_t(POS_GRID) * POS_GRID});
+            const size_t off = a.take(size_t(count) * sizeof(float));
+            if (a.uploading()) {
+                std::vector<float> values(static_cast<size_t>(count));
+                dequant_row(t.type, t.host_ptr, values.data(), count);
+                a.upload(off, values.data(), values.size() * sizeof(float), nullptr);
+            }
+            pos_table = a.at<float>(off);
+        }
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            Block& b = blocks[size_t(l)];
+            b.ln1 = load_norm(g, a, p + "ln1", C);
+            b.qkv = load_qkv(g, a, p);
+            b.o = load_linear(g, a, p + "attn_out", C, C);
+            b.ln2 = load_norm(g, a, p + "ln2", C);
+            // The released file has the two FFN names swapped (ffn_down widens). The input width decides which is
+            // which; load_linear then checks both full shapes and bias lengths.
+            const bool swapped = g.require(p + "ffn_down.weight").ne[0] == uint64_t(C);
+            b.up = load_linear(g, a, p + (swapped ? "ffn_down" : "ffn_up"), C, FF);
+            b.down = load_linear(g, a, p + (swapped ? "ffn_up" : "ffn_down"), FF, C);
+        }
+        merger_ln = load_norm(g, a, "v.vit_merger.ln1", C);
+        merger_qkv = load_qkv(g, a, "v.vit_merger.");
+        merger_o = load_linear(g, a, "v.vit_merger.attn_out", C, C);
+        ds_ln = load_norm(g, a, "v.vit_merger.ds_ln", CAT);
+        ds_up = load_linear(g, a, "v.vit_merger.ds_ffn_up", CAT, DS_FF);   // these two names are not swapped
+        ds_down = load_linear(g, a, "v.vit_merger.ds_ffn_down", DS_FF, C);
+        post_ln = load_norm(g, a, "v.post_ln", C);
+        input_norm = load_norm(g, a, "mm.input_norm", CAT);
+        mm_up = load_linear(g, a, "mm.up", CAT, CAT);
+        mm_down = load_linear(g, a, "mm.down", CAT, proj);
+    }
+
+    // ---- scratch ----
+
+    // Only called with the queue idle. After a failed growth the encoder has no scratch and the next call retries.
+    void reserve_scratch(int patches) {
+        if (patches <= scratch_patches) return;
+        scratch_patches = cached_gw = cached_gh = 0;
+        d_pix = d_x = d_xn = d_att = d_qkv = d_ff = d_out = nullptr;
+        d_pos_idx = d_win_idx = d_inv_idx = d_ds_idx = d_final_idx = nullptr;
+        ff_bytes = 0;
+        const size_t p = size_t(patches);
+        size_t used = 0;
+        auto take = [&](size_t bytes) {
+            const size_t off = used;
+            used += (bytes + 255) & ~size_t(255);
+            return off;
+        };
+        const size_t row = p * C * sizeof(float);
+        // [P][FF] also holds [P / 4][DS_FF], [P / 16][CAT] and the packed Q/K/V tiles of the full attention.
+        static_assert(FF * WIN >= DS_FF && FF * MERGE * MERGE >= CAT);
+        const size_t hidden = p * FF * sizeof(float);
+        const size_t pix = take(p * KP_PAD * sizeof(float)), x = take(row), xn = take(row), att = take(row);
+        const size_t qkv = take(3 * row), ff = take(hidden);
+        const size_t out = take((p + 15) / 16 * size_t(proj) * sizeof(float));
+        const size_t idx = p * sizeof(int32_t);
+        const size_t pos_i = take(idx), win_i = take(idx), inv_i = take(idx), ds_i = take(idx), final_i = take(idx);
+        uint8_t* base = scratch.reserve(device, used);
+        auto f32 = [&](size_t off) { return reinterpret_cast<float*>(base + off); };
+        auto i32 = [&](size_t off) { return reinterpret_cast<int32_t*>(base + off); };
+        d_pix = f32(pix); d_x = f32(x); d_xn = f32(xn); d_att = f32(att); d_qkv = f32(qkv); d_ff = f32(ff);
+        d_out = f32(out);
+        d_pos_idx = i32(pos_i); d_win_idx = i32(win_i); d_inv_idx = i32(inv_i); d_ds_idx = i32(ds_i);
+        d_final_idx = i32(final_i);
+        ff_bytes = hidden;
+        scratch_patches = patches;
+    }
+
+    void prepare_indices(int gw, int gh) {
+        if (gw == cached_gw && gh == cached_gh) return;   // the chunks of one picture mostly share a grid
+        cached_gw = cached_gh = 0;
+        auto put = [&](int32_t* dst, const std::vector<int32_t>& v) {
+            q.memcpy(dst, v.data(), v.size() * sizeof(int32_t));
+            q.wait_and_throw();
+        };
+        put(d_pos_idx, build_pos_indices(gw, gh, POS_GRID));
+        const MergerIndices m = build_window_and_ds_indices(gw, gh);
+        put(d_win_idx, m.window_idx);
+        put(d_inv_idx, m.inv_window_idx);
+        for (size_t p = 0; p < WIN; ++p) {
+            put(d_ds_idx + p * m.vit_ds_idx[p].size(), m.vit_ds_idx[p]);
+            put(d_final_idx + p * m.final_ds_idx[p].size(), m.final_ds_idx[p]);
+        }
+        cached_gw = gw;
+        cached_gh = gh;
+    }
+
+    // ---- graph ----
+
+    void norm(const float* x, const Norm& w, float* y, int n, int cols) {
+        q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(detail::NORM_WG / detail::SG), hd);
+            hd.parallel_for(sycl::nd_range<1>(size_t(n) * detail::NORM_WG, detail::NORM_WG),
+                            detail::LayerNormKernel{{}, x, w.w, w.b, y, cols, slm});
+        });
+    }
+    // y = act(W x + b), or y += W x + b.
+    void linear(const Linear& w, const float* x, float* y, int n, bool fast, bool add = false,
+                Activation act = Activation::none) {
+        ::b70::vit_xe2::matmul<hf>(q, w.w, x, y, w.b, nullptr, w.rows, w.cols, n, add, act, fast);
+    }
+    static sycl::nd_range<2> row_range(int n) { return {{size_t(n), size_t(C)}, {1, size_t(detail::GATHER_WG)}}; }
+    template <bool Add>
+    void gather(const float* x, const int32_t* idx, float* y, int n) {
+        q.parallel_for(row_range(n), detail::GatherRowsKernel<Add>{{}, x, idx, y});
+    }
+
+    // One pre-LN transformer block, in place on x. att is a [n][C] temporary.
+    void block(const Block& b, float* x, float* att, int n, bool fast) {
+        norm(x, b.ln1, d_xn, n, C);
+        linear(b.qkv, d_xn, d_qkv, n, fast);
+        ::b70::vit_xe2::launch_attention<HD>(q, d_qkv, d_qkv + C, d_qkv + 2 * C, att, n, NH, 3 * C, attention_scale(),
+                                             d_ff, ff_bytes);
+        linear(b.o, att, x, n, fast, true);
+        norm(x, b.ln2, d_xn, n, C);
+        linear(b.up, d_xn, d_ff, n, fast, false, Activation::gelu_tanh);
+        linear(b.down, d_ff, x, n, fast, true);
+    }
+    static float attention_scale() { return 1.0f / std::sqrt(float(HD)); }
+
+    // d_pix [n][KP_PAD] -> d_out [n / 16][proj].
+    void forward(int n, bool fast) {
+        const int n_ds = n / WIN, n_out = n_ds / WIN;
+        float *x = d_x, *tmp = d_att;
+        gather<false>(pos_table, d_pos_idx, x, n);
+        linear(patch, d_pix, x, n, fast, true);   // (conv + bias) + position
+        for (int l = 0; l <= MERGER_LAYER; ++l) block(blocks[size_t(l)], x, tmp, n, fast);
+
+        // Window attention: tokens in window order between the two gathers.
+        norm(x, merger_ln, d_xn, n, C);
+        gather<false>(d_xn, d_win_idx, tmp, n);
+        linear(merger_qkv, tmp, d_qkv, n, fast);
+        q.parallel_for(sycl::nd_range<2>({size_t(n_ds), size_t(NH)}, {1, size_t(NH)}),
+                       detail::WindowAttentionKernel{{}, d_qkv, d_xn, attention_scale()});
+        linear(merger_o, d_xn, tmp, n, fast);
+        gather<true>(tmp, d_inv_idx, x, n);
+
+        // 2 x 2 merge. The mean goes to tmp, which becomes the token buffer; [n_ds][CAT] fills d_xn exactly.
+        q.parallel_for(row_range(n_ds), detail::Concat4Kernel<true>{{}, x, d_ds_idx, d_xn, tmp, n_ds});
+        norm(d_xn, ds_ln, d_xn, n_ds, CAT);
+        linear(ds_up, d_xn, d_ff, n_ds, fast, false, Activation::gelu_tanh);
+        linear(ds_down, d_ff, tmp, n_ds, fast, true);
+        std::swap(x, tmp);
+
+        for (int l = MERGER_LAYER + 1; l < NL; ++l) block(blocks[size_t(l)], x, tmp, n_ds, fast);
+        norm(x, post_ln, x, n_ds, C);
+
+        // Second 2 x 2 merge and projection. This GELU is the erf form.
+        q.parallel_for(row_range(n_out), detail::Concat4Kernel<false>{{}, x, d_final_idx, d_xn, nullptr, n_out});
+        norm(d_xn, input_norm, d_xn, n_out, CAT);
+        linear(mm_up, d_xn, d_ff, n_out, fast, false, Activation::gelu_erf);
+        linear(mm_down, d_ff, d_out, n_out, fast);
+    }
+};
+
+}  // namespace b70::minicpmo_vision
+
+#endif  // B70_MINICPMO_CPU_ONLY
