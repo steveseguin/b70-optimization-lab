@@ -1,0 +1,2451 @@
+{
+  "wave": "b70-daemon-48burst-turind8",
+  "timestamp_utc": "2026-12-30T20:53:31.913214+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "cli_commit": "81b773b28fe4f44193c9249c2efcab3869fd9f7c",
+  "wave_de_fix_commit": "7fef75fe37",
+  "daemon_request_queue_size": 256,
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "hygiene": {
+    "journalctl_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_baseline_fault_count": 14,
+    "journalctl_post_cursor_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "restricted: Operation not permitted",
+    "orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "engine_or_cli_or_server_edits": 0,
+    "cpp_compiles": 0
+  },
+  "summary": {
+    "pre_fix_unstaggered_pass": "0/48",
+    "pre_fix_unstaggered_error": "[Errno 104] Connection reset by peer",
+    "pre_fix_15ms_staggered_pass": "48/48",
+    "pre_fix_15ms_staggered_goodput_tok_s": 724.29,
+    "post_fix_barrier48_pass": "48/48",
+    "post_fix_barrier48_conn_resets": 0,
+    "post_fix_barrier48_other_errors": 0,
+    "post_fix_barrier48_wall_s": 23.584,
+    "post_fix_barrier48_goodput_tok_s": 714.43,
+    "post_fix_barrier48_scaling_vs_1x": 5.678,
+    "post_fix_barrier48_eff_pct": 94.6,
+    "delta_tok_s_vs_15ms_stagger": -9.86,
+    "ratio_vs_15ms_stagger": 0.986,
+    "worker_resets_post_burst": 0,
+    "same_engine_pids": true,
+    "replica_balance_requests": [
+      8,
+      8,
+      8,
+      8,
+      8,
+      8
+    ]
+  },
+  "pre_fix_unstaggered_repro_bf705ae6": {
+    "tag": "tier3_6x",
+    "admitted": false,
+    "skipped_reason": null,
+    "error": "[Errno 104] Connection reset by peer",
+    "cards": "0,1,2,3,4,5",
+    "replicas": 6,
+    "slots_per_replica": 8,
+    "total_slots": 48,
+    "concurrent_requests": 48,
+    "ready_s": 39.28,
+    "burst_wall_s": null,
+    "burst_wall_ms": null,
+    "total_prompt_tokens": 0,
+    "total_completion_tokens": 0,
+    "goodput_tok_s": null,
+    "scaling_vs_1x": null,
+    "scaling_efficiency_pct": null,
+    "http_200_count": 0,
+    "clean_finish_count": 0,
+    "pass_count": 0,
+    "engine_pids_ready": [
+      1231656,
+      1233928,
+      1236203,
+      1238475,
+      1240748,
+      1243022
+    ],
+    "engine_pids_post_burst": [],
+    "same_engine_pids": false,
+    "worker_resets_post_burst": null,
+    "per_engine_rss_mib": {
+      "1231656": 213.4,
+      "1233928": 213.5,
+      "1236203": 213.4,
+      "1238475": 213.4,
+      "1240748": 213.5,
+      "1243022": 213.4
+    },
+    "engine_rss_total_mib": 1280.6,
+    "engine_rss_avg_per_replica_mib": 213.4,
+    "server_rss_mib": {
+      "1231654": 85.9
+    },
+    "fdinfo_ready_gib": {
+      "r0": 17.262,
+      "r1": 17.262,
+      "r2": 17.262,
+      "r3": 17.262,
+      "r4": 17.262,
+      "r5": 17.262
+    },
+    "fdinfo_peak_gib": {
+      "r0": 17.369,
+      "r1": 17.369,
+      "r2": 17.369,
+      "r3": 17.369,
+      "r4": 17.369,
+      "r5": 17.369
+    },
+    "mem_avail_before_mib": 6125.0,
+    "mem_avail_ready_mib": 5828.1,
+    "mem_avail_min_mib": 3954.3,
+    "mem_avail_after_mib": 7525.1,
+    "replica_balance": [],
+    "health_ready_summary": {
+      "status": "ready",
+      "ready_replicas": 6,
+      "replicas": 6,
+      "total_slots": 48,
+      "max_concurrent_generations": 48,
+      "tool_dialect": "muse_atem",
+      "kv": "f16",
+      "mode": "balanced"
+    },
+    "requests": [],
+    "orphans_after_exit": []
+  },
+  "pre_fix_15ms_staggered_bf705ae6": {
+    "tag": "tier3_6x_staggered",
+    "timestamp_utc": "2026-12-30T20:45:20.826050+00:00",
+    "stagger_ms": 15,
+    "ramp_s_included_in_wall": 0.705,
+    "admitted": true,
+    "error": null,
+    "cards": "0,1,2,3,4,5",
+    "replicas": 6,
+    "slots_per_replica": 8,
+    "total_slots": 48,
+    "concurrent_requests": 48,
+    "ready_s": 33.27,
+    "burst_wall_s": 23.398,
+    "burst_wall_ms": 23398.0,
+    "total_prompt_tokens": 64336,
+    "total_completion_tokens": 16947,
+    "goodput_tok_s": 724.29,
+    "scaling_vs_1x": 5.757,
+    "scaling_efficiency_pct": 95.9,
+    "http_200_count": 48,
+    "clean_finish_count": 48,
+    "pass_count": 48,
+    "engine_pids_ready": [
+      1246011,
+      1246012,
+      1250543,
+      1250560,
+      1255106,
+      1255109
+    ],
+    "engine_pids_post_burst": [
+      1246011,
+      1246012,
+      1250543,
+      1250560,
+      1255106,
+      1255109
+    ],
+    "same_engine_pids": true,
+    "worker_resets_post_burst": 0,
+    "per_engine_rss_mib": {
+      "1246011": 213.1,
+      "1246012": 213.0,
+      "1250543": 213.5,
+      "1250560": 213.4,
+      "1255106": 213.4,
+      "1255109": 213.4
+    },
+    "engine_rss_total_mib": 1279.8,
+    "engine_rss_avg_per_replica_mib": 213.3,
+    "server_rss_mib": {
+      "1246008": 85.9
+    },
+    "fdinfo_ready_gib": {
+      "r0": 17.262,
+      "r1": 17.262,
+      "r2": 17.262,
+      "r3": 17.262,
+      "r4": 17.262,
+      "r5": 17.262
+    },
+    "fdinfo_peak_gib": {
+      "r0": 17.369,
+      "r1": 17.369,
+      "r2": 17.369,
+      "r3": 17.369,
+      "r4": 17.369,
+      "r5": 17.369
+    },
+    "mem_avail_before_mib": 7245.6,
+    "mem_avail_ready_mib": 4345.0,
+    "mem_avail_min_mib": 2709.2,
+    "mem_avail_after_mib": 5752.0,
+    "replica_balance": [
+      {
+        "index": 0,
+        "cards": "0",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2601,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 4508,
+        "active_slots": 0
+      },
+      {
+        "index": 1,
+        "cards": "1",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2824,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 4508,
+        "active_slots": 0
+      },
+      {
+        "index": 2,
+        "cards": "2",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 3314,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 3878,
+        "active_slots": 0
+      },
+      {
+        "index": 3,
+        "cards": "3",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2889,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 3882,
+        "active_slots": 0
+      },
+      {
+        "index": 4,
+        "cards": "4",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2672,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 3877,
+        "active_slots": 0
+      },
+      {
+        "index": 5,
+        "cards": "5",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2647,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 3877,
+        "active_slots": 0
+      }
+    ],
+    "health_ready_summary": {
+      "status": "ready",
+      "ready_replicas": 6,
+      "replicas": 6,
+      "total_slots": 48,
+      "max_concurrent_generations": 48,
+      "tool_dialect": "muse_atem",
+      "kv": "f16",
+      "mode": "balanced"
+    },
+    "requests": [
+      {
+        "req_id": "j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 15767.82,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        }
+      },
+      {
+        "req_id": "j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 22029.04,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        }
+      },
+      {
+        "req_id": "j02",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21964.38,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 538,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4103",
+            "service": "search-idx",
+            "severity": "P1",
+            "minutes": 27
+          }
+        }
+      },
+      {
+        "req_id": "j03",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18434.31,
+        "finish_reason": "stop",
+        "prompt_tokens": 1178,
+        "completion_tokens": 437,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4104",
+            "service": "billing-q",
+            "severity": "P3",
+            "minutes": 9
+          }
+        }
+      },
+      {
+        "req_id": "j04",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18997.85,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 439,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4105",
+            "service": "auth-sso",
+            "severity": "P1",
+            "minutes": 31
+          }
+        }
+      },
+      {
+        "req_id": "j05",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 19126.78,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 447,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4106",
+            "service": "media-tx",
+            "severity": "P2",
+            "minutes": 14
+          }
+        }
+      },
+      {
+        "req_id": "j06",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18422.14,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 444,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4107",
+            "service": "cache-l1",
+            "severity": "P2",
+            "minutes": 22
+          }
+        }
+      },
+      {
+        "req_id": "j07",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 23104.17,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 593,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4108",
+            "service": "dns-auth",
+            "severity": "P1",
+            "minutes": 11
+          }
+        }
+      },
+      {
+        "req_id": "j08",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 22257.04,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 550,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4109",
+            "service": "notify-mx",
+            "severity": "P3",
+            "minutes": 6
+          }
+        }
+      },
+      {
+        "req_id": "j09",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18490.32,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 441,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4110",
+            "service": "orders-v3",
+            "severity": "P2",
+            "minutes": 35
+          }
+        }
+      },
+      {
+        "req_id": "m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17561.28,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 400,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 14580.89,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 296,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15962.46,
+        "finish_reason": "stop",
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m03",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15233.77,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m04",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 19330.56,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m05",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17605.68,
+        "finish_reason": "stop",
+        "prompt_tokens": 1110,
+        "completion_tokens": 383,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m06",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15233.93,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 335,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m07",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15274.65,
+        "finish_reason": "stop",
+        "prompt_tokens": 1117,
+        "completion_tokens": 328,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m08",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 19966.42,
+        "finish_reason": "stop",
+        "prompt_tokens": 1111,
+        "completion_tokens": 472,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m09",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17377.1,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 401,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m10",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15951.24,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 339,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m11",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 16148.71,
+        "finish_reason": "stop",
+        "prompt_tokens": 1115,
+        "completion_tokens": 346,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 15918.22,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        }
+      },
+      {
+        "req_id": "r2_j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21401.84,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        }
+      },
+      {
+        "req_id": "r2_j02",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21445.29,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 536,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4103",
+            "service": "search-idx",
+            "severity": "P1",
+            "minutes": 27
+          }
+        }
+      },
+      {
+        "req_id": "r2_j03",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 22220.2,
+        "finish_reason": "stop",
+        "prompt_tokens": 1178,
+        "completion_tokens": 567,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4104",
+            "service": "billing-q",
+            "severity": "P3",
+            "minutes": 9
+          }
+        }
+      },
+      {
+        "req_id": "r2_m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 22385.75,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 571,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15218.62,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 352,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15145.14,
+        "finish_reason": "stop",
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m03",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 14746.48,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m04",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 18037.51,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m05",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 18145.77,
+        "finish_reason": "stop",
+        "prompt_tokens": 1110,
+        "completion_tokens": 431,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10109.86,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10313.01,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t02",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12198.71,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 249,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "core-eu-1",
+            "metric": "error_rate_5m"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10016.23,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t06",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10970.21,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "ledger-db",
+            "priority": "P2",
+            "summary": "WAL fsync stall"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t07",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10927.96,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "auth-sso",
+            "priority": "P1",
+            "summary": "JWKS timeout"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 11269.91,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 11194.48,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t02",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12337.71,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 249,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "core-eu-1",
+            "metric": "error_rate_5m"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t03",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12281.2,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1730,
+        "completion_tokens": 239,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "edge-ap-1",
+            "metric": "queue_depth"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t04",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12507.04,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1730,
+        "completion_tokens": 245,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "data-east-2",
+            "metric": "nvme_iops"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10458.96,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t06",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10739.81,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "ledger-db",
+            "priority": "P2",
+            "summary": "WAL fsync stall"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t07",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10698.71,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "auth-sso",
+            "priority": "P1",
+            "summary": "JWKS timeout"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t08",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9789.73,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 186,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "billing-q",
+            "priority": "P3",
+            "summary": "Consumer lag"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t09",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10226.2,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "orders-v3",
+            "priority": "P2",
+            "summary": "TX deadlock"
+          },
+          "tool_call_count": 1
+        }
+      }
+    ],
+    "orphans_after_exit": []
+  },
+  "post_fix_barrier48_unstaggered": {
+    "tag": "tier3_6x_barrier48",
+    "timestamp_utc": "2026-12-30T20:53:31.913214+00:00",
+    "cli_commit": "81b773b28fe4f44193c9249c2efcab3869fd9f7c",
+    "stagger_ms": 0,
+    "sync_mechanism": "threading.Barrier(49)",
+    "admitted": true,
+    "error": null,
+    "connection_reset_errors": 0,
+    "other_client_errors": 0,
+    "cards": "0,1,2,3,4,5",
+    "replicas": 6,
+    "slots_per_replica": 8,
+    "total_slots": 48,
+    "concurrent_requests": 48,
+    "ready_s": 33.35,
+    "burst_wall_s": 23.584,
+    "burst_wall_ms": 23584.0,
+    "total_prompt_tokens": 64336,
+    "total_completion_tokens": 16849,
+    "goodput_tok_s": 714.43,
+    "scaling_vs_1x": 5.678,
+    "scaling_efficiency_pct": 94.6,
+    "delta_tok_s_vs_15ms_stagger": -9.86,
+    "ratio_vs_15ms_stagger": 0.986,
+    "http_200_count": 48,
+    "clean_finish_count": 48,
+    "pass_count": 48,
+    "engine_pids_ready": [
+      1260890,
+      1260891,
+      1265437,
+      1265440,
+      1269984,
+      1269985
+    ],
+    "engine_pids_post_burst": [
+      1260890,
+      1260891,
+      1265437,
+      1265440,
+      1269984,
+      1269985
+    ],
+    "same_engine_pids": true,
+    "worker_resets_post_burst": 0,
+    "per_engine_rss_mib": {
+      "1260890": 210.2,
+      "1260891": 210.3,
+      "1265437": 213.3,
+      "1265440": 213.4,
+      "1269984": 212.7,
+      "1269985": 212.7
+    },
+    "engine_rss_total_mib": 1272.6,
+    "engine_rss_avg_per_replica_mib": 212.1,
+    "server_rss_mib": {
+      "1260887": 85.8
+    },
+    "fdinfo_ready_gib": {
+      "r0": 17.262,
+      "r1": 17.262,
+      "r2": 17.262,
+      "r3": 17.262,
+      "r4": 17.262,
+      "r5": 17.262
+    },
+    "fdinfo_peak_gib": {
+      "r0": 17.369,
+      "r1": 17.369,
+      "r2": 17.369,
+      "r3": 17.369,
+      "r4": 17.369,
+      "r5": 17.369
+    },
+    "mem_avail_before_mib": 7118.2,
+    "mem_avail_ready_mib": 5133.2,
+    "mem_avail_min_mib": 3288.1,
+    "mem_avail_after_mib": 6788.7,
+    "replica_balance": [
+      {
+        "index": 0,
+        "cards": "0",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 3220,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 6492,
+        "active_slots": 0
+      },
+      {
+        "index": 1,
+        "cards": "1",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2686,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 5590,
+        "active_slots": 0
+      },
+      {
+        "index": 2,
+        "cards": "2",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 3063,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 4508,
+        "active_slots": 0
+      },
+      {
+        "index": 3,
+        "cards": "3",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 3143,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 4331,
+        "active_slots": 0
+      },
+      {
+        "index": 4,
+        "cards": "4",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 2903,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 4509,
+        "active_slots": 0
+      },
+      {
+        "index": 5,
+        "cards": "5",
+        "ready": true,
+        "slots": 8,
+        "requests_total": 8,
+        "tokens_generated": 1834,
+        "max_batch_seen": 8,
+        "wide_cache": true,
+        "wide_cache_restored_tokens": 8565,
+        "active_slots": 0
+      }
+    ],
+    "requests": [
+      {
+        "req_id": "j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 14847.37,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        }
+      },
+      {
+        "req_id": "j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21595.93,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        }
+      },
+      {
+        "req_id": "j02",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21150.52,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 538,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4103",
+            "service": "search-idx",
+            "severity": "P1",
+            "minutes": 27
+          }
+        }
+      },
+      {
+        "req_id": "j03",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18825.85,
+        "finish_reason": "stop",
+        "prompt_tokens": 1178,
+        "completion_tokens": 437,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4104",
+            "service": "billing-q",
+            "severity": "P3",
+            "minutes": 9
+          }
+        }
+      },
+      {
+        "req_id": "j04",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 18297.94,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 439,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4105",
+            "service": "auth-sso",
+            "severity": "P1",
+            "minutes": 31
+          }
+        }
+      },
+      {
+        "req_id": "j05",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 19326.01,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 447,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4106",
+            "service": "media-tx",
+            "severity": "P2",
+            "minutes": 14
+          }
+        }
+      },
+      {
+        "req_id": "j06",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 19322.48,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 444,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4107",
+            "service": "cache-l1",
+            "severity": "P2",
+            "minutes": 22
+          }
+        }
+      },
+      {
+        "req_id": "j07",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 23581.27,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 593,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4108",
+            "service": "dns-auth",
+            "severity": "P1",
+            "minutes": 11
+          }
+        }
+      },
+      {
+        "req_id": "j08",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21417.14,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 550,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4109",
+            "service": "notify-mx",
+            "severity": "P3",
+            "minutes": 6
+          }
+        }
+      },
+      {
+        "req_id": "j09",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 16810.33,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 441,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4110",
+            "service": "orders-v3",
+            "severity": "P2",
+            "minutes": 35
+          }
+        }
+      },
+      {
+        "req_id": "m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17894.51,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 400,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 13452.38,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 296,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15005.58,
+        "finish_reason": "stop",
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m03",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 14056.4,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m04",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 16634.11,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m05",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 16740.6,
+        "finish_reason": "stop",
+        "prompt_tokens": 1110,
+        "completion_tokens": 383,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m06",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 13603.18,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 335,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m07",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 14078.07,
+        "finish_reason": "stop",
+        "prompt_tokens": 1117,
+        "completion_tokens": 321,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m08",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 19411.73,
+        "finish_reason": "stop",
+        "prompt_tokens": 1111,
+        "completion_tokens": 472,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m09",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15428.8,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 401,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m10",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 14996.08,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 339,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m11",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 16646.24,
+        "finish_reason": "stop",
+        "prompt_tokens": 1115,
+        "completion_tokens": 367,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 14079.17,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        }
+      },
+      {
+        "req_id": "r2_j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 22296.37,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        }
+      },
+      {
+        "req_id": "r2_j02",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 22188.44,
+        "finish_reason": "stop",
+        "prompt_tokens": 1181,
+        "completion_tokens": 538,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4103",
+            "service": "search-idx",
+            "severity": "P1",
+            "minutes": 27
+          }
+        }
+      },
+      {
+        "req_id": "r2_j03",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 21334.03,
+        "finish_reason": "stop",
+        "prompt_tokens": 1178,
+        "completion_tokens": 518,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4104",
+            "service": "billing-q",
+            "severity": "P3",
+            "minutes": 9
+          }
+        }
+      },
+      {
+        "req_id": "r2_m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 20786.7,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 592,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 13841.13,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 296,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17355.58,
+        "finish_reason": "stop",
+        "prompt_tokens": 1125,
+        "completion_tokens": 400,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m03",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 12865.91,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m04",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 17981.63,
+        "finish_reason": "stop",
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_m05",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 13338.09,
+        "finish_reason": "stop",
+        "prompt_tokens": 1110,
+        "completion_tokens": 336,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "r2_t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10104.1,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10006.35,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t02",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12384.89,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 249,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "core-eu-1",
+            "metric": "error_rate_5m"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9703.36,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t06",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10871.9,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "ledger-db",
+            "priority": "P2",
+            "summary": "WAL fsync stall"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "r2_t07",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10105.59,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "auth-sso",
+            "priority": "P1",
+            "summary": "JWKS timeout"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10837.28,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10137.0,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t02",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 13147.41,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 249,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "core-eu-1",
+            "metric": "error_rate_5m"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t03",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 11716.91,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1730,
+        "completion_tokens": 239,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "edge-ap-1",
+            "metric": "queue_depth"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t04",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 12881.21,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1730,
+        "completion_tokens": 245,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "data-east-2",
+            "metric": "nvme_iops"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 11003.96,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t06",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10192.48,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "ledger-db",
+            "priority": "P2",
+            "summary": "WAL fsync stall"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t07",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10957.01,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "auth-sso",
+            "priority": "P1",
+            "summary": "JWKS timeout"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t08",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 10306.43,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 186,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "billing-q",
+            "priority": "P3",
+            "summary": "Consumer lag"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t09",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9736.55,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "orders-v3",
+            "priority": "P2",
+            "summary": "TX deadlock"
+          },
+          "tool_call_count": 1
+        }
+      }
+    ],
+    "orphans_after_exit": []
+  }
+}
