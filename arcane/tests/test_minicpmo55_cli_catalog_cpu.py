@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -16,7 +18,7 @@ CLI_DIR = REPO_ROOT / "cli"
 if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
-from b70_cli import catalog, downloader, main  # noqa: E402
+from b70_cli import catalog, downloader, gguf, main  # noqa: E402
 
 HF_REPO = "openbmb/MiniCPM-o-5_5-gguf"
 HF_REV = "002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b"
@@ -56,6 +58,70 @@ def _expected_dest(dest_dir: Path, spec: catalog.ModelFileSpec) -> Path:
     if spec.role in ("audio", "tts", "token2wav") and spec.hf_subdir:
         return dest_dir / spec.hf_subdir / spec.filename
     return dest_dir / spec.filename
+
+
+def _write_synthetic_gguf(
+    path: Path,
+    arch: str = "qwen35moe",
+    name: str = "Synthetic Model",
+    file_type: int = 15,
+) -> Path:
+    """Write a minimal valid GGUF v3 header readable by b70_cli.gguf.read_gguf_meta."""
+    def _gguf_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs = [
+        (_gguf_str("general.architecture"), struct.pack("<I", 8) + _gguf_str(arch)),
+        (_gguf_str("general.name"), struct.pack("<I", 8) + _gguf_str(name)),
+        (_gguf_str("general.file_type"), struct.pack("<II", 4, file_type)),
+    ]
+    buf = bytearray(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, 1, len(kvs)))
+    for k, v in kvs:
+        buf.extend(k)
+        buf.extend(v)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def _populate_omni_tree(
+    base_dir: Path,
+    *,
+    vision_subdir: bool = False,
+    all_flat: bool = False,
+    roles: set[str] | None = None,
+) -> dict[str, Path]:
+    """Create tiny valid synthetic GGUFs for MiniCPM-o 5.5 across requested roles/layouts."""
+    entry = _catalog_entry()
+    arch_by_role = {
+        "main": "qwen35moe",
+        "vision": "clip",
+        "audio": "whisper",
+        "tts": "llama",
+        "token2wav": "llama",
+    }
+    created: dict[str, Path] = {}
+    for spec in entry.files:
+        if roles is not None and spec.role not in roles:
+            continue
+        if all_flat:
+            dst = base_dir / spec.filename
+        elif spec.role == "vision":
+            dst = (base_dir / spec.hf_subdir / spec.filename) if (vision_subdir and spec.hf_subdir) else (base_dir / spec.filename)
+        elif spec.hf_subdir:
+            dst = base_dir / spec.hf_subdir / spec.filename
+        else:
+            dst = base_dir / spec.filename
+        _write_synthetic_gguf(
+            dst,
+            arch=arch_by_role.get(spec.role, "llama"),
+            name=f"Synthetic {spec.filename}",
+            file_type=15 if spec.role == "main" else 1,
+        )
+        created[spec.filename] = dst
+    return created
 
 
 class TestRuntimeReleasePin(unittest.TestCase):
@@ -317,10 +383,14 @@ class TestPullCliFlags(unittest.TestCase):
                 d = engines / name
                 (d / "bin").mkdir(parents=True)
                 (d / "serve").mkdir(parents=True)
-                b = d / "bin" / "arcane"
+                b = downloader.executable(d / "bin" / "arcane")
                 b.write_text("#!/bin/sh\n", encoding="utf-8")
                 b.chmod(0o755)
-                (d / "bin" / "b70_engine").symlink_to("arcane")
+                alias = downloader.executable(d / "bin" / "b70_engine")
+                if os.name == "nt":
+                    alias.write_text("#!/bin/sh\n", encoding="utf-8")
+                else:
+                    alias.symlink_to(b.name)
                 (d / "serve" / "universal_server.py").write_text(
                     'INKLING2_ARCHS = ()\n"--draft"\n', encoding="utf-8"
                 )
@@ -334,6 +404,170 @@ class TestPullCliFlags(unittest.TestCase):
                     downloader.find_installed_inkling2_engine(),
                     engines / "arcane-v2.10-universal-bmg_g31",
                 )
+
+
+class TestMiniCpmo55DiscoveryNoPhantomCompanions(unittest.TestCase):
+    """Issue #788: MiniCPM-o 5.5 omni companion GGUFs must never appear as runnable models in `b70 list`."""
+
+    def _discover_only(self, roots: list[Path]) -> list[catalog.ModelEntry]:
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=roots):
+            return catalog.discover_models()
+
+    def test_full_omni_pull_and_hf_subdir_layouts_hide_all_9_companions(self):
+        for label, kwargs in (
+            ("pull_flat_vision", {"vision_subdir": False, "all_flat": False}),
+            ("hf_subdir_vision", {"vision_subdir": True, "all_flat": False}),
+            ("all_flat_layout", {"vision_subdir": False, "all_flat": True}),
+        ):
+            with self.subTest(layout=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo_dir = root / "openbmb--MiniCPM-o-5_5-gguf"
+                created = _populate_omni_tree(repo_dir, **kwargs)
+                self.assertEqual(len(created), 10)
+
+                entries = self._discover_only([root])
+                installed = [e for e in entries if e.local_path]
+                self.assertEqual([e.id for e in installed], ["minicpm-o-5.5"])
+                entry = installed[0]
+                self.assertEqual(entry.local_path, str(created["MiniCPM-o-5_5-Q4_K_M.gguf"]))
+                self.assertEqual(entry.vision_path, str(created["MiniCPM-o-5_5-vision-F16.gguf"]))
+
+                # Explicit CLI list, list --json, and resolve_model (by id, alias, and direct path).
+                with mock.patch.object(catalog, "get_model_search_dirs", return_value=[root]):
+                    out_text = io.StringIO()
+                    with contextlib.redirect_stdout(out_text):
+                        self.assertEqual(main.main(["list"]), 0)
+                    listed = out_text.getvalue()
+                    self.assertIn("minicpm-o-5.5", listed)
+                    self.assertIn("(vision)", listed)
+                    for phantom in (
+                        "minicpm-o-5-5-vision-f16", "minicpm-o-5-5-audio-f16",
+                        "minicpm-o-5-5-tts-f16", "minicpm-o-5-5-projector-f16",
+                        "encoder", "flow-matching", "flow-extra", "causal-hift", "prompt-cache",
+                    ):
+                        self.assertNotIn(f"  {phantom} ", listed)
+
+                    out_json = io.StringIO()
+                    with contextlib.redirect_stdout(out_json):
+                        self.assertEqual(main.main(["list", "--json"]), 0)
+                    payload = json.loads(out_json.getvalue())
+                    json_installed = [item for item in payload if item["installed"]]
+                    self.assertEqual([item["id"] for item in json_installed], ["minicpm-o-5.5"])
+                    self.assertEqual(json_installed[0]["vision_path"], str(created["MiniCPM-o-5_5-vision-F16.gguf"]))
+
+                    for query in ("minicpm-o-5.5", "minicpm-o", "minicpmo55"):
+                        resolved = catalog.resolve_model(query)
+                        self.assertEqual(resolved.id, "minicpm-o-5.5")
+                        self.assertEqual(resolved.local_path, str(created["MiniCPM-o-5_5-Q4_K_M.gguf"]))
+                        self.assertEqual(resolved.vision_path, str(created["MiniCPM-o-5_5-vision-F16.gguf"]))
+
+                    direct = catalog.resolve_model(str(created["MiniCPM-o-5_5-Q4_K_M.gguf"]))
+                    self.assertEqual(direct.vision_path, str(created["MiniCPM-o-5_5-vision-F16.gguf"]))
+
+    def test_unrelated_standalone_encoder_gguf_is_still_discovered(self):
+        # Generic basenames must NEVER be globally blacklisted in is_auxiliary_gguf.
+        for generic in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
+            self.assertFalse(gguf.is_auxiliary_gguf(generic), generic)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "openbmb--MiniCPM-o-5_5-gguf"
+            _populate_omni_tree(repo_dir)
+            standalone = _write_synthetic_gguf(
+                root / "custom-models" / "encoder.gguf",
+                arch="llama",
+                name="Standalone Custom Encoder",
+                file_type=7,
+            )
+
+            entries = self._discover_only([root])
+            installed = {e.id: e for e in entries if e.local_path}
+            self.assertEqual(set(installed.keys()), {"minicpm-o-5.5", "encoder"})
+            self.assertEqual(installed["encoder"].local_path, str(standalone))
+            self.assertEqual(installed["encoder"].name, "Standalone Custom Encoder")
+
+            with mock.patch.object(catalog, "get_model_search_dirs", return_value=[root]):
+                resolved = catalog.resolve_model("encoder")
+            self.assertEqual(resolved.local_path, str(standalone))
+
+    def test_text_only_and_single_companion_installs(self):
+        cases = [
+            ("text_only", {"main"}, False),
+            ("vision_only", {"main", "vision"}, True),
+            ("audio_only", {"main", "audio"}, False),
+            ("tts_only", {"main", "tts"}, False),
+            ("token2wav_only", {"main", "token2wav"}, False),
+        ]
+        for label, roles, expect_vision in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                created = _populate_omni_tree(root / "custom-dir", roles=roles)
+                entries = self._discover_only([root])
+                installed = [e for e in entries if e.local_path]
+                self.assertEqual([e.id for e in installed], ["minicpm-o-5.5"])
+                self.assertEqual(installed[0].local_path, str(created["MiniCPM-o-5_5-Q4_K_M.gguf"]))
+                if expect_vision:
+                    self.assertEqual(installed[0].vision_path, str(created["MiniCPM-o-5_5-vision-F16.gguf"]))
+                else:
+                    self.assertIsNone(installed[0].vision_path)
+
+    def test_multi_root_copies_deduplicate_main_and_companions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root1 = Path(td) / "root1"
+            root2 = Path(td) / "root2"
+            _populate_omni_tree(root1 / "openbmb--MiniCPM-o-5_5-gguf", vision_subdir=False)
+            created2 = _populate_omni_tree(root2 / "MiniCPM-o-5_5-gguf", vision_subdir=True)
+            standalone = _write_synthetic_gguf(
+                root1 / "unrelated" / "encoder.gguf",
+                arch="llama",
+                name="My Standalone Encoder",
+                file_type=7,
+            )
+
+            entries = self._discover_only([root1, root2])
+            installed = {e.id: e for e in entries if e.local_path}
+            self.assertEqual(set(installed.keys()), {"minicpm-o-5.5", "encoder"})
+            self.assertEqual(installed["minicpm-o-5.5"].local_path, str(created2["MiniCPM-o-5_5-Q4_K_M.gguf"]))
+            self.assertEqual(installed["minicpm-o-5.5"].vision_path, str(created2["MiniCPM-o-5_5-vision-F16.gguf"]))
+            self.assertEqual(installed["encoder"].local_path, str(standalone))
+
+    def test_catalog_owned_partial_downloads_hide_companions_without_hiding_unrelated_ggufs(self):
+        # 1) Partial inside repo-named folder (no main GGUF yet) + unrelated model in the same folder.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "openbmb--MiniCPM-o-5_5-gguf"
+            _populate_omni_tree(repo_dir, roles={"vision", "audio", "tts", "token2wav"})
+            unrelated = _write_synthetic_gguf(repo_dir / "unrelated-model.gguf", arch="llama", name="Unrelated Model")
+
+            entries = self._discover_only([root])
+            installed = {e.id: e for e in entries if e.local_path}
+            self.assertEqual(set(installed.keys()), {"unrelated-model"})
+            self.assertEqual(installed["unrelated-model"].local_path, str(unrelated))
+
+        # 2) Partial in arbitrary folder with an in-progress main .part file.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            partial_dir = root / "downloads"
+            _populate_omni_tree(partial_dir, roles={"token2wav"})
+            (partial_dir / "MiniCPM-o-5_5-Q4_K_M.gguf.part").write_bytes(b"partial")
+            standalone = _write_synthetic_gguf(root / "other" / "encoder.gguf", arch="llama", name="Other Encoder")
+
+            entries = self._discover_only([root])
+            installed = {e.id: e for e in entries if e.local_path}
+            self.assertEqual(set(installed.keys()), {"encoder"})
+            self.assertEqual(installed["encoder"].local_path, str(standalone))
+
+        # 3) Partial in arbitrary folder with model-specific companion + token2wav subdir.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            partial_dir = root / "scratch"
+            _populate_omni_tree(partial_dir, roles={"tts", "token2wav"})
+            standalone = _write_synthetic_gguf(root / "standalone" / "encoder.gguf", arch="llama", name="Standalone Encoder")
+
+            entries = self._discover_only([root])
+            installed = {e.id: e for e in entries if e.local_path}
+            self.assertEqual(set(installed.keys()), {"encoder"})
+            self.assertEqual(installed["encoder"].local_path, str(standalone))
 
 
 if __name__ == "__main__":

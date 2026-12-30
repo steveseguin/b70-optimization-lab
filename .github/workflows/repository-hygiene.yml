@@ -1353,6 +1353,10 @@ jobs:
             -Iarcane/include -pthread \
             arcane/tests/test_ram_integrity_cpu.cpp -o "$RUNNER_TEMP/test_ram_integrity_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ram_integrity_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -pthread \
+            arcane/tests/test_host_prefix_disk_tier_660_cpu.cpp -o "$RUNNER_TEMP/test_host_prefix_disk_tier_660_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_host_prefix_disk_tier_660_cpu"
           g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
             arcane/tests/test_other_models_h1b_cpu.cpp -o "$RUNNER_TEMP/test_other_models_h1b_cpu"
@@ -1371,6 +1375,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc10_cpu"
           python3 -B arcane/tests/bench_nemochonk_nc9_abba.py --self-test
           python3 -B arcane/tests/bench_nemochonk_nc10_abba.py --self-test
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_cli_catalog_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py arcane/tests/test_minicpmo55_stage3b_cpu.py arcane/tests/test_minicpmo55_stage3c_cpu.py arcane/tests/test_minicpmo55_stage4a_cpu.py arcane/tests/test_minicpmo55_stage4b_cpu.py
       - name: Test Muse wide-cache API (#747) and GGUF split alignment diagnostic (#744) on CPU
         timeout-minutes: 3

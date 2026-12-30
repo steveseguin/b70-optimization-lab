@@ -1576,6 +1576,92 @@ def _local_gguf_name(path: Path, meta: dict[str, Any]) -> str:
     return name
 
 
+_COMPANION_ROLES = frozenset({
+    "vision", "audio", "tts", "token2wav", "drafter", "drafter_alt", "shard", "engram",
+})
+
+
+def _catalog_companion_paths(base_dir: Path, entry: ModelEntry, main_subdir: str = "") -> set[str]:
+    """Return resolved paths of existing catalog companion GGUFs at expected locations under base_dir."""
+    found: set[str] = set()
+    roots = [base_dir]
+    if main_subdir and base_dir.name.lower() == main_subdir.lower() and base_dir.parent != base_dir:
+        roots.append(base_dir.parent)
+    for spec in entry.files:
+        if spec.role not in _COMPANION_ROLES:
+            continue
+        names = [n for n in (*spec.local_filenames, spec.filename) if n.lower().endswith(".gguf")]
+        if not names:
+            continue
+        for root in roots:
+            folders = [root]
+            if spec.hf_subdir:
+                folders.append(root / spec.hf_subdir)
+            for folder in folders:
+                for fname in names:
+                    cand = folder / fname
+                    try:
+                        if cand.is_file():
+                            found.add(str(cand.resolve()))
+                    except OSError:
+                        continue
+    return found
+
+
+def _catalog_partial_companion_paths(entry: ModelEntry, by_name: dict[str, list[Path]]) -> set[str]:
+    """Exclude companions from recognizable catalog-owned partial downloads without hiding unrelated GGUFs."""
+    companions = [
+        f for f in entry.files
+        if f.role in _COMPANION_ROLES
+        and any(n.lower().endswith(".gguf") for n in (*f.local_filenames, f.filename))
+    ]
+    if not companions:
+        return set()
+    main_names = [
+        n for f in entry.files
+        if f.role == "main" and f.filename != "config.json" and f.filename.lower().endswith(".gguf")
+        for n in (*f.local_filenames, f.filename)
+    ]
+    main_tokens: set[str] = set()
+    for name in main_names:
+        main_tokens.update(_model_tokens(Path(name)))
+    repo_dir_names = (
+        {entry.hf_repo.split("/")[-1].lower(), entry.hf_repo.replace("/", "--").lower()}
+        if entry.hf_repo else set()
+    )
+
+    owned_roots: set[Path] = set()
+    for spec in companions:
+        names = [n for n in (*spec.local_filenames, spec.filename) if n.lower().endswith(".gguf")]
+        spec_tokens = _model_tokens(Path(spec.filename))
+        is_model_specific = bool(main_tokens) and main_tokens <= spec_tokens
+        for name in names:
+            for p in by_name.get(name.lower(), []):
+                if spec.hf_subdir and p.parent.name.lower() == spec.hf_subdir.lower() and p.parent.parent != p.parent:
+                    base = p.parent.parent
+                else:
+                    base = p.parent
+                if ((repo_dir_names and base.name.lower() in repo_dir_names)
+                        or is_model_specific
+                        or any((base / f"{mn}.part").is_file() for mn in main_names)):
+                    owned_roots.add(base)
+
+    found: set[str] = set()
+    for root in owned_roots:
+        found.update(_catalog_companion_paths(root, entry))
+    return found
+
+
+def _catalog_files_for_main(path: Path) -> list[ModelFileSpec] | None:
+    """Return the built-in catalog file list if path matches a catalog main GGUF filename."""
+    low = path.name.lower()
+    for entry in built_in_catalog():
+        for spec in entry.files:
+            if spec.role == "main" and low in {n.lower() for n in (*spec.local_filenames, spec.filename)}:
+                return entry.files
+    return None
+
+
 def discover_models(
     extra_dirs: list[str | Path] | None = None,
     *,
@@ -1608,10 +1694,12 @@ def discover_models(
                           for p in by_name.get(name.lower(), [])]
             if not candidates:
                 continue
+            # Exclude all matched copies of this main GGUF and their expected catalog companions across search roots.
+            matched_paths.update(str(p.resolve()) for p in candidates)
+            for cand in candidates:
+                matched_paths.update(_catalog_companion_paths(cand.parent, entry, fspec.hf_subdir))
             hit = candidates[-1]
             if shards or omit_engram:
-                # Incomplete copies should not appear as separate installed models.
-                matched_paths.update(str(p.resolve()) for p in candidates)
                 hit = next(
                     (p for p in reversed(candidates) if _complete_shard_set(p, [fspec, *shards])),
                     None,
@@ -1620,13 +1708,13 @@ def discover_models(
                     continue
             if not entry.local_path:
                 entry.local_path = str(hit)
-                matched_paths.add(str(hit.resolve()))
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
                 entry.ple_path = (
                     str(Path(allow_standalone_ple).expanduser()) if omit_engram
                     else _gguf_ple(hit, entry.architecture)
                 )
                 entry.size_bytes = split_shard_total_bytes(hit) + standalone_ple_bytes(hit, entry.ple_path)
+        matched_paths.update(_catalog_partial_companion_paths(entry, by_name))
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:
@@ -1648,7 +1736,7 @@ def discover_models(
         else:
             tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
-        drafter, vision = _gguf_sidecars(p, arch)
+        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
         ple = _gguf_ple(p, arch)
         entries.append(
             ModelEntry(
@@ -1768,7 +1856,7 @@ def resolve_model(
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None
-        drafter, vision = _gguf_sidecars(p, arch)
+        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
         standalone_ok = bool(
             allow_standalone_ple and isinstance(allow_standalone_ple, str)
             and arch in ("qwen4exp", DEEPSEEK41_ARCH)
