@@ -419,6 +419,56 @@ cp() {
         self.assertIn("nemochonk", unified_lists.get("architectures", []))
         self.assertIn("minicpm5", unified_lists.get("vision_architectures", []))
 
+    def test_isolated_extracted_bundle_imports_universal_server_and_voice_bridge(self):
+        """Extract generated tarballs outside the repo and verify universal_server + lazy _voice_bridge() import."""
+        for kind in ("univ", "unified"):
+            with self.subTest(kind=kind):
+                _root, script, engine, ink, tools = self.make_fixture(kind, with_sibling_voice=True)
+                proc, out = self.run_script(kind, script, engine, ink, tools)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                archives = list(out.glob("*.tar.gz"))
+                self.assertEqual(len(archives), 1, archives)
+
+                with tempfile.TemporaryDirectory() as extract_dir:
+                    with tarfile.open(archives[0], "r:gz") as tar:
+                        try:
+                            tar.extractall(extract_dir, filter="data")
+                        except TypeError:
+                            tar.extractall(extract_dir)
+                    pkg_dirs = [p for p in Path(extract_dir).iterdir() if p.is_dir()]
+                    self.assertEqual(len(pkg_dirs), 1, pkg_dirs)
+                    serve_dir = pkg_dirs[0] / "serve"
+                    for mod in ("universal_server.py", *SERVE_MODULES):
+                        self.assertTrue((serve_dir / mod).is_file(), f"missing extracted serve/{mod}")
+
+                    probe = """
+import importlib, sys
+from pathlib import Path
+serve_dir = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(serve_dir))
+us = importlib.import_module("universal_server")
+assert Path(us.__file__).resolve().parent == serve_dir, us.__file__
+ws_mod, bridge_mod = us._voice_bridge()
+assert Path(ws_mod.__file__).resolve().parent == serve_dir, ws_mod.__file__
+assert Path(bridge_mod.__file__).resolve().parent == serve_dir, bridge_mod.__file__
+assert callable(bridge_mod.serve_realtime)
+for name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"):
+    m = importlib.import_module(name)
+    assert Path(m.__file__).resolve().parent == serve_dir, m.__file__
+ov = importlib.import_module("omni_vision_policy")
+assert hasattr(ov, "OmniVideoStreamSession")
+print("ISOLATED_BUNDLE_IMPORT_OK")
+"""
+                    res = subprocess.run(
+                        ["python3", "-I", "-B", "-c", probe, str(serve_dir)],
+                        cwd=extract_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("ISOLATED_BUNDLE_IMPORT_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

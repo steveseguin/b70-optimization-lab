@@ -1815,12 +1815,17 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
 
 def _is_minicpmo55_entry(entry: ModelEntry) -> bool:
     """Identify MiniCPM-o 5.5 (4-tower Qwen3.5-MoE omni stack, 16-bit KV default in Balanced)."""
-    arch_low = (entry.architecture or "").lower()
+    arch_low = str(getattr(entry, "architecture", "") or "").lower()
     if arch_low == "minicpmo55":
         return True
     if getattr(entry, "modality", "") == "omni" and arch_low in ("qwen35", "qwen35moe"):
         return True
-    for raw in (entry.id, entry.name, entry.local_path or "", entry.vision_path or ""):
+    for raw in (
+        getattr(entry, "id", "") or "",
+        getattr(entry, "name", "") or "",
+        getattr(entry, "local_path", "") or "",
+        getattr(entry, "vision_path", "") or "",
+    ):
         low = str(raw).lower()
         if "minicpm-o" in low or "minicpmo" in low:
             return True

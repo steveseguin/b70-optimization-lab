@@ -52,6 +52,176 @@ _HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
+_WS_HANDSHAKE_TIMEOUT_S = 10.0
+_WS_NON101_RELAY_TIMEOUT_S = 2.0
+_WS_BUFFER_LIMIT_BYTES = 256 * 1024
+_WS_READ_CHUNK_BYTES = 65536
+_WS_BACKPRESSURE_TIMEOUT_S = 30.0
+_WS_IDLE_TIMEOUT_S = 300.0
+_WS_SELECT_POLL_S = 0.25
+
+
+def _tunnel_websocket(
+    client_sock: Any,
+    upstream_sock: Any,
+    closing_event: threading.Event,
+    *,
+    initial_to_client: bytes = b"",
+    max_buffer_bytes: int = _WS_BUFFER_LIMIT_BYTES,
+    read_chunk_bytes: int = _WS_READ_CHUNK_BYTES,
+    backpressure_timeout_s: float = _WS_BACKPRESSURE_TIMEOUT_S,
+    idle_timeout_s: float = _WS_IDLE_TIMEOUT_S,
+    poll_interval_s: float = _WS_SELECT_POLL_S,
+    select_fn: Any = select.select,
+    clock_fn: Any = time.monotonic,
+) -> str:
+    """Bidirectional nonblocking TCP/WebSocket tunnel with strictly bounded per-direction buffers.
+
+    Preserves exact byte order across partial sends, delays SHUT_WR until pending bytes drain,
+    enforces per-direction backpressure and overall idle deadlines, and exits promptly when
+    ``closing_event`` is set so managed daemon slots are never stranded by a stalled peer (#802).
+    """
+    max_buf = max(1, int(max_buffer_bytes))
+    chunk_cap = max(1, int(read_chunk_bytes))
+    try:
+        client_sock.setblocking(False)
+        upstream_sock.setblocking(False)
+    except OSError:
+        return "socket_error"
+
+    now = clock_fn()
+    last_activity = now
+    # Direction state: [src, dst, pending_buf, eof_in, shutdown_sent, blocked_since]
+    c2u: dict[str, Any] = {
+        "src": client_sock,
+        "dst": upstream_sock,
+        "buf": bytearray(),
+        "eof": False,
+        "shut_wr": False,
+        "blocked_since": None,
+    }
+    u2c: dict[str, Any] = {
+        "src": upstream_sock,
+        "dst": client_sock,
+        "buf": bytearray(initial_to_client),
+        "eof": False,
+        "shut_wr": False,
+        "blocked_since": now if initial_to_client else None,
+    }
+    dirs = (c2u, u2c)
+
+    def _maybe_shutdown_wr(d: dict[str, Any]) -> None:
+        if d["eof"] and not d["buf"] and not d["shut_wr"]:
+            d["shut_wr"] = True
+            try:
+                d["dst"].shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _flush(d: dict[str, Any], ts: float) -> tuple[bool, bool]:
+        """Try one nonblocking send from d['buf']. Returns (ok, made_progress)."""
+        buf: bytearray = d["buf"]
+        if not buf:
+            d["blocked_since"] = None
+            _maybe_shutdown_wr(d)
+            return True, False
+        try:
+            sent = d["dst"].send(buf)
+        except BlockingIOError:
+            if d["blocked_since"] is None:
+                d["blocked_since"] = ts
+            return True, False
+        except OSError:
+            return False, False
+        if sent <= 0:
+            return False, False
+        del buf[:sent]
+        if buf:
+            d["blocked_since"] = ts
+        else:
+            d["blocked_since"] = None
+            _maybe_shutdown_wr(d)
+        return True, True
+
+    while not closing_event.is_set():
+        if c2u["eof"] and not c2u["buf"] and u2c["eof"] and not u2c["buf"]:
+            return "closed"
+
+        rlist: list[Any] = []
+        wlist: list[Any] = []
+        xlist: list[Any] = []
+        for d in dirs:
+            if not d["eof"] and len(d["buf"]) < max_buf:
+                rlist.append(d["src"])
+            if d["buf"]:
+                wlist.append(d["dst"])
+        for sock in (client_sock, upstream_sock):
+            if sock in rlist or sock in wlist:
+                xlist.append(sock)
+        if not rlist and not wlist:
+            return "closed"
+
+        now = clock_fn()
+        wait_s = max(0.0, float(poll_interval_s))
+        for d in dirs:
+            bs = d["blocked_since"]
+            if bs is not None:
+                rem_bp = backpressure_timeout_s - (now - bs)
+                if rem_bp <= 0.0:
+                    return "backpressure_timeout"
+                wait_s = min(wait_s, rem_bp)
+        rem_idle = idle_timeout_s - (now - last_activity)
+        if rem_idle <= 0.0:
+            return "idle_timeout"
+        wait_s = min(wait_s, rem_idle)
+
+        try:
+            readable, writable, errored = select_fn(rlist, wlist, xlist, wait_s)
+        except (OSError, ValueError):
+            return "select_error"
+        if errored:
+            return "socket_error"
+        if closing_event.is_set():
+            return "closing"
+
+        ts = clock_fn()
+        # Flush writable destinations first to preserve exact order and free buffer capacity.
+        for d in dirs:
+            if d["dst"] in writable and d["buf"]:
+                ok, progressed = _flush(d, ts)
+                if not ok:
+                    return "peer_error"
+                if progressed:
+                    last_activity = ts
+
+        # Read from readable sources strictly bounded by remaining buffer capacity.
+        for d in dirs:
+            if d["src"] not in readable or d["eof"]:
+                continue
+            room = max_buf - len(d["buf"])
+            if room <= 0:
+                continue
+            try:
+                data = d["src"].recv(min(chunk_cap, room))
+            except BlockingIOError:
+                continue
+            except OSError:
+                return "peer_error"
+            if not data:
+                d["eof"] = True
+                _maybe_shutdown_wr(d)
+                continue
+            d["buf"].extend(data)
+            last_activity = ts
+            if d["blocked_since"] is None:
+                d["blocked_since"] = ts
+            ok, progressed = _flush(d, ts)
+            if not ok:
+                return "peer_error"
+            if progressed:
+                last_activity = ts
+
+    return "closing"
 
 
 def _is_live_audio(path: str) -> bool:
@@ -1285,8 +1455,17 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 base = urlsplit(slot.handle.base_url())
                 upstream_host = base.hostname or "127.0.0.1"
                 upstream_port = base.port or slot.handle.plan.port
+                hs_deadline = time.monotonic() + _WS_HANDSHAKE_TIMEOUT_S
+
+                def _hs_remaining() -> float:
+                    return hs_deadline - time.monotonic()
+
+                rem = _hs_remaining()
+                if ctrl.closing.is_set() or rem <= 0.0:
+                    self._send_json(503, {"error": {"message": "Daemon is shutting down", "type": "service_unavailable"}})
+                    return
                 try:
-                    upstream = socket.create_connection((upstream_host, upstream_port), timeout=10.0)
+                    upstream = socket.create_connection((upstream_host, upstream_port), timeout=rem)
                 except OSError as exc:
                     self._send_json(502, {"error": {"message": f"WebSocket upstream unavailable: {exc}", "type": "bad_gateway"}})
                     return
@@ -1315,20 +1494,34 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 if not has_connection:
                     req_lines.append("Connection: Upgrade")
                 req_raw = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1", errors="ignore")
+                rem = _hs_remaining()
+                if ctrl.closing.is_set() or rem <= 0.0:
+                    self._send_json(504, {"error": {"message": "WebSocket upstream handshake timed out", "type": "gateway_timeout"}})
+                    return
+                upstream.settimeout(rem)
                 try:
                     upstream.sendall(req_raw)
                 except OSError as exc:
                     self._send_json(502, {"error": {"message": f"WebSocket upstream write failed: {exc}", "type": "bad_gateway"}})
                     return
 
-                # Read upstream HTTP upgrade response headers (bounded at 64 KiB).
+                # Read upstream HTTP upgrade response headers (bounded at 64 KiB and total handshake deadline).
                 resp_buf = bytearray()
                 while b"\r\n\r\n" not in resp_buf:
+                    if ctrl.closing.is_set():
+                        return
+                    rem = _hs_remaining()
+                    if rem <= 0.0:
+                        self._send_json(504, {"error": {"message": "WebSocket upstream handshake timed out", "type": "gateway_timeout"}})
+                        return
                     if len(resp_buf) >= 65536:
                         self._send_json(502, {"error": {"message": "WebSocket upstream response header too large", "type": "bad_gateway"}})
                         return
+                    upstream.settimeout(min(rem, _WS_SELECT_POLL_S))
                     try:
                         chunk = upstream.recv(4096)
+                    except socket.timeout:
+                        continue
                     except OSError as exc:
                         self._send_json(502, {"error": {"message": f"WebSocket upstream handshake failed: {exc}", "type": "bad_gateway"}})
                         return
@@ -1344,59 +1537,44 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
                 self.close_connection = True
                 client_sock = self.connection
-                try:
-                    client_sock.sendall(hdr_bytes + sep)
-                    if leftover:
-                        client_sock.sendall(leftover)
-                except OSError:
-                    return
 
                 if status_code != 101:
-                    # Non-101 response (e.g. 400/401/404/503): relay remaining body if any and close cleanly.
-                    upstream.settimeout(2.0)
-                    while True:
+                    # Non-101 response (e.g. 400/401/404/503): relay headers + bounded body with explicit deadline.
+                    relay_deadline = time.monotonic() + _WS_NON101_RELAY_TIMEOUT_S
+                    try:
+                        client_sock.settimeout(_WS_NON101_RELAY_TIMEOUT_S)
+                        client_sock.sendall(hdr_bytes + sep)
+                        if leftover:
+                            client_sock.sendall(leftover)
+                    except OSError:
+                        return
+                    while not ctrl.closing.is_set():
+                        rem = relay_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        upstream.settimeout(min(rem, _WS_SELECT_POLL_S))
                         try:
                             chunk = upstream.recv(16384)
+                        except socket.timeout:
+                            continue
                         except OSError:
                             break
                         if not chunk:
                             break
                         try:
+                            client_sock.settimeout(max(0.05, relay_deadline - time.monotonic()))
                             client_sock.sendall(chunk)
                         except OSError:
                             break
                     return
 
-                # 101 Switching Protocols: bidirectional raw TCP byte tunnel via select.select (zero .sleep()!).
-                upstream.settimeout(None)
-                client_sock.settimeout(None)
-                readers: list[socket.socket] = [client_sock, upstream]
-                while readers and not ctrl.closing.is_set():
-                    try:
-                        readable, _, errored = select.select(readers, [], readers, 1.0)
-                    except (OSError, ValueError):
-                        break
-                    if errored:
-                        break
-                    for src in readable:
-                        dst = upstream if src is client_sock else client_sock
-                        try:
-                            data = src.recv(65536)
-                        except OSError:
-                            data = b""
-                        if not data:
-                            if src in readers:
-                                readers.remove(src)
-                            try:
-                                dst.shutdown(socket.SHUT_WR)
-                            except OSError:
-                                pass
-                            continue
-                        try:
-                            dst.sendall(data)
-                        except OSError:
-                            readers.clear()
-                            break
+                # 101 Switching Protocols: queue 101 headers + any trailing bytes into the nonblocking bounded tunnel.
+                _tunnel_websocket(
+                    client_sock,
+                    upstream,
+                    ctrl.closing,
+                    initial_to_client=hdr_bytes + sep + leftover,
+                )
             finally:
                 if upstream is not None:
                     try:
