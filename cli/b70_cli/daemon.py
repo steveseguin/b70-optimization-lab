@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -1336,6 +1336,10 @@ def daemon_bind_allowed(host: str, api_key: str, allow_unauthenticated: bool) ->
     print(f"b70d: binding to {host!r} requires --api-key or B70_API_KEY. "
           "Use --allow-unauthenticated to explicitly allow access without a key.", file=sys.stderr)
     return False
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    request_queue_size = 256
 
 
 class _IPv6HTTPServer(ThreadingHTTPServer):

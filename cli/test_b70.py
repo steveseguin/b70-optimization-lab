@@ -915,6 +915,67 @@ class TestDaemonControlPlane(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_daemon_and_helper_servers_request_queue_size_at_least_256(self):
+        self.assertGreaterEqual(daemon.ThreadingHTTPServer.request_queue_size, 256)
+        self.assertGreaterEqual(daemon._IPv6HTTPServer.request_queue_size, 256)
+        serve_dir = str(Path(__file__).resolve().parents[1] / "arcane" / "serve")
+        added = serve_dir not in sys.path
+        if added:
+            sys.path.insert(0, serve_dir)
+        try:
+            import audio_helper_server  # noqa: PLC0415
+            import tts_helper_server  # noqa: PLC0415
+        finally:
+            if added:
+                sys.path.remove(serve_dir)
+        self.assertGreaterEqual(audio_helper_server.ThreadingHTTPServer.request_queue_size, 256)
+        self.assertGreaterEqual(tts_helper_server.ThreadingHTTPServer.request_queue_size, 256)
+
+    def test_daemon_unstaggered_64_thread_simultaneous_burst(self):
+        import http.client  # noqa: PLC0415
+
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=0)
+        srv = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl))
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        ctrl.port = port
+        server_thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        server_thread.start()
+        n_clients = 64
+        barrier = threading.Barrier(n_clients)
+        results: list[tuple[int, str | None]] = [(0, "not-run")] * n_clients
+
+        def worker(idx: int) -> None:
+            conn = None
+            try:
+                barrier.wait(timeout=10.0)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15.0)
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                results[idx] = (resp.status, body.get("status"))
+            except Exception as exc:
+                results[idx] = (-1, f"{type(exc).__name__}: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_clients)]
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=20.0)
+            self.assertEqual(len(results), n_clients)
+            failures = [(i, res) for i, res in enumerate(results) if res != (200, "idle")]
+            self.assertEqual(failures, [], f"64-thread simultaneous burst had failures: {failures[:8]}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            server_thread.join(timeout=5.0)
+
     def test_multi_slot_least_busy_routing(self):
         ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
 
