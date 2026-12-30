@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 import datetime as dt
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import math
@@ -80,6 +81,7 @@ ALL_RESOLUTION_CASES: tuple[str, ...] = LEGACY_RESOLUTION_CASES + MINICPMO_RESOL
 
 MINICPMO_DEFAULT_MAX_SLICE_NUMS = 9
 FRAME_SCOPES: tuple[str, ...] = ("fresh_full_detail", "cached", "reduced_slice", "adaptive")
+FIXTURE_PRESETS: tuple[str, ...] = ("ocr_ui", "photo_synthetic", "screen_share_video")
 
 STAGE_TIMER_KEYS: tuple[str, ...] = (
     "decode_ms",
@@ -1051,6 +1053,73 @@ def generate_test_image(
 
 def generate_test_suite(workdir: Path | None = None, cases: tuple[str, ...] = ("ocr_512", "table_1024", "browser_1080p")) -> list[TestCaseImage]:
     return [generate_test_image(cid, workdir=workdir) for cid in cases]
+
+
+def _load_vision_fixtures_module() -> Any:
+    """Load sibling `vision_fixtures.py` deterministically (works for both script and importlib execution)."""
+    mod_name = "arcane_vision_fixtures"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    mod_path = Path(__file__).resolve().with_name("vision_fixtures.py")
+    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load vision_fixtures module from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CASE_TO_CANONICAL_RES: dict[str, str] = {
+    "minicpmo_1080p": "1920x1080",
+    "browser_1080p": "1920x1080",
+    "minicpmo_720p": "1280x720",
+    "minicpmo_896x896": "896x896",
+    "minicpmo_448x448": "448x448",
+    "vis_896": "896x672",
+}
+
+
+def generate_fixture_test_suite(
+    fixture_preset: str,
+    cases: tuple[str, ...] = MINICPMO_RESOLUTION_CASES,
+    workdir: Path | None = None,
+    *,
+    seed: int = 0,
+    n_frames: int = 8,
+) -> list[TestCaseImage]:
+    """Generate benchmark TestCaseImage entries from `vision_fixtures.py` for an opt-in `--fixture-preset`."""
+    vf = _load_vision_fixtures_module()
+    if fixture_preset not in vf.PRESETS:
+        raise ValueError(f"Unknown --fixture-preset {fixture_preset!r}; expected one of {vf.PRESETS}")
+    out_dir = resolve_image_workdir(workdir)
+    built: list[TestCaseImage] = []
+    for cid in cases:
+        res_label = cid if cid in vf.CANONICAL_RESOLUTIONS else _CASE_TO_CANONICAL_RES.get(cid, "1920x1080")
+        generated = vf.generate_fixture(fixture_preset, res_label, n_frames=n_frames, seed=seed)
+        frame = generated.frames[0] if isinstance(generated, vf.VideoFixtureSequence) else generated
+        stem = f"fixture_{fixture_preset}_{cid}_{frame.resolution_label}_s{seed}"
+        rgb_path = out_dir / f"{stem}.rgb"
+        ppm_path = out_dir / f"{stem}.ppm"
+        rgb_path.write_bytes(frame.rgb_bytes)
+        ppm_path.write_bytes(vf.write_ppm_bytes(frame.width, frame.height, frame.rgb_bytes))
+        prompt = (
+            f"Read and transcribe verbatim all visible tokens in this {fixture_preset} "
+            f"{frame.resolution_label} benchmark fixture."
+        )
+        built.append(TestCaseImage(
+            case_id=cid,
+            width=frame.width,
+            height=frame.height,
+            rgb_path=rgb_path,
+            image_path=ppm_path,
+            mime_type="image/x-portable-pixmap",
+            sha256_rgb=frame.sha256,
+            prompt=prompt,
+            expected_tokens=list(frame.expected_tokens),
+            reference_text=" ".join(frame.expected_tokens),
+        ))
+    return built
 
 
 # --------------------------------------------------------------------------- quality scoring
@@ -3324,6 +3393,23 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check("MiniCPM-o 5.5 (In-Memory)" in md and "Mock-HTTP-Helper" in md and "Native V Video" in md,
                    "Markdown missing suite labels")
 
+            # 9. Optional --fixture-preset CLI + deterministic vision_fixtures integration (offline/inert)
+            _check(parse_args([]).fixture_preset is None, "default --fixture-preset must be None")
+            for fp in FIXTURE_PRESETS:
+                _check(parse_args(["--fixture-preset", fp]).fixture_preset == fp,
+                       f"--fixture-preset {fp} failed to parse")
+            vf = _load_vision_fixtures_module()
+            f_ocr_a = vf.generate_fixture("ocr_ui", "448x448", seed=0)
+            f_ocr_b = vf.generate_fixture("ocr_ui", "448x448", seed=0)
+            _check(f_ocr_a.sha256 == f_ocr_b.sha256 and len(f_ocr_a.rgb_bytes) == 448 * 448 * 3,
+                   "vision_fixtures ocr_ui@448x448 determinism failed")
+            f_cases = generate_fixture_test_suite("photo_synthetic", cases=("minicpmo_448x448",), workdir=tmp_dir)
+            _check(len(f_cases) == 1 and f_cases[0].rgb_path.stat().st_size == 448 * 448 * 3,
+                   "generate_fixture_test_suite photo_synthetic failed")
+            f_vid = vf.generate_fixture("screen_share_video", "1920x1080", n_frames=2, seed=0)
+            _check(f_vid.expected_cache_hit_ratio == 0.75 and len(f_vid.unchanged_slice_indices) == 6,
+                   f"vision_fixtures screen_share_video cache ratio mismatch: {f_vid.expected_cache_hit_ratio}")
+
     print(f"SELF_TEST_PASS checks={checks} failures=0 GPU=0 SUBPROCESS=0 JOURNAL=0 MODELS=0")
     return 0
 
@@ -3337,8 +3423,12 @@ def run_dry_run(
     selected_cases: tuple[str, ...] = LEGACY_RESOLUTION_CASES,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
+    fixture_preset: str | None = None,
 ) -> int:
-    cases = generate_test_suite(workdir=workdir, cases=selected_cases)
+    if fixture_preset is not None:
+        cases = generate_fixture_test_suite(fixture_preset, cases=selected_cases, workdir=workdir)
+    else:
+        cases = generate_test_suite(workdir=workdir, cases=selected_cases)
     frame_scope = classify_frame_scope(cached=False, max_slice_nums=max_slice_nums, adaptive=adaptive)
     plan = []
     for name in presets:
@@ -3361,6 +3451,7 @@ def run_dry_run(
             "max_slice_nums": int(max_slice_nums),
             "adaptive": bool(adaptive),
             "frame_scope": frame_scope,
+            "fixture_preset": fixture_preset,
             "model_exists": Path(cfg["model"]).exists(),
             "vision_exists": Path(cfg["vision"]).exists() if cfg.get("vision") else None,
             "draft_exists": Path(cfg["draft"]).exists() if cfg.get("draft") else None,
@@ -3375,6 +3466,7 @@ def run_dry_run(
         "max_slice_nums": int(max_slice_nums),
         "adaptive": bool(adaptive),
         "frame_scope": frame_scope,
+        "fixture_preset": fixture_preset,
         "cases": [c.to_metadata() for c in cases],
         "plan": plan,
         "runs": [],
@@ -3439,6 +3531,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--label", default="", help="display label for custom model")
     ap.add_argument("--suite", choices=("default", "legacy", "minicpmo", "all"), default=None,
                     help="named resolution suite alias (e.g. --suite minicpmo for all 5 MiniCPM-o 5.5 resolutions)")
+    ap.add_argument("--fixture-preset", choices=FIXTURE_PRESETS, default=None,
+                    help="optional deterministic fixture preset from vision_fixtures.py (default: built-in cases)")
     ap.add_argument("--cases", default=None, help="comma-separated resolution cases")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--seq-burst", type=int, default=4, help="sequential distinct frames for burst test")
@@ -3474,9 +3568,13 @@ def main(argv: list[str] | None = None) -> int:
             selected_cases=selected_cases,
             max_slice_nums=args.max_slice_nums,
             adaptive=args.adaptive,
+            fixture_preset=args.fixture_preset,
         )
 
-    cases = generate_test_suite(workdir=args.workdir, cases=selected_cases)
+    if args.fixture_preset is not None:
+        cases = generate_fixture_test_suite(args.fixture_preset, cases=selected_cases, workdir=args.workdir)
+    else:
+        cases = generate_test_suite(workdir=args.workdir, cases=selected_cases)
     all_runs: list[dict[str, Any]] = []
     all_comps: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []

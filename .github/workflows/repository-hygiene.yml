@@ -1592,6 +1592,10 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
             arcane/tests/test_vision_shm_ring_consumer_cpu.cpp -o "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu" --unit
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_minicpmo_slice_cache_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
@@ -1607,6 +1611,7 @@ jobs:
           python3 -B arcane/tests/bench_lfm3_wave1.py --self-test
           python3 -B arcane/tests/bench_lfm25_715_prefill_fix.py --self-test
           python3 -B arcane/benchmarks/bench_vision.py --self-test
+          python3 -B arcane/benchmarks/vision_fixtures.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
