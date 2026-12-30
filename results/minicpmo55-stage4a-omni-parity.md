@@ -7,7 +7,7 @@
 - **Hardware:** `1× Intel Arc Pro B70` (Card 4, `0000:a3:00.0`, `BMG-G31`, `32 GiB`), `icpx 2026.1.1`, staged `NEO 26.44` (`ocloc 26.44.40734.8`, `IGC 2.43.9`)
 - **Oracle:** `OpenBMB/llama.cpp-omni` (`0f7114f0`, `/mnt/fast-ai/ext/mco55-oracle-0f7114f0/mm_fixtures/`)
 - **Installed Binary SHA-256:** `b067f9aa0c6e0a71940b1d6ca70468e4c5117bdb178093f577e7411621a5d36d` (dual-installed identically in `/tmp/b70-engine-build/b70_engine`, `arcane/build/b70_engine`, `/home/steve/.local/bin/b70_engine`)
-- **Paired JSON:** [`results/minicpmo55-stage4a-omni-parity.json`](minicpmo55-stage4a-omni-parity.json)
+- **Paired JSON:** [`results/minicpmo55-stage4a-omni-parity.json`](minicpmo55-stage4a-omni-parity.json) (**machine receipt verdict: `passed=false`**; see Section 3 failed cosine gates below — original thresholds preserved per `#785`)
 
 ## 1. Gates & Hygiene
 
@@ -37,27 +37,28 @@
 
 *(Combined standalone encoder VRAM: `1,847.05 MiB` / `1.80 GiB`.)*
 
-## 3. End-to-End Card-4 Omni Parity (`Wave-75M4A2`)
+## 3. End-to-End Card-4 Omni Parity (`Wave-75M4A2`) — Machine Receipt `passed=false` (`#785`)
 
 Simplex framing (`1D` sequential positions; `mrope_on_=false` forced when attaching `clip.projector_type == "minicpmo5"`):
 
-| Mode | Case | Prompt Tok | Top-1 (Got/Oracle) | Logit `cos` | Hidden `cos` | `top16` Overlap | Exact Token-ID Match |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Lossless | `case_vis_448` | `91` | **`760 / 760`** | **`0.999705`** | **`0.999704`** | `15/16` | **`64 / 64` (100%)** |
-| Lossless | `case_vis_896` *(crosses 256 chunk)* | `352` | **`8160 / 8160`** | **`0.999153`** | **`0.999076`** | **`16/16`** | **`64 / 64` (100%)** |
-| Lossless | `case_aud` | `69` | **`760 / 760`** | **`0.999086`** | `0.998466` | **`16/16`** | **`36 / 36` (100%, incl. `<\|tts_eos\|><\|im_end\|>`)** |
-| Lossless | `case_omni` *(img + audio)* | `136` | **`760 / 760`** | `0.988154` | `0.985801` | `15/16` | **`60 / 60` (100%, incl. `<\|tts_eos\|><\|im_end\|>`)** |
-| Balanced | `case_vis_448` | `91` | **`760 / 760`** | `0.999651` | `0.999658` | `15/16` | `64 / 64` |
-| Balanced | `case_vis_896` | `352` | **`8160 / 8160`** | `0.999365` | `0.999439` | `16/16` | `64 / 64` |
-| Balanced | `case_aud` | `69` | **`760 / 760`** | `0.998251` | `0.996959` | `16/16` | `17 / 36` |
-| Balanced | `case_omni` | `136` | **`760 / 760`** | `0.988136` | `0.985291` | `16/16` | `57 / 60` |
+| Mode | Case | Prompt Tok | Top-1 (Got/Oracle) | Required `cos` | Logit `cos` | Hidden `cos` | `top16` Overlap | Exact Token-ID Match | Cosine Gate |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Lossless | `case_vis_448` | `91` | **`760 / 760`** | `>= 0.999` | **`0.999705`** | **`0.999704`** | `15/16` | **`64 / 64` (100%)** | **PASS** |
+| Lossless | `case_vis_896` *(crosses 256 chunk)* | `352` | **`8160 / 8160`** | `>= 0.999` | **`0.999153`** | **`0.999076`** | **`16/16`** | **`64 / 64` (100%)** | **PASS** |
+| Lossless | `case_aud` | `69` | **`760 / 760`** | `>= 0.999` | `0.999086` | **`0.998466 < 0.999`** | **`16/16`** | **`36 / 36` (100%, incl. `<\|tts_eos\|><\|im_end\|>`)** | **FAIL** |
+| Lossless | `case_omni` *(img + audio)* | `136` | **`760 / 760`** | `>= 0.999` | **`0.988154 < 0.999`** | **`0.985801 < 0.999`** | `15/16` | **`60 / 60` (100%, incl. `<\|tts_eos\|><\|im_end\|>`)** | **FAIL** |
+| Balanced | `case_vis_448` | `91` | **`760 / 760`** | `>= 0.995` | `0.999651` | `0.999658` | `15/16` | `64 / 64` | **PASS** |
+| Balanced | `case_vis_896` | `352` | **`8160 / 8160`** | `>= 0.995` | `0.999365` | `0.999439` | `16/16` | `64 / 64` | **PASS** |
+| Balanced | `case_aud` | `69` | **`760 / 760`** | `>= 0.995` | `0.998251` | `0.996959` | `16/16` | `17 / 36` *(37 vs 36 IDs, 17-prefix)* | **PASS** |
+| Balanced | `case_omni` | `136` | **`760 / 760`** | `>= 0.995` | **`0.988136 < 0.995`** | **`0.985291 < 0.995`** | `16/16` | `57 / 60` *(85 vs 60 IDs, 57-prefix)* | **FAIL** |
 
-- **Lossless total:** **`224 / 224` (`100%`) bit-exact generated tokens** matching `llama.cpp-omni` (`0f7114f0`) across all 4 cases!
-- **Verified `case_omni` `l.cos=0.988154 / e.cos=0.985801` note:** Both standalone encoders match upstream to `cos >= 0.999993` (Vision) and `>= 0.99999994` (Audio). Splitting `case_omni` across `136`, `128+8`, `64+64+8`, and `127+9` in Arcane gives identical `l.cos=0.9877–0.9882 / e.cos=0.9858–0.9859`. Read-only inspection of `gen_mm_oracle.cpp:942-953` confirms the oracle feeds `case_omni` as **10 fragmented micro-batches** (`[3, 1, 1, 64, 1, 1, 40, 1, 15, 9]`) under `ggml`'s `Q8_1` activation quantization, whereas Arcane evaluates a single FP32-exact `M=136` pass. Top-5 ordering matches identically (`[760, 40, 623, 1919, 3710]`) and all **`60/60` generated tokens match identically**.
-- **Edge & serve-protocol checks (all PASS):**
+- **Overall Stage 4A machine verdict (`#785`):** **`passed=false`** in [`results/minicpmo55-stage4a-omni-parity.json`](minicpmo55-stage4a-omni-parity.json) — three sections fail their strict tensor cosine gates (`lossless`: `case_aud` hidden `0.998466 < 0.999` and `case_omni` logits `0.988154` / hidden `0.985801 < 0.999`; `balanced`: `case_omni` logits `0.988136` / hidden `0.985291 < 0.995`; `edge_audio_only`: `case_aud` hidden `0.998466 < 0.999`). Original thresholds (`0.999` Lossless / `0.995` Balanced) are preserved unmodified; overall Stage 4A parity gate is **NOT** labeled PASS.
+- **Lossless generation parity (separate from strict tensor cosine):** **`224 / 224` (`100%`) bit-exact generated tokens** matching `llama.cpp-omni` (`0f7114f0`) across all 4 cases (`vis_448`, `vis_896`, `aud`, `omni`, including EOS).
+- **Hypothesis for `case_omni` `l.cos=0.988154 / e.cos=0.985801` (not yet causally isolated):** Both standalone encoders match upstream to `cos >= 0.999993` (Vision) and `>= 0.99999994` (Audio). Splitting `case_omni` across `136`, `128+8`, `64+64+8`, and `127+9` in Arcane gives similar `l.cos=0.9877–0.9882 / e.cos=0.9858–0.9859`. Read-only inspection of `gen_mm_oracle.cpp:942-953` shows the oracle feeds `case_omni` as **10 fragmented micro-batches** (`[3, 1, 1, 64, 1, 1, 40, 1, 15, 9]`) under `ggml`'s `Q8_1` activation quantization, whereas Arcane evaluates a single FP32-exact `M=136` pass. Top-5 ordering matches identically (`[760, 40, 623, 1919, 3710]`) and all `60/60` Lossless generated tokens match identically; causal isolation against a matched-chunking/matched-activation reference remains an open `#785` follow-up.
+- **Edge & serve-protocol checks (protocol/capability assertions PASS; `edge_audio_only` cosine gate FAIL):**
   - `@@CAP vision=1 audio=1` (both attached), `@@IMG 0` (`64` rows, `0.095s`, `chunks=64`), `@@IMG 1` (`315` rows, `chunks=63,63,63,63,63`), `@@AUD 0` (`40` rows, `0.082s`), cache hits, key collision refusal, live `O mode 1` stale refusal (`picture-mode-stale`) and re-register.
-  - **Audio-only** (`--audio` without `--vision`): `vision=0 audio=1`, `I -> @@ERR no_vision`, `case_aud` `top1=760`, `36/36` exact.
-  - **Vision-only** (`--vision` without `--audio`): `vision=1 audio=0`, `A -> @@ERR no_audio`, `case_vis_448` `top1=760`, `64/64` exact.
+  - **Audio-only** (`--audio` without `--vision`): protocol PASS (`vision=0 audio=1`, `I -> @@ERR no_vision`, `case_aud` `top1=760`, `36/36` exact IDs); **`edge_audio_only` section cosine gate FAIL (`hidden_cos=0.998466 < 0.999`)**.
+  - **Vision-only** (`--vision` without `--audio`): **PASS** (`vision=1 audio=0`, `A -> @@ERR no_audio`, `case_vis_448` `top1=760`, `64/64` exact, `l.cos=0.999705 / e.cos=0.999704`).
 
 ## 4. Dual Read-Only Audits & Fixes Applied
 

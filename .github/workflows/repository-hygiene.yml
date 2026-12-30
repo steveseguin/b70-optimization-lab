@@ -69,10 +69,10 @@ jobs:
           bash -n arcane/scripts/make-release.sh
           bash -n scripts/make-b70-runtime-release.sh
           python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
-      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, and DeepSeek-V4.1
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, and CLI #684/#640
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog
+        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1358,9 +1358,13 @@ jobs:
             -DB70_SHARED_HOST_ONLY -Iarcane/include -pthread \
             arcane/tests/test_nemochonk_nc9_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders \
+            arcane/tests/test_nemochonk_nc10_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc10_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc10_cpu"
           python3 -B arcane/tests/bench_nemochonk_nc9_abba.py --self-test
           python3 -B arcane/tests/bench_nemochonk_nc10_abba.py --self-test
-          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py arcane/tests/test_minicpmo55_stage3b_cpu.py arcane/tests/test_minicpmo55_stage3c_cpu.py arcane/tests/test_minicpmo55_stage4a_cpu.py arcane/tests/test_minicpmo55_stage4b_cpu.py
       - name: Test Muse wide-cache API (#747) and GGUF split alignment diagnostic (#744) on CPU
         timeout-minutes: 3
         run: |
@@ -1444,6 +1448,9 @@ jobs:
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
           python3 -B arcane/tests/bench_nemochonk_723_gate1.py --self-test
+          python3 -B arcane/tests/bench_wave_742_prefill_chunk.py --self-test
+          python3 -B arcane/tests/bench_studio_coresident_b70.py --self-test
+          python3 -B arcane/tests/bench_lfm3_wave1.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
