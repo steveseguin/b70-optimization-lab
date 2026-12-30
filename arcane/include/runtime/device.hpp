@@ -498,7 +498,62 @@ struct DeviceContext {
     sycl::queue q;
     size_t total_vram_bytes = 0;
     size_t vram_cap_bytes = 0;   // B70_VRAM_CAP_MIB for this rank, 0 = none (set_vram_cap_mib)
+    bool dma_completion_unknown = false; // Set if async DMA sync failed; teardown quarantines allocs instead of freeing.
     std::vector<void*> allocs;
+
+    static std::vector<void*>& quarantined_device_allocs() {
+        static std::vector<void*> leaked;
+        return leaked;
+    }
+    static std::mutex& quarantine_mutex() {
+        static std::mutex mu;
+        return mu;
+    }
+    static void quarantine_allocs(const std::vector<void*>& ptrs) noexcept {
+        if (ptrs.empty()) return;
+        try {
+            std::lock_guard<std::mutex> lk(quarantine_mutex());
+            auto& qv = quarantined_device_allocs();
+            qv.insert(qv.end(), ptrs.begin(), ptrs.end());
+        } catch (...) {}
+    }
+    void release_allocs_safe(bool sleep_drain) noexcept {
+        if (allocs.empty()) return;
+        bool synced = false;
+        try {
+            q.wait();
+            synced = true;
+        } catch (...) {
+            synced = false;
+        }
+        if (!synced) {
+            dma_completion_unknown = true;
+            quarantine_allocs(allocs);
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s) to prevent DMA UAF\n",
+                         card_idx, allocs.size());
+            allocs.clear();
+            return;
+        }
+        dma_completion_unknown = false;
+        std::vector<void*> failed;
+        for (void* p : allocs) {
+            try {
+                sycl::free(p, ctx);
+                XeBit4MetaRegistry::instance().erase(p);
+            } catch (...) {
+                failed.push_back(p);
+            }
+        }
+        allocs.clear();
+        if (!failed.empty()) {
+            quarantine_allocs(failed);
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in quarantine\n",
+                         card_idx, failed.size());
+        }
+        if (sleep_drain) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
         if (prof) {
@@ -539,17 +594,16 @@ struct DeviceContext {
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
-          total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes), allocs(std::move(o.allocs)) {
+          total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes),
+          dma_completion_unknown(o.dma_completion_unknown), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
         o.vram_cap_bytes = 0;
+        o.dma_completion_unknown = false;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
-            if (!allocs.empty()) {
-                try { q.wait(); } catch (...) {}
-                for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
-            }
+            release_allocs_safe(/*sleep_drain=*/false);
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
             discard_events = o.discard_events;
@@ -559,20 +613,18 @@ struct DeviceContext {
             q = std::move(o.q);
             total_vram_bytes = o.total_vram_bytes;
             vram_cap_bytes = o.vram_cap_bytes;
+            dma_completion_unknown = o.dma_completion_unknown;
             allocs = std::move(o.allocs);
             o.allocs.clear();
             o.total_vram_bytes = 0;
             o.vram_cap_bytes = 0;
+            o.dma_completion_unknown = false;
         }
         return *this;
     }
 
     ~DeviceContext() {
-        if (!allocs.empty()) {
-            try { q.wait(); } catch (...) {}
-            for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        release_allocs_safe(/*sleep_drain=*/true);
     }
 
     size_t hw_total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }

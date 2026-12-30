@@ -1395,11 +1395,18 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             arcane/tests/test_muse_2ab_summary_cpu.cpp -o "$RUNNER_TEMP/test_muse_2ab_summary_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ab_summary_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -pthread -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/loaders \
+            -Iarcane/include/runtime -Iarcane/src -Iarcane/src/models \
+            arcane/tests/test_muse_2r_loader_cpu.cpp -o "$RUNNER_TEMP/test_muse_2r_loader_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2r_loader_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py
+          python3 -B tools/check_site_theme.py
+          python3 -B -m unittest -v tools/test_check_site_theme.py
 
   windows-engine-pipe:
     runs-on: windows-latest

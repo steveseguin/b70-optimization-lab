@@ -6353,5 +6353,154 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
                 self._build_plan(root16, **kwargs)
 
 
+class TestSafetensorsDirInspectIssue640(unittest.TestCase):
+    """Issue #640: b70 inspect supports local safetensors/XeBit4 directories without routing through read_gguf_meta."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.tmp = Path(td.name)
+
+    @staticmethod
+    def _write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes]], metadata: dict[str, str] | None = None) -> None:
+        header: dict[str, Any] = {}
+        if metadata:
+            header["__metadata__"] = metadata
+        payload = bytearray()
+        for name, (dtype, shape, raw) in tensors.items():
+            start = len(payload)
+            payload.extend(raw)
+            header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, len(payload)]}
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        path.write_bytes(len(hdr_bytes).to_bytes(8, "little") + hdr_bytes + bytes(payload))
+
+    def _make_qwen4_xebit4_dir(self, name: str = "Qwen4-35B-A3B-XeBit4") -> Path:
+        d = self.tmp / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.json").write_text(json.dumps({
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "num_hidden_layers": 40,
+                "hidden_size": 2048,
+                "max_position_embeddings": 262144,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "vocab_size": 248320,
+                "bos_token_id": 151643,
+                "eos_token_id": 151645,
+            },
+            "quantization_config": {"quant_method": "xebit4", "bits": 4},
+        }), encoding="utf-8")
+        (d / "tokenizer.json").write_text("{}", encoding="utf-8")
+        self._write_safetensors(
+            d / "model-00001-of-00002.safetensors",
+            {"model.embed_tokens.weight": ("BF16", [2, 2], b"\x00" * 8)},
+            metadata={"format": "pt"},
+        )
+        self._write_safetensors(
+            d / "model-00002-of-00002.safetensors",
+            {"model.layers.0.mlp.gate.weight": ("U8", [4], b"\x01\x02\x03\x04")},
+        )
+        (d / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.mlp.gate.weight": "model-00002-of-00002.safetensors",
+            }
+        }), encoding="utf-8")
+        return d
+
+    def test_inspect_valid_safetensors_dir_human_and_json_never_calls_gguf(self):
+        model_dir = self._make_qwen4_xebit4_dir()
+        with mock.patch.object(main, "read_gguf_meta", side_effect=AssertionError("must not parse dir as GGUF")):
+            with contextlib.redirect_stdout(io.StringIO()) as buf_json:
+                rc = main.main(["inspect", str(model_dir), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_json.getvalue())
+            self.assertEqual(payload["format"], "safetensors")
+            self.assertEqual(payload["model"]["architecture"], "qwen4exp")
+            self.assertEqual(payload["model"]["local_path"], str(model_dir.resolve()))
+            st = payload["safetensors"]
+            self.assertEqual(st["shard_count"], 2)
+            self.assertEqual(st["tensor_count"], 2)
+            self.assertEqual(st["dtypes"], {"BF16": 1, "U8": 1})
+            self.assertEqual(st["quantization"], "xebit4 (4-bit)")
+            self.assertEqual(st["block_count"], 40)
+            self.assertEqual(st["embedding_length"], 2048)
+            self.assertEqual(st["context_length"], 262144)
+            self.assertEqual(st["expert_count"], 256)
+            self.assertEqual(st["expert_used_count"], 8)
+            self.assertEqual(st["vocab_size"], 248320)
+            self.assertIn("tokenizer.json", st["tokenizer_files"])
+
+            with contextlib.redirect_stdout(io.StringIO()) as buf_txt:
+                rc2 = main.main(["inspect", str(model_dir)])
+            self.assertEqual(rc2, 0)
+            txt = buf_txt.getvalue()
+            self.assertIn("Format       : safetensors (2 shard(s), 2 tensor(s))", txt)
+            self.assertIn("Architecture : qwen4exp  quant=xebit4 (4-bit)", txt)
+            self.assertIn("Layers / Dim : L=40  E=2048", txt)
+            self.assertIn("MoE Experts  : 256x8", txt)
+
+            # Offline --tokenize fails honestly without calling read_gguf_meta.
+            with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                rc_tok = main.main(["inspect", str(model_dir), "--tokenize", "hello"])
+            self.assertNotEqual(rc_tok, 0)
+            self.assertIn("GGUF file", err_buf.getvalue())
+
+    def test_inspect_rejects_missing_or_malformed_safetensors_dirs_cleanly(self):
+        # 1. Empty directory (missing config.json and *.safetensors).
+        empty = self.tmp / "empty_dir"
+        empty.mkdir()
+        with mock.patch.object(main, "read_gguf_meta", side_effect=AssertionError("must not parse dir as GGUF")):
+            with contextlib.redirect_stderr(io.StringIO()) as err1:
+                rc1 = main.main(["inspect", str(empty)])
+            self.assertNotEqual(rc1, 0)
+            self.assertIn("config.json", err1.getvalue())
+
+            # 2. Missing shard referenced by model.safetensors.index.json.
+            broken_idx = self._make_qwen4_xebit4_dir("broken_idx")
+            (broken_idx / "model-00002-of-00002.safetensors").unlink()
+            with contextlib.redirect_stderr(io.StringIO()) as err2:
+                rc2 = main.main(["inspect", str(broken_idx)])
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("missing", err2.getvalue().lower())
+
+            # 3. Corrupted safetensors header length.
+            corrupt = self._make_qwen4_xebit4_dir("corrupt_hdr")
+            (corrupt / "model-00001-of-00002.safetensors").write_bytes((999999).to_bytes(8, "little") + b"{}")
+            with contextlib.redirect_stderr(io.StringIO()) as err3:
+                rc3 = main.main(["inspect", str(corrupt)])
+            self.assertNotEqual(rc3, 0)
+            self.assertIn("invalid header length", err3.getvalue().lower())
+
+            # 4. Malformed config.json.
+            bad_cfg = self._make_qwen4_xebit4_dir("bad_cfg")
+            (bad_cfg / "config.json").write_text("{not valid json", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err4:
+                rc4 = main.main(["inspect", str(bad_cfg)])
+            self.assertNotEqual(rc4, 0)
+            self.assertIn("config.json", err4.getvalue())
+
+            # 5. Unsupported safetensors architecture rejected cleanly without touching GGUF parser.
+            other_arch = self._make_qwen4_xebit4_dir("unsupported_arch")
+            (other_arch / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err5:
+                rc5 = main.main(["inspect", str(other_arch)])
+            self.assertNotEqual(rc5, 0)
+            self.assertIn("llama", err5.getvalue())
+
+    def test_inspect_existing_gguf_file_path_intact(self):
+        gguf_path = _make_synthetic_gguf(self.tmp / "tiny-qwen3.gguf", "qwen3", "Tiny Qwen3", ctx_len=8192)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main.main(["inspect", str(gguf_path), "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("gguf", payload)
+        self.assertEqual(payload["gguf"]["architecture"], "qwen3")
+        self.assertEqual(payload["gguf"]["context_length"], 8192)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

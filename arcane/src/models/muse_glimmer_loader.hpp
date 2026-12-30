@@ -332,6 +332,397 @@ inline size_t q8p_rows_per_chunk(int K, size_t max_bytes = kFastLoadStageBytes) 
     return rows_per_chunk(raw_row, planar_row, max_bytes);
 }
 
+// ---- Exceptional DMA ownership & quarantine state machine (issue #667) ----
+// Compiled in BOTH host-only CPU builds and BMG SYCL builds so the CPU-only injected
+// queue/event/allocation fixture exercises the exact production cleanup & quarantine logic.
+struct DmaQuarantine {
+    struct Entry {
+        void* ptr = nullptr;
+        bool is_source = true;
+        bool free_failed = false;
+    };
+
+    void retain(void* ptr, bool is_source, bool free_failed) noexcept {
+        if (!ptr) return;
+        try {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& e : entries_) {
+                if (e.ptr == ptr && e.is_source == is_source) {
+                    e.free_failed = e.free_failed || free_failed;
+                    return;
+                }
+            }
+            entries_.push_back(Entry{ptr, is_source, free_failed});
+        } catch (...) {}
+    }
+
+    template <class T>
+    void retain_host_owner(std::shared_ptr<T> owner) noexcept {
+        if (!owner) return;
+        try {
+            std::lock_guard<std::mutex> lk(mu_);
+            host_owners_.push_back(std::move(owner));
+        } catch (...) {}
+    }
+
+    // Attempt to release quarantined entries after completion is established via wait_fn().
+    // Removes an entry ONLY when free_fn(ptr, is_source) succeeds without throwing;
+    // failed frees remain retained with free_failed=true so ownership is never forgotten.
+    template <class WaitFn, class FreeFn>
+    size_t try_release(WaitFn&& wait_fn, FreeFn&& free_fn) noexcept {
+        try {
+            wait_fn();
+        } catch (...) {
+            return 0;
+        }
+        std::vector<Entry> pending;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending.swap(entries_);
+            host_owners_.clear();
+        }
+        size_t freed = 0;
+        std::vector<Entry> keep;
+        for (auto& e : pending) {
+            try {
+                free_fn(e.ptr, e.is_source);
+                ++freed;
+            } catch (...) {
+                e.free_failed = true;
+                keep.push_back(e);
+            }
+        }
+        if (!keep.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            entries_.insert(entries_.end(), keep.begin(), keep.end());
+        }
+        return freed;
+    }
+
+    size_t count(bool is_source) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : entries_) if (e.is_source == is_source) ++n;
+        return n;
+    }
+
+    size_t failed_free_count() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : entries_) if (e.free_failed) ++n;
+        return n;
+    }
+
+    size_t total_entries() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
+
+    size_t host_owner_count() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return host_owners_.size();
+    }
+
+    bool contains(const void* ptr, bool is_source) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& e : entries_) {
+            if (e.ptr == ptr && e.is_source == is_source) return true;
+        }
+        return false;
+    }
+
+    static DmaQuarantine& global() {
+        static DmaQuarantine q;
+        return q;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<Entry> entries_;
+    std::vector<std::shared_ptr<void>> host_owners_;
+};
+
+// Shared 2-slot double-buffered DMA lifetime & cleanup state machine.
+// Backend provides:
+//   using Event;
+//   uint8_t* alloc_host(size_t bytes);
+//   void free_host(uint8_t* p);
+//   Event memcpy_async(uint8_t* dst, const uint8_t* src, size_t n);
+//   Event memcpy_dep_async(uint8_t* dst, const uint8_t* src, size_t n, const Event& dep);
+//   void wait_event(Event& ev);
+//   void wait_queue();
+//   void mark_dest_unknown(void* dst) noexcept;
+template <class Backend>
+class FastLoaderLifetime {
+public:
+    using Event = typename Backend::Event;
+
+    explicit FastLoaderLifetime(Backend backend, DmaQuarantine* quarantine = &DmaQuarantine::global())
+        : backend_(std::move(backend)), quarantine_(quarantine ? quarantine : &DmaQuarantine::global()) {}
+
+    FastLoaderLifetime(const FastLoaderLifetime&) = delete;
+    FastLoaderLifetime& operator=(const FastLoaderLifetime&) = delete;
+
+    ~FastLoaderLifetime() { teardown_noexcept(); }
+
+    bool init_buffers(size_t stage_bytes) noexcept {
+        try {
+            for (int i = 0; i < 2; ++i) {
+                buf_[i] = backend_.alloc_host(stage_bytes);
+                if (!buf_[i]) throw std::bad_alloc();
+            }
+            active_ = true;
+            return true;
+        } catch (...) {
+            active_ = false;
+            // Nothing was submitted yet; free any already-allocated slot safely (quarantining on failed free).
+            for (int i = 0; i < 2; ++i) free_slot_safe(i);
+            return false;
+        }
+    }
+
+    bool active() const noexcept { return active_; }
+    bool completion_unknown() const noexcept { return completion_unknown_; }
+    bool slot_busy(int i) const noexcept { return busy_[i]; }
+    uint8_t* slot_buf(int i) const noexcept { return buf_[i]; }
+    void* slot_dst(int i) const noexcept { return dst_[i]; }
+    const Event& slot_event(int i) const noexcept { return ev_[i]; }
+    Backend& backend() noexcept { return backend_; }
+    const Backend& backend() const noexcept { return backend_; }
+
+    int acquire_slot() {
+        if (completion_unknown_)
+            throw std::runtime_error("FastLoader: DMA completion unknown; refusing buffer reuse");
+        const int slot = slot_;
+        slot_ = (slot_ + 1) & 1;
+        if (busy_[slot]) wait_slot_or_throw(slot);
+        return slot;
+    }
+
+    void submit_one(int slot, uint8_t* dst, size_t dst_off, size_t n, void* dest_owner = nullptr) {
+        if (completion_unknown_)
+            throw std::runtime_error("FastLoader: DMA completion unknown; refusing submission");
+        auto ev = backend_.memcpy_async(dst + dst_off, buf_[slot], n);
+        ev_[slot] = std::move(ev);
+        dst_[slot] = dest_owner ? dest_owner : static_cast<void*>(dst);
+        busy_[slot] = true;
+        had_submission_ = true;
+    }
+
+    // Two dependent copies from one slot (Q8_0_P codes then scales).
+    // Preserves the first copy's event/busy/dst if the second submission throws.
+    void submit_two_q8p(int slot, uint8_t* dst_codes, size_t code_bytes,
+                        uint8_t* dst_scales, size_t scale_bytes, void* dest_owner) {
+        if (completion_unknown_)
+            throw std::runtime_error("FastLoader: DMA completion unknown; refusing submission");
+        auto ev1 = backend_.memcpy_async(dst_codes, buf_[slot], code_bytes);
+        ev_[slot] = std::move(ev1);
+        dst_[slot] = dest_owner ? dest_owner : static_cast<void*>(dst_codes);
+        busy_[slot] = true;
+        had_submission_ = true;
+        auto ev2 = backend_.memcpy_dep_async(dst_scales, buf_[slot] + code_bytes, scale_bytes, ev_[slot]);
+        ev_[slot] = std::move(ev2);
+    }
+
+    void drain() {
+        if (completion_unknown_)
+            throw std::runtime_error("FastLoader: DMA completion unknown");
+        std::exception_ptr first_err;
+        for (int i = 0; i < 2; ++i) {
+            if (!busy_[i]) continue;
+            try {
+                backend_.wait_event(ev_[i]);
+                busy_[i] = false;
+                dst_[i] = nullptr;
+            } catch (...) {
+                if (!first_err) first_err = std::current_exception();
+                // Do not clear busy_[i] yet; establish completion via fallback queue.wait().
+            }
+        }
+        if (first_err) {
+            try {
+                backend_.wait_queue();
+                // Fallback queue wait established completion for all submitted copies.
+                for (int i = 0; i < 2; ++i) {
+                    busy_[i] = false;
+                    dst_[i] = nullptr;
+                }
+            } catch (...) {
+                // Both event wait and fallback queue wait failed: completion is NOT established.
+                completion_unknown_ = true;
+                for (int i = 0; i < 2; ++i) {
+                    if (busy_[i] && dst_[i]) backend_.mark_dest_unknown(dst_[i]);
+                }
+            }
+            std::rethrow_exception(first_err);
+        }
+    }
+
+    void teardown_noexcept() noexcept {
+        bool any_busy = busy_[0] || busy_[1];
+        for (int i = 0; i < 2; ++i) {
+            if (!busy_[i]) continue;
+            try {
+                backend_.wait_event(ev_[i]);
+                busy_[i] = false;
+                dst_[i] = nullptr;
+            } catch (...) {
+                // Keep busy_[i]=true until fallback queue.wait() establishes completion.
+            }
+        }
+        any_busy = busy_[0] || busy_[1];
+        if (any_busy || (had_submission_ && (buf_[0] || buf_[1]))) {
+            try {
+                backend_.wait_queue();
+                for (int i = 0; i < 2; ++i) {
+                    busy_[i] = false;
+                    dst_[i] = nullptr;
+                }
+                completion_unknown_ = false;
+            } catch (...) {
+                completion_unknown_ = true;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!buf_[i]) continue;
+            if (busy_[i] || (completion_unknown_ && had_submission_)) {
+                // Completion not established: quarantine source AND associated destination without freeing.
+                quarantine_->retain(buf_[i], /*is_source=*/true, /*free_failed=*/false);
+                if (dst_[i]) {
+                    backend_.mark_dest_unknown(dst_[i]);
+                    quarantine_->retain(dst_[i], /*is_source=*/false, /*free_failed=*/false);
+                }
+                buf_[i] = nullptr;
+                dst_[i] = nullptr;
+                busy_[i] = false;
+            } else {
+                free_slot_safe(i);
+            }
+        }
+        active_ = false;
+    }
+
+private:
+    void wait_slot_or_throw(int slot) {
+        try {
+            backend_.wait_event(ev_[slot]);
+            busy_[slot] = false;
+            dst_[slot] = nullptr;
+        } catch (...) {
+            auto err = std::current_exception();
+            try {
+                backend_.wait_queue();
+                // Fallback queue wait established completion for all in-flight slots.
+                for (int i = 0; i < 2; ++i) {
+                    busy_[i] = false;
+                    dst_[i] = nullptr;
+                }
+            } catch (...) {
+                completion_unknown_ = true;
+                for (int i = 0; i < 2; ++i) {
+                    if (busy_[i] && dst_[i]) backend_.mark_dest_unknown(dst_[i]);
+                }
+            }
+            std::rethrow_exception(err);
+        }
+    }
+
+    void free_slot_safe(int i) noexcept {
+        if (!buf_[i]) return;
+        try {
+            backend_.free_host(buf_[i]);
+            buf_[i] = nullptr;
+        } catch (...) {
+            // Never silently forget ownership on a failed free: move pointer into quarantine.
+            quarantine_->retain(buf_[i], /*is_source=*/true, /*free_failed=*/true);
+            buf_[i] = nullptr;
+        }
+        busy_[i] = false;
+        dst_[i] = nullptr;
+    }
+
+    Backend backend_;
+    DmaQuarantine* quarantine_;
+    uint8_t* buf_[2] = {nullptr, nullptr};
+    Event ev_[2]{};
+    void* dst_[2] = {nullptr, nullptr};
+    bool busy_[2] = {false, false};
+    int slot_ = 0;
+    bool active_ = false;
+    bool had_submission_ = false;
+    bool completion_unknown_ = false;
+};
+
+// Shared destination-allocation cleanup logic mirroring DeviceContext::release_allocs_safe().
+template <class DestBackend>
+inline void release_device_allocs_safe(std::vector<void*>& allocs, bool& completion_unknown,
+                                       DestBackend& backend, DmaQuarantine& quarantine) noexcept {
+    if (allocs.empty()) return;
+    bool synced = false;
+    try {
+        backend.wait_queue();
+        synced = true;
+    } catch (...) {
+        synced = false;
+    }
+    if (!synced) {
+        completion_unknown = true;
+        for (void* p : allocs) quarantine.retain(p, /*is_source=*/false, /*free_failed=*/false);
+        allocs.clear();
+        return;
+    }
+    completion_unknown = false;
+    for (void* p : allocs) {
+        try {
+            backend.free_device(p);
+        } catch (...) {
+            quarantine.retain(p, /*is_source=*/false, /*free_failed=*/true);
+        }
+    }
+    allocs.clear();
+}
+
+// Guards a heap-owned host source buffer (e.g. copy_df2_short_head base.ids) against premature
+// destruction during stack unwind if both primary wait_and_throw() and fallback queue.wait() fail.
+template <class WaitQueueFn, class T>
+class HostSourceCopyGuard {
+public:
+    HostSourceCopyGuard(std::shared_ptr<T> src, WaitQueueFn wait_q,
+                        bool* dest_unknown = nullptr,
+                        DmaQuarantine* quarantine = &DmaQuarantine::global())
+        : src_(std::move(src)), wait_q_(std::move(wait_q)), dest_unknown_(dest_unknown),
+          quarantine_(quarantine ? quarantine : &DmaQuarantine::global()) {}
+
+    HostSourceCopyGuard(const HostSourceCopyGuard&) = delete;
+    HostSourceCopyGuard& operator=(const HostSourceCopyGuard&) = delete;
+
+    void mark_submitted() noexcept { submitted_ = true; }
+    void mark_completed() noexcept { completed_ = true; }
+
+    ~HostSourceCopyGuard() {
+        if (!submitted_ || completed_ || !src_) return;
+        bool synced = false;
+        try {
+            wait_q_();
+            synced = true;
+        } catch (...) {
+            synced = false;
+        }
+        if (!synced) {
+            if (dest_unknown_) *dest_unknown_ = true;
+            quarantine_->retain_host_owner(std::move(src_));
+        }
+    }
+
+private:
+    std::shared_ptr<T> src_;
+    WaitQueueFn wait_q_;
+    bool* dest_unknown_ = nullptr;
+    DmaQuarantine* quarantine_;
+    bool submitted_ = false;
+    bool completed_ = false;
+};
+
 } // namespace b70::muse
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -349,23 +740,40 @@ namespace b70::muse {
 #ifdef B70_MUSE_FAST_LOADER_SYCL
 
 class FastLoader {
+    struct SyclBackend {
+        using Event = sycl::event;
+        sycl::queue q;
+        bool* dest_unknown = nullptr;
+
+        uint8_t* alloc_host(size_t bytes) {
+            return static_cast<uint8_t*>(sycl::aligned_alloc_host(64, bytes, q));
+        }
+        void free_host(uint8_t* p) { sycl::free(p, q); }
+        Event memcpy_async(uint8_t* dst, const uint8_t* src, size_t n) {
+            return q.memcpy(dst, src, n);
+        }
+        Event memcpy_dep_async(uint8_t* dst, const uint8_t* src, size_t n, const Event& dep) {
+            return q.memcpy(dst, src, n, dep);
+        }
+        void wait_event(Event& ev) { ev.wait_and_throw(); }
+        void wait_queue() { q.wait(); }
+        void mark_dest_unknown(void*) noexcept {
+            if (dest_unknown) *dest_unknown = true;
+        }
+    };
+
 public:
     static constexpr size_t kStageBytes = kFastLoadStageBytes;
 
-    explicit FastLoader(sycl::queue& q, bool enabled = parse_fast_load_env(true))
-        : q_(q), pool_() {
+    explicit FastLoader(sycl::queue& q, bool enabled = parse_fast_load_env(true),
+                        bool* dest_completion_unknown = nullptr)
+        : life_(SyclBackend{q, dest_completion_unknown}), pool_() {
         if (!enabled) return;
         try {
             pool_ = std::make_unique<CpuWorkerPool>(default_load_workers());
             raw_scratch_.resize(kStageBytes);
-            for (int i = 0; i < 2; ++i) {
-                buf_[i] = static_cast<uint8_t*>(sycl::aligned_alloc_host(64, kStageBytes, q_));
-                if (!buf_[i]) throw std::bad_alloc();
-            }
-            active_ = true;
+            if (!life_.init_buffers(kStageBytes)) throw std::bad_alloc();
         } catch (...) {
-            active_ = false;
-            free_bufs_noexcept();
             raw_scratch_.reset();
             pool_.reset();
         }
@@ -376,31 +784,16 @@ public:
     FastLoader(FastLoader&&) = delete;
     FastLoader& operator=(FastLoader&&) = delete;
 
-    // Drains in-flight DMA before freeing pinned memory, even during exception unwind.
+    // Drains in-flight DMA before freeing pinned memory; quarantines source & destination if completion is unknown.
     ~FastLoader() {
-        for (int i = 0; i < 2; ++i) {
-            if (busy_[i]) {
-                try { ev_[i].wait_and_throw(); } catch (...) {}
-                busy_[i] = false;
-            }
-        }
-        if (buf_[0] || buf_[1]) {
-            try { q_.wait(); } catch (...) {}
-        }
-        free_bufs_noexcept();
+        life_.teardown_noexcept();
         pool_.reset();
     }
 
-    bool active() const noexcept { return active_; }
+    bool active() const noexcept { return life_.active(); }
+    bool completion_unknown() const noexcept { return life_.completion_unknown(); }
 
-    void drain() {
-        for (int i = 0; i < 2; ++i) {
-            if (busy_[i]) {
-                ev_[i].wait_and_throw();
-                busy_[i] = false;
-            }
-        }
-    }
+    void drain() { life_.drain(); }
 
     // Raw contiguous upload of [src, src + nbytes) into device dst (same bytes).
     void upload_raw(uint8_t* dst, const uint8_t* src, size_t nbytes,
@@ -411,11 +804,10 @@ public:
         size_t off = 0;
         while (off < nbytes) {
             const size_t n = std::min(kStageBytes, nbytes - off);
-            const int slot = acquire_slot();
-            pread_parallel(*pool_, buf_[slot], src + off, n, in_map ? mf : nullptr);
+            const int slot = life_.acquire_slot();
+            pread_parallel(*pool_, life_.slot_buf(slot), src + off, n, in_map ? mf : nullptr);
             if (release && in_map) mf->release_pages(src + off, n);
-            ev_[slot] = q_.memcpy(dst + off, buf_[slot], n);
-            busy_[slot] = true;
+            life_.submit_one(slot, dst, off, n, dst);
             off += n;
         }
     }
@@ -440,15 +832,15 @@ public:
             if (raw_bytes > kStageBytes || code_bytes + scale_bytes > kStageBytes)
                 throw std::logic_error("FastLoader::upload_q8p: row chunk exceeds 32 MiB staging");
 
-            const int slot = acquire_slot();
+            const int slot = life_.acquire_slot();
             pread_parallel(*pool_, raw_scratch_.data(), raw + r0 * raw_row, raw_bytes, in_map ? mf : nullptr);
             if (release && in_map) mf->release_pages(raw + r0 * raw_row, raw_bytes);
-            split_rows_parallel(*pool_, raw_scratch_.data(), rows, K, buf_[slot], buf_[slot] + code_bytes);
+            split_rows_parallel(*pool_, raw_scratch_.data(), rows, K, life_.slot_buf(slot), life_.slot_buf(slot) + code_bytes);
 
-            ev_[slot] = q_.memcpy(dst + r0 * size_t(K), buf_[slot], code_bytes);
-            busy_[slot] = true;
-            ev_[slot] = q_.memcpy(dst + size_t(N) * size_t(K) + r0 * size_t(K / 16),
-                                  buf_[slot] + code_bytes, scale_bytes, ev_[slot]);
+            life_.submit_two_q8p(slot,
+                                 dst + r0 * size_t(K), code_bytes,
+                                 dst + size_t(N) * size_t(K) + r0 * size_t(K / 16), scale_bytes,
+                                 dst);
             r0 += rows;
         }
     }
@@ -478,7 +870,7 @@ public:
             if (raw_bytes > kStageBytes || packed_bytes > kStageBytes)
                 throw std::logic_error("FastLoader::upload_q4k_vnni: row chunk exceeds 32 MiB staging");
 
-            const int slot = acquire_slot();
+            const int slot = life_.acquire_slot();
             pread_parallel(*pool_, raw_scratch_.data(), src + r0 * raw_row, raw_bytes, in_map ? mf : nullptr);
             if (release && in_map) mf->release_pages(src + r0 * raw_row, raw_bytes);
 
@@ -493,14 +885,13 @@ public:
                 const size_t u1 = (units * (t + 1)) / ntasks;
                 if (u1 <= u0) return;
                 const size_t row_begin = u0 * 16, cnt = (u1 - u0) * 16;
-                uint8_t* const out_chunk = buf_[slot] + row_begin * packed_row_bytes;
+                uint8_t* const out_chunk = life_.slot_buf(slot) + row_begin * packed_row_bytes;
                 const uint8_t* const in_chunk = raw_scratch_.data() + row_begin * raw_row;
                 if (!pack_fn(in_chunk, int(cnt), K, out_chunk))
                     throw std::runtime_error("FastLoader: Q4_K VNNI pack/uniformity check failed");
             });
 
-            ev_[slot] = q_.memcpy(dst + r0 * packed_row_bytes, buf_[slot], packed_bytes);
-            busy_[slot] = true;
+            life_.submit_one(slot, dst, r0 * packed_row_bytes, packed_bytes, dst);
             r0 += rows;
         }
     }
@@ -515,7 +906,7 @@ private:
         const std::string who = std::string("FastLoader::") + ((tag && *tag) ? tag : "upload_banded_permuted");
         if (N < 0) throw std::invalid_argument(who + ": negative N");
         if (N == 0) return;
-        if (!active_) throw std::logic_error(who + ": loader inactive");
+        if (!life_.active()) throw std::logic_error(who + ": loader inactive");
         if (bhw == 0 || bhw > SIZE_MAX / 32) throw std::invalid_argument("FastLoader: invalid bhw");
         if (!dst || !src || K <= 0 || K % 256 != 0 || N % 16 != 0 || map.size() != 16 * bhw)
             throw std::invalid_argument(who + ": invalid arguments");
@@ -539,7 +930,7 @@ private:
             if (bytes > kStageBytes)
                 throw std::logic_error(who + ": row chunk exceeds 32 MiB staging");
 
-            const int slot = acquire_slot();
+            const int slot = life_.acquire_slot();
             pread_parallel(*pool_, raw_scratch_.data(), src + r0 * raw_row, bytes, in_map ? mf : nullptr);
             if (release && in_map) mf->release_pages(src + r0 * raw_row, bytes);
 
@@ -555,7 +946,7 @@ private:
                 for (size_t u = u0; u < u1; ++u) {
                     const size_t off = u * 16 * raw_row;
                     const uint8_t* const in_band = raw_scratch_.data() + off;
-                    uint8_t* const out_band = buf_[slot] + off;
+                    uint8_t* const out_band = life_.slot_buf(slot) + off;
                     for (size_t b = 0; b < nb; ++b) {
                         const size_t raw_base = b * bhw, tiled_base = b * map_n;
                         for (size_t i = 0; i < map_n; ++i)
@@ -564,8 +955,7 @@ private:
                 }
             });
 
-            ev_[slot] = q_.memcpy(dst + r0 * raw_row, buf_[slot], bytes);
-            busy_[slot] = true;
+            life_.submit_one(slot, dst, r0 * raw_row, bytes, dst);
             r0 += rows;
         }
     }
@@ -576,7 +966,7 @@ public:
                             const MappedFile* mf = nullptr, bool release = false) {
         if (N < 0) throw std::invalid_argument("FastLoader::upload_iq_permuted: negative N");
         if (N == 0) return;
-        if (!active_) throw std::logic_error("FastLoader::upload_iq_permuted: loader inactive");
+        if (!life_.active()) throw std::logic_error("FastLoader::upload_iq_permuted: loader inactive");
         if (!dst || !src || !iqfast::valid_shape(type, N, K))
             throw std::invalid_argument("FastLoader::upload_iq_permuted: invalid arguments");
         upload_banded_permuted(dst, src, iqfast::block_hw(type), iqfast::band_map(type, K),
@@ -588,7 +978,7 @@ public:
                              const MappedFile* mf = nullptr, bool release = false) {
         if (N < 0) throw std::invalid_argument("FastLoader::upload_k23_permuted: negative N");
         if (N == 0) return;
-        if (!active_) throw std::logic_error("FastLoader::upload_k23_permuted: loader inactive");
+        if (!life_.active()) throw std::logic_error("FastLoader::upload_k23_permuted: loader inactive");
         if (!dst || !src || !k23fast::valid_shape(type, N, K))
             throw std::invalid_argument("FastLoader::upload_k23_permuted: invalid arguments");
         upload_banded_permuted(dst, src, k23fast::block_hw(type), k23fast::band_map(type, K),
@@ -601,7 +991,7 @@ public:
                                  const MappedFile* mf = nullptr, bool release = false) {
         if (N < 0) throw std::invalid_argument("FastLoader::upload_q4k_raw_permuted: negative N");
         if (N == 0) return;
-        if (!active_) throw std::logic_error("FastLoader::upload_q4k_raw_permuted: loader inactive");
+        if (!life_.active()) throw std::logic_error("FastLoader::upload_q4k_raw_permuted: loader inactive");
         if (!dst || !src || !q4kraw::valid_shape(type, N, K))
             throw std::invalid_argument("FastLoader::upload_q4k_raw_permuted: invalid arguments");
         upload_banded_permuted(dst, src, q4kraw::block_hw(type), q4kraw::band_map(type, K),
@@ -609,32 +999,7 @@ public:
     }
 
 private:
-    int acquire_slot() {
-        const int slot = slot_;
-        slot_ = (slot_ + 1) & 1;
-        if (busy_[slot]) {
-            ev_[slot].wait_and_throw();
-            busy_[slot] = false;
-        }
-        return slot;
-    }
-
-    void free_bufs_noexcept() noexcept {
-        for (int i = 0; i < 2; ++i) {
-            if (buf_[i]) {
-                try { sycl::free(buf_[i], q_); } catch (...) {}
-                buf_[i] = nullptr;
-            }
-            busy_[i] = false;
-        }
-    }
-
-    sycl::queue q_;
-    uint8_t* buf_[2] = {nullptr, nullptr};
-    sycl::event ev_[2];
-    bool busy_[2] = {false, false};
-    int slot_ = 0;
-    bool active_ = false;
+    FastLoaderLifetime<SyclBackend> life_;
     PageAlignedBuffer<uint8_t> raw_scratch_;
     std::unique_ptr<CpuWorkerPool> pool_;
 };

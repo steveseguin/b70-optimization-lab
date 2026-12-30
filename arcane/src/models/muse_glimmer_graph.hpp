@@ -1483,7 +1483,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
         ~DevRollback() {
             if (committed || dev.allocs.size() == mark) return;
-            try { release(); } catch (...) {}
+            try {
+                release();
+            } catch (...) {
+                dev.dma_completion_unknown = true;
+            }
         }
     };
     // The shadow of head_ for df2_shadow_mode_, in at most `budget` bytes with 64 MiB to spare. False: nothing is left allocated, and `why`.
@@ -1610,9 +1614,13 @@ class MuseGlimmerGraph final : public ModelGraph {
                 rollback.release();
                 return why = "host out of memory reserving device tracking", false;
             }
-            d.q.memcpy(ids, base.ids.data(), id_bytes);
+            auto ids_src = std::make_shared<std::vector<uint32_t>>(std::move(base.ids));
+            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown);
+            d.q.memcpy(ids, ids_src->data(), id_bytes);
+            ids_guard.mark_submitted();
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
-            d.q.wait_and_throw();   // before base.ids goes
+            d.q.wait_and_throw();   // before ids_src goes
+            ids_guard.mark_completed();
             if (!ok) {
                 rollback.release();
                 return why = "rows refused", false;
@@ -3034,7 +3042,8 @@ public:
 #ifndef B70_XE_LPG
             std::array<std::unique_ptr<muse::FastLoader>, 4> fast_loaders;
             for (int r = 0; r < tp_; ++r) {
-                auto fl = std::make_unique<muse::FastLoader>(devs_[r].q);
+                auto fl = std::make_unique<muse::FastLoader>(devs_[r].q, muse::parse_fast_load_env(true),
+                                                             &devs_[r].dma_completion_unknown);
                 if (fl->active()) {
                     fast_arr[size_t(r)] = fl.get();
                     fast_load_active = true;

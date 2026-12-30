@@ -52,11 +52,11 @@
   .dl-card.featured { border-width:3px; border-color:var(--spot); }
   .dl-card-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:14px; margin-bottom:14px; }
   .dl-badge { display:inline-block; padding:4px 9px; border:2px solid var(--btn-border); font:700 10px/1 var(--mono); text-transform:uppercase; letter-spacing:.06em; background:var(--btn-bg); color:var(--btn-ink); }
-  .dl-badge.blue { border-color:var(--spot); background:var(--spot); color:var(--hero-ink); }
+  .dl-badge.blue { border-color:var(--spot); background:var(--spot); color:var(--spot-ink); }
   .dl-actions { display:flex; flex-wrap:wrap; gap:10px; margin:16px 0 10px; }
   a.dl-btn { display:inline-flex; align-items:center; gap:8px; min-height:42px; padding:10px 16px; border:2px solid var(--btn-border); background:var(--btn-bg); color:var(--btn-ink); font:700 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.05em; text-decoration:none; cursor:pointer; }
-  .dl-btn:hover { background:var(--spot); border-color:var(--spot); color:var(--hero-ink); text-decoration:none; }
-  .dl-btn.primary { background:var(--spot); border-color:var(--spot); color:var(--hero-ink); }
+  .dl-btn:hover { background:var(--spot); border-color:var(--spot); color:var(--spot-ink); text-decoration:none; }
+  .dl-btn.primary { background:var(--spot); border-color:var(--spot); color:var(--spot-ink); }
   .dl-btn.primary:hover { background:var(--btn-bg); border-color:var(--btn-border); color:var(--btn-ink); }
   .dl-btn.ghost { background:transparent; color:var(--ink); border-color:var(--border-strong); }
   .dl-btn.ghost:hover { background:var(--btn-bg); color:var(--btn-ink); border-color:var(--btn-border); }
@@ -104,7 +104,7 @@
   .cfg-choice span { display:flex; justify-content:center; align-items:center; min-height:44px; background:var(--card); border:1px solid var(--border-strong); color:var(--ink); font-weight:700; }
   #cfg-cards span { font:700 17px var(--mono); }
   .cfg-choice input:hover + span { color:var(--spot-dark); border-color:var(--spot); }
-  .cfg-choice input:checked + span { color:var(--hero-ink); background:var(--spot); border-color:var(--spot); }
+  .cfg-choice input:checked + span { color:var(--spot-ink); background:var(--spot); border-color:var(--spot); }
   .cfg-choice input:focus-visible + span, .cfg-fields select:focus-visible, #configurator summary:focus-visible { outline:3px solid var(--spot); outline-offset:2px; }
   #cfg-override { margin-top:12px; }
   #cfg-override :is(input,label) { cursor:pointer; vertical-align:middle; }
@@ -127,7 +127,7 @@
   .cfg-terminal { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-border); margin-top:10px; }
   .cfg-terminal .cfg-line { border-bottom:1px solid var(--code-rule); align-items:center; padding:7px 10px 7px 14px; }
   .cfg-terminal .cfg-k { color:var(--code-ink); }
-  .cfg-terminal .copy-btn { position:static; min-height:34px; padding:5px 12px; font-size:11px; background:var(--spot); border-color:var(--spot); color:var(--hero-ink); }
+  .cfg-terminal .copy-btn { position:static; min-height:34px; padding:5px 12px; font-size:11px; background:var(--spot); border-color:var(--spot); color:var(--spot-ink); }
   .cfg-terminal .copy-btn:is(:hover,:focus-visible) { background:var(--hero-btn-bg); color:var(--hero-btn-ink); border-color:var(--hero-btn-bg); }
   .cfg-terminal pre { margin:0; padding:12px 14px; font:500 13px/1.55 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; color:var(--code-ink); background:transparent; border:0; }
   #cfg-alert { padding:12px 14px; background:var(--warn-bg); border-left:4px solid var(--warn); }
