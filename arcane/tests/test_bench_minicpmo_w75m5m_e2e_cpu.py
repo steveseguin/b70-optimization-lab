@@ -9,11 +9,13 @@ strict allow_nan=False JSON, path sanitization, and CLI --self-test on Win11 & W
 from __future__ import annotations
 
 import ast
+import http.server
 import json
 from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -28,6 +30,8 @@ for _p in (str(REPO_ROOT), str(SERVE_DIR), str(BENCH_DIR)):
 from arcane.benchmarks import bench_minicpmo_w75m5m_e2e as harness  # noqa: E402
 from arcane.benchmarks import bench_vision as bv  # noqa: E402
 from arcane.benchmarks import vision_fixtures as vf  # noqa: E402
+from arcane.serve import omni_vision_policy as ovp  # noqa: E402
+from arcane.serve import universal_server as us  # noqa: E402
 
 
 class TestBenchMiniCpmOW75M5ME2E(unittest.TestCase):
@@ -285,6 +289,274 @@ class TestEnginePipeClientCrossPlatform(unittest.TestCase):
                     cli.close()
                 if cli._stdout_thread is not None:
                     self.assertFalse(cli._stdout_thread.is_alive())
+
+
+def _start_minimal_http_json_server(responder) -> tuple[us.ThreadingHTTPServer, threading.Thread, str]:
+    """Tiny pure-stdlib HTTP server returning custom JSON responses for #795 negative fixtures."""
+    class _H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            status, body_obj, extra_hdrs = responder(req)
+            body = json.dumps(body_obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            for k, v in (extra_hdrs or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    httpd = us.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    httpd.daemon_threads = True
+    th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    th.start()
+    return httpd, th, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+class TestWaveDLFailClosedSeals(unittest.TestCase):
+    """Negative fail-closed regressions sealing #797, #795, #796, and CLI traps (Wave DL)."""
+
+    def test_cli_empty_suites_and_missing_live_args_fail_closed(self) -> None:
+        # Empty --suites "" or commas-only must NEVER silently pass with all([]) == True
+        for bad_suites in ("", "   ", ",,,", " , "):
+            with self.subTest(bad_suites=bad_suites):
+                with self.assertRaises(ValueError):
+                    harness.main(["--suites", bad_suites])
+
+        # Live Suite C must refuse to run without --model/--vision (never fall back to SHA mock)
+        with self.assertRaises(ValueError):
+            harness.main(["--suites", "C"])
+
+        # Live Suite D must refuse to run without --server-url (never fall back to offline stub)
+        with self.assertRaises(ValueError):
+            harness.main(["--suites", "D"])
+
+    def test_797_suite_a_rejects_arbitrary_runtime_error_and_requires_exact_collision(self) -> None:
+        # 1. Arbitrary RuntimeError (e.g. parse-error) must NOT pass as a #797 collision rejection!
+        class _ArbitraryErrorTransport(harness._OfflineMiniCpmOPipeTransport):
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                existing = self._cache.get(key)
+                if existing is not None and existing["cap"] != cap:
+                    return b"@@ERR generic-parse-failure\n"
+                return super()._register_pic(key, width, height, cap, transport_tag)
+
+        cli = bv.EnginePipeClient(["stub"], transport=_ArbitraryErrorTransport(), vision_framing="minicpmo5")
+        try:
+            res = harness.run_suite_a_797_protocol(cli, require_shm=False)
+        finally:
+            cli.close()
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["transports"]["pipe_I"]["forward_9_to_1"]["exact_collision_error"])
+        self.assertFalse(res["transports"]["pipe_I"]["forward_9_to_1"]["rejected"])
+        self.assertFalse(res["transports"]["pipe_I"]["reverse_1_to_9"]["exact_collision_error"])
+        self.assertFalse(res["transports"]["pipe_I"]["reverse_1_to_9"]["rejected"])
+
+        # 2. Wrong-direction max_slice_nums collision message must also fail exact match
+        self.assertFalse(
+            harness._is_exact_797_collision_error(
+                "image-id-collision: key 1 holds another max_slice_nums (cached 1 vs requested 9)",
+                cached_cap=9,
+                requested_cap=1,
+            )
+        )
+        self.assertTrue(
+            harness._is_exact_797_collision_error(
+                "image-id-collision: key 1 holds another max_slice_nums (cached 9 vs requested 1)",
+                cached_cap=9,
+                requested_cap=1,
+            )
+        )
+
+        # 3. require_shm=True fails closed when worker advertises shm_ring=0
+        class _NoShmTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 shm_ring=0 g2=1\n"
+                )
+
+        cli_no_shm = bv.EnginePipeClient(["stub"], transport=_NoShmTransport(), vision_framing="minicpmo5")
+        try:
+            res_no_shm = harness.run_suite_a_797_protocol(cli_no_shm, require_shm=True)
+        finally:
+            cli_no_shm.close()
+        self.assertFalse(res_no_shm["shm_qualified"])
+        self.assertFalse(res_no_shm["ok"])
+
+    def test_795_suite_b_negative_missing_timings_empty_content_wrong_cap_and_cache_mismatch(self) -> None:
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        good_text = " ".join(ocr_fx.expected_tokens + photo_fx.expected_tokens)
+        hints = {9: good_text, 4: good_text, 1: good_text}
+
+        # Case 1: HTTP 200 with empty text, NO timings, NO usage -> zero fabricated FPS/rows, FAIL closed!
+        def _empty_no_timings(_req):
+            return 200, {"choices": [{"message": {"content": ""}}]}, {}
+
+        httpd, th, url = _start_minimal_http_json_server(_empty_no_timings)
+        cli = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb = harness.run_suite_b_795_per_cap(cli, server_url=url, caps=(9,), stream_http=False)
+        finally:
+            cli.close()
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+
+        self.assertFalse(sb["ok"])
+        http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+        self.assertEqual(len(http_recs), 2)
+        for r in http_recs:
+            self.assertIsNone(r["vit_only_fps"])
+            self.assertIsNone(r["engine_encode_fps"])
+            self.assertIsNone(r["raw_frame_e2e_fed_fps"])
+            self.assertIsNone(r["ttft_ms"])
+            self.assertIsNone(r["rows"])
+            self.assertIsNone(r["chunks"])
+            self.assertFalse(r["gates"]["quality_ok"])
+            self.assertFalse(r["gates"]["telemetry_ok"])
+            self.assertFalse(r["gates"]["record_ok"])
+
+        # Pipe without vit_gpu_ms must emit vit_only_fps=None and finite engine_encode_fps (never mislabeled!)
+        pipe_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "pipe_I"]
+        self.assertTrue(all(r["vit_only_fps"] is None and r["engine_encode_fps"] is not None for r in pipe_recs))
+
+        # Case 2: HTTP 200 reporting wrong effective_max_slice_nums (9 when 1 requested) -> FAIL closed!
+        def _wrong_cap(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "usage": {"prompt_tokens": 600, "completion_tokens": 20},
+                "vision_meta": {"effective_max_slice_nums": 9, "rows": 578, "cached": False},
+            }, {}
+
+        httpd2, th2, url2 = _start_minimal_http_json_server(_wrong_cap)
+        cli2 = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb2 = harness.run_suite_b_795_per_cap(cli2, server_url=url2, caps=(1,), stream_http=False)
+        finally:
+            cli2.close()
+            httpd2.shutdown()
+            th2.join(timeout=3.0)
+            httpd2.server_close()
+
+        self.assertFalse(sb2["ok"])
+        for c in sb2["cohorts"]:
+            if c["transport"] == "http":
+                r = c["records"][0]
+                self.assertEqual(r["observed_effective_cap"], 9)
+                self.assertFalse(r["gates"]["cap_match_ok"])
+                self.assertFalse(r["gates"]["record_ok"])
+
+        # Case 3: Pipe unexpectedly returning cached=True on fresh probe -> scope becomes "cached", FAIL closed!
+        class _AlwaysCachedPipeTransport(harness._OfflineMiniCpmOPipeTransport):
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                raw = super()._register_pic(key, width, height, cap, transport_tag).decode("ascii")
+                if " cached " not in raw:
+                    raw = raw.replace(" chunks=", " cached chunks=")
+                return raw.encode("ascii")
+
+        def _good_http(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "usage": {"prompt_tokens": 600, "completion_tokens": 20},
+                "vision_meta": {"effective_max_slice_nums": 9, "rows": 578, "cached": False},
+            }, {}
+
+        httpd3, th3, url3 = _start_minimal_http_json_server(_good_http)
+        cli3 = bv.EnginePipeClient(["stub"], transport=_AlwaysCachedPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb3 = harness.run_suite_b_795_per_cap(cli3, server_url=url3, caps=(9,), stream_http=False)
+        finally:
+            cli3.close()
+            httpd3.shutdown()
+            th3.join(timeout=3.0)
+            httpd3.server_close()
+
+        self.assertFalse(sb3["ok"])
+        pipe_cached = [c["records"][0] for c in sb3["cohorts"] if c["transport"] == "pipe_I"]
+        self.assertTrue(all(r["scope"] == "cached" and not r["gates"]["cache_match_ok"] for r in pipe_cached))
+
+    def test_796_suite_c_live_refuses_synthetic_sha_and_fails_closed_without_native_cache(self) -> None:
+        # 1. Calling Suite C with allow_synthetic_mock=False and no client raises ValueError
+        with self.assertRaises(ValueError):
+            harness.run_suite_c_w75m5m_video_matrix(n_frames=2, width=448, height=448, client=None, allow_synthetic_mock=False)
+
+        # 2. Live client lacking native exact_slice_cache executes real engine calls and FAILS CLOSED (never SHA mock!)
+        cli = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(), vision_framing="minicpmo5")
+        try:
+            res_live = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli, allow_synthetic_mock=False
+            )
+        finally:
+            cli.close()
+        self.assertEqual(res_live["mode"], "live_engine")
+        self.assertFalse(res_live["uses_synthetic_mock"])
+        self.assertFalse(res_live["native_slice_cache_supported"])
+        self.assertFalse(res_live["ok"])
+        self.assertIn("exact_slice_cache", res_live["unsupported_reason"])
+
+        # 3. Offline policy mock explicitly marks uses_synthetic_mock=True
+        res_mock = harness.run_suite_c_w75m5m_video_matrix(n_frames=2, width=448, height=448, allow_synthetic_mock=True)
+        self.assertTrue(res_mock["uses_synthetic_mock"])
+        self.assertEqual(res_mock["mode"], "offline_policy_mock")
+
+    def test_796_suite_d_live_remote_multiframe_ws_protocol_end_to_end(self) -> None:
+        # 1. Refuses offline stub when allow_offline_stub=False
+        with self.assertRaises(ValueError):
+            harness.run_suite_d_796_realtime_ws(server_url=None, allow_offline_stub=False)
+
+        # 2. Exercise the FULL live remote WS client against real in-process universal_server.py
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-w75m5m-live-ws-0",
+            pid=9301,
+            tok=tok,
+            max_cache_pictures=16,  # holds active multi-frame session window cleanly
+        )
+
+        def _adapter_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            return us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok).as_callbacks()
+
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
+            eng, omni_video_pipeline_factory=_adapter_factory
+        )
+        try:
+            res = harness.run_suite_d_796_realtime_ws(
+                server_url=f"http://{addr}",
+                allow_offline_stub=False,
+            )
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+        self.assertEqual(res["mode"], "live_remote")
+        self.assertFalse(res["uses_synthetic_mock"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            set(res["checks"].keys()),
+            {
+                "ordered_frames_and_real_adapter_prefill",
+                "drop_stale_frame_backpressure",
+                "response_cancellation_and_recovery",
+                "session_reset_epoch_isolation",
+                "audio_interleave_and_cache_turnover",
+            },
+        )
+        for name, row in res["checks"].items():
+            with self.subTest(check=name):
+                self.assertTrue(row["ok"], row)
 
 
 if __name__ == "__main__":
