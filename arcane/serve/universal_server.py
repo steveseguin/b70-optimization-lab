@@ -87,6 +87,30 @@ def _voice_bridge() -> tuple[Any, Any]:
     return ws_stdlib, realtime_bridge
 
 
+def _vision_shm_ring_module() -> Any | None:
+    """Lazy loader for vision_shm_ring; returns None in minimal single-file bundles."""
+    try:
+        if __package__:
+            from . import vision_shm_ring
+        else:
+            import vision_shm_ring
+        return vision_shm_ring
+    except ImportError:
+        return None
+
+
+def _omni_vision_policy_module() -> Any | None:
+    """Lazy loader for omni_vision_policy; returns None in minimal single-file bundles."""
+    try:
+        if __package__:
+            from . import omni_vision_policy
+        else:
+            import omni_vision_policy
+        return omni_vision_policy
+    except ImportError:
+        return None
+
+
 def _voice_server_url(value: str) -> str:
     """Normalized http://HOST:PORT of an `arcane-voice --serve` on this computer.
 
@@ -4181,6 +4205,26 @@ def _worker_supports_max_slice_nums(engine: Any) -> bool:
     return bool(getattr(engine, "supports_max_slice_nums", False))
 
 
+def _worker_supports_shm_ring(engine: Any) -> bool:
+    """True only when worker explicitly advertises shm_ring=1 (opt-in negotiation)."""
+    caps = getattr(engine, "capabilities", None)
+    if isinstance(caps, Mapping) and "shm_ring" in caps:
+        return caps.get("shm_ring") == "1"
+    return bool(getattr(engine, "supports_shm_ring", False))
+
+
+def supports_omni_video(engine: Any) -> bool:
+    """True when a vision worker supports persistent WebSocket omni video streaming (e.g. MiniCPM-o 5.5)."""
+    if not _vision_enabled(engine):
+        return False
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("omni_video") == "1":
+        return True
+    if is_minicpmo55_vision_worker(engine):
+        return True
+    return _native_video_enabled(engine)
+
+
 def _deepseek41_slot_cap() -> tuple[int, str]:
     """The slot limit under B70_DSV41_WIDE64=0 / B70_DSV41_WIDE128=0 (exact "0"), as in b70_engine."""
     if os.environ.get("B70_DSV41_WIDE64") == "0":
@@ -5715,6 +5759,128 @@ class _RegisteredPicture(list):
         self.max_slice_nums: int = int(max_slice_nums)
 
 
+def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
+    """Detach and unlink any negotiated SHM RGB ring attached to ``engine`` (idempotent)."""
+    ring = getattr(engine, "_vision_shm_ring", None)
+    if ring is None:
+        return
+    try:
+        engine._vision_shm_ring = None
+    except AttributeError:
+        pass
+    try:
+        if send_close:
+            mod = _vision_shm_ring_module()
+            if mod is not None and not getattr(engine, "broken", False):
+                cmd = mod.format_shm_close_command(ring).encode("ascii")
+                writer = getattr(engine, "_write_all", None)
+                if callable(writer):
+                    with suppress(Exception):
+                        writer(cmd)
+    finally:
+        with suppress(Exception):
+            ring.close()
+
+
+def _ensure_worker_shm_ring(engine: Any) -> Any | None:
+    """Lazily negotiate a bounded SHM RGB ring when worker advertises ``shm_ring=1``.
+
+    Returns the attached ``VisionShmRing`` on success, or ``None`` so the caller falls
+    back cleanly to legacy pipe ``I`` without leaking shared memory.
+    """
+    if not _worker_supports_shm_ring(engine):
+        return None
+    if getattr(engine, "_vision_shm_ring_failed", False):
+        return None
+    existing = getattr(engine, "_vision_shm_ring", None)
+    if existing is not None and not getattr(existing, "is_closed", False):
+        return existing
+    mod = _vision_shm_ring_module()
+    if mod is None:
+        return None
+    neg = mod.parse_shm_ring_caps(engine)
+    if not neg.supported:
+        return None
+    ring = None
+    try:
+        ring = mod.VisionShmRing.create(
+            slot_count=neg.slot_count,
+            slot_payload_bytes=neg.slot_payload_bytes,
+        )
+        attach_cmd = mod.format_shm_attach_command(ring).encode("ascii")
+        reply = _exchange_line(engine, attach_cmd).split()
+        if not mod.parse_shm_attach_reply(reply, ring):
+            ring.close()
+            try:
+                engine._vision_shm_ring_failed = True
+            except AttributeError:
+                pass
+            return None
+        try:
+            engine._vision_shm_ring = ring
+        except AttributeError:
+            pass
+        return ring
+    except Exception:
+        if ring is not None:
+            with suppress(Exception):
+                ring.close()
+        try:
+            engine._vision_shm_ring_failed = True
+        except AttributeError:
+            pass
+        return None
+
+
+def _register_image_via_shm_ring(
+    engine: Any,
+    key: int,
+    width: int,
+    height: int,
+    pixels: bytes | bytearray | memoryview | tuple[memoryview, ...],
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> list[int] | None:
+    """Publish raw RGB24 through a negotiated SHM ring, or return None to fall back to ``I``."""
+    ring = _ensure_worker_shm_ring(engine)
+    if ring is None:
+        return None
+    mod = _vision_shm_ring_module()
+    if mod is None:
+        return None
+    expected_bytes = width * height * 3
+    if expected_bytes > ring.slot_payload_bytes:
+        return None
+    try:
+        lease = ring.publish(
+            pixels,
+            width,
+            height,
+            frame_key=key,
+            max_slice_nums=max_slice_nums,
+        )
+    except (mod.ShmRingFullError, mod.ShmRingClosedError):
+        return None
+    try:
+        wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
+        reply = _exchange_line(engine, wire_cmd).split()
+    except Exception:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise
+    if reply[:1] == [b"@@ERR"]:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
+    try:
+        ring.host_ack_after_wire_reply(lease.seq)
+    except Exception:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise
+    return _picture_ids(engine, reply, key, "picture", max_slice_nums=max_slice_nums)
+
+
 def _register_image(
     engine: Any,
     source: str | tuple[int, int, bytes],
@@ -5734,6 +5900,15 @@ def _register_image(
     digest = hashlib.sha256(key_prefix.encode())
     digest.update(pixels)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    # Opt-in bounded SHM raw-RGB ring when worker explicitly advertises shm_ring=1;
+    # seamless fallback to legacy pipe I whenever absent, unattached, full, or oversized.
+    # Stateless single-image HTTP requests never touch temporal slice caches.
+    if _worker_supports_shm_ring(engine):
+        shm_pic = _register_image_via_shm_ring(
+            engine, key, width, height, pixels, max_slice_nums=ms
+        )
+        if shm_pic is not None:
+            return shm_pic
     wire = (
         (lambda name: f"I {key} {width} {height} {name}\n")
         if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
@@ -6012,7 +6187,7 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
 _OPTIONAL_BOOLEAN_CAPABILITIES = (
     "lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout",
-    "vision_chunks", "max_slice_nums",
+    "vision_chunks", "max_slice_nums", "shm_ring",
 )
 
 
@@ -6152,6 +6327,9 @@ class EngineWorker:
     supports_json_schema = False
     supports_prefix_ckpt = False
     supports_max_slice_nums = False
+    supports_shm_ring = False
+    _vision_shm_ring: Any = None
+    _vision_shm_ring_failed: bool = False
     vision_framing: str = ""
     last_picture_chunks: tuple[int, ...] = ()
     _supports_park: bool = False
@@ -6460,6 +6638,7 @@ class EngineWorker:
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
+                self.supports_shm_ring = self.capabilities.get("shm_ring") == "1"
                 self.vision_framing = (
                     "minicpmo5"
                     if (
@@ -8161,6 +8340,7 @@ class EngineWorker:
                     self.sigkill_sent = self.proc.sigkill_sent = True
                     self.proc.wait(timeout=3)
         finally:
+            _close_worker_shm_ring(self, send_close=False)
             # A failed terminate/wait can leave the child running and a reader blocked in os.read. Joining it
             # would hold the transaction lock forever, and closing stdout would break the pipe under a live child.
             # A later close() finishes the job once the child is reaped.
@@ -13157,10 +13337,28 @@ def make_http_handler(
                     return
             llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
                                    _RealtimeTurn.generate)
+            if entry is not None:
+                entry_pool = getattr(entry, "pool", None)
+                entry_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
+                omni_video_ok = (
+                    supports_omni_video(entry_eng)
+                    if entry_eng is not None
+                    else (
+                        bool(getattr(entry.spec, "vision_path", None))
+                        and is_minicpmo55_model(
+                            getattr(entry.spec, "model_path", None),
+                            getattr(entry.spec, "vision_path", None),
+                            entry.spec.id,
+                        )
+                    )
+                )
+            else:
+                omni_video_ok = supports_omni_video(pool.primary.engine)
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
                 bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
-                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model)
+                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model,
+                                      supports_video=omni_video_ok)
 
         def _transcription_stream(self) -> None:
             """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
@@ -13357,6 +13555,8 @@ def make_http_handler(
                     },
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
+                    "omni_video_streaming": supports_omni_video(primary_eng),
+                    "vision_shm_ring": bool(getattr(primary_eng, "supports_shm_ring", False)),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
                     # The native view of the workers. Without a voice server it stays exactly that.
