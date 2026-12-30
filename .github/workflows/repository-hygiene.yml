@@ -78,6 +78,7 @@ jobs:
         run: |
           python3 -B -m unittest -v cli/test_b70_server_launch_contract.py
           python3 -B -m unittest -v cli/test_b70_ws_proxy.py
+          python3 -B -m unittest -v cli/test_b70_proxy_headers_and_omni_audio.py
           python3 -B -m unittest -v arcane/serve/test_replica_sticky_dp_routing.py
       - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
         timeout-minutes: 2

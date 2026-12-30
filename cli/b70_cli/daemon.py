@@ -893,10 +893,14 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                      + (", DELETE" if live_audio else ""))
                     self.send_header("Access-Control-Allow-Headers",
-                                     "Content-Type, Authorization, X-Arcane-Session, X-Arcane-Session-Id, X-Session-Id"
+                                     "Content-Type, Authorization, X-Arcane-Session, X-Arcane-Session-Id, "
+                                     "X-Session-Id, X-OpenAI-Session-Id"
                                      + (", X-Turn-Id, X-Audio-Language" if live_audio else ""))
                     self.send_header("Access-Control-Expose-Headers",
                                      "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                     "X-Arcane-Warning, X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, "
+                                     "X-Arcane-Vision-Cached, X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, "
+                                     "X-Arcane-Vision-Vit-Ms, "
                                      "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
                                      "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
                                      + (", Retry-After" if live_audio or self.admission_rejected else "")

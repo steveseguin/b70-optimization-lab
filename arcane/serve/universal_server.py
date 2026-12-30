@@ -12533,6 +12533,30 @@ class LiveAudioManager:
 
 _TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]], "
                     "--tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'")
+
+
+def _tts_unavailable_hint(engine: Any) -> str:
+    """Clarify native omni duplex speech towers vs standalone --tts-helper when /v1/audio/speech or /voices is called."""
+    if engine is not None and (getattr(engine, "tts", "") or getattr(engine, "token2wav", "")):
+        return (
+            "Native omni speech towers (--tts/--token2wav) are loaded for turn-coupled/duplex voice "
+            "(use /v1/realtime with --voice-server), not standalone /v1/audio/speech or /v1/audio/voices. "
+            + _TTS_HELPER_HINT
+        )
+    return _TTS_HELPER_HINT
+
+
+def _audio_transcription_unavailable_hint(engine: Any) -> str:
+    """Clarify native omni --audio tower vs standalone --audio-helper when /v1/audio/transcriptions is called."""
+    if engine is not None and getattr(engine, "audio", ""):
+        return (
+            "Native omni audio tower (--audio) is loaded for multimodal/duplex engine turns, "
+            "not standalone /v1/audio/transcriptions. "
+            + _AUDIO_HELPER_HINT
+        )
+    return _AUDIO_HELPER_HINT
+
+
 _TTS_BODY_BYTES = 512 * 1024
 _TTS_METADATA = ("sample_rate", "channels", "sample_format", "voices", "formats", "streaming",
                  "backend", "model", "device", "loaded", "load_ms", "vram_bytes")
@@ -14682,16 +14706,22 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
                 allowed = "Content-Type, Authorization"
+                req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
-                        or "x-arcane-session" in request_headers.get("Access-Control-Request-Headers", "").lower()):
+                        or "x-arcane-session" in req_acrh):
                     allowed += ", X-Arcane-Session"
+                for hdr_name in ("X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id"):
+                    if hdr_name.lower() in req_acrh:
+                        allowed = _merge_header_names(allowed, hdr_name)
                 if live_route:
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
                     allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
                 exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
+                           "X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, "
+                           "X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, "
                            "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
                            "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend, "
                            "X-Arcane-Audio-Duration-Ms, X-Arcane-Audio-Synth-Ms"
@@ -15102,7 +15132,8 @@ def make_http_handler(
                 if voice_server and not tts_helper:
                     return self._voice_proxy("/v1/audio/voices")
                 if not tts_helper:
-                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
+                    self._json(400, {"error": {"message": _tts_unavailable_hint(primary_eng),
+                                               "type": "invalid_request_error",
                                                "code": "unsupported_input"}})
                     return
                 try:
@@ -16072,7 +16103,7 @@ def make_http_handler(
                     raise ChatRequestError("Content-Length must be nonnegative")
                 if speech:
                     if not tts_helper:
-                        raise UnsupportedInput(_TTS_HELPER_HINT)
+                        raise UnsupportedInput(_tts_unavailable_hint(primary_eng))
                     if length > _TTS_BODY_BYTES:
                         self._json(413, error_body("Speech request exceeds 512 KiB"))
                         return
@@ -16090,7 +16121,7 @@ def make_http_handler(
                         self._json(413, error_body("Transcription upload exceeds 64 MiB"))
                         return
                     if not audio_helper:
-                        raise UnsupportedInput(_AUDIO_HELPER_HINT)
+                        raise UnsupportedInput(_audio_transcription_unavailable_hint(primary_eng))
                     data, fmt, response_format = _transcription_upload(
                         self.rfile.read(length), self.headers.get("Content-Type", ""))
                     try:
