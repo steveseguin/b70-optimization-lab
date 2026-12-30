@@ -1476,6 +1476,10 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime \
             arcane/tests/test_muse_copy_spec_policy_650_cpu.cpp -o "$RUNNER_TEMP/test_muse_copy_spec_policy_650_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_copy_spec_policy_650_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_muse_shared_page_pool_664_cpu.cpp -o "$RUNNER_TEMP/test_muse_shared_page_pool_664_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_shared_page_pool_664_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
