@@ -5359,6 +5359,51 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
             self.assertIn("--spec 0", payload["launch_command"])
             self.assertNotIn("--draft", payload["launch_command"])
 
+    def test_1214_longctx_fp4_spec0_recipe_omits_draft_and_spec_even_with_local_dspark(self):
+        """Issue #683: v2.6 reproducible 1M FP4 CLI recipe (--spec 0) must not attach discovered DSpark."""
+        hardware.executable(self.eng / "bin" / "b70_engine").write_bytes(
+            _DSV41_ENGINE + b"\0deepseek41 --kv fp4\0"
+        )
+        (self.eng / "serve" / "universal_server.py").write_text(
+            _DSV41_STUB_SERVER + "ap.add_argument('--ple')\n# deepseek41 --kv fp4\n",
+            encoding="utf-8",
+        )
+        tree = self._make_unsloth_1214(self.root / "longctx_spec0", nested=True, with_ple=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        self.assertEqual(entry.drafter_path, str(tree["dspark"]))
+        opts = planner.LaunchOptions(
+            cards=list(self.SIX),
+            quality="balanced",
+            kv="fp4",
+            ctx=1048576,
+            spec=0,
+        )
+        plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+        self.assertNotIn("--draft", plan.command)
+        self.assertNotIn("--spec", plan.command)
+        self.assertEqual(plan.command[plan.command.index("--kv") + 1], "fp4")
+        self.assertEqual(plan.command[plan.command.index("--ctx") + 1], "1048576")
+        self.assertEqual(plan.command[plan.command.index("--mode") + 1], "balanced")
+
+        # Also verify the CLI `b70 plan` entrypoint parses the exact documented flags identically.
+        with mock.patch.object(main, "resolve_model", return_value=entry), \
+             mock.patch.object(planner, "detect_intel_gpus", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main.main([
+                "plan", "deepseek-v4.1-flash-1214",
+                "--cards", "0,1,2,3,4,5",
+                "--quality", "balanced",
+                "--kv", "fp4",
+                "--ctx", "1048576",
+                "--spec", "0",
+            ])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("--kv fp4", out)
+        self.assertIn("--ctx 1048576", out)
+        self.assertNotIn("--draft", out)
+        self.assertNotIn("--spec", out)
+
     def test_1214_six_cards_distinguish_resident_iq2_and_streamed_q3_or_forced_offload(self):
         tree = self._make_unsloth_1214(self.root / "six")
         entry = catalog.resolve_model(str(tree["main"]))
