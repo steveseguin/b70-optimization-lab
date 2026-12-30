@@ -149,8 +149,11 @@ inline bool iq_permute_eligible(bool allow_vnni, bool iq_fast_on, bool vnni_pack
                                 bool valid_shape, bool head_split_ok, bool loader_active) noexcept {
     return allow_vnni && iq_fast_on && !vnni_packed && !kq_xmx && valid_shape && head_split_ok && loader_active;
 }
-// Lossless never rounds activations to FP16: DPAS is Balanced/Speed only.
-inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on) noexcept { return !is_lossless && iq_dpas_on; }
+// Lossless never rounds activations to FP16, and B70_MUSE_XMX=0 acts as a global projection DPAS rollback (#706):
+// DPAS is Balanced/Speed + XMX only; exact permuted FP32 fallback remains usable without reading permuted weights as raw.
+inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on, bool quality_xmx = true) noexcept {
+    return !is_lossless && iq_dpas_on && quality_xmx;
+}
 // launch_gemm cannot read permuted tiles: hook the DFlash-2 head projection whenever the head is not split.
 inline bool assistant_head_hook_needed(bool kq_xmx, bool iq_permuted, bool split,
                                        bool k23_permuted = false, bool q4k_raw_permuted = false) noexcept {
@@ -163,9 +166,9 @@ inline bool q4k_raw_permute_eligible(bool q4k_raw_fast_on, bool is_xe_lpg, bool 
                                      bool already_packed, bool has_row_alias_or_embed_skip) noexcept {
     return q4k_raw_fast_on && !is_xe_lpg && supported_shape && !already_packed && !has_row_alias_or_embed_skip;
 }
-// Lossless never uses activation-rounding DPAS on permuted q4k_raw tiles: DPAS is Balanced/Speed only.
-inline bool q4k_raw_use_dpas(bool q4k_raw_dpas_on, bool is_lossless) noexcept {
-    return q4k_raw_dpas_on && !is_lossless;
+// Lossless never uses activation-rounding DPAS on permuted q4k_raw tiles, and B70_MUSE_XMX=0 disables DPAS (#706).
+inline bool q4k_raw_use_dpas(bool q4k_raw_dpas_on, bool is_lossless, bool quality_xmx = true) noexcept {
+    return q4k_raw_dpas_on && !is_lossless && quality_xmx;
 }
 // Wave-2AL: Q3_K / Q2_K band-permuted weights (muse_glimmer_k23_fast.hpp, 0 B LUT VRAM). Pure host predicates.
 // already_packed covers vnni_packed || kq_xmx || iq_permuted; has_row_alias_or_embed_skip covers token_embd
@@ -174,9 +177,26 @@ inline bool k23_permute_eligible(bool k23_fast_on, bool is_xe_lpg, bool supporte
                                  bool already_packed, bool has_row_alias_or_embed_skip) noexcept {
     return k23_fast_on && !is_xe_lpg && supported_shape && !already_packed && !has_row_alias_or_embed_skip;
 }
-// Lossless never uses int8/FP16 activation-rounding DPAS on permuted K23 tiles: DPAS is Balanced/Speed only.
-inline bool k23_use_dpas(bool k23_dpas_on, bool is_lossless) noexcept {
-    return k23_dpas_on && !is_lossless;
+// Lossless never uses activation-rounding DPAS on permuted K23 tiles, and B70_MUSE_XMX=0 disables DPAS (#706).
+inline bool k23_use_dpas(bool k23_dpas_on, bool is_lossless, bool quality_xmx = true) noexcept {
+    return k23_dpas_on && !is_lossless && quality_xmx;
+}
+
+// Effective permuted projection dispatch path across M (#706): M==1 always runs exact FP32, and M>=2 uses
+// fast DPAS only in Balanced/Speed with both quality_.xmx and the per-format DPAS flag enabled.
+enum class PermutedProjPath : uint8_t { ExactFp32 = 0, FastDpas = 1 };
+
+inline constexpr PermutedProjPath select_iq_proj_path(QualityMode mode, bool quality_xmx, bool iq_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && iq_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
+}
+inline constexpr PermutedProjPath select_k23_proj_path(QualityMode mode, bool quality_xmx, bool k23_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && k23_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
+}
+inline constexpr PermutedProjPath select_q4k_raw_proj_path(QualityMode mode, bool quality_xmx, bool q4k_raw_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && q4k_raw_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
 }
 
 inline bool bal_m16_reapply_needed(bool packed_m16, bool old_packed_m16,
@@ -1145,7 +1165,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool iq_strip_logged_active_ = false;  // what the last banner said
     // Whether prompt chunks of min_m rows can take it in the mode of now.
     bool iq_strip_active() const noexcept {
-        return iq_strip_q8p_ && slots_fast_paths() && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
+        return iq_strip_q8p_ && slots_fast_paths() && tp_ == 1 && quality_.mode != QualityMode::Lossless && quality_.xmx &&
                ((iq_permuted_matrices_ > 0 && iq_dpas_on_) ||
                 (k23_permuted_matrices_ > (iq_strip_p32_ ? q2k_permuted_matrices_ : 0) && k23_dpas_on_));
     }
@@ -3121,20 +3141,23 @@ public:
         for (size_t r = 0; r < ranks_.size(); ++r)
             if (ranks_[r].iq_luts.base) iq_lut_bytes += muse::iqfast::MuseIquantLuts::kBytes;
 #endif
+        const char* iq_xmx_note = (!quality_.xmx && iq_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
         if (iq_permuted_matrices_)
-            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=%zu, luts_bytes=%zu%s, dpas_cfg=%s (lossless exact)\n",
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=%zu, luts_bytes=%zu%s, dpas_cfg=%s%s (lossless exact)\n",
                          iq_permuted_matrices_, iq_lut_bytes, tp_ > 1 ? " (total across ranks)" : "",
-                         iq_dpas_on_ ? "on" : "off");
+                         iq_dpas_on_ ? "on" : "off", iq_xmx_note);
         else
-            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=%s\n",
-                         iq_dpas_on_ ? "on" : "off");
-        std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s\n",
-                     k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off",
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=%s%s\n",
+                         iq_dpas_on_ ? "on" : "off", iq_xmx_note);
+        const char* k23_xmx_note = (!quality_.xmx && k23_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
+        std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s%s\n",
+                     k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off", k23_xmx_note,
                      k23_permuted_matrices_ ? " (lossless exact)" : "");
         log_iq_strip();   // the engine sets the mode after this: set_quality_mode() logs it again if `active` changes
         std::fprintf(stderr, "[Muse] IQ strip gemm: gemm_v2=%d\n", int(iq_strip_gemm_v2_));
-        std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
-                     q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
+        const char* q4k_raw_xmx_note = (!quality_.xmx && q4k_raw_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
+        std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s%s\n",
+                     q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off", q4k_raw_xmx_note,
                      q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0)" : "");
         const int eff_narrow_wk = effective_q8p_narrow_wk();
         if (eff_narrow_wk != q8p_narrow_wk_)
@@ -4931,7 +4954,7 @@ private:
             if (iq_rank >= ranks_.size())
                 throw std::logic_error("Muse: iq_permuted project on an unknown queue");
             bool ok = false;
-            if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_)) {
+            if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_, quality_.xmx)) {
                 ok = iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) ||
                      muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
             } else if (w.type == GGML_IQ4_XS && !::b70::verify_mode_on() && M > 1 && (M % 8) == 1) {
@@ -4955,7 +4978,7 @@ private:
                 if (&devs_[r].q == &queue) { known_queue = true; break; }
             if (!known_queue)
                 throw std::logic_error("Muse: k23_permuted project on an unknown queue");
-            const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless)
+            const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless, quality_.xmx)
                 ? iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) || muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
                 : muse::k23fast::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)
@@ -4968,7 +4991,7 @@ private:
                 if (&devs_[r].q == &queue) { known_queue = true; break; }
             if (!known_queue)
                 throw std::logic_error("Muse: q4k_raw_permuted project on an unknown queue");
-            const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless)
+            const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless, quality_.xmx)
                 ? muse::q4kraw::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K, false, q4k_dpas_mt16_)
                 : muse::q4kraw::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)

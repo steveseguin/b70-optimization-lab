@@ -113,7 +113,7 @@ Run with `B70_MUSE_Q8_KV_S8_Q4K` left at its new default (`1`), `new_gpu_faults=
 | Gate | Initial full run (`steps/12730`) | Post-audit-fix run (`steps/12791`, `W2AJ_TRACK_B_ALL_FIXED_PASS`) |
 |---|---|---|
 | Permutation (`--only perm` / perm suite) | `done` (part of `checks=3720 failures=0 PASS`) | **`241/241` PASS (`failures=0`)** |
-| Exact FP32 (`exact`) | `3322`-style checks incl. `11,980,800` values/type, `diffs=0`; `scalar_model=15,360`/type, `diffs=0` | **`3322/3322` PASS (`failures=0`)**: `18,036,736` values/type × `4` types (`72,146,944` total values) **`diffs=0`**, `39,424` `scalar_model` values/type **`diffs=0`** |
+| Exact FP32 (`exact`) | `3322`-style checks incl. `11,980,800` values/type, `diffs=0` vs canonicalized oracle; `scalar_model=15,360`/type, `diffs=0` | **`3322/3322` PASS (`failures=0`)**: `18,036,736` values/type × `4` types (`72,146,944` total values) **`diffs=0`** against the canonicalized signed-zero oracle (`ref + 0.0f` on non-`IQ4_XS` types in `test_muse_2aj_iquant_gpu.cpp`, not raw bitwise `-0.0f`/NaN payload equality), `39,424` `scalar_model` values/type **`diffs=0`** |
 | Signed zero canonicalization | `61` `-0.0f` in reference → `0` not `+0.0f` (all 4 types) | **`61` → `0` not `+0.0f` (all 4 types)** |
 | Non-finite scale oracle (`d = ±Inf`, `sn = 0`) | — (added by audit) | **`inf=64, bad=0` on each of all 4 types** (reference `NaN=0`; denormals in ref: `IQ3_S 325,039`, `IQ3_XXS 323,667`, `IQ2_S 567,557`, `IQ4_XS 76,440`) |
 | DPAS accuracy (`dpas`) | `relL2 ≤ 0.000345` vs FP64 (`exact` kernel `relL2 ≤ 7.07e-07`) | **`1450/1450` PASS (`failures=0`)**: `relL2 ≤ 0.000345` vs FP64, **`all_vs_exact ≤ 0.000332`**, `exact vs FP64 ≤ 7.07e-07` |
@@ -124,7 +124,7 @@ Overall initial full run: `checks=3720 failures=0 PASS` (`W2AJ_TRACK_B_FINAL_PAS
 
 ### Cold-DRAM ABBA GB/s tables (`M = 1, 8, 16, 188, 512`)
 
-Methodology from `steps/12730/output.txt`: **GB/s of weights, each counted once per launch; launch gaps included. Median of ABBA ×3.** `Gemm` is the pre-existing generic kernel baseline; `exact` is `ExactKernel` (bit-exact FP32 SIMT); `dpas` is `DpasKernel` (INT8 DPAS, `relL2 ≤ 0.000345`). Speedups are relative to `Gemm` in the same cell.
+Methodology from `steps/12730/output.txt`: **GB/s of weights, each counted once per launch; launch gaps included. Median of ABBA ×3.** `Gemm` is the pre-existing generic kernel baseline; `exact` is `ExactKernel` (FP32 SIMT, exact against the canonicalized signed-zero oracle `ref + 0.0f` in `test_muse_2aj_iquant_gpu.cpp`); `dpas` is `DpasKernel` (**FP16 operands `sycl::half` + `xmx::dpas<8,8,float>` with FP32 scaling/accumulation** — `M=1` exact FP32, `M >= 2` rounded FP16 path, `relL2 ≤ 0.000345` vs FP64; NOT INT8 DPAS). Speedups are relative to `Gemm` in the same cell. Track B matrix-operand precision is independent of Track A's `q8_0` KV storage.
 
 #### `N×K = 19968×6656` (`gate_up` shape), cold DRAM
 

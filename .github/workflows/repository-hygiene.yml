@@ -1385,6 +1385,14 @@ jobs:
             -Iarcane/include/kernels/dpas \
             arcane/tests/test_muse_2ae_policy_bypass_cpu.cpp -o "$RUNNER_TEMP/test_muse_2ae_policy_bypass_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ae_policy_bypass_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders \
+            -Iarcane/include/kernels/dpas -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention \
+            -Iarcane/include/kernels/ssm -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant \
+            -Iarcane/include/kernels/sampling \
+            arcane/tests/test_muse_2ak_iq_wiring_cpu.cpp -o "$RUNNER_TEMP/test_muse_2ak_iq_wiring_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ak_iq_wiring_cpu"
+          python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
 

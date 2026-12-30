@@ -103,12 +103,71 @@ void test_assistant_head_hook_needed_truth_table() {
     }
 }
 
+void test_xmx_rollback_truth_tables() {
+    using b70::QualityMode;
+    using b70::muse::PermutedProjPath;
+    using b70::muse::iq_permute_eligible;
+    using b70::muse::iq_use_dpas;
+    using b70::muse::k23_permute_eligible;
+    using b70::muse::k23_use_dpas;
+    using b70::muse::q4k_raw_use_dpas;
+    using b70::muse::select_iq_proj_path;
+    using b70::muse::select_k23_proj_path;
+    using b70::muse::select_q4k_raw_proj_path;
+
+    // #706: Exhaustive LL/Balanced/Speed x XMX 0/1 x IQ/K23/Q4K_raw DPAS 0/1 x M {1, 2, 8, 9}.
+    for (QualityMode mode : {QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}) {
+        const bool is_ll = (mode == QualityMode::Lossless);
+        for (bool xmx : {false, true}) {
+            for (bool dpas_on : {false, true}) {
+                const bool want_dpas = !is_ll && xmx && dpas_on;
+                check(iq_use_dpas(is_ll, dpas_on, xmx) == want_dpas,
+                      "iq_use_dpas gates on !Lossless && dpas_on && quality_xmx");
+                check(k23_use_dpas(dpas_on, is_ll, xmx) == want_dpas,
+                      "k23_use_dpas gates on !Lossless && dpas_on && quality_xmx");
+                check(q4k_raw_use_dpas(dpas_on, is_ll, xmx) == want_dpas,
+                      "q4k_raw_use_dpas gates on !Lossless && dpas_on && quality_xmx");
+                for (int M : {1, 2, 8, 9}) {
+                    const PermutedProjPath want_path =
+                        (M >= 2 && want_dpas) ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
+                    check(select_iq_proj_path(mode, xmx, dpas_on, M) == want_path,
+                          "select_iq_proj_path LL/Bal/Spd x XMX x DPAS x M");
+                    check(select_k23_proj_path(mode, xmx, dpas_on, M) == want_path,
+                          "select_k23_proj_path LL/Bal/Spd x XMX x DPAS x M");
+                    check(select_q4k_raw_proj_path(mode, xmx, dpas_on, M) == want_path,
+                          "select_q4k_raw_proj_path LL/Bal/Spd x XMX x DPAS x M");
+                }
+            }
+        }
+    }
+
+    // Explicit rollback invariant: B70_MUSE_XMX=0 suppresses DPAS everywhere while keeping exact permuted layout usable.
+    check(iq_permute_eligible(true, true, false, false, true, true, true),
+          "exact IQ permutation stays eligible independent of B70_MUSE_XMX=0");
+    check(k23_permute_eligible(true, false, true, false, false),
+          "exact K23 permutation stays eligible independent of B70_MUSE_XMX=0");
+    for (QualityMode mode : {QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}) {
+        for (int M : {1, 2, 8, 9}) {
+            check(select_iq_proj_path(mode, /*quality_xmx=*/false, /*iq_dpas_on=*/true, M) == PermutedProjPath::ExactFp32,
+                  "B70_MUSE_XMX=0 forces IQ exact FP32 fallback (never DPAS, never raw)");
+            check(select_k23_proj_path(mode, /*quality_xmx=*/false, /*k23_dpas_on=*/true, M) == PermutedProjPath::ExactFp32,
+                  "B70_MUSE_XMX=0 forces K23 exact FP32 fallback (never DPAS, never raw)");
+        }
+    }
+    // M=1 stays exact FP32 even in Balanced/Speed with XMX=1 and DPAS=1.
+    check(select_iq_proj_path(QualityMode::Balanced, true, true, 1) == PermutedProjPath::ExactFp32,
+          "M=1 stays exact FP32 for IQ in Balanced");
+    check(select_k23_proj_path(QualityMode::Speed, true, true, 1) == PermutedProjPath::ExactFp32,
+          "M=1 stays exact FP32 for K23 in Speed");
+}
+
 } // namespace
 
 int main() {
     test_iq_permute_eligible_truth_table();
     test_iq_use_dpas_truth_table();
     test_assistant_head_hook_needed_truth_table();
+    test_xmx_rollback_truth_tables();
     std::printf("test_muse_2ak_iq_wiring_cpu: checks=%d failures=%d -> %s\n",
                 checks, failures, failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
