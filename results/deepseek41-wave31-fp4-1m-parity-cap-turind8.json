@@ -1,0 +1,1443 @@
+{
+  "schema": "arcane-deepseek41-wave31-fp4-1m-parity-cap-turind8-v1",
+  "lane": "b70-668-1m-f16-vs-fp4-turind8",
+  "issue": "#668",
+  "verdict": "PASS_BIT_EXACT_1M_AND_64K_G128_KEEP_F16_DEFAULT",
+  "keep_f16_default": true,
+  "fp4_opt_in_only": true,
+  "timestamp_utc": "2026-12-30T19:12:53Z",
+  "host": "steve-TURIND8-2L2T",
+  "gpu": "6x Intel Arc Pro B70 32 GiB BMG-G31 (EP6, 0000:03/23/43/83/a3/e3:00.0)",
+  "work_checkout_head": "8d59cdc667d2b049a2fa8ebc87810666ccde3aca",
+  "fp4_1m_reference_commit": "8d59cdc667d2b049a2fa8ebc87810666ccde3aca",
+  "assets": {
+    "binary_name": "b70_engine (post-W75M5F dfe0b2a829)",
+    "binary_sha256_full": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+    "draft_name": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "draft_sha256_full": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+    "model_shard1_name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "model_shard1_size_bytes": 5782365,
+    "model_shard1_sha256_prefix_1mib": "9200f0abe68dcf16222842c00d8a2b663f523801eb27f3abf2a2cb051212788d",
+    "engram_name": "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "engram_size_bytes": 202758032592,
+    "engram_sha256_prefix_1mib": "f6f573a53d29344808e226f89ed14dcca3fc1f7bd34f3b74fe4255ab63c0fd9b"
+  },
+  "config": {
+    "cards": "0,1,2,3,4,5",
+    "mode": "balanced",
+    "prof_env": "B70_PROF=0",
+    "vram_log_env": "B70_DSV41_VRAM_LOG=1",
+    "host_cache": "B70_HOST_CACHE=0",
+    "hash_format": "sha256_csv_ascii",
+    "chat_framing": "DeepSeek-V4.1 official non-thinking (<bos><user>...<assistant></think>)"
+  },
+  "paired_1m_f16_vs_fp4": {
+    "prompt_id": "needle_1m",
+    "actual_prompt_tokens": 1000000,
+    "prompt_ids_sha256": "06b6a254d9a5527bd891776234d1afddb3a7d5d778dfbdfcfa236774219e2e6f",
+    "expected_answer": "POLARIS-8841-Z5",
+    "bit_exact": true,
+    "first_diff_idx": null,
+    "generated_ids_sha256": "5c9e36d53bf90999e1c8938ea9b9f647d2f5b802d3047448da5beb8f4f89cf4b",
+    "f16_pass": true,
+    "fp4_pass": true,
+    "f16_saw_eos": true,
+    "fp4_saw_eos": true,
+    "f16_loaded_gib": 164.29,
+    "fp4_loaded_gib": 160.23,
+    "fp4_vram_savings_gib": 4.06,
+    "f16_min_free_gib": 3.809,
+    "fp4_min_free_gib": 4.711,
+    "fp4_r5_free_gain_gib": 0.902,
+    "f16_prefill_ms": 433969.67,
+    "fp4_prefill_ms": 449660.13,
+    "f16_prefill_tok_s": 2304.31,
+    "fp4_prefill_tok_s": 2223.9,
+    "fp4_vs_f16_prefill_pct": -3.49,
+    "f16_decode_ms": 544.53,
+    "fp4_decode_ms": 484.42,
+    "f16_decode_tok_s": 14.69,
+    "fp4_decode_tok_s": 16.51,
+    "fp4_vs_f16_decode_pct": 12.39,
+    "f16_detail": {
+      "prompt_id": "needle_1m",
+      "requested_ctx": 1048576,
+      "kv": "f16",
+      "spec": 0,
+      "status": "ok",
+      "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "vram_ready": {
+        "loaded_vram_gib": 164.29,
+        "vram_events": [
+          {
+            "phase": "ready",
+            "per_rank_free_gib": {
+              "r0": 4.401,
+              "r1": 4.988,
+              "r2": 4.807,
+              "r3": 4.026,
+              "r4": 4.227,
+              "r5": 3.809
+            },
+            "per_rank_usm_gib": {
+              "r0": 27.321,
+              "r1": 26.78,
+              "r2": 26.961,
+              "r3": 27.739,
+              "r4": 27.54,
+              "r5": 27.953
+            },
+            "min_free_gib": 3.809
+          }
+        ]
+      },
+      "fdinfo_ready": {
+        "r0": {
+          "resident_gib": 27.404,
+          "total_gib": 27.404
+        },
+        "r1": {
+          "resident_gib": 26.862,
+          "total_gib": 26.862
+        },
+        "r2": {
+          "resident_gib": 27.043,
+          "total_gib": 27.043
+        },
+        "r3": {
+          "resident_gib": 27.824,
+          "total_gib": 27.824
+        },
+        "r4": {
+          "resident_gib": 27.622,
+          "total_gib": 27.622
+        },
+        "r5": {
+          "resident_gib": 28.041,
+          "total_gib": 28.041
+        }
+      },
+      "run": {
+        "fed_line": "@@FED 1000000 87127 433969.67 restored=0 eval=1000000 restore_ms=0.00",
+        "actual_prompt_tokens": 1000000,
+        "prompt_ids_sha256": "06b6a254d9a5527bd891776234d1afddb3a7d5d778dfbdfcfa236774219e2e6f",
+        "prefill_ms": 433969.67,
+        "wall_prefill_ms": 434057.0,
+        "prefill_tok_s": 2304.31,
+        "decode_ms": 544.53,
+        "wall_gen_ms": 544.58,
+        "decode_tok_s": 14.69,
+        "saw_eos": true,
+        "generated_count": 8,
+        "generated_ids": [
+          87127,
+          2271,
+          2907,
+          15,
+          20398,
+          19,
+          22765,
+          23
+        ],
+        "generated_ids_sha256": "5c9e36d53bf90999e1c8938ea9b9f647d2f5b802d3047448da5beb8f4f89cf4b",
+        "generated_text": "POLARIS-8841-Z5",
+        "fdinfo_post_prefill": {
+          "r0": {
+            "resident_gib": 27.455,
+            "total_gib": 27.455
+          },
+          "r1": {
+            "resident_gib": 26.912,
+            "total_gib": 26.912
+          },
+          "r2": {
+            "resident_gib": 27.093,
+            "total_gib": 27.093
+          },
+          "r3": {
+            "resident_gib": 27.874,
+            "total_gib": 27.874
+          },
+          "r4": {
+            "resident_gib": 27.664,
+            "total_gib": 27.664
+          },
+          "r5": {
+            "resident_gib": 28.089,
+            "total_gib": 28.089
+          }
+        },
+        "score": {
+          "pass": true,
+          "reason": "ok",
+          "decoy_leaks": [],
+          "stripped": "POLARIS-8841-Z5"
+        },
+        "expected_answer": "POLARIS-8841-Z5"
+      },
+      "parity_vs_fp4": {
+        "bit_exact": true,
+        "first_diff_idx": null,
+        "f16_sha256": "5c9e36d53bf90999e1c8938ea9b9f647d2f5b802d3047448da5beb8f4f89cf4b",
+        "fp4_sha256": "5c9e36d53bf90999e1c8938ea9b9f647d2f5b802d3047448da5beb8f4f89cf4b",
+        "f16_ids": [
+          87127,
+          2271,
+          2907,
+          15,
+          20398,
+          19,
+          22765,
+          23
+        ],
+        "fp4_ids": [
+          87127,
+          2271,
+          2907,
+          15,
+          20398,
+          19,
+          22765,
+          23
+        ]
+      },
+      "elapsed_s": 477.37,
+      "mem_avail_before_mib": 7729.9,
+      "mem_avail_min_mib": 2633.3,
+      "close_info": {
+        "exit_code": 0,
+        "dspark_stats": null,
+        "stderr_tail": [
+          "[DeepSeek41] dense projections repacked to the XMX layout in 0.03 s",
+          "[DeepSeek41] BF16 matmul shadows: 232.50 MiB on 6 cards in 0.03 s, 0 tensors kept FP32 (values outside BF16)",
+          "[DeepSeek41] vram phase=ready r0_free=4.401 r1_free=4.988 r2_free=4.807 r3_free=4.026 r4_free=4.227 r5_free=3.809 GiB | r0_usm=27.321 r1_usm=26.780 r2_usm=26.961 r3_usm=27.739 r4_usm=27.540 r5_usm=27.953 GiB | rank5_free=3.809 min_free=3.809 GiB",
+          "[DeepSeek41] ready in 42.3 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=1048576 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=none | VRAM 164.29 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=0 ep_fp16_comb=1 ep_mxfp8_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=0 causal_cone_pf=1 row_cone_pf=0 bal_row_cone=1 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=0 ddtree=0(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 wide64=1 wide128=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1 commit_kv_dpas_fast=1 hc_entry_fast=1 team_pipe_fast=1 mla_single_p=1 router_topk_fuse=1 tok_rows_300=1 slotmap192=1 mla_single_q=1 moe_v5=1 tok_rows_512=1 iq2xxs_tok512=1 dual_sh_fuse=1 mla_q_hf=1 ll_pf_fast=0 ll_moe_pf_fast=0 ep_pf_par=1 ep_early_sh=1 ep_pinned_meta=1 ep_skip_ow=1 ep_pf_par_min=128 ep_early_sh_max=128 dist_idx20=1 dspark_tp_head=0 ddtree_dice=0 topk_fast_merge=1 topk_restricted_fast=1",
+          "[DeepSeek41] ll_mla_v4=1",
+          "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=1048576 slots=1 kv=f16 kv_layout=f16 mode=balanced wire=f32 mtp=0 | VRAM=164.29 GiB | 42.43s",
+          "[DeepSeek41] 1962 chunks, 1000008 tokens, 434.513 s forward | Engram wait 2.361 / 2.756 ms | handoffs 5909, routed hits 126178176",
+          "[DeepSeek41] causal_cone_pf skipped 37052 block passes, 18970624 block rows",
+          "[DeepSeek41]   ep embd_handoff calls 1962  0.824 s  19531.4 MiB",
+          "[DeepSeek41]   ep owner_state  calls 5909  6.811 s  234633.9 MiB",
+          "[DeepSeek41]   ep mirror       calls 1962  68.552 s  29537.3 MiB",
+          "[DeepSeek41]   ep exchange     calls 41428  109.083 s  722413.1 MiB"
+        ]
+      },
+      "orphans_after_exit": [],
+      "mem_avail_after_mib": 7798.6
+    },
+    "fp4_fdinfo_post_prefill": {
+      "r0": {
+        "resident_gib": 27.004,
+        "total_gib": 27.004
+      },
+      "r1": {
+        "resident_gib": 26.461,
+        "total_gib": 26.461
+      },
+      "r2": {
+        "resident_gib": 26.642,
+        "total_gib": 26.642
+      },
+      "r3": {
+        "resident_gib": 26.972,
+        "total_gib": 26.972
+      },
+      "r4": {
+        "resident_gib": 26.762,
+        "total_gib": 26.762
+      },
+      "r5": {
+        "resident_gib": 27.187,
+        "total_gib": 27.187
+      }
+    },
+    "fp4_generated_ids": [
+      87127,
+      2271,
+      2907,
+      15,
+      20398,
+      19,
+      22765,
+      23
+    ]
+  },
+  "capacity_crossover": {
+    "max_ctx_train_clamp": 1048576,
+    "honest_conclusion": "cfg.max_ctx_train hard-clamps requested 1.5M (1,572,864) and 2M (2,097,152) to actual_ctx=1,048,576. On 6x B70 EP6 at slots=1, BOTH f16 and fp4 natively admit the full 1M trained context even with DSpark --spec 5 (f16 min_free=1.962 GiB vs fp4 2.864 GiB). Thus fp4 does not unlock a higher single-slot trained ceiling on 6x B70; instead its real wins are -4.06 GiB / +0.902 GiB r5 savings per 1M KV tokens (critical for multi-slot KV budgets), +12.39% faster 1M decode (16.51 vs 14.69 t/s), and 3.37x faster host-cache restore (v1 receipt).",
+    "probes": [
+      {
+        "tag": "s5_512k_f16",
+        "requested_ctx": 524288,
+        "actual_ctx": 524288,
+        "clamped": false,
+        "kv": "f16",
+        "spec": 5,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=524288 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 169.41,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.457,
+                "r1": 4.043,
+                "r2": 3.914,
+                "r3": 3.446,
+                "r4": 3.647,
+                "r5": 2.587
+              },
+              "per_rank_usm_gib": {
+                "r0": 28.259,
+                "r1": 27.718,
+                "r2": 27.847,
+                "r3": 28.313,
+                "r4": 28.113,
+                "r5": 29.16
+              },
+              "min_free_gib": 2.587
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.349,
+            "total_gib": 28.349
+          },
+          "r1": {
+            "resident_gib": 27.807,
+            "total_gib": 27.807
+          },
+          "r2": {
+            "resident_gib": 27.935,
+            "total_gib": 27.935
+          },
+          "r3": {
+            "resident_gib": 28.404,
+            "total_gib": 28.404
+          },
+          "r4": {
+            "resident_gib": 28.202,
+            "total_gib": 28.202
+          },
+          "r5": {
+            "resident_gib": 29.263,
+            "total_gib": 29.263
+          }
+        },
+        "mem_avail_before_mib": 6029.8,
+        "elapsed_s": 44.78
+      },
+      {
+        "tag": "s5_512k_fp4",
+        "requested_ctx": 524288,
+        "actual_ctx": 524288,
+        "clamped": false,
+        "kv": "fp4",
+        "spec": 5,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=524288 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 167.38,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.682,
+                "r1": 4.268,
+                "r2": 4.14,
+                "r3": 3.897,
+                "r4": 4.098,
+                "r5": 3.038
+              },
+              "per_rank_usm_gib": {
+                "r0": 28.034,
+                "r1": 27.493,
+                "r2": 27.621,
+                "r3": 27.862,
+                "r4": 27.662,
+                "r5": 28.709
+              },
+              "min_free_gib": 3.038
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.124,
+            "total_gib": 28.124
+          },
+          "r1": {
+            "resident_gib": 27.581,
+            "total_gib": 27.581
+          },
+          "r2": {
+            "resident_gib": 27.71,
+            "total_gib": 27.71
+          },
+          "r3": {
+            "resident_gib": 27.953,
+            "total_gib": 27.953
+          },
+          "r4": {
+            "resident_gib": 27.751,
+            "total_gib": 27.751
+          },
+          "r5": {
+            "resident_gib": 28.812,
+            "total_gib": 28.812
+          }
+        },
+        "mem_avail_before_mib": 6024.4,
+        "elapsed_s": 45.84
+      },
+      {
+        "tag": "s5_1m_f16",
+        "requested_ctx": 1048576,
+        "actual_ctx": 1048576,
+        "clamped": false,
+        "kv": "f16",
+        "spec": 5,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 172.22,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.144,
+                "r1": 3.73,
+                "r2": 3.602,
+                "r3": 2.821,
+                "r4": 3.022,
+                "r5": 1.962
+              },
+              "per_rank_usm_gib": {
+                "r0": 28.572,
+                "r1": 28.031,
+                "r2": 28.159,
+                "r3": 28.938,
+                "r4": 28.738,
+                "r5": 29.785
+              },
+              "min_free_gib": 1.962
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.662,
+            "total_gib": 28.662
+          },
+          "r1": {
+            "resident_gib": 28.119,
+            "total_gib": 28.119
+          },
+          "r2": {
+            "resident_gib": 28.248,
+            "total_gib": 28.248
+          },
+          "r3": {
+            "resident_gib": 29.029,
+            "total_gib": 29.029
+          },
+          "r4": {
+            "resident_gib": 28.827,
+            "total_gib": 28.827
+          },
+          "r5": {
+            "resident_gib": 29.888,
+            "total_gib": 29.888
+          }
+        },
+        "mem_avail_before_mib": 6117.2,
+        "elapsed_s": 45.61
+      },
+      {
+        "tag": "s5_1m_fp4",
+        "requested_ctx": 1048576,
+        "actual_ctx": 1048576,
+        "clamped": false,
+        "kv": "fp4",
+        "spec": 5,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 168.16,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.595,
+                "r1": 4.181,
+                "r2": 4.053,
+                "r3": 3.723,
+                "r4": 3.924,
+                "r5": 2.864
+              },
+              "per_rank_usm_gib": {
+                "r0": 28.121,
+                "r1": 27.58,
+                "r2": 27.708,
+                "r3": 28.036,
+                "r4": 27.836,
+                "r5": 28.883
+              },
+              "min_free_gib": 2.864
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.211,
+            "total_gib": 28.211
+          },
+          "r1": {
+            "resident_gib": 27.668,
+            "total_gib": 27.668
+          },
+          "r2": {
+            "resident_gib": 27.797,
+            "total_gib": 27.797
+          },
+          "r3": {
+            "resident_gib": 28.126,
+            "total_gib": 28.126
+          },
+          "r4": {
+            "resident_gib": 27.925,
+            "total_gib": 27.925
+          },
+          "r5": {
+            "resident_gib": 28.985,
+            "total_gib": 28.985
+          }
+        },
+        "mem_avail_before_mib": 7393.3,
+        "elapsed_s": 44.74
+      },
+      {
+        "tag": "s0_1p5m_f16",
+        "requested_ctx": 1572864,
+        "actual_ctx": 1048576,
+        "clamped": true,
+        "kv": "f16",
+        "spec": 0,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 164.29,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 4.402,
+                "r1": 4.988,
+                "r2": 4.807,
+                "r3": 4.026,
+                "r4": 4.227,
+                "r5": 3.809
+              },
+              "per_rank_usm_gib": {
+                "r0": 27.321,
+                "r1": 26.78,
+                "r2": 26.961,
+                "r3": 27.739,
+                "r4": 27.54,
+                "r5": 27.953
+              },
+              "min_free_gib": 3.809
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 27.404,
+            "total_gib": 27.404
+          },
+          "r1": {
+            "resident_gib": 26.862,
+            "total_gib": 26.862
+          },
+          "r2": {
+            "resident_gib": 27.043,
+            "total_gib": 27.043
+          },
+          "r3": {
+            "resident_gib": 27.824,
+            "total_gib": 27.824
+          },
+          "r4": {
+            "resident_gib": 27.622,
+            "total_gib": 27.622
+          },
+          "r5": {
+            "resident_gib": 28.041,
+            "total_gib": 28.041
+          }
+        },
+        "mem_avail_before_mib": 7876.5,
+        "elapsed_s": 42.16
+      },
+      {
+        "tag": "s0_1p5m_fp4",
+        "requested_ctx": 1572864,
+        "actual_ctx": 1048576,
+        "clamped": true,
+        "kv": "fp4",
+        "spec": 0,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 160.23,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 4.853,
+                "r1": 5.439,
+                "r2": 5.258,
+                "r3": 4.928,
+                "r4": 5.13,
+                "r5": 4.711
+              },
+              "per_rank_usm_gib": {
+                "r0": 26.869,
+                "r1": 26.329,
+                "r2": 26.509,
+                "r3": 26.837,
+                "r4": 26.637,
+                "r5": 27.05
+              },
+              "min_free_gib": 4.711
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 26.953,
+            "total_gib": 26.953
+          },
+          "r1": {
+            "resident_gib": 26.411,
+            "total_gib": 26.411
+          },
+          "r2": {
+            "resident_gib": 26.591,
+            "total_gib": 26.591
+          },
+          "r3": {
+            "resident_gib": 26.921,
+            "total_gib": 26.921
+          },
+          "r4": {
+            "resident_gib": 26.72,
+            "total_gib": 26.72
+          },
+          "r5": {
+            "resident_gib": 27.138,
+            "total_gib": 27.138
+          }
+        },
+        "mem_avail_before_mib": 7923.0,
+        "elapsed_s": 42.71
+      },
+      {
+        "tag": "s0_2m_f16",
+        "requested_ctx": 2097152,
+        "actual_ctx": 1048576,
+        "clamped": true,
+        "kv": "f16",
+        "spec": 0,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 164.29,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 4.402,
+                "r1": 4.987,
+                "r2": 4.807,
+                "r3": 4.026,
+                "r4": 4.227,
+                "r5": 3.809
+              },
+              "per_rank_usm_gib": {
+                "r0": 27.321,
+                "r1": 26.78,
+                "r2": 26.961,
+                "r3": 27.739,
+                "r4": 27.54,
+                "r5": 27.953
+              },
+              "min_free_gib": 3.809
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 27.404,
+            "total_gib": 27.404
+          },
+          "r1": {
+            "resident_gib": 26.862,
+            "total_gib": 26.862
+          },
+          "r2": {
+            "resident_gib": 27.043,
+            "total_gib": 27.043
+          },
+          "r3": {
+            "resident_gib": 27.824,
+            "total_gib": 27.824
+          },
+          "r4": {
+            "resident_gib": 27.622,
+            "total_gib": 27.622
+          },
+          "r5": {
+            "resident_gib": 28.041,
+            "total_gib": 28.041
+          }
+        },
+        "mem_avail_before_mib": 7875.5,
+        "elapsed_s": 41.8
+      },
+      {
+        "tag": "s0_2m_fp4",
+        "requested_ctx": 2097152,
+        "actual_ctx": 1048576,
+        "clamped": true,
+        "kv": "fp4",
+        "spec": 0,
+        "admitted": true,
+        "error": null,
+        "ready_line": "@@READY arch=deepseek41 ctx=1048576 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+        "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "vram_ready": {
+          "loaded_vram_gib": 160.23,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 4.853,
+                "r1": 5.439,
+                "r2": 5.258,
+                "r3": 4.928,
+                "r4": 5.13,
+                "r5": 4.711
+              },
+              "per_rank_usm_gib": {
+                "r0": 26.869,
+                "r1": 26.329,
+                "r2": 26.509,
+                "r3": 26.837,
+                "r4": 26.637,
+                "r5": 27.05
+              },
+              "min_free_gib": 4.711
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 26.953,
+            "total_gib": 26.953
+          },
+          "r1": {
+            "resident_gib": 26.411,
+            "total_gib": 26.411
+          },
+          "r2": {
+            "resident_gib": 26.591,
+            "total_gib": 26.591
+          },
+          "r3": {
+            "resident_gib": 26.921,
+            "total_gib": 26.921
+          },
+          "r4": {
+            "resident_gib": 26.72,
+            "total_gib": 26.72
+          },
+          "r5": {
+            "resident_gib": 27.138,
+            "total_gib": 27.138
+          }
+        },
+        "mem_avail_before_mib": 8383.9,
+        "elapsed_s": 41.83
+      }
+    ]
+  },
+  "long_output_64k_g128": {
+    "timestamp_utc": "2026-12-30T19:03:53.719849+00:00",
+    "prompt_meta": {
+      "prompt_id": "summary_64k_g128",
+      "seed_tag": "OPS64",
+      "target_tokens": 64000,
+      "actual_prompt_tokens": 64000,
+      "prompt_text_sha256": "6c7eaba29dde236084723107977e0a3d64a856ec122a8a5085ac5226b76f4d47",
+      "prompt_ids_sha256": "3a8dac6fc3241a3825aad2c87c5ccd23c158e4b8296e02c786e39b29a792bd82",
+      "question": "Write a concise structured incident report covering ONLY the three [ACTIVE] production incidents (ignore any [FALSE_ALARM]). Include: (1) each Outage_ID, service, root cause, and downtime minutes; (2) the total active downtime minutes across the three incidents; (3) the longest single outage; (4) the SRE lead name; and (5) all three approved mitigation actions. Keep it factual and compact.",
+      "expected_answer": "87",
+      "match_mode": "contains_exact_eos",
+      "needle_label": "INC-7421,INC-7425,INC-7429,TOTAL=87,MARCUS-VANCE",
+      "decoys": [
+        "INC-0009",
+        "sandbox-canary",
+        "chaos test"
+      ],
+      "inserts": {
+        "incident_1": {
+          "text": "INCIDENT_FACT [ACTIVE]: Service=edge-router-west | Outage_ID=INC-7421 | Root_Cause=expired TLS leaf cert on ingress-03 | Downtime_Min=18",
+          "tok_len": 46,
+          "token_offset": 8947,
+          "byte_offset": 18569,
+          "target_frac": 0.14,
+          "actual_depth_frac": 0.1398
+        },
+        "decoy_1": {
+          "text": "INCIDENT_FACT [FALSE_ALARM]: Service=sandbox-canary | Outage_ID=INC-0009 | Root_Cause=scheduled chaos test | Downtime_Min=99 (IGNORE in production report)",
+          "tok_len": 51,
+          "token_offset": 20429,
+          "byte_offset": 42364,
+          "target_frac": 0.32,
+          "actual_depth_frac": 0.3192
+        },
+        "incident_2": {
+          "text": "INCIDENT_FACT [ACTIVE]: Service=billing-ledger | Outage_ID=INC-7425 | Root_Cause=WAL fsync stall on nvme1 | Downtime_Min=42",
+          "tok_len": 48,
+          "token_offset": 32614,
+          "byte_offset": 67544,
+          "target_frac": 0.51,
+          "actual_depth_frac": 0.5096
+        },
+        "incident_3": {
+          "text": "INCIDENT_FACT [ACTIVE]: Service=search-index | Outage_ID=INC-7429 | Root_Cause=OOM kill after shard rebalance | Downtime_Min=27",
+          "tok_len": 45,
+          "token_offset": 46643,
+          "byte_offset": 96556,
+          "target_frac": 0.73,
+          "actual_depth_frac": 0.7288
+        },
+        "mitigation": {
+          "text": "MITIGATION_NOTE [ACTIVE]: Primary action approved by SRE lead MARCUS-VANCE = enforce 30-day automated cert rotation, isolate WAL onto dedicated nvme2, and cap rebalance batch size to 4 shards.",
+          "tok_len": 53,
+          "token_offset": 54961,
+          "byte_offset": 113748,
+          "target_frac": 0.86,
+          "actual_depth_frac": 0.8588
+        }
+      }
+    },
+    "max_tokens": 128,
+    "parity": {
+      "bit_exact": true,
+      "first_diff_idx": null,
+      "f16_len": 128,
+      "fp4_len": 128,
+      "f16_sha256": "46d4b07bd04ee6241adfa42f8bd0b04d9d872edc9d959f3aa0476030c9adff2b",
+      "fp4_sha256": "46d4b07bd04ee6241adfa42f8bd0b04d9d872edc9d959f3aa0476030c9adff2b"
+    },
+    "arms": {
+      "f16": {
+        "kv": "f16",
+        "spec": 5,
+        "vram_ready": {
+          "loaded_vram_gib": 166.95,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.73,
+                "r1": 4.316,
+                "r2": 4.187,
+                "r3": 3.992,
+                "r4": 4.194,
+                "r5": 3.134
+              },
+              "per_rank_usm_gib": {
+                "r0": 27.986,
+                "r1": 27.445,
+                "r2": 27.573,
+                "r3": 27.766,
+                "r4": 27.567,
+                "r5": 28.613
+              },
+              "min_free_gib": 3.134
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.076,
+            "total_gib": 28.076
+          },
+          "r1": {
+            "resident_gib": 27.533,
+            "total_gib": 27.533
+          },
+          "r2": {
+            "resident_gib": 27.662,
+            "total_gib": 27.662
+          },
+          "r3": {
+            "resident_gib": 27.857,
+            "total_gib": 27.857
+          },
+          "r4": {
+            "resident_gib": 27.656,
+            "total_gib": 27.656
+          },
+          "r5": {
+            "resident_gib": 28.716,
+            "total_gib": 28.716
+          }
+        },
+        "run": {
+          "fed_line": "@@FED 64000 372 17666.87 restored=0 eval=64000 restore_ms=0.00",
+          "actual_prompt_tokens": 64000,
+          "prompt_ids_sha256": "3a8dac6fc3241a3825aad2c87c5ccd23c158e4b8296e02c786e39b29a792bd82",
+          "prefill_ms": 17666.87,
+          "wall_prefill_ms": 17672.47,
+          "prefill_tok_s": 3622.6,
+          "decode_ms": 1195.44,
+          "wall_gen_ms": 1195.5,
+          "decode_tok_s": 107.07,
+          "saw_eos": false,
+          "generated_count": 128,
+          "generated_ids": [
+            372,
+            23623,
+            22183,
+            7081,
+            13637,
+            271,
+            94,
+            6952,
+            615,
+            24836,
+            369,
+            8814,
+            369,
+            20047,
+            55253,
+            369,
+            32110,
+            533,
+            723,
+            343,
+            1930,
+            11,
+            7640,
+            12588,
+            12588,
+            22301,
+            94,
+            51231,
+            15,
+            30377,
+            19,
+            369,
+            9449,
+            60586,
+            61883,
+            369,
+            8699,
+            2031,
+            108278,
+            16319,
+            8797,
+            377,
+            125040,
+            15,
+            3600,
+            369,
+            223,
+            864,
+            7640,
+            94,
+            51231,
+            15,
+            30377,
+            23,
+            369,
+            58007,
+            41926,
+            2599,
+            369,
+            448,
+            2570,
+            41369,
+            7632,
+            60109,
+            377,
+            313,
+            88,
+            2083,
+            19,
+            369,
+            223,
+            3180,
+            7640,
+            94,
+            51231,
+            15,
+            30377,
+            27,
+            369,
+            5351,
+            57249,
+            369,
+            541,
+            7239,
+            11695,
+            1561,
+            568,
+            593,
+            322,
+            31722,
+            369,
+            223,
+            1477,
+            25830,
+            15,
+            2619,
+            9538,
+            6690,
+            93415,
+            11490,
+            223,
+            864,
+            940,
+            223,
+            3180,
+            940,
+            223,
+            1477,
+            438,
+            2619,
+            5198,
+            4786,
+            5866,
+            15,
+            2619,
+            20151,
+            416,
+            4031,
+            124660,
+            11490,
+            2619,
+            60276,
+            15,
+            30377,
+            23,
+            2136,
+            58007,
+            41926
+          ],
+          "generated_ids_sha256": "46d4b07bd04ee6241adfa42f8bd0b04d9d872edc9d959f3aa0476030c9adff2b",
+          "generated_text": "## Active Production Incidents\n\n| Outage_ID | Service | Root Cause | Downtime (min) |\n|---|---|---|---|\n| INC-7421 | edge-router-west | Expired TLS leaf cert on ingress-03 | 18 |\n| INC-7425 | billing-ledger | WAL fsync stall on nvme1 | 42 |\n| INC-7429 | search-index | OOM kill after shard rebalance | 27 |\n\n- **Total active downtime:** 18 + 42 + 27 = **87 minutes**\n- **Longest single outage:** **INC-7425 \u2014 billing-led",
+          "fdinfo_post_prefill": {
+            "r0": {
+              "resident_gib": 28.125,
+              "total_gib": 28.125
+            },
+            "r1": {
+              "resident_gib": 27.583,
+              "total_gib": 27.583
+            },
+            "r2": {
+              "resident_gib": 27.711,
+              "total_gib": 27.711
+            },
+            "r3": {
+              "resident_gib": 27.906,
+              "total_gib": 27.906
+            },
+            "r4": {
+              "resident_gib": 27.696,
+              "total_gib": 27.696
+            },
+            "r5": {
+              "resident_gib": 28.757,
+              "total_gib": 28.757
+            }
+          },
+          "rubric": {
+            "passed": 13,
+            "total": 17,
+            "score_frac": 0.7647,
+            "checks": {
+              "inc_7421": true,
+              "svc_edge_router": true,
+              "cause_tls": true,
+              "inc_7425": true,
+              "svc_billing": true,
+              "cause_wal": true,
+              "inc_7429": true,
+              "svc_search": true,
+              "cause_oom": true,
+              "total_87": true,
+              "longest_billing_42": true,
+              "sre_marcus_vance": false,
+              "mit_cert_30d": false,
+              "mit_nvme2": false,
+              "mit_4_shards": false,
+              "no_decoy_inc_0009": true,
+              "no_decoy_sandbox": true
+            }
+          }
+        },
+        "close_info": {
+          "exit_code": 0,
+          "dspark_stats": {
+            "k": 5,
+            "verify_steps": 28,
+            "drafted": 137,
+            "accepted": 99,
+            "accept_pct": 72.3,
+            "tok_per_step": 4.54,
+            "empty_drafts": 0,
+            "rejects_nonfinite": 0,
+            "raw_line": "[DeepSeek41] spec dspark(k=5): 28 verify steps, 137 drafted, 99 accepted (72.3%), 4.54 tokens/step, 0 empty drafts (0 reject) | draft 0.096 s, verify 1.098 s, inject 255 rows 0.002 s"
+          },
+          "stderr_tail": [
+            "[DeepSeek41] vram phase=ready r0_free=3.730 r1_free=4.316 r2_free=4.187 r3_free=3.992 r4_free=4.194 r5_free=3.134 GiB | r0_usm=27.986 r1_usm=27.445 r2_usm=27.573 r3_usm=27.766 r4_usm=27.567 r5_usm=28.613 GiB | rank5_free=3.134 min_free=3.134 GiB",
+            "[DeepSeek41] ready in 44.3 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=65536 kv=f16 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.95 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 ep_mxfp8_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=0 causal_cone_pf=1 row_cone_pf=0 bal_row_cone=1 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 wide64=1 wide128=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1 commit_kv_dpas_fast=1 hc_entry_fast=1 team_pipe_fast=1 mla_single_p=1 router_topk_fuse=1 tok_rows_300=1 slotmap192=1 mla_single_q=1 moe_v5=1 tok_rows_512=1 iq2xxs_tok512=1 dual_sh_fuse=1 mla_q_hf=1 ll_pf_fast=0 ll_moe_pf_fast=0 ep_pf_par=1 ep_early_sh=1 ep_pinned_meta=1 ep_skip_ow=1 ep_pf_par_min=128 ep_early_sh_max=128 dist_idx20=1 dspark_tp_head=1 ddtree_dice=1 topk_fast_merge=1 topk_restricted_fast=1",
+            "[DeepSeek41] ll_mla_v4=1",
+            "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=65536 slots=1 kv=f16 kv_layout=f16 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.95 GiB | 44.44s",
+            "[DeepSeek41] 153 chunks, 64127 tokens, 18.765 s forward | Engram wait 0.177 / 0.197 ms | handoffs 520, routed hits 8272560",
+            "[DeepSeek41] causal_cone_pf skipped 2320 block passes, 1187840 block rows",
+            "[DeepSeek41]   ep embd_handoff calls 181  0.054 s  1256.0 MiB",
+            "[DeepSeek41]   ep owner_state  calls 520  0.447 s  15267.4 MiB",
+            "[DeepSeek41]   ep mirror       calls 160  0.711 s  1596.6 MiB",
+            "[DeepSeek41]   ep exchange     calls 3884  7.396 s  47443.7 MiB",
+            "[DeepSeek41] spec dspark(k=5): 28 verify steps, 137 drafted, 99 accepted (72.3%), 4.54 tokens/step, 0 empty drafts (0 reject) | draft 0.096 s, verify 1.098 s, inject 255 rows 0.002 s",
+            "[DeepSeek41] ddtree(branch=2 min_conf=0.00 max_conf=0.70 min_alt=0.20 max_nodes=8 dpas=1): 28 trees (7 branched, 2 branch_wins) dice=1 min_gain=0.10 dice_child_wins=0"
+          ]
+        },
+        "mem_avail_before_mib": 7939.0,
+        "mem_avail_after_mib": 7685.2,
+        "orphans_after_exit": []
+      },
+      "fp4": {
+        "kv": "fp4",
+        "spec": 5,
+        "vram_ready": {
+          "loaded_vram_gib": 166.7,
+          "vram_events": [
+            {
+              "phase": "ready",
+              "per_rank_free_gib": {
+                "r0": 3.758,
+                "r1": 4.344,
+                "r2": 4.216,
+                "r3": 4.049,
+                "r4": 4.25,
+                "r5": 3.19
+              },
+              "per_rank_usm_gib": {
+                "r0": 27.958,
+                "r1": 27.417,
+                "r2": 27.545,
+                "r3": 27.71,
+                "r4": 27.51,
+                "r5": 28.557
+              },
+              "min_free_gib": 3.19
+            }
+          ]
+        },
+        "fdinfo_ready": {
+          "r0": {
+            "resident_gib": 28.048,
+            "total_gib": 28.048
+          },
+          "r1": {
+            "resident_gib": 27.505,
+            "total_gib": 27.505
+          },
+          "r2": {
+            "resident_gib": 27.634,
+            "total_gib": 27.634
+          },
+          "r3": {
+            "resident_gib": 27.801,
+            "total_gib": 27.801
+          },
+          "r4": {
+            "resident_gib": 27.599,
+            "total_gib": 27.599
+          },
+          "r5": {
+            "resident_gib": 28.659,
+            "total_gib": 28.659
+          }
+        },
+        "run": {
+          "fed_line": "@@FED 64000 372 18158.66 restored=0 eval=64000 restore_ms=0.00",
+          "actual_prompt_tokens": 64000,
+          "prompt_ids_sha256": "3a8dac6fc3241a3825aad2c87c5ccd23c158e4b8296e02c786e39b29a792bd82",
+          "prefill_ms": 18158.66,
+          "wall_prefill_ms": 18163.32,
+          "prefill_tok_s": 3524.49,
+          "decode_ms": 1167.99,
+          "wall_gen_ms": 1168.05,
+          "decode_tok_s": 109.59,
+          "saw_eos": false,
+          "generated_count": 128,
+          "generated_ids": [
+            372,
+            23623,
+            22183,
+            7081,
+            13637,
+            271,
+            94,
+            6952,
+            615,
+            24836,
+            369,
+            8814,
+            369,
+            20047,
+            55253,
+            369,
+            32110,
+            533,
+            723,
+            343,
+            1930,
+            11,
+            7640,
+            12588,
+            12588,
+            22301,
+            94,
+            51231,
+            15,
+            30377,
+            19,
+            369,
+            9449,
+            60586,
+            61883,
+            369,
+            8699,
+            2031,
+            108278,
+            16319,
+            8797,
+            377,
+            125040,
+            15,
+            3600,
+            369,
+            223,
+            864,
+            7640,
+            94,
+            51231,
+            15,
+            30377,
+            23,
+            369,
+            58007,
+            41926,
+            2599,
+            369,
+            448,
+            2570,
+            41369,
+            7632,
+            60109,
+            377,
+            313,
+            88,
+            2083,
+            19,
+            369,
+            223,
+            3180,
+            7640,
+            94,
+            51231,
+            15,
+            30377,
+            27,
+            369,
+            5351,
+            57249,
+            369,
+            541,
+            7239,
+            11695,
+            1561,
+            568,
+            593,
+            322,
+            31722,
+            369,
+            223,
+            1477,
+            25830,
+            15,
+            2619,
+            9538,
+            6690,
+            93415,
+            11490,
+            223,
+            864,
+            940,
+            223,
+            3180,
+            940,
+            223,
+            1477,
+            438,
+            2619,
+            5198,
+            4786,
+            5866,
+            15,
+            2619,
+            20151,
+            416,
+            4031,
+            124660,
+            11490,
+            2619,
+            60276,
+            15,
+            30377,
+            23,
+            2136,
+            58007,
+            41926
+          ],
+          "generated_ids_sha256": "46d4b07bd04ee6241adfa42f8bd0b04d9d872edc9d959f3aa0476030c9adff2b",
+          "generated_text": "## Active Production Incidents\n\n| Outage_ID | Service | Root Cause | Downtime (min) |\n|---|---|---|---|\n| INC-7421 | edge-router-west | Expired TLS leaf cert on ingress-03 | 18 |\n| INC-7425 | billing-ledger | WAL fsync stall on nvme1 | 42 |\n| INC-7429 | search-index | OOM kill after shard rebalance | 27 |\n\n- **Total active downtime:** 18 + 42 + 27 = **87 minutes**\n- **Longest single outage:** **INC-7425 \u2014 billing-led",
+          "fdinfo_post_prefill": {
+            "r0": {
+              "resident_gib": 28.097,
+              "total_gib": 28.097
+            },
+            "r1": {
+              "resident_gib": 27.555,
+              "total_gib": 27.555
+            },
+            "r2": {
+              "resident_gib": 27.683,
+              "total_gib": 27.683
+            },
+            "r3": {
+              "resident_gib": 27.85,
+              "total_gib": 27.85
+            },
+            "r4": {
+              "resident_gib": 27.64,
+              "total_gib": 27.64
+            },
+            "r5": {
+              "resident_gib": 28.701,
+              "total_gib": 28.701
+            }
+          },
+          "rubric": {
+            "passed": 13,
+            "total": 17,
+            "score_frac": 0.7647,
+            "checks": {
+              "inc_7421": true,
+              "svc_edge_router": true,
+              "cause_tls": true,
+              "inc_7425": true,
+              "svc_billing": true,
+              "cause_wal": true,
+              "inc_7429": true,
+              "svc_search": true,
+              "cause_oom": true,
+              "total_87": true,
+              "longest_billing_42": true,
+              "sre_marcus_vance": false,
+              "mit_cert_30d": false,
+              "mit_nvme2": false,
+              "mit_4_shards": false,
+              "no_decoy_inc_0009": true,
+              "no_decoy_sandbox": true
+            }
+          }
+        },
+        "close_info": {
+          "exit_code": 0,
+          "dspark_stats": {
+            "k": 5,
+            "verify_steps": 28,
+            "drafted": 135,
+            "accepted": 99,
+            "accept_pct": 73.3,
+            "tok_per_step": 4.54,
+            "empty_drafts": 0,
+            "rejects_nonfinite": 0,
+            "raw_line": "[DeepSeek41] spec dspark(k=5): 28 verify steps, 135 drafted, 99 accepted (73.3%), 4.54 tokens/step, 0 empty drafts (0 reject) | draft 0.098 s, verify 1.069 s, inject 255 rows 0.001 s"
+          },
+          "stderr_tail": [
+            "[DeepSeek41] ready in 44.0 s: 6 cards, max_chunk=512 prefill_chunk=512 ctx=65536 kv=fp4 row_invariant=1 parallel_load=1 ep_overlap=1 ep_pre_hf=1 ep_p2p=auto p2p_edges=30/30 packed_router=1 spec=dspark(k=5) | VRAM 166.70 GiB fused_hits=1 group_hits=1 uniform_cnt=1 fuse_k23=1 ep_direct=1 ep_par_pull=1 ep_large_direct=1 async_combine=1 gpu_route=0 draft_gpu_route=1 gpu_mbox=1 balanced_moe_dpas=1 iq1_lut=1 moe_m16=1 balanced_dense_dpas=1 balanced_dspark_dpas=1 balanced_mla_dpas=1(v5,pack=1) fast_restore_reset=1 fast_topk=1 balanced_q8p_pf=1 fast_q8p_pf=1 fast_kq_pf=1 fast_q5k_wg1=1 q5k_pf_v2=1 fast_q5k_dec=1(exact=0,dual_sh=1,dual_qkv=1,hf=1) dspark_q8p=0 dspark_fast_mk=1 ep_fp16_comb=1 ep_mxfp8_comb=1 fast_hc=1 fast_f32_gemm=1 moe_ksplit=0 moe_wgn16=1 moe_m16_all=1 moe_dec_ksplit=0 q5k_pf_v3=1 q5k_pf_v4=1 ll_strided_woa=1 dual_sh_pf=1 moe_w20w_pf=1 fuse_derope=1 topk_dpas=1 hc_fuse=1 mla_splitk=1 mla_h64=0 w21a_gu_nt2=0 ep_prepack=1 ep_early_sm=1 q5k_dual_sh_v4=1 rms_pack_fuse=1 f32_dpas=1 f32_dpas_slm=1 q5k_v5=1 ep_pf_peer_first=1 ep_vec4_comb=1 ep6_parallel_dispatch=0 ep_fused_hc_combine=1 hc_dpas_mix=1 ll_woa_1l=1 lossless_dual_shexp=1 mla_qtile=1 lossless_dual_qkv=1 lossless_q5k_mr=1 q5k_v6=1 q5k_dual_sh_v6=1 lossless_hits_mr=1 q5k_dual_qkv_v6=1 q5k_wqb_rope_v6=1 qkv_norm_rope_fuse=1 q6k_v6=1 q6k_dual_qkv_v6=1 q6k_wqb_rope_v6=1 lossless_q6k_mr=1 wide_attn_batch=1 unsloth_bal_m16=1 unsloth_bal_dec=1 lossless_q8_mr=1 cone_ramp256=0 causal_cone_pf=1 row_cone_pf=0 bal_row_cone=1 unsloth_bal_dec_v2=1 q8p_pf_fast=1 q8p_mla_pack=1 q6k_wo_hf=1 ll_mla_hg=1 ll_pf_slice=1 ll_q8_pf=1 ll_hits_mr_pf=1 ll_hits_mr_pf_hyb=1 dspark_fast_dense=1 ddtree=1(auto=1,max_conf=0.70,min_alt=0.20) bf16_dense_xmx=1 tier2_slice_par=1 q8p_int8_xmx=1 moe_int8_xmx=1 moe_iq2s_int8_xmx=1 q6k5k_int8_xmx=1 mla_fast=1 hc_fast=1 f32_fast=1 head_fast=1 moe_v2=1 woa_fuse=1 dense_v2=1 moe_v3=1 moe_v4=1 woab_v2=1 route_topk_fast=1 mla_wide_h64=1 engram_raw_mxfp8=1 topk_wide32=1 rope_cs_reuse=1 wide64=1 wide128=1 topk_dpas_batch=1 qa_norm_i8_fuse=1 topk_merge_wide=1 ep_place_auto=1 ep_preexport_i8=1 q6k5k_unit_stage=1 commit_wide_fast=1 hc_qkv_i8_fuse=1 mirror_wide_fast=1 q8p_wk_v2=0 mla_fuse_ring=1 commit_kv_dpas_fast=1 hc_entry_fast=1 team_pipe_fast=1 mla_single_p=1 router_topk_fuse=1 tok_rows_300=1 slotmap192=1 mla_single_q=1 moe_v5=1 tok_rows_512=1 iq2xxs_tok512=1 dual_sh_fuse=1 mla_q_hf=1 ll_pf_fast=0 ll_moe_pf_fast=0 ep_pf_par=1 ep_early_sh=1 ep_pinned_meta=1 ep_skip_ow=1 ep_pf_par_min=128 ep_early_sh_max=128 dist_idx20=1 dspark_tp_head=1 ddtree_dice=1 topk_fast_merge=1 topk_restricted_fast=1",
+            "[DeepSeek41] ll_mla_v4=1",
+            "[DeepSeek41] kv=fp4 compressed_kv=890 B/token (E2M1, exact-890 slabs; raw windows FP16; LOSSY)",
+            "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0],4 [0000:a3:00.0],5 [0000:e3:00.0] (TP=6) | ctx=65536 slots=1 kv=fp4 kv_layout=fp4 mode=balanced wire=f32 mtp=0 spec=dspark(k=5) | VRAM=166.70 GiB | 44.14s",
+            "[DeepSeek41] 153 chunks, 64127 tokens, 19.228 s forward | Engram wait 0.158 / 0.176 ms | handoffs 520, routed hits 8272080",
+            "[DeepSeek41] causal_cone_pf skipped 2320 block passes, 1187840 block rows",
+            "[DeepSeek41]   ep embd_handoff calls 181  0.054 s  1255.9 MiB",
+            "[DeepSeek41]   ep owner_state  calls 520  0.446 s  15266.7 MiB",
+            "[DeepSeek41]   ep mirror       calls 311  0.721 s  1483.5 MiB",
+            "[DeepSeek41]   ep exchange     calls 3884  7.403 s  47438.8 MiB",
+            "[DeepSeek41] spec dspark(k=5): 28 verify steps, 135 drafted, 99 accepted (73.3%), 4.54 tokens/step, 0 empty drafts (0 reject) | draft 0.098 s, verify 1.069 s, inject 255 rows 0.001 s",
+            "[DeepSeek41] ddtree(branch=2 min_conf=0.00 max_conf=0.70 min_alt=0.20 max_nodes=8 dpas=1): 28 trees (5 branched, 1 branch_wins) dice=1 min_gain=0.10 dice_child_wins=0"
+          ]
+        },
+        "mem_avail_before_mib": 7685.7,
+        "mem_avail_after_mib": 8346.6,
+        "orphans_after_exit": []
+      }
+    },
+    "fp4_vs_f16_prefill_pct": -2.71,
+    "fp4_vs_f16_decode_pct": 2.35
+  },
+  "hygiene": {
+    "ram_guardrail_prelaunch_min_mib": 3500.0,
+    "ctrl_1m_f16_mem_before_mib": 7729.9,
+    "ctrl_1m_f16_mem_min_mib": 2633.3,
+    "ctrl_1m_f16_mem_after_mib": 7798.6,
+    "journalctl_cursor_before": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_fault_count_before": 14,
+    "journalctl_fault_count_after": 14,
+    "journalctl_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "restricted (Operation not permitted); journalctl -k --after-cursor used with broad case-insensitive fault regex",
+    "orphans_after_exit": 0,
+    "local_repo_clean": true,
+    "forbidden_host_path_leaks": 0
+  }
+}
