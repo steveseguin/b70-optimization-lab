@@ -30,7 +30,6 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -145,6 +144,7 @@ inline bool parse_strict_u64(const std::string& s, uint64_t& out) noexcept {
 
 // Conservative BMG L2 hard ceiling: 18 MiB (prevents L2 thrash across BMG-G21 and BMG-G31).
 inline constexpr uint64_t kTpPrefetchHardMaxL2BudgetBytes = 18ull << 20;
+inline constexpr uint64_t kTpPrefetchHardMaxL2BudgetMiB = kTpPrefetchHardMaxL2BudgetBytes >> 20;
 inline constexpr uint64_t kTpPrefetchDefaultL2BudgetBytes = 12ull << 20;
 inline constexpr uint64_t kTpPrefetchDefaultMaxWaitNs = 200'000ull; // 200 us
 inline constexpr uint64_t kTpPrefetchHardMaxWaitNs = 5'000'000ull;  // 5 ms hard wait ceiling
@@ -171,7 +171,8 @@ enum class TpPrefetchPacerStatus : uint8_t {
     ForeignPacerHandle = 8,
     StaleEpoch = 9,
     InvalidTicket = 10,
-    Overflow = 11
+    Overflow = 11,
+    TicketExpired = 12
 };
 
 inline constexpr const char* tp_prefetch_status_name(TpPrefetchPacerStatus s) noexcept {
@@ -188,6 +189,7 @@ inline constexpr const char* tp_prefetch_status_name(TpPrefetchPacerStatus s) no
         case TpPrefetchPacerStatus::StaleEpoch: return "StaleEpoch";
         case TpPrefetchPacerStatus::InvalidTicket: return "InvalidTicket";
         case TpPrefetchPacerStatus::Overflow: return "Overflow";
+        case TpPrefetchPacerStatus::TicketExpired: return "TicketExpired";
     }
     return "Unknown";
 }
@@ -218,8 +220,9 @@ inline TpPrefetchEnvConfig parse_tp_exchange_prefetch_env(const char* raw_on,
     const std::string mib_s = tp_prefetch_detail::trim_ascii_lower(raw_max_mib);
     if (!mib_s.empty()) {
         uint64_t mib = 0;
+        constexpr uint64_t kMaxShiftableMib = std::numeric_limits<uint64_t>::max() >> 20;
         if (!tp_prefetch_detail::parse_strict_u64(mib_s, mib) ||
-            mib < 1u || (mib << 20) > kTpPrefetchHardMaxL2BudgetBytes) {
+            mib < 1u || mib > kMaxShiftableMib || mib > kTpPrefetchHardMaxL2BudgetMiB) {
             cfg.enabled = false;
             cfg.invalid_env = true;
             return cfg;
@@ -240,13 +243,6 @@ inline TpPrefetchEnvConfig parse_tp_exchange_prefetch_env(const char* raw_on,
     }
 
     return cfg;
-}
-
-inline TpPrefetchEnvConfig parse_tp_exchange_prefetch_env() {
-    return parse_tp_exchange_prefetch_env(
-        std::getenv("B70_TP_EXCHANGE_PREFETCH_PACER"),
-        std::getenv("B70_TP_PREFETCH_MAX_MIB"),
-        std::getenv("B70_TP_PREFETCH_MAX_WAIT_US"));
 }
 
 struct TpPrefetchPacerConfig {
@@ -274,9 +270,12 @@ struct PrefetchSliceRequest {
     uint64_t requested_bytes = 0;
     uint64_t now_ns = 0;
     bool allow_partial_clamp = false;
+    uint64_t expected_window_seq = 0;
+    uint64_t expected_epoch = 0;
 
     bool valid() const noexcept {
-        return format != PrefetchLayerFormat::Unknown && rows >= 1u && cols >= 1u && requested_bytes >= 1u;
+        return format != PrefetchLayerFormat::Unknown && rows >= 1u && cols >= 1u &&
+               requested_bytes >= 1u && expected_window_seq != 0u && expected_epoch != 0u;
     }
 };
 
@@ -323,6 +322,8 @@ struct TpPrefetchPacerMetrics {
     uint64_t total_int4_correction_bytes = 0;
     uint64_t foreign_handle_rejections = 0;
     uint64_t stale_epoch_rejections = 0;
+    uint64_t stale_timestamp_rejections = 0;
+    uint64_t expired_ticket_rejections = 0;
     uint64_t window_bytes_used = 0;
     uint64_t active_window_seq = 0;
     uint64_t epoch = 0;
@@ -411,11 +412,13 @@ public:
     }
 
     // Open a bounded TP exchange idle window (`window_duration_ns` > 0, <= max_wait_ns).
-    // Zero heap allocations!
+    // Returns both the active window_seq and pacer epoch atomically. Zero heap allocations!
     TpPrefetchPacerStatus begin_exchange_window(uint64_t now_ns,
                                                 uint64_t window_duration_ns,
-                                                uint64_t& out_window_seq) noexcept {
+                                                uint64_t& out_window_seq,
+                                                uint64_t& out_epoch) noexcept {
         out_window_seq = 0;
+        out_epoch = 0;
         if (window_duration_ns == 0u) return TpPrefetchPacerStatus::InvalidRequest;
 
         std::lock_guard<std::mutex> lk(mu_);
@@ -451,11 +454,20 @@ public:
         window_pacing_due_ns_ = now_ns;
         ++metrics_.windows_opened;
         out_window_seq = active_window_seq_;
+        out_epoch = epoch_;
         return TpPrefetchPacerStatus::Ok;
     }
 
-    // Hot-path zero-allocation pacing decision: validates shape/budget/ceiling/overflow and
-    // issues a PrefetchWindowTicket with exact 64-bit overflow-safe due_time_ns!
+    TpPrefetchPacerStatus begin_exchange_window(uint64_t now_ns,
+                                                uint64_t window_duration_ns,
+                                                uint64_t& out_window_seq) noexcept {
+        uint64_t ignored_epoch = 0;
+        return begin_exchange_window(now_ns, window_duration_ns, out_window_seq, ignored_epoch);
+    }
+
+    // Hot-path zero-allocation pacing decision: validates window/epoch binding, monotonic
+    // timestamp bounds, shape/budget/ceiling/overflow and issues a PrefetchWindowTicket
+    // with exact 64-bit overflow-safe due_time_ns!
     TpPrefetchPacerStatus plan_and_pace(const PrefetchSliceRequest& req,
                                         PrefetchWindowTicket& out_ticket) noexcept {
         out_ticket = {};
@@ -464,6 +476,23 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_) return TpPrefetchPacerStatus::Disabled;
         if (active_window_seq_ == 0u) return TpPrefetchPacerStatus::NoActiveWindow;
+
+        // Strict window_seq & epoch binding: reject stale/out-of-order requests from prior windows/epochs
+        // fail-closed without mutating the active window's budget or pacing cursor!
+        if (req.expected_epoch != epoch_ || req.expected_window_seq != active_window_seq_) {
+            ++metrics_.stale_epoch_rejections;
+            return TpPrefetchPacerStatus::StaleEpoch;
+        }
+        // Reject timestamps predating the active window open instead of clamping now_ns forward.
+        if (req.now_ns < window_start_ns_) {
+            ++metrics_.stale_timestamp_rejections;
+            return TpPrefetchPacerStatus::StaleEpoch;
+        }
+        // Reject requests arriving at or after the active window deadline immediately.
+        if (req.now_ns >= window_deadline_ns_) {
+            ++metrics_.wait_ceiling_rejections;
+            return TpPrefetchPacerStatus::WaitCeilingExceeded;
+        }
 
         if (window_bytes_used_ >= window_budget_bytes_) {
             ++metrics_.budget_rejections;
@@ -574,8 +603,10 @@ public:
     }
 
     // Validate a PrefetchWindowTicket against this pacer instance, active epoch,
-    // active window_seq, and monotonic ticket_seq range (anti-forgery & ABA guard!).
-    TpPrefetchPacerStatus validate_ticket(const PrefetchWindowTicket& ticket) const noexcept {
+    // active window_seq, monotonic ticket_seq range, and monotonic now_ns deadline
+    // (anti-forgery, ABA, and strict fail-closed expiry before close_exchange_window!).
+    TpPrefetchPacerStatus validate_ticket(const PrefetchWindowTicket& ticket,
+                                          uint64_t now_ns) const noexcept {
         if (!ticket.valid()) return TpPrefetchPacerStatus::InvalidTicket;
         std::lock_guard<std::mutex> lk(mu_);
         if (ticket.pacer_instance_id != instance_id_) {
@@ -587,10 +618,22 @@ public:
             return TpPrefetchPacerStatus::StaleEpoch;
         }
         if (active_window_seq_ == 0u || ticket.window_seq != active_window_seq_) {
+            ++metrics_.stale_epoch_rejections;
             return TpPrefetchPacerStatus::StaleEpoch;
         }
         if (ticket.ticket_seq < window_first_ticket_seq_ || ticket.ticket_seq > next_ticket_seq_) {
             return TpPrefetchPacerStatus::InvalidTicket;
+        }
+        if (ticket.due_time_ns <= window_start_ns_ || ticket.due_time_ns > window_deadline_ns_) {
+            return TpPrefetchPacerStatus::InvalidTicket;
+        }
+        if (now_ns < window_start_ns_) {
+            ++metrics_.stale_timestamp_rejections;
+            return TpPrefetchPacerStatus::StaleEpoch;
+        }
+        if (now_ns >= ticket.due_time_ns || now_ns >= window_deadline_ns_) {
+            ++metrics_.expired_ticket_rejections;
+            return TpPrefetchPacerStatus::TicketExpired;
         }
         return TpPrefetchPacerStatus::Ok;
     }

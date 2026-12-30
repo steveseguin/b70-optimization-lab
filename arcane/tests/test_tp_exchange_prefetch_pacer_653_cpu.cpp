@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -51,7 +52,7 @@ void test_default_off_env_and_invalid_configs() {
         auto c2 = b70::parse_tp_exchange_prefetch_env(" 1 ", " 16 ", " 150 ");
         CHECK(c2.enabled && !c2.invalid_env && c2.l2_budget_bytes == (16ull << 20) && c2.max_wait_ns == 150'000ull);
     }
-    // Invalid env values fail closed (including > 18 MiB BMG L2 cap and > 5000 us wait ceiling!).
+    // Invalid env values fail closed (including > 18 MiB BMG L2 cap, pre-shift u64 wrap, and > 5000 us wait ceiling!).
     {
         auto b1 = b70::parse_tp_exchange_prefetch_env("sometimes", nullptr, nullptr);
         CHECK(!b1.enabled && b1.invalid_env);
@@ -63,6 +64,25 @@ void test_default_off_env_and_invalid_configs() {
         CHECK(!b4.enabled && b4.invalid_env);
         auto b5 = b70::parse_tp_exchange_prefetch_env("1", "12", "10000"); // > 5000 us ceiling!
         CHECK(!b5.enabled && b5.invalid_env);
+
+        // Pre-shift uint64 overflow guard BEFORE `mib << 20`:
+        // (1ULL << 44) wraps to 0 MiB and (1ULL << 44) + 1 wraps to 1 MiB if shifted unchecked!
+        const std::string wrap_zero = std::to_string(uint64_t{1} << 44);
+        const std::string wrap_one = std::to_string((uint64_t{1} << 44) + 1u);
+        const std::string wrap_eighteen = std::to_string((uint64_t{1} << 44) + 18u);
+        const std::string u64_max_s = std::to_string(std::numeric_limits<uint64_t>::max());
+        auto o1 = b70::parse_tp_exchange_prefetch_env("1", wrap_zero.c_str(), "100");
+        CHECK(!o1.enabled && o1.invalid_env);
+        auto o2 = b70::parse_tp_exchange_prefetch_env("1", wrap_one.c_str(), "100");
+        CHECK(!o2.enabled && o2.invalid_env);
+        auto o3 = b70::parse_tp_exchange_prefetch_env("1", wrap_eighteen.c_str(), "100");
+        CHECK(!o3.enabled && o3.invalid_env);
+        auto o4 = b70::parse_tp_exchange_prefetch_env("1", u64_max_s.c_str(), "100");
+        CHECK(!o4.enabled && o4.invalid_env);
+        auto ok18 = b70::parse_tp_exchange_prefetch_env("1", "18", "100");
+        CHECK(ok18.enabled && !ok18.invalid_env && ok18.l2_budget_bytes == (18ull << 20));
+        auto bad19 = b70::parse_tp_exchange_prefetch_env("1", "19", "100");
+        CHECK(!bad19.enabled && bad19.invalid_env);
     }
 
     // Fail-closed rejection of non-positive rates / zero budgets / oversize caps on configure().
@@ -125,47 +145,52 @@ void test_overflow_safe_pacing_ceilings_and_budget() {
           b70::TpPrefetchPacerStatus::Overflow);
 
     // Open a 30 us B70 TP2 exchange window (effective budget = min(12 MiB, 500GB/s*30us=15MB) = 12 MiB).
-    CHECK(pacer.begin_exchange_window(1'000'000ull, 30'000ull, wseq) == b70::TpPrefetchPacerStatus::Ok);
-    CHECK(wseq == 1u);
+    uint64_t ep = 0;
+    CHECK(pacer.begin_exchange_window(1'000'000ull, 30'000ull, wseq, ep) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(wseq == 1u && ep == pacer.epoch());
 
-    // Invalid shapes (rows=0, cols=0, bytes=0, format=Unknown) fail closed!
+    // Invalid shapes (rows=0, cols=0, bytes=0, format=Unknown, unbound window/epoch) fail closed!
     b70::PrefetchWindowTicket tk{};
-    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Unknown, 16, 16, 1024, 1'000'000ull, false}, tk) ==
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Unknown, 16, 16, 1024, 1'000'000ull, false, wseq, ep}, tk) ==
           b70::TpPrefetchPacerStatus::InvalidRequest);
-    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 0, 16, 1024, 1'000'000ull, false}, tk) ==
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 0, 16, 1024, 1'000'000ull, false, wseq, ep}, tk) ==
           b70::TpPrefetchPacerStatus::InvalidRequest);
-    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 0, 1024, 1'000'000ull, false}, tk) ==
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 0, 1024, 1'000'000ull, false, wseq, ep}, tk) ==
           b70::TpPrefetchPacerStatus::InvalidRequest);
-    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 16, 0, 1'000'000ull, false}, tk) ==
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 16, 0, 1'000'000ull, false, wseq, ep}, tk) ==
+          b70::TpPrefetchPacerStatus::InvalidRequest);
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 16, 1024, 1'000'000ull, false, 0, ep}, tk) ==
+          b70::TpPrefetchPacerStatus::InvalidRequest);
+    CHECK(pacer.plan_and_pace({0, b70::PrefetchLayerFormat::Q4K, 16, 16, 1024, 1'000'000ull, false, wseq, 0}, tk) ==
           b70::TpPrefetchPacerStatus::InvalidRequest);
 
-    // Pace Muse TP2 QKV shard (~8.62 MiB = 9,043,968 B <= 9 MiB max_slice_bytes): succeeds!
-    const uint64_t qkv_bytes = 9'043'968ull;
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, qkv_bytes, 1'000'000ull, false}, tk) ==
+    // Pace Muse TP2 QKV shard (2304 x 6656 Q4_K = 8,626,176 B = 8.22656 MiB <= 9 MiB max_slice_bytes): succeeds!
+    const uint64_t qkv_bytes = 8'626'176ull;
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, qkv_bytes, 1'000'000ull, false, wseq, ep}, tk) ==
           b70::TpPrefetchPacerStatus::Ok);
-    CHECK(tk.valid() && tk.granted_bytes == qkv_bytes && tk.pace_wait_ns == 18'088ull);
-    CHECK(tk.due_time_ns == 1'018'088ull);
-    CHECK(pacer.validate_ticket(tk) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk.valid() && tk.granted_bytes == qkv_bytes && tk.pace_wait_ns == 17'253ull);
+    CHECK(tk.due_time_ns == 1'017'253ull);
+    CHECK(pacer.validate_ticket(tk, 1'000'000ull) == b70::TpPrefetchPacerStatus::Ok);
 
-    // Second 6 MiB slice exceeds remaining 12 MiB - 8.62 MiB budget -> strict reject, then partial clamp!
+    // Second 6 MiB slice exceeds remaining 12 MiB - 8.23 MiB budget -> strict reject, then partial clamp!
     b70::PrefetchWindowTicket tk2{};
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 6ull << 20, 1'000'000ull, false}, tk2) ==
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 6ull << 20, 1'000'000ull, false, wseq, ep}, tk2) ==
           b70::TpPrefetchPacerStatus::BudgetExhausted);
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 6ull << 20, 1'000'000ull, true}, tk2) ==
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 6ull << 20, 1'000'000ull, true, wseq, ep}, tk2) ==
           b70::TpPrefetchPacerStatus::Ok);
     CHECK(tk2.granted_bytes == (12ull << 20) - qkv_bytes);
     CHECK(tk2.due_time_ns > tk.due_time_ns && tk2.due_time_ns <= 1'030'000ull);
 
     // Budget now exhausted (12 MiB / 12 MiB used) -> next request fails closed!
     b70::PrefetchWindowTicket tk3{};
-    CHECK(pacer.plan_and_pace({2, b70::PrefetchLayerFormat::Q4K, 64, 64, 4096, 1'000'000ull, true}, tk3) ==
+    CHECK(pacer.plan_and_pace({2, b70::PrefetchLayerFormat::Q4K, 64, 64, 4096, 1'000'000ull, true, wseq, ep}, tk3) ==
           b70::TpPrefetchPacerStatus::BudgetExhausted);
 
     // Near-UINT64_MAX timestamp check: due_time overflow caught cleanly without wraparound!
-    CHECK(pacer.begin_exchange_window(std::numeric_limits<uint64_t>::max() - 20'000ull, 20'000ull, wseq) ==
+    CHECK(pacer.begin_exchange_window(std::numeric_limits<uint64_t>::max() - 20'000ull, 20'000ull, wseq, ep) ==
           b70::TpPrefetchPacerStatus::Ok);
     CHECK(pacer.plan_and_pace({2, b70::PrefetchLayerFormat::Q4K, 64, 64, 1ull << 20,
-                               std::numeric_limits<uint64_t>::max() - 500ull, false}, tk3) ==
+                               std::numeric_limits<uint64_t>::max() - 500ull, false, wseq, ep}, tk3) ==
           b70::TpPrefetchPacerStatus::Overflow);
 
     CHECK(pacer.shutdown() == b70::TpPrefetchPacerStatus::Ok);
@@ -215,20 +240,21 @@ void test_strict_layer_format_guard_and_foreign_rejection() {
 
     // Open window & issue ticket on pacer_a.
     uint64_t wseq = 0;
-    CHECK(pacer_a.begin_exchange_window(10'000ull, 50'000ull, wseq) == b70::TpPrefetchPacerStatus::Ok);
+    uint64_t ep = 0;
+    CHECK(pacer_a.begin_exchange_window(10'000ull, 50'000ull, wseq, ep) == b70::TpPrefetchPacerStatus::Ok);
     b70::PrefetchWindowTicket tk_a{};
-    CHECK(pacer_a.plan_and_pace({3, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 1ull << 20, 10'000ull, false}, tk_a) ==
+    CHECK(pacer_a.plan_and_pace({3, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 1ull << 20, 10'000ull, false, wseq, ep}, tk_a) ==
           b70::TpPrefetchPacerStatus::Ok);
 
     // Foreign-pacer rejection (zero mutation to pacer_a!).
-    CHECK(pacer_b.validate_ticket(tk_a) == b70::TpPrefetchPacerStatus::ForeignPacerHandle);
+    CHECK(pacer_b.validate_ticket(tk_a, 10'000ull) == b70::TpPrefetchPacerStatus::ForeignPacerHandle);
     CHECK(pacer_b.validate_correction(corr_ok) == b70::TpPrefetchPacerStatus::ForeignPacerHandle);
     CHECK(pacer_b.metrics().foreign_handle_rejections == 2u);
-    CHECK(pacer_a.validate_ticket(tk_a) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer_a.validate_ticket(tk_a, 10'000ull) == b70::TpPrefetchPacerStatus::Ok);
 
     // Shutdown bumps epoch -> stale-epoch rejection!
     CHECK(pacer_a.shutdown() == b70::TpPrefetchPacerStatus::Ok);
-    CHECK(pacer_a.validate_ticket(tk_a) == b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(pacer_a.validate_ticket(tk_a, 10'000ull) == b70::TpPrefetchPacerStatus::StaleEpoch);
     CHECK(pacer_a.validate_correction(corr_ok) == b70::TpPrefetchPacerStatus::StaleEpoch);
     CHECK(pacer_b.shutdown() == b70::TpPrefetchPacerStatus::Ok);
 }
@@ -245,24 +271,26 @@ void test_concurrent_tsan_stress() {
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> paced_ok{0};
+    std::atomic<uint64_t> mono_clock_ns{1'000'000ull};
 
     std::vector<std::thread> workers;
     for (int t = 0; t < 6; ++t) {
         workers.emplace_back([&, t] {
             uint64_t iter = 0;
+            uint64_t local_wseq = 0;
+            uint64_t local_epoch = 0;
             while (!stop.load(std::memory_order_relaxed)) {
-                const uint64_t now = 1'000'000ull + iter * 1000ull;
-                if ((iter % 8u) == 0u) {
-                    uint64_t wseq = 0;
-                    (void)pacer.begin_exchange_window(now, 40'000ull, wseq);
+                const uint64_t now = mono_clock_ns.fetch_add(100ull, std::memory_order_relaxed);
+                if ((iter % 8u) == 0u || local_wseq == 0u) {
+                    (void)pacer.begin_exchange_window(now, 40'000ull, local_wseq, local_epoch);
                 }
                 b70::PrefetchWindowTicket tk{};
                 auto st = pacer.plan_and_pace(
                     {static_cast<uint32_t>((iter + static_cast<uint64_t>(t)) % 52u),
-                     b70::PrefetchLayerFormat::Q4K, 1024, 6656, 2ull << 20, now, true},
+                     b70::PrefetchLayerFormat::Q4K, 1024, 6656, 2ull << 20, now, true, local_wseq, local_epoch},
                     tk);
                 if (st == b70::TpPrefetchPacerStatus::Ok && tk.valid()) {
-                    (void)pacer.validate_ticket(tk);
+                    (void)pacer.validate_ticket(tk, now);
                     paced_ok.fetch_add(1, std::memory_order_relaxed);
                 }
                 b70::Int4CorrectionAllocation corr{};
@@ -303,25 +331,26 @@ void test_monotonic_seq_anti_forgery_window_close_and_rollback() {
     CHECK(pacer.configure(cfg) == b70::TpPrefetchPacerStatus::Ok);
 
     uint64_t w1 = 0;
-    CHECK(pacer.begin_exchange_window(1'000'000ull, 40'000ull, w1) == b70::TpPrefetchPacerStatus::Ok);
+    uint64_t ep = 0;
+    CHECK(pacer.begin_exchange_window(1'000'000ull, 40'000ull, w1, ep) == b70::TpPrefetchPacerStatus::Ok);
     b70::PrefetchWindowTicket tk1{};
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 1'000'000ull, false}, tk1) ==
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 1'000'000ull, false, w1, ep}, tk1) ==
           b70::TpPrefetchPacerStatus::Ok);
     CHECK(tk1.valid() && tk1.ticket_seq == 1u);
-    CHECK(pacer.validate_ticket(tk1) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.validate_ticket(tk1, 1'000'000ull) == b70::TpPrefetchPacerStatus::Ok);
 
     // Forged future ticket_seq or zero ticket_seq MUST be rejected fail-closed!
     auto tk_forged_future = tk1;
     tk_forged_future.ticket_seq = 999u;
-    CHECK(pacer.validate_ticket(tk_forged_future) == b70::TpPrefetchPacerStatus::InvalidTicket);
+    CHECK(pacer.validate_ticket(tk_forged_future, 1'000'000ull) == b70::TpPrefetchPacerStatus::InvalidTicket);
     auto tk_forged_zero = tk1;
     tk_forged_zero.ticket_seq = 0u;
-    CHECK(pacer.validate_ticket(tk_forged_zero) == b70::TpPrefetchPacerStatus::InvalidTicket);
+    CHECK(pacer.validate_ticket(tk_forged_zero, 1'000'000ull) == b70::TpPrefetchPacerStatus::InvalidTicket);
 
     // Rejected/overflowing plan_and_pace MUST NOT mutate window_bytes_used or slices_paced!
     const auto m_before = pacer.metrics();
     b70::PrefetchWindowTicket tk_rej{};
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 10ull << 20, 1'000'000ull, false}, tk_rej) ==
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 10ull << 20, 1'000'000ull, false, w1, ep}, tk_rej) ==
           b70::TpPrefetchPacerStatus::BudgetExhausted);
     CHECK(!tk_rej.valid());
     const auto m_after = pacer.metrics();
@@ -331,21 +360,21 @@ void test_monotonic_seq_anti_forgery_window_close_and_rollback() {
 
     // close_exchange_window() immediately invalidates tk1 before next window even opens!
     CHECK(pacer.close_exchange_window() == b70::TpPrefetchPacerStatus::Ok);
-    CHECK(pacer.validate_ticket(tk1) == b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(pacer.validate_ticket(tk1, 1'000'000ull) == b70::TpPrefetchPacerStatus::StaleEpoch);
 
     // Open window 2 in SAME pacer_epoch: forging window_seq=w2 onto old ticket_seq=1 MUST fail!
     uint64_t w2 = 0;
-    CHECK(pacer.begin_exchange_window(2'000'000ull, 40'000ull, w2) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.begin_exchange_window(2'000'000ull, 40'000ull, w2, ep) == b70::TpPrefetchPacerStatus::Ok);
     CHECK(w2 == w1 + 1u);
     auto tk_spoof_win = tk1;
     tk_spoof_win.window_seq = w2;
-    CHECK(pacer.validate_ticket(tk_spoof_win) == b70::TpPrefetchPacerStatus::InvalidTicket);
+    CHECK(pacer.validate_ticket(tk_spoof_win, 2'000'000ull) == b70::TpPrefetchPacerStatus::InvalidTicket);
 
     b70::PrefetchWindowTicket tk2{};
-    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 2'000'000ull, false}, tk2) ==
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Int4Packed, 1024, 1024, 2ull << 20, 2'000'000ull, false, w2, ep}, tk2) ==
           b70::TpPrefetchPacerStatus::Ok);
     CHECK(tk2.ticket_seq > tk1.ticket_seq);
-    CHECK(pacer.validate_ticket(tk2) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.validate_ticket(tk2, 2'000'000ull) == b70::TpPrefetchPacerStatus::Ok);
 
     // Monotonic correction_seq anti-forgery & epoch-boundary rejection!
     b70::Int4CorrectionAllocation c1{};
@@ -366,6 +395,125 @@ void test_monotonic_seq_anti_forgery_window_close_and_rollback() {
     CHECK(pacer.shutdown() == b70::TpPrefetchPacerStatus::Ok);
 }
 
+void test_window_seq_epoch_binding_and_stale_timestamp_rejection() {
+    b70::TpExchangePrefetchPacer pacer;
+    b70::TpPrefetchPacerConfig cfg{};
+    cfg.enabled = true;
+    cfg.rate_bytes_per_sec = 500'000'000'000ull; // 500 GB/s
+    cfg.l2_budget_bytes = 12ull << 20;
+    cfg.max_slice_bytes = 12ull << 20;
+    cfg.max_wait_ns = 100'000ull;
+    CHECK(pacer.configure(cfg) == b70::TpPrefetchPacerStatus::Ok);
+
+    // Open window A at t = 1000, close A, open window B at t = 2000.
+    uint64_t w_a = 0, ep_a = 0;
+    CHECK(pacer.begin_exchange_window(1'000ull, 30'000ull, w_a, ep_a) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.close_exchange_window() == b70::TpPrefetchPacerStatus::Ok);
+
+    uint64_t w_b = 0, ep_b = 0;
+    CHECK(pacer.begin_exchange_window(2'000ull, 30'000ull, w_b, ep_b) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(w_b == w_a + 1u && ep_b == ep_a);
+
+    const auto before_b = pacer.metrics();
+    CHECK(before_b.window_bytes_used == 0u && before_b.slices_paced == 0u);
+
+    b70::PrefetchWindowTicket tk{};
+    // 1. Stale request tagged for window A with t = 1000 -> MUST fail closed!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 4ull << 20, 1'000ull, false, w_a, ep_a}, tk) ==
+          b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(!tk.valid());
+    // 2. Stale request tagged for window A even with window B's timestamp t = 2000 -> MUST fail closed!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 4ull << 20, 2'000ull, false, w_a, ep_a}, tk) ==
+          b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(!tk.valid());
+    // 3. Stale request with wrong epoch -> MUST fail closed!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 4ull << 20, 2'000ull, false, w_b, ep_b + 1u}, tk) ==
+          b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(!tk.valid());
+    // 4. Request tagged for window B BUT with stale timestamp now_ns = 1000 < window_open_ns (2000) ->
+    //    MUST fail closed instead of clamping now_ns up to 2000 and stealing window B's budget!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 4ull << 20, 1'000ull, false, w_b, ep_b}, tk) ==
+          b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(!tk.valid());
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 4ull << 20, 1'999ull, false, w_b, ep_b}, tk) ==
+          b70::TpPrefetchPacerStatus::StaleEpoch);
+    CHECK(!tk.valid());
+    // 5. Request at or past window B's deadline (2000 + 30000 = 32000) -> MUST fail closed!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 1ull << 20, 32'000ull, false, w_b, ep_b}, tk) ==
+          b70::TpPrefetchPacerStatus::WaitCeilingExceeded);
+    CHECK(!tk.valid());
+
+    // Assert window B budget remains 100% untouched!
+    const auto after_rej = pacer.metrics();
+    CHECK(after_rej.window_bytes_used == 0u);
+    CHECK(after_rej.slices_paced == 0u);
+    CHECK(after_rej.total_bytes_paced == 0u);
+    CHECK(after_rej.stale_epoch_rejections == 3u);
+    CHECK(after_rej.stale_timestamp_rejections == 2u);
+
+    // Valid request for window B can still consume the FULL 12 MiB window B budget!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 2304, 6656, 12ull << 20, 2'000ull, false, w_b, ep_b}, tk) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk.valid() && tk.granted_bytes == (12ull << 20) && tk.window_seq == w_b);
+    CHECK(pacer.metrics().window_bytes_used == (12ull << 20));
+    CHECK(pacer.shutdown() == b70::TpPrefetchPacerStatus::Ok);
+}
+
+void test_validate_ticket_monotonic_deadline_expiry() {
+    b70::TpExchangePrefetchPacer pacer;
+    b70::TpPrefetchPacerConfig cfg{};
+    cfg.enabled = true;
+    cfg.rate_bytes_per_sec = 500'000'000'000ull; // 500 GB/s
+    cfg.l2_budget_bytes = 12ull << 20;
+    cfg.max_slice_bytes = 12ull << 20;
+    cfg.max_wait_ns = 100'000ull;
+    CHECK(pacer.configure(cfg) == b70::TpPrefetchPacerStatus::Ok);
+
+    // Open window [1'000'000, 1'030'000) and DO NOT close it yet.
+    uint64_t wseq = 0, ep = 0;
+    CHECK(pacer.begin_exchange_window(1'000'000ull, 30'000ull, wseq, ep) == b70::TpPrefetchPacerStatus::Ok);
+
+    b70::PrefetchWindowTicket tk{};
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 2ull << 20, 1'000'000ull, false, wseq, ep}, tk) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk.valid() && tk.due_time_ns == 1'004'195ull && tk.due_time_ns < 1'030'000ull);
+
+    // Valid strictly inside [window_start_ns, due_time_ns):
+    CHECK(pacer.validate_ticket(tk, 1'000'000ull) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.validate_ticket(tk, tk.due_time_ns - 1u) == b70::TpPrefetchPacerStatus::Ok);
+
+    // Pre-window timestamp fails closed:
+    CHECK(pacer.validate_ticket(tk, 999'999ull) == b70::TpPrefetchPacerStatus::StaleEpoch);
+
+    // At/after due_time_ns AND at/after window_deadline_ns MUST fail closed EVEN WHILE WINDOW IS STILL OPEN!
+    CHECK(pacer.validate_ticket(tk, tk.due_time_ns) == b70::TpPrefetchPacerStatus::TicketExpired);
+    CHECK(pacer.validate_ticket(tk, tk.due_time_ns + 1u) == b70::TpPrefetchPacerStatus::TicketExpired);
+    CHECK(pacer.validate_ticket(tk, 1'030'000ull) == b70::TpPrefetchPacerStatus::TicketExpired);
+    CHECK(pacer.validate_ticket(tk, 1'050'000ull) == b70::TpPrefetchPacerStatus::TicketExpired);
+    CHECK(pacer.metrics().active_window_seq == wseq); // window is still open!
+    CHECK(pacer.metrics().expired_ticket_rejections == 4u);
+
+    // Tampered due_time_ns extending past window_deadline_ns fails closed as InvalidTicket!
+    auto tk_tampered = tk;
+    tk_tampered.due_time_ns = 1'030'001ull;
+    CHECK(pacer.validate_ticket(tk_tampered, 1'000'000ull) == b70::TpPrefetchPacerStatus::InvalidTicket);
+    CHECK(pacer.validate_ticket(tk_tampered, 1'030'000ull) == b70::TpPrefetchPacerStatus::InvalidTicket);
+
+    // Exact window_deadline_ns boundary ticket (due_time_ns == window_deadline_ns):
+    uint64_t wseq2 = 0, ep2 = 0;
+    CHECK(pacer.begin_exchange_window(2'000'000ull, 10'000ull, wseq2, ep2) == b70::TpPrefetchPacerStatus::Ok);
+    b70::PrefetchWindowTicket tk_edge{};
+    // 5,000,000 B at 500 GB/s = exact 10,000 ns -> due_time_ns == window_deadline_ns == 2,010,000!
+    CHECK(pacer.plan_and_pace({1, b70::PrefetchLayerFormat::Q4K, 1024, 6656, 5'000'000ull, 2'000'000ull, false, wseq2, ep2}, tk_edge) ==
+          b70::TpPrefetchPacerStatus::Ok);
+    CHECK(tk_edge.valid() && tk_edge.due_time_ns == 2'010'000ull);
+    CHECK(pacer.validate_ticket(tk_edge, 2'009'999ull) == b70::TpPrefetchPacerStatus::Ok);
+    CHECK(pacer.validate_ticket(tk_edge, 2'010'000ull) == b70::TpPrefetchPacerStatus::TicketExpired);
+    CHECK(pacer.validate_ticket(tk_edge, 2'010'001ull) == b70::TpPrefetchPacerStatus::TicketExpired);
+
+    CHECK(pacer.shutdown() == b70::TpPrefetchPacerStatus::Ok);
+}
+
 } // namespace
 
 int main() {
@@ -374,6 +522,8 @@ int main() {
     test_strict_layer_format_guard_and_foreign_rejection();
     test_concurrent_tsan_stress();
     test_monotonic_seq_anti_forgery_window_close_and_rollback();
+    test_window_seq_epoch_binding_and_stale_timestamp_rejection();
+    test_validate_ticket_monotonic_deadline_expiry();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,8 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -484,6 +487,338 @@ void test_concurrent_mailbox_tsan() {
     }
 }
 
+// Strict structured physical GPU identity model and comparator (shared by CPU unit tests and SYCL GPU runtime).
+// Two devices are proven to be distinct physical GPUs ONLY IF:
+//   1. BOTH expose canonical non-empty PCI BDFs (`dddd:bb:dd.f`) AND their canonical BDFs differ; OR
+//   2. BOTH share the SAME non-empty platform/backend AND BOTH expose valid non-zero canonical UUIDs
+//      AND their canonical UUIDs differ.
+// Mixed-kind comparisons (`bdf:` vs `uuid:`, `bdf:` vs `name=`, `uuid:` vs `name=`), cross-backend UUID
+// comparisons (e.g., Level Zero vs OpenCL on the same physical card), all-zero UUIDs, and `name=`-only
+// identities are strictly rejected as UNQUALIFIED (distinct = false -> single-device fallback).
+struct DevicePhysicalIdentity {
+    enum class Kind { Unknown, PciBdf, DeviceUuid };
+    Kind kind = Kind::Unknown;
+    std::string value;
+    std::string platform_backend;
+};
+
+std::string_view trim_ascii(std::string_view s) noexcept {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1u);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1u);
+    return s;
+}
+
+std::string canonicalize_backend(std::string_view raw) {
+    const std::string_view trimmed = trim_ascii(raw);
+    std::string out;
+    out.reserve(trimmed.size());
+    for (char c : trimmed) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+bool parse_hex_field(std::string_view s, size_t min_len, size_t max_len, uint32_t& out) noexcept {
+    if (s.size() < min_len || s.size() > max_len) return false;
+    uint32_t acc = 0u;
+    for (char c : s) {
+        uint32_t d = 0u;
+        if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + (c - 'A'));
+        else return false;
+        acc = (acc << 4u) | d;
+    }
+    out = acc;
+    return true;
+}
+
+std::string canonicalize_pci_bdf(std::string_view raw) {
+    const std::string_view s = trim_ascii(raw);
+    if (s.empty()) return {};
+
+    // Accept canonical "DDDD:BB:DD.F" or short "BB:DD.F" (implicit domain 0000).
+    const size_t dot = s.find('.');
+    if (dot == std::string_view::npos || s.find('.', dot + 1u) != std::string_view::npos) return {};
+    const std::string_view func_str = s.substr(dot + 1u);
+    const std::string_view prefix = s.substr(0u, dot);
+
+    const size_t c1 = prefix.find(':');
+    if (c1 == std::string_view::npos) return {};
+    const size_t c2 = prefix.find(':', c1 + 1u);
+    if (c2 != std::string_view::npos && prefix.find(':', c2 + 1u) != std::string_view::npos) return {};
+
+    uint32_t domain = 0u;
+    uint32_t bus = 0u;
+    uint32_t dev = 0u;
+    uint32_t func = 0u;
+    if (c2 != std::string_view::npos) {
+        if (!parse_hex_field(prefix.substr(0u, c1), 1u, 4u, domain)) return {};
+        if (!parse_hex_field(prefix.substr(c1 + 1u, c2 - c1 - 1u), 1u, 2u, bus)) return {};
+        if (!parse_hex_field(prefix.substr(c2 + 1u), 1u, 2u, dev)) return {};
+    } else {
+        if (!parse_hex_field(prefix.substr(0u, c1), 1u, 2u, bus)) return {};
+        if (!parse_hex_field(prefix.substr(c1 + 1u), 1u, 2u, dev)) return {};
+    }
+    if (!parse_hex_field(func_str, 1u, 1u, func)) return {};
+    if (dev > 0x1Fu || func > 0x7u) return {};
+
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%1x", domain, bus, dev, func);
+    return std::string(buf);
+}
+
+std::string canonicalize_device_uuid(std::string_view raw) {
+    const std::string_view s = trim_ascii(raw);
+    if (s.size() != 32u && s.size() != 36u) return {};
+    const bool hyphenated = (s.size() == 36u);
+    std::string out;
+    out.reserve(32u);
+    bool any_nonzero = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (hyphenated && (i == 8u || i == 13u || i == 18u || i == 23u)) {
+            if (c != '-') return {};
+            continue;
+        }
+        char lc = c;
+        if (c >= 'A' && c <= 'F') lc = static_cast<char>(c - 'A' + 'a');
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return {};
+        if (lc != '0') any_nonzero = true;
+        out.push_back(lc);
+    }
+    if (out.size() != 32u || !any_nonzero) return {};
+    return out;
+}
+
+DevicePhysicalIdentity make_pci_bdf_identity(std::string_view raw_bdf, std::string_view backend = "") {
+    DevicePhysicalIdentity id{};
+    id.platform_backend = canonicalize_backend(backend);
+    std::string canon = canonicalize_pci_bdf(raw_bdf);
+    if (!canon.empty()) {
+        id.kind = DevicePhysicalIdentity::Kind::PciBdf;
+        id.value = std::move(canon);
+    }
+    return id;
+}
+
+DevicePhysicalIdentity make_uuid_identity(std::string_view raw_uuid, std::string_view backend) {
+    DevicePhysicalIdentity id{};
+    id.platform_backend = canonicalize_backend(backend);
+    std::string canon = canonicalize_device_uuid(raw_uuid);
+    if (!canon.empty()) {
+        id.kind = DevicePhysicalIdentity::Kind::DeviceUuid;
+        id.value = std::move(canon);
+    }
+    return id;
+}
+
+DevicePhysicalIdentity make_uuid_identity_bytes(const std::array<unsigned char, 16>& uuid,
+                                                std::string_view backend) {
+    char hex[33]{};
+    for (size_t i = 0; i < 16u; ++i) {
+        std::snprintf(hex + 2u * i, 3u, "%02x", static_cast<unsigned>(uuid[i]));
+    }
+    return make_uuid_identity(std::string_view(hex, 32u), backend);
+}
+
+bool starts_with_ci(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+DevicePhysicalIdentity parse_physical_identity(std::string_view tagged, std::string_view backend = "") {
+    const std::string_view s = trim_ascii(tagged);
+    if (starts_with_ci(s, "bdf:") || starts_with_ci(s, "bdf=")) {
+        return make_pci_bdf_identity(s.substr(4u), backend);
+    }
+    if (starts_with_ci(s, "uuid:") || starts_with_ci(s, "uuid=")) {
+        return make_uuid_identity(s.substr(5u), backend);
+    }
+    // `name=...` or any other non-physical identifier is strictly unqualified (`Kind::Unknown`).
+    DevicePhysicalIdentity id{};
+    id.platform_backend = canonicalize_backend(backend);
+    return id;
+}
+
+std::string format_physical_identity(const DevicePhysicalIdentity& id) {
+    std::string out;
+    if (id.kind == DevicePhysicalIdentity::Kind::PciBdf) {
+        out = "bdf:" + id.value;
+    } else if (id.kind == DevicePhysicalIdentity::Kind::DeviceUuid) {
+        out = "uuid:" + id.value;
+    } else {
+        out = "unknown";
+    }
+    if (!id.platform_backend.empty()) {
+        out += " [backend=" + id.platform_backend + "]";
+    }
+    return out;
+}
+
+bool are_proven_distinct_physical_gpus(const DevicePhysicalIdentity& a,
+                                       const DevicePhysicalIdentity& b) {
+    if (a.kind == DevicePhysicalIdentity::Kind::PciBdf &&
+        b.kind == DevicePhysicalIdentity::Kind::PciBdf) {
+        const std::string ca = canonicalize_pci_bdf(a.value);
+        const std::string cb = canonicalize_pci_bdf(b.value);
+        return !ca.empty() && !cb.empty() && ca != cb;
+    }
+    if (a.kind == DevicePhysicalIdentity::Kind::DeviceUuid &&
+        b.kind == DevicePhysicalIdentity::Kind::DeviceUuid) {
+        const std::string ba = canonicalize_backend(a.platform_backend);
+        const std::string bb = canonicalize_backend(b.platform_backend);
+        if (ba.empty() || ba != bb) return false;
+        const std::string ua = canonicalize_device_uuid(a.value);
+        const std::string ub = canonicalize_device_uuid(b.value);
+        return !ua.empty() && !ub.empty() && ua != ub;
+    }
+    return false;
+}
+
+bool select_distinct_gpu_pair(const std::vector<DevicePhysicalIdentity>& ids,
+                              size_t& out_a,
+                              size_t& out_b,
+                              bool require_same_backend = true) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const std::string bi = canonicalize_backend(ids[i].platform_backend);
+        for (size_t j = i + 1u; j < ids.size(); ++j) {
+            if (require_same_backend) {
+                const std::string bj = canonicalize_backend(ids[j].platform_backend);
+                if (bi.empty() || bi != bj) continue;
+            }
+            if (are_proven_distinct_physical_gpus(ids[i], ids[j])) {
+                out_a = i;
+                out_b = j;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void test_device_physical_identity_comparator() {
+    // 1. Distinct canonical BDFs -> distinct=true (case & short/full canonicalization)
+    const auto bdf_a = make_pci_bdf_identity("0000:03:00.0", "level_zero");
+    const auto bdf_b = make_pci_bdf_identity("0000:04:00.0", "level_zero");
+    const auto bdf_a_upper = make_pci_bdf_identity("0000:0A:00.0", "level_zero");
+    const auto bdf_b_lower = make_pci_bdf_identity("0000:0b:00.0", "level_zero");
+    const auto bdf_a_short = make_pci_bdf_identity("03:00.0", "opencl");
+    check(bdf_a.kind == DevicePhysicalIdentity::Kind::PciBdf && bdf_a.value == "0000:03:00.0",
+          "canonicalize full PCI BDF");
+    check(bdf_a_short.kind == DevicePhysicalIdentity::Kind::PciBdf && bdf_a_short.value == "0000:03:00.0",
+          "canonicalize short PCI BDF");
+    check(are_proven_distinct_physical_gpus(bdf_a, bdf_b), "distinct canonical BDFs -> distinct=true");
+    check(are_proven_distinct_physical_gpus(bdf_a_upper, bdf_b_lower),
+          "distinct canonical BDFs (mixed hex case) -> distinct=true");
+    check(are_proven_distinct_physical_gpus(parse_physical_identity("bdf:0000:03:00.0", "level_zero"),
+                                            parse_physical_identity("bdf:0000:81:00.0", "level_zero")),
+          "parsed distinct bdf: identities -> distinct=true");
+
+    // 2. Identical canonical BDFs -> distinct=false (including case/short-form/cross-backend aliases)
+    check(!are_proven_distinct_physical_gpus(bdf_a, bdf_a), "identical canonical BDFs -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(bdf_a_upper, make_pci_bdf_identity("0000:0a:00.0", "level_zero")),
+          "identical canonical BDFs (uppercase vs lowercase) -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(bdf_a, bdf_a_short),
+          "identical canonical BDFs (full vs short / cross-backend same card) -> distinct=false");
+
+    // 3. Same backend + distinct non-zero UUIDs -> distinct=true
+    const auto uuid_lz_1 = make_uuid_identity("01020304-0506-0708-090a-0b0c0d0e0f10", "level_zero");
+    const auto uuid_lz_2 = make_uuid_identity("0102030405060708090a0b0c0d0e0f11", "LEVEL_ZERO");
+    check(uuid_lz_1.kind == DevicePhysicalIdentity::Kind::DeviceUuid &&
+              uuid_lz_1.value == "0102030405060708090a0b0c0d0e0f10",
+          "canonicalize hyphenated UUID");
+    check(are_proven_distinct_physical_gpus(uuid_lz_1, uuid_lz_2),
+          "same backend + distinct non-zero UUIDs -> distinct=true");
+    const std::array<unsigned char, 16> raw_bytes_1 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const std::array<unsigned char, 16> raw_bytes_2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17};
+    check(are_proven_distinct_physical_gpus(make_uuid_identity_bytes(raw_bytes_1, "level_zero"),
+                                            make_uuid_identity_bytes(raw_bytes_2, "level_zero")),
+          "same backend + distinct byte-array UUIDs -> distinct=true");
+
+    // 4. Same backend + identical UUIDs -> distinct=false
+    const auto uuid_lz_1_compact = make_uuid_identity("0102030405060708090A0B0C0D0E0F10", "level_zero");
+    check(!are_proven_distinct_physical_gpus(uuid_lz_1, uuid_lz_1_compact),
+          "same backend + identical UUIDs (hyphenated vs compact/case) -> distinct=false");
+
+    // 5. All-zero UUID -> distinct=false (via builder, bytes, parser, and raw struct)
+    const auto uuid_zero_built = make_uuid_identity("00000000-0000-0000-0000-000000000000", "level_zero");
+    const std::array<unsigned char, 16> zero_bytes{};
+    const auto uuid_zero_bytes = make_uuid_identity_bytes(zero_bytes, "level_zero");
+    const DevicePhysicalIdentity uuid_zero_raw{
+        DevicePhysicalIdentity::Kind::DeviceUuid, "00000000000000000000000000000000", "level_zero"};
+    check(uuid_zero_built.kind == DevicePhysicalIdentity::Kind::Unknown &&
+              uuid_zero_bytes.kind == DevicePhysicalIdentity::Kind::Unknown,
+          "all-zero UUID builder produces Unknown");
+    check(!are_proven_distinct_physical_gpus(uuid_zero_built, uuid_lz_1),
+          "all-zero UUID (builder) vs valid UUID -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(uuid_zero_raw, uuid_lz_1),
+          "all-zero UUID (raw struct) vs valid UUID -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(uuid_zero_raw, uuid_zero_raw),
+          "all-zero UUID vs all-zero UUID -> distinct=false");
+
+    // 6. Different backends + different UUIDs -> distinct=false (cannot prove distinct physical card across backends!)
+    const auto uuid_ocl_2 = make_uuid_identity("abcdef0123456789abcdef0123456789", "opencl");
+    const auto uuid_no_backend_1 = make_uuid_identity("11111111111111111111111111111111", "");
+    const auto uuid_no_backend_2 = make_uuid_identity("22222222222222222222222222222222", "");
+    check(!are_proven_distinct_physical_gpus(uuid_lz_1, uuid_ocl_2),
+          "different backends (level_zero vs opencl) + different UUIDs -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(uuid_no_backend_1, uuid_no_backend_2),
+          "empty backend + different UUIDs -> distinct=false");
+
+    // 7. Mixed bdf: vs uuid: -> distinct=false (both orders, even on the same backend!)
+    check(!are_proven_distinct_physical_gpus(bdf_a, uuid_lz_1),
+          "mixed bdf: vs uuid: (same backend) -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(uuid_lz_1, bdf_a),
+          "mixed uuid: vs bdf: (same backend) -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(parse_physical_identity("bdf:0000:03:00.0", "level_zero"),
+                                             parse_physical_identity("uuid:0102030405060708090a0b0c0d0e0f10", "level_zero")),
+          "parsed mixed bdf: vs uuid: -> distinct=false");
+
+    // 8. name= vs name=, bdf: vs name=, uuid: vs name=, and malformed identities -> distinct=false
+    const auto name_a = parse_physical_identity("name=Intel Arc Pro B70 #0", "level_zero");
+    const auto name_b = parse_physical_identity("name=Intel Arc Pro B70 #1", "level_zero");
+    check(name_a.kind == DevicePhysicalIdentity::Kind::Unknown &&
+              name_b.kind == DevicePhysicalIdentity::Kind::Unknown,
+          "name=-only identity strictly classified as Unknown");
+    check(!are_proven_distinct_physical_gpus(name_a, name_b), "name= vs name= -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(bdf_a, name_b), "bdf: vs name= -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(name_a, bdf_b), "name= vs bdf: -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(uuid_lz_1, name_b), "uuid: vs name= -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(make_pci_bdf_identity("0000:01:20.0", "level_zero"), bdf_b),
+          "malformed PCI BDF (dev > 0x1f) -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(make_pci_bdf_identity("0000:01:00.8", "level_zero"), bdf_b),
+          "malformed PCI BDF (func > 7) -> distinct=false");
+    check(!are_proven_distinct_physical_gpus(make_uuid_identity("not-a-uuid", "level_zero"), uuid_lz_1),
+          "malformed UUID -> distinct=false");
+
+    // 9. Pair selection never pairs cross-backend duplicates or unqualified identities, and skips to valid pair.
+    size_t idx0 = 99u, idx1 = 99u;
+    check(!select_distinct_gpu_pair({uuid_lz_1, uuid_ocl_2}, idx0, idx1, true),
+          "pair selector rejects cross-backend UUID pair");
+    check(!select_distinct_gpu_pair({bdf_a, bdf_a_short}, idx0, idx1, false),
+          "pair selector rejects same-BDF cross-backend duplicate");
+    check(!select_distinct_gpu_pair({name_a, name_b, bdf_a, uuid_lz_1}, idx0, idx1, true),
+          "pair selector rejects mixed name=/bdf:/uuid: with no comparable distinct pair");
+    check(select_distinct_gpu_pair({name_a, bdf_a, bdf_b}, idx0, idx1, true) && idx0 == 1u && idx1 == 2u,
+          "pair selector skips unqualified entry and selects comparable distinct BDF pair");
+
+    // 10. Formatting preserves structured kind + backend without leaking name= tokens.
+    check(format_physical_identity(bdf_a) == "bdf:0000:03:00.0 [backend=level_zero]",
+          "format_physical_identity emits canonical bdf");
+    check(format_physical_identity(uuid_lz_1) ==
+              "uuid:0102030405060708090a0b0c0d0e0f10 [backend=level_zero]",
+          "format_physical_identity emits canonical uuid");
+    check(format_physical_identity(name_a) == "unknown [backend=level_zero]",
+          "format_physical_identity emits unknown for name=-only identity");
+}
+
 #ifdef B70_TP589_SYCL_GPU
 // Real SYCL GPU kernels for all 6 ABBA arms (compiles with icpx -fsycl for TurinD8 B70 ABBA).
 // Uses true multi-rank peer visibility when >= 2 physical GPUs exist:
@@ -559,7 +894,11 @@ struct Tp589PeerPublishKernel {
 // Remote peer consumer kernel executed concurrently on a distinct physical GPU (no host-wide wait between
 // publisher and consumer!). Uses host-USM cross-GPU staging (sycl::malloc_host — distinct from
 // tp_allreduce.hpp L1338-1402 rank-local device mailbox + peer allocation) and performs bounded-timeout
-// system-scope acquire (18M spin watchdog matching tp_allreduce.hpp).
+// system-scope acquire.
+// Watchdog caveat: kMaxSpins = 18,000,000 matches tp_allreduce.hpp's TpP2pGpuBarrier::poll_limit spin count
+// constant, but 18,000,000 host-USM cross-GPU polls do NOT equate to an identical wall-time watchdog duration
+// as rank-local device peer-mailbox polls in tp_allreduce.hpp (PCIe/host-USM poll latency per iteration
+// differs from device-memory/P2P mailbox poll latency).
 struct Tp589PeerConsumeKernel {
     const uint16_t* peer_bf16;
     const float* peer_f32;
@@ -600,23 +939,48 @@ struct Tp589PeerConsumeKernel {
     }
 };
 
-std::string device_physical_id(const sycl::device& d) {
+std::string sycl_platform_backend_key(const sycl::device& d) {
+    std::string key;
+    switch (d.get_backend()) {
+        case sycl::backend::opencl:
+            key = "opencl";
+            break;
+        case sycl::backend::ext_oneapi_level_zero:
+            key = "level_zero";
+            break;
+        default:
+            key = "backend_" + std::to_string(static_cast<int>(d.get_backend()));
+            break;
+    }
+    try {
+        key += "|";
+        key += d.get_platform().get_info<sycl::info::platform::name>();
+    } catch (...) {}
+    return canonicalize_backend(key);
+}
+
+DevicePhysicalIdentity extract_device_physical_identity(const sycl::device& d) {
+    const std::string backend = sycl_platform_backend_key(d);
     if (d.has(sycl::aspect::ext_intel_pci_address)) {
         try {
-            return "bdf=" + d.get_info<sycl::ext::intel::info::device::pci_address>();
+            auto id = make_pci_bdf_identity(
+                d.get_info<sycl::ext::intel::info::device::pci_address>(), backend);
+            if (id.kind == DevicePhysicalIdentity::Kind::PciBdf) return id;
         } catch (...) {}
     }
     if (d.has(sycl::aspect::ext_intel_device_info_uuid)) {
         try {
             const auto uuid = d.get_info<sycl::ext::intel::info::device::uuid>();
-            char hex[33]{};
-            for (size_t i = 0; i < 16u; ++i) {
-                std::snprintf(hex + 2u * i, 3u, "%02x", static_cast<unsigned>(uuid[i]));
-            }
-            return std::string("uuid=") + hex;
+            std::array<unsigned char, 16> bytes{};
+            for (size_t i = 0; i < 16u; ++i) bytes[i] = static_cast<unsigned char>(uuid[i]);
+            auto id = make_uuid_identity_bytes(bytes, backend);
+            if (id.kind == DevicePhysicalIdentity::Kind::DeviceUuid) return id;
         } catch (...) {}
     }
-    return "name=" + d.get_info<sycl::info::device::name>();
+    // Never fabricate a `name=` identity for physical-distinctness proof!
+    DevicePhysicalIdentity unknown{};
+    unknown.platform_backend = backend;
+    return unknown;
 }
 
 void run_sycl_gpu_abba() {
@@ -624,21 +988,33 @@ void run_sycl_gpu_abba() {
     check(!gpus.empty(), "SYCL GPU mode requires at least 1 GPU device");
     if (gpus.empty()) return;
 
-    // Select two GPUs with STRICTLY DISTINCT physical PCI BDF / UUID (never silently pair duplicate backends!).
-    sycl::device dev0 = gpus[0];
-    const std::string id0 = device_physical_id(dev0);
-    sycl::device dev1 = gpus[0];
-    std::string id1 = id0;
+    std::vector<DevicePhysicalIdentity> gpu_ids;
+    gpu_ids.reserve(gpus.size());
+    for (const auto& d : gpus) {
+        gpu_ids.push_back(extract_device_physical_identity(d));
+    }
+
+    // Select two GPUs on the same SYCL platform that are PROVEN physically distinct via comparable identities
+    // (canonical PCI BDF != BDF, or same-backend non-zero UUID != UUID; NEVER mixed-kind or `name=` comparison!).
+    size_t idx0 = 0u;
+    size_t idx1 = 0u;
     bool multi_gpu = false;
-    for (size_t i = 1u; i < gpus.size(); ++i) {
-        const std::string idi = device_physical_id(gpus[i]);
-        if (idi != id0) {
-            dev1 = gpus[i];
-            id1 = idi;
-            multi_gpu = true;
-            break;
+    for (size_t i = 0; i < gpus.size() && !multi_gpu; ++i) {
+        for (size_t j = i + 1u; j < gpus.size(); ++j) {
+            if (gpus[i].get_platform() == gpus[j].get_platform() &&
+                are_proven_distinct_physical_gpus(gpu_ids[i], gpu_ids[j])) {
+                idx0 = i;
+                idx1 = j;
+                multi_gpu = true;
+                break;
+            }
         }
     }
+
+    sycl::device dev0 = gpus[idx0];
+    sycl::device dev1 = multi_gpu ? gpus[idx1] : gpus[idx0];
+    const std::string id0 = format_physical_identity(gpu_ids[idx0]);
+    const std::string id1 = format_physical_identity(gpu_ids[multi_gpu ? idx1 : idx0]);
 
     std::vector<sycl::device> ctx_devs = multi_gpu ? std::vector<sycl::device>{dev0, dev1}
                                                    : std::vector<sycl::device>{dev0};
@@ -650,12 +1026,16 @@ void run_sycl_gpu_abba() {
         std::printf("[GPU MULTI-RANK PEER VISIBILITY (HOST-USM CROSS-GPU STAGING)] "
                     "pub=%s (%s) | con=%s (%s)\n"
                     "  note: uses sycl::malloc_host cross-GPU staging (distinct from tp_allreduce.hpp L1338-1402 "
-                    "rank-local device mailbox + peer allocation)\n",
+                    "rank-local device mailbox + peer allocation)\n"
+                    "  watchdog caveat: kMaxSpins=18,000,000 matches tp_allreduce.hpp poll_limit count only; "
+                    "host-USM PCIe poll latency differs from rank-local device peer-mailbox poll latency so "
+                    "wall-time watchdog duration is NOT identical\n",
                     dev0.get_info<sycl::info::device::name>().c_str(), id0.c_str(),
                     dev1.get_info<sycl::info::device::name>().c_str(), id1.c_str());
     } else {
-        std::printf("[GPU SINGLE-DEVICE FALLBACK] <2 distinct physical GPUs detected (%s, %s) — publisher-only timing; "
-                    "DOES NOT verify cross-GPU PCIe peer visibility!\n",
+        std::printf("[GPU SINGLE-DEVICE FALLBACK] <2 proven-distinct comparable physical GPUs detected "
+                    "(%s, %s; mixed bdf/uuid, cross-backend uuid, all-zero uuid, and name-only pairs rejected) "
+                    "— publisher-only timing; DOES NOT verify cross-GPU PCIe peer visibility!\n",
                     dev0.get_info<sycl::info::device::name>().c_str(), id0.c_str());
     }
 
@@ -678,7 +1058,10 @@ void run_sycl_gpu_abba() {
     };
     constexpr size_t kGuard = 16u;
     constexpr int kIters = 16; // Verified on EVERY iteration & BOTH phases (no identical-payload reuse!)
-    constexpr uint64_t kMaxSpins = 18000000ull; // Production-safe 18M spin watchdog (matching tp_allreduce.hpp)
+    // Matches tp_allreduce.hpp's TpP2pGpuBarrier::poll_limit spin count constant (18,000,000), NOT an identical
+    // wall-time watchdog duration: host-USM cross-GPU PCIe poll latency per iteration differs from rank-local
+    // device peer-mailbox poll latency in tp_allreduce.hpp.
+    constexpr uint64_t kMaxSpins = 18000000ull;
 
     for (const auto& sc : shapes) {
         const size_t count = sc.count;
@@ -830,6 +1213,7 @@ int main() {
     test_six_arm_abba_parity_and_tails();
     test_nan_inf_and_fail_closed();
     test_concurrent_mailbox_tsan();
+    test_device_physical_identity_comparator();
 
 #ifdef B70_TP589_SYCL_GPU
     run_sycl_gpu_abba();
