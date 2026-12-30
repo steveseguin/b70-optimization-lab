@@ -521,7 +521,16 @@ def run_subprocess(cmd: list[str], env: dict[str, str], timeout_s: int) -> tuple
     return rc, timed_out, out or "", err or "", time.monotonic() - t0
 
 
-def print_summary_table(runs: list[dict[str, Any]], total_faults: int | None, final_pass: bool) -> None:
+def print_summary_table(
+    runs: list[dict[str, Any]],
+    total_faults: int | None,
+    final_pass: bool,
+    *,
+    observed_faults: int | None = None,
+    measured_windows: int | None = None,
+    expected_windows: int | None = None,
+    campaign_status: str | None = None,
+) -> None:
     print("\t".join(("arm", "prompt", "tok/s", "ms/step", "tok/step", "accept%", "hit_rate%", "pcie_h2d_MiB",
                      "la_prefetched", "la_hits", "la_wasted", "sha_ok", "new_gpu_faults")))
     for r in runs:
@@ -530,12 +539,27 @@ def print_summary_table(runs: list[dict[str, Any]], total_faults: int | None, fi
         print("\t".join([str(r.get("arm_label")), str(r.get("prompt_id")), f("tok_s"), f("ms_step"), f("tok_per_step"),
                          f("accept_pct"), f("hit_rate_pct"), f("pcie_h2d_MiB"), str(m.get("la_prefetched")),
                          str(m.get("la_hits")), str(m.get("la_wasted")), str(r.get("sha_ok")), str(r.get("new_gpu_faults"))]))
-    print(f"TOTAL_NEW_GPU_FAULTS={total_faults}\nFINAL_PASS={1 if final_pass else 0}")
+    total_str = "null" if total_faults is None else str(total_faults)
+    print(f"TOTAL_NEW_GPU_FAULTS={total_str}")
+    if measured_windows is not None and expected_windows is not None:
+        obs_str = "null" if observed_faults is None else str(observed_faults)
+        status_str = campaign_status or ("complete" if measured_windows == expected_windows else "incomplete")
+        print(f"FAULT_COVERAGE={measured_windows}/{expected_windows} OBSERVED_MIN_GPU_FAULTS={obs_str} CAMPAIGN_STATUS={status_str}")
+    print(f"FINAL_PASS={1 if final_pass else 0}")
 
 
-def run_campaign(args: argparse.Namespace) -> int:
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+def run_campaign(
+    args: argparse.Namespace,
+    *,
+    journal_reader: Any = None,
+    proc_runner: Any = None,
+    preflight_fn: Any = None,
+    env_loader: Any = None,
+    install_signals: bool = True,
+) -> int:
+    if install_signals:
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
     prompt_ids = list(dict.fromkeys(p.strip() for p in args.prompts.split(",") if p.strip()))
     if not prompt_ids or any(p not in PROMPTS for p in prompt_ids):
         raise SystemExit(f"--prompts must be non-empty ids from {sorted(PROMPTS)}, got {args.prompts!r}")
@@ -543,14 +567,34 @@ def run_campaign(args: argparse.Namespace) -> int:
         raise SystemExit("require --gen >= 2, --reps >= 1 and --timeout >= 60")
     arms = build_arm_plan(args)
     bin_path = args.bin or (DEFAULT_BIN if Path(DEFAULT_BIN).is_file() else FALLBACK_BIN)
-    base_env, oneapi_note = source_oneapi_env(args.setvars, args.no_source_oneapi)
-    pf = preflight()
+    _read_journal = journal_reader or read_kernel_journal
+    _run_proc = proc_runner or run_subprocess
+    _preflight = preflight_fn or preflight
+    _load_env = env_loader or source_oneapi_env
+    base_env, oneapi_note = _load_env(args.setvars, args.no_source_oneapi)
+    pf = _preflight()
+    expected_windows = args.reps * len(prompt_ids) * len(arms)
     receipt: dict[str, Any] = {
         "schema": SCHEMA, "created_utc": utc_now(), "arm": args.arm, "bin": bin_path, "model": args.model, "draft": args.draft,
         "ctx": DEFAULT_CTX, "spec": DEFAULT_SPEC, "kv": DEFAULT_KV, "mode": DEFAULT_MODE, "gen": args.gen,
         "lookahead_k": args.lookahead_k, "prompts": prompt_ids, "oneapi_note": oneapi_note, "preflight": pf,
-        "timeout_s": args.timeout, "runs": [], "TOTAL_NEW_GPU_FAULTS": 0, "final_pass": False,
+        "timeout_s": args.timeout, "runs": [],
+        "expected_windows": expected_windows,
+        "completed_windows": 0,
+        "measured_fault_windows": 0,
+        "fault_log_unavailable": False,
+        "observed_new_gpu_faults": 0,
+        "TOTAL_NEW_GPU_FAULTS": None,
+        "campaign_status": "in_progress",
+        "final_pass": False,
     }
+
+    def _compute_aggregate_faults(observed: int, measured: int, unavailable: bool) -> int | None:
+        if unavailable:
+            return None
+        if observed > 0:
+            return observed
+        return 0 if measured == expected_windows else None
 
     def save() -> None:
         out_p = Path(args.out)
@@ -559,7 +603,7 @@ def run_campaign(args: argparse.Namespace) -> int:
         tmp_p.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         os.replace(tmp_p, out_p)
 
-    total_faults, aborted = 0, False
+    observed_faults, measured_windows, fault_log_unavailable, aborted = 0, 0, False, False
     for rep in range(args.reps):
         for pid in prompt_ids:
             for arm_spec in arms:
@@ -567,19 +611,30 @@ def run_campaign(args: argparse.Namespace) -> int:
                     break
                 env = child_env(base_env, arm_spec)
                 cmd = build_engine_cmd(bin_path, model=args.model, draft=args.draft, prompt_text=PROMPTS[pid], gen=args.gen)
-                j_b, err_b = read_kernel_journal()
+                j_b, err_b = _read_journal()
                 if j_b is None:
+                    fault_log_unavailable = True
+                    receipt["fault_log_unavailable"] = True
                     receipt["abort_reason"], aborted = f"kernel journal unavailable before run: {err_b}", True
+                    receipt["observed_new_gpu_faults"] = observed_faults
+                    receipt["measured_fault_windows"] = measured_windows
+                    receipt["completed_windows"] = len(receipt["runs"])
+                    receipt["TOTAL_NEW_GPU_FAULTS"] = _compute_aggregate_faults(observed_faults, measured_windows, fault_log_unavailable)
+                    receipt["campaign_status"] = "aborted_fault_log_unavailable"
                     save()
                     break
-                rc, timed_out, out, err, wall_s = run_subprocess(cmd, env, args.timeout)
-                j_a, err_a = read_kernel_journal()
+                rc, timed_out, out, err, wall_s = _run_proc(cmd, env, args.timeout)
+                j_a, err_a = _read_journal()
                 delta = counter_delta_count(fault_counter(j_b), fault_counter(j_a))
                 if delta is None:
+                    fault_log_unavailable = True
+                    receipt["fault_log_unavailable"] = True
                     receipt["abort_reason"], aborted = f"kernel journal unavailable after run: {err_a}", True
-                elif delta > 0:
-                    total_faults += delta
-                    receipt["abort_reason"], aborted = f"{delta} new GPU faults detected during run", True
+                else:
+                    measured_windows += 1
+                    observed_faults += delta
+                    if delta > 0:
+                        receipt["abort_reason"], aborted = f"{delta} new GPU faults detected during run", True
                 if timed_out or rc != 0:
                     receipt["abort_reason"], aborted = f"run failed rc={rc} timed_out={timed_out}", True
 
@@ -599,7 +654,10 @@ def run_campaign(args: argparse.Namespace) -> int:
                                                      model=args.model, draft=args.draft)
                 rec["verify_errors"] = verrs
                 receipt["runs"].append(rec)
-                receipt["TOTAL_NEW_GPU_FAULTS"] = total_faults
+                receipt["completed_windows"] = len(receipt["runs"])
+                receipt["measured_fault_windows"] = measured_windows
+                receipt["observed_new_gpu_faults"] = observed_faults
+                receipt["TOTAL_NEW_GPU_FAULTS"] = _compute_aggregate_faults(observed_faults, measured_windows, fault_log_unavailable)
                 save()
                 print(f"[nc9] {arm_spec['label']} {pid} rep={rep} tok/s={(rec['metrics'] or {}).get('tok_s')} "
                       f"sha_ok={rec['sha_ok']} faults={delta} verrs={len(verrs)}", flush=True)
@@ -607,11 +665,32 @@ def run_campaign(args: argparse.Namespace) -> int:
     parity_errs = [f"{pid}: cross-arm SHAs diverge" for pid in prompt_ids
                    if len({r["tokens_sha256"] for r in receipt["runs"] if r["prompt_id"] == pid and r["tokens_sha256"]}) > 1]
     receipt["cross_arm_parity_errors"] = parity_errs
-    receipt["final_pass"] = (not aborted and not parity_errs and bool(receipt["runs"])
+    receipt["completed_windows"] = len(receipt["runs"])
+    receipt["measured_fault_windows"] = measured_windows
+    receipt["observed_new_gpu_faults"] = observed_faults
+    receipt["TOTAL_NEW_GPU_FAULTS"] = _compute_aggregate_faults(observed_faults, measured_windows, fault_log_unavailable)
+    receipt["final_pass"] = (not aborted and not fault_log_unavailable and not parity_errs
+                             and measured_windows == expected_windows and len(receipt["runs"]) == expected_windows
                              and all(not r["verify_errors"] and r["sha_ok"] for r in receipt["runs"])
                              and receipt["TOTAL_NEW_GPU_FAULTS"] == 0)
+    if receipt["final_pass"]:
+        receipt["campaign_status"] = "complete"
+    elif fault_log_unavailable:
+        receipt["campaign_status"] = "aborted_fault_log_unavailable"
+    elif aborted:
+        receipt["campaign_status"] = "aborted"
+    else:
+        receipt["campaign_status"] = "failed_verification"
     save()
-    print_summary_table(receipt["runs"], receipt["TOTAL_NEW_GPU_FAULTS"], receipt["final_pass"])
+    print_summary_table(
+        receipt["runs"],
+        receipt["TOTAL_NEW_GPU_FAULTS"],
+        receipt["final_pass"],
+        observed_faults=receipt["observed_new_gpu_faults"],
+        measured_windows=measured_windows,
+        expected_windows=expected_windows,
+        campaign_status=receipt["campaign_status"],
+    )
     return 0 if receipt["final_pass"] else 1
 
 
@@ -764,6 +843,98 @@ def run_self_tests() -> int:
         print_summary_table([{"arm_label": "la1", "prompt_id": GOLDEN_PROMPT_ID, "metrics": p["metrics"],
                               "sha_ok": True, "new_gpu_faults": 0}], 0, True)
     check("tok/s" in buf.getvalue() and "la_wasted" in buf.getvalue() and "TOTAL_NEW_GPU_FAULTS=0" in buf.getvalue(), "summary table")
+
+    # ---- #778 aggregate fault-coverage semantics (injected journal & fake proc, no real GPU/journalctl) ----
+    with tempfile.TemporaryDirectory(prefix="nc9_778_") as td:
+        def _run_fake_campaign(name: str, journal_seq: list[tuple[str | None, str | None]],
+                               proc_fn: Any = None, reps: int = 1) -> tuple[int, dict[str, Any], str]:
+            it = iter(journal_seq)
+            def _jreader():
+                return next(it)
+            def _default_proc(cmd, env, timeout):
+                if env.get(LOOKAHEAD_ENV) == "1":
+                    out_s, err_s = _synth_io()
+                else:
+                    out_s, err_s = _synth_io(
+                        bline=REAL_CARD_LINE.replace("lookahead=1", "lookahead=0"),
+                        summary=REAL_SUMMARY_LINE.replace("la_prefetched=4200 la_hits=3100 la_wasted=1100",
+                                                          "la_prefetched=0 la_hits=0 la_wasted=0"),
+                    )
+                return 0, False, out_s, err_s, 1.0
+            out_path = Path(td) / f"{name}.json"
+            ns = argparse.Namespace(
+                arm="lookahead-ab", bin="/fake/b70_engine", out=str(out_path),
+                prompts=GOLDEN_PROMPT_ID, gen=128, lookahead_k=4, taus="0.0", reps=reps,
+                timeout=60, model=DEFAULT_MODEL, draft=DEFAULT_DRAFT, setvars=None, no_source_oneapi=True,
+            )
+            cap = io.StringIO()
+            with contextlib.redirect_stdout(cap):
+                rc = run_campaign(
+                    ns,
+                    journal_reader=_jreader,
+                    proc_runner=proc_fn or _default_proc,
+                    preflight_fn=lambda: {"fake": True},
+                    env_loader=lambda _s, _n: ({"PATH": "/bin"}, "fake"),
+                    install_signals=False,
+                )
+            return rc, json.loads(out_path.read_text(encoding="utf-8")), cap.getvalue()
+
+        # 1) First before-read unavailable -> 0 runs, TOTAL_NEW_GPU_FAULTS is null (not 0), FINAL_PASS=0.
+        rc1, j1, s1 = _run_fake_campaign("before_unavail", [(None, "permission denied")])
+        check(rc1 == 1 and j1["TOTAL_NEW_GPU_FAULTS"] is None and j1["final_pass"] is False
+              and j1["fault_log_unavailable"] is True and j1["completed_windows"] == 0
+              and j1["measured_fault_windows"] == 0 and j1["expected_windows"] == 2
+              and "TOTAL_NEW_GPU_FAULTS=null" in s1 and "TOTAL_NEW_GPU_FAULTS=0" not in s1
+              and "FINAL_PASS=0" in s1, "778: first before unavailable -> null, no false zero")
+
+        # 2) After-read unavailable -> run new_gpu_faults is null, aggregate is null, FINAL_PASS=0.
+        rc2, j2, s2 = _run_fake_campaign("after_unavail", [([], None), (None, "journal died")])
+        check(rc2 == 1 and len(j2["runs"]) == 1 and j2["runs"][0]["new_gpu_faults"] is None
+              and j2["TOTAL_NEW_GPU_FAULTS"] is None and j2["measured_fault_windows"] == 0
+              and j2["completed_windows"] == 1 and j2["expected_windows"] == 2
+              and "TOTAL_NEW_GPU_FAULTS=null" in s2 and "FINAL_PASS=0" in s2,
+              "778: after unavailable -> run null & aggregate null")
+
+        # 3) Completed clean campaign (2/2 windows) -> TOTAL_NEW_GPU_FAULTS == 0, FINAL_PASS=1.
+        rc3, j3, s3 = _run_fake_campaign("clean_complete", [([], None), ([], None), ([], None), ([], None)])
+        check(rc3 == 0 and j3["TOTAL_NEW_GPU_FAULTS"] == 0 and j3["observed_new_gpu_faults"] == 0
+              and j3["measured_fault_windows"] == 2 and j3["expected_windows"] == 2
+              and j3["campaign_status"] == "complete"
+              and "TOTAL_NEW_GPU_FAULTS=0" in s3 and "FINAL_PASS=1" in s3,
+              "778: completed clean campaign stays exact zero")
+
+        # 4) Actual positive delta on run 1 -> aborts with nonzero TOTAL_NEW_GPU_FAULTS=2, FINAL_PASS=0.
+        fault_lines = [
+            "xe 0000:43:00.0: [drm] *ERROR* GPU HANG detected",
+            "xe 0000:43:00.0: [drm] *ERROR* page fault",
+        ]
+        rc4, j4, s4 = _run_fake_campaign("positive_fault", [([], None), (fault_lines, None)])
+        check(rc4 == 1 and j4["TOTAL_NEW_GPU_FAULTS"] == 2 and j4["observed_new_gpu_faults"] == 2
+              and j4["measured_fault_windows"] == 1 and j4["expected_windows"] == 2
+              and j4["campaign_status"] == "aborted"
+              and "TOTAL_NEW_GPU_FAULTS=2" in s4 and "FINAL_PASS=0" in s4,
+              "778: positive fault delta preserved as nonzero on abort")
+
+        # 5) Clean run 1 (delta=0) followed by unavailable journal on run 2 -> null aggregate, observed_min=0.
+        rc5, j5, s5 = _run_fake_campaign("clean_then_unavail", [([], None), ([], None), (None, "no journal")])
+        check(rc5 == 1 and j5["TOTAL_NEW_GPU_FAULTS"] is None and j5["observed_new_gpu_faults"] == 0
+              and j5["measured_fault_windows"] == 1 and j5["completed_windows"] == 1
+              and j5["expected_windows"] == 2 and j5["fault_log_unavailable"] is True
+              and "TOTAL_NEW_GPU_FAULTS=null" in s5 and "FAULT_COVERAGE=1/2" in s5
+              and "FINAL_PASS=0" in s5,
+              "778: unavailable after prior clean window -> null aggregate + observed_min=0")
+
+        # 6) Clean fault coverage on all windows (2/2) but verification fails -> TOTAL_NEW_GPU_FAULTS=0, FINAL_PASS=0.
+        def _bad_sha_proc(cmd, env, timeout):
+            out_s, err_s = _synth_io(tok_line="TOKENS " + ",".join(["42"] * 128))
+            return 0, False, out_s, err_s, 1.0
+        rc6, j6, s6 = _run_fake_campaign("verify_fail_clean_faults",
+                                         [([], None), ([], None), ([], None), ([], None)],
+                                         proc_fn=_bad_sha_proc)
+        check(rc6 == 1 and j6["TOTAL_NEW_GPU_FAULTS"] == 0 and j6["measured_fault_windows"] == 2
+              and j6["campaign_status"] == "failed_verification"
+              and "TOTAL_NEW_GPU_FAULTS=0" in s6 and "FINAL_PASS=0" in s6,
+              "778: verification failure kept separate from clean complete fault coverage")
 
     if fails:
         print(f"SELF-TEST FAIL ({len(fails)}/{checks}):")

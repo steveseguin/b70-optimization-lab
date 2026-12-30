@@ -1372,6 +1372,10 @@ jobs:
             -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/loaders -Iarcane/include/runtime \
             arcane/tests/test_gguf_split_alignment_cpu.cpp -o "$RUNNER_TEMP/test_gguf_split_alignment_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_gguf_split_alignment_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include/runtime \
+            arcane/tests/test_graphprof_timeline_cpu.cpp -o "$RUNNER_TEMP/test_graphprof_timeline_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_graphprof_timeline_cpu"
 
   windows-engine-pipe:
     runs-on: windows-latest
