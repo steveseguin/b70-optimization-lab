@@ -1627,6 +1627,7 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_stream_shm.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_797_cache_id_cpu.py
           python3 -B -m unittest -v arcane/tests/test_bench_minicpmo_w75m5m_e2e_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_v211_receipt_audit_cpu.py
           python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py
           python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
           python3 -B -m unittest -v arcane/tests/test_lfm3_nonmoe_xmx_dispatch_794_cpu.py
