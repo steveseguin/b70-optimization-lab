@@ -366,6 +366,74 @@ sys.exit(0)
                 self.assertIsNotNone(child.returncode)
                 self.assertFalse(writer._thread.is_alive())
 
+    def test_slow_write_within_budget_succeeds_and_keeps_writer(self):
+        # Slow reader pauses 35ms per 4 KiB chunk across a ~48 KiB command (>0.3s total),
+        # crossing _PipeWriter.write()'s 0.2s poll interval while still succeeding well
+        # within the 3.0s stall_timeout budget.
+        child, pool = self.spawn_child("""
+import hashlib, sys, time
+print("@@READY ctx=65536 slots=1")
+pending = bytearray()
+while True:
+    part = sys.stdin.buffer.read1(4096)
+    if not part:
+        break
+    pending.extend(part)
+    while b"\\n" in pending:
+        line, _, tail = pending.partition(b"\\n")
+        pending = bytearray(tail)
+        if line == b"Q":
+            sys.exit(0)
+        print("@@HASH " + hashlib.sha256(line).hexdigest(), flush=True)
+    if pending:
+        time.sleep(0.035)
+""", 3.0)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        self.assertIsNotNone(writer)
+        wire = b"F " + b"12345 " * 8000 + b"\n"  # ~48 KiB
+        started = time.monotonic()
+        with engine.lock:
+            engine._write_all(wire)
+            self.assertEqual(engine._readline_bytes().strip(),
+                             b"@@HASH " + hashlib.sha256(wire[:-1]).hexdigest().encode())
+            # Follow-up small command reuses the exact same writer thread cleanly.
+            engine._write_all(b"R\n")
+            self.assertEqual(engine._readline_bytes().strip(),
+                             b"@@HASH " + hashlib.sha256(b"R").hexdigest().encode())
+        elapsed = time.monotonic() - started
+        self.assertGreater(elapsed, 0.2, "expected slow write to cross 0.2s poll interval")
+        self.assertLess(elapsed, 2.5)
+        self.assertIs(engine._pipe_writer, writer)
+        self.assertFalse(engine.broken)
+        pool.close()
+        self.assertEqual(child.returncode, 0)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_repeated_stalled_write_restarts_leak_no_threads_or_children(self):
+        def stdin_threads():
+            return [t for t in threading.enumerate() if t.name == "arcane-engine-stdin" and t.is_alive()]
+
+        base_threads = len(stdin_threads())
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                child, pool = self.spawn_child("""
+import time
+print("@@READY ctx=65536 slots=1")
+time.sleep(5)
+""", 0.15)
+                engine = pool.primary.engine
+                writer = engine._pipe_writer
+                started = time.monotonic()
+                with contextlib.redirect_stderr(io.StringIO()), engine.lock:
+                    with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
+                        engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+                self.assertLess(time.monotonic() - started, 2.0)
+                pool.close()
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(writer._thread.is_alive())
+        self.assertEqual(len(stdin_threads()), base_threads)
+
 
 class PipeWriterOwnershipTest(unittest.TestCase):
     def test_pending_write_does_not_hold_close_or_reuse_parent_descriptor(self):
@@ -402,3 +470,74 @@ class PipeWriterOwnershipTest(unittest.TestCase):
         self.assertFalse(writer._thread.is_alive())
         with self.assertRaises(OSError):
             os.fstat(writer._fd)
+
+    def test_no_command_reuse_after_partial_write_timeout(self):
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        drainer = None
+        try:
+            with self.assertRaises(TimeoutError):
+                writer.write(b"x" * (1024 * 1024), time.monotonic() + 0.1)
+            # Even before close(), a second command cannot reuse a timed-out writer.
+            with self.assertRaises(BrokenPipeError):
+                writer.write(b"R\n", time.monotonic() + 1.0)
+            # Even if the reader drains and unblocks the first write, the poisoned
+            # writer must still refuse any subsequent command.
+            drained = bytearray()
+
+            def drain():
+                while True:
+                    chunk = os.read(rd, 65536)
+                    if not chunk:
+                        break
+                    drained.extend(chunk)
+
+            drainer = threading.Thread(target=drain, daemon=True)
+            drainer.start()
+            # Give the writer thread a moment to observe the drained pipe and finish its failed call.
+            time.sleep(0.05)
+            with self.assertRaises(BrokenPipeError):
+                writer.write(b"R\n", time.monotonic() + 1.0)
+        finally:
+            os.close(fd)
+            writer.close()
+            if drainer is not None:
+                drainer.join(timeout=2)
+            os.close(rd)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_single_writer_thread_hot_path_overhead_bounded(self):
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        total_bytes = 500 * len(b"G2 1\n")
+        received = bytearray()
+
+        def consume():
+            while len(received) < total_bytes:
+                chunk = os.read(rd, 65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+
+        reader = threading.Thread(target=consume, daemon=True)
+        reader.start()
+        try:
+            thread_ident = writer._thread.ident
+            before_threads = len([t for t in threading.enumerate() if t.name == "arcane-engine-stdin"])
+            started = time.perf_counter()
+            deadline = time.monotonic() + 5.0
+            for _ in range(500):
+                writer.write(b"G2 1\n", deadline)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            after_threads = len([t for t in threading.enumerate() if t.name == "arcane-engine-stdin"])
+            self.assertEqual(writer._thread.ident, thread_ident)
+            self.assertEqual(after_threads, before_threads)
+            self.assertLess(elapsed_ms / 500.0, 5.0, f"hot-path write too slow: {elapsed_ms / 500.0:.3f} ms/cmd")
+            print(f"pipe_writer hot-path: 500 small writes in {elapsed_ms:.2f} ms ({elapsed_ms * 2.0:.1f} us/cmd)")
+        finally:
+            os.close(fd)
+            writer.close()
+            reader.join(timeout=2)
+            os.close(rd)
+        self.assertEqual(len(received), total_bytes)
+        self.assertFalse(writer._thread.is_alive())

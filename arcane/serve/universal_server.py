@@ -4477,6 +4477,7 @@ class _PipeWriter:
         self._fd = os.dup(fd)
         self._requests = queue.Queue(maxsize=1)
         self._stopping = threading.Event()
+        self._poisoned = False
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="arcane-engine-stdin")
         try:
@@ -4490,14 +4491,22 @@ class _PipeWriter:
             while not self._stopping.is_set():
                 item = self._requests.get()
                 if item is None or self._stopping.is_set():
+                    if item is not None:
+                        _, reply, _ = item
+                        with suppress(concurrent.futures.InvalidStateError):
+                            reply.set_exception(BrokenPipeError("engine writer stopped"))
                     break
                 data, reply, deadline = item
                 remaining = None
                 try:
+                    if self._poisoned:
+                        raise BrokenPipeError("engine stdin pipe corrupted after failed write")
                     remaining = memoryview(data)
                     while remaining:
                         if self._stopping.is_set():
                             raise BrokenPipeError("engine writer stopped")
+                        if self._poisoned:
+                            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
                         if deadline is not None and time.monotonic() >= deadline:
                             raise TimeoutError("engine stdin write timed out")
                         written = os.write(self._fd, remaining)
@@ -4505,9 +4514,12 @@ class _PipeWriter:
                             raise BrokenPipeError("engine stdin closed")
                         remaining = remaining[written:]
                 except Exception as exc:
-                    reply.set_exception(exc)
+                    self._poisoned = True
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_exception(exc)
                 else:
-                    reply.set_result(None)
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_result(None)
                 finally:
                     # Do not retain a cold long-context command while idle.
                     del item, data, reply, remaining
@@ -4517,6 +4529,8 @@ class _PipeWriter:
     def write(self, data: bytes, deadline: float | None) -> None:
         if self._stopping.is_set():
             raise BrokenPipeError("engine writer stopped")
+        if self._poisoned:
+            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
         if deadline is not None and deadline <= time.monotonic():
             raise TimeoutError("engine stdin write timed out")
         reply = concurrent.futures.Future()
@@ -4535,6 +4549,7 @@ class _PipeWriter:
                 if self._stopping.is_set():
                     raise BrokenPipeError("engine writer stopped") from None
                 if deadline is not None and time.monotonic() >= deadline:
+                    self._poisoned = True
                     raise TimeoutError("engine stdin write timed out") from None
 
     def close(self) -> None:
@@ -4542,7 +4557,11 @@ class _PipeWriter:
         # Drop an abandoned command if its caller timed out before the
         # writer ever took it. No further submit can occur under the lock.
         with suppress(queue.Empty):
-            self._requests.get_nowait()
+            abandoned = self._requests.get_nowait()
+            if abandoned is not None:
+                _, reply, _ = abandoned
+                with suppress(concurrent.futures.InvalidStateError):
+                    reply.set_exception(BrokenPipeError("engine writer stopped"))
         with suppress(queue.Full):
             self._requests.put_nowait(None)
         # The owner reaps the direct child first. Never let an inherited
