@@ -29,7 +29,7 @@ Audited read-only sources:
 | Projector `mm.1.weight` | 1 | `[4096, 4096]` | `16,777,216` | Unpacked `gemm` |
 | Projector `mm.2.weight` (**largest linear**) | 1 | `[4096, 6656]` | `27,262,976` | Unpacked `gemm` |
 | Small FP32 tensors (`patch_embd` + `pre/post_ln` + 50x norms/biases) | 505 | 1D / 4D | `2,048,512` | **`8,194,048` B (`7.81 MiB`)** — keep permanently resident |
-| **Total GPU-resident weights (`projector_weight_bytes`)** | **808** | — | **`1,919,369,728`** | Excludes `patch_embd.weight.1` + `position_embd.weight` |
+| **Total GPU-resident weights (`projector_weight_bytes`)** | **808** | — | **`1,919,369,728` total elements** (not resident bytes; see Section 2 for exact byte totals per dtype) | Excludes `patch_embd.weight.1` + `position_embd.weight` |
 
 Additionally, `MuseVisionEncoder` allocates non-weight activation scratch & index metadata:
 - Initial activation scratch (`4,096` patches = 896x896 = 1,024 tokens): `4096 * 19,840 * 4` = **`325,058,560` B (`310.00 MiB`)** (grows lazily up to `1,240.00 MiB` at `max_tokens = 4,096` / `16,384` patches).
@@ -64,15 +64,18 @@ In Muse Glimmer 1.5 30B (`muse_glimmer_graph.hpp:337-342`), only the **13 global
 - **FP16 KV (`--kv f16`):** `13 * 2 * 256 * 2 B` = **`13,312 B / token` (`13.00 KiB / token`)**.
 - **Q8_0 KV (`--kv q8_0`):** `13 * 2 * (256/32) * 34 B` = **`7,072 B / token` (`6.90625 KiB / token`)**.
 
-Assuming a **`64 MiB` (`2 x 32 MiB`) GPU double-buffer ring** + **`7.81 MiB` permanently resident FP32 norms/biases/patch** (`71.81 MiB` total GPU weight footprint, keeping the `310 MiB` activation scratch unchanged):
+Assuming a **`64 MiB` (`2 x 32 MiB`) GPU double-buffer ring** + **`7.81 MiB` permanently resident FP32 norms/biases/patch** (`71.81 MiB` total GPU weight footprint, keeping the `310 MiB` initial / `1,240 MiB` peak activation scratch unchanged), the exact integer `floor(freed_bytes / kv_bytes_per_token)` theoretical ceilings (before activation scratch growth and host pinned reserve) are:
 
-| Projector Variant | Streamed Bytes / Image | Rank-0 VRAM Freed | Extra FP16 Text KV Tokens | Extra Q8_0 Text KV Tokens | Unoverlapped PCIe Gen4 x16 (~24 GB/s) | Unoverlapped PCIe Gen5 x16 (~48 GB/s) | Constrained Gen4 x8 (~11 GB/s) |
+| Projector Variant | Streamed Bytes / Image | Rank-0 VRAM Freed | Extra FP16 Text KV Tokens (`floor`) | Extra Q8_0 Text KV Tokens (`floor`) | Unoverlapped PCIe Gen4 x16 (~24 GB/s) | Unoverlapped PCIe Gen5 x16 (~48 GB/s) | Constrained Gen4 x8 (~11 GB/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **BF16 / F16** | 3,657.00 MiB (3.835 GB) | **3,593.00 MiB (3.51 GiB)** | **+283,017** | **+532,740** | ~160 ms | ~80 ms | ~349 ms |
-| **Q8_0 ViT + BF16 `mm.*`** | 2,004.66 MiB (2.102 GB) | **1,940.66 MiB (1.90 GiB)** | **+152,866** | **+287,746** | ~88 ms | ~44 ms | ~191 ms |
-| **Q8_0 all-linear** | 1,942.78 MiB (2.037 GB) | **1,878.79 MiB (1.83 GiB)** | **+147,993** | **+278,572** | ~85 ms | ~42 ms | ~185 ms |
-| **Published INT4 mixed** | 1,569.90 MiB (1.646 GB) | **1,505.90 MiB (1.47 GiB)** | **+118,619** | **+223,283** | ~69 ms | ~34 ms | ~150 ms |
-| **Pure Q4_1** | 1,142.81 MiB (1.198 GB) | **1,078.81 MiB (1.05 GiB)** | **+84,978** | **+159,958** | ~50 ms | ~25 ms | ~109 ms |
+| **BF16 / F16** | 3,657.00 MiB (3.835 GB) | **3,593.00 MiB (3.51 GiB)** | **+283,017** | **+532,739** | ~160 ms | ~80 ms | ~349 ms |
+| **Q8_0 ViT + BF16 `mm.*`** | 2,004.66 MiB (2.102 GB) | **1,940.66 MiB (1.90 GiB)** | **+152,864** | **+287,744** | ~88 ms | ~44 ms | ~191 ms |
+| **Q8_0 all-linear** | 1,942.78 MiB (2.037 GB) | **1,878.78 MiB (1.83 GiB)** | **+147,990** | **+278,569** | ~85 ms | ~42 ms | ~185 ms |
+| **Published INT4 mixed** | 1,569.89 MiB (1.646 GB) | **1,505.89 MiB (1.47 GiB)** | **+118,617** | **+223,280** | ~69 ms | ~34 ms | ~150 ms |
+| **Pure Q4_1** | 1,142.81 MiB (1.198 GB) | **1,078.81 MiB (1.05 GiB)** | **+84,977** | **+159,957** | ~50 ms | ~25 ms | ~109 ms |
+
+> [!NOTE]
+> The extra KV token counts above (`+118,617` FP16 / `+223,280` Q8_0 for Published INT4 mixed, exact `floor(1,579,040,768 / 13,312)` and `floor(1,579,040,768 / 7,072)`) are **theoretical upper ceilings** from weight-only VRAM reclamation, before the `310 MiB` initial / `1,240 MiB` peak vision activation scratch and the `1.1–3.6 GiB` host pinned RAM reserve.
 
 Latency caveats:
 - **Text-only turns pay `0 ms`** (the vision encoder is not invoked; freed VRAM remains permanently available to text KV and DFlash-2 shadow head).

@@ -60,8 +60,10 @@ struct FakeStreamDriver {
 
     int fail_gpu_alloc_on_slot = -1;
     bool throw_gpu_alloc = false;
+    bool write_partial_gpu_handle_on_fail = false;
     bool fail_host_alloc = false;
     bool throw_host_alloc = false;
+    bool write_partial_host_handle_on_fail = false;
     bool fail_h2d = false;
     bool throw_h2d = false;
     bool fail_bcs_wait = false;
@@ -79,6 +81,12 @@ struct FakeStreamDriver {
         b.alloc_gpu_slot = [this](uint32_t idx, uint64_t bytes, uint64_t& out_h) -> bool {
             std::lock_guard<std::mutex> lk(mu);
             if (static_cast<int>(idx) == fail_gpu_alloc_on_slot) {
+                if (write_partial_gpu_handle_on_fail) {
+                    const uint64_t h = ++next_gpu_h;
+                    live_gpu_handles.insert(h);
+                    event_log.push_back("partial_alloc_gpu:" + std::to_string(idx) + ":" + std::to_string(h));
+                    out_h = h;
+                }
                 if (throw_gpu_alloc) throw std::runtime_error("injected gpu alloc throw");
                 return false;
             }
@@ -100,8 +108,16 @@ struct FakeStreamDriver {
         };
         b.alloc_pinned_host = [this](uint64_t layer_id, uint64_t bytes, uint64_t& out_h) -> bool {
             std::lock_guard<std::mutex> lk(mu);
-            if (throw_host_alloc) throw std::runtime_error("injected host alloc throw");
-            if (fail_host_alloc) return false;
+            if (throw_host_alloc || fail_host_alloc) {
+                if (write_partial_host_handle_on_fail) {
+                    const uint64_t h = ++next_host_h;
+                    live_host_handles.insert(h);
+                    event_log.push_back("partial_alloc_host:" + std::to_string(layer_id) + ":" + std::to_string(h));
+                    out_h = h;
+                }
+                if (throw_host_alloc) throw std::runtime_error("injected host alloc throw");
+                return false;
+            }
             const uint64_t h = ++next_host_h;
             live_host_handles.insert(h);
             event_log.push_back("alloc_host:" + std::to_string(layer_id) + ":" + std::to_string(bytes));
@@ -535,6 +551,221 @@ void test_concurrent_tsan_stress() {
     CHECK(completed_steps.load() > 0u);
 }
 
+struct ThrowOnCopyHostAlloc {
+    using Fn = decltype(b70::VisionStreamBackend::alloc_pinned_host);
+    std::shared_ptr<std::atomic<bool>> arm_throw;
+    Fn inner;
+
+    ThrowOnCopyHostAlloc(std::shared_ptr<std::atomic<bool>> arm, Fn fn)
+        : arm_throw(std::move(arm)), inner(std::move(fn)) {}
+
+    ThrowOnCopyHostAlloc(const ThrowOnCopyHostAlloc& other)
+        : arm_throw(other.arm_throw), inner(other.inner) {
+        if (arm_throw && arm_throw->load(std::memory_order_relaxed)) {
+            throw std::bad_alloc();
+        }
+    }
+    ThrowOnCopyHostAlloc(ThrowOnCopyHostAlloc&&) noexcept = default;
+    ThrowOnCopyHostAlloc& operator=(const ThrowOnCopyHostAlloc&) = default;
+    ThrowOnCopyHostAlloc& operator=(ThrowOnCopyHostAlloc&&) noexcept = default;
+
+    bool operator()(uint64_t layer_id, uint64_t bytes, uint64_t& out_h) const {
+        return inner(layer_id, bytes, out_h);
+    }
+};
+
+void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
+    // 1. Partial GPU slot alloc handle ownership (configure): return false, throw, and free-fail retention!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 64ull << 20;
+
+        // (a) Slot 1 writes nonzero handle and returns false -> both slot 0 & partial slot 1 freed!
+        drv.fail_gpu_alloc_on_slot = 1;
+        drv.write_partial_gpu_handle_on_fail = true;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::GpuAllocFailed);
+        CHECK(drv.live_gpu_count() == 0u);
+        CHECK(ring.metrics().pending_gpu_frees == 0u);
+
+        // (b) Slot 1 writes nonzero handle and throws -> both slot 0 & partial slot 1 freed!
+        drv.throw_gpu_alloc = true;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::GpuAllocFailed);
+        CHECK(drv.live_gpu_count() == 0u);
+        CHECK(ring.metrics().pending_gpu_frees == 0u);
+
+        // (c) Slot 1 writes nonzero handle, throws, AND free_gpu_slot fails -> BOTH retained & reclaimed!
+        drv.fail_gpu_free = true;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::GpuAllocFailed);
+        CHECK(drv.live_gpu_count() == 2u);
+        CHECK(ring.pending_gpu_free_handles().size() == 2u);
+
+        drv.fail_gpu_free = false;
+        drv.throw_gpu_alloc = false;
+        drv.fail_gpu_alloc_on_slot = -1;
+        drv.write_partial_gpu_handle_on_fail = false;
+        CHECK(ring.retry_pending_frees() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u);
+        CHECK(ring.pending_gpu_free_handles().empty());
+    }
+
+    // 2. Partial host slab alloc handle ownership (register_host_slab): return false, throw, and free-fail!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 64ull << 20;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::Ok);
+
+        // (a) Partial host handle + return false -> freed, 0 budget leaked!
+        drv.write_partial_host_handle_on_fail = true;
+        drv.fail_host_alloc = true;
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::HostAllocFailed);
+        CHECK(drv.live_host_count() == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.metrics().pending_host_frees == 0u);
+
+        // (b) Partial host handle + throw -> freed, 0 budget leaked!
+        drv.fail_host_alloc = false;
+        drv.throw_host_alloc = true;
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::HostAllocFailed);
+        CHECK(drv.live_host_count() == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+
+        // (c) Partial host handle + throw + free_pinned_host failure -> retained & reclaimed!
+        drv.fail_host_free = true;
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::HostAllocFailed);
+        CHECK(drv.live_host_count() == 1u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.pending_host_free_handles().size() == 1u);
+
+        drv.fail_host_free = false;
+        drv.throw_host_alloc = false;
+        drv.write_partial_host_handle_on_fail = false;
+        CHECK(ring.retry_pending_frees() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_host_count() == 0u);
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u);
+    }
+
+    // 3. Throwing std::function copy constructor on register_host_slab / prefetch_layer / acquire_ready_slot!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 64ull << 20;
+
+        auto arm = std::make_shared<std::atomic<bool>>(false);
+        b70::VisionStreamBackend backend = drv.make_backend();
+        backend.alloc_pinned_host = ThrowOnCopyHostAlloc(arm, std::move(backend.alloc_pinned_host));
+        CHECK(ring.configure(cfg, std::move(backend)) == b70::VisionStreamStatus::Ok);
+
+        // (a) register_host_slab copy throw -> AllocFailed, 0 leaked slab/budget/inflight_ops!
+        arm->store(true, std::memory_order_relaxed);
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::AllocFailed);
+        CHECK(ring.metrics().registered_slabs == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.metrics().alloc_failures == 1u);
+
+        // Disarm -> register succeeds cleanly!
+        arm->store(false, std::memory_order_relaxed);
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::Ok);
+
+        // (b) prefetch_layer copy throw -> AllocFailed, slot stays Free, cursor untouched!
+        arm->store(true, std::memory_order_relaxed);
+        uint32_t slot = 99;
+        CHECK(ring.prefetch_layer(1, slot) == b70::VisionStreamStatus::AllocFailed);
+        CHECK(ring.metrics().alloc_failures == 2u);
+
+        // Disarm -> prefetch succeeds cleanly into slot 0!
+        arm->store(false, std::memory_order_relaxed);
+        CHECK(ring.prefetch_layer(1, slot) == b70::VisionStreamStatus::Ok);
+        CHECK(slot == 0u);
+
+        // (c) acquire_ready_slot copy throw -> AllocFailed, slot stays Ready!
+        arm->store(true, std::memory_order_relaxed);
+        b70::ScratchSlotLease lease;
+        CHECK(ring.acquire_ready_slot(1, lease) == b70::VisionStreamStatus::AllocFailed);
+        CHECK(!lease.valid());
+        CHECK(ring.metrics().alloc_failures == 3u);
+
+        // Disarm -> acquire succeeds cleanly, release, and shutdown!
+        arm->store(false, std::memory_order_relaxed);
+        CHECK(ring.acquire_ready_slot(1, lease) == b70::VisionStreamStatus::Ok);
+        CHECK(lease.valid());
+        CHECK(ring.release_lease_with_compute_fence(lease, 77u) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u && drv.live_host_count() == 0u);
+    }
+
+    // 4. ScratchSlotToken monotonic lease_seq ABA guard (same slot + layer + gpu_handle + epoch)!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 64ull << 20;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.register_host_slab(2, 8ull << 20) == b70::VisionStreamStatus::Ok);
+
+        uint32_t s1 = 99;
+        CHECK(ring.prefetch_layer(1, s1) == b70::VisionStreamStatus::Ok);
+        CHECK(s1 == 0u);
+        b70::ScratchSlotLease l1;
+        CHECK(ring.acquire_ready_slot(1, l1) == b70::VisionStreamStatus::Ok);
+        const auto tok1 = l1.token();
+        CHECK(tok1.valid());
+        CHECK(ring.validate_token(tok1) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.release_lease_with_compute_fence(l1, 55u) == b70::VisionStreamStatus::Ok);
+
+        // Advance round-robin cursor across slot 1 with layer 2 so layer 1 wraps back onto slot 0!
+        uint32_t s_mid = 99;
+        CHECK(ring.prefetch_layer(2, s_mid) == b70::VisionStreamStatus::Ok);
+        CHECK(s_mid == 1u);
+        b70::ScratchSlotLease l_mid;
+        CHECK(ring.acquire_ready_slot(2, l_mid) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.release_lease_with_compute_fence(l_mid, 56u) == b70::VisionStreamStatus::Ok);
+
+        // Reuse the EXACT SAME slot 0, layer 1, gpu_handle, and ring_epoch!
+        uint32_t s2 = 99;
+        CHECK(ring.prefetch_layer(1, s2) == b70::VisionStreamStatus::Ok);
+        CHECK(s2 == s1);
+        b70::ScratchSlotLease l2;
+        CHECK(ring.acquire_ready_slot(1, l2) == b70::VisionStreamStatus::Ok);
+        const auto tok2 = l2.token();
+        CHECK(tok2.ring_epoch == tok1.ring_epoch);
+        CHECK(tok2.slot_index == tok1.slot_index);
+        CHECK(tok2.gpu_handle == tok1.gpu_handle);
+        CHECK(tok2.layer_id == tok1.layer_id);
+        CHECK(tok2.lease_seq != tok1.lease_seq);
+
+        // Old token MUST be rejected by lease_seq ABA guard!
+        CHECK(ring.validate_token(tok1) == b70::VisionStreamStatus::InvalidHandle);
+        CHECK(ring.validate_token(tok2) == b70::VisionStreamStatus::Ok);
+
+        CHECK(ring.release_lease_with_compute_fence(l2, 57u) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u && drv.live_host_count() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +775,7 @@ int main() {
     test_atomic_rollbacks_and_pending_free_retention();
     test_foreign_ring_and_stale_epoch_rejection();
     test_concurrent_tsan_stress();
+    test_partial_alloc_throwing_copy_and_aba_lease_seq();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

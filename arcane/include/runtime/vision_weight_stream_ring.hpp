@@ -336,14 +336,15 @@ struct VisionStreamRingMetrics {
 struct ScratchSlotToken {
     uint64_t ring_instance_id = 0;
     uint64_t ring_epoch = 0;
+    uint64_t lease_seq = 0;
     uint32_t slot_index = 0;
     uint64_t gpu_handle = 0;
     uint64_t layer_id = 0;
     uint64_t bytes = 0;
 
     bool valid() const noexcept {
-        return ring_instance_id != 0u && ring_epoch != 0u && gpu_handle != 0u &&
-               layer_id != 0u && bytes != 0u;
+        return ring_instance_id != 0u && ring_epoch != 0u && lease_seq != 0u &&
+               gpu_handle != 0u && layer_id != 0u && bytes != 0u;
     }
 };
 
@@ -511,7 +512,8 @@ public:
 
     ScratchSlotToken token() const noexcept {
         if (!valid()) return {};
-        return ScratchSlotToken{ring_instance_id_, ring_epoch_, slot_index_, gpu_handle_, layer_id_, bytes_};
+        return ScratchSlotToken{
+            ring_instance_id_, ring_epoch_, lease_seq_, slot_index_, gpu_handle_, layer_id_, bytes_};
     }
 
     void release() noexcept {
@@ -682,9 +684,18 @@ public:
                     ok = backend.alloc_gpu_slot(i, cfg.slot_bytes, h) && (h != 0u);
                 } catch (...) {
                     ok = false;
-                    h = 0;
+                    // Do NOT zero h: if backend wrote a nonzero partial GPU handle before
+                    // returning false or throwing, include it in rollback free/retention!
                 }
                 if (!ok) {
+                    if (h != 0u) {
+                        vision_stream_detail::ScratchSlot partial{};
+                        partial.slot_index = i;
+                        partial.gpu_handle = h;
+                        partial.capacity_bytes = cfg.slot_bytes;
+                        partial.state = vision_stream_detail::SlotState::Free;
+                        new_slots.push_back(partial);
+                    }
                     alloc_ok = false;
                     break;
                 }
@@ -697,7 +708,9 @@ public:
             }
 
             if (!alloc_ok) {
-                // Roll back already allocated slots cleanly (retain any failed free fail-closed!).
+                // Roll back already allocated (and any partial nonzero) slots cleanly,
+                // retaining any failed free fail-closed!
+                bool any_free_failed = false;
                 for (const auto& s : new_slots) {
                     bool freed = false;
                     bool threw = false;
@@ -708,6 +721,7 @@ public:
                         threw = true;
                     }
                     if (!freed) {
+                        any_free_failed = true;
                         std::lock_guard<std::mutex> lk(core_->mu);
                         ++core_->metrics.free_failures;
                         if (threw) ++core_->metrics.free_exceptions;
@@ -716,11 +730,13 @@ public:
                         node_it->gpu_handle = s.gpu_handle;
                         node_it->failed_attempts = 1;
                         core_->pending_gpu_frees.splice(core_->pending_gpu_frees.end(), rollback_nodes, node_it);
-                        // Preserve backend so retry_pending_frees() can reclaim these handles!
-                        core_->backend = backend;
                     }
                 }
                 std::lock_guard<std::mutex> lk(core_->mu);
+                if (any_free_failed) {
+                    // Move backend noexcept so retry_pending_frees() can reclaim retained handles!
+                    core_->backend = std::move(backend);
+                }
                 ++core_->metrics.gpu_alloc_failures;
                 return VisionStreamStatus::GpuAllocFailed;
             }
@@ -806,6 +822,9 @@ public:
                 return VisionStreamStatus::HostBudgetExceeded;
             }
             try {
+                // Copy backend BEFORE mutating slabs / host byte budget / inflight_ops so a
+                // throwing std::function copy leaves zero state mutated!
+                backend_copy = core_->backend;
                 // Pre-insert placeholder slab (host_handle == 0) so commit/rollback is zero-alloc noexcept!
                 core_->slabs.emplace(layer_id, vision_stream_detail::HostWeightSlab{layer_id, 0u, bytes});
             } catch (...) {
@@ -815,7 +834,6 @@ public:
             core_->pinned_host_bytes = next_host_bytes;
             ++core_->inflight_ops;
             captured_epoch = core_->epoch;
-            backend_copy = core_->backend;
         }
 
         // Allocate pinned host slab OUTSIDE core_->mu.
@@ -825,17 +843,38 @@ public:
             alloc_ok = backend_copy.alloc_pinned_host(layer_id, bytes, host_handle) && (host_handle != 0u);
         } catch (...) {
             alloc_ok = false;
-            host_handle = 0;
+            // Do NOT zero host_handle: if backend wrote a nonzero partial handle before
+            // returning false or throwing, free or retain it fail-closed below!
         }
 
         if (!alloc_ok) {
-            // Zero-allocation noexcept rollback of placeholder and host byte budget.
+            bool partial_freed = false;
+            bool partial_free_threw = false;
+            const bool had_partial_handle = (host_handle != 0u);
+            if (had_partial_handle) {
+                try {
+                    partial_freed = backend_copy.free_pinned_host(layer_id, host_handle);
+                } catch (...) {
+                    partial_freed = false;
+                    partial_free_threw = true;
+                }
+            }
+            // Zero-allocation noexcept rollback of placeholder and host byte budget
+            // (+ fail-closed retention of any unfreeable partial host handle!).
             std::lock_guard<std::mutex> lk(core_->mu);
             auto it = core_->slabs.find(layer_id);
             if (it != core_->slabs.end() && it->second.host_handle == 0u) {
                 core_->slabs.erase(it);
             }
             if (core_->pinned_host_bytes >= bytes) core_->pinned_host_bytes -= bytes;
+            if (had_partial_handle && !partial_freed) {
+                ++core_->metrics.free_failures;
+                if (partial_free_threw) ++core_->metrics.free_exceptions;
+                rollback_free_node.front().layer_id = layer_id;
+                rollback_free_node.front().host_handle = host_handle;
+                rollback_free_node.front().failed_attempts = 1;
+                core_->pending_host_frees.splice(core_->pending_host_frees.end(), rollback_free_node);
+            }
             if (core_->inflight_ops > 0) --core_->inflight_ops;
             ++core_->metrics.host_alloc_failures;
             core_->state_cv.notify_all();
@@ -939,19 +978,10 @@ public:
             const uint32_t n = static_cast<uint32_t>(core_->slots.size());
             for (uint32_t step = 0; step < n; ++step) {
                 const uint32_t idx = (core_->next_slot_cursor + step) % n;
-                auto& s = core_->slots[idx];
+                const auto& s = core_->slots[idx];
                 if (s.state == vision_stream_detail::SlotState::Free ||
                     s.state == vision_stream_detail::SlotState::ComputePending) {
                     chosen_slot = idx;
-                    gpu_handle = s.gpu_handle;
-                    had_compute_fence = (s.state == vision_stream_detail::SlotState::ComputePending);
-                    old_compute_fence = s.compute_fence_id;
-                    old_layer_id = s.layer_id;
-                    old_valid_bytes = s.valid_bytes;
-                    s.state = vision_stream_detail::SlotState::Copying;
-                    s.layer_id = layer_id;
-                    s.valid_bytes = bytes;
-                    core_->next_slot_cursor = (idx + 1u) % n;
                     found = true;
                     break;
                 }
@@ -960,9 +990,25 @@ public:
                 ++core_->metrics.ring_busy_rejections;
                 return VisionStreamStatus::RingBusyAllSlotsPinned;
             }
+            // Copy backend BEFORE mutating slot state, cursor, or inflight_ops!
+            try {
+                backend_copy = core_->backend;
+            } catch (...) {
+                ++core_->metrics.alloc_failures;
+                return VisionStreamStatus::AllocFailed;
+            }
+            auto& s = core_->slots[chosen_slot];
+            gpu_handle = s.gpu_handle;
+            had_compute_fence = (s.state == vision_stream_detail::SlotState::ComputePending);
+            old_compute_fence = s.compute_fence_id;
+            old_layer_id = s.layer_id;
+            old_valid_bytes = s.valid_bytes;
+            s.state = vision_stream_detail::SlotState::Copying;
+            s.layer_id = layer_id;
+            s.valid_bytes = bytes;
+            core_->next_slot_cursor = (chosen_slot + 1u) % n;
             ++core_->inflight_ops;
             captured_epoch = core_->epoch;
-            backend_copy = core_->backend;
         }
 
         // Step 1: Wait for prior consumer compute kernel BEFORE overwriting the slot!
@@ -1064,22 +1110,29 @@ public:
             if (core_->closing) return VisionStreamStatus::ShuttingDown;
 
             bool found = false;
-            for (auto& s : core_->slots) {
+            for (const auto& s : core_->slots) {
                 if (s.state == vision_stream_detail::SlotState::Ready && s.layer_id == layer_id) {
                     chosen_slot = s.slot_index;
-                    gpu_handle = s.gpu_handle;
-                    bytes = s.valid_bytes;
-                    bcs_fence_id = s.bcs_fence_id;
-                    s.state = vision_stream_detail::SlotState::WaitingCopy;
                     found = true;
                     break;
                 }
             }
             if (!found) return VisionStreamStatus::SlotNotReady;
 
+            // Copy backend BEFORE mutating slot state or inflight_ops!
+            try {
+                backend_copy = core_->backend;
+            } catch (...) {
+                ++core_->metrics.alloc_failures;
+                return VisionStreamStatus::AllocFailed;
+            }
+            auto& s = core_->slots[chosen_slot];
+            gpu_handle = s.gpu_handle;
+            bytes = s.valid_bytes;
+            bcs_fence_id = s.bcs_fence_id;
+            s.state = vision_stream_detail::SlotState::WaitingCopy;
             ++core_->inflight_ops;
             captured_epoch = core_->epoch;
-            backend_copy = core_->backend;
         }
 
         // Wait on BCS copy-done fence OUTSIDE core_->mu BEFORE exposing slot to compute!
@@ -1160,7 +1213,8 @@ public:
         return VisionStreamStatus::Ok;
     }
 
-    // Validate a copyable ScratchSlotToken against this ring instance and active epoch.
+    // Validate a copyable ScratchSlotToken against this ring instance, active epoch,
+    // and monotonic lease_seq (ABA guard against same-epoch slot+layer+handle reuse).
     VisionStreamStatus validate_token(const ScratchSlotToken& tok) const noexcept {
         if (!tok.valid()) return VisionStreamStatus::InvalidHandle;
         std::lock_guard<std::mutex> lk(core_->mu);
@@ -1176,7 +1230,8 @@ public:
         const auto& s = core_->slots[tok.slot_index];
         if (s.state != vision_stream_detail::SlotState::InCompute ||
             s.gpu_handle != tok.gpu_handle ||
-            s.layer_id != tok.layer_id) {
+            s.layer_id != tok.layer_id ||
+            s.lease_seq != tok.lease_seq) {
             return VisionStreamStatus::InvalidHandle;
         }
         return VisionStreamStatus::Ok;
@@ -1215,8 +1270,8 @@ private:
             if (core_->pending_gpu_frees.empty() && core_->pending_host_frees.empty()) {
                 return VisionStreamStatus::Ok;
             }
-            backend_copy = core_->backend;
             try {
+                backend_copy = core_->backend;
                 gpu_to_try.reserve(core_->pending_gpu_frees.size());
                 for (const auto& r : core_->pending_gpu_frees) gpu_to_try.emplace_back(r.slot_index, r.gpu_handle);
                 host_to_try.reserve(core_->pending_host_frees.size());
@@ -1311,8 +1366,8 @@ private:
                 });
             }
 
-            backend_copy = core_->backend;
             try {
+                backend_copy = core_->backend;
                 for (const auto& s : core_->slots) {
                     if (s.state == vision_stream_detail::SlotState::ComputePending && s.compute_fence_id != 0u) {
                         compute_fences.push_back(s.compute_fence_id);

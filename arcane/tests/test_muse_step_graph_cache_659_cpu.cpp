@@ -58,6 +58,8 @@ struct FakeGpuDriver {
     bool fail_capture = false;
     bool throw_capture = false;
     bool return_zero_handle = false;
+    bool write_partial_handle_on_capture_fail = false;
+    uint64_t forced_next_handle = 0;
     bool fail_fence = false;
     bool throw_fence = false;
     bool fail_destroy = false;
@@ -75,13 +77,23 @@ struct FakeGpuDriver {
                 (void)sink;
             }
             std::lock_guard<std::mutex> lk(mu);
-            if (throw_capture) throw std::runtime_error("injected capture throw");
-            if (fail_capture) return false;
+            if (throw_capture || fail_capture) {
+                if (write_partial_handle_on_capture_fail) {
+                    const uint64_t h = (forced_next_handle != 0u) ? forced_next_handle : ++next_handle;
+                    forced_next_handle = 0;
+                    live_handles.insert(h);
+                    event_log.push_back("partial_capture:" + std::to_string(h));
+                    out_handle = h;
+                }
+                if (throw_capture) throw std::runtime_error("injected capture throw");
+                return false;
+            }
             if (return_zero_handle) {
                 out_handle = 0;
                 return true;
             }
-            const uint64_t h = ++next_handle;
+            const uint64_t h = (forced_next_handle != 0u) ? forced_next_handle : ++next_handle;
+            forced_next_handle = 0;
             live_handles.insert(h);
             event_log.push_back("capture:" + std::to_string(h));
             out_handle = h;
@@ -667,6 +679,182 @@ void test_concurrent_tsan_stress() {
     CHECK(drv.live_handle_count() == 0u);
 }
 
+struct ThrowOnCopyCapture {
+    using Fn = decltype(b70::StepGraphBackend::capture);
+    std::shared_ptr<std::atomic<bool>> arm_throw;
+    Fn inner;
+
+    ThrowOnCopyCapture(std::shared_ptr<std::atomic<bool>> arm, Fn fn)
+        : arm_throw(std::move(arm)), inner(std::move(fn)) {}
+
+    ThrowOnCopyCapture(const ThrowOnCopyCapture& other)
+        : arm_throw(other.arm_throw), inner(other.inner) {
+        if (arm_throw && arm_throw->load(std::memory_order_relaxed)) {
+            throw std::bad_alloc();
+        }
+    }
+    ThrowOnCopyCapture(ThrowOnCopyCapture&&) noexcept = default;
+    ThrowOnCopyCapture& operator=(const ThrowOnCopyCapture&) = default;
+    ThrowOnCopyCapture& operator=(ThrowOnCopyCapture&&) noexcept = default;
+
+    bool operator()(const b70::StepGraphKey& k, uint64_t& out_h) const {
+        return inner(k, out_h);
+    }
+};
+
+void test_partial_capture_throwing_copy_and_aba_incarnation() {
+    // 1. Partial capture handle ownership: if capture writes a nonzero out_handle and then
+    // returns false OR throws, the cache MUST destroy it (or retain in pending_destroys)!
+    {
+        FakeGpuDriver drv;
+        b70::MuseStepGraphCache cache;
+        b70::StepGraphCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_entries = 4;
+        cfg.owner_queue_ids = {1};
+        CHECK(cache.configure(cfg, drv.make_backend()) == b70::StepGraphCacheStatus::Ok);
+
+        // (a) Partial handle + return false -> immediately destroyed, 0 leaks!
+        drv.write_partial_handle_on_capture_fail = true;
+        drv.fail_capture = true;
+        b70::GraphReplayLease l1;
+        CHECK(cache.acquire_or_capture(make_key(10), l1) == b70::StepGraphCacheStatus::CaptureFailed);
+        CHECK(!l1.valid());
+        CHECK(drv.live_handle_count() == 0u);
+        CHECK(cache.metrics().destroys_succeeded == 1u);
+        CHECK(cache.metrics().pending_destroys == 0u);
+
+        // (b) Partial handle + throw -> immediately destroyed, 0 leaks!
+        drv.fail_capture = false;
+        drv.throw_capture = true;
+        b70::GraphReplayLease l2;
+        CHECK(cache.acquire_or_capture(make_key(11), l2) == b70::StepGraphCacheStatus::CaptureFailed);
+        CHECK(!l2.valid());
+        CHECK(drv.live_handle_count() == 0u);
+        CHECK(cache.metrics().destroys_succeeded == 2u);
+        CHECK(cache.metrics().capture_exceptions == 1u);
+        CHECK(cache.metrics().pending_destroys == 0u);
+
+        // (c) Partial handle + throw + destroy failure -> retained in pending_destroys & reclaimed!
+        drv.fail_destroy = true;
+        b70::GraphReplayLease l3;
+        CHECK(cache.acquire_or_capture(make_key(12), l3) == b70::StepGraphCacheStatus::CaptureFailed);
+        CHECK(drv.live_handle_count() == 1u);
+        CHECK(cache.metrics().pending_destroys == 1u);
+        CHECK(cache.pending_destroy_handles().size() == 1u);
+
+        drv.throw_capture = false;
+        drv.write_partial_handle_on_capture_fail = false;
+        drv.fail_destroy = false;
+        CHECK(cache.retry_pending_destroys() == b70::StepGraphCacheStatus::Ok);
+        CHECK(drv.live_handle_count() == 0u);
+        CHECK(cache.metrics().pending_destroys == 0u);
+        CHECK(cache.shutdown() == b70::StepGraphCacheStatus::Ok);
+    }
+
+    // 2. Throwing std::function copy constructor on capture & eviction: zero mutated state!
+    {
+        FakeGpuDriver drv;
+        b70::MuseStepGraphCache cache;
+        b70::StepGraphCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_entries = 2;
+        cfg.eviction_mode = b70::StepGraphEvictionMode::LruSingleEntry;
+        cfg.owner_queue_ids = {1, 2};
+
+        auto arm = std::make_shared<std::atomic<bool>>(false);
+        b70::StepGraphBackend backend = drv.make_backend();
+        backend.capture = ThrowOnCopyCapture(arm, std::move(backend.capture));
+        CHECK(cache.configure(cfg, std::move(backend)) == b70::StepGraphCacheStatus::Ok);
+
+        // Arm throw during fresh miss -> AllocFailed, 0 leaked placeholders, 0 stuck active_captures!
+        arm->store(true, std::memory_order_relaxed);
+        b70::GraphReplayLease l_fail;
+        CHECK(cache.acquire_or_capture(make_key(1), l_fail) == b70::StepGraphCacheStatus::AllocFailed);
+        CHECK(!l_fail.valid());
+        CHECK(cache.metrics().resident_entries == 0u);
+        CHECK(cache.metrics().alloc_failures == 1u);
+        CHECK(drv.live_handle_count() == 0u);
+
+        // Disarm -> fill capacity (2 entries) cleanly.
+        arm->store(false, std::memory_order_relaxed);
+        {
+            b70::GraphReplayLease la, lb;
+            CHECK(cache.acquire_or_capture(make_key(1), la) == b70::StepGraphCacheStatus::Captured);
+            CHECK(cache.acquire_or_capture(make_key(2), lb) == b70::StepGraphCacheStatus::Captured);
+        }
+        CHECK(cache.metrics().resident_entries == 2u);
+
+        // Arm throw during LRU eviction miss -> AllocFailed, BOTH entries stay Live (not stuck Evicting)!
+        arm->store(true, std::memory_order_relaxed);
+        b70::GraphReplayLease l_evict_fail;
+        CHECK(cache.acquire_or_capture(make_key(3), l_evict_fail) == b70::StepGraphCacheStatus::AllocFailed);
+        CHECK(!l_evict_fail.valid());
+        CHECK(cache.metrics().resident_entries == 2u);
+        CHECK(cache.metrics().alloc_failures == 2u);
+
+        // Verify both keys 1 & 2 are still Live and hit immediately, then disarm & shutdown cleanly!
+        {
+            b70::GraphReplayLease hit1, hit2;
+            CHECK(cache.acquire_or_capture(make_key(1), hit1) == b70::StepGraphCacheStatus::CacheHit);
+            CHECK(cache.acquire_or_capture(make_key(2), hit2) == b70::StepGraphCacheStatus::CacheHit);
+        }
+        arm->store(false, std::memory_order_relaxed);
+        CHECK(cache.shutdown() == b70::StepGraphCacheStatus::Ok);
+        CHECK(drv.live_handle_count() == 0u);
+    }
+
+    // 3. Entry incarnation ABA guard: pre-eviction token MUST NOT validate a recaptured entry
+    // in the same generation even when the backend reuses the exact same opaque handle!
+    {
+        FakeGpuDriver drv;
+        b70::MuseStepGraphCache cache;
+        b70::StepGraphCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_entries = 2;
+        cfg.eviction_mode = b70::StepGraphEvictionMode::LruSingleEntry;
+        cfg.owner_queue_ids = {7};
+        CHECK(cache.configure(cfg, drv.make_backend()) == b70::StepGraphCacheStatus::Ok);
+
+        const uint64_t reused_handle = 0xAA55u;
+        drv.forced_next_handle = reused_handle;
+        b70::GraphReplayLease l1;
+        CHECK(cache.acquire_or_capture(make_key(1), l1) == b70::StepGraphCacheStatus::Captured);
+        CHECK(l1.handle() == reused_handle);
+        const auto tok_old = l1.token();
+        CHECK(tok_old.valid());
+        CHECK(cache.validate_token(tok_old) == b70::StepGraphCacheStatus::Ok);
+        l1.release();
+        // Released token with 0 active leases MUST fail validation even before eviction.
+        CHECK(cache.validate_token(tok_old) == b70::StepGraphCacheStatus::InvalidHandle);
+
+        // Evict key(1) via LRU without bumping cache generation!
+        {
+            b70::GraphReplayLease l2, l3;
+            CHECK(cache.acquire_or_capture(make_key(2), l2) == b70::StepGraphCacheStatus::Captured);
+            CHECK(cache.acquire_or_capture(make_key(3), l3) == b70::StepGraphCacheStatus::Captured);
+        }
+
+        // Recapture key(1) with the EXACT SAME opaque handle in the SAME generation!
+        drv.forced_next_handle = reused_handle;
+        b70::GraphReplayLease l1_recap;
+        CHECK(cache.acquire_or_capture(make_key(1), l1_recap) == b70::StepGraphCacheStatus::Captured);
+        const auto tok_new = l1_recap.token();
+        CHECK(tok_new.cache_generation == tok_old.cache_generation);
+        CHECK(tok_new.handle == tok_old.handle);
+        CHECK(tok_new.entry_incarnation != tok_old.entry_incarnation);
+
+        // Pre-eviction token MUST be rejected by entry_incarnation ABA guard!
+        CHECK(cache.validate_token(tok_old) == b70::StepGraphCacheStatus::InvalidHandle);
+        CHECK(cache.validate_token(tok_new) == b70::StepGraphCacheStatus::Ok);
+        CHECK(cache.validate_lease(l1_recap) == b70::StepGraphCacheStatus::Ok);
+
+        l1_recap.release();
+        CHECK(cache.shutdown() == b70::StepGraphCacheStatus::Ok);
+        CHECK(drv.live_handle_count() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -678,6 +866,7 @@ int main() {
     test_foreign_cache_and_stale_generation_rejection();
     test_invalidate_stale_epochs();
     test_concurrent_tsan_stress();
+    test_partial_capture_throwing_copy_and_aba_incarnation();
 
     std::printf("test_muse_step_graph_cache_659_cpu: %d/%d checks passed\n",
                 g_checks - g_failures, g_checks);

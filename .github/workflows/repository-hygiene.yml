@@ -1530,6 +1530,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_fitq2_conformance_687_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test

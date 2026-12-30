@@ -312,15 +312,17 @@ struct StepGraphCacheMetrics {
     bool enabled = false;
 };
 
-// Copyable identity token captured from a GraphReplayLease for cross-cache / stale-generation checks.
+// Copyable identity token captured from a GraphReplayLease for cross-cache / stale-generation / ABA checks.
 struct StepGraphLeaseToken {
     uint64_t cache_instance_id = 0;
     uint64_t cache_generation = 0;
+    uint64_t entry_incarnation = 0;
     uint64_t handle = 0;
     StepGraphKey key{};
 
     bool valid() const noexcept {
-        return cache_instance_id != 0u && cache_generation != 0u && handle != 0u && key.valid();
+        return cache_instance_id != 0u && cache_generation != 0u &&
+               entry_incarnation != 0u && handle != 0u && key.valid();
     }
 };
 
@@ -343,6 +345,7 @@ struct PendingDestroyRecord {
 struct CacheEntry {
     StepGraphKey key{};
     uint64_t handle = 0;
+    uint64_t entry_incarnation = 0;
     uint64_t use_seq = 0;
     uint64_t active_leases = 0;
     EntryState state = EntryState::Capturing;
@@ -365,6 +368,7 @@ struct CacheCore {
     StepGraphBackend backend{};
 
     uint64_t next_use_seq = 0;
+    uint64_t next_entry_incarnation = 0;
     uint64_t active_leases_total = 0;
     uint64_t active_captures = 0;
     uint64_t evictions_in_flight = 0;
@@ -400,10 +404,12 @@ public:
           entry_(std::move(other.entry_)),
           cache_instance_id_(other.cache_instance_id_),
           cache_generation_(other.cache_generation_),
+          entry_incarnation_(other.entry_incarnation_),
           handle_(other.handle_),
           key_(other.key_) {
         other.cache_instance_id_ = 0;
         other.cache_generation_ = 0;
+        other.entry_incarnation_ = 0;
         other.handle_ = 0;
         other.key_ = {};
     }
@@ -415,10 +421,12 @@ public:
             entry_ = std::move(other.entry_);
             cache_instance_id_ = other.cache_instance_id_;
             cache_generation_ = other.cache_generation_;
+            entry_incarnation_ = other.entry_incarnation_;
             handle_ = other.handle_;
             key_ = other.key_;
             other.cache_instance_id_ = 0;
             other.cache_generation_ = 0;
+            other.entry_incarnation_ = 0;
             other.handle_ = 0;
             other.key_ = {};
         }
@@ -430,7 +438,7 @@ public:
     }
 
     bool valid() const noexcept {
-        return core_ != nullptr && entry_ != nullptr && handle_ != 0u;
+        return core_ != nullptr && entry_ != nullptr && handle_ != 0u && entry_incarnation_ != 0u;
     }
 
     explicit operator bool() const noexcept { return valid(); }
@@ -439,10 +447,11 @@ public:
     const StepGraphKey& key() const noexcept { return key_; }
     uint64_t cache_instance_id() const noexcept { return cache_instance_id_; }
     uint64_t cache_generation() const noexcept { return cache_generation_; }
+    uint64_t entry_incarnation() const noexcept { return entry_incarnation_; }
 
     StepGraphLeaseToken token() const noexcept {
         if (!valid()) return {};
-        return StepGraphLeaseToken{cache_instance_id_, cache_generation_, handle_, key_};
+        return StepGraphLeaseToken{cache_instance_id_, cache_generation_, entry_incarnation_, handle_, key_};
     }
 
     void release() noexcept {
@@ -453,6 +462,7 @@ public:
         core_.reset();
         cache_instance_id_ = 0;
         cache_generation_ = 0;
+        entry_incarnation_ = 0;
         handle_ = 0;
         key_ = {};
     }
@@ -464,12 +474,14 @@ private:
                      std::shared_ptr<muse_step_graph_detail::CacheEntry> entry,
                      uint64_t instance_id,
                      uint64_t generation,
+                     uint64_t entry_incarnation,
                      uint64_t handle,
                      const StepGraphKey& key) noexcept
         : core_(std::move(core)),
           entry_(std::move(entry)),
           cache_instance_id_(instance_id),
           cache_generation_(generation),
+          entry_incarnation_(entry_incarnation),
           handle_(handle),
           key_(key) {}
 
@@ -477,6 +489,7 @@ private:
     std::shared_ptr<muse_step_graph_detail::CacheEntry> entry_;
     uint64_t cache_instance_id_ = 0;
     uint64_t cache_generation_ = 0;
+    uint64_t entry_incarnation_ = 0;
     uint64_t handle_ = 0;
     StepGraphKey key_{};
 };
@@ -728,7 +741,7 @@ public:
                         ++core_->active_leases_total;
                         core_->metrics.active_leases = core_->active_leases_total;
                         out_lease = GraphReplayLease(
-                            core_, e, core_->instance_id, core_->generation, e->handle, e->key);
+                            core_, e, core_->instance_id, core_->generation, e->entry_incarnation, e->handle, e->key);
                         return StepGraphCacheStatus::CacheHit;
                     }
                     // Same key is currently Capturing or Evicting on another thread: wait and retry.
@@ -783,8 +796,6 @@ public:
                     if (occupied >= core_->max_entries) {
                         // Capacity reached: select eviction victim(s) from Live unpinned entries.
                         evict_mode = core_->eviction_mode;
-                        queues_copy = core_->owner_queue_ids;
-                        backend_copy = core_->backend;
 
                         if (evict_mode == StepGraphEvictionMode::LruSingleEntry) {
                             std::shared_ptr<muse_step_graph_detail::CacheEntry> victim;
@@ -816,6 +827,15 @@ public:
                                         : StepGraphCacheStatus::PendingDestroysRemaining;
                                 }
                             } else {
+                                // Reserve evict_victims and copy queues/backend BEFORE mutating victim state!
+                                try {
+                                    evict_victims.reserve(1);
+                                    queues_copy = core_->owner_queue_ids;
+                                    backend_copy = core_->backend;
+                                } catch (...) {
+                                    ++core_->metrics.alloc_failures;
+                                    return StepGraphCacheStatus::AllocFailed;
+                                }
                                 victim->state = muse_step_graph_detail::EntryState::Evicting;
                                 evict_victims.push_back(std::move(victim));
                                 evict_spare_nodes.splice(evict_spare_nodes.end(), prealloc_pending_node);
@@ -850,12 +870,14 @@ public:
                                         : StepGraphCacheStatus::PendingDestroysRemaining;
                                 }
                             } else {
-                                // Pre-allocate spare pending-destroy nodes for the entire ClearAll batch.
+                                // Pre-allocate spare pending-destroy nodes and copy queues/backend BEFORE mutating state!
                                 try {
                                     evict_victims.reserve(unpinned_count);
                                     while (evict_spare_nodes.size() < unpinned_count) {
                                         evict_spare_nodes.emplace_back();
                                     }
+                                    queues_copy = core_->owner_queue_ids;
+                                    backend_copy = core_->backend;
                                 } catch (...) {
                                     ++core_->metrics.alloc_failures;
                                     return StepGraphCacheStatus::AllocFailed;
@@ -872,8 +894,11 @@ public:
                             }
                         }
                     } else {
-                        // Room available: insert Capturing placeholder BEFORE releasing mu.
+                        // Room available: copy backend & queues BEFORE inserting Capturing placeholder
+                        // so a throwing std::function/vector copy mutates zero cache state!
                         try {
+                            backend_copy = core_->backend;
+                            queues_copy = core_->owner_queue_ids;
                             auto [ins_it, inserted] = core_->entries.emplace(key, new_entry);
                             if (!inserted) {
                                 retry_loop = true;
@@ -882,8 +907,6 @@ public:
                                 ++core_->metrics.misses;
                                 ++core_->active_captures;
                                 captured_gen = core_->generation;
-                                backend_copy = core_->backend;
-                                queues_copy = core_->owner_queue_ids;
                             }
                         } catch (...) {
                             ++core_->metrics.alloc_failures;
@@ -918,15 +941,40 @@ public:
             } catch (...) {
                 capture_ok = false;
                 capture_threw = true;
-                new_handle = 0;
+                // Do NOT zero new_handle: if backend wrote a nonzero partial handle before
+                // returning false or throwing, we must destroy or retain it fail-closed!
             }
 
             if (!capture_ok) {
-                // Zero-allocation noexcept rollback of Capturing placeholder.
+                bool partial_destroyed = false;
+                bool partial_destroy_threw = false;
+                const bool had_partial_handle = (new_handle != 0u);
+                if (had_partial_handle) {
+                    try {
+                        partial_destroyed = backend_copy.destroy(new_handle);
+                    } catch (...) {
+                        partial_destroyed = false;
+                        partial_destroy_threw = true;
+                    }
+                }
+                // Zero-allocation noexcept rollback of Capturing placeholder (+ retain partial handle if destroy failed).
                 std::lock_guard<std::mutex> lk(core_->mu);
                 auto it = core_->entries.find(key);
                 if (it != core_->entries.end() && it->second == new_entry) {
                     core_->entries.erase(it);
+                }
+                if (had_partial_handle) {
+                    if (partial_destroyed) {
+                        ++core_->metrics.destroys_succeeded;
+                    } else {
+                        ++core_->metrics.destroy_failures;
+                        if (partial_destroy_threw) ++core_->metrics.destroy_exceptions;
+                        prealloc_pending_node.front().handle = new_handle;
+                        prealloc_pending_node.front().key = key;
+                        prealloc_pending_node.front().failed_attempts = 1;
+                        core_->pending_destroys.splice(core_->pending_destroys.end(), prealloc_pending_node);
+                        core_->metrics.pending_destroys = core_->pending_destroys.size();
+                    }
                 }
                 if (core_->active_captures > 0) --core_->active_captures;
                 ++core_->metrics.capture_failures;
@@ -948,6 +996,7 @@ public:
                     // Keep active_captures incremented until we destroy `new_handle` below!
                 } else {
                     new_entry->handle = new_handle;
+                    new_entry->entry_incarnation = ++core_->next_entry_incarnation;
                     new_entry->state = muse_step_graph_detail::EntryState::Live;
                     new_entry->use_seq = ++core_->next_use_seq;
                     new_entry->active_leases = 1;
@@ -964,7 +1013,8 @@ public:
                     core_->metrics.resident_entries = live_count_locked();
 
                     out_lease = GraphReplayLease(
-                        core_, new_entry, core_->instance_id, core_->generation, new_handle, key);
+                        core_, new_entry, core_->instance_id, core_->generation,
+                        new_entry->entry_incarnation, new_handle, key);
                     core_->state_cv.notify_all();
                     return StepGraphCacheStatus::Captured;
                 }
@@ -1014,13 +1064,16 @@ public:
         auto it = core_->entries.find(lease.key());
         if (it == core_->entries.end() ||
             it->second->state != muse_step_graph_detail::EntryState::Live ||
-            it->second->handle != lease.handle()) {
+            it->second->handle != lease.handle() ||
+            it->second->entry_incarnation != lease.entry_incarnation() ||
+            it->second->active_leases == 0u) {
             return StepGraphCacheStatus::InvalidHandle;
         }
         return StepGraphCacheStatus::Ok;
     }
 
-    // Validate a copyable StepGraphLeaseToken against this cache instance and generation.
+    // Validate a copyable StepGraphLeaseToken against this cache instance, generation,
+    // monotonic entry incarnation (ABA guard), and active lease count.
     StepGraphCacheStatus validate_token(const StepGraphLeaseToken& tok) const noexcept {
         if (!tok.valid()) return StepGraphCacheStatus::InvalidHandle;
         std::lock_guard<std::mutex> lk(core_->mu);
@@ -1035,7 +1088,9 @@ public:
         auto it = core_->entries.find(tok.key);
         if (it == core_->entries.end() ||
             it->second->state != muse_step_graph_detail::EntryState::Live ||
-            it->second->handle != tok.handle) {
+            it->second->handle != tok.handle ||
+            it->second->entry_incarnation != tok.entry_incarnation ||
+            it->second->active_leases == 0u) {
             return StepGraphCacheStatus::InvalidHandle;
         }
         return StepGraphCacheStatus::Ok;
@@ -1171,8 +1226,8 @@ private:
             std::lock_guard<std::mutex> lk(core_->mu);
             if (core_->pending_destroys.empty()) return StepGraphCacheStatus::Ok;
             if (!core_->backend.destroy) return StepGraphCacheStatus::PendingDestroysRemaining;
-            backend_copy = core_->backend;
             try {
+                backend_copy = core_->backend;
                 handles_to_try.reserve(core_->pending_destroys.size());
                 for (const auto& r : core_->pending_destroys) handles_to_try.push_back(r.handle);
             } catch (...) {
