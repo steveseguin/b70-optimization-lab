@@ -67,9 +67,15 @@
 #include <unistd.h>
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(__SYCL_DEVICE_ONLY__)
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && \
+    !defined(__SYCL_DEVICE_ONLY__)
 #define B70_PCKPT_SHA_NI 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
 #include <cpuid.h>
+#endif
 #include <immintrin.h>
 #else
 #define B70_PCKPT_SHA_NI 0
@@ -113,6 +119,17 @@ inline constexpr uint32_t kSha256K[64] = {
 // SHA-NI + SSE4.1 + SSSE3, checked once per process with CPUID.
 inline bool sha_ni_supported() noexcept {
     static const bool ok = [] {
+#if defined(_MSC_VER)
+        int regs[4] = {};
+        __cpuid(regs, 0);
+        if (regs[0] < 7) return false;
+        __cpuid(regs, 1);
+        const bool sse = (static_cast<unsigned>(regs[2]) & (1u << 19)) != 0 &&
+                         (static_cast<unsigned>(regs[2]) & (1u << 9)) != 0;   // SSE4.1, SSSE3
+        if (!sse) return false;
+        __cpuidex(regs, 7, 0);
+        return (static_cast<unsigned>(regs[1]) & (1u << 29)) != 0;   // SHA
+#else
         unsigned a = 0, b = 0, c = 0, d = 0;
         if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
         const bool sse = (c & (1u << 19)) != 0 && (c & (1u << 9)) != 0;   // SSE4.1, SSSE3
@@ -120,16 +137,24 @@ inline bool sha_ni_supported() noexcept {
         a = b = c = d = 0;
         __cpuid_count(7, 0, a, b, c, d);
         return (b & (1u << 29)) != 0;   // SHA
+#endif
     }();
     return ok;
 }
 
 // `nblocks` 64-byte blocks through the SHA-NI rounds (state in the usual a..h order).
-__attribute__((target("sha,sse4.1,ssse3"))) inline void sha256_blocks_ni(uint32_t* state, const uint8_t* p,
-                                                                          size_t nblocks) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("sha,sse4.1,ssse3")))
+#endif
+inline void sha256_blocks_ni(uint32_t* state, const uint8_t* p, size_t nblocks) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    using UnalignedM128i = __m128i_u;
+#else
+    using UnalignedM128i = __m128i;
+#endif
     const __m128i kBswap = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
-    __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(state));
-    __m128i st1 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(state + 4));
+    __m128i tmp = _mm_loadu_si128(reinterpret_cast<const UnalignedM128i*>(state));
+    __m128i st1 = _mm_loadu_si128(reinterpret_cast<const UnalignedM128i*>(state + 4));
     tmp = _mm_shuffle_epi32(tmp, 0xB1);        // CDAB
     st1 = _mm_shuffle_epi32(st1, 0x1B);        // EFGH
     __m128i st0 = _mm_alignr_epi8(tmp, st1, 8);   // ABEF
@@ -137,18 +162,20 @@ __attribute__((target("sha,sse4.1,ssse3"))) inline void sha256_blocks_ni(uint32_
     for (; nblocks > 0; --nblocks, p += 64) {
         const __m128i save0 = st0, save1 = st1;
         __m128i x[4];
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 16
+#endif
         for (int i = 0; i < 16; ++i) {
             __m128i& w = x[i & 3];
             if (i < 4) {
-                w = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p + 16 * i)), kBswap);
+                w = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const UnalignedM128i*>(p + 16 * i)), kBswap);
             } else {
                 // W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] for the four words of group i.
                 const __m128i prev = x[(i + 3) & 3];
                 w = _mm_add_epi32(_mm_sha256msg1_epu32(w, x[(i + 1) & 3]), _mm_alignr_epi8(prev, x[(i + 2) & 3], 4));
                 w = _mm_sha256msg2_epu32(w, prev);
             }
-            __m128i m = _mm_add_epi32(w, _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(kSha256K + 4 * i)));
+            __m128i m = _mm_add_epi32(w, _mm_loadu_si128(reinterpret_cast<const UnalignedM128i*>(kSha256K + 4 * i)));
             st1 = _mm_sha256rnds2_epu32(st1, st0, m);
             m = _mm_shuffle_epi32(m, 0x0E);
             st0 = _mm_sha256rnds2_epu32(st0, st1, m);
@@ -160,8 +187,8 @@ __attribute__((target("sha,sse4.1,ssse3"))) inline void sha256_blocks_ni(uint32_
     st1 = _mm_shuffle_epi32(st1, 0xB1);        // DCHG
     st0 = _mm_blend_epi16(tmp, st1, 0xF0);     // DCBA
     st1 = _mm_alignr_epi8(st1, tmp, 8);        // HGFE
-    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(state), st0);
-    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(state + 4), st1);
+    _mm_storeu_si128(reinterpret_cast<UnalignedM128i*>(state), st0);
+    _mm_storeu_si128(reinterpret_cast<UnalignedM128i*>(state + 4), st1);
 }
 #else
 inline bool sha_ni_supported() noexcept { return false; }
