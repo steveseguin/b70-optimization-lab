@@ -466,13 +466,15 @@ void test_partial_image_straddle_forced_prefix_miss_and_rollback_replay() {
         CHECK(plan.spans_requiring_rows == 1);
 
         // Chunk 1: [106, 110) -> must materialize id0 lazily and return rows [6..10), PINNING id0!
-        const auto c1 = cache.acquire_rows_for_chunk(sess, 106, 110, enc);
-        CHECK(c1.status == LazyImageStatus::Ok && c1.slices.size() == 1);
-        CHECK(c1.slices[0].row_offset == 6 && c1.slices[0].row_count == 4);
-        CHECK(c1.slices[0].data()[0] == expected_row_value(id0, src0, 6, 0, 9));
-        CHECK(cache.stats().pinned_entry_count == 1);
+        {
+            const auto c1 = cache.acquire_rows_for_chunk(sess, 106, 110, enc);
+            CHECK(c1.status == LazyImageStatus::Ok && c1.slices.size() == 1);
+            CHECK(c1.slices[0].row_offset == 6 && c1.slices[0].row_count == 4);
+            CHECK(c1.slices[0].data()[0] == expected_row_value(id0, src0, 6, 0, 9));
+            CHECK(cache.stats().pinned_entry_count == 1);
+        }
 
-        // Releasing consumed before 110 MUST keep id0 pinned because prompt_end == 116 > 110!
+        // Even after c1's slice drops, releasing consumed before 110 MUST keep id0 pinned (prompt_end == 116 > 110)!
         cache.release_consumed_before(sess, 110);
         CHECK(cache.stats().pinned_entry_count == 1);
 
@@ -492,16 +494,21 @@ void test_partial_image_straddle_forced_prefix_miss_and_rollback_replay() {
         }
 
         // Chunk 2: [110, 116) -> hits STILL-RESIDENT pinned id0 (0 extra encodes!) for rows [10..16).
-        const uint64_t enc_before_c2 = encodes.load(std::memory_order_relaxed);
-        const auto c2 = cache.acquire_rows_for_chunk(sess, 110, 116, enc);
-        CHECK(c2.status == LazyImageStatus::Ok && c2.slices.size() == 1);
-        CHECK(encodes.load(std::memory_order_relaxed) == enc_before_c2);
-        CHECK(c2.slices[0].row_offset == 10 && c2.slices[0].row_count == 6);
-        CHECK(c2.slices[0].data()[0] == expected_row_value(id0, src0, 10, 0, 9));
-
-        // Now release after last consumer 116 -> id0 unpins!
-        cache.release_consumed_before(sess, 116);
+        {
+            const uint64_t enc_before_c2 = encodes.load(std::memory_order_relaxed);
+            const auto c2 = cache.acquire_rows_for_chunk(sess, 110, 116, enc);
+            CHECK(c2.status == LazyImageStatus::Ok && c2.slices.size() == 1);
+            CHECK(encodes.load(std::memory_order_relaxed) == enc_before_c2);
+            CHECK(c2.slices[0].row_offset == 10 && c2.slices[0].row_count == 6);
+            CHECK(c2.slices[0].data()[0] == expected_row_value(id0, src0, 10, 0, 9));
+            // While c2's slice is still live, even releasing the request span pin keeps id0 leased!
+            cache.release_consumed_before(sess, 116);
+            CHECK(cache.stats().pinned_entry_count == 1);
+            CHECK(cache.stats().active_slice_leases == 1);
+        }
+        // Now c2's slice has dropped AND span pin was released -> id0 unpins cleanly!
         CHECK(cache.stats().pinned_entry_count == 0);
+        CHECK(cache.stats().active_slice_leases == 0);
     }
 
     // 2. Evict id0 by filling cache with id1 & id2, then test FORCED PREFIX-MISS lazy re-encode!
@@ -695,6 +702,231 @@ void test_fault_injection_oversize_failed_encode_cancel_and_exceptions() {
     CHECK(cache.stats().active_encodes == 0);
 }
 
+// Wave AT post-audit hardening regressions:
+//   (a) 0 allocation on oversized spans, concurrent global source cap, replacement peak cap;
+//   (b) two-cache foreign-session rejection across ALL APIs with zero state mutations;
+//   (c) 1-image cap with retained LazyImageRowSlice across release / eviction / async thread / shutdown / dtor!
+void test_wave_at_zero_alloc_foreign_handle_and_row_slice_leases() {
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kDim = 32;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 2048 B
+
+    // ---- (a) Zero allocation on oversized spans + global concurrent cap + replacement peak cap ----
+    {
+        LazyImageRowCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_resident_row_bytes = kImgRowBytes * 2u;
+        cfg.max_request_source_bytes = 2048u;
+        cfg.max_total_source_bytes = 2048u;
+
+        LazyImageRowCache cache(cfg);
+        std::atomic<uint64_t> src_alloc_calls{0};
+        cache.set_allocation_fault_injector([&](const char* site) {
+            if (std::strcmp(site, "register_span_source_alloc") == 0 ||
+                std::strcmp(site, "attach_source_alloc") == 0) {
+                src_alloc_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        const auto id1 = make_identity(9001, 1, 1280, 720, kRows, kDim);
+        const auto id2 = make_identity(9002, 1, 1280, 720, kRows, kDim);
+        const auto src_huge = make_source_bytes(1, 4096);
+        const auto src_1500 = make_source_bytes(2, 1500);
+        const auto src_1024 = make_source_bytes(3, 1024);
+
+        auto s1 = cache.begin_request(1);
+        // Oversized register_span -> rejected BEFORE allocating a single source byte!
+        CHECK(cache.register_span(s1, id1, 0, src_huge).status == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(src_alloc_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(cache.stats().active_request_source_bytes == 0);
+
+        // Register 1500 B cleanly -> exactly 1 source allocation.
+        const auto r1 = cache.register_span(s1, id1, 0, src_1500);
+        CHECK(r1.status == LazyImageStatus::Ok);
+        CHECK(src_alloc_calls.load(std::memory_order_relaxed) == 1);
+
+        // Oversized attach_span_source AND replacement exceeding transient peak (1500 + 1024 > 2048) -> 0 new allocs!
+        CHECK(cache.attach_span_source(s1, r1.span_index, src_huge) == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(cache.attach_span_source(s1, r1.span_index, src_1024) == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(src_alloc_calls.load(std::memory_order_relaxed) == 1);
+        CHECK(cache.stats().active_request_source_bytes == 1500u);
+
+        // Concurrent request 2 trying to add 1024 B exceeds global max_total_source_bytes (1500 + 1024 > 2048) -> 0 allocs!
+        auto s2 = cache.begin_request(2);
+        CHECK(cache.register_span(s2, id2, 0, src_1024).status == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(src_alloc_calls.load(std::memory_order_relaxed) == 1);
+        CHECK(cache.stats().active_request_source_bytes == 1500u);
+
+        s1.close();
+        s2.close();
+        CHECK(cache.stats().active_request_source_bytes == 0);
+        cache.shutdown();
+    }
+
+    // ---- (b) Two-cache foreign-session rejection across ALL APIs with ZERO state mutations ----
+    {
+        LazyImageRowCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_resident_row_bytes = kImgRowBytes * 2u;
+        cfg.max_request_source_bytes = 4096u;
+
+        LazyImageRowCache cache_a(cfg);
+        LazyImageRowCache cache_b(cfg);
+        CHECK(cache_a.instance_id() != cache_b.instance_id());
+
+        std::atomic<uint64_t> enc_a{0}, enc_b{0};
+        auto fn_a = make_deterministic_encoder(&enc_a, 10);
+        auto fn_b = make_deterministic_encoder(&enc_b, 20);
+
+        const auto id_a = make_identity(9101, 1, 1280, 720, kRows, kDim);
+        const auto id_b = make_identity(9102, 1, 1280, 720, kRows, kDim);
+        const auto src_a = make_source_bytes(10, 512);
+        const auto src_b = make_source_bytes(20, 512);
+
+        auto sess_a = cache_a.begin_request(1);
+        auto sess_b = cache_b.begin_request(1);
+        CHECK(cache_a.register_span(sess_a, id_a, 0, src_a).status == LazyImageStatus::Ok);
+        CHECK(cache_b.register_span(sess_b, id_b, 0, src_b).status == LazyImageStatus::Ok);
+        CHECK(cache_a.plan_replay(sess_a, 0).status == LazyImageStatus::Ok);
+        CHECK(cache_b.plan_replay(sess_b, 0).status == LazyImageStatus::Ok);
+        CHECK(cache_a.acquire_rows_for_chunk(sess_a, 0, 16, fn_a).status == LazyImageStatus::Ok);
+        CHECK(cache_b.acquire_rows_for_chunk(sess_b, 0, 16, fn_b).status == LazyImageStatus::Ok);
+
+        const auto st_a_before = cache_a.stats();
+        const auto st_b_before = cache_b.stats();
+
+        // Pass cache_a's session handle to EVERY API on cache_b -> all fail closed with ForeignSession!
+        CHECK(cache_b.register_span(sess_a, id_a, 64, src_a).status == LazyImageStatus::ForeignSession);
+        CHECK(cache_b.attach_span_source(sess_a, 0, src_a) == LazyImageStatus::ForeignSession);
+        CHECK(cache_b.plan_replay(sess_a, 8).status == LazyImageStatus::ForeignSession);
+        CHECK(cache_b.acquire_rows_for_chunk(sess_a, 0, 16, fn_b).status == LazyImageStatus::ForeignSession);
+        CHECK(cache_b.release_consumed_before(sess_a, 16, true) == LazyImageStatus::ForeignSession);
+
+        const auto st_a_after = cache_a.stats();
+        const auto st_b_after = cache_b.stats();
+        CHECK(st_b_after.foreign_session_rejections == st_b_before.foreign_session_rejections + 5u);
+        // Zero mutations on cache_a or cache_b resident/source/identity state!
+        CHECK(st_a_after.identities_registered == st_a_before.identities_registered);
+        CHECK(st_a_after.active_request_source_bytes == st_a_before.active_request_source_bytes);
+        CHECK(st_a_after.resident_row_bytes == st_a_before.resident_row_bytes);
+        CHECK(st_b_after.identities_registered == st_b_before.identities_registered);
+        CHECK(st_b_after.active_request_source_bytes == st_b_before.active_request_source_bytes);
+        CHECK(st_b_after.resident_row_bytes == st_b_before.resident_row_bytes);
+        CHECK(enc_b.load(std::memory_order_relaxed) == 1);
+
+        sess_a.close();
+        sess_b.close();
+        cache_a.shutdown();
+        cache_b.shutdown();
+    }
+
+    // ---- (c) 1-image cap with retained RowSlice across release / eviction / async thread / shutdown / dtor ----
+    {
+        LazyImageRowCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_resident_row_bytes = kImgRowBytes; // EXACT 1-image cap!
+        cfg.max_request_source_bytes = 4096u;
+
+        LazyImageRowCache cache(cfg);
+        std::atomic<uint64_t> encodes{0};
+        auto enc = make_deterministic_encoder(&encodes, 33);
+
+        const auto id1 = make_identity(9201, 1, 1280, 720, kRows, kDim);
+        const auto id2 = make_identity(9202, 1, 1280, 720, kRows, kDim);
+        const auto src1 = make_source_bytes(31, 512);
+        const auto src2 = make_source_bytes(32, 512);
+
+        LazyImageRowSlice retained_slice{};
+        {
+            auto s1 = cache.begin_request(7);
+            CHECK(cache.register_span(s1, id1, 0, src1).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(s1, 0).status == LazyImageStatus::Ok);
+            auto acq = cache.acquire_rows_for_chunk(s1, 0, 16, enc);
+            CHECK(acq.status == LazyImageStatus::Ok && acq.slices.size() == 1);
+            retained_slice = std::move(acq.slices[0]);
+            // Release request-level pin AND close RequestSession while STILL holding retained_slice!
+            CHECK(cache.release_consumed_before(s1, 16, true) == LazyImageStatus::Ok);
+        }
+
+        // Request is closed, yet retained_slice STILL pins resident_row_bytes under the 1-image cap!
+        {
+            const auto st = cache.stats();
+            CHECK(st.active_requests == 0);
+            CHECK(st.active_slice_leases == 1);
+            CHECK(st.pinned_entry_count == 1);
+            CHECK(st.resident_row_bytes == kImgRowBytes);
+            CHECK(cache.has_resident_rows(7, id1));
+        }
+
+        // Another request trying to materialize id2 MUST fail RowBudgetExceeded (cannot evict leased id1!).
+        {
+            auto s2 = cache.begin_request(8);
+            CHECK(cache.register_span(s2, id2, 0, src2).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(s2, 0).status == LazyImageStatus::Ok);
+            CHECK(cache.acquire_rows_for_chunk(s2, 0, 16, enc).status == LazyImageStatus::RowBudgetExceeded);
+            CHECK(cache.stats().resident_row_bytes == kImgRowBytes);
+            CHECK(cache.stats().pinned_eviction_skips >= 1);
+            CHECK(retained_slice.data()[0] == expected_row_value(id1, src1, 0, 0, 33));
+        }
+
+        // Move retained_slice onto an async consumer thread; once dropped there, id2 immediately succeeds!
+        std::atomic<bool> async_started{false};
+        std::atomic<bool> async_release{false};
+        std::thread consumer([slice = std::move(retained_slice), &async_started, &async_release, &id1, &src1]() mutable {
+            async_started.store(true, std::memory_order_release);
+            while (!async_release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            CHECK(slice.data()[0] == expected_row_value(id1, src1, 0, 0, 33));
+            // slice drops on thread exit, releasing RowLease cleanly!
+        });
+        while (!async_started.load(std::memory_order_acquire)) std::this_thread::yield();
+        CHECK(cache.stats().active_slice_leases == 1);
+        async_release.store(true, std::memory_order_release);
+        consumer.join();
+
+        CHECK(cache.stats().active_slice_leases == 0);
+        CHECK(cache.stats().pinned_entry_count == 0);
+
+        // Now id2 evicts id1 cleanly; retain slice2 across cache.shutdown() (zero deadlock, zero UAF, bytes stay accounted!).
+        LazyImageRowSlice slice2{};
+        {
+            auto s2 = cache.begin_request(8);
+            CHECK(cache.register_span(s2, id2, 0, src2).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(s2, 0).status == LazyImageStatus::Ok);
+            auto acq2 = cache.acquire_rows_for_chunk(s2, 0, 16, enc);
+            CHECK(acq2.status == LazyImageStatus::Ok && acq2.slices.size() == 1);
+            slice2 = std::move(acq2.slices[0]);
+        }
+        cache.shutdown();
+        CHECK(!cache.enabled());
+        CHECK(cache.stats().active_slice_leases == 1);
+        CHECK(cache.stats().resident_row_bytes == kImgRowBytes);
+        CHECK(slice2.data()[0] == expected_row_value(id2, src2, 0, 0, 33));
+
+        // Dropping slice2 after shutdown() releases the detached entry cleanly to 0 bytes!
+        slice2 = LazyImageRowSlice{};
+        CHECK(cache.stats().active_slice_leases == 0);
+        CHECK(cache.stats().resident_row_bytes == 0);
+        CHECK(cache.stats().resident_entry_count == 0);
+
+        // Retained slice outliving ~LazyImageRowCache() completely (weak_ptr<Core> safety + zero ASan leak)!
+        LazyImageRowSlice outlived{};
+        {
+            auto ephemeral = std::make_unique<LazyImageRowCache>(cfg);
+            auto se = ephemeral->begin_request(9);
+            CHECK(ephemeral->register_span(se, id1, 0, src1).status == LazyImageStatus::Ok);
+            CHECK(ephemeral->plan_replay(se, 0).status == LazyImageStatus::Ok);
+            auto ae = ephemeral->acquire_rows_for_chunk(se, 0, 16, enc);
+            CHECK(ae.status == LazyImageStatus::Ok && ae.slices.size() == 1);
+            outlived = std::move(ae.slices[0]);
+            se.close();
+        } // ephemeral destroyed while outlived is still alive!
+        CHECK(outlived.data()[0] == expected_row_value(id1, src1, 0, 0, 33));
+        outlived = LazyImageRowSlice{};
+    }
+}
+
 } // namespace
 
 int main() {
@@ -704,6 +936,7 @@ int main() {
     test_identity_distinction_position_geometry_projector_precision_epoch();
     test_partial_image_straddle_forced_prefix_miss_and_rollback_replay();
     test_fault_injection_oversize_failed_encode_cancel_and_exceptions();
+    test_wave_at_zero_alloc_foreign_handle_and_row_slice_leases();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);
