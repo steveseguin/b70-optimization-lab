@@ -1275,6 +1275,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     int hot_streak_ = 0, cold_streak_ = 0;
     bool adaptive_draft_ = false;
+    // Wave-AK (#590): opt-in default-OFF full trained 16-row DFlash-2 forward geometry with shorter verify prefix.
+    static bool df2_full_forward_flag() noexcept {
+        static const bool on = env_flag("B70_MUSE_DFLASH_FULL_FORWARD", false);
+        return on;
+    }
+    const bool df2_full_forward_ = df2_full_forward_flag();
     // Wave-2AP Track B: shared-seed Gumbel DFlash-2 proposal selector (B70_MUSE_DF2_GUMBEL=0 exact rollback).
     const bool df2_gumbel_enabled_ = muse::df2::parse_df2_gumbel_enabled(std::getenv("B70_MUSE_DF2_GUMBEL"));
     const int df2_gumbel_pool_ = muse::df2::parse_df2_gumbel_pool(std::getenv("B70_MUSE_DF2_GUMBEL_POOL"));
@@ -3385,6 +3391,9 @@ public:
             std::fprintf(stderr, "[Muse] DFlash-2 fast draft in lossless: %s (kq_head=%s)\n",
                          !df2_fast_draft_ ? "off" : df2_fast_active ? "on (balanced drafter kernels, exact target)" : "on (limited by active drafter flags, exact target)",
                          df2_head_fast_ll_ ? "fast" : "exact");
+            if (df2_full_forward_)
+                std::fprintf(stderr, "[Muse] DFlash-2 full-forward geometry: on (B70_MUSE_DFLASH_FULL_FORWARD=1, block=%d rows)\n",
+                             muse::df2::max_rows);
 #endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
@@ -4044,10 +4053,12 @@ public:
                 prof.span("df2_draft");
                 assistant_->set_prof(prof_);
                 bool wide_clipped = false;
+                const auto tree_geom = muse::df2::plan_dflash_forward_geometry(
+                    df2_full_forward_, n_draft, max_new, ctx_ - pos_);
                 assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut(), plan,
                                          graft_len ? graft : nullptr, graft_len,
                                          wide_adapt_active() ? wide_adapt_ratio_ : 0.f, &wide_clipped,
-                                         df2_gumbel_params());
+                                         df2_gumbel_params(), tree_geom.forward_rows);
                 if (spec_stats_) stats_.wide_clipped_steps += wide_clipped;
             }
             n = plan.n - 1;
@@ -4085,8 +4096,11 @@ public:
 #ifndef B70_XE_LPG
                 if (timed) t_draft = now_s();
 #endif
-                assistant_->propose(pos_, cur, cap, inputs + 1, df2_gumbel_params());
-                n = n_draft = max_possible = cap;
+                const auto chain_geom = muse::df2::plan_dflash_forward_geometry(
+                    df2_full_forward_, cap, max_new, ctx_ - pos_);
+                assistant_->propose(pos_, cur, chain_geom.verify_cap, inputs + 1, df2_gumbel_params(),
+                                    chain_geom.forward_rows);
+                n = n_draft = max_possible = chain_geom.verify_cap;
             } else if (cap > 0) {
                 n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
                 if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;
