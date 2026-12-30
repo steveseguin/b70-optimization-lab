@@ -2223,7 +2223,7 @@ class RealtimeSession:
                         "prefill_chunk_yields": processed.prefill_chunk_yields,
                     }
                     with self._section():
-                        if not self._closed:
+                        if not self._closed and session.is_receipt_current(processed.commit_receipt):
                             self._emit("input_video_buffer.committed", **payload)
                             self._emit("input_video_buffer.processed", **payload)
             except Exception as exc:

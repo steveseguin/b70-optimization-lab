@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import base64
+from collections import OrderedDict
 import http.client
 import http.server
 import io
@@ -2281,6 +2282,435 @@ class W75M5MServerEndToEndAdapterTests(unittest.TestCase):
             worker.close_attached()
             us._close_worker_shm_ring(worker, send_close=False)
             voice.close()
+
+
+# ---------------------------------------------------------------------------
+# 3d. Wave CW (#796): Multi-Replica Worker-Local Ownership & Mid-Encode Race
+# ---------------------------------------------------------------------------
+
+class WaveCWMultiReplicaOwnershipAndRaceTests(unittest.TestCase):
+    """Seals the 19:05Z #796 multi-replica picture-ID ownership bug and mid-encode clear/reset race."""
+
+    def _make_replica(
+        self,
+        index: int,
+        *,
+        worker_id: str,
+        pid: int,
+        first_id: int = 300000,
+        shm_ring: bool = True,
+        full_chunks: tuple[int, ...] = (66, 64),
+    ) -> tuple[Any, _InMemoryPipeEngineWorker]:
+        tok = _MiniCpmO55MockTokenizer()
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5",
+            shm_ring=shm_ring,
+            vision_chunks=True,
+            max_slice_nums=True,
+            full_chunks=full_chunks,
+            overview_chunks=(66,),
+        )
+        worker.worker_id = worker_id
+        worker.worker_generation = 0
+        worker.proc = types.SimpleNamespace(pid=pid, poll=lambda: None)
+        worker.ready = True
+        worker._next_first_id = first_id
+
+        class _ReplicaStub:
+            def __init__(self, idx: int, eng: _InMemoryPipeEngineWorker) -> None:
+                self.index = idx
+                self.engine = eng
+                self.scheduler = None
+                self.card = idx
+                self.in_flight = 0
+                self.requests_total = 0
+                self.tokens_generated = 0
+                self.prefixes: OrderedDict = OrderedDict()
+
+            def generate_with_reason(
+                self,
+                prompt_ids: list[int],
+                max_tokens: int,
+                stop_ids: list[int],
+                on_token,
+                *,
+                cancel_event: threading.Event,
+                sampling=None,
+                on_tx_id=None,
+            ):
+                _ = (max_tokens, stop_ids, cancel_event, sampling)
+                self.engine.fed_prompts.append(list(prompt_ids))
+                if callable(on_tx_id):
+                    on_tx_id(1)
+                for tid in tok.encode("Ok.", parse_special=False):
+                    on_token(tid)
+                return 3, "stop"
+
+        return _ReplicaStub(index, worker), worker
+
+    def _start_pool_server(
+        self,
+        real_pool: Any,
+        *,
+        voice_url: str,
+        omni_video_pipeline_factory: Any = None,
+    ) -> tuple[Any, threading.Thread, str]:
+        tok = _MiniCpmO55MockTokenizer()
+        handler_cls = us.make_http_handler(
+            pool=real_pool,
+            tok=tok,
+            tok_mode="hf",
+            model_name="MiniCPM-o-5.5",
+            card_groups=[str(i) for i in range(len(real_pool.replicas))],
+            default_card=0,
+            voice_server=voice_url,
+            omni_video_pipeline_factory=omni_video_pipeline_factory,
+        )
+
+        class _Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+        httpd = _Server(("127.0.0.1", 0), handler_cls)
+        th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        return httpd, th, f"127.0.0.1:{httpd.server_address[1]}"
+
+    @staticmethod
+    def _ws_recv_until(client: ws.WebSocket, stop_types: set[str], max_msgs: int = 40) -> tuple[dict, list[dict]]:
+        seen: list[dict] = []
+        for _ in range(max_msgs):
+            ev = json.loads(client.recv(5.0))
+            seen.append(ev)
+            if ev["type"] in stop_types:
+                return ev, seen
+        raise AssertionError(f"Did not receive {stop_types}; saw {[e['type'] for e in seen]}")
+
+    def test_1_two_idle_replicas_sequential_turns_zero_foreign_row_ids_to_secondary(self) -> None:
+        voice = _MockVoiceMiniServer()
+        rep_a, eng_a = self._make_replica(0, worker_id="mco-primary", pid=1001, first_id=300000)
+        rep_b, eng_b = self._make_replica(1, worker_id="mco-secondary", pid=2002, first_id=300000)
+        real_pool = us.ReplicaPool([rep_a, rep_b])
+        httpd, th, addr = self._start_pool_server(real_pool, voice_url=voice.url)
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                self._ws_recv_until(cli, {"session.created"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 1)).decode("ascii"),
+                }))
+                proc, _ = self._ws_recv_until(cli, {"input_video_buffer.processed"})
+                rcpt = proc["commit_receipt"]
+                self.assertEqual(rcpt["worker_id"], "mco-primary")
+                self.assertEqual(rcpt["worker_pid"], 1001)
+                self.assertEqual(rcpt["worker_generation"], 0)
+                self.assertEqual(rcpt["metadata"]["first_id"], 300000)
+
+                # Turn 1 AND Turn 2 on 2-idle-replica pool: Turn 2 would round-robin to secondary
+                # via requests_total, so acquire_pinned MUST pin Turn 2 back to primary!
+                for idx in (1, 2):
+                    cli.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Turn {idx}"}]},
+                    }))
+                    self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                    cli.send(json.dumps({"type": "response.create"}))
+                    done, _ = self._ws_recv_until(cli, {"response.done"})
+                    self.assertEqual(done["response"]["status"], "completed")
+
+                self.assertEqual(len(eng_a.fed_prompts), 2)
+                self.assertEqual(eng_b.fed_prompts, [])
+                self.assertTrue(all(300000 in p for p in eng_a.fed_prompts))
+                self.assertEqual((rep_a.in_flight, rep_b.in_flight), (0, 0))
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            eng_a.close_attached()
+            eng_b.close_attached()
+            us._close_worker_shm_ring(eng_a, send_close=False)
+            us._close_worker_shm_ring(eng_b, send_close=False)
+            voice.close()
+
+    def test_2_busy_primary_contention_refuses_silent_fallback_to_secondary(self) -> None:
+        voice = _MockVoiceMiniServer()
+        rep_a, eng_a = self._make_replica(0, worker_id="mco-primary", pid=1001, first_id=300000)
+        rep_b, eng_b = self._make_replica(1, worker_id="mco-secondary", pid=2002, first_id=300000)
+        real_pool = us.ReplicaPool([rep_a, rep_b])
+        httpd, th, addr = self._start_pool_server(real_pool, voice_url=voice.url)
+        held = None
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                self._ws_recv_until(cli, {"session.created"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 2)).decode("ascii"),
+                }))
+                self._ws_recv_until(cli, {"input_video_buffer.processed"})
+
+                # Hold primary busy so pool.acquire() hands out secondary!
+                held = real_pool.acquire()
+                self.assertIs(held, rep_a)
+                self.assertEqual(rep_a.in_flight, 1)
+
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "While primary busy"}]},
+                }))
+                self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                cli.send(json.dumps({"type": "response.create"}))
+                done_fail, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done_fail["response"]["status"], "failed")
+                # ZERO foreign row IDs ever injected into secondary, and secondary lease cleanly released!
+                self.assertEqual(eng_b.fed_prompts, [])
+                self.assertEqual(rep_b.in_flight, 0)
+
+                # Once primary is released, next turn runs cleanly on primary!
+                real_pool.release(held)
+                held = None
+                cli.send(json.dumps({"type": "response.create"}))
+                done_ok, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done_ok["response"]["status"], "completed")
+                self.assertEqual(len(eng_a.fed_prompts), 1)
+                self.assertIn(300000, eng_a.fed_prompts[0])
+                self.assertEqual(eng_b.fed_prompts, [])
+                self.assertEqual((rep_a.in_flight, rep_b.in_flight), (0, 0))
+        finally:
+            if held is not None:
+                real_pool.release(held)
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            eng_a.close_attached()
+            eng_b.close_attached()
+            us._close_worker_shm_ring(eng_a, send_close=False)
+            us._close_worker_shm_ring(eng_b, send_close=False)
+            voice.close()
+
+    def test_3_unrelated_row_id_collision_300000_across_replicas_zero_misresolution(self) -> None:
+        tok = _MiniCpmO55MockTokenizer()
+        rep_a, eng_a = self._make_replica(0, worker_id="mco-primary", pid=1001, first_id=300000, shm_ring=False)
+        rep_b, eng_b = self._make_replica(1, worker_id="mco-secondary", pid=2002, first_id=300000, shm_ring=False)
+        real_pool = us.ReplicaPool([rep_a, rep_b])
+        binding_a = (real_pool, 0, tok, "MiniCPM-o-5.5", None, "", "preserve", None, None)
+        binding_b = (real_pool, 1, tok, "MiniCPM-o-5.5", None, "", "preserve", None, None)
+
+        # Register frameA on primary -> first_id=300000, AND frameB on secondary -> SAME numeric first_id=300000!
+        ad_a = us.MiniCpmOEngineVideoAdapter(session_id="sess_col_a", engine=eng_a, tok=tok)
+        ad_b = us.MiniCpmOEngineVideoAdapter(session_id="sess_col_b", engine=eng_b, tok=tok)
+        sess_a = ovp.OmniVideoStreamSession("sess_col_a", callbacks=ad_a.as_callbacks())
+        sess_b = ovp.OmniVideoStreamSession("sess_col_b", callbacks=ad_b.as_callbacks())
+        try:
+            sess_a.append_frame(6, 6, _make_rgb(6, 6, 10), timestamp_ms=100)
+            proc_a = sess_a.process_frame(sess_a.drain_next_frame(timeout_s=0.1))
+            sess_b.append_frame(6, 6, _make_rgb(6, 6, 20), timestamp_ms=100)
+            proc_b = sess_b.process_frame(sess_b.drain_next_frame(timeout_s=0.1))
+
+            self.assertEqual(proc_a.commit_receipt.metadata["first_id"], 300000)
+            self.assertEqual(proc_b.commit_receipt.metadata["first_id"], 300000)
+            self.assertEqual(proc_a.commit_receipt.worker_id, "mco-primary")
+            self.assertEqual(proc_b.commit_receipt.worker_id, "mco-secondary")
+
+            msg_a = [
+                {"role": "system", "content": "[omni_video_context a]", "video_frames": [proc_a.commit_receipt.to_dict()]},
+                {"role": "user", "content": "What is frameA?"},
+            ]
+            msg_b = [
+                {"role": "system", "content": "[omni_video_context b]", "video_frames": [proc_b.commit_receipt.to_dict()]},
+                {"role": "user", "content": "What is frameB?"},
+            ]
+
+            # Matching worker succeeds:
+            turn_a = us._RealtimeTurn(rep_a, binding_a)
+            pids_a, *_ = turn_a.prompt(msg_a)
+            self.assertIn(300000, pids_a)
+            turn_b = us._RealtimeTurn(rep_b, binding_b)
+            pids_b, *_ = turn_b.prompt(msg_b)
+            self.assertIn(300000, pids_b)
+
+            # Cross-worker with colliding row ID 300000 MUST fail closed (zero mis-resolution)!
+            with self.assertRaises(us.WorkerUnavailable):
+                us._RealtimeTurn(rep_b, binding_b).prompt(msg_a)
+            with self.assertRaises(us.WorkerUnavailable):
+                us._RealtimeTurn(rep_a, binding_a).prompt(msg_b)
+        finally:
+            sess_a.close()
+            sess_b.close()
+
+    def test_4_worker_restart_pid_and_generation_bump_rejects_stale_receipts(self) -> None:
+        voice = _MockVoiceMiniServer()
+        rep_a, eng_a = self._make_replica(0, worker_id="mco-primary", pid=4001, first_id=300000)
+        real_pool = us.ReplicaPool([rep_a])
+        httpd, th, addr = self._start_pool_server(real_pool, voice_url=voice.url)
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                self._ws_recv_until(cli, {"session.created"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 30)).decode("ascii"),
+                }))
+                self._ws_recv_until(cli, {"input_video_buffer.processed"})
+
+                # Baseline Turn 1 succeeds on (pid=4001, gen=0)
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Before restart"}]},
+                }))
+                self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                cli.send(json.dumps({"type": "response.create"}))
+                done1, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done1["response"]["status"], "completed")
+                self.assertEqual(len(eng_a.fed_prompts), 1)
+
+                # Subcase A: Subprocess restart -> PID changes 4001 -> 4099 -> stale receipt MUST fail closed!
+                eng_a.proc = types.SimpleNamespace(pid=4099, poll=lambda: None)
+                cli.send(json.dumps({"type": "response.create"}))
+                done_pid, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done_pid["response"]["status"], "failed")
+                self.assertEqual(len(eng_a.fed_prompts), 1)  # ZERO stale row IDs sent!
+
+                # Subcase B: Generation/reset bump -> recovery_resets 0 -> 1 -> stale receipt MUST fail closed!
+                eng_a.proc = types.SimpleNamespace(pid=4001, poll=lambda: None)
+                eng_a.recovery_resets = 1
+                cli.send(json.dumps({"type": "response.create"}))
+                done_gen, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done_gen["response"]["status"], "failed")
+                self.assertEqual(len(eng_a.fed_prompts), 1)  # ZERO stale row IDs sent!
+
+                # After explicit video reset + fresh frame on new generation, next turn succeeds cleanly!
+                cli.send(json.dumps({"type": "input_video_buffer.reset"}))
+                self._ws_recv_until(cli, {"input_video_buffer.reset"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 200,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 31)).decode("ascii"),
+                }))
+                proc_new, _ = self._ws_recv_until(cli, {"input_video_buffer.processed"})
+                self.assertEqual(proc_new["commit_receipt"]["worker_generation"], 1)
+                new_fid = proc_new["commit_receipt"]["metadata"]["first_id"]
+                self.assertNotEqual(new_fid, 300000)
+
+                cli.send(json.dumps({"type": "response.create"}))
+                done_new, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done_new["response"]["status"], "completed")
+                self.assertEqual(len(eng_a.fed_prompts), 2)
+                self.assertIn(new_fid, eng_a.fed_prompts[1])
+                self.assertNotIn(300000, eng_a.fed_prompts[1])
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            eng_a.close_attached()
+            us._close_worker_shm_ring(eng_a, send_close=False)
+            voice.close()
+
+    def test_5_mid_encode_clear_and_reset_before_publication_race_zero_commit_and_tokens(self) -> None:
+        tok = _MiniCpmO55MockTokenizer()
+
+        # Subcase A: clear() fires right AFTER encode_frame() finishes on worker and BEFORE prefill/publication!
+        # Subcase B: reset() fires right AFTER prefill_frame() returns and BEFORE atomic commit publication!
+        for race_point, ws_cmd, ws_ack in (
+            ("after_encode", "input_video_buffer.clear", "input_video_buffer.cleared"),
+            ("after_prefill", "input_video_buffer.reset", "input_video_buffer.reset"),
+        ):
+            with self.subTest(race_point=race_point):
+                voice = _MockVoiceMiniServer()
+                rep_a, eng_a = self._make_replica(0, worker_id="mco-race", pid=5001, first_id=300000)
+                real_pool = us.ReplicaPool([rep_a])
+                gate_reached = threading.Event()
+                gate_release = threading.Event()
+
+                def gated_factory(sid: str):
+                    adapter = us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng_a, tok=tok)
+                    orig_enc = adapter.encode_frame
+                    orig_pre = adapter.prefill_frame
+
+                    def wrapped_enc(frame, decision):
+                        res = orig_enc(frame, decision)
+                        if race_point == "after_encode":
+                            gate_reached.set()
+                            gate_release.wait(timeout=5.0)
+                        return res
+
+                    def wrapped_pre(encoded_pic, frame, decision):
+                        res = orig_pre(encoded_pic, frame, decision)
+                        if race_point == "after_prefill":
+                            gate_reached.set()
+                            gate_release.wait(timeout=5.0)
+                        return res
+
+                    return ovp.OmniVideoCallbacks(
+                        encode_frame=wrapped_enc,
+                        prefill_frame=wrapped_pre,
+                        session_id=sid,
+                        on_reset=adapter.on_reset,
+                        on_close=adapter.on_close,
+                    )
+
+                httpd, th, addr = self._start_pool_server(
+                    real_pool, voice_url=voice.url, omni_video_pipeline_factory=gated_factory
+                )
+                try:
+                    with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                        self._ws_recv_until(cli, {"session.created"})
+                        cli.send(json.dumps({
+                            "type": "input_video_buffer.append",
+                            "width": 6, "height": 6, "timestamp_ms": 100,
+                            "rgb_base64": base64.b64encode(_make_rgb(6, 6, 40)).decode("ascii"),
+                        }))
+                        self._ws_recv_until(cli, {"input_video_buffer.appended"})
+                        # Wait deterministically until worker thread finished encode/prefill and paused!
+                        self.assertTrue(gate_reached.wait(timeout=5.0))
+
+                        # Fire clear/reset BEFORE publication can proceed!
+                        cli.send(json.dumps({"type": ws_cmd}))
+                        self._ws_recv_until(cli, {ws_ack})
+                        gate_release.set()
+
+                        # Run a text turn -> verify ZERO committed/processed events and ZERO visual tokens!
+                        cli.send(json.dumps({
+                            "type": "conversation.item.create",
+                            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Post-race turn"}]},
+                        }))
+                        _, evs_item = self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                        cli.send(json.dumps({"type": "response.create"}))
+                        done, evs_turn = self._ws_recv_until(cli, {"response.done"})
+                        self.assertEqual(done["response"]["status"], "completed")
+                        all_after = evs_item + evs_turn
+                        self.assertFalse(
+                            any(e["type"] in ("input_video_buffer.committed", "input_video_buffer.processed")
+                                for e in all_after),
+                            f"Stale commit emitted after {ws_cmd}: {[e['type'] for e in all_after]}",
+                        )
+                        self.assertEqual(len(eng_a.fed_prompts), 1)
+                        self.assertNotIn(_MCO_ID_IMAGE, eng_a.fed_prompts[0])
+                        self.assertNotIn(300000, eng_a.fed_prompts[0])
+                finally:
+                    gate_release.set()
+                    httpd.shutdown()
+                    th.join(timeout=3.0)
+                    httpd.server_close()
+                    eng_a.close_attached()
+                    us._close_worker_shm_ring(eng_a, send_close=False)
+                    voice.close()
+
+        # Also prove multi-replica pool lacking acquire_pinned fails closed on omni_video_streaming!
+        rep_x, eng_x = self._make_replica(0, worker_id="mco-x", pid=6001)
+        rep_y, eng_y = self._make_replica(1, worker_id="mco-y", pid=6002)
+        unpinned_pool = types.SimpleNamespace(
+            primary=rep_x,
+            replicas=(rep_x, rep_y),
+            health_summary=lambda: {
+                "ready_replicas": 2,
+                "replicas": 2,
+                "capabilities": dict(eng_x.capabilities),
+                "replica_status": [{"ready": True}, {"ready": True}],
+            },
+        )
+        self.assertFalse(us._pool_supports_pinned_video_ownership(unpinned_pool))
+        self.assertTrue(us._pool_supports_pinned_video_ownership(us.ReplicaPool([rep_x, rep_y])))
 
 
 # ---------------------------------------------------------------------------

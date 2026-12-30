@@ -987,6 +987,10 @@ class VideoCommitReceipt:
     cached_slices: int = 0
     total_slices: int = 0
     cancel_epoch: int = 0
+    session_reset_epoch: int = 0
+    worker_id: str = ""
+    worker_pid: int = 0
+    worker_generation: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1004,6 +1008,10 @@ class VideoCommitReceipt:
             "cached_slices": self.cached_slices,
             "total_slices": self.total_slices,
             "cancel_epoch": self.cancel_epoch,
+            "session_reset_epoch": self.session_reset_epoch,
+            "worker_id": self.worker_id,
+            "worker_pid": self.worker_pid,
+            "worker_generation": self.worker_generation,
             "metadata": dict(self.metadata),
         }
 
@@ -1220,7 +1228,7 @@ def _parse_prefill_chunk_result(
     result: Any,
     *,
     session_id: str,
-) -> tuple[int, str, str, tuple[str, ...], dict[str, Any]]:
+) -> tuple[int, str, str, tuple[str, ...], dict[str, Any], tuple[str, int, int]]:
     """Validate and normalize a real prefill callback response; rejects no-op ``None`` or foreign sessions."""
     if result is None:
         raise OmniVideoError(
@@ -1244,7 +1252,12 @@ def _parse_prefill_chunk_result(
                 "Prefill receipt must include non-empty frame_id or image_id",
                 "video_prefill_incomplete",
             )
-        return result.committed_tokens, fid, iid, tuple(result.slice_ids), dict(result.metadata)
+        worker_ident = (
+            str(result.worker_id or ""),
+            int(result.worker_pid) if _is_strict_int(result.worker_pid) else 0,
+            int(result.worker_generation) if _is_strict_int(result.worker_generation) else 0,
+        )
+        return result.committed_tokens, fid, iid, tuple(result.slice_ids), dict(result.metadata), worker_ident
 
     if isinstance(result, dict):
         res_sid = result.get("session_id")
@@ -1268,7 +1281,15 @@ def _parse_prefill_chunk_result(
         sids = tuple(str(s) for s in raw_sids if isinstance(s, str) and s) if isinstance(raw_sids, (list, tuple)) else ()
         raw_meta = result.get("metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-        return tok, fid, iid, sids, meta
+        wid = str(result.get("worker_id") or meta.get("worker_id") or "")
+        raw_pid = result.get("worker_pid", meta.get("worker_pid", 0))
+        raw_gen = result.get("worker_generation", meta.get("worker_generation", 0))
+        worker_ident = (
+            wid,
+            int(raw_pid) if _is_strict_int(raw_pid) else 0,
+            int(raw_gen) if _is_strict_int(raw_gen) else 0,
+        )
+        return tok, fid, iid, sids, meta, worker_ident
 
     raise OmniVideoError(
         f"Prefill callback must return VideoCommitReceipt or dict, got {type(result).__name__}",
@@ -1349,6 +1370,7 @@ class OmniVideoStreamSession:
         self._dropped_stale_frames = 0
         self._processed_frames = 0
         self._cancel_epoch = 0
+        self._reset_epoch = 0
         self._cancel_event = threading.Event()
         self._closed = False
 
@@ -1400,6 +1422,11 @@ class OmniVideoStreamSession:
             return self._cancel_epoch
 
     @property
+    def session_reset_epoch(self) -> int:
+        with self._cond:
+            return self._reset_epoch
+
+    @property
     def closed(self) -> bool:
         with self._cond:
             return self._closed
@@ -1438,10 +1465,30 @@ class OmniVideoStreamSession:
     def committed_frames(self) -> tuple[VideoCommitReceipt, ...]:
         with self._cond:
             epoch = self._cancel_epoch
+            reset_epoch = self._reset_epoch
             return tuple(
                 r for r in self._committed_frames
-                if r.session_id == self._session_id and r.cancel_epoch == epoch
+                if (
+                    r.session_id == self._session_id
+                    and r.cancel_epoch == epoch
+                    and r.session_reset_epoch == reset_epoch
+                )
             )
+
+    def is_receipt_current(self, receipt: VideoCommitReceipt | None) -> bool:
+        """True only while session is open and ``receipt`` belongs to the active unreset epoch."""
+        if receipt is None:
+            return False
+        with self._cond:
+            if self._closed:
+                return False
+            if (
+                receipt.session_id != self._session_id
+                or receipt.cancel_epoch != self._cancel_epoch
+                or receipt.session_reset_epoch != self._reset_epoch
+            ):
+                return False
+            return any(r is receipt or r.frame_id == receipt.frame_id for r in self._committed_frames)
 
     @property
     def latest_commit_receipt(self) -> VideoCommitReceipt | None:
@@ -1777,11 +1824,21 @@ class OmniVideoStreamSession:
                 self._pending_hd_reason = ""
             return frame
 
-    def _is_cancelled(self, frame_epoch: int, cancel_event: threading.Event | None) -> bool:
+    def _is_cancelled(
+        self,
+        frame_epoch: int,
+        cancel_event: threading.Event | None,
+        *,
+        start_reset_epoch: int | None = None,
+    ) -> bool:
         if cancel_event is not None and cancel_event.is_set():
             return True
         with self._cond:
-            return self._closed or frame_epoch != self._cancel_epoch
+            if self._closed or frame_epoch != self._cancel_epoch:
+                return True
+            if start_reset_epoch is not None and self._reset_epoch != start_reset_epoch:
+                return True
+            return False
 
     def process_frame(
         self,
@@ -1817,6 +1874,7 @@ class OmniVideoStreamSession:
         with self._cond:
             cfg = self._config
             session_cancel_ev = self._cancel_event
+            start_reset_epoch = self._reset_epoch
             if self._closed or frame.cancel_epoch != self._cancel_epoch or (
                 cancel_event is not None and cancel_event.is_set()
             ):
@@ -1871,6 +1929,7 @@ class OmniVideoStreamSession:
                 decision=decision,
                 cfg=cfg,
                 effective_cancel=effective_cancel,
+                start_reset_epoch=start_reset_epoch,
                 stages=stages,
                 t0=t0,
             )
@@ -1927,7 +1986,7 @@ class OmniVideoStreamSession:
 
         # Stage 1: Real ViT batch encoding with cooperative audio/TTS yielding between batches.
         for start in range(0, len(uncached), cfg.vit_batch_size):
-            if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+            if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                 cancelled = True
                 break
             if self._audio_gate.yield_for_audio(
@@ -1936,7 +1995,7 @@ class OmniVideoStreamSession:
                 timeout_s=cfg.audio_yield_timeout_s,
             ):
                 vit_batch_yields += 1
-            if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+            if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                 cancelled = True
                 break
             batch_items = uncached[start:start + cfg.vit_batch_size]
@@ -1956,6 +2015,10 @@ class OmniVideoStreamSession:
                     pending_cache_puts.append((key, emb))
             vit_batches_run += 1
 
+        if not cancelled and self._is_cancelled(
+            frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch
+        ):
+            cancelled = True
         if not cancelled:
             stages.append(STAGE_ENCODED)
 
@@ -1965,12 +2028,13 @@ class OmniVideoStreamSession:
         receipt_image_id = ""
         receipt_slice_ids: list[str] = []
         receipt_meta: dict[str, Any] = {}
+        receipt_worker_ident: tuple[str, int, int] = ("", 0, 0)
 
         if not cancelled:
             total_tokens = max(1, decision.estimated_visual_tokens)
             chunk_idx = 0
             for tok_start in range(0, total_tokens, cfg.prefill_chunk_tokens):
-                if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+                if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                     cancelled = True
                     break
                 if self._audio_gate.yield_for_audio(
@@ -1979,12 +2043,12 @@ class OmniVideoStreamSession:
                     timeout_s=cfg.audio_yield_timeout_s,
                 ):
                     prefill_chunk_yields += 1
-                if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+                if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                     cancelled = True
                     break
                 chunk_tokens = min(cfg.prefill_chunk_tokens, total_tokens - tok_start)
                 chunk_res = pre_fn(chunk_idx, chunk_tokens, embeddings, decision)
-                c_tok, c_fid, c_iid, c_sids, c_meta = _parse_prefill_chunk_result(
+                c_tok, c_fid, c_iid, c_sids, c_meta, c_wident = _parse_prefill_chunk_result(
                     chunk_res, session_id=self._session_id
                 )
                 committed_tokens_total += c_tok
@@ -1997,6 +2061,8 @@ class OmniVideoStreamSession:
                         receipt_slice_ids.append(sid)
                 if c_meta:
                     receipt_meta.update(c_meta)
+                if c_wident[0]:
+                    receipt_worker_ident = c_wident
                 prefill_chunks_run += 1
                 chunk_idx += 1
 
@@ -2011,11 +2077,15 @@ class OmniVideoStreamSession:
 
         validate_no_scope_conflation((decision,))
 
-        # Stage 3: Atomic session commit (only if not cancelled/closed during encode or prefill).
+        # Stage 3: Atomic session commit (only if not cancelled/reset/closed during encode or prefill).
         commit_receipt: VideoCommitReceipt | None = None
         with self._cond:
-            if cancelled or self._closed or frame.cancel_epoch != self._cancel_epoch or (
-                effective_cancel is not None and effective_cancel.is_set()
+            if (
+                cancelled
+                or self._closed
+                or frame.cancel_epoch != self._cancel_epoch
+                or self._reset_epoch != start_reset_epoch
+                or (effective_cancel is not None and effective_cancel.is_set())
             ):
                 cancelled = True
                 final_stages = (*stages, STAGE_CANCELLED)
@@ -2039,6 +2109,10 @@ class OmniVideoStreamSession:
                     cached_slices=cached_slices,
                     total_slices=total_slices,
                     cancel_epoch=self._cancel_epoch,
+                    session_reset_epoch=self._reset_epoch,
+                    worker_id=receipt_worker_ident[0],
+                    worker_pid=receipt_worker_ident[1],
+                    worker_generation=receipt_worker_ident[2],
                     metadata=receipt_meta,
                 )
                 # Only cache real encoder outputs once the frame actually commits cleanly.
@@ -2082,10 +2156,11 @@ class OmniVideoStreamSession:
         decision: FrameScheduleDecision,
         cfg: OmniVideoPolicyConfig,
         effective_cancel: threading.Event,
+        start_reset_epoch: int,
         stages: list[str],
         t0: float,
     ) -> ProcessedVideoFrame:
-        """Whole-frame EngineWorker-backed encode + prefill path (W75M5M-Server)."""
+        """Whole-frame EngineWorker-backed encode + prefill path (W75M5M-Server / #796 epoch-guarded)."""
         enc_frame_fn = self._encode_frame_fn
         pre_frame_fn = self._prefill_frame_fn
         if not callable(enc_frame_fn) or not callable(pre_frame_fn):
@@ -2104,7 +2179,7 @@ class OmniVideoStreamSession:
         cancelled = False
 
         # Stage 1: Cooperative audio yield + real whole-frame EngineWorker registration (SR/IS or I).
-        if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+        if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
             cancelled = True
         else:
             if self._audio_gate.yield_for_audio(
@@ -2113,7 +2188,7 @@ class OmniVideoStreamSession:
                 timeout_s=cfg.audio_yield_timeout_s,
             ):
                 vit_batch_yields += 1
-            if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+            if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                 cancelled = True
 
         encoded_pic: Any = None
@@ -2147,7 +2222,11 @@ class OmniVideoStreamSession:
                 )
             else:
                 decision = replace(decision, cached_slices=cached_slices, total_slices=total_slices)
-            stages.append(STAGE_ENCODED)
+            # Re-check reset/clear epoch immediately after encode_frame() returns before prefill!
+            if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
+                cancelled = True
+            else:
+                stages.append(STAGE_ENCODED)
 
         # Stage 2: Cooperative audio yield + real visual framing / commit callback.
         committed_tokens_total = 0
@@ -2155,9 +2234,10 @@ class OmniVideoStreamSession:
         receipt_image_id = ""
         receipt_slice_ids: tuple[str, ...] = ()
         receipt_meta: dict[str, Any] = {}
+        receipt_worker_ident: tuple[str, int, int] = ("", 0, 0)
 
         if not cancelled:
-            if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+            if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                 cancelled = True
             else:
                 if self._audio_gate.yield_for_audio(
@@ -2166,12 +2246,12 @@ class OmniVideoStreamSession:
                     timeout_s=cfg.audio_yield_timeout_s,
                 ):
                     prefill_chunk_yields += 1
-                if self._is_cancelled(frame.cancel_epoch, effective_cancel):
+                if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                     cancelled = True
 
         if not cancelled:
             pre_res = pre_frame_fn(encoded_pic, frame, decision)
-            c_tok, c_fid, c_iid, c_sids, c_meta = _parse_prefill_chunk_result(
+            c_tok, c_fid, c_iid, c_sids, c_meta, c_wident = _parse_prefill_chunk_result(
                 pre_res, session_id=self._session_id
             )
             committed_tokens_total = c_tok
@@ -2179,6 +2259,7 @@ class OmniVideoStreamSession:
             receipt_image_id = c_iid
             receipt_slice_ids = c_sids
             receipt_meta = c_meta
+            receipt_worker_ident = c_wident
             prefill_chunks_run = 1
             if committed_tokens_total <= 0 or not (receipt_frame_id or receipt_image_id):
                 raise OmniVideoError(
@@ -2189,11 +2270,15 @@ class OmniVideoStreamSession:
 
         validate_no_scope_conflation((decision,))
 
-        # Stage 3: Atomic session commit (re-checks cancellation/reset/close under lock).
+        # Stage 3: Atomic session commit (re-checks cancellation/reset_epoch/close under lock).
         commit_receipt: VideoCommitReceipt | None = None
         with self._cond:
-            if cancelled or self._closed or frame.cancel_epoch != self._cancel_epoch or (
-                effective_cancel is not None and effective_cancel.is_set()
+            if (
+                cancelled
+                or self._closed
+                or frame.cancel_epoch != self._cancel_epoch
+                or self._reset_epoch != start_reset_epoch
+                or (effective_cancel is not None and effective_cancel.is_set())
             ):
                 cancelled = True
                 final_stages = (*stages, STAGE_CANCELLED)
@@ -2216,6 +2301,10 @@ class OmniVideoStreamSession:
                     cached_slices=cached_slices,
                     total_slices=total_slices,
                     cancel_epoch=self._cancel_epoch,
+                    session_reset_epoch=self._reset_epoch,
+                    worker_id=receipt_worker_ident[0],
+                    worker_pid=receipt_worker_ident[1],
+                    worker_generation=receipt_worker_ident[2],
                     metadata=receipt_meta,
                 )
                 self._committed_frames.append(commit_receipt)
@@ -2250,10 +2339,11 @@ class OmniVideoStreamSession:
         )
 
     def cancel(self, reason: str = "client_cancelled") -> int:
-        """Increment cancel epoch, drop pending & committed frame context, signal cancel_event, wake waiters."""
+        """Increment cancel & reset epochs, drop pending & committed frame context, signal cancel_event, wake waiters."""
         _ = reason
         with self._cond:
             self._cancel_epoch += 1
+            self._reset_epoch += 1
             self._cancel_event.set()
             self._cancel_event = threading.Event()
             self._pending.clear()
@@ -2269,10 +2359,11 @@ class OmniVideoStreamSession:
         return epoch
 
     def reset(self, reason: str = "session_reset") -> int:
-        """Full session video reset: cancel in-flight work, clear committed context, cache & adaptive counters."""
+        """Full session video reset: bump epochs, cancel in-flight work, clear committed context, cache & counters."""
         _ = reason
         with self._cond:
             self._cancel_epoch += 1
+            self._reset_epoch += 1
             self._cancel_event.set()
             self._cancel_event = threading.Event()
             self._pending.clear()
@@ -2292,12 +2383,13 @@ class OmniVideoStreamSession:
         return epoch
 
     def close(self) -> None:
-        """Cancel in-flight work, clear pending frames, committed context & slice cache, mark closed, wake waiters."""
+        """Cancel in-flight work, bump epochs, clear pending frames, committed context & slice cache, mark closed."""
         with self._cond:
             if self._closed:
                 return
             self._closed = True
             self._cancel_epoch += 1
+            self._reset_epoch += 1
             self._cancel_event.set()
             self._pending.clear()
             self._committed_frames.clear()
@@ -2331,6 +2423,7 @@ class OmniVideoStreamSession:
                 "processed_frames": self._processed_frames,
                 "dropped_stale_frames": self._dropped_stale_frames,
                 "cancel_epoch": self._cancel_epoch,
+                "session_reset_epoch": self._reset_epoch,
                 "audio_gate": self._audio_gate.stats(),
                 "slice_cache": self._slice_cache.stats() if self._slice_cache is not None else None,
             }

@@ -4216,6 +4216,71 @@ def _worker_supports_shm_ring(engine: Any) -> bool:
 _ENGINE_VIDEO_WIRE_LOCKS_LOCK = threading.Lock()
 
 
+def _engine_worker_identity(engine: Any) -> dict[str, Any]:
+    """Snapshot live process-local identity of an EngineWorker for picture-ID ownership (#796)."""
+    explicit_id = getattr(engine, "worker_id", None)
+    worker_id = str(explicit_id) if explicit_id is not None and str(explicit_id) else f"worker-{id(engine)}"
+    proc = getattr(engine, "proc", None)
+    raw_pid = getattr(proc, "pid", None) if proc is not None else getattr(engine, "pid", None)
+    worker_pid = int(raw_pid) if type(raw_pid) is int else 0
+    raw_gen = getattr(engine, "worker_generation", None)
+    base_gen = int(raw_gen) if type(raw_gen) is int else 0
+    resets = int(getattr(engine, "recovery_resets", 0) or 0)
+    return {
+        "worker_id": worker_id,
+        "worker_pid": worker_pid,
+        "worker_generation": base_gen + resets,
+    }
+
+
+def _worker_is_live(engine: Any) -> bool:
+    """True when ``engine`` is alive, unbroken, ready, and its subprocess (if any) has not exited."""
+    if engine is None or getattr(engine, "broken", False) is True:
+        return False
+    if getattr(engine, "ready", True) is False:
+        return False
+    proc = getattr(engine, "proc", None)
+    if proc is not None and callable(getattr(proc, "poll", None)):
+        if isinstance(proc.poll(), int):
+            return False
+    return True
+
+
+def _worker_matches_identity(engine: Any, owner: Mapping[str, Any]) -> bool:
+    """Strict process-local ownership check: worker_id, worker_pid, and worker_generation must all match."""
+    if not _worker_is_live(engine):
+        return False
+    want_id = owner.get("worker_id")
+    if not isinstance(want_id, str) or not want_id:
+        return False
+    live = _engine_worker_identity(engine)
+    if live["worker_id"] != want_id:
+        return False
+    want_pid = owner.get("worker_pid")
+    if want_pid is not None and live["worker_pid"] != int(want_pid):
+        return False
+    want_gen = owner.get("worker_generation")
+    if want_gen is not None and live["worker_generation"] != int(want_gen):
+        return False
+    return True
+
+
+def _pool_supports_pinned_video_ownership(target_pool: Any) -> bool:
+    """Multi-replica pools must support acquire_pinned() so worker-local picture IDs never cross replicas."""
+    if target_pool is None:
+        return True
+    replicas = getattr(target_pool, "replicas", None)
+    if replicas is None:
+        return True
+    try:
+        n_replicas = len(replicas)
+    except TypeError:
+        return False
+    if n_replicas <= 1:
+        return True
+    return callable(getattr(target_pool, "acquire_pinned", None))
+
+
 def _is_strict_minicpmo55_omni_video_worker(engine: Any) -> bool:
     """True strictly when engine has vision=1 AND explicit vision_framing=='minicpmo5' (W75M5M-Server)."""
     if engine is None or not _vision_enabled(engine):
@@ -4297,6 +4362,7 @@ class MiniCpmOEngineVideoAdapter:
         self._lock = threading.Lock()
         self._wire_lock = _engine_video_wire_lock(engine)
         self._closed = False
+        self._reset_epoch = 0
         self._committed: list[dict[str, Any]] = []
 
     def _validate_img_chunks(self, pic: _RegisteredPicture, *, max_slice_nums: int) -> tuple[int, ...]:
@@ -4324,7 +4390,8 @@ class MiniCpmOEngineVideoAdapter:
         with self._lock:
             if self._closed:
                 raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
-        if getattr(self.engine, "broken", False):
+            start_reset_epoch = self._reset_epoch
+        if not _worker_is_live(self.engine):
             raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
 
         ms = parse_max_slice_nums(decision.max_slice_nums)
@@ -4344,12 +4411,14 @@ class MiniCpmOEngineVideoAdapter:
 
         transport = "legacy_i"
         pic: _RegisteredPicture | None = None
+        worker_ident: dict[str, Any] = {}
         with self._wire_lock:
             with self._lock:
-                if self._closed:
-                    raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
-            if getattr(self.engine, "broken", False):
+                if self._closed or self._reset_epoch != start_reset_epoch:
+                    raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed")
+            if not _worker_is_live(self.engine):
                 raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+            worker_ident = _engine_worker_identity(self.engine)
             if _worker_supports_shm_ring(self.engine):
                 shm_pic = _register_image_via_shm_ring(
                     self.engine, key, width, height, pixels, max_slice_nums=ms
@@ -4370,6 +4439,8 @@ class MiniCpmOEngineVideoAdapter:
                     )
                 pic = _picture_ids(self.engine, reply, key, "picture", max_slice_nums=ms)
                 transport = "legacy_i"
+            if not _worker_matches_identity(self.engine, worker_ident):
+                raise WorkerUnavailable("MiniCPM-o engine worker restarted during image registration")
 
         chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
         total_rows = len(pic)
@@ -4378,6 +4449,10 @@ class MiniCpmOEngineVideoAdapter:
         first_id = int(pic[0])
         return {
             "session_id": self.session_id,
+            "session_reset_epoch": start_reset_epoch,
+            "worker_id": worker_ident["worker_id"],
+            "worker_pid": worker_ident["worker_pid"],
+            "worker_generation": worker_ident["worker_generation"],
             "picture_key": key,
             "first_id": first_id,
             "total_rows": total_rows,
@@ -4393,11 +4468,16 @@ class MiniCpmOEngineVideoAdapter:
         with self._lock:
             if self._closed:
                 raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
-        if getattr(self.engine, "broken", False):
-            raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+            cur_reset_epoch = self._reset_epoch
         if not isinstance(encoded_pic, dict) or encoded_pic.get("session_id") != self.session_id:
             raise self._ov.StatelessHttpCacheIsolationError(
                 f"Cross-session encoded picture rejected for session {self.session_id!r}"
+            )
+        if encoded_pic.get("session_reset_epoch", cur_reset_epoch) != cur_reset_epoch:
+            raise WorkerUnavailable("Encoded video frame superseded by session clear/reset")
+        if not _worker_matches_identity(self.engine, encoded_pic):
+            raise WorkerUnavailable(
+                "MiniCPM-o engine worker identity/generation changed between encode and prefill"
             )
         pic = encoded_pic.get("pic")
         if pic is None or len(pic) <= 0:
@@ -4414,6 +4494,9 @@ class MiniCpmOEngineVideoAdapter:
         transport = str(encoded_pic.get("transport") or "legacy_i")
         cached = bool(encoded_pic.get("cached", False))
         ms = int(encoded_pic.get("max_slice_nums", decision.max_slice_nums))
+        worker_id = str(encoded_pic["worker_id"])
+        worker_pid = int(encoded_pic["worker_pid"])
+        worker_generation = int(encoded_pic["worker_generation"])
 
         slice_ids_list: list[str] = []
         off = first_id
@@ -4424,6 +4507,9 @@ class MiniCpmOEngineVideoAdapter:
         frame_id = f"mco:{self.session_id}:f{frame.frame_seq}:k{picture_key}"
         image_id = f"img:{picture_key}:{first_id}:{total_rows}"
         meta = {
+            "worker_id": worker_id,
+            "worker_pid": worker_pid,
+            "worker_generation": worker_generation,
             "picture_key": picture_key,
             "first_id": first_id,
             "total_rows": total_rows,
@@ -4436,8 +4522,8 @@ class MiniCpmOEngineVideoAdapter:
         }
 
         with self._lock:
-            if self._closed:
-                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            if self._closed or self._reset_epoch != cur_reset_epoch:
+                raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed before commit")
             self._committed.append({
                 "frame_seq": frame.frame_seq,
                 "frame_id": frame_id,
@@ -4461,18 +4547,24 @@ class MiniCpmOEngineVideoAdapter:
             cached_slices=decision.cached_slices,
             total_slices=len(chunks) if chunks else 1,
             cancel_epoch=frame.cancel_epoch,
+            session_reset_epoch=cur_reset_epoch,
+            worker_id=worker_id,
+            worker_pid=worker_pid,
+            worker_generation=worker_generation,
             metadata=meta,
         )
 
     def on_reset(self, session_id: str) -> None:
         _ = session_id
         with self._lock:
+            self._reset_epoch += 1
             self._committed.clear()
 
     def on_close(self, session_id: str) -> None:
         _ = session_id
         with self._lock:
             self._closed = True
+            self._reset_epoch += 1
             self._committed.clear()
 
     def as_callbacks(self) -> Any:
@@ -10245,6 +10337,51 @@ class ReplicaPool:
             chosen.requests_total += 1
             return chosen
 
+    def acquire_pinned(
+        self,
+        worker_id: str,
+        *,
+        worker_pid: int | None = None,
+        worker_generation: int | None = None,
+        current: ReplicaWorker | None = None,
+    ) -> ReplicaWorker:
+        """Acquire or transfer a lease strictly to the replica owning process-local picture IDs (#796).
+
+        Never silently falls back to a foreign replica when the owning replica is busy, retired,
+        replaced, or restarted with a different PID or generation.
+        """
+        owner = {
+            "worker_id": worker_id,
+            "worker_pid": worker_pid,
+            "worker_generation": worker_generation,
+        }
+        with self.lock:
+            if getattr(self, "_parking", False):
+                raise WorkerUnavailable("ReplicaPool is parking or unparking")
+            chosen = next(
+                (r for r in self.replicas if self._usable(r) and _worker_matches_identity(r.engine, owner)),
+                None,
+            )
+            if chosen is None:
+                raise WorkerUnavailable(
+                    f"Pinned video worker {worker_id!r} (pid={worker_pid}, gen={worker_generation}) "
+                    "is unavailable, retired, or restarted"
+                )
+            effective_load = chosen.in_flight - int(chosen is current)
+            capacity = max(1, int(getattr(chosen.engine, "slots", 1) or 1))
+            if effective_load >= capacity:
+                raise WorkerUnavailable(
+                    f"Pinned video worker {worker_id!r} is busy (in_flight={effective_load}, slots={capacity}); "
+                    "refusing cross-replica fallback with foreign picture IDs"
+                )
+            if current is not None and current is not chosen:
+                current.in_flight = max(0, current.in_flight - 1)
+                current.requests_total = max(0, current.requests_total - 1)
+            if chosen is not current:
+                chosen.in_flight += 1
+                chosen.requests_total += 1
+            return chosen
+
     def release(self, replica: ReplicaWorker, gen_tokens: int = 0) -> None:
         with self.lock:
             replica.in_flight = max(0, replica.in_flight - 1)
@@ -12612,13 +12749,15 @@ class _RealtimeTurn:
         return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
 
     @staticmethod
-    def _extract_committed_video_tokens(messages: list[dict]) -> tuple[list[dict], list[int]]:
-        """Extract session-scoped framed visual token IDs from committed Realtime video receipts.
+    def _extract_committed_video_tokens(messages: list[dict]) -> tuple[list[dict], list[int], list[dict[str, Any]]]:
+        """Extract session-scoped framed visual token IDs and strict worker ownership from committed receipts.
 
         Strips the synthetic ``[omni_video_context ...]`` text banner when real framed visual token IDs
         are present so the native MiniCPM-o 5.5 prompt carries genuine ``<image>``/``<slice>`` tokens.
         """
         wrapped_ids: list[int] = []
+        owners: list[dict[str, Any]] = []
+        owner_keys: set[tuple[str, int, int]] = set()
         for msg in messages:
             vframes = msg.get("video_frames")
             if not isinstance(vframes, list):
@@ -12631,9 +12770,30 @@ class _RealtimeTurn:
                     continue
                 tids = meta.get("wrapped_token_ids")
                 if isinstance(tids, list) and tids and all(type(t) is int for t in tids):
+                    wid = str(rec.get("worker_id") or meta.get("worker_id") or "")
+                    if not wid:
+                        raise WorkerUnavailable(
+                            "Committed video receipt missing worker_id ownership metadata (#796 fail-closed)"
+                        )
+                    raw_pid = rec.get("worker_pid", meta.get("worker_pid", 0))
+                    raw_gen = rec.get("worker_generation", meta.get("worker_generation", 0))
+                    wpid = int(raw_pid) if type(raw_pid) is int else 0
+                    wgen = int(raw_gen) if type(raw_gen) is int else 0
+                    okey = (wid, wpid, wgen)
+                    if okey not in owner_keys:
+                        owner_keys.add(okey)
+                        owners.append({
+                            "worker_id": wid,
+                            "worker_pid": wpid,
+                            "worker_generation": wgen,
+                        })
                     wrapped_ids.extend(tids)
         if not wrapped_ids:
-            return messages, []
+            return messages, [], []
+        if len(owners) > 1:
+            raise WorkerUnavailable(
+                "Committed video receipts span multiple workers; refusing cross-worker picture-ID injection"
+            )
         cleaned: list[dict] = []
         for msg in messages:
             if msg.get("role") == "system" and isinstance(msg.get("video_frames"), list):
@@ -12647,7 +12807,21 @@ class _RealtimeTurn:
                     cleaned.append({"role": "system", "content": trimmed})
             else:
                 cleaned.append({"role": msg["role"], "content": msg["content"]})
-        return cleaned, wrapped_ids
+        return cleaned, wrapped_ids, owners
+
+    @staticmethod
+    def _assert_worker_owns_video_receipts(engine: Any, owners: list[dict[str, Any]]) -> None:
+        if not owners:
+            return
+        owner = owners[0]
+        if not _worker_matches_identity(engine, owner):
+            live = _engine_worker_identity(engine) if engine is not None else {}
+            raise WorkerUnavailable(
+                f"Video picture-ID worker ownership mismatch: receipts belong to "
+                f"{owner['worker_id']!r} (pid={owner['worker_pid']}, gen={owner['worker_generation']}), "
+                f"but turn leased {live.get('worker_id')!r} (pid={live.get('worker_pid')}, "
+                f"gen={live.get('worker_generation')})"
+            )
 
     def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
         """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter) for a voice turn.
@@ -12655,7 +12829,9 @@ class _RealtimeTurn:
         Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
         """
         eng, tok, framing = self.replica.engine, self.tok, self.framing
-        messages, committed_video_ids = self._extract_committed_video_tokens(messages)
+        messages, committed_video_ids, video_owners = self._extract_committed_video_tokens(messages)
+        if video_owners:
+            self._assert_worker_owns_video_receipts(eng, video_owners)
         arch, native = eng.arch, getattr(eng, "native_text_chat", "")
         in_think, marker_ids, stop_strs = False, {}, []
         if arch in LFM_NATIVE_ARCHS and not native:
@@ -12743,11 +12919,27 @@ class _RealtimeTurn:
 
         An engine that cannot sample refuses the turn with --strict-params and otherwise stays greedy, as for HTTP.
         """
+        _, _, video_owners = self._extract_committed_video_tokens(messages)
+        if video_owners:
+            owner = video_owners[0]
+            if not _worker_matches_identity(self.replica.engine, owner):
+                acquire_pinned = getattr(self.pool, "acquire_pinned", None)
+                if callable(acquire_pinned):
+                    self.replica = acquire_pinned(
+                        owner["worker_id"],
+                        worker_pid=owner["worker_pid"],
+                        worker_generation=owner["worker_generation"],
+                        current=self.replica,
+                    )
+                else:
+                    self._assert_worker_owns_video_receipts(self.replica.engine, video_owners)
         prompt_ids, stop_ids, stop_strs, marker_ids, splitter = self.prompt(messages)
         affinity = len(self.pool.replicas) > 1
-        if affinity:  # Go back to the replica that has this conversation in its cache.
+        if affinity and not video_owners:  # Never migrate a video-pinned turn off its picture-owning replica!
             self.replica = self.pool.acquire(prompt_ids, current=self.replica, framing=self.framing)
         eng, scheduler = self.replica.engine, self.replica.scheduler
+        if video_owners:
+            self._assert_worker_owns_video_receipts(eng, video_owners)
         command = None
         if sampling is not None and (getattr(eng, "supports_sampling", False) or (
                 scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
@@ -13302,7 +13494,7 @@ def make_http_handler(
             tok=tok,
             framing=active_framing,
         )
-        if registry is None
+        if registry is None and _pool_supports_pinned_video_ownership(pool)
         else None
     )
 
@@ -13777,6 +13969,7 @@ def make_http_handler(
                                    _RealtimeTurn.generate)
             if entry is not None:
                 entry_pool = getattr(entry, "pool", None)
+                target_pool = entry_pool
                 target_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
                 target_tok = getattr(entry, "tok", None)
                 target_framing = (
@@ -13785,6 +13978,7 @@ def make_http_handler(
                     else None
                 )
             else:
+                target_pool = pool
                 target_eng = pool.primary.engine
                 target_tok = tok
                 target_framing = active_framing
@@ -13795,7 +13989,7 @@ def make_http_handler(
                     tok=target_tok,
                     framing=target_framing,
                 )
-                if target_eng is not None
+                if target_eng is not None and _pool_supports_pinned_video_ownership(target_pool)
                 else None
             )
             omni_video_ok = (
