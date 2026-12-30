@@ -35,7 +35,19 @@ class TestLfm2VitXeLpgContract(unittest.TestCase):
 
     def test_runtime_toggle_and_opt_in_stage_profiler(self):
         self.assertIn('env_flag("B70_LFM2_VIT_TILED", true)', self.src)
+        self.assertIn('env_tri("B70_LFM2_VIT_TILED_ATTN")', self.src)
         self.assertIn('env_flag("B70_LFM2_VIT_PROF", false)', self.src)
+
+    def test_lossless_policy_separates_exact_gemm_from_approx_attention(self):
+        # #783: TiledAttention (bounded-approx) must not run by default in --mode lossless,
+        # must follow vit_fast_fp16_enabled() unless explicitly overridden, and must tag
+        # projector_identity() with identity_fast so cache rows never leak across modes.
+        self.assertIn("bool use_tiled_attn() const noexcept", self.src)
+        self.assertIn("return ::b70::vit_fast_fp16_enabled();", self.src)
+        self.assertIn("return use_tiled_attn() ? identity_fast : identity;", self.src)
+        self.assertIn("if (use_tiled_attn()) {", self.src)
+        self.assertIn("if (use_tiled_gemm) {", self.src)
+        self.assertIn("picture rows are not bit-exact", self.src)
 
 
 if __name__ == "__main__":

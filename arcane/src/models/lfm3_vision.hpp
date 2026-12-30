@@ -651,7 +651,8 @@ struct TiledGemm : Props256 {
             for (int i = 0; i < TM; ++i) {
                 const int m = m_base + i;
                 if (m >= n) continue;
-                float val = acc[i][j] + bval;
+                float val = acc[i][j];
+                if (bias) val += bval;
                 if (act == 1)
                     val = 0.5f * val * (1.f + sycl::tanh(0.7978845608028654f * (val + 0.044715f * val * val * val)));
                 float* dst = y + size_t(m) * size_t(rows) + size_t(r);
@@ -1052,7 +1053,12 @@ public:
         sh.update(pos_host.data(), std::min<size_t>(pos_host.size() * sizeof(float), 1u << 16));
         identity = sh.digest();
 #ifdef B70_XE_LPG
-        identity_fast = identity;   // SIMT FP32 GEMMs only: there is no 1-pass precision to keep apart
+        identity_fast = ::b70::vit_fast_fp16_identity(identity);
+        if (use_tiled_gemm && (tiled_attn_override == 1 || ::b70::vit_fast_fp16_env_override() == 1)) {
+            std::fprintf(stderr,
+                         "[lfm2_vision] WARN: Xe-LPG TiledAttention (bounded-approx) forced via env override; "
+                         "picture rows are not bit-exact\n");
+        }
 #else
         identity_fast = ::b70::vit_fast_fp16_identity(identity);
 #endif
@@ -1062,10 +1068,11 @@ public:
     int projection_dim() const { return proj; }
     size_t device_bytes() const { return dev_bytes + d_rgb_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
-    // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
+    // Wave-16U / #783: tagged while bounded-approx ViT kernels run (Xe2 1-pass XMX or Xe-LPG TiledAttention),
+    // so a mode switch between lossless and balanced/speed never reuses approximate picture rows.
     const std::array<uint8_t, 32>& projector_identity() const {
 #ifdef B70_XE_LPG
-        return identity;
+        return use_tiled_attn() ? identity_fast : identity;
 #else
         return (use_xmx && ::b70::vit_fast_fp16_enabled()) ? identity_fast : identity;
 #endif
@@ -1152,7 +1159,7 @@ public:
                 vit_xe2::attention(q, d_q, d_k, d_v, d_att, n, NH, HD, C, scale, d_ff, ff_bytes);
             } else
 #else
-            if (use_tiled_simt) {
+            if (use_tiled_attn()) {
                 const int sm_hd = ((HD + 1) | 1); // odd stride avoids SLM bank conflicts
                 auto launch_attn = [&]<int CHUNKS>() {
                     using TA = detail::TiledAttention<CHUNKS>;
@@ -1201,11 +1208,19 @@ public:
         cached_gh_ = geo.gh;
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (prof) {
+#ifdef B70_XE_LPG
+            std::fprintf(stderr,
+                         "[lfm2_vit_prof] %dx%d patches=%d rows=%d path=%s total=%.2f ms | preproc=%.2f patch=%.2f "
+                         "ln=%.2f qkv=%.2f attn=%.2f wo=%.2f ffn=%.2f mm=%.2f\n",
+                         w, h, n, geo.rows, xe_lpg_vision_path(), last_s * 1000.0, t_preproc_ms, t_patch_ms, t_ln_ms,
+                         t_qkv_ms, t_attn_ms, t_wo_ms, t_ffn_ms, t_mm_ms);
+#else
             std::fprintf(stderr,
                          "[lfm2_vit_prof] %dx%d patches=%d rows=%d total=%.2f ms | preproc=%.2f patch=%.2f "
                          "ln=%.2f qkv=%.2f attn=%.2f wo=%.2f ffn=%.2f mm=%.2f\n",
                          w, h, n, geo.rows, last_s * 1000.0, t_preproc_ms, t_patch_ms, t_ln_ms, t_qkv_ms,
                          t_attn_ms, t_wo_ms, t_ffn_ms, t_mm_ms);
+#endif
         }
         return geo.rows;
     }
@@ -1225,7 +1240,29 @@ private:
     float eps = 1e-6f, mean[3] = {}, stdv[3] = {};
 #ifdef B70_XE_LPG
     [[maybe_unused]] const bool use_xmx = false;   // Issue #417: no XMX on Xe-LPG; SIMT Gemm / Attention run
-    const bool use_tiled_simt = env_flag("B70_LFM2_VIT_TILED", true);
+    // Issue #783: separate exact 0-ULP TiledGemm (default ON in lossless) from bounded-approx TiledAttention
+    // (default OFF in --mode lossless; enabled in --mode balanced/speed via vit_fast_fp16_enabled() or explicit
+    // B70_LFM2_VIT_TILED_ATTN=1). B70_LFM2_VIT_TILED=0 disables both tiled SIMT paths (pure scalar reference).
+    const bool use_tiled_gemm = env_flag("B70_LFM2_VIT_TILED", true);
+    const int tiled_attn_override = env_tri("B70_LFM2_VIT_TILED_ATTN");
+    bool use_tiled_attn() const noexcept {
+        if (!use_tiled_gemm) return false;
+        if (tiled_attn_override >= 0) return tiled_attn_override != 0;
+        return ::b70::vit_fast_fp16_enabled();
+    }
+    const char* xe_lpg_vision_path() const noexcept {
+        if (!use_tiled_gemm) return "scalar";
+        return use_tiled_attn() ? "tiled_approx" : "tiled_gemm_exact";
+    }
+    static int env_tri(const char* name) noexcept {
+        const char* s = std::getenv(name);
+        if (!s || !*s) return -1;
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+            std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0 || std::strcmp(s, "no") == 0 ||
+            std::strcmp(s, "NO") == 0)
+            return 0;
+        return 1;
+    }
 #else
     const bool use_xmx = kernel_plan::vit_xmx_enabled();
 #endif
@@ -1258,7 +1295,7 @@ private:
             return;
         }
 #else
-        if (use_tiled_simt) {
+        if (use_tiled_gemm) {
             using TG = detail::TiledGemm<WT>;
             const size_t gm = (size_t(n) + TG::BM - 1) / TG::BM;
             const size_t gn = (size_t(rows) + TG::BN - 1) / TG::BN;
