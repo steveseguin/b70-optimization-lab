@@ -48,7 +48,7 @@ def record(out, args):
     observe(api._RealtimeTurn, "prompt", "encoded", after=True)
     observe(bridge.ClauseSplitter, "push", "content", lambda text: bool(text.strip()))
     observe(bridge.HttpTts, "open", "tts")
-    observe(bridge._TtsCall, "read", "pcm", after=True)
+    observe(bridge.RealtimeSession, "_speak", "pcm")
     try:
         return trace_gateway(out / "protocol", args)
     finally:

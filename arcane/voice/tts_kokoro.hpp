@@ -587,6 +587,10 @@ ARCANE_VOICE_TARGET_AVX2 inline __m256 sin_squared_avx2(__m256 x) {
     const __m256 s = _mm256_fmadd_ps(_mm256_mul_ps(p, r2), r, r);
     __m256 res = _mm256_mul_ps(s, s);
     // Large |x| loses float range-reduction precision (and Inf/NaN follow std::sin).
+    const __m256 abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    if (_mm256_movemask_ps(_mm256_cmp_ps(abs_x, _mm256_set1_ps(1e5f), _CMP_LT_OQ)) == 0xFF) {
+        return res;
+    }
     alignas(32) float in_lanes[8];
     alignas(32) float out_lanes[8];
     _mm256_store_ps(in_lanes, x);
@@ -605,28 +609,28 @@ ARCANE_VOICE_TARGET_AVX2 inline void affine_act_avx2(const float* x, float* y, s
     const float safe_p = (act == Act::snake && std::abs(param) < 1e-6f) ? 1e-6f : param;
     const __m256 vm = _mm256_set1_ps(mean), vs = _mm256_set1_ps(scale), vo = _mm256_set1_ps(shift);
     const __m256 vp = _mm256_set1_ps(safe_p), vinv = _mm256_set1_ps(act == Act::snake ? 1.0f / safe_p : 0.0f);
-    for (size_t i = 0; i < n; i += 8) {
-        alignas(32) float lanes[8] = {};
-        const size_t m = std::min<size_t>(8, n - i);
-        __m256 v;
-        if (m == 8) {
-            v = _mm256_loadu_ps(x + i);
-        } else {
-            for (size_t k = 0; k < m; ++k) lanes[k] = x[i + k];
-            v = _mm256_load_ps(lanes);
-        }
-        v = _mm256_fmadd_ps(_mm256_sub_ps(v, vm), vs, vo);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm), vs, vo);
         if (act == Act::leaky) {
             v = _mm256_blendv_ps(v, _mm256_mul_ps(v, vp), v);
         } else if (act == Act::snake) {
             v = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v)), vinv, v);
         }
-        if (m == 8) {
-            _mm256_storeu_ps(y + i, v);
-        } else {
-            _mm256_store_ps(lanes, v);
-            for (size_t k = 0; k < m; ++k) y[i + k] = lanes[k];
+        _mm256_storeu_ps(y + i, v);
+    }
+    if (i < n) {
+        alignas(32) float lanes[8] = {};
+        const size_t m = n - i;
+        for (size_t k = 0; k < m; ++k) lanes[k] = x[i + k];
+        __m256 v = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_load_ps(lanes), vm), vs, vo);
+        if (act == Act::leaky) {
+            v = _mm256_blendv_ps(v, _mm256_mul_ps(v, vp), v);
+        } else if (act == Act::snake) {
+            v = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v)), vinv, v);
         }
+        _mm256_store_ps(lanes, v);
+        for (size_t k = 0; k < m; ++k) y[i + k] = lanes[k];
     }
 }
 

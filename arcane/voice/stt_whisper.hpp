@@ -1085,6 +1085,7 @@ struct StreamingConfig {
     size_t overhang_frames = 15; // consecutive frames below offset_prob that close it (480 ms)
     size_t max_utterance_samples = 28 * 16000; // forced rollover
     size_t partial_interval_frames = 20;       // re-decode an open utterance every 640 ms; 0 = finals only
+    size_t speculative_silence_frames = 0;     // if > 0 and < overhang_frames, pre-decode once at quiet_run_ == N
     bool emit_empty_final = false;             // acknowledge speech with no recognized words
 };
 
@@ -1152,7 +1153,7 @@ public:
         : StreamingVadStt([&stt](const std::vector<float>& pcm) { return stt.transcribe(pcm).text; }, ScoreFn{}, cfg) {
         // Custom recognizers may depend on length or invocation count. Only
         // the built-in, single-window Whisper path has the padding guarantee.
-        if (cfg_.partial_interval_frames != 0) whisper_hypothesis_.emplace();
+        if (cfg_.partial_interval_frames != 0 || cfg_.speculative_silence_frames != 0) whisper_hypothesis_.emplace();
         vad_ = vad_template;
         if (!vad_.ready()) throw std::invalid_argument("StreamingVadStt: VAD weights are not loaded");
         vad_.reset_state();
@@ -1344,6 +1345,10 @@ private:
             ++frames_since_decode_;
             const bool quiet = p < cfg_.offset_prob;
             quiet_run_ = quiet ? quiet_run_ + 1 : 0;
+            if (!quiet) {
+                speculative_ready_ = false;
+                speculative_text_.clear();
+            }
             has_speech_ = has_speech_ || !quiet;
             if (quiet_run_ >= cfg_.overhang_frames) {
                 // Arm EndGuard BEFORE notify_vad so a throwing transition callback cannot
@@ -1365,8 +1370,18 @@ private:
                 return;
             }
         }
-        if (allow_partials && cfg_.partial_interval_frames != 0 && has_speech_ && frames_since_decode_ >= cfg_.partial_interval_frames) {
-            decode_partial(events);
+        if (allow_partials && has_speech_) {
+            const bool periodic =
+                cfg_.partial_interval_frames != 0 && frames_since_decode_ >= cfg_.partial_interval_frames;
+            const bool speculative = cfg_.speculative_silence_frames != 0 &&
+                                     quiet_run_ == cfg_.speculative_silence_frames && !speculative_ready_;
+            if (periodic || speculative) {
+                const std::string text = decode_partial(events);
+                if (cfg_.speculative_silence_frames != 0 && quiet_run_ >= cfg_.speculative_silence_frames) {
+                    speculative_text_ = text;
+                    speculative_ready_ = true;
+                }
+            }
         }
     }
 
@@ -1376,7 +1391,7 @@ private:
 
     // LocalAgreement-2: a word becomes stable once two consecutive hypotheses agree on it and
     // on everything before it.
-    void decode_partial(std::vector<SttEvent>& events) {
+    std::string decode_partial(std::vector<SttEvent>& events) {
         frames_since_decode_ = 0;
         const std::string text = recognize();
         if (!text.empty() || emitted_) emit(events, "partial", text);
@@ -1389,11 +1404,14 @@ private:
             emit(events, "stable", s);
         }
         last_words_ = std::move(words);
+        return text;
     }
 
     void finalize(std::vector<SttEvent>& events) {
         if (!has_speech_) return; // nothing but trailing silence after a rollover
-        const std::string text = recognize();
+        const std::string text = speculative_ready_ ? std::move(speculative_text_) : recognize();
+        speculative_ready_ = false;
+        speculative_text_.clear();
         if (!text.empty() || emitted_ || cfg_.emit_empty_final) emit(events, "final", text);
     }
 
@@ -1410,7 +1428,8 @@ private:
         last_words_.clear();
         stable_.clear();
         frames_since_decode_ = 0;
-        has_speech_ = emitted_ = false;
+        has_speech_ = emitted_ = speculative_ready_ = false;
+        speculative_text_.clear();
     }
 
     void end_utterance() {
@@ -1439,9 +1458,10 @@ private:
     std::deque<std::vector<float>> ring_;  // pre-roll and onset frames while idle
     std::vector<float> audio_;             // current utterance; always ends at samples_seen_
     uint64_t samples_seen_ = 0, rev_ = 0;
-    bool in_speech_ = false, has_speech_ = false, emitted_ = false;
+    bool in_speech_ = false, has_speech_ = false, emitted_ = false, speculative_ready_ = false;
     size_t onset_run_ = 0, quiet_run_ = 0, frames_since_decode_ = 0;
     std::vector<std::string> last_words_, stable_;
+    std::string speculative_text_;
     VadTransitionFn on_vad_transition_;
     float last_prob_ = 0.0f;
 };

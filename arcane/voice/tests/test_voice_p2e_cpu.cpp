@@ -1273,6 +1273,43 @@ TEST_CASE(streaming_local_agreement) {
     CHECK(ev.back().type == "final" && ev.back().text == "the dog");
 }
 
+TEST_CASE(streaming_speculative_silence_predecode_and_invalidation) {
+    int calls = 0;
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 0;
+    cfg.overhang_frames = 12;
+    cfg.speculative_silence_frames = 4;
+    StreamingVadStt v([&](const std::vector<float>&) { return "turn " + std::to_string(++calls); }, Script::score, cfg);
+
+    Script loud, quiet;
+    loud.frames(6, 0.9f);
+    quiet.frames(4, 0.0f);
+    CHECK(v.push(loud.pcm).empty() && calls == 0);
+    const auto spec = v.push(quiet.pcm);
+    CHECK(calls == 1 && v.in_speech());
+    CHECK(spec.size() == 1 && spec[0].type == "partial" && spec[0].text == "turn 1");
+
+    // Reaching overhang without resumed speech reuses the speculative decode without calling transcribe again.
+    Script rest_quiet;
+    rest_quiet.frames(8, 0.0f);
+    const auto fin1 = v.push(rest_quiet.pcm);
+    CHECK(calls == 1 && !v.in_speech());
+    CHECK(fin1.size() == 1 && fin1[0].type == "final" && fin1[0].text == "turn 1");
+    CHECK(fin1[0].t1_ms == 18 * 32);
+
+    // Resuming speech after speculative decode invalidates the cached transcript so final re-decodes.
+    CHECK(v.push(loud.pcm).empty() && calls == 1);
+    CHECK(v.push(quiet.pcm).size() == 1 && calls == 2);
+    Script one_loud, full_quiet;
+    one_loud.frames(1, 0.9f);
+    full_quiet.frames(12, 0.0f);
+    CHECK(v.push(one_loud.pcm).empty() && calls == 2);
+    const auto fin2 = v.push(full_quiet.pcm);
+    CHECK(calls == 3 && !v.in_speech());
+    CHECK(fin2.size() == 3 && fin2[0].type == "partial" && fin2[1].type == "stable" &&
+          fin2[2].type == "final" && fin2[2].text == "turn 3");
+}
+
 TEST_CASE(streaming_rollover_silence_and_config_guards) {
     // Audit P1-5 repro: partial_interval_frames=5, rollover at 28 s, then 15 quiet frames.
     // The recognizer always returns non-empty text, so any silence-only partial decode emits an event.

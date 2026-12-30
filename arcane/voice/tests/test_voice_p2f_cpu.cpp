@@ -2737,6 +2737,27 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
     }
 }
 
+TEST_CASE(ws_speculative_silence_ms_and_streaming_first_sentence) {
+    RunningServer rs(base_cfg(), true);
+    const uint16_t p = rs.port();
+
+    // Streaming TTS keeps short first sentence separate so first audio chunk arrives before the second sentence.
+    HttpResp first_short = http_req(
+        p, "POST", "/v1/audio/speech", {{"Content-Type", "application/json"}},
+        R"({"input":"Hi! How are you today?","response_format":"pcm","stream":true})");
+    CHECK(first_short.status == 200 && first_short.get("transfer-encoding") == "chunked");
+    CHECK(first_short.wire_chunk_sizes.size() >= 2);
+
+    auto w = WsClient::connect_to(p);
+    (void)w->recv_next_json("ready");
+    w->send_text(R"({"type":"config","sample_rate":16000,"partial_interval_ms":0,"overhang_ms":384,"speculative_silence_ms":30001})");
+    (void)w->recv_next_json("error");
+    w->send_text(R"({"type":"config","sample_rate":16000,"partial_interval_ms":0,"overhang_ms":384,"speculative_silence_ms":128})");
+    w->send_text(R"({"type":"ping"})");
+    (void)w->recv_next_json("pong");
+    w->close();
+}
+
 } // namespace
 
 int main() {

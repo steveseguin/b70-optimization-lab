@@ -53,7 +53,7 @@ _MIN_OFFSET_PROB = 0.05
 _VAD_FRAME_MS = 32
 # Use a shorter silence hold for conversations. Send every setting on reset: STT retains omitted values.
 _VAD_DEFAULTS = {"type": "server_vad", "create_response": True, "interrupt_response": True,
-                 "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 384}
+                 "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 352}
 
 
 class RealtimeError(ValueError):
@@ -158,14 +158,15 @@ class ClauseSplitter:
             if self._first:
                 if kind == "soft" and (buf[end-1] in self._WIDE or len(buf[:end].split()) >= 2):
                     return end
-                if end >= 18 and buf[end-1].isspace():
+                if end >= 15 and buf[end-1].isspace():
                     words = buf[:end].split()
-                    if 4 <= len(words) <= 6 and words[-1].isalpha():
+                    if 3 <= len(words) <= 6 and words[-1].isalpha():
                         # Don't strand articles, auxiliaries or prepositions at
                         # the pause. Numbers and abbreviated titles wait too.
                         last = words[-1].casefold()
                         if (len(last) >= 4 and last not in self._LINK
-                                and (len(words) > 4 or end >= 20)):
+                                and (len(words) > 4 or (len(words) == 4 and end >= 20)
+                                     or (len(words) == 3 and len(last) >= 5 and end >= 15))):
                             return end
             soft = end if kind else soft
         if len(buf) <= high:
@@ -332,19 +333,35 @@ class _HttpCall:
 
 
 class _TtsCall(_HttpCall):
-    def read(self) -> bytes:
+    def _check_headers(self, headers: Any) -> None:
+        for given, expected in ((headers.get_param("rate"), str(TTS_RATE)),
+                                (headers.get("X-Arcane-Audio-Sample-Rate"), str(TTS_RATE)),
+                                (headers.get("X-Arcane-Audio-Channels"), "1"),
+                                (headers.get("X-Arcane-Audio-Sample-Format"), "s16le")):
+            if given is not None and str(given).strip().lower() != expected:
+                raise RuntimeError(f"speech must be s16le mono at {TTS_RATE} Hz: got {given}, not {expected}")
+
+    def iter_chunks(self) -> Iterator[bytes]:
         with self.response() as response:
-            headers = response.headers
-            for given, expected in ((headers.get_param("rate"), str(TTS_RATE)),
-                                    (headers.get("X-Arcane-Audio-Sample-Rate"), str(TTS_RATE)),
-                                    (headers.get("X-Arcane-Audio-Channels"), "1"),
-                                    (headers.get("X-Arcane-Audio-Sample-Format"), "s16le")):
-                if given is not None and str(given).strip().lower() != expected:
-                    raise RuntimeError(f"speech must be s16le mono at {TTS_RATE} Hz: got {given}, not {expected}")
-            pcm = response.read(_MAX_TTS_BYTES + 1)
-            if response.length or len(pcm) > _MAX_TTS_BYTES:
+            self._check_headers(response.headers)
+            total, pending = 0, b""
+            while chunk := response.read1(AUDIO_CHUNK_BYTES):
+                total += len(chunk)
+                if total > _MAX_TTS_BYTES:
+                    raise RuntimeError("speech response is truncated or too long")
+                if pending:
+                    chunk, pending = pending + chunk, b""
+                if len(chunk) % 2:
+                    chunk, pending = chunk[:-1], chunk[-1:]
+                if chunk:
+                    yield chunk
+            if response.length:
                 raise RuntimeError("speech response is truncated or too long")
-            return pcm
+            if pending:
+                raise RuntimeError("speech is not whole 16-bit samples")
+
+    def read(self) -> bytes:
+        return b"".join(self.iter_chunks())
 
 
 class HttpTts:
@@ -354,9 +371,12 @@ class HttpTts:
         self._headers = headers
 
     def open(self, text: str, voice: str) -> _TtsCall:
-        # One whole clause per request, so that its exact sample count is known before any of it is sent.
+        stripped = text.strip()
+        # Stream chunked PCM when the clause contains multiple sentences so the first streams before later ones
+        # synthesize; single-sentence clauses synthesize in one Kokoro call and keep exact duration for truncate().
+        stream = any(c in stripped[:-1] for c in ".!?\n") if len(stripped) > 1 else False
         return _TtsCall(self._url, {**self._body, "input": text, "voice": voice, "response_format": "pcm",
-                                    "stream": False}, self._timeout, self._headers)
+                                    "stream": stream}, self._timeout, self._headers)
 
 
 class LeasedLlm:
@@ -725,10 +745,13 @@ class RealtimeSession:
     def _stt_config(config: dict) -> dict:
         vad, tuning = config["turn_detection"], {}
         if vad is not None:
-            # Realtime never displays Whisper partials. Decode each utterance once,
-            # and finish a wordless turn explicitly instead of waiting for a timeout.
+            overhang_ms = int(vad["silence_duration_ms"])
+            # Leave ~256 ms before speech_end so Whisper finishes before overhang expires.
+            speculative_ms = (max(32, min(128, overhang_ms - 256)) if overhang_ms >= 288
+                              else max(32, overhang_ms // 2) if overhang_ms >= 192 else 0)
             tuning = {"partial_interval_ms": 0, "emit_empty_final": True,
-                      "pre_roll_ms": int(vad["prefix_padding_ms"]), "overhang_ms": int(vad["silence_duration_ms"]),
+                      "speculative_silence_ms": speculative_ms,
+                      "pre_roll_ms": int(vad["prefix_padding_ms"]), "overhang_ms": overhang_ms,
                       "onset_prob": vad["threshold"],
                       "offset_prob": max(_MIN_OFFSET_PROB, round(vad["threshold"] - _MIN_THRESHOLD, 4))}
         return {"vad": "off" if vad is None else "silero", "encoding": "pcm_s16le",
@@ -1198,27 +1221,37 @@ class RealtimeSession:
                         continue
                     turn.tts_call = call  # from here on a cancel aborts it, even before read() connects
                 try:
-                    pcm = call.read()
+                    chunks = call.iter_chunks() if hasattr(call, "iter_chunks") else (call.read(),)
+                    first = True
+                    for pcm in chunks:
+                        if not pcm:
+                            continue  # not spoken, so not part of the history either
+                        if len(pcm) % 2:
+                            raise RuntimeError("speech is not whole 16-bit samples")
+                        if not self._speak(turn, text, pcm, first=first):
+                            break
+                        first = False
                 finally:
                     with self._section():
                         turn.tts_call = None
-                if not pcm:
-                    continue  # not spoken, so not part of the history either
-                if len(pcm) % 2:
-                    raise RuntimeError("speech is not whole 16-bit samples")
-                self._speak(turn, text, pcm)
             except Exception as exc:
                 with self._section():
                     self._end_turn(turn, "failed", exc)
 
-    def _speak(self, turn: _Turn, text: str, pcm: bytes) -> None:
+    def _speak(self, turn: _Turn, text: str, pcm: bytes, *, first: bool = True) -> bool:
         ref = turn.ref
         with self._section():
             if self._turn is not turn:
-                return
-            start, turn.samples = turn.samples, turn.samples + len(pcm) // 2
-            turn.clauses.append(Clause(text, start * 1000 // TTS_RATE, turn.samples * 1000 // TTS_RATE, len(pcm) // 2))
-            self._emit("response.audio_transcript.delta", delta=text, **ref)
+                return False
+            n_samples = len(pcm) // 2
+            start, turn.samples = turn.samples, turn.samples + n_samples
+            if first:
+                turn.clauses.append(Clause(text, start * 1000 // TTS_RATE, turn.samples * 1000 // TTS_RATE, n_samples))
+                self._emit("response.audio_transcript.delta", delta=text, **ref)
+            else:
+                prev = turn.clauses[-1]
+                turn.clauses[-1] = replace(prev, end_ms=turn.samples * 1000 // TTS_RATE,
+                                           n_samples=prev.n_samples + n_samples)
         for pos in range(0, len(pcm), AUDIO_CHUNK_BYTES):
             chunk = pcm[pos:pos + AUDIO_CHUNK_BYTES]
 
@@ -1228,7 +1261,8 @@ class RealtimeSession:
                                   "delta": base64.b64encode(chunk).decode("ascii")})
             # Blocks while the client is behind. A cancel empties the queue, and the guard then stops this turn.
             if not self.ws.send(message, tag=turn.tag, guard=lambda: self.turn_epoch == turn.epoch, on_dequeue=count):
-                return
+                return False
+        return True
 
 
 def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str | None = None,

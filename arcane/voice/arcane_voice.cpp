@@ -92,7 +92,9 @@ struct Args {
 #endif
     std::string host = "127.0.0.1", cors_origins, auth_token_file;
     int port = 0;
-    size_t max_ws_sessions = 4, max_tts_queue = 8, stt_threads = 6, tts_threads = 6;
+    size_t max_ws_sessions = 4, max_tts_queue = 8;
+    size_t stt_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
+    size_t tts_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
     double speed = 1.0;
     uint64_t seed = 0;
     size_t threads = 0;

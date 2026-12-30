@@ -642,7 +642,7 @@ class TextTests(unittest.TestCase):
                 "longer! Was it worth it? " + "word " * 60 + "The end.")
         clauses = self.split(text, 1)
         self.assertEqual("".join(clauses), text)
-        self.assertTrue(20 <= len(clauses[0]) <= 60, clauses[0])
+        self.assertTrue(16 <= len(clauses[0]) <= 60, clauses[0])
         for clause in clauses[1:-1]:
             self.assertTrue(80 <= len(clause) <= 200, clause)
         for size in (2, 3, 7, 50, len(text)):
@@ -664,7 +664,9 @@ class TextTests(unittest.TestCase):
             ("Yes, certainly, ", "we can try that now."),
             ("In short: ", "it depends on the input."),
             ("The pedals turn the wheels ", "and the bike moves forward."),
-            ("Change the active project ", "and show me progress."),
+            ("Change the active ", "project and show me progress."),
+            ("A bicycle works ", "by converting energy."),
+            ("It needs breaks ", "to prevent accidents."),
             ("Your result is 3.14 ", "units.")]:
             text = opening + rest
             for size in range(1, len(text) + 1):
@@ -1010,7 +1012,7 @@ class SessionTests(SessionCase):
         self.assertAlmostEqual(stt.pop("offset_prob"), 0.45)
         self.assertEqual(stt, {"vad": "silero", "encoding": "pcm_s16le", "sample_rate": 16000, "onset_prob": 0.6,
                                "pre_roll_ms": 200, "overhang_ms": 500,
-                               "partial_interval_ms": 0, "emit_empty_final": True})
+                               "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 128})
         for bad in ({"temperature": float("nan")}, {"temperature": True}, {"voice": ""}, {"turn_detection": "off"},
                     {"voice": "ok", "max_response_output_tokens": 0}, {"output_audio_format": "g711_ulaw"},
                     {"turn_detection": {"interrupt_response": 1}}, None,
@@ -1411,8 +1413,8 @@ class SessionTests(SessionCase):
         self.session()
         defaults = self.created["session"]["turn_detection"]
         self.assertEqual(self.stt.calls, [("config", {
-            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 384,
-            "partial_interval_ms": 0, "emit_empty_final": True,
+            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 352,
+            "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 96,
             "onset_prob": 0.5, "offset_prob": 0.35})])
         for vad in ({"threshold": 0.8, "silence_duration_ms": 900}, None, {"type": "server_vad"}):
             self.send("session.update", session={"turn_detection": vad})
@@ -2046,6 +2048,86 @@ class AdapterTests(ThreadCheckedCase):
         request = self.requests[0]
         self.assertEqual((request["temperature"], request["model"], request["stream"]), (0, "main", True))
         self.assertEqual(request["messages"], [{"role": "user", "content": "Tell me"}])
+
+    def test_streaming_tts_delivers_first_chunk_before_rest_and_cancels_cleanly(self):
+        first_chunk, second_chunk = b"\x01\x00" * 1200, b"\x02\x00" * 1200
+        two_sentences = "First.Second."
+        release_second, aborted, calls = threading.Event(), threading.Event(), []
+
+        def stream(handler):
+            conn = ws.ws_upgrade(handler)
+            if conn is None:
+                return
+            with contextlib.suppress(ws.WsClosed), conn:
+                conn.send(json.dumps({"type": "ready", "sample_rate": 16000, "encoding": "pcm_s16le", "vad": "silero"}))
+                while True:
+                    msg = conn.recv(WAIT)
+                    if isinstance(msg, str):
+                        ev = json.loads(msg)
+                        if ev["type"] == "reset":
+                            conn.send(json.dumps({"type": "reset_ack", "seq": ev["seq"]}))
+                        elif ev["type"] == "commit":
+                            conn.send(json.dumps({"type": "final", "text": "Tell me", "rev": 1,
+                                                  "t0_ms": 0, "t1_ms": 100, "reason": "commit"}))
+
+        def speak(handler):
+            body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+            self.assertTrue(body["stream"])
+            calls.append(1)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("X-Arcane-Audio-Sample-Rate", "24000")
+            handler.send_header("X-Arcane-Audio-Channels", "1")
+            handler.send_header("X-Arcane-Audio-Sample-Format", "s16le")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(f"{len(first_chunk):x}\r\n".encode() + first_chunk + b"\r\n")
+            handler.wfile.flush()
+            if len(calls) >= 2:
+                handler.connection.settimeout(WAIT)
+                if handler.connection.recv(1) == b"":
+                    aborted.set()
+                handler.close_connection = True
+                return
+            if not release_second.wait(WAIT):
+                handler.close_connection = True
+                return
+            handler.wfile.write(f"{len(second_chunk):x}\r\n".encode() + second_chunk + b"\r\n0\r\n\r\n")
+            handler.wfile.flush()
+
+        def generate(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": two_sentences}}]}).encode()
+                                + b"\n\n")
+            handler.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+
+        voice, llm = self.http_server(stream, speak), self.http_server(on_post=generate)
+        client = self.realtime_client(rt.HttpLlm(f"http://{llm}", "main"), voice)
+        delta = self.drive(client, "response.audio.delta")
+        self.assertEqual(base64.b64decode(delta["delta"]), first_chunk)
+        release_second.set()
+        done = self.until(client, "response.done")
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"][0]["transcript"], two_sentences)
+
+        # Mid-stream cancel aborts the chunked HTTP response and emits zero stale deltas.
+        client.send(json.dumps({"type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(b"\x07\x00" * 1000).decode()}))
+        client.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        client.send(json.dumps({"type": "response.create"}))
+        d2 = self.until(client, "response.audio.delta")
+        rid = d2["response_id"]
+        client.send(json.dumps({"type": "response.cancel", "response_id": rid}))
+        done2 = self.until(client, "response.done")
+        self.assertEqual(done2["response"]["status"], "cancelled")
+        self.assertTrue(aborted.wait(WAIT))
+        client.send(json.dumps({"type": "input_audio_buffer.clear"}))
+        cleared = self.until(client, "input_audio_buffer.cleared")
+        self.assertEqual(cleared["type"], "input_audio_buffer.cleared")
 
     def test_cancel_shuts_the_llm_socket(self):
         voice, llm = self.voice_server(), self.llm_server(hold=True)

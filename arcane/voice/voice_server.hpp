@@ -61,8 +61,8 @@ struct ServerConfig {
     size_t max_ws_sessions = 4;
     size_t max_tts_queue = 8;
     size_t max_http_conns = 16;
-    size_t stt_threads = 6;
-    size_t tts_threads = 6;
+    size_t stt_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
+    size_t tts_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
 };
 
 inline constexpr size_t kMaxHttpHeaderBytes = 16 * 1024;
@@ -1323,7 +1323,8 @@ private:
     }
 
     // Splits input into sentence-sized strings for incremental PCM streaming.
-    static std::vector<std::string> split_sentences(const std::string& text) {
+    // When keep_first is true, never merge the opening sentence into the next so first audio streams immediately.
+    static std::vector<std::string> split_sentences(const std::string& text, bool keep_first = false) {
         std::vector<std::string> out;
         std::string cur;
         for (char c : text) {
@@ -1339,7 +1340,8 @@ private:
         // Merge tiny fragments so each chunk synthesizes at a reasonable size, cap ~240 chars.
         std::vector<std::string> merged;
         for (auto& s : out) {
-            if (!merged.empty() && merged.back().size() + 1 + s.size() <= 240 && merged.back().size() < 60) {
+            if (!merged.empty() && !(keep_first && merged.size() == 1) &&
+                merged.back().size() + 1 + s.size() <= 240 && merged.back().size() < 60) {
                 merged.back() += " " + s;
             } else {
                 merged.push_back(std::move(s));
@@ -1437,7 +1439,7 @@ private:
             // Surface G2P failures to the client rather than silently dropping sentences.
             std::vector<std::vector<int>> all_ids;
             try {
-                for (const auto& sent : split_sentences(input)) {
+                for (const auto& sent : split_sentences(input, true)) {
                     const std::string ipa = g2p_->text_to_ipa(sent);
                     auto enc = tts_->tokenizer().encode(ipa);
                     if (enc.ids.empty()) continue;
@@ -2245,14 +2247,16 @@ private:
             const uint32_t cur_overhang_ms = static_cast<uint32_t>(std::min<size_t>(30000, scfg.overhang_frames * 32));
             const uint32_t cur_preroll_ms = static_cast<uint32_t>(std::min<size_t>(15000, scfg.pre_roll_frames * 32));
             const uint32_t cur_partial_ms = static_cast<uint32_t>(std::min<size_t>(30000, scfg.partial_interval_frames * 32));
+            const uint32_t cur_spec_ms = static_cast<uint32_t>(std::min<size_t>(30000, scfg.speculative_silence_frames * 32));
             const uint32_t overhang_ms = get_u32_field(root, "overhang_ms", cur_overhang_ms, ok);
             const uint32_t preroll_ms = get_u32_field(root, "pre_roll_ms", cur_preroll_ms, ok);
             const uint32_t onset_frames = get_u32_field(root, "onset_frames", static_cast<uint32_t>(scfg.onset_frames), ok);
             const float onset_prob = get_prob_field(root, "onset_prob", scfg.onset_prob, ok);
             const float offset_prob = get_prob_field(root, "offset_prob", scfg.offset_prob, ok);
             const uint32_t partial_ms = get_u32_field(root, "partial_interval_ms", cur_partial_ms, ok);
+            const uint32_t spec_ms = get_u32_field(root, "speculative_silence_ms", cur_spec_ms, ok);
             if (!ok || overhang_ms < 32 || overhang_ms > 30000 || preroll_ms > 15000 ||
-                onset_frames == 0 || onset_frames > 100 || partial_ms > 30000 || offset_prob > onset_prob) {
+                onset_frames == 0 || onset_frames > 100 || partial_ms > 30000 || spec_ms > 30000 || offset_prob > onset_prob) {
                 send_error("invalid vad/streaming config values");
                 return;
             }
@@ -2262,6 +2266,7 @@ private:
             scfg.onset_prob = onset_prob;
             scfg.offset_prob = offset_prob;
             scfg.partial_interval_frames = partial_ms == 0 ? 0 : std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(partial_ms / 32.0)));
+            scfg.speculative_silence_frames = spec_ms == 0 ? 0 : std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(spec_ms / 32.0)));
 
             try {
                 // Build all replacement state in locals first; commit atomically only on full success.
