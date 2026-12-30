@@ -1578,6 +1578,10 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime \
             arcane/tests/test_qwen4_paged_kv_slot_219_cpu.cpp -o "$RUNNER_TEMP/test_qwen4_paged_kv_slot_219_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_qwen4_paged_kv_slot_219_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_other_fork_kv_cpu.cpp -o "$RUNNER_TEMP/test_other_fork_kv_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_other_fork_kv_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
@@ -1585,10 +1589,13 @@ jobs:
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
           python3 -B arcane/tests/bench_muse_682_roles_slm.py --self-test
+          python3 -B arcane/tests/bench_muse_590_dflash_full_fwd.py --self-test
           python3 -B arcane/tests/bench_nemochonk_723_gate1.py --self-test
+          python3 -B arcane/tests/bench_nemochonk_nc8_abba.py --self-test
           python3 -B arcane/tests/bench_wave_742_prefill_chunk.py --self-test
           python3 -B arcane/tests/bench_studio_coresident_b70.py --self-test
           python3 -B arcane/tests/bench_lfm3_wave1.py --self-test
+          python3 -B arcane/tests/bench_lfm25_715_prefill_fix.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py

@@ -4,7 +4,7 @@
 - **Issue:** `#662` — Research intake: Intel Labs X-Forge (`IntelLabs/X-Forge` @ pinned commit `c1f4f73dca798a77174a3a9b9924bbe1bd9fb389`, Apache-2.0) external-benchmark bridge for bounded native Xe2 kernel experiments, plus companion read-only tracking of Intel `gpu-ai-skills` (`intel/gpu-ai-skills` @ `d97cd4f5495e2d74546182b678fb27352fe0fd2c`).
 - **Scope:** Stage 1 architecture/boundary screen + Stage 2A isolated pure-CPU offline bridge adapter & exhaustive unittest gate (**zero downloads, zero package installs, zero GPU dispatch, zero edits to `tools/ikc/` core or `ikc/ikc.pyz`**).
 - **Stage 1 Verdict:** **`STAGE 1 CONDITIONAL GO (Bounded Offline Adapter Prototype Only — Defer Production Integration)`**
-- **Stage 2A Verdict:** **`STAGE 2A COMPLETE (CPU-Only Fail-Closed Adapter & 32/32 Unittest Gate PASS; 0 Core/License Lint Errors)`**
+- **Stage 2A Verdict:** **`STAGE 2A COMPLETE (CPU-Only Fail-Closed Adapter & 36/36 Unittest Gate PASS on Windows & Linux WSL; 0 Core/License Lint Errors)`**
 
 ---
 
@@ -72,7 +72,7 @@ Before any GPU or real compiler is ever touched, Stage 2A must implement a pure-
 Stage 2A is implemented strictly outside `tools/ikc/` core and `ikc/ikc.pyz` with zero competing profiler/ranker logic, reusing existing `#746` primitives ([`tools/ikc/common.py`](../tools/ikc/common.py), [`tools/ikc/offline.py`](../tools/ikc/offline.py), [`tools/ikc/timing.py`](../tools/ikc/timing.py)):
 
 - **Adapter:** [`tools/ikc/bindings/xforge_bridge_adapter.py`](../tools/ikc/bindings/xforge_bridge_adapter.py) (`SPDX-License-Identifier: Apache-2.0`, schema `ikc.xforge_bridge.stage2a.v1`).
-- **CPU Test Suite:** [`arcane/tests/test_ikc_xforge_bridge_662.py`](../arcane/tests/test_ikc_xforge_bridge_662.py) — **32/32 tests PASS**, registered in [`.github/workflows/repository-hygiene.yml`](../.github/workflows/repository-hygiene.yml).
+- **CPU Test Suite:** [`arcane/tests/test_ikc_xforge_bridge_662.py`](../arcane/tests/test_ikc_xforge_bridge_662.py) — **36/36 tests PASS** (Windows & Linux WSL), registered in [`.github/workflows/repository-hygiene.yml`](../.github/workflows/repository-hygiene.yml).
 
 ### Fail-Closed Stage 2A Contract Enforced
 
@@ -83,15 +83,17 @@ Stage 2A is implemented strictly outside `tools/ikc/` core and `ikc/ikc.pyz` wit
 5. **Status & bounded timeout override:** Requires exact `exitcode == 0` (`REJECT_BAD_STATUS`) and `timed_out == False` (`REJECT_TIMEOUT`). `run_external_benchmark()` keeps `stdout`/`stderr` separate (never `shell=True`) and kills + reaps timed-out child processes cleanly.
 6. **Strict `DONE` framing:** Requires `DONE` strictly as the last non-empty stdout line with zero trailing non-empty output and zero duplicate `DONE` lines (`REJECT_MISSING_DONE`).
 7. **Exact oracle authority:** Requires exact canonical `CORRECTNESS: pass` (rejecting `CORRECTNESS: fail` even when timing is valid and faster, rejecting `CORRECTNESS: fail` on stdout even when `CORRECTNESS: pass` appears on stderr, and honoring `native_oracle_passed=False`) (`REJECT_ORACLE_FAIL`).
-8. **0-spill & gate-relaxation veto:** Enforces IKC `offline.scan` status (`status == "pass"`, zero across `_SPILL_FIELDS` + `_diagnostic_spills`, no unsupported/unknown spill coverage), strict allowlisted-file checks (with path-traversal rejection), and forbidden gate-relaxation env/flag blocking (`REJECT_GATE_VIOLATION`).
-9. **Rare-shape regression veto:** Evaluates per-shape `SHAPE_RESULT` records and rejects whenever any covered shape regresses below `min_shape_ratio` (default `0.98`, configurable e.g. `1.0`) despite positive weighted aggregate speedup (`REJECT_RARE_SHAPE_REGRESSION`).
-10. **Captured baseline/candidate identity & shape coverage:** Requires valid 64-hex `BASELINE_SHA256` matching pinned baseline, valid 64-hex `CANDIDATE_SHA256`, and exact `SHAPE_COVERAGE` match against expected preregistered shapes (`REJECT_ARTIFACT_MISMATCH`).
-11. **`#746` plan/receipt + `abba-ci` promotion gate:** `evaluate_promotion_gate()` reuses `offline._validate_plan_doc()` and `offline.verify()` -> `timing.cmd_abba_ci()` / `_bucket()`, checking `plan_sha256`, `baseline_artifact_sha256`, `oracle_id`, `profile_id`, and `host_id` identity bindings (`REJECT_PLAN_MISMATCH`), classifying slower runs as `REJECT_SLOWER`, A/A noise or underpowered runs as `INCONCLUSIVE_NOISE` / `INCONCLUSIVE_UNDERPOWERED`, and promoting (`PROMOTE_ELIGIBLE`) only when all buckets pass Student-t LCB, bootstrap LCB, and 80%-power A/A calibration.
+8. **Authoritative 0-spill scan provenance & mandatory allowlist diff veto:** Never accepts callback self-claimed stdout `SCAN_STATUS: pass` / `SPILL_COUNT: 0` without an authoritative `ikc.offline.scan` report or live scanned artifact whose `sha256` matches independently hashed `expected_candidate_sha256`, whose `profile_id` matches the expected profile (and optional `plan_sha256`), with `status == "pass"`, zero spills across `_SPILL_FIELDS` + `_diagnostic_spills`, and zero `unsupported`/`unknown` coverage fields. Requires explicit non-empty host `modified_files` diff evidence strictly within `allowlisted_files` (rejecting `None`, empty diff, path traversal, and forbidden gate-relaxation env/flags) (`REJECT_GATE_VIOLATION`).
+9. **Mandatory per-shape measurements & rare-shape regression veto:** Rejects bare `SHAPE_COVERAGE` name lists lacking actual `SHAPE_RESULT` records (`REJECT_PARTIAL_OUTPUT`). Requires an actual `SHAPE_RESULT` measurement (finite positive `baseline_ms`, `candidate_ms`, consistent `speedup`, and `correctness == "pass"`) for every expected shape and rejects whenever any covered shape regresses below `min_shape_ratio` (default `0.98`, configurable e.g. `1.0`) despite positive weighted aggregate speedup (`REJECT_RARE_SHAPE_REGRESSION`).
+10. **Mandatory independently hashed baseline/candidate identity & shape coverage:** Requires valid 64-hex independently hashed `expected_baseline_sha256` AND `expected_candidate_sha256` (rejecting `None`/missing/malformed/mismatched hashes) plus exact `SHAPE_COVERAGE` match against expected preregistered shapes (`REJECT_ARTIFACT_MISMATCH`).
+11. **`#746` plan/receipt + sealed candidate/shape identity + `abba-ci` promotion gate:** `evaluate_promotion_gate()` reuses `offline._validate_plan_doc()` and `offline.verify()` -> `timing.cmd_abba_ci()` / `_bucket()`, verifying `plan_sha256`, `baseline_artifact_sha256`, `oracle_id`, `profile_id`, `host_id`, scan provenance, cryptographically sealed `evidence.candidate_sha256` (preventing candidate B substitution with candidate A's receipt), and covered trial shape identities (`REJECT_PLAN_MISMATCH`), classifying slower runs as `REJECT_SLOWER`, A/A noise or underpowered runs as `INCONCLUSIVE_NOISE` / `INCONCLUSIVE_UNDERPOWERED`, and promoting (`PROMOTE_ELIGIBLE`) only when all buckets pass Student-t LCB, bootstrap LCB, and 80%-power A/A calibration.
 
 ### Verification Summary
 
-- `python -B arcane/tests/test_ikc_xforge_bridge_662.py -v` -> **32/32 PASS**
+- `python -B arcane/tests/test_ikc_xforge_bridge_662.py -v` (Windows) -> **36/36 PASS**
+- `python3 -B arcane/tests/test_ikc_xforge_bridge_662.py -v` (Linux WSL) -> **36/36 PASS**
 - `python -B tools/ikc/lint_core.py` -> **0 errors** (`tools/ikc/` core and `ikc/ikc.pyz` untouched)
+- `python -B arcane/tests/test_ikc_lints.py` -> **12/12 PASS**
 - `python -B -m unittest arcane/tests/test_ikc_phase2d_tooling.py` -> **63/63 PASS**
 - `python -B tools/check-doc-links.py results/ikc-662-xforge-bridge-screen.md` -> **0 broken links**
 

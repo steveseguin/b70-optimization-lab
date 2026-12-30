@@ -116,6 +116,8 @@ _FORBIDDEN_FLAG_PATTERNS = (
     re.compile(r"^--mode=(?:balanced|fast|lossy|approx)$", re.I),
 )
 
+_UNSUPPORTED_MARKERS = frozenset({"unsupported", "unknown", "unavailable", "unmeasured"})
+
 
 def _is_valid_sha256(value) -> bool:
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value.strip()))
@@ -284,8 +286,6 @@ def parse_xforge_stdout(stdout: str, *, stderr: str = "") -> dict:
 
     for line in non_empty[:-1]:
         if ":" not in line:
-            # Any non-comment truncated marker line without a delimiter fails closed
-            # if it looks like a recognized key or truncated JSON fragment.
             upper_tok = line.strip().upper()
             if upper_tok in KEY_ALIASES or upper_tok in MULTI_RECORD_KEYS or line.startswith("{"):
                 return dict(
@@ -393,8 +393,41 @@ def _normalize_rel_path(path_str: str) -> str:
     return p.as_posix()
 
 
-def _extract_scan_spills(scan_doc: dict) -> tuple[bool, list[str], dict]:
-    """Validate an IKC offline scan report via tools/ikc/offline.py helpers."""
+def _check_unsupported_field(container: dict, field: str, scope: str, reasons: list[str]) -> None:
+    if field not in container:
+        return
+    val = container.get(field)
+    if val is None:
+        reasons.append(f"IKC scan {scope} reported null/unknown {field}")
+        return
+    if isinstance(val, str) and val.strip().lower() in _UNSUPPORTED_MARKERS:
+        reasons.append(f"IKC scan {scope} reported unsupported/unknown {field}={val!r}")
+        return
+    if isinstance(val, dict):
+        st = val.get("status")
+        if isinstance(st, str) and st.strip().lower() in (_UNSUPPORTED_MARKERS | {"fail", "warn"}):
+            reasons.append(f"IKC scan {scope} field {field} has non-pass status={st!r}")
+        if val.get("value") is None:
+            reasons.append(f"IKC scan {scope} field {field} has null value")
+
+
+def _extract_scan_spills(
+    scan_doc: dict,
+    *,
+    expected_candidate_sha256: str,
+    expected_profile_id: str,
+    expected_plan_sha256: str | None = None,
+) -> tuple[bool, list[str], dict]:
+    """Validate an authoritative IKC offline scan report via tools/ikc/offline.py helpers.
+
+    Enforces:
+    - status == 'pass' (no fail/warn/unsupported/missing)
+    - exact 64-hex sha256 provenance bound to expected_candidate_sha256
+    - exact profile_id provenance bound to expected_profile_id
+    - optional plan_sha256 binding when expected_plan_sha256 or report plan_sha256 is present
+    - zero spills across all _SPILL_FIELDS, per-kernel items, and diagnostics
+    - zero unsupported/unknown spill or coverage fields
+    """
     reasons = []
     if not isinstance(scan_doc, dict):
         return False, ["missing or non-dict IKC scan report"], {"scan_status": None, "spill_count": None}
@@ -403,12 +436,51 @@ def _extract_scan_spills(scan_doc: dict) -> tuple[bool, list[str], dict]:
     if status != "pass":
         reasons.append(f"IKC scan status must be 'pass', got {status!r}")
 
+    # Provenance binding: profile_id
+    rep_profile = scan_doc.get("profile_id")
+    if not isinstance(rep_profile, str) or not rep_profile.strip():
+        reasons.append("IKC scan report missing provenance profile_id")
+    elif rep_profile.strip() != expected_profile_id:
+        reasons.append(
+            f"IKC scan report profile_id mismatch: expected {expected_profile_id!r}, got {rep_profile!r}"
+        )
+
+    # Provenance binding: exact candidate artifact SHA-256
+    rep_sha = scan_doc.get("sha256")
+    if not _is_valid_sha256(rep_sha):
+        reasons.append(f"IKC scan report missing or invalid 64-hex sha256: {rep_sha!r}")
+    elif rep_sha.lower() != expected_candidate_sha256.lower():
+        reasons.append(
+            f"IKC scan report sha256 mismatch: expected {expected_candidate_sha256.lower()}, got {rep_sha.lower()}"
+        )
+    if "candidate_sha256" in scan_doc:
+        rep_csha = scan_doc.get("candidate_sha256")
+        if not _is_valid_sha256(rep_csha) or rep_csha.lower() != expected_candidate_sha256.lower():
+            reasons.append(
+                f"IKC scan report candidate_sha256 mismatch: expected {expected_candidate_sha256.lower()}, got {rep_csha!r}"
+            )
+
+    # Provenance binding: optional plan_sha256
+    rep_plan_sha = scan_doc.get("plan_sha256")
+    if rep_plan_sha is not None:
+        if not _is_valid_sha256(rep_plan_sha):
+            reasons.append(f"IKC scan report invalid plan_sha256: {rep_plan_sha!r}")
+        elif expected_plan_sha256 is not None and rep_plan_sha.lower() != expected_plan_sha256.lower():
+            reasons.append(
+                f"IKC scan report plan_sha256 mismatch: expected {expected_plan_sha256.lower()}, got {rep_plan_sha.lower()}"
+            )
+
+    # Coverage / unsupported-field enforcement
     if offline._spill_coverage_unknown(scan_doc):
         reasons.append("IKC scan spill coverage is unsupported/unknown")
+    for cov_key in ("spill_coverage", "coverage"):
+        _check_unsupported_field(scan_doc, cov_key, "report", reasons)
+    for field in offline._SPILL_FIELDS:
+        _check_unsupported_field(scan_doc, field, "report", reasons)
 
     total_spills = 0
     for field in offline._SPILL_FIELDS:
-        if field in scan_doc:
+        if field in scan_doc and scan_doc.get(field) is not None:
             try:
                 val = offline._metric_num(scan_doc.get(field))
             except ValueError as exc:
@@ -425,10 +497,14 @@ def _extract_scan_spills(scan_doc: dict) -> tuple[bool, list[str], dict]:
         items = []
 
     for _, label, item in items:
-        if item.get("status") == "fail":
-            reasons.append(f"IKC scan kernel {label!r} status='fail'")
+        item_status = item.get("status")
+        if item_status is not None and item_status != "pass":
+            reasons.append(f"IKC scan kernel {label!r} non-pass status={item_status!r}")
+        for cov_key in ("spill_coverage", "coverage"):
+            _check_unsupported_field(item, cov_key, f"kernel {label!r}", reasons)
         for field in offline._SPILL_FIELDS:
-            if field in item:
+            _check_unsupported_field(item, field, f"kernel {label!r}", reasons)
+            if field in item and item.get(field) is not None:
                 try:
                     val = offline._metric_num(item.get(field))
                 except ValueError as exc:
@@ -438,9 +514,12 @@ def _extract_scan_spills(scan_doc: dict) -> tuple[bool, list[str], dict]:
                     total_spills += int(val)
                     reasons.append(f"IKC scan kernel {label!r} reported {field}={val}")
         for key, val in item.items():
-            if key.endswith("_spill_count") and type(val) is int and val > 0:
-                total_spills += val
-                reasons.append(f"IKC scan kernel {label!r} reported {key}={val}")
+            if key.endswith("_spill_count"):
+                if val is None:
+                    reasons.append(f"IKC scan kernel {label!r} reported null {key}")
+                elif type(val) is int and val > 0:
+                    total_spills += val
+                    reasons.append(f"IKC scan kernel {label!r} reported {key}={val}")
 
     try:
         diag = offline._diagnostic_spills(scan_doc)
@@ -461,35 +540,48 @@ def _extract_scan_spills(scan_doc: dict) -> tuple[bool, list[str], dict]:
     summary = dict(
         scan_status=status,
         spill_count=total_spills,
-        profile_id=scan_doc.get("profile_id"),
-        sha256=scan_doc.get("sha256"),
+        profile_id=rep_profile,
+        sha256=rep_sha.lower() if _is_valid_sha256(rep_sha) else None,
+        plan_sha256=rep_plan_sha.lower() if _is_valid_sha256(rep_plan_sha) else None,
     )
     return not reasons, reasons, summary
 
 
 def check_scan_and_gate_policy(
     *,
+    expected_candidate_sha256: str,
     scan_report=None,
     scan_artifact=None,
     profile_id: str = "intel-xe",
+    expected_plan_sha256: str | None = None,
     scan_exit_code=None,
     parsed_fields=None,
     modified_files=None,
     allowlisted_files=None,
+    allow_unchanged_diff: bool = False,
     env_overrides=None,
     extra_flags=None,
 ) -> tuple[bool, list[str], dict]:
-    """Enforce 0-spill IKC scan status, file allowlist, and anti-gate-relaxation rules."""
+    """Enforce authoritative 0-spill IKC scan provenance, allowlist diff, and anti-relaxation rules."""
     reasons = []
     parsed_fields = parsed_fields or {}
-    scan_summary = dict(scan_status=None, spill_count=None, profile_id=profile_id)
+    scan_summary = dict(scan_status=None, spill_count=None, profile_id=None, sha256=None, plan_sha256=None)
 
-    # 1. Authoritative IKC scan (either live offline.scan on artifact or passed report)
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        reasons.append(f"invalid expected profile_id: {profile_id!r}")
+        expected_prof = ""
+    else:
+        expected_prof = profile_id.strip()
+
+    if expected_plan_sha256 is not None and not _is_valid_sha256(expected_plan_sha256):
+        reasons.append(f"invalid expected_plan_sha256: {expected_plan_sha256!r}")
+
+    # 1. Authoritative IKC scan ONLY — callback self-claimed stdout pass/0-spill is NEVER sufficient.
     live_report = scan_report
     if scan_artifact is not None:
         code, row = offline.scan(
             Namespace(
-                profile=profile_id,
+                profile=expected_prof,
                 artifact=Path(scan_artifact),
                 exit_code=scan_exit_code,
                 sarif=None,
@@ -499,11 +591,21 @@ def check_scan_and_gate_policy(
         if code != 0:
             reasons.append(f"ikc.offline.scan exited with code={code}")
 
-    if live_report is not None:
-        ok_scan, scan_reasons, scan_summary = _extract_scan_spills(live_report)
+    if live_report is None:
+        reasons.append(
+            "missing authoritative IKC scan_report or scan_artifact; "
+            "callback self-reported SCAN_STATUS/SPILL_COUNT cannot satisfy 0-spill gate"
+        )
+    else:
+        ok_scan, scan_reasons, scan_summary = _extract_scan_spills(
+            live_report,
+            expected_candidate_sha256=expected_candidate_sha256,
+            expected_profile_id=expected_prof,
+            expected_plan_sha256=expected_plan_sha256,
+        )
         if not ok_scan:
             reasons.extend(scan_reasons)
-        # If stdout also reported SCAN_STATUS / SPILL_COUNT, fail closed on any disagreement or bad value.
+        # If stdout also emitted scan fields or profile/plan hints, fail closed on any contradiction.
         if "SCAN_STATUS" in parsed_fields and parsed_fields["SCAN_STATUS"].strip() != "pass":
             reasons.append(f"stdout SCAN_STATUS must be 'pass', got {parsed_fields['SCAN_STATUS']!r}")
         if "SPILL_COUNT" in parsed_fields:
@@ -513,48 +615,55 @@ def check_scan_and_gate_policy(
                     reasons.append(f"stdout SPILL_COUNT must be 0, got {sc}")
             except ValueError as exc:
                 reasons.append(str(exc))
+        if "PROFILE_ID" in parsed_fields and parsed_fields["PROFILE_ID"].strip() != expected_prof:
+            reasons.append(
+                f"stdout PROFILE_ID mismatch: expected {expected_prof!r}, got {parsed_fields['PROFILE_ID']!r}"
+            )
+        if expected_plan_sha256 is not None and "PLAN_SHA256" in parsed_fields:
+            if parsed_fields["PLAN_SHA256"].strip().lower() != expected_plan_sha256.lower():
+                reasons.append(
+                    f"stdout PLAN_SHA256 mismatch: expected {expected_plan_sha256.lower()}, "
+                    f"got {parsed_fields['PLAN_SHA256']!r}"
+                )
+
+    # 2. Strict allowlist enforcement with MANDATORY host modified_files diff evidence.
+    if allowlisted_files is None or not isinstance(allowlisted_files, (list, tuple, set, frozenset)) or not allowlisted_files:
+        reasons.append("missing or empty allowlisted_files policy (fail-closed)")
+        allowed_norm = set()
     else:
-        # No external scan_report/scan_artifact supplied: require explicit stdout SCAN_STATUS: pass & SPILL_COUNT: 0
-        raw_status = parsed_fields.get("SCAN_STATUS")
-        raw_spills = parsed_fields.get("SPILL_COUNT")
-        if raw_status is None or raw_spills is None:
-            reasons.append("missing IKC scan status or spill count (fail-closed)")
-        else:
-            scan_summary["scan_status"] = raw_status.strip()
-            if raw_status.strip() != "pass":
-                reasons.append(f"scan_status must be 'pass', got {raw_status!r}")
+        allowed_norm = set()
+        for p in allowlisted_files:
             try:
-                sc = _parse_nonneg_int(raw_spills, "SPILL_COUNT")
-                scan_summary["spill_count"] = sc
-                if sc != 0:
-                    reasons.append(f"spill_count must be 0, got {sc}")
+                allowed_norm.add(_normalize_rel_path(p))
+            except ValueError as exc:
+                reasons.append(f"invalid allowlisted_files entry: {exc}")
+
+    if modified_files is None:
+        reasons.append("missing host modified_files diff evidence (fail-closed)")
+    elif not isinstance(modified_files, (list, tuple, set, frozenset)):
+        reasons.append(f"invalid modified_files diff evidence type: {type(modified_files).__name__}")
+    elif not modified_files and not allow_unchanged_diff:
+        reasons.append("empty modified_files diff evidence (fail-closed; set allow_unchanged_diff=True only for verified no-op)")
+    else:
+        for mf in modified_files:
+            try:
+                mf_norm = _normalize_rel_path(mf)
             except ValueError as exc:
                 reasons.append(str(exc))
+                continue
+            if allowed_norm and mf_norm not in allowed_norm:
+                reasons.append(f"modified file {mf_norm!r} outside allowlist {sorted(allowed_norm)}")
 
-    # 2. Strict file allowlist enforcement
-    mod_list = modified_files
-    if mod_list is None and "MODIFIED_FILES" in parsed_fields:
+    # If callback stdout also printed MODIFIED_FILES, still reject any unallowlisted entry there.
+    if "MODIFIED_FILES" in parsed_fields and allowed_norm:
         try:
-            mod_list = _parse_string_list(parsed_fields["MODIFIED_FILES"], "MODIFIED_FILES")
+            stdout_mods = _parse_string_list(parsed_fields["MODIFIED_FILES"], "MODIFIED_FILES")
+            for mf in stdout_mods:
+                mf_norm = _normalize_rel_path(mf)
+                if mf_norm not in allowed_norm:
+                    reasons.append(f"stdout MODIFIED_FILES entry {mf_norm!r} outside allowlist {sorted(allowed_norm)}")
         except ValueError as exc:
             reasons.append(str(exc))
-            mod_list = []
-
-    if allowlisted_files is not None:
-        try:
-            allowed_norm = {_normalize_rel_path(p) for p in allowlisted_files}
-        except ValueError as exc:
-            reasons.append(f"invalid allowlisted_files: {exc}")
-            allowed_norm = set()
-        if mod_list is not None:
-            for mf in mod_list:
-                try:
-                    mf_norm = _normalize_rel_path(mf)
-                except ValueError as exc:
-                    reasons.append(str(exc))
-                    continue
-                if mf_norm not in allowed_norm:
-                    reasons.append(f"modified file {mf_norm!r} outside allowlist {sorted(allowed_norm)}")
 
     # 3. Anti-gate-relaxation check (env overrides & CLI flags)
     if env_overrides is not None:
@@ -691,16 +800,18 @@ def evaluate_trial(
     stderr: str = "",
     timed_out: bool = False,
     expected_baseline_sha256: str,
-    expected_shapes,
     expected_candidate_sha256: str | None = None,
+    expected_shapes,
     ratio_rtol: float = 1e-3,
     min_shape_ratio: float = 0.98,
     scan_report=None,
     scan_artifact=None,
     profile_id: str = "intel-xe",
+    expected_plan_sha256: str | None = None,
     scan_exit_code=None,
     modified_files=None,
     allowlisted_files=None,
+    allow_unchanged_diff: bool = False,
     env_overrides=None,
     extra_flags=None,
     shape_results=None,
@@ -712,27 +823,36 @@ def evaluate_trial(
     """Evaluate one X-Forge external-benchmark callback result fail-closed.
 
     Enforces all Stage 2A contract invariants:
-    1. Timeout and non-zero exitcode strictly override stdout text.
-    2. Stdout-only parsing (stderr kept strictly separate for diagnostics).
-    3. DONE required strictly as the last non-empty stdout line.
-    4. Unique canonical recognized keys (rejects exact duplicates & alias collisions).
-    5. Exact 'CORRECTNESS: pass' token (and optional native_oracle_passed=True).
-    6. Finite positive baseline_ms/candidate_ms/speedup via common.number() and
+    1. Independent 64-hex expected_baseline_sha256 and expected_candidate_sha256 are MANDATORY.
+    2. Timeout and non-zero exitcode strictly override stdout text.
+    3. Stdout-only parsing (stderr kept strictly separate for diagnostics).
+    4. DONE required strictly as the last non-empty stdout line.
+    5. Unique canonical recognized keys (rejects exact duplicates & alias collisions).
+    6. Exact 'CORRECTNESS: pass' token (and optional native_oracle_passed=True).
+    7. Finite positive baseline_ms/candidate_ms/speedup via common.number() and
        tight ratio consistency |speedup - baseline_ms/candidate_ms| / expected <= ratio_rtol.
-    7. Valid 64-hex baseline_sha256 matching expected_baseline_sha256, valid 64-hex
-       candidate_sha256, and complete shape_coverage matching expected_shapes.
-    8. 0-spill IKC scan status + allowlisted-file + anti-gate-relaxation veto.
-    9. Rare-shape regression veto (any shape < min_shape_ratio fails despite
-       positive weighted average speedup).
-    10. Performance classification: REJECT_SLOWER / INCONCLUSIVE_NOISE / ACCEPT_CANDIDATE.
+    8. Valid 64-hex baseline_sha256 & candidate_sha256 matching host-pinned hashes,
+       plus exact shape_coverage matching expected_shapes.
+    9. Authoritative 0-spill IKC scan provenance bound to candidate_sha256 + profile_id
+       (no unsupported coverage, no self-claimed stdout pass), MANDATORY host
+       modified_files diff evidence within allowlisted_files, and anti-relaxation veto.
+    10. MANDATORY actual per-shape SHAPE_RESULT measurements for every expected shape
+        (bare SHAPE_COVERAGE name lists rejected) + rare-shape regression veto.
+    11. Performance classification: REJECT_SLOWER / INCONCLUSIVE_NOISE / ACCEPT_CANDIDATE.
     """
     stderr_diag = stderr if isinstance(stderr, str) else ""
 
-    # Validate caller's own expected parameters fail-closed.
+    # Validate caller's own independent expected hashes and shapes fail-closed.
     if not _is_valid_sha256(expected_baseline_sha256):
         return _fail_result(
             VERDICT_REJECT_ARTIFACT_MISMATCH,
             f"expected_baseline_sha256 is not a valid 64-hex SHA-256: {expected_baseline_sha256!r}",
+            stderr_diagnostics=stderr_diag,
+        )
+    if not _is_valid_sha256(expected_candidate_sha256):
+        return _fail_result(
+            VERDICT_REJECT_ARTIFACT_MISMATCH,
+            f"missing or invalid independently hashed expected_candidate_sha256: {expected_candidate_sha256!r}",
             stderr_diagnostics=stderr_diag,
         )
     try:
@@ -837,7 +957,7 @@ def evaluate_trial(
         ratio_rel_err=rel_err,
     )
 
-    # Step 6: Captured baseline/candidate SHA-256 identity + complete shape coverage.
+    # Step 6: Captured baseline/candidate SHA-256 identity (both independently pinned!) + shape coverage.
     base_sha = fields.get("BASELINE_SHA256", "")
     cand_sha = fields.get("CANDIDATE_SHA256", "")
     if not _is_valid_sha256(base_sha):
@@ -861,14 +981,13 @@ def evaluate_trial(
             stderr_diagnostics=stderr_diag,
             metrics=metrics,
         )
-    if expected_candidate_sha256 is not None:
-        if not _is_valid_sha256(expected_candidate_sha256) or cand_sha.lower() != expected_candidate_sha256.lower():
-            return _fail_result(
-                VERDICT_REJECT_ARTIFACT_MISMATCH,
-                f"candidate_sha256 mismatch: expected {expected_candidate_sha256}, got {cand_sha.lower()}",
-                stderr_diagnostics=stderr_diag,
-                metrics=metrics,
-            )
+    if cand_sha.lower() != expected_candidate_sha256.lower():
+        return _fail_result(
+            VERDICT_REJECT_ARTIFACT_MISMATCH,
+            f"candidate_sha256 mismatch: expected {expected_candidate_sha256.lower()}, got {cand_sha.lower()}",
+            stderr_diagnostics=stderr_diag,
+            metrics=metrics,
+        )
 
     if "SHAPE_COVERAGE" not in fields or not fields["SHAPE_COVERAGE"]:
         return _fail_result(
@@ -911,15 +1030,18 @@ def evaluate_trial(
         if opt_id_key in fields and fields[opt_id_key]:
             identity[opt_id_key.lower()] = fields[opt_id_key]
 
-    # Step 7: 0-spill IKC scan status + allowlist + anti-gate-relaxation veto.
+    # Step 7: Authoritative 0-spill IKC scan provenance + mandatory allowlist diff + anti-relaxation veto.
     gate_ok, gate_reasons, scan_summary = check_scan_and_gate_policy(
+        expected_candidate_sha256=expected_candidate_sha256,
         scan_report=scan_report,
         scan_artifact=scan_artifact,
         profile_id=profile_id,
+        expected_plan_sha256=expected_plan_sha256,
         scan_exit_code=scan_exit_code,
         parsed_fields=fields,
         modified_files=modified_files,
         allowlisted_files=allowlisted_files,
+        allow_unchanged_diff=allow_unchanged_diff,
         env_overrides=env_overrides,
         extra_flags=extra_flags,
     )
@@ -934,7 +1056,7 @@ def evaluate_trial(
             scan_summary=scan_summary,
         )
 
-    # Step 8: Per-shape correctness, timing validity, coverage, and rare-shape regression veto.
+    # Step 8: MANDATORY actual per-shape measurements + rare-shape regression veto.
     combined_shapes = list(parsed["shape_results"])
     if shape_results is not None:
         if not isinstance(shape_results, list):
@@ -970,62 +1092,91 @@ def evaluate_trial(
             seen_ids.add(sid)
             combined_shapes.append(dict(rec, shape=sid))
 
+    if not combined_shapes:
+        return _fail_result(
+            VERDICT_REJECT_PARTIAL_OUTPUT,
+            "missing mandatory per-shape SHAPE_RESULT measurements; bare SHAPE_COVERAGE list cannot bypass rare-shape regression veto",
+            stderr_diagnostics=stderr_diag,
+            metrics=metrics,
+            identity=identity,
+            scan_summary=scan_summary,
+        )
+
+    shape_ids = [r["shape"] for r in combined_shapes]
+    missing_per_shape = sorted(set(expected_shape_list) - set(shape_ids))
+    extra_per_shape = sorted(set(shape_ids) - set(expected_shape_list))
+    if missing_per_shape or extra_per_shape:
+        return _fail_result(
+            VERDICT_REJECT_ARTIFACT_MISMATCH,
+            f"per-shape measurements mismatch expected_shapes (missing={missing_per_shape}, extra={extra_per_shape})",
+            stderr_diagnostics=stderr_diag,
+            metrics=metrics,
+            identity=identity,
+            scan_summary=scan_summary,
+        )
+
     per_shape_evaluated = {}
     regressed_shapes = []
-    if combined_shapes:
-        shape_ids = [r["shape"] for r in combined_shapes]
-        missing_per_shape = sorted(set(expected_shape_list) - set(shape_ids))
-        extra_per_shape = sorted(set(shape_ids) - set(expected_shape_list))
-        if missing_per_shape or extra_per_shape:
+    for rec in combined_shapes:
+        sid = rec["shape"]
+        if "correctness" not in rec or rec.get("correctness") is None or str(rec.get("correctness")).strip() == "":
             return _fail_result(
-                VERDICT_REJECT_ARTIFACT_MISMATCH,
-                f"per-shape records mismatch expected_shapes (missing={missing_per_shape}, extra={extra_per_shape})",
+                VERDICT_REJECT_PARTIAL_OUTPUT,
+                f"per-shape measurement for {sid!r} missing required correctness field",
                 stderr_diagnostics=stderr_diag,
                 metrics=metrics,
                 identity=identity,
                 scan_summary=scan_summary,
             )
-        for rec in combined_shapes:
-            sid = rec["shape"]
-            s_corr = rec.get("correctness")
-            if s_corr != "pass":
-                return _fail_result(
-                    VERDICT_REJECT_ORACLE_FAIL,
-                    f"per-shape oracle correctness failed for shape {sid!r}: got {s_corr!r}",
-                    stderr_diagnostics=stderr_diag,
-                    metrics=metrics,
-                    identity=identity,
-                    scan_summary=scan_summary,
-                )
-            try:
-                sb = _parse_positive_float(rec.get("baseline_ms"), f"shape[{sid}].baseline_ms")
-                sc = _parse_positive_float(rec.get("candidate_ms"), f"shape[{sid}].candidate_ms")
-                s_ratio = float(common.number(sb / sc, f"shape[{sid}].speedup", positive=True))
-                if "speedup" in rec and rec["speedup"] is not None:
-                    s_rep = _parse_positive_float(rec["speedup"], f"shape[{sid}].speedup")
-                    if abs(s_rep - s_ratio) / s_ratio > ratio_tol:
-                        raise ValueError(
-                            f"shape[{sid}] speedup mismatch: reported={s_rep:.9g} vs computed={s_ratio:.9g}"
-                        )
-            except ValueError as exc:
-                return _fail_result(
-                    VERDICT_REJECT_MALFORMED_TIMING,
-                    str(exc),
-                    stderr_diagnostics=stderr_diag,
-                    metrics=metrics,
-                    identity=identity,
-                    scan_summary=scan_summary,
-                )
-            regressed = s_ratio < shape_floor
-            per_shape_evaluated[sid] = dict(
-                baseline_ms=sb,
-                candidate_ms=sc,
-                speedup=s_ratio,
-                min_shape_ratio=shape_floor,
-                regressed=regressed,
+        s_corr = rec.get("correctness")
+        if s_corr != "pass":
+            return _fail_result(
+                VERDICT_REJECT_ORACLE_FAIL,
+                f"per-shape oracle correctness failed for shape {sid!r}: got {s_corr!r}",
+                stderr_diagnostics=stderr_diag,
+                metrics=metrics,
+                identity=identity,
+                scan_summary=scan_summary,
             )
-            if regressed:
-                regressed_shapes.append(dict(shape=sid, speedup=s_ratio, threshold=shape_floor))
+        missing_s_fields = [k for k in ("baseline_ms", "candidate_ms", "speedup") if rec.get(k) is None or str(rec.get(k)).strip() == ""]
+        if missing_s_fields:
+            return _fail_result(
+                VERDICT_REJECT_PARTIAL_OUTPUT,
+                f"per-shape measurement for {sid!r} missing required timing fields: {', '.join(missing_s_fields)}",
+                stderr_diagnostics=stderr_diag,
+                metrics=metrics,
+                identity=identity,
+                scan_summary=scan_summary,
+            )
+        try:
+            sb = _parse_positive_float(rec["baseline_ms"], f"shape[{sid}].baseline_ms")
+            sc = _parse_positive_float(rec["candidate_ms"], f"shape[{sid}].candidate_ms")
+            s_ratio = float(common.number(sb / sc, f"shape[{sid}].speedup", positive=True))
+            s_rep = _parse_positive_float(rec["speedup"], f"shape[{sid}].speedup")
+            if abs(s_rep - s_ratio) / s_ratio > ratio_tol:
+                raise ValueError(
+                    f"shape[{sid}] speedup mismatch: reported={s_rep:.9g} vs computed={s_ratio:.9g}"
+                )
+        except ValueError as exc:
+            return _fail_result(
+                VERDICT_REJECT_MALFORMED_TIMING,
+                str(exc),
+                stderr_diagnostics=stderr_diag,
+                metrics=metrics,
+                identity=identity,
+                scan_summary=scan_summary,
+            )
+        regressed = s_ratio < shape_floor
+        per_shape_evaluated[sid] = dict(
+            baseline_ms=sb,
+            candidate_ms=sc,
+            reported_speedup=s_rep,
+            speedup=s_ratio,
+            min_shape_ratio=shape_floor,
+            regressed=regressed,
+        )
+        if regressed:
+            regressed_shapes.append(dict(shape=sid, speedup=s_ratio, threshold=shape_floor))
 
     shape_summary = dict(
         expected_count=len(expected_shape_list),
@@ -1152,6 +1303,66 @@ def _load_json_or_dict(obj_or_path, label: str):
     raise ValueError(f"{label} must be a dict or path to JSON")
 
 
+def _extract_receipt_candidate_sha(receipt_obj: dict) -> str:
+    """Require cryptographically sealed candidate SHA-256 inside receipt['evidence']."""
+    if not isinstance(receipt_obj, dict) or not isinstance(receipt_obj.get("evidence"), dict):
+        raise ValueError("receipt missing evidence object")
+    ev = receipt_obj["evidence"]
+    cand_a = ev.get("candidate_sha256")
+    cand_b = ev.get("candidate_artifact_sha256")
+    if cand_a is None and cand_b is None:
+        raise ValueError("receipt evidence missing mandatory candidate_sha256 / candidate_artifact_sha256")
+    if cand_a is not None and not _is_valid_sha256(cand_a):
+        raise ValueError(f"receipt evidence has invalid candidate_sha256: {cand_a!r}")
+    if cand_b is not None and not _is_valid_sha256(cand_b):
+        raise ValueError(f"receipt evidence has invalid candidate_artifact_sha256: {cand_b!r}")
+    if cand_a is not None and cand_b is not None and cand_a.lower() != cand_b.lower():
+        raise ValueError("receipt evidence has conflicting candidate_sha256 and candidate_artifact_sha256")
+    sealed_sha = (cand_a or cand_b).lower()
+    for top_key in ("candidate_sha256", "candidate_artifact_sha256"):
+        if top_key in receipt_obj and receipt_obj[top_key] is not None:
+            if not _is_valid_sha256(receipt_obj[top_key]) or receipt_obj[top_key].lower() != sealed_sha:
+                raise ValueError(f"receipt top-level {top_key} conflicts with sealed evidence candidate_sha256")
+    return sealed_sha
+
+
+def _verify_receipt_shape_binding(plan_payload: dict, evidence: dict, trial_shapes: set[str]) -> None:
+    """Verify trial shape identities are bound inside the cryptographically sealed receipt/plan."""
+    plan_buckets = set(plan_payload.get("expected_buckets") or [])
+    if not plan_buckets:
+        raise ValueError("plan missing expected_buckets")
+
+    if "shape_coverage" in evidence:
+        ev_shapes = set(_parse_string_list(evidence["shape_coverage"], "evidence.shape_coverage"))
+        if ev_shapes != trial_shapes:
+            missing = sorted(trial_shapes - ev_shapes)
+            extra = sorted(ev_shapes - trial_shapes)
+            raise ValueError(
+                f"receipt evidence shape_coverage mismatch against trial shapes "
+                f"(missing={missing}, extra={extra})"
+            )
+        if "shape_coverage" in plan_payload:
+            plan_shapes = set(_parse_string_list(plan_payload["shape_coverage"], "plan.shape_coverage"))
+            if plan_shapes != trial_shapes:
+                raise ValueError("plan shape_coverage mismatch against trial shapes")
+        if "shape_buckets" in evidence:
+            sb = evidence["shape_buckets"]
+            if not isinstance(sb, dict) or set(sb.keys()) != trial_shapes:
+                raise ValueError("evidence.shape_buckets must map every covered trial shape to a plan bucket")
+            bad_targets = {s: b for s, b in sb.items() if b not in plan_buckets}
+            if bad_targets:
+                raise ValueError(f"evidence.shape_buckets references unknown plan buckets: {bad_targets}")
+    else:
+        # Without explicit sealed evidence.shape_coverage, plan expected_buckets MUST match trial shapes 1:1.
+        if plan_buckets != trial_shapes:
+            missing = sorted(trial_shapes - plan_buckets)
+            extra = sorted(plan_buckets - trial_shapes)
+            raise ValueError(
+                f"receipt/plan lacks sealed evidence.shape_coverage and expected_buckets != trial shapes "
+                f"(missing={missing}, extra={extra})"
+            )
+
+
 def evaluate_promotion_gate(
     *,
     trial_result: dict,
@@ -1164,7 +1375,9 @@ def evaluate_promotion_gate(
     """Gate candidate promotion on #746 plan/receipt identity + A/A-calibrated abba-ci.
 
     Directly invokes tools/ikc/offline._validate_plan_doc() and tools/ikc/offline.verify()
-    (which runs tools/ikc/timing.cmd_abba_ci() / _bucket()) with zero reimplementation.
+    (which runs tools/ikc/timing.cmd_abba_ci() / _bucket()) with zero reimplementation,
+    and extends identity verification to exact sealed candidate_sha256, scan provenance,
+    and covered trial shape identities.
     """
     if not isinstance(trial_result, dict) or trial_result.get("verdict") != VERDICT_ACCEPT_CANDIDATE or not trial_result.get("ok"):
         verdict = trial_result.get("verdict", VERDICT_REJECT_PARTIAL_OUTPUT) if isinstance(trial_result, dict) else VERDICT_REJECT_PARTIAL_OUTPUT
@@ -1210,11 +1423,13 @@ def evaluate_promotion_gate(
             abba_ci=None,
         )
 
-    # 2. Verify identity bindings between trial_result, plan, and expected_identity
+    # 2. Verify identity & provenance bindings across trial_result, scan_summary, plan, and expected_identity
     trial_id = trial_result.get("identity") or {}
     trial_base_sha = str(trial_id.get("baseline_sha256", "")).lower()
+    trial_cand_sha = str(trial_id.get("candidate_sha256", "")).lower()
     plan_base_sha = str(plan_payload.get("baseline_artifact_sha256", "")).lower()
-    if not trial_base_sha or trial_base_sha != plan_base_sha:
+
+    if not _is_valid_sha256(trial_base_sha) or trial_base_sha != plan_base_sha:
         reason = f"baseline_sha256 mismatch between trial ({trial_base_sha}) and #746 plan ({plan_base_sha})"
         return dict(
             schema=ADAPTER_SCHEMA,
@@ -1225,6 +1440,67 @@ def evaluate_promotion_gate(
             trial=trial_result,
             abba_ci=None,
         )
+
+    if not _is_valid_sha256(trial_cand_sha):
+        reason = f"trial missing valid 64-hex candidate_sha256: {trial_cand_sha!r}"
+        return dict(
+            schema=ADAPTER_SCHEMA,
+            ok=False,
+            verdict=VERDICT_REJECT_PLAN_MISMATCH,
+            reason=reason,
+            errors=[reason],
+            trial=trial_result,
+            abba_ci=None,
+        )
+
+    # Verify trial scan provenance matches candidate_sha256 & plan profile_id/plan_sha256
+    scan_sum = trial_result.get("scan_summary") or {}
+    if (
+        scan_sum.get("scan_status") != "pass"
+        or scan_sum.get("spill_count") != 0
+        or str(scan_sum.get("sha256", "")).lower() != trial_cand_sha
+        or scan_sum.get("profile_id") != plan_payload.get("profile_id")
+    ):
+        reason = (
+            f"trial scan provenance mismatch against candidate/plan "
+            f"(scan={scan_sum!r}, candidate_sha256={trial_cand_sha}, plan_profile={plan_payload.get('profile_id')!r})"
+        )
+        return dict(
+            schema=ADAPTER_SCHEMA,
+            ok=False,
+            verdict=VERDICT_REJECT_PLAN_MISMATCH,
+            reason=reason,
+            errors=[reason],
+            trial=trial_result,
+            abba_ci=None,
+        )
+    if scan_sum.get("plan_sha256") and scan_sum["plan_sha256"].lower() != verified_plan_sha:
+        reason = f"trial scan plan_sha256 ({scan_sum['plan_sha256']}) != pinned plan ({verified_plan_sha})"
+        return dict(
+            schema=ADAPTER_SCHEMA,
+            ok=False,
+            verdict=VERDICT_REJECT_PLAN_MISMATCH,
+            reason=reason,
+            errors=[reason],
+            trial=trial_result,
+            abba_ci=None,
+        )
+
+    # Verify trial actually measured every covered shape
+    trial_shapes_list = trial_id.get("shape_coverage") or []
+    measured_shapes = set(((trial_result.get("shape_summary") or {}).get("per_shape") or {}).keys())
+    if not trial_shapes_list or set(trial_shapes_list) != measured_shapes:
+        reason = "trial missing complete per-shape measurements for shape_coverage"
+        return dict(
+            schema=ADAPTER_SCHEMA,
+            ok=False,
+            verdict=VERDICT_REJECT_PLAN_MISMATCH,
+            reason=reason,
+            errors=[reason],
+            trial=trial_result,
+            abba_ci=None,
+        )
+    trial_shapes = set(trial_shapes_list)
 
     if "plan_sha256" in trial_id and trial_id["plan_sha256"].lower() != verified_plan_sha:
         reason = f"trial stdout plan_sha256 ({trial_id['plan_sha256']}) != pinned plan ({verified_plan_sha})"
@@ -1286,6 +1562,19 @@ def evaluate_promotion_gate(
                         abba_ci=None,
                     )
                 continue
+            if key in ("candidate_sha256", "candidate_artifact_sha256"):
+                if not _is_valid_sha256(expected_val) or str(expected_val).lower() != trial_cand_sha:
+                    reason = f"expected {key}={expected_val!r} != trial candidate_sha256={trial_cand_sha!r}"
+                    return dict(
+                        schema=ADAPTER_SCHEMA,
+                        ok=False,
+                        verdict=VERDICT_REJECT_PLAN_MISMATCH,
+                        reason=reason,
+                        errors=[reason],
+                        trial=trial_result,
+                        abba_ci=None,
+                    )
+                continue
             plan_key = id_map.get(key)
             if plan_key is not None:
                 actual_val = plan_payload.get(plan_key)
@@ -1305,7 +1594,7 @@ def evaluate_promotion_gate(
                         abba_ci=None,
                     )
 
-    # 3. Verify receipt via tools/ikc/offline.verify() -> tools/ikc/timing.cmd_abba_ci()
+    # 3. Verify receipt via unmodified tools/ikc/offline.verify() -> tools/ikc/timing.cmd_abba_ci()
     try:
         receipt_obj, receipt_path = _load_json_or_dict(receipt, "receipt")
     except (ValueError, OSError) as exc:
@@ -1347,7 +1636,28 @@ def evaluate_promotion_gate(
             abba_ci=abba_summary,
         )
 
-    # 4. Classify abba-ci bucket outcomes fail-closed.
+    # 4. Verify sealed candidate_sha256 & covered trial shape identities inside the verified receipt.
+    try:
+        receipt_cand_sha = _extract_receipt_candidate_sha(receipt_obj)
+        if receipt_cand_sha != trial_cand_sha:
+            raise ValueError(
+                f"receipt candidate_sha256 ({receipt_cand_sha}) != evaluated trial candidate_sha256 ({trial_cand_sha})"
+            )
+        _verify_receipt_shape_binding(plan_payload, receipt_obj["evidence"], trial_shapes)
+    except ValueError as exc:
+        reason = f"promotion receipt candidate/shape identity mismatch: {exc}"
+        return dict(
+            schema=ADAPTER_SCHEMA,
+            ok=False,
+            verdict=VERDICT_REJECT_PLAN_MISMATCH,
+            reason=reason,
+            errors=[reason],
+            trial=trial_result,
+            abba_ci=abba_summary,
+            plan_sha256=verified_plan_sha,
+        )
+
+    # 5. Classify abba-ci bucket outcomes fail-closed.
     buckets = abba_summary["buckets"]
     bucket_verdicts = {name: row.get("verdict") for name, row in buckets.items()}
 
@@ -1459,12 +1769,14 @@ def evaluate_promotion_gate(
         verdict=VERDICT_PROMOTE_ELIGIBLE,
         reason=(
             f"candidate eligible for promotion: trial accepted + #746 plan/receipt verified "
-            f"(plan_sha256={verified_plan_sha[:12]}..., {len(buckets)} bucket(s) passed abba-ci)"
+            f"(plan_sha256={verified_plan_sha[:12]}..., candidate_sha256={trial_cand_sha[:12]}..., "
+            f"{len(buckets)} bucket(s) passed abba-ci)"
         ),
         errors=[],
         trial=trial_result,
         abba_ci=abba_summary,
         plan_sha256=verified_plan_sha,
+        candidate_sha256=trial_cand_sha,
     )
 
 

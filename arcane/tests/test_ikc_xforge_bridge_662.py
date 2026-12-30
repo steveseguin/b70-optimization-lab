@@ -3,19 +3,23 @@
 """Exhaustive CPU-only tests for Issue #662 Stage 2A X-Forge bridge adapter.
 
 Covers all 10 Stage 2A failure/outcome classes from results/ikc-662-xforge-bridge-screen.md
-plus every auditor-specified fail-closed contract invariant:
+plus every auditor fail-closed contract invariant (including Wave CJ seals):
+- Mandatory independently hashed expected_candidate_sha256 (None/missing/mismatch rejected)
 - Stdout-only parsing (stderr cannot supply fields, DONE, or override CORRECTNESS: fail)
 - Unique canonical recognized fields (exact duplicates, case variants, alias collisions)
 - Finite positive timings & ratio consistency (NaN, Inf, -Inf, <= 0, forged SPEEDUP)
 - Exit code & bounded subprocess timeout with clean child reaping
 - DONE strictly as last non-empty stdout line
 - Exact 'CORRECTNESS: pass' token & native oracle authority
-- Captured 64-hex baseline_sha256 / candidate_sha256 & complete shape_coverage
-- 0-spill IKC scan veto (live ikc.offline.scan + allowlist + anti-gate-relaxation)
-- Rare-shape regression veto despite positive weighted average gain
-- #746 plan/receipt identity & A/A-calibrated abba-ci promotion gate
+- Authoritative IKC scan provenance bound to exact candidate_sha256 + profile_id + plan_sha256
+  (callback self-reported SCAN_STATUS: pass / SPILL_COUNT: 0 never trusted; unsupported coverage rejected)
+- Mandatory host modified_files diff evidence within allowlisted_files + anti-gate-relaxation veto
+- Mandatory actual per-shape SHAPE_RESULT measurements (bare SHAPE_COVERAGE list rejected) +
+  rare-shape regression veto despite positive weighted average gain
+- #746 plan/receipt identity + sealed candidate_sha256 + trial shape binding + A/A-calibrated abba-ci
 """
 from argparse import Namespace
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -30,8 +34,30 @@ from ikc.bindings import xforge_bridge_adapter as adapter  # noqa: E402
 
 BASE_SHA = "a" * 64
 CAND_SHA = "b" * 64
+CAND_B_SHA = "d" * 64
 ALT_SHA = "c" * 64
 DEFAULT_SHAPES = ["m1_n4096_k4096", "m32_n4096_k4096", "m1_n11008_k4096"]
+DEFAULT_ALLOWLIST = ["arcane/include/kernels/quant/target_kernel.hpp"]
+
+DEFAULT_SHAPE_LINES = [
+    'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.0,"speedup":1.25,"correctness":"pass"}',
+    'SHAPE_RESULT: {"shape":"m32_n4096_k4096","baseline_ms":20.0,"candidate_ms":16.0,"speedup":1.25,"correctness":"pass"}',
+    'SHAPE_RESULT: {"shape":"m1_n11008_k4096","baseline_ms":5.0,"candidate_ms":4.9,"speedup":1.020408,"correctness":"pass"}',
+]
+
+
+def _clean_scan_report(*, sha256=CAND_SHA, profile_id="intel-xe", plan_sha256=None):
+    rep = {
+        "status": "pass",
+        "profile_id": profile_id,
+        "sha256": sha256,
+        "spills": 0,
+        "spill_bytes": 0,
+        "kernels": [{"name": "k_target", "status": "pass", "spill_bytes": 0}],
+    }
+    if plan_sha256 is not None:
+        rep["plan_sha256"] = plan_sha256
+    return rep
 
 
 def _make_stdout(
@@ -45,6 +71,7 @@ def _make_stdout(
     shape_coverage=",".join(DEFAULT_SHAPES),
     scan_status="pass",
     spill_count="0",
+    shape_lines=DEFAULT_SHAPE_LINES,
     extra_lines=None,
     include_done=True,
     after_done=None,
@@ -68,6 +95,8 @@ def _make_stdout(
         lines.append(f"SCAN_STATUS: {scan_status}")
     if spill_count is not None:
         lines.append(f"SPILL_COUNT: {spill_count}")
+    if shape_lines:
+        lines.extend(shape_lines)
     if extra_lines:
         lines.extend(extra_lines)
     if include_done:
@@ -78,13 +107,23 @@ def _make_stdout(
 
 
 def _eval(stdout, **overrides):
+    cand_sha = overrides.get("expected_candidate_sha256", CAND_SHA)
+    prof = overrides.get("profile_id", "intel-xe")
     kwargs = dict(
         exitcode=0,
         stdout=stdout,
         stderr="",
         timed_out=False,
         expected_baseline_sha256=BASE_SHA,
+        expected_candidate_sha256=cand_sha,
         expected_shapes=DEFAULT_SHAPES,
+        profile_id=prof,
+        scan_report=_clean_scan_report(
+            sha256=cand_sha if isinstance(cand_sha, str) else CAND_SHA,
+            profile_id=prof,
+        ),
+        modified_files=list(DEFAULT_ALLOWLIST),
+        allowlisted_files=list(DEFAULT_ALLOWLIST),
     )
     kwargs.update(overrides)
     return adapter.evaluate_trial(**kwargs)
@@ -93,12 +132,16 @@ def _eval(stdout, **overrides):
 def _make_746_plan_and_receipt(
     *,
     baseline_sha=BASE_SHA,
+    candidate_sha=CAND_SHA,
+    include_candidate_sha=True,
     host_id="lab-xe2-01",
     driver_version="2026.12-l0",
     compiler_version="icpx-2026.0",
     oracle_id="xe2_q8_planar_exact",
     profile_id="intel-xe",
     buckets_spec="decode_m1",
+    shape_coverage=DEFAULT_SHAPES,
+    include_shape_coverage=True,
     aa_samples=None,
     native=None,
     candidate=None,
@@ -144,6 +187,10 @@ def _make_746_plan_and_receipt(
         buckets=list(plan_payload["buckets"]),
         block_order=list(plan_payload["block_order"]),
     )
+    if include_candidate_sha:
+        evidence["candidate_sha256"] = candidate_sha
+    if include_shape_coverage and shape_coverage is not None:
+        evidence["shape_coverage"] = list(shape_coverage)
     receipt = dict(
         ok=True,
         plan=plan_payload,
@@ -164,13 +211,11 @@ class StdoutAndSentinelTests(unittest.TestCase):
         self.assertIn("CORRECTNESS: pass", res["stderr_diagnostics"])
 
     def test_stderr_cannot_supply_missing_done_or_fields(self):
-        # Missing DONE on stdout even when DONE is on stderr
         stdout_no_done = _make_stdout(include_done=False)
         res = _eval(stdout_no_done, stderr="DONE\n")
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_MISSING_DONE)
 
-        # Missing CORRECTNESS on stdout even when CORRECTNESS: pass is on stderr
         stdout_no_corr = _make_stdout(correctness=None)
         res2 = _eval(stdout_no_corr, stderr="CORRECTNESS: pass\n")
         self.assertFalse(res2["ok"])
@@ -234,16 +279,16 @@ class DuplicateAndPartialOutputTests(unittest.TestCase):
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_DUPLICATE_KEY)
 
     def test_duplicate_shape_result_and_duplicate_json_key_rejected(self):
-        s1 = 'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.0,"correctness":"pass"}'
-        res = _eval(_make_stdout(extra_lines=[s1, s1]))
+        s1 = 'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.0,"speedup":1.25,"correctness":"pass"}'
+        res = _eval(_make_stdout(shape_lines=[s1, s1]))
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_DUPLICATE_KEY)
 
         dup_json_key = (
             'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,'
-            '"baseline_ms":10.0,"candidate_ms":8.0,"correctness":"pass"}'
+            '"baseline_ms":10.0,"candidate_ms":8.0,"speedup":1.25,"correctness":"pass"}'
         )
-        res2 = _eval(_make_stdout(extra_lines=[dup_json_key]))
+        res2 = _eval(_make_stdout(shape_lines=[dup_json_key]))
         self.assertFalse(res2["ok"])
         self.assertEqual(res2["verdict"], adapter.VERDICT_REJECT_DUPLICATE_KEY)
 
@@ -254,7 +299,7 @@ class DuplicateAndPartialOutputTests(unittest.TestCase):
             ("missing_baseline", _make_stdout(baseline_ms=None)),
             ("missing_candidate", _make_stdout(candidate_ms=None)),
             ("missing_speedup", _make_stdout(speedup=None)),
-            ("truncated_shape_json", _make_stdout(extra_lines=['SHAPE_RESULT: {"shape":"m1_n4096_k4096"'])),
+            ("truncated_shape_json", _make_stdout(shape_lines=['SHAPE_RESULT: {"shape":"m1_n4096_k4096"'])),
             ("bare_key_no_colon", _make_stdout(extra_lines=["BASELINE_MS"])),
         ]
         for label, out in cases:
@@ -284,7 +329,6 @@ class TimingAndOracleTests(unittest.TestCase):
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_MALFORMED_TIMING)
 
     def test_speedup_ratio_consistency_enforced(self):
-        # True ratio = 10.0 / 8.0 = 1.25; forged 1.35 and slightly-off 1.255 (> 1e-3 rel) must fail.
         for forged in ("1.35", "1.255", "0.80"):
             with self.subTest(forged=forged):
                 res = _eval(_make_stdout(baseline_ms="10.0", candidate_ms="8.0", speedup=forged))
@@ -292,7 +336,6 @@ class TimingAndOracleTests(unittest.TestCase):
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_MALFORMED_TIMING)
                 self.assertIn("ratio", res["reason"].lower())
 
-        # Within 1e-3 relative tolerance passes.
         ok_res = _eval(_make_stdout(baseline_ms="10.0", candidate_ms="8.0", speedup="1.2505"))
         self.assertTrue(ok_res["ok"], ok_res)
         self.assertEqual(ok_res["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
@@ -304,14 +347,22 @@ class TimingAndOracleTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
 
-        # Native exact oracle override also rejects even if stdout claimed 'pass'.
         res_native = _eval(_make_stdout(), native_oracle_passed=False)
         self.assertFalse(res_native["ok"])
         self.assertEqual(res_native["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
 
 
 class IdentityAndShapeTests(unittest.TestCase):
-    def test_baseline_and_candidate_sha256_identity_enforced(self):
+    def test_mandatory_expected_candidate_sha256_and_identity_enforced(self):
+        # Finding 1: Missing/None/malformed independently hashed expected_candidate_sha256 MUST fail closed!
+        for bad_expected in (None, "", "deadbeef", "g" * 64):
+            with self.subTest(expected_candidate_sha256=bad_expected):
+                res = _eval(_make_stdout(), expected_candidate_sha256=bad_expected)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_ARTIFACT_MISMATCH)
+                self.assertIn("expected_candidate_sha256", res["reason"])
+
+        # Stdout baseline / candidate SHA-256 errors & mismatches
         bad_cases = [
             dict(baseline_sha256=None),
             dict(baseline_sha256="deadbeef"),
@@ -319,6 +370,7 @@ class IdentityAndShapeTests(unittest.TestCase):
             dict(baseline_sha256=ALT_SHA),
             dict(candidate_sha256=None),
             dict(candidate_sha256="not-a-sha"),
+            dict(candidate_sha256=ALT_SHA),
         ]
         for kw in bad_cases:
             with self.subTest(kw=kw):
@@ -326,17 +378,12 @@ class IdentityAndShapeTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_ARTIFACT_MISMATCH)
 
-        # Expected candidate SHA mismatch
-        res_cand = _eval(_make_stdout(candidate_sha256=CAND_SHA), expected_candidate_sha256=ALT_SHA)
-        self.assertFalse(res_cand["ok"])
-        self.assertEqual(res_cand["verdict"], adapter.VERDICT_REJECT_ARTIFACT_MISMATCH)
-
     def test_incomplete_or_mismatched_shape_coverage_rejected(self):
         bad_coverages = [
             None,
-            "m1_n4096_k4096,m32_n4096_k4096",  # missing 3rd shape
-            "m1_n4096_k4096,m1_n4096_k4096,m32_n4096_k4096",  # duplicate
-            ",".join(DEFAULT_SHAPES + ["unexpected_shape"]),  # extra unexpected shape
+            "m1_n4096_k4096,m32_n4096_k4096",
+            "m1_n4096_k4096,m1_n4096_k4096,m32_n4096_k4096",
+            ",".join(DEFAULT_SHAPES + ["unexpected_shape"]),
         ]
         for cov in bad_coverages:
             with self.subTest(cov=cov):
@@ -344,46 +391,66 @@ class IdentityAndShapeTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_ARTIFACT_MISMATCH)
 
-    def test_rare_shape_regression_veto_despite_positive_weighted_gain(self):
-        # Weighted aggregate speedup is 1.25x (10.0 -> 8.0), two common shapes gain strongly,
-        # but rare shape m1_n11008_k4096 regresses to 0.909x (< 0.98 threshold) -> REJECTED!
-        shape_lines = [
-            'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":7.5,"correctness":"pass"}',
-            'SHAPE_RESULT: {"shape":"m32_n4096_k4096","baseline_ms":20.0,"candidate_ms":16.0,"correctness":"pass"}',
-            'SHAPE_RESULT: {"shape":"m1_n11008_k4096","baseline_ms":5.0,"candidate_ms":5.5,"correctness":"pass"}',
+    def test_bare_shape_coverage_without_per_shape_measurements_rejected(self):
+        # Finding 3: Bare SHAPE_COVERAGE name list with NO actual SHAPE_RESULT measurements
+        # must NEVER bypass the rare-shape regression veto!
+        bare_stdout = _make_stdout(shape_lines=[])
+        res = _eval(bare_stdout)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_PARTIAL_OUTPUT)
+        self.assertIn("SHAPE_RESULT", res["reason"])
+
+        # Missing one expected shape's SHAPE_RESULT record -> REJECT_ARTIFACT_MISMATCH
+        partial_shapes = DEFAULT_SHAPE_LINES[:2]
+        res_partial = _eval(_make_stdout(shape_lines=partial_shapes))
+        self.assertFalse(res_partial["ok"])
+        self.assertEqual(res_partial["verdict"], adapter.VERDICT_REJECT_ARTIFACT_MISMATCH)
+
+        # Missing speedup in a SHAPE_RESULT record -> REJECT_PARTIAL_OUTPUT
+        no_speedup_lines = [
+            'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.0,"correctness":"pass"}',
+            DEFAULT_SHAPE_LINES[1],
+            DEFAULT_SHAPE_LINES[2],
         ]
-        res = _eval(_make_stdout(baseline_ms="10.0", candidate_ms="8.0", speedup="1.25", extra_lines=shape_lines))
+        res_no_sp = _eval(_make_stdout(shape_lines=no_speedup_lines))
+        self.assertFalse(res_no_sp["ok"])
+        self.assertEqual(res_no_sp["verdict"], adapter.VERDICT_REJECT_PARTIAL_OUTPUT)
+
+    def test_rare_shape_regression_veto_despite_positive_weighted_gain(self):
+        shape_lines = [
+            'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":7.5,"speedup":1.333333,"correctness":"pass"}',
+            'SHAPE_RESULT: {"shape":"m32_n4096_k4096","baseline_ms":20.0,"candidate_ms":16.0,"speedup":1.25,"correctness":"pass"}',
+            'SHAPE_RESULT: {"shape":"m1_n11008_k4096","baseline_ms":5.0,"candidate_ms":5.5,"speedup":0.909091,"correctness":"pass"}',
+        ]
+        res = _eval(_make_stdout(baseline_ms="10.0", candidate_ms="8.0", speedup="1.25", shape_lines=shape_lines))
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_RARE_SHAPE_REGRESSION)
         self.assertEqual(res["shape_summary"]["regressed_shapes"][0]["shape"], "m1_n11008_k4096")
 
-        # Stricter min_shape_ratio=1.0 catches a 0.99x regression too.
         borderline_shapes = [
-            dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=8.0, correctness="pass"),
-            dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, correctness="pass"),
-            dict(shape="m1_n11008_k4096", baseline_ms=10.0, candidate_ms=10.1, correctness="pass"),
+            dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=8.0, speedup=1.25, correctness="pass"),
+            dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, speedup=1.25, correctness="pass"),
+            dict(shape="m1_n11008_k4096", baseline_ms=10.0, candidate_ms=10.1, speedup=0.990099, correctness="pass"),
         ]
-        res_strict = _eval(_make_stdout(), shape_results=borderline_shapes, min_shape_ratio=1.0)
+        res_strict = _eval(_make_stdout(shape_lines=[]), shape_results=borderline_shapes, min_shape_ratio=1.0)
         self.assertFalse(res_strict["ok"])
         self.assertEqual(res_strict["verdict"], adapter.VERDICT_REJECT_RARE_SHAPE_REGRESSION)
 
-        # Per-shape oracle fail rejected as REJECT_ORACLE_FAIL even with faster aggregate timing.
         oracle_fail_shapes = [
-            dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=8.0, correctness="pass"),
-            dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, correctness="pass"),
-            dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, correctness="fail"),
+            dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=8.0, speedup=1.25, correctness="pass"),
+            dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, speedup=1.25, correctness="pass"),
+            dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, speedup=1.111111, correctness="fail"),
         ]
-        res_of = _eval(_make_stdout(), shape_results=oracle_fail_shapes)
+        res_of = _eval(_make_stdout(shape_lines=[]), shape_results=oracle_fail_shapes)
         self.assertFalse(res_of["ok"])
         self.assertEqual(res_of["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
 
-        # All shapes >= min_shape_ratio pass cleanly.
-        clean_shapes = [
-            'SHAPE_RESULT: m1_n4096_k4096 baseline_ms=10.0 candidate_ms=8.0 correctness=pass',
-            'SHAPE_RESULT: m32_n4096_k4096 baseline_ms=20.0 candidate_ms=16.0 correctness=pass',
-            'SHAPE_RESULT: m1_n11008_k4096 baseline_ms=5.0 candidate_ms=5.05 correctness=pass',
+        clean_kv_shapes = [
+            "SHAPE_RESULT: m1_n4096_k4096 baseline_ms=10.0 candidate_ms=8.0 speedup=1.25 correctness=pass",
+            "SHAPE_RESULT: m32_n4096_k4096 baseline_ms=20.0 candidate_ms=16.0 speedup=1.25 correctness=pass",
+            "SHAPE_RESULT: m1_n11008_k4096 baseline_ms=5.0 candidate_ms=5.05 speedup=0.990099 correctness=pass",
         ]
-        res_ok = _eval(_make_stdout(extra_lines=clean_shapes), min_shape_ratio=0.98)
+        res_ok = _eval(_make_stdout(shape_lines=clean_kv_shapes), min_shape_ratio=0.98)
         self.assertTrue(res_ok["ok"], res_ok)
         self.assertEqual(res_ok["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
 
@@ -391,89 +458,194 @@ class IdentityAndShapeTests(unittest.TestCase):
         bad_shape_sets = [
             [
                 dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=8.0, speedup=2.5, correctness="pass"),
-                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, correctness="pass"),
-                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, correctness="pass"),
+                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, speedup=1.25, correctness="pass"),
+                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, speedup=1.111111, correctness="pass"),
             ],
             [
-                dict(shape="m1_n4096_k4096", baseline_ms="nan", candidate_ms=8.0, correctness="pass"),
-                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, correctness="pass"),
-                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, correctness="pass"),
+                dict(shape="m1_n4096_k4096", baseline_ms="nan", candidate_ms=8.0, speedup=1.25, correctness="pass"),
+                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, speedup=1.25, correctness="pass"),
+                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, speedup=1.111111, correctness="pass"),
             ],
             [
-                dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=0.0, correctness="pass"),
-                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, correctness="pass"),
-                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, correctness="pass"),
+                dict(shape="m1_n4096_k4096", baseline_ms=10.0, candidate_ms=0.0, speedup=1.25, correctness="pass"),
+                dict(shape="m32_n4096_k4096", baseline_ms=20.0, candidate_ms=16.0, speedup=1.25, correctness="pass"),
+                dict(shape="m1_n11008_k4096", baseline_ms=5.0, candidate_ms=4.5, speedup=1.111111, correctness="pass"),
             ],
         ]
         for shapes in bad_shape_sets:
             with self.subTest(first_shape=shapes[0]):
-                res = _eval(_make_stdout(), shape_results=shapes)
+                res = _eval(_make_stdout(shape_lines=[]), shape_results=shapes)
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_MALFORMED_TIMING)
 
 
 class SpillAndGatePolicyTests(unittest.TestCase):
-    def test_live_ikc_offline_scan_spill_and_unsupported_rejected(self):
+    def test_self_reported_stdout_scan_pass_without_authoritative_scan_rejected(self):
+        # Finding 2: Callback self-claimed SCAN_STATUS: pass / SPILL_COUNT: 0 on stdout
+        # MUST fail closed without an authoritative IKC scan_report or scan_artifact!
+        res = _eval(_make_stdout(scan_status="pass", spill_count="0"), scan_report=None, scan_artifact=None)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+        self.assertIn("authoritative", res["reason"].lower())
+
+    def test_live_ikc_offline_scan_provenance_spill_and_unsupported_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             clean_log = root / "clean.log"
-            clean_log.write_text("Build succeeded.\n", encoding="utf-8")
-            spill_log = root / "spill.log"
-            spill_log.write_text("spilled around 4\nBuild succeeded.\n", encoding="utf-8")
-            spv_bin = root / "unsupported.spv"
-            spv_bin.write_bytes(b"\x03\x02\x23\x07")
+            clean_bytes = b"Build succeeded.\n"
+            clean_log.write_bytes(clean_bytes)
+            clean_sha = hashlib.sha256(clean_bytes).hexdigest()
 
-            out = _make_stdout(scan_status=None, spill_count=None)
-            ok_res = _eval(out, scan_artifact=clean_log, profile_id="intel-xe")
+            spill_log = root / "spill.log"
+            spill_bytes = b"spilled around 4\nBuild succeeded.\n"
+            spill_log.write_bytes(spill_bytes)
+            spill_sha = hashlib.sha256(spill_bytes).hexdigest()
+
+            spv_bin = root / "unsupported.spv"
+            spv_bytes = b"\x03\x02\x23\x07"
+            spv_bin.write_bytes(spv_bytes)
+            spv_sha = hashlib.sha256(spv_bytes).hexdigest()
+
+            # Matching SHA-256 + clean live scan -> ACCEPT_CANDIDATE
+            ok_out = _make_stdout(candidate_sha256=clean_sha, scan_status=None, spill_count=None)
+            ok_res = _eval(
+                ok_out,
+                expected_candidate_sha256=clean_sha,
+                scan_report=None,
+                scan_artifact=clean_log,
+                profile_id="intel-xe",
+            )
             self.assertTrue(ok_res["ok"], ok_res)
             self.assertEqual(ok_res["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
             self.assertEqual(ok_res["scan_summary"]["spill_count"], 0)
+            self.assertEqual(ok_res["scan_summary"]["sha256"], clean_sha)
 
-            spill_res = _eval(out, scan_artifact=spill_log, profile_id="intel-xe")
+            # Live scan artifact whose SHA-256 does NOT match expected_candidate_sha256 -> REJECT_GATE_VIOLATION
+            mismatch_out = _make_stdout(candidate_sha256=CAND_SHA, scan_status=None, spill_count=None)
+            mismatch_res = _eval(
+                mismatch_out,
+                expected_candidate_sha256=CAND_SHA,
+                scan_report=None,
+                scan_artifact=clean_log,
+                profile_id="intel-xe",
+            )
+            self.assertFalse(mismatch_res["ok"])
+            self.assertEqual(mismatch_res["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+            self.assertIn("sha256 mismatch", mismatch_res["reason"].lower())
+
+            # Spill artifact -> REJECT_GATE_VIOLATION
+            spill_out = _make_stdout(candidate_sha256=spill_sha, scan_status=None, spill_count=None)
+            spill_res = _eval(
+                spill_out,
+                expected_candidate_sha256=spill_sha,
+                scan_report=None,
+                scan_artifact=spill_log,
+                profile_id="intel-xe",
+            )
             self.assertFalse(spill_res["ok"])
             self.assertEqual(spill_res["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
 
-            unsup_res = _eval(out, scan_artifact=spv_bin, profile_id="intel-xe")
+            # Unsupported SPIR-V binary -> REJECT_GATE_VIOLATION
+            spv_out = _make_stdout(candidate_sha256=spv_sha, scan_status=None, spill_count=None)
+            unsup_res = _eval(
+                spv_out,
+                expected_candidate_sha256=spv_sha,
+                scan_report=None,
+                scan_artifact=spv_bin,
+                profile_id="intel-xe",
+            )
             self.assertFalse(unsup_res["ok"])
             self.assertEqual(unsup_res["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
 
-    def test_scan_report_spills_and_missing_scan_evidence_rejected(self):
-        # Missing scan evidence altogether fails closed
-        res_missing = _eval(_make_stdout(scan_status=None, spill_count=None))
-        self.assertFalse(res_missing["ok"])
-        self.assertEqual(res_missing["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+    def test_scan_report_provenance_spills_and_unsupported_coverage_rejected(self):
+        # Finding 2: Wrong sha256, missing sha256, wrong profile_id, wrong plan_sha256,
+        # hidden kernel spill, and unsupported/unknown coverage fields all fail closed!
+        bad_reports = [
+            ("mismatched_sha256", _clean_scan_report(sha256=ALT_SHA)),
+            ("missing_sha256", {"status": "pass", "profile_id": "intel-xe", "spills": 0}),
+            ("wrong_profile_id", _clean_scan_report(profile_id="nvidia-cuda")),
+            ("missing_profile_id", {"status": "pass", "sha256": CAND_SHA, "spills": 0}),
+            ("wrong_plan_sha256", _clean_scan_report(plan_sha256=ALT_SHA)),
+            (
+                "hidden_kernel_spill",
+                {
+                    "status": "pass",
+                    "profile_id": "intel-xe",
+                    "sha256": CAND_SHA,
+                    "kernels": [{"name": "k_hot", "spill_bytes": 32}],
+                },
+            ),
+            (
+                "unsupported_spill_bytes",
+                {
+                    "status": "pass",
+                    "profile_id": "intel-xe",
+                    "sha256": CAND_SHA,
+                    "spill_bytes": {"status": "unsupported", "value": None},
+                },
+            ),
+            (
+                "unsupported_spill_coverage_marker",
+                {
+                    "status": "pass",
+                    "profile_id": "intel-xe",
+                    "sha256": CAND_SHA,
+                    "spill_coverage": "unsupported",
+                },
+            ),
+            (
+                "kernel_null_spill_bytes",
+                {
+                    "status": "pass",
+                    "profile_id": "intel-xe",
+                    "sha256": CAND_SHA,
+                    "kernels": [{"name": "k_hot", "status": "pass", "spill_bytes": None}],
+                },
+            ),
+        ]
+        for label, rep in bad_reports:
+            with self.subTest(case=label):
+                res = _eval(
+                    _make_stdout(),
+                    scan_report=rep,
+                    expected_plan_sha256="1" * 64 if label == "wrong_plan_sha256" else None,
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
 
-        # Stdout SPILL_COUNT > 0 fails closed
+        # Stdout SPILL_COUNT > 0 contradicts clean scan report -> REJECT_GATE_VIOLATION
         res_spill = _eval(_make_stdout(scan_status="pass", spill_count="2"))
         self.assertFalse(res_spill["ok"])
         self.assertEqual(res_spill["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
 
-        # Spoofed status=pass with hidden kernel-level spill_bytes > 0 fails closed
-        spoofed_report = {
-            "status": "pass",
-            "profile_id": "intel-xe",
-            "kernels": [{"name": "k_hot", "spill_bytes": 32}],
-        }
-        res_spoof = _eval(_make_stdout(), scan_report=spoofed_report)
-        self.assertFalse(res_spoof["ok"])
-        self.assertEqual(res_spoof["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+    def test_mandatory_allowlist_diff_evidence_and_gate_relaxation_veto(self):
+        allow = list(DEFAULT_ALLOWLIST)
 
-        # Unknown spill coverage fails closed
-        unknown_cov = {
-            "status": "pass",
-            "profile_id": "vulkan",
-            "spill_bytes": {"status": "unsupported", "value": None},
-        }
-        res_unk = _eval(_make_stdout(), scan_report=unknown_cov)
-        self.assertFalse(res_unk["ok"])
-        self.assertEqual(res_unk["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+        # Finding 5: Missing modified_files diff evidence (None) -> REJECT_GATE_VIOLATION!
+        # Even if stdout self-claims MODIFIED_FILES within allowlist!
+        res_none_diff = _eval(
+            _make_stdout(extra_lines=[f"MODIFIED_FILES: {allow[0]}"]),
+            modified_files=None,
+            allowlisted_files=allow,
+        )
+        self.assertFalse(res_none_diff["ok"])
+        self.assertEqual(res_none_diff["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+        self.assertIn("modified_files", res_none_diff["reason"])
 
-    def test_allowlisted_file_and_gate_relaxation_veto(self):
-        allow = ["arcane/include/kernels/quant/target_kernel.hpp"]
+        # Empty modified_files diff evidence fails closed by default
+        res_empty_diff = _eval(_make_stdout(), modified_files=[], allowlisted_files=allow)
+        self.assertFalse(res_empty_diff["ok"])
+        self.assertEqual(res_empty_diff["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+
+        # Missing allowlisted_files policy fails closed
+        res_no_allow = _eval(_make_stdout(), modified_files=allow, allowlisted_files=None)
+        self.assertFalse(res_no_allow["ok"])
+        self.assertEqual(res_no_allow["verdict"], adapter.VERDICT_REJECT_GATE_VIOLATION)
+
         # Unapproved edit outside allowlist
         res_unapproved = _eval(
             _make_stdout(),
-            modified_files=["arcane/include/kernels/quant/target_kernel.hpp", "tools/ikc/timing.py"],
+            modified_files=[allow[0], "tools/ikc/timing.py"],
             allowlisted_files=allow,
         )
         self.assertFalse(res_unapproved["ok"])
@@ -532,7 +704,11 @@ class SubprocessIsolationTests(unittest.TestCase):
             cmd,
             timeout_s=5.0,
             expected_baseline_sha256=BASE_SHA,
+            expected_candidate_sha256=CAND_SHA,
             expected_shapes=DEFAULT_SHAPES,
+            scan_report=_clean_scan_report(),
+            modified_files=DEFAULT_ALLOWLIST,
+            allowlisted_files=DEFAULT_ALLOWLIST,
         )
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_BAD_STATUS)
@@ -545,7 +721,11 @@ class SubprocessIsolationTests(unittest.TestCase):
             cmd,
             timeout_s=0.25,
             expected_baseline_sha256=BASE_SHA,
+            expected_candidate_sha256=CAND_SHA,
             expected_shapes=DEFAULT_SHAPES,
+            scan_report=_clean_scan_report(),
+            modified_files=DEFAULT_ALLOWLIST,
+            allowlisted_files=DEFAULT_ALLOWLIST,
         )
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_TIMEOUT)
@@ -565,7 +745,11 @@ class SubprocessIsolationTests(unittest.TestCase):
             cmd,
             timeout_s=5.0,
             expected_baseline_sha256=BASE_SHA,
+            expected_candidate_sha256=CAND_SHA,
             expected_shapes=DEFAULT_SHAPES,
+            scan_report=_clean_scan_report(),
+            modified_files=DEFAULT_ALLOWLIST,
+            allowlisted_files=DEFAULT_ALLOWLIST,
         )
         self.assertFalse(res["ok"])
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
@@ -580,7 +764,6 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertEqual(res["verdict"], adapter.VERDICT_REJECT_SLOWER)
 
     def test_within_aa_noise_floor_single_trial_and_abba_ci(self):
-        # Single-trial within A/A noise band (~1.2% MDD) -> INCONCLUSIVE_NOISE
         aa = [0.985, 1.000, 1.015, 0.990, 1.010]
         out = _make_stdout(baseline_ms="10.0", candidate_ms="9.97", speedup="1.003009")
         res = _eval(out, aa_samples=aa)
@@ -588,8 +771,6 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertEqual(res["verdict"], adapter.VERDICT_INCONCLUSIVE_NOISE)
         self.assertIn("aa_calibration", res["metrics"])
 
-        # Paired #746 abba-ci receipt where geom_mean >= 0.99, well-powered A/A,
-        # but noisy paired blocks pull student_t_lcb below 0.99 -> INCONCLUSIVE_NOISE.
         trial = _eval(_make_stdout())
         self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
         plan_doc, receipt = _make_746_plan_and_receipt(
@@ -604,7 +785,6 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
     def test_abba_ci_underpowered_classified_inconclusive_underpowered(self):
         trial = _eval(_make_stdout())
         self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
-        # Wide A/A variance requires many more blocks than n=4 -> INCONCLUSIVE_UNDERPOWERED
         plan_doc, receipt = _make_746_plan_and_receipt(
             aa_samples=[0.95, 1.00, 1.05, 0.96, 1.04],
             native=[10.0] * 8,
@@ -624,6 +804,90 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         promo = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_doc, receipt=receipt)
         self.assertFalse(promo["ok"])
         self.assertEqual(promo["verdict"], adapter.VERDICT_REJECT_SLOWER)
+
+    def test_candidate_b_substitution_with_candidate_a_valid_abba_receipt_rejected(self):
+        # Finding 4: Same baseline + same #746 plan where candidate A has a valid PASS
+        # ABBA receipt, then candidate B is substituted -> MUST be REJECTED fail-closed!
+        plan_doc, receipt_for_cand_a = _make_746_plan_and_receipt(
+            baseline_sha=BASE_SHA,
+            candidate_sha=CAND_SHA,
+        )
+        trial_cand_a = _eval(_make_stdout(candidate_sha256=CAND_SHA), expected_candidate_sha256=CAND_SHA)
+        self.assertEqual(trial_cand_a["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+        promo_a = adapter.evaluate_promotion_gate(
+            trial_result=trial_cand_a,
+            plan_doc=plan_doc,
+            receipt=receipt_for_cand_a,
+        )
+        self.assertTrue(promo_a["ok"], promo_a)
+        self.assertEqual(promo_a["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
+
+        # Now substitute candidate B (different candidate_sha256, same baseline & same plan)
+        trial_cand_b = _eval(
+            _make_stdout(candidate_sha256=CAND_B_SHA),
+            expected_candidate_sha256=CAND_B_SHA,
+            scan_report=_clean_scan_report(sha256=CAND_B_SHA),
+        )
+        self.assertEqual(trial_cand_b["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+        promo_b = adapter.evaluate_promotion_gate(
+            trial_result=trial_cand_b,
+            plan_doc=plan_doc,
+            receipt=receipt_for_cand_a,
+        )
+        self.assertFalse(promo_b["ok"])
+        self.assertEqual(promo_b["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+        self.assertIn("candidate_sha256", promo_b["reason"])
+
+        # Top-level unsealed candidate_sha256 spoofing on receipt_for_cand_a also rejected
+        spoofed_rec = json.loads(json.dumps(receipt_for_cand_a))
+        spoofed_rec["candidate_sha256"] = CAND_B_SHA
+        promo_spoof = adapter.evaluate_promotion_gate(
+            trial_result=trial_cand_b,
+            plan_doc=plan_doc,
+            receipt=spoofed_rec,
+        )
+        self.assertFalse(promo_spoof["ok"])
+        self.assertEqual(promo_spoof["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+
+        # Receipt missing sealed evidence.candidate_sha256 -> REJECT_PLAN_MISMATCH
+        plan_no_c, rec_no_c = _make_746_plan_and_receipt(include_candidate_sha=False)
+        promo_no_c = adapter.evaluate_promotion_gate(
+            trial_result=trial_cand_a,
+            plan_doc=plan_no_c,
+            receipt=rec_no_c,
+        )
+        self.assertFalse(promo_no_c["ok"])
+        self.assertEqual(promo_no_c["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+
+    def test_promotion_gate_rejects_receipt_shape_mismatch(self):
+        # Finding 4: Receipt lacking shape binding or covering wrong shapes -> REJECT_PLAN_MISMATCH
+        trial = _eval(_make_stdout())
+        self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+
+        # 1. Receipt omits evidence.shape_coverage and plan expected_buckets ('decode_m1') != trial shapes
+        plan_no_s, rec_no_s = _make_746_plan_and_receipt(include_shape_coverage=False)
+        res_no_s = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_no_s, receipt=rec_no_s)
+        self.assertFalse(res_no_s["ok"])
+        self.assertEqual(res_no_s["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+
+        # 2. Receipt evidence.shape_coverage missing one trial shape
+        plan_sub, rec_sub = _make_746_plan_and_receipt(shape_coverage=DEFAULT_SHAPES[:2])
+        res_sub = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_sub, receipt=rec_sub)
+        self.assertFalse(res_sub["ok"])
+        self.assertEqual(res_sub["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+
+        # 3. Direct 1:1 shape-buckets in plan (without needing extra evidence.shape_coverage) PASSES!
+        aa_per_shape = {s: [0.999, 1.000, 1.001, 0.9995, 1.0005] for s in DEFAULT_SHAPES}
+        plan_1to1, rec_1to1 = _make_746_plan_and_receipt(
+            buckets_spec=",".join(DEFAULT_SHAPES),
+            include_shape_coverage=False,
+            aa_samples=aa_per_shape,
+            native=[10.0] * 24,
+            candidate=[9.0] * 24,
+        )
+        res_1to1 = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_1to1, receipt=rec_1to1)
+        self.assertTrue(res_1to1["ok"], res_1to1)
+        self.assertEqual(res_1to1["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
 
     def test_promotion_gate_rejects_746_plan_and_receipt_identity_mismatches(self):
         trial = _eval(_make_stdout())
@@ -649,11 +913,12 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertFalse(res_bsha["ok"])
         self.assertEqual(res_bsha["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
 
-        # 4. Mismatched oracle_id, profile_id, host_id via expected_identity
+        # 4. Mismatched oracle_id, profile_id, host_id, candidate_sha256 via expected_identity
         for key, wrong in (
             ("oracle_id", "wrong_oracle"),
             ("profile_id", "nvidia-cuda"),
             ("host_id", "wrong-host"),
+            ("candidate_sha256", ALT_SHA),
         ):
             with self.subTest(mismatch_key=key):
                 res_id = adapter.evaluate_promotion_gate(
@@ -678,73 +943,6 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertFalse(res_diff["ok"])
         self.assertEqual(res_diff["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
 
-    def test_clean_end_to_end_pass_subprocess_to_746_promote_eligible(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            clean_log = root / "ocloc_clean.log"
-            clean_log.write_text("Build succeeded.\n", encoding="utf-8")
-
-            plan_doc, receipt = _make_746_plan_and_receipt()
-            plan_path = root / "plan.json"
-            receipt_path = root / "receipt.json"
-            plan_path.write_text(json.dumps(plan_doc), encoding="utf-8")
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-
-            stdout_payload = _make_stdout(
-                baseline_ms="10.0",
-                candidate_ms="8.8",
-                speedup="1.136364",
-                scan_status=None,
-                spill_count=None,
-                extra_lines=[
-                    f"PLAN_SHA256: {plan_doc['plan_sha256']}",
-                    "ORACLE_ID: xe2_q8_planar_exact",
-                    "PROFILE_ID: intel-xe",
-                    "HOST_ID: lab-xe2-01",
-                    'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.8,"correctness":"pass"}',
-                    'SHAPE_RESULT: {"shape":"m32_n4096_k4096","baseline_ms":20.0,"candidate_ms":17.5,"correctness":"pass"}',
-                    'SHAPE_RESULT: {"shape":"m1_n11008_k4096","baseline_ms":5.0,"candidate_ms":4.9,"correctness":"pass"}',
-                ],
-            )
-            cmd = [
-                sys.executable,
-                "-c",
-                f"import sys; sys.stdout.write({stdout_payload!r}); sys.stderr.write('diag: ok\\n')",
-            ]
-            allow = ["arcane/include/kernels/quant/target_kernel.hpp"]
-            promo = adapter.run_and_evaluate_trial(
-                cmd,
-                timeout_s=5.0,
-                expected_baseline_sha256=BASE_SHA,
-                expected_candidate_sha256=CAND_SHA,
-                expected_shapes=DEFAULT_SHAPES,
-                scan_artifact=clean_log,
-                profile_id="intel-xe",
-                modified_files=allow,
-                allowlisted_files=allow,
-                extra_flags=["--mode", "lossless"],
-                promotion=dict(
-                    plan_doc=plan_path,
-                    receipt=receipt_path,
-                    expected_plan_sha256=plan_doc["plan_sha256"],
-                    expected_identity=dict(
-                        baseline_sha256=BASE_SHA,
-                        oracle_id="xe2_q8_planar_exact",
-                        profile_id="intel-xe",
-                        host_id="lab-xe2-01",
-                    ),
-                ),
-            )
-            self.assertTrue(promo["ok"], promo)
-            self.assertEqual(promo["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
-            self.assertEqual(promo["trial"]["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
-            self.assertTrue(promo["abba_ci"]["ok"])
-            bucket = promo["abba_ci"]["buckets"]["decode_m1"]
-            self.assertEqual(bucket["verdict"], "PASS")
-            self.assertGreaterEqual(bucket["student_t_lcb"], bucket["threshold"])
-            self.assertGreaterEqual(bucket["bootstrap_lcb"], bucket["threshold"])
-            self.assertGreaterEqual(bucket["n"], bucket["aa_calibration"]["n_required_for_threshold_80pct_power"])
-
     def test_promotion_gate_blocks_rejected_trial_even_with_valid_receipt(self):
         failed_trial = _eval(_make_stdout(correctness="fail"))
         self.assertEqual(failed_trial["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
@@ -753,7 +951,6 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertFalse(promo["ok"])
         self.assertEqual(promo["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
 
-        # Multi-bucket receipt where one bucket passes and another bucket is slower -> REJECT_SLOWER
         ok_trial = _eval(_make_stdout())
         multi_aa = {
             "decode_m1": [0.999, 1.000, 1.001, 0.9995, 1.0005],
@@ -763,12 +960,86 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
             buckets_spec="decode_m1,prefill_m32",
             aa_samples=multi_aa,
             native=[10.0] * 16,
-            # Block i%2==0 -> decode_m1 (fast 9.0ms), Block i%2==1 -> prefill_m32 (slow 10.8ms)
             candidate=[9.0, 9.0, 10.8, 10.8] * 4,
         )
         promo_m = adapter.evaluate_promotion_gate(trial_result=ok_trial, plan_doc=plan_m, receipt=rec_m)
         self.assertFalse(promo_m["ok"])
         self.assertEqual(promo_m["verdict"], adapter.VERDICT_REJECT_SLOWER)
+
+    def test_clean_end_to_end_pass_subprocess_to_746_promote_eligible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean_log = root / "ocloc_clean.log"
+            clean_bytes = b"Build succeeded.\n"
+            clean_log.write_bytes(clean_bytes)
+            cand_sha = hashlib.sha256(clean_bytes).hexdigest()
+
+            plan_doc, receipt = _make_746_plan_and_receipt(candidate_sha=cand_sha)
+            plan_path = root / "plan.json"
+            receipt_path = root / "receipt.json"
+            plan_path.write_text(json.dumps(plan_doc), encoding="utf-8")
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+            stdout_payload = _make_stdout(
+                baseline_ms="10.0",
+                candidate_ms="8.8",
+                speedup="1.136364",
+                candidate_sha256=cand_sha,
+                scan_status=None,
+                spill_count=None,
+                shape_lines=[
+                    'SHAPE_RESULT: {"shape":"m1_n4096_k4096","baseline_ms":10.0,"candidate_ms":8.8,"speedup":1.136364,"correctness":"pass"}',
+                    'SHAPE_RESULT: {"shape":"m32_n4096_k4096","baseline_ms":20.0,"candidate_ms":17.5,"speedup":1.142857,"correctness":"pass"}',
+                    'SHAPE_RESULT: {"shape":"m1_n11008_k4096","baseline_ms":5.0,"candidate_ms":4.9,"speedup":1.020408,"correctness":"pass"}',
+                ],
+                extra_lines=[
+                    f"PLAN_SHA256: {plan_doc['plan_sha256']}",
+                    "ORACLE_ID: xe2_q8_planar_exact",
+                    "PROFILE_ID: intel-xe",
+                    "HOST_ID: lab-xe2-01",
+                ],
+            )
+            cmd = [
+                sys.executable,
+                "-c",
+                f"import sys; sys.stdout.write({stdout_payload!r}); sys.stderr.write('diag: ok\\n')",
+            ]
+            allow = list(DEFAULT_ALLOWLIST)
+            promo = adapter.run_and_evaluate_trial(
+                cmd,
+                timeout_s=5.0,
+                expected_baseline_sha256=BASE_SHA,
+                expected_candidate_sha256=cand_sha,
+                expected_shapes=DEFAULT_SHAPES,
+                scan_artifact=clean_log,
+                profile_id="intel-xe",
+                expected_plan_sha256=plan_doc["plan_sha256"],
+                modified_files=allow,
+                allowlisted_files=allow,
+                extra_flags=["--mode", "lossless"],
+                promotion=dict(
+                    plan_doc=plan_path,
+                    receipt=receipt_path,
+                    expected_plan_sha256=plan_doc["plan_sha256"],
+                    expected_identity=dict(
+                        baseline_sha256=BASE_SHA,
+                        candidate_sha256=cand_sha,
+                        oracle_id="xe2_q8_planar_exact",
+                        profile_id="intel-xe",
+                        host_id="lab-xe2-01",
+                    ),
+                ),
+            )
+            self.assertTrue(promo["ok"], promo)
+            self.assertEqual(promo["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
+            self.assertEqual(promo["candidate_sha256"], cand_sha)
+            self.assertEqual(promo["trial"]["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+            self.assertTrue(promo["abba_ci"]["ok"])
+            bucket = promo["abba_ci"]["buckets"]["decode_m1"]
+            self.assertEqual(bucket["verdict"], "PASS")
+            self.assertGreaterEqual(bucket["student_t_lcb"], bucket["threshold"])
+            self.assertGreaterEqual(bucket["bootstrap_lcb"], bucket["threshold"])
+            self.assertGreaterEqual(bucket["n"], bucket["aa_calibration"]["n_required_for_threshold_80pct_power"])
 
     def test_core_boundary_adapter_in_bindings_and_lint_clean(self):
         self.assertEqual(lint_core.core_errors(ROOT), [])
