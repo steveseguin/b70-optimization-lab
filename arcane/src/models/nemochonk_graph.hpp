@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4 .. NC9).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4 .. NC10).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -54,7 +54,13 @@
 //                                                    computes. Steps of up to 4 rows. Needs ASYNC_H2D and an expert cache
 //   B70_NEMOCHONK_LOOKAHEAD_K       4 (0..16)        most experts a guess may copy; 0 turns LOOKAHEAD off
 //   B70_NEMOCHONK_MTP_CONF_TAU      0 (>= 0)         a step stops drafting after a draft whose best logit leads the second by less than this.
-//                                                    0 never stops and reads nothing back. Needs MTP_SHADOW_HEAD
+//                                                    0 never stops and reads nothing back. Needs MTP_SHADOW_HEAD. The value of
+//                                                    MTP_TAU_CONT for all drafts when that is unset, else ignored
+//   B70_NEMOCHONK_MTP_TAU_CONT      0[,..] (>= 0)    the same per draft of the step: 1 to 5 numbers, the last one also for the drafts after
+//                                                    it. The draft itself is still verified
+//   B70_NEMOCHONK_MTP_TAU_VERIFY    0[,..] (>= 0)    a draft whose lead is less than this is not even verified, and the step stops drafting;
+//                                                    goes before MTP_TAU_CONT. Same form, same needs
+//   B70_NEMOCHONK_MQA_V2            1 | 0            attention that reads a key or value once for several heads, or once for each
 // The banner prints what is in effect: a lever whose precondition is missing shows 0.
 //
 // Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
@@ -212,7 +218,7 @@ public:
                      "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d "
                      "ram_interleave=%d async_h2d=%d l0_h2d=%d q8_fuse=%d batched_argmax=%d down_retile=%d hc_fuse=%d "
                      "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d ram_integrity=%d ram_verify_h2d=%d "
-                     "lookahead=%d lookahead_k=%d mtp_conf_tau=%.4g\n",
+                     "lookahead=%d lookahead_k=%d mtp_conf_tau=%.4g mqa_v2=%d mtp_tau_cont=%s mtp_tau_verify=%s\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
@@ -221,7 +227,7 @@ public:
                      int(q8_fused()), int(opt.batched_argmax), int(opt.down_retile), int(opt.hc_fuse),
                      int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()),
                      int(h2d_pipe_active()), int(!ram_digests.empty()), int(ram_verify_h2d_active()), int(lookahead_active()),
-                     lookahead_cap(), double(conf_tau()));
+                     lookahead_cap(), double(conf_tau()), int(opt.mqa_v2), tau_text(tau_cont()).c_str(), tau_text(tau_verify()).c_str());
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -371,8 +377,8 @@ public:
         broken = true;
         std::array<int32_t, kMaxSpec + 1> toks{}, pred{};   // these outlive the guard, like `next` in forward_chunk
         float margin = 0.0f;                                // and so does this
-        const float tau = conf_tau();
-        int drafts = k;   // fewer when the drafter is not sure
+        const Taus cont = tau_cont(), verify = tau_verify();
+        int drafts = k;   // those the target sees: fewer when the drafter is not sure, perhaps none
         toks[0] = cur_tok;
         DrainOnError guard(*this);
         VerifyScope scope(true);   // every row must take the arithmetic of a one-token step
@@ -383,16 +389,21 @@ public:
         {
             Phase phase(*this, "mtp_draft");
             for (int i = 0; i < k; ++i) {
-                const bool ask = tau > 0.0f && i + 1 < k;   // nothing left to save after the last one
+                const float tv = verify[size_t(i)], tc = i + 1 < k ? cont[size_t(i)] : 0.0f;   // no draft left to save after the last one
+                const bool ask = tv > 0.0f || tc > 0.0f;
                 mtp_draft(i, i + 1 == k, ask ? mtp->margin : nullptr);
                 if (!ask) continue;
                 q.memcpy(&margin, mtp->margin, sizeof margin).wait_and_throw();
-                if (margin < tau) {   // this draft is still verified
+                if (tv > 0.0f && margin < tv) {   // dropped. The slot it wrote does not depend on it: see mtp_resync below
+                    drafts = i;
+                    break;
+                }
+                if (tc > 0.0f && margin < tc) {   // this draft is still verified
                     drafts = i + 1;
                     break;
                 }
             }
-            q.memcpy(toks.data() + 1, d_tokens + 1, sizeof(int32_t) * size_t(drafts)).wait_and_throw();
+            if (drafts > 0) q.memcpy(toks.data() + 1, d_tokens + 1, sizeof(int32_t) * size_t(drafts)).wait_and_throw();
         }
         // A drafted stop token is never fed: the row before it already tells whether the target stops there.
         const auto is_stop = [&](int32_t id) {
@@ -423,8 +434,9 @@ public:
             prof_emit(q.memcpy(d_conv_state, mtp->snap_conv + size_t(a) * conv_elems, conv_elems * sizeof(float)));
         }
         {
-            // The first draft wrote slot P - 1 from (cur_tok, hidden state of P - 1). Slots P .. P + a - 1 came from the
-            // drafter's own hidden states: write them again from the target's.
+            // The first draft always runs, verified or not, and wrote slot P - 1 from (cur_tok, hidden state of P - 1). Slots
+            // P .. P + a - 1 came from the drafter's own hidden states: write them again from the target's.
+            // Later ones are not in use: the drafts of the next steps write them first.
             Phase phase(*this, "mtp_resync");
             mtp_capture(a + 1);
             if (a > 0) mtp_append(d_tokens + 1, mtp->h + nemochonk::kEmbd, a, P);
@@ -492,6 +504,17 @@ private:
         TempDevice& operator=(const TempDevice&) = delete;
     };
 
+    using Taus = std::array<float, size_t(kMaxSpec)>;   // one for each draft of a step
+    static std::string tau_text(const Taus& taus) {
+        std::string s;
+        for (const float t : taus) {
+            char one[32];
+            std::snprintf(one, sizeof one, "%s%g", s.empty() ? "" : ",", double(t));
+            s += one;
+        }
+        return s;
+    }
+
     enum class Prewarm { Off, Mmap, Ram };
     struct Options {
         std::optional<size_t> vram_experts_mib;   // unset: auto
@@ -510,6 +533,14 @@ private:
         bool lookahead = false;      // in effect: lookahead_active() (opt-in: K=4 regressed -0.49%, K=1 +1.21% w/ +3.9% PCIe)
         int lookahead_k = 1;         // in effect: lookahead_cap() (best measured opt-in K)
         float mtp_conf_tau = 0.0f;   // in effect: conf_tau()
+        Taus mtp_tau_cont{}, mtp_tau_verify{};   // in effect: tau_cont(), tau_verify()
+        bool mtp_tau_cont_set = false;           // false: mtp_tau_cont is mtp_conf_tau throughout
+        bool mqa_v2 = true;
+        // Whether any draft needs its margin.
+        bool mtp_tau_active() const {
+            const auto on = [](float t) { return t > 0.0f; };
+            return std::any_of(mtp_tau_cont.begin(), mtp_tau_cont.end(), on) || std::any_of(mtp_tau_verify.begin(), mtp_tau_verify.end(), on);
+        }
 
         static Options from_env() {
             Options o;
@@ -566,12 +597,39 @@ private:
             o.lookahead = flag("B70_NEMOCHONK_LOOKAHEAD", o.lookahead);
             if (const std::string v = text("B70_NEMOCHONK_LOOKAHEAD_K"); !v.empty())
                 o.lookahead_k = static_cast<int>(number("B70_NEMOCHONK_LOOKAHEAD_K", v, 0, nemochonk::kLaMax, "0 to 16"));
+            // The whole of `item` as a finite number, 0 or more; -0 counts as 0.
+            const auto tau = [](std::string_view item) -> std::optional<float> {
+                float t = 0.0f;
+                const auto [end, ec] = std::from_chars(item.data(), item.data() + item.size(), t);
+                if (ec != std::errc{} || end != item.data() + item.size() || !std::isfinite(t) || t < 0.0f) return std::nullopt;
+                return t == 0.0f ? 0.0f : t;
+            };
+            // 1 to kMaxSpec of them between commas; the last one also counts for the drafts after it. False when unset.
+            const auto taus = [&](const char* name, Taus& out) {
+                const std::string v = text(name);
+                if (v.empty()) return false;
+                std::string_view rest = v;
+                size_t n = 0;
+                for (bool more = true; more; ++n) {
+                    const size_t comma = rest.find(',');
+                    const std::optional<float> t = tau(rest.substr(0, comma));
+                    if (!t || n == out.size()) throw bad(name, v, "1 to 5 finite numbers, 0 or more, with commas between them");
+                    std::fill(out.begin() + std::ptrdiff_t(n), out.end(), *t);
+                    more = comma != rest.npos;
+                    if (more) rest.remove_prefix(comma + 1);
+                }
+                return true;
+            };
+            static_assert(kMaxSpec == 5);   // the text above
             if (const std::string v = text("B70_NEMOCHONK_MTP_CONF_TAU"); !v.empty()) {
-                const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), o.mtp_conf_tau);
-                if (ec != std::errc{} || end != v.data() + v.size() || !std::isfinite(o.mtp_conf_tau) || o.mtp_conf_tau < 0.0f)
-                    throw bad("B70_NEMOCHONK_MTP_CONF_TAU", v, "a finite number, 0 or more");
-                if (o.mtp_conf_tau == 0.0f) o.mtp_conf_tau = 0.0f;   // normalize -0.0
+                const std::optional<float> t = tau(v);
+                if (!t) throw bad("B70_NEMOCHONK_MTP_CONF_TAU", v, "a finite number, 0 or more");
+                o.mtp_conf_tau = *t;
             }
+            o.mtp_tau_cont_set = taus("B70_NEMOCHONK_MTP_TAU_CONT", o.mtp_tau_cont);
+            if (!o.mtp_tau_cont_set) o.mtp_tau_cont.fill(o.mtp_conf_tau);
+            taus("B70_NEMOCHONK_MTP_TAU_VERIFY", o.mtp_tau_verify);
+            o.mqa_v2 = flag("B70_NEMOCHONK_MQA_V2", o.mqa_v2);
             if (o.direct_dma && o.prewarm != Prewarm::Ram)
                 throw std::invalid_argument(
                     "B70_NEMOCHONK_DIRECT_DMA=1 requires B70_NEMOCHONK_PREWARM=ram (file-backed mmap triggers Xe BCS CAT errors)");
@@ -699,7 +757,7 @@ private:
         nemochonk::q8fast::Shadow shadow_mode = nemochonk::q8fast::Shadow::off;   // off: drafts use the whole head
         uint8_t* shadow = nullptr;
         uint32_t* shadow_kept = nullptr;   // [q8fast::kMaxKeep] the bands a draft computes exactly
-        float* margin = nullptr;           // [1] with MTP_CONF_TAU and a shadow head only
+        float* margin = nullptr;           // [1] with a positive MTP_CONF_TAU, _TAU_CONT or _TAU_VERIFY and a shadow head only
         long long steps = 0, drafted = 0, accepted = 0, emitted = 0;   // of this request
     };
     std::unique_ptr<MtpState> mtp;
@@ -1158,7 +1216,7 @@ private:
         if (opt.shadow_head != q8fast::Shadow::off) {   // only an optimization: without it drafts use the whole head
             const bool usable = output.ptr && output.type == GGML_Q8_0 && q8fast::shadow_shape_ok(opt.shadow_head, output.N, output.K) &&
                                 output.nbytes == q8fast::q8_bytes(output.N, output.K);
-            const size_t margin_extra = conf_tau() > 0.0f ? sizeof(float) : 0;
+            const size_t margin_extra = opt.mtp_tau_active() ? sizeof(float) : 0;   // t.shadow_mode is not set yet
             if (usable && vram_alloc_fits(limit, used, need + q8fast::shadow_bytes(opt.shadow_head, output.N, output.K) +
                                                            q8fast::kMaxKeep * sizeof(uint32_t) + margin_extra))
                 t.shadow_mode = opt.shadow_head;
@@ -1191,7 +1249,6 @@ private:
             q8fast::launch_shadow_build(dev->q, t.shadow_mode, output.ptr, t.shadow, output.N, output.K);
         dev->q.wait_and_throw();
         guard.armed = false;
-        if (t.shadow_mode != q8fast::Shadow::off && conf_tau() > 0.0f) t.margin = dev->alloc_dev<float>(1);
         const std::string path = t.file->file.path;
         t.file.reset();
         std::fprintf(stderr,
@@ -1212,6 +1269,7 @@ private:
             t.shadow_mode = q8fast::Shadow::off;
             t.shadow = nullptr;
             t.shadow_kept = nullptr;
+            t.margin = nullptr;
             dev->total_vram_bytes = used;
             while (dev->allocs.size() > mark) {   // no launch has seen them
                 void* p = dev->allocs.back();
@@ -1221,9 +1279,11 @@ private:
             std::fprintf(stderr, "[nemochonk] shadow head off: %s\n", why);
         };
         try {
-            dev->allocs.reserve(mark + 2);   // so that alloc_dev() cannot fail between the allocation and its registration
+            const bool need_margin = opt.mtp_tau_active();   // t.shadow_mode is active here
+            dev->allocs.reserve(mark + (need_margin ? 3 : 2));   // so that alloc_dev() cannot fail between allocation and registration
             t.shadow = dev->alloc_dev<uint8_t>(q8fast::shadow_bytes(t.shadow_mode, output.N, output.K));
             t.shadow_kept = dev->alloc_dev<uint32_t>(q8fast::kMaxKeep);
+            if (need_margin) t.margin = dev->alloc_dev<float>(1);
         } catch (const std::bad_alloc& e) {
             give_up(e.what());
         } catch (const std::runtime_error& e) {
@@ -1669,8 +1729,12 @@ private:
     // B70_NEMOCHONK_LOOKAHEAD as it is in effect. Without a cache every guess would be copied twice.
     bool lookahead_active() const { return h2d != nullptr && opt.prefetch && opt.lookahead && opt.lookahead_k > 0 && cache.slots() > 0; }
     int lookahead_cap() const { return lookahead_active() ? std::min(opt.lookahead_k, half_slots) : 0; }
-    // B70_NEMOCHONK_MTP_CONF_TAU as it is in effect: only the exact rows behind a shadow head give the margin.
-    float conf_tau() const { return mtp && mtp->shadow_mode != nemochonk::q8fast::Shadow::off ? opt.mtp_conf_tau : 0.0f; }
+    // The thresholds as they are in effect: only the exact rows behind a shadow head give the margin. mtp->margin exists when
+    // mtp_tau_active(), so whoever reads a positive threshold here may use it.
+    bool mtp_tau_active() const { return mtp && mtp->shadow_mode != nemochonk::q8fast::Shadow::off && opt.mtp_tau_active(); }
+    Taus tau_cont() const { return mtp_tau_active() ? opt.mtp_tau_cont : Taus{}; }
+    Taus tau_verify() const { return mtp_tau_active() ? opt.mtp_tau_verify : Taus{}; }
+    float conf_tau() const { return mtp_tau_active() && !opt.mtp_tau_cont_set ? opt.mtp_conf_tau : 0.0f; }
     // The bits of launch_gemm() in VerifyScope, whatever the mode. Row m of y starts at m * pitch.
     void gemm_planar(const DevWeight& w, const float* x, float* y, int M, int pitch) {
         nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, verify_chunk_cap(8, 8), kEmit,
@@ -1885,7 +1949,7 @@ private:
         gemm(L.q, d_cur, d_raw, M);
         {
             ScopedProfSink sink(prof, label("mqa"));
-            prof_emit(launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, pos, M));
+            prof_emit(launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, pos, M, opt.mqa_v2));
         }
         gemm(L.out, d_inner, d_out, M);
     }

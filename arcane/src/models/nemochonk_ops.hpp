@@ -938,6 +938,12 @@ inline sycl::nd_range<2> lanes_range(size_t rows, size_t cols = kLanes) {
     return {{rows, (cols + kLanes - 1) / kLanes * kLanes}, {1, size_t(kLanes)}};
 }
 
+template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
+    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
+        (f(std::integral_constant<int, I>{}), ...);
+    }(std::make_integer_sequence<int, N>{});
+}
+
 #ifndef B70_NEMOCHONK_XETILE16_ONLY
 struct HcInitKernel : KernelBase {
     const float* embd; float* streams; int D;
@@ -1619,6 +1625,139 @@ struct MqaKernel : KernelBase {
     }
 };
 
+// Wave-NC10: MqaKernel for H heads a work-group, with its bits: the same sums in the same order. What differs is who computes them:
+//   - a key row is read once for H heads, and a value row once for H heads. The value rows are read kAhead at a time before they are
+//     added, still in ascending t: one load at a time was most of MqaKernel's time;
+//   - 256 lanes, one a position (scores) or one a column (values). The 64 lanes of the softmax are lanes 64 h .. 64 h + 63;
+//   - the lanes of the softmax meet in slots 0 .. 63 of their head's scores, whose own values wait in registers. So the scores are all
+//     the SLM there is: 16 KiB for two heads, 32 KiB for four;
+//   - the row comes from the group, not from the global id: the compiler has to see that `sparse` is the same for all lanes, or it puts
+//     a branch between any two loads.
+template <int H> struct MqaV2Kernel : KernelBase {
+    static_assert(H == 1 || H == 2 || H == 4);
+    static constexpr int kWg = kHeadDim, kAhead = 16;
+    static_assert(H * kLanes <= kWg && kHeadDim % 16 == 0 && kHeads % H == 0 && size_t(H) * kDsaTopK * sizeof(float) <= 32768);
+    const float* Q; const uint16_t *K, *V; const int32_t* idx; float* out; int pos, cap;
+    LocalF s;   // [H][cap]
+    MqaV2Kernel(const float* q, const uint16_t* k, const uint16_t* v, const int32_t* i, float* o, int p, int c, LocalF s_)
+        : Q(q), K(k), V(v), idx(i), out(o), pos(p), cap(c), s(s_) {}
+    // Scores a head needs room for: the longest row of the launch, and the kLanes slots.
+    static int slots(int pos, int M) { return (std::clamp(pos + M, kLanes, kDsaTopK) + 15) / 16 * 16; }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t g = it.get_group(0), m = g / size_t(kHeads / H);
+        const int seq = pos + static_cast<int>(m) + 1;
+        if (seq > kDsaTopK) run<true>(it, g, idx + m * kDsaTopK, kDsaTopK);
+        else run<false>(it, g, nullptr, seq);
+    }
+
+private:
+    template <bool SPARSE> [[clang::always_inline]] void run(const sycl::nd_item<2>& it, size_t g, const int32_t* ids, int n) const {
+        const int lane = static_cast<int>(it.get_local_id(1));
+        const float* q = Q + g * H * kHeadDim;
+        for (int t = lane; t < n; t += kWg) score(q, K + size_t(SPARSE ? ids[t] : t) * kHeadDim, t);
+        sycl::group_barrier(it.get_group());
+        softmax(it, lane, n);
+        values<SPARSE>(it, ids, n, out + g * H * kHeadDim + lane);
+    }
+
+    [[clang::always_inline]] void score(const float* q, const uint16_t* key, int t) const {
+        float acc[H][4];
+        unroll<H>([&](auto h) { unroll<4>([&](auto c) { acc[h][c] = 0.0f; }); });
+        for (int i = 0; i < kHeadDim; i += 16) {
+            sycl::vec<sycl::half, 16> k;
+            sycl::vec<float, 16> qh[H];
+            std::memcpy(&k, __builtin_assume_aligned(key + i, 32), sizeof k);
+            unroll<H>([&](auto h) { std::memcpy(&qh[h], __builtin_assume_aligned(q + int(h) * kHeadDim + i, 16), sizeof qh[h]); });
+            unroll<16>([&](auto j) {
+                const float kj = static_cast<float>(k[int(j)]);
+                unroll<H>([&](auto h) { acc[h][int(j) & 3] += qh[h][int(j)] * kj; });
+            });
+        }
+        unroll<H>([&](auto h) { s[int(h) * cap + t] = ((acc[h][0] + acc[h][1]) + (acc[h][2] + acc[h][3])) * kAttnScale; });
+    }
+
+    // Scores to weights s[t] * inv. Lane l of a head owns positions l, l + 64, ...; first is its score at l while slot l is in use.
+    [[clang::always_inline]] void softmax(const sycl::nd_item<2>& it, int lane, int n) const {
+        const auto group = it.get_group();
+        const bool active = lane < H * kLanes;
+        const int base = lane / kLanes * cap, l = lane % kLanes;
+        float first = 0.0f, mx = -FLT_MAX, acc = 0.0f, inv = 0.0f;
+        if (active) {
+            if (l < n) first = s[base + l];
+            for (int t = l; t < n; t += kLanes) { const float v = s[base + t]; mx = v > mx ? v : mx; }
+        }
+        sycl::group_barrier(group);   // every score of the head is read before slot l changes
+        if (active) s[base + l] = mx;
+        sycl::group_barrier(group);
+        if (active)
+            for (int i = 0; i < kLanes; ++i) { const float v = s[base + i]; mx = v > mx ? v : mx; }
+        sycl::group_barrier(group);
+        if (active) {
+            if (l < n) {
+                first = nc_exp(first - mx);
+                acc += first;
+            }
+            for (int t = l + kLanes; t < n; t += kLanes) {
+                const float e = nc_exp(s[base + t] - mx);
+                s[base + t] = e;
+                acc += e;
+            }
+            s[base + l] = acc;
+        }
+        sycl::group_barrier(group);
+        if (active) {
+            float total = 0.0f;
+            for (int i = 0; i < kLanes; ++i) total += s[base + i];
+            inv = 1.0f / total;
+        }
+        sycl::group_barrier(group);
+        if (active) {
+            s[base + l] = first * inv;
+            for (int t = l + kLanes; t < n; t += kLanes) s[base + t] = s[base + t] * inv;
+        }
+        sycl::group_barrier(group);
+    }
+
+    // o: this lane's column of the first head's output row.
+    template <bool SPARSE> [[clang::always_inline]] void values(const sycl::nd_item<2>& it, const int32_t* ids, int n, float* o) const {
+        namespace sx = sycl::ext::oneapi::experimental;
+        constexpr sx::properties striped{sx::data_placement_striped, sx::contiguous_memory, sx::full_group, sx::alignment<4>};
+        const auto sg = it.get_sub_group();
+        const uint16_t* column = V + size_t(sg.get_group_linear_id()) * kSimd;
+        const auto load = [&](size_t row) {
+            sycl::half v;
+            sx::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(
+                                   reinterpret_cast<const sycl::half*>(column + row * kHeadDim)).get_decorated(), v, striped);
+            return v;
+        };
+        float acc[H];
+        unroll<H>([&](auto h) { acc[h] = 0.0f; });
+        int t = 0;
+        for (; t + kAhead <= n; t += kAhead) {
+            sycl::half v[kAhead];
+            sycl::vec<float, kAhead> w[H];
+            if constexpr (SPARSE) {
+                sycl::vec<int32_t, kAhead> id;
+                std::memcpy(&id, __builtin_assume_aligned(ids + t, 4), sizeof id);
+                unroll<kAhead>([&](auto u) { v[u] = load(size_t(id[int(u)])); });
+            } else {
+                unroll<kAhead>([&](auto u) { v[u] = load(size_t(t) + size_t(int(u))); });
+            }
+            unroll<H>([&](auto h) { std::memcpy(&w[h], __builtin_assume_aligned(&s[int(h) * cap + t], 16), sizeof w[h]); });
+            unroll<kAhead>([&](auto u) {
+                const float vu = static_cast<float>(v[u]);
+                unroll<H>([&](auto h) { acc[h] += w[h][int(u)] * vu; });
+            });
+        }
+        for (; t < n; ++t) {
+            const float vt = static_cast<float>(load(size_t(SPARSE ? ids[t] : t)));
+            unroll<H>([&](auto h) { acc[h] += s[int(h) * cap + t] * vt; });
+        }
+        unroll<H>([&](auto h) { o[int(h) * kHeadDim] = acc[h]; });
+    }
+};
+
 // Wave-NC6 Lever 2B: one pass over streams computing two weighted sums and their RMS norms in verbatim join_lanes order.
 struct HcRead2NormKernel : KernelBase {
     const float *streams, *w1, *norm1, *w2, *norm2; float *out1, *out2; int D; float eps; LocalF slm;
@@ -2058,12 +2197,6 @@ struct ExpertDownKernel : KernelBase {
 
 #ifndef B70_NEMOCHONK_CORE_ONLY
 // ---- xetile16 experts ----------------------------------------------------------------------------------------------
-
-template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
-    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
-        (f(std::integral_constant<int, I>{}), ...);
-    }(std::make_integer_sequence<int, N>{});
-}
 
 // One lane (row `lane` of the band) of one tile, as xetile16_v0::pack_cpu(39, ...) orders it.
 [[clang::always_inline]] inline void pack_tile_row(const uint8_t* raw, uint32_t* dst, size_t tiles_per_band, size_t tile,
@@ -2536,8 +2669,32 @@ inline void launch_dsa_select(sycl::queue& q, const float* iq, const float* iw, 
     launch_dsa_score(q, iq, iw, ik, score, stride, pos, M);
     launch_dsa_topk(q, score, idx, stride, pos, M);
 }
+template <int H>
+inline sycl::event launch_mqa_v2(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
+                                 float* out, int pos, int M) {
+    using Kernel = MqaV2Kernel<H>;
+    if (M < 1 || pos < 0 || pos > std::numeric_limits<int>::max() - M)
+        throw std::invalid_argument("launch_mqa_v2: M must be positive and pos + M an int, pos not negative");
+    const bool sparse = pos + M > kDsaTopK;   // some row reads idx
+    if (!Q || !K || !V || !out || (sparse && !idx)) throw std::invalid_argument("launch_mqa_v2: null pointer argument");
+    const auto off = [](const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align != 0; };
+    if (off(Q, 16) || off(K, 32) || off(V, 4) || off(out, 4) || (sparse && off(idx, 4)))
+        throw std::invalid_argument("launch_mqa_v2: Q must be aligned to 16 bytes, K to 32, and V, idx and out to 4");
+    const size_t rows = size_t(M) * kHeads * kHeadDim * sizeof(float), kv = size_t(pos + M) * kHeadDim * sizeof(uint16_t);
+    if (hc_ranges_overlap(out, rows, Q, rows) || hc_ranges_overlap(out, rows, K, kv) || hc_ranges_overlap(out, rows, V, kv) ||
+        (sparse && hc_ranges_overlap(out, rows, idx, size_t(M) * kDsaTopK * sizeof(int32_t))))
+        throw std::invalid_argument("launch_mqa_v2: out overlaps an input");
+    const int cap = Kernel::slots(pos, M);
+    return q.submit([&](sycl::handler& h) {
+        LocalF s(size_t(H) * size_t(cap), h);
+        h.parallel_for(sycl::nd_range<2>({size_t(M) * (kHeads / H), size_t(Kernel::kWg)}, {1, size_t(Kernel::kWg)}),
+                       Kernel(Q, K, V, idx, out, pos, cap, s));
+    });
+}
+// mqa_v2: MqaV2Kernel, the same bits. Few rows leave most of the card idle, so they take the smaller groups; many rows fill it.
 inline sycl::event launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
-                              float* out, int pos, int M) {
+                              float* out, int pos, int M, bool mqa_v2 = false) {
+    if (mqa_v2) return M <= 8 ? launch_mqa_v2<2>(q, Q, K, V, idx, out, pos, M) : launch_mqa_v2<4>(q, Q, K, V, idx, out, pos, M);
     return q.submit([&](sycl::handler& h) {
         LocalF s(kDsaTopK, h), lanes(2 * kLanes, h);
         h.parallel_for(lanes_range(size_t(M) * kHeads), MqaKernel(Q, K, V, idx, out, pos, s, lanes));
