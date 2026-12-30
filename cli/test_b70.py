@@ -5520,12 +5520,47 @@ class TestVramCapPlannerWave64(unittest.TestCase):
 
 
 class TestMuseMultislotPlannerWave70B(unittest.TestCase):
-    """Issue #713: managed b70 exposes Muse Phase A --slots 2..8 only on capable Xe2 workers."""
+    """Issues #713 & #745: managed b70 exposes Muse --slots 2..8/16 only when BOTH worker and server confirm."""
 
     LEGACY_ERR = "Architecture 'muse-glimmer' requires --slots 1; use --replicas for concurrent requests."
     LEGACY_ELF = b"\x7fELF Architectures: muse-glimmer\nUsage: --lookup"
     CAPABLE_ELF = (b"\x7fELF Architectures: muse-glimmer\n"
                    b"Usage: b70_engine --model f --slots 2..8 and no --draft\x00")
+    CAPABLE_ELF_8 = CAPABLE_ELF
+    CAPABLE_ELF_16 = (b"\x7fELF Architectures: muse-glimmer\n"
+                      b"Usage: b70_engine --model f --slots 2..16 and no --draft\x00")
+    SERVER_STUB_UNVERIFIED = (
+        'ARCH = "muse-glimmer"\n'
+        'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        'ap.add_argument("--slots")\nap.add_argument("--draft")\n'
+        'ap.add_argument("--lookup")\nap.add_argument("--vision")\n'
+        'ap.add_argument("--spec")\n'
+    )
+    SERVER_STUB_GENERIC_64 = (
+        'ARCH = "muse-glimmer"\n'
+        'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        'ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64, 1..128; --slots 2..16")\n'
+        'ap.add_argument("--draft")\nap.add_argument("--lookup")\n'
+        'ap.add_argument("--vision")\nap.add_argument("--spec")\n'
+    )
+    SERVER_STUB_1 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if slots != 1 or not card_groups:\n'
+        + '        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")\n'
+    )
+    SERVER_STUB_8 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if type(slots) is not int or (slots != 1 and (not 2 <= slots <= 8 or draft)):\n'
+        + '        raise ValueError("Muse Glimmer --slots 2..8 needs 1 card per replica and no --draft")\n'
+    )
+    SERVER_STUB_16 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if type(slots) is not int or (slots != 1 and (not 2 <= slots <= 16 or draft)):\n'
+        + '        raise ValueError("Muse Glimmer --slots 2..16 needs 1 card per replica and no --draft")\n'
+    )
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -5546,18 +5581,15 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
             os.environ.pop(key, None)
 
     def _bundle(self, engine_bytes: bytes = CAPABLE_ELF, manifest: dict | None = None,
-                manifest_name: str = "manifest.json") -> Path:
-        root = self.tmp / "bundle"
+                manifest_name: str = "manifest.json", *, server_text: str | None = None,
+                bundle_dir: Path | None = None) -> Path:
+        root = bundle_dir or (self.tmp / "bundle")
         (root / "bin").mkdir(parents=True, exist_ok=True)
         (root / "serve").mkdir(parents=True, exist_ok=True)
         engine = downloader.universal_engine_binary(root)
         engine.write_bytes(engine_bytes)
         (root / "serve" / "universal_server.py").write_text(
-            'ARCH = "muse-glimmer"\n'
-            'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
-            'ap.add_argument("--slots")\nap.add_argument("--draft")\n'
-            'ap.add_argument("--lookup")\nap.add_argument("--vision")\n'
-            'ap.add_argument("--spec")\n',
+            self.SERVER_STUB_UNVERIFIED if server_text is None else server_text,
             encoding="utf-8",
         )
         for mname in ("manifest.json", "runtime-manifest.json"):
@@ -5684,6 +5716,221 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
                 self.assertEqual(p.concurrency, 1)
                 self.assertNotIn("--slots", p.command)
                 self.assertEqual(len(p.cards), 1)
+
+    def test_mixed_worker_server_pairs_8_and_16(self):
+        pairs = (
+            ("8+8", self.CAPABLE_ELF_8, self.SERVER_STUB_8, 8, "worker.*1\\.\\.8"),
+            ("8+16", self.CAPABLE_ELF_8, self.SERVER_STUB_16, 8, "worker.*1\\.\\.8"),
+            ("16+8", self.CAPABLE_ELF_16, self.SERVER_STUB_8, 8, "server.*1\\.\\.8.*worker supports 1\\.\\.16"),
+            ("16+16", self.CAPABLE_ELF_16, self.SERVER_STUB_16, 16, "1\\.\\.16"),
+        )
+        for label, worker_elf, server_src, ceiling, err_pat in pairs:
+            root = self._bundle(worker_elf, server_text=server_src, bundle_dir=self.tmp / f"pair-{label}")
+            for slots in (8, 9, 16, 17):
+                for runner_name, runner in (("adapter", self._plan), ("managed", self._build_plan)):
+                    with self.subTest(pair=label, slots=slots, runner=runner_name):
+                        if slots <= ceiling:
+                            plan = runner(root, free_cards=[1, 2], slots=slots)
+                            self.assertEqual(self._arg(plan.command, "--slots"), str(slots))
+                            self.assertEqual(plan.concurrency, slots)
+                            self.assertEqual(plan.cards, [1])
+                        else:
+                            with self.assertRaisesRegex(ValueError, err_pat) as ctx:
+                                runner(root, free_cards=[1, 2], slots=slots)
+                            self.assertIn("matching", str(ctx.exception).lower())
+
+        # Pre-Wave-2AN single-slot server must reject even --slots 2 on a 16-slot worker.
+        s1_root = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_1, bundle_dir=self.tmp / "pair-16+1")
+        for runner in (self._plan, self._build_plan):
+            with self.assertRaisesRegex(ValueError, "only supports Muse Glimmer --slots 1"):
+                runner(s1_root, slots=2)
+
+    def test_explicit_engine_bin_override_and_source_fallback(self):
+        # 1. Explicit B70_UNIVERSAL_ENGINE_BIN inside a bundle with a mismatched 8-slot server.
+        mixed = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_8, bundle_dir=self.tmp / "override-16+8")
+        bin_path = downloader.universal_engine_binary(mixed)
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(bin_path)}):
+            p8 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+            self.assertEqual(self._arg(p8.command, "--slots"), "8")
+            for bad_slots in (9, 16):
+                with self.assertRaisesRegex(ValueError, "server.*1\\.\\.8"):
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=bad_slots), free_cards=[0])
+
+        # 2. Explicit B70_UNIVERSAL_ENGINE_BIN pointing to a standalone binary (no sibling serve/universal_server.py):
+        # find_installed_universal_engine() falls back to the repo source arcane/serve/universal_server.py (16-slot).
+        for label, elf, allow_16 in (("standalone-16", self.CAPABLE_ELF_16, True),
+                                     ("standalone-8", self.CAPABLE_ELF_8, False)):
+            alone = self.tmp / label / "bin"
+            alone.mkdir(parents=True, exist_ok=True)
+            exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+            standalone_bin = alone / exe_name
+            standalone_bin.write_bytes(elf)
+            with self.subTest(label=label), mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(standalone_bin)}):
+                p8 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+                self.assertEqual(self._arg(p8.command, "--slots"), "8")
+                self.assertEqual(Path(p8.command[1]).name, "universal_server.py")
+                if allow_16:
+                    p16 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=16), free_cards=[0])
+                    self.assertEqual(self._arg(p16.command, "--slots"), "16")
+                    with self.assertRaisesRegex(ValueError, "1\\.\\.16"):
+                        planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=17), free_cards=[0])
+                else:
+                    with self.assertRaisesRegex(ValueError, "worker.*1\\.\\.8"):
+                        planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=9), free_cards=[0])
+
+        # 3. Source fallback still honors the standalone binary's own sibling manifest (Xe-LPG and conflicts).
+        lpg_alone = self.tmp / "standalone-lpg"
+        (lpg_alone / "bin").mkdir(parents=True, exist_ok=True)
+        exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+        lpg_bin = lpg_alone / "bin" / exe_name
+        lpg_bin.write_bytes(self.CAPABLE_ELF_16)
+        (lpg_alone / "manifest.json").write_text(json.dumps({"xe_lpg": True}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin)}):
+            with self.assertRaises(ValueError) as ctx:
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2), free_cards=[0])
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        (lpg_alone / "manifest.json").write_text(json.dumps({"capabilities": {"muse_max_slots": 8}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin)}):
+            with self.assertRaisesRegex(ValueError, "Contradictory"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+
+    def test_manifest_caps_2_8_16_and_conflicting_declarations(self):
+        # Explicit manifest caps 2, 8, 16 (and policy clamp above 16) on a verified 16-slot server.
+        for cap, expected_ceiling in ((2, 2), (8, 8), (16, 16), (24, 16)):
+            root = self._bundle(
+                self.LEGACY_ELF,
+                manifest={"capabilities": {"muse_max_slots": cap}},
+                server_text=self.SERVER_STUB_16,
+                bundle_dir=self.tmp / f"cap-{cap}",
+            )
+            with self.subTest(cap=cap):
+                ok = self._build_plan(root, slots=expected_ceiling)
+                self.assertEqual(self._arg(ok.command, "--slots"), str(expected_ceiling))
+                with self.assertRaisesRegex(ValueError, f"1\\.\\.{expected_ceiling}"):
+                    self._build_plan(root, slots=expected_ceiling + 1)
+
+        # Contradictory worker marker vs manifest declarations must fail closed (even for slots=2 or 8).
+        contradictions = (
+            ("marker8_manifest16", self.CAPABLE_ELF_8, {"capabilities": {"muse_max_slots": 16}}),
+            ("marker16_manifest8", self.CAPABLE_ELF_16, {"capabilities": {"muse_max_slots": 8}}),
+            ("marker16_manifest2", self.CAPABLE_ELF_16, {"capabilities": {"muse_max_slots": 2}}),
+            ("marker16_disabled", self.CAPABLE_ELF_16, {"capabilities": {"muse_multislot": False}}),
+            ("manifest_key_clash", self.LEGACY_ELF,
+             {"muse_max_slots": 8, "capabilities": {"muse_glimmer_max_slots": 16}}),
+            ("dual_marker_binary", self.CAPABLE_ELF_8 + b"\n" + self.CAPABLE_ELF_16, None),
+        )
+        for label, elf, manifest in contradictions:
+            root = self._bundle(elf, manifest=manifest, server_text=self.SERVER_STUB_16,
+                                bundle_dir=self.tmp / f"conflict-{label}")
+            for req_slots in (2, 8, 9):
+                with self.subTest(label=label, slots=req_slots):
+                    with self.assertRaisesRegex(ValueError, "Contradictory"):
+                        self._build_plan(root, slots=req_slots)
+
+        # Two manifest files disagreeing (manifest.json vs runtime-manifest.json).
+        two_m = self._bundle(self.LEGACY_ELF, manifest={"muse_max_slots": 8}, server_text=self.SERVER_STUB_16,
+                             bundle_dir=self.tmp / "conflict-two-manifests")
+        (two_m / "runtime-manifest.json").write_text(json.dumps({"muse_max_slots": 16}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            self._build_plan(two_m, slots=8)
+
+        # Consistent marker + manifest pairs succeed up to their confirmed limit.
+        for elf, cap in ((self.CAPABLE_ELF_8, 8), (self.CAPABLE_ELF_16, 16)):
+            ok_root = self._bundle(elf, manifest={"capabilities": {"muse_max_slots": cap}},
+                                   server_text=self.SERVER_STUB_16, bundle_dir=self.tmp / f"agree-{cap}")
+            self.assertEqual(self._arg(self._build_plan(ok_root, slots=cap).command, "--slots"), str(cap))
+
+    def test_unverified_server_script_fails_closed_above_8(self):
+        # Generic --slots text (even mentioning 1..64 or 2..16 in help) must NOT prove Muse >8 slots.
+        for label, srv_src, manifest in (
+            ("minimal_stub", self.SERVER_STUB_UNVERIFIED, None),
+            ("generic_64_help", self.SERVER_STUB_GENERIC_64, None),
+            ("generic_64_with_worker_manifest", self.SERVER_STUB_GENERIC_64, {"capabilities": {"muse_max_slots": 16}}),
+        ):
+            root = self._bundle(self.CAPABLE_ELF_16, manifest=manifest, server_text=srv_src,
+                                bundle_dir=self.tmp / f"unverified-{label}")
+            with self.subTest(label=label):
+                p8 = self._build_plan(root, slots=8)
+                self.assertEqual(self._arg(p8.command, "--slots"), "8")
+                for bad_slots in (9, 16):
+                    with self.assertRaisesRegex(ValueError, "unverified.*above --slots 8") as ctx:
+                        self._build_plan(root, slots=bad_slots)
+                    self.assertIn("matching", str(ctx.exception).lower())
+
+        # A server script that does not accept --slots at all rejects even --slots 2.
+        no_slots_srv = 'ARCH = "muse-glimmer"\nap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        no_slots_root = self._bundle(self.CAPABLE_ELF_16, server_text=no_slots_srv, bundle_dir=self.tmp / "no-slots")
+        with self.assertRaisesRegex(ValueError, "only supports Muse Glimmer --slots 1"):
+            self._build_plan(no_slots_root, slots=2)
+
+        # Explicit server manifest capability confirms 9..16 on a wrapped server, but fails closed if it conflicts
+        # with an observed validate_muse_args contract.
+        wrapped = self._bundle(
+            self.CAPABLE_ELF_16,
+            manifest={"capabilities": {"muse_max_slots": 16, "muse_server_max_slots": 16}},
+            server_text=self.SERVER_STUB_UNVERIFIED,
+            bundle_dir=self.tmp / "wrapped-16",
+        )
+        self.assertEqual(self._arg(self._build_plan(wrapped, slots=16).command, "--slots"), "16")
+
+        clashing = self._bundle(
+            self.CAPABLE_ELF_16,
+            manifest={"capabilities": {"muse_max_slots": 16, "muse_server_max_slots": 16}},
+            server_text=self.SERVER_STUB_8,
+            bundle_dir=self.tmp / "wrapped-clash",
+        )
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            self._build_plan(clashing, slots=9)
+
+    def test_no_download_on_probe_and_direct_serve_and_16slot_exclusions(self):
+        # Missing bundle must fail closed WITHOUT triggering release downloads.
+        with (mock.patch.object(planner, "find_installed_universal_engine", return_value=None),
+              mock.patch.object(downloader, "install_universal_release",
+                                side_effect=AssertionError("must not download")) as dl_mock):
+            for slots in (2, 9, 16):
+                with self.assertRaises(ValueError) as ctx:
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=slots), free_cards=[0])
+                self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+            dl_mock.assert_not_called()
+
+        # Direct serve path (real repo universal_server.py): validate_muse_args and planner server probe agree on 16.
+        repo_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
+        srv_cap = planner._muse_server_capability(repo_server, repo_server.parent.parent)
+        self.assertEqual(srv_cap.observed_script_cap, 16)
+        self.assertEqual(srv_cap.effective_cap, 16)
+        self.assertFalse(srv_cap.unverified_above_8)
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_test_universal_server_muse", repo_server)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(mod)
+        for slots in (1, 2, 8, 9, 16):
+            mod.validate_muse_args(["0"], slots, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0"], 17, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0,1"], 16, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0"], 9, "", -1, False, str(self.draft_gguf), None)
+
+        # Managed 16-slot path preserves explicit per-replica, draft/lookup/vision/sampling, and quality checks.
+        root16 = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_16, bundle_dir=self.tmp / "full-16")
+        rep_plan = self._build_plan(root16, free_cards=[0, 1], slots=16, replicas=2)
+        self.assertEqual(self._arg(rep_plan.command, "--slots"), "16")
+        self.assertEqual(self._arg(rep_plan.command, "--replicas"), "2")
+        self.assertEqual(rep_plan.cards, [0, 1])
+        for kwargs, pat in (
+            ({"slots": 16, "gpus": 2}, "1 card"),
+            ({"slots": 16, "draft": str(self.draft_gguf)}, "--draft"),
+            ({"slots": 16, "lookup": 2}, "--lookup"),
+            ({"slots": 16, "use_vision": True}, "--vision"),
+            ({"slots": 16, "quality": "lossless", "kv": "q8_0"}, "kv q8_0"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, pat):
+                self._build_plan(root16, **kwargs)
 
 
 if __name__ == "__main__":

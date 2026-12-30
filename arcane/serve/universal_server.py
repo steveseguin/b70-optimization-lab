@@ -13818,6 +13818,7 @@ def make_http_handler(
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
                 single_slot = replica.scheduler is None and isinstance(eng, EngineWorker)
+                native_cancel = single_slot and bool(getattr(eng, "supports_cancel", False))
                 check_client = stream if replica.scheduler is not None else single_slot
                 cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=single_slot)
                              if check_client and isinstance(client, socket.socket) else threading.Event())
@@ -13841,7 +13842,7 @@ def make_http_handler(
                         visible = matcher.push(token_piece(tid))
                         if visible:
                             emit_bytes(visible)
-                        if matcher.matched and (replica.scheduler is not None or checkpoint_session):
+                        if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
                     deliver = filter_token if matcher.stops else on_token
@@ -13857,6 +13858,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
+                                                       or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,
                             **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,

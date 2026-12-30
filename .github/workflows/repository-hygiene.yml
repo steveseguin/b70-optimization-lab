@@ -60,10 +60,10 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70_local_engine
-      - name: Test b70 native lookup, topology planning, and DeepSeek-V4.1
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, and DeepSeek-V4.1
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H
+        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1309,6 +1309,48 @@ jobs:
         timeout-minutes: 2
         run: |
           python3 -B arcane/tests/test_ikc_phase2d_tooling.py
+      - name: Test IKC multi-profile default, offline profiles, Vulkan offline, C99 layouts, and OpenCL fixtures (#769)
+        timeout-minutes: 5
+        run: |
+          python3 -B arcane/tests/test_ikc_multi_profile_default.py
+          python3 -B arcane/tests/test_ikc_offline_profiles.py
+          python3 -B -m unittest -v \
+            arcane.tests.test_ikc_vulkan_profile.VulkanManifestTests \
+            arcane.tests.test_ikc_vulkan_profile.VulkanProbeUnitTests \
+            arcane.tests.test_ikc_vulkan_profile.CoreIntegrityLintPyZTests
+          python3 -B arcane/tests/test_ikc_wave3a_cleanup.py
+          python3 -B -m unittest -v arcane.tests.test_ikc_opencl_ocloc_scan.OpenClZeInfoFixtureTests
+          gcc -std=c99 -Wall -Wextra -Werror -pedantic -O2 \
+            arcane/tests/test_ikc_layouts_c99.c -o "$RUNNER_TEMP/test_ikc_layouts_c99"
+          "$RUNNER_TEMP/test_ikc_layouts_c99" tools/ikc/vectors
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DTIER_B_Q8P_HOST_ONLY -DB70_SHARED_HOST_ONLY -Iarcane/include \
+            arcane/tests/tier_b/test_tier_b_q8p_cpu.cpp arcane/src/tier_b/arcane_tier_b_q8p.cpp \
+            -o "$RUNNER_TEMP/test_tier_b_q8p_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_tier_b_q8p_cpu"
+          gcc -std=c99 -fsyntax-only -Wall -Wextra -Werror -x c arcane/include/tier_b/arcane_tier_b_q8p.h
+          gcc -std=c11 -fshort-enums -fsyntax-only -Wall -Wextra -Werror -x c arcane/include/tier_b/arcane_tier_b_q8p.h
+      - name: Test H1A/H1B host RAM integrity & parking, NC8/NC9 host contracts, and MiniCPM-o 5.5 Stage 2/3A CPU (#769)
+        timeout-minutes: 5
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -pthread \
+            arcane/tests/test_ram_integrity_cpu.cpp -o "$RUNNER_TEMP/test_ram_integrity_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ram_integrity_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_other_models_h1b_cpu.cpp -o "$RUNNER_TEMP/test_other_models_h1b_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_other_models_h1b_cpu"
+          g++ -std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include \
+            arcane/tests/test_nemochonk_nc8_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc8_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc8_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include -pthread \
+            arcane/tests/test_nemochonk_nc9_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
+          python3 -B arcane/tests/bench_nemochonk_nc9_abba.py --self-test
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest
