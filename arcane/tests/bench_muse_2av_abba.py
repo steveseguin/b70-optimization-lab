@@ -841,6 +841,140 @@ def _normalize_src_fmts(expected_src_fmt: str | Sequence[str] | None) -> tuple[s
     return tuple(str(s) for s in expected_src_fmt)
 
 
+def _canonical_arm_tag(arm: str) -> str:
+    s = str(arm).strip()
+    m = re.fullmatch(r"([A-Za-z]+)\d+", s)
+    if m and m.group(1).upper() in ("A", "B"):
+        return m.group(1).upper()
+    return s
+
+
+def classify_arm_sequence(arm_sequence: Sequence[str]) -> dict[str, Any]:
+    """Classify an actual executed arm order so an ordered off/on pair can never be labeled ABBA (#739)."""
+    seq = [str(x).strip() for x in arm_sequence if str(x).strip()]
+    canon = [_canonical_arm_tag(x) for x in seq]
+    unique_canon = list(dict.fromkeys(canon))
+    n = len(canon)
+    is_abba = False
+    is_repeated_ab = False
+    if n >= 4 and n % 4 == 0 and len(unique_canon) == 2:
+        a, b = unique_canon[0], unique_canon[1]
+        is_abba = all(canon[i:i + 4] == [a, b, b, a] for i in range(0, n, 4))
+        is_repeated_ab = all(canon[i:i + 4] == [a, b, a, b] for i in range(0, n, 4))
+    if is_abba:
+        design = "repeated_abba"
+    elif is_repeated_ab:
+        design = "repeated_ab"
+    elif n >= 2 and len(unique_canon) >= 2:
+        design = "ordered_paired_pilot"
+    else:
+        design = "single_or_degenerate"
+    return {
+        "arm_sequence": seq,
+        "canonical_sequence": canon,
+        "arm_count": n,
+        "design": design,
+        "is_abba": is_abba,
+        "reversed_order": is_abba,
+    }
+
+
+def validate_experiment_label(label: str, arm_sequence: Sequence[str]) -> tuple[bool, list[str]]:
+    """Fail-closed guard ensuring a non-ABBA arm sequence is never labeled ABBA (#739)."""
+    info = classify_arm_sequence(arm_sequence)
+    errs: list[str] = []
+    txt = str(label or "")
+    claims_abba = bool(re.search(r"\babba\b", txt, re.IGNORECASE)) or ("abba" in txt.lower())
+    if claims_abba and not info["is_abba"]:
+        errs.append(
+            f"label {txt!r} claims ABBA but arm_sequence={info['arm_sequence']!r} "
+            f"classifies as {info['design']!r} (is_abba=False)")
+    if not txt.strip():
+        errs.append("experiment label must be non-empty")
+    return (not errs), errs
+
+
+def summarize_length_aware_timing(
+    jobs_a: dict[str, Any], jobs_b: dict[str, Any], labels: Sequence[str], *, gen_cap: int,
+) -> dict[str, Any]:
+    """Compute per-job and token-weighted decode timing with explicit length-match / early-EOS flags (#739)."""
+    def _job_gen(j: dict[str, Any] | None) -> int | None:
+        if not isinstance(j, dict):
+            return None
+        for key in ("gen_tokens", "n_tokens", "generated_tokens"):
+            v = j.get(key)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                return v
+        toks = j.get("tokens")
+        if isinstance(toks, list):
+            return len(toks)
+        return None
+
+    per_job: dict[str, dict[str, Any]] = {}
+    total_gen_a = 0
+    total_gen_b = 0
+    total_ms_a = 0.0
+    total_ms_b = 0.0
+    have_all_totals = bool(labels)
+    all_lengths_matched = bool(labels)
+    any_early_eos = False
+
+    for k in labels:
+        ja = (jobs_a or {}).get(k) or {}
+        jb = (jobs_b or {}).get(k) or {}
+        ga, gb = _job_gen(ja), _job_gen(jb)
+        ma, mb = ja.get("decode_ms"), jb.get("decode_ms")
+        ta, tb = ja.get("decode_tok_s"), jb.get("decode_tok_s")
+        # Derive decode_ms from gen / tok_s only if missing while both are positive finite.
+        if not _is_pos_finite(ma) and ga and _is_pos_finite(ta):
+            ma = (float(ga) / float(ta)) * 1000.0
+        if not _is_pos_finite(mb) and gb and _is_pos_finite(tb):
+            mb = (float(gb) / float(tb)) * 1000.0
+        ea = (ga is not None and ga < gen_cap)
+        eb = (gb is not None and gb < gen_cap)
+        if ea or eb:
+            any_early_eos = True
+        lmatch = (ga is not None and gb is not None and ga > 0 and ga == gb)
+        if not lmatch:
+            all_lengths_matched = False
+        if ga is not None and gb is not None and ga > 0 and gb > 0 and _is_pos_finite(ma) and _is_pos_finite(mb):
+            total_gen_a += ga
+            total_gen_b += gb
+            total_ms_a += float(ma)
+            total_ms_b += float(mb)
+        else:
+            have_all_totals = False
+        per_job[k] = {
+            "gen_a": ga, "gen_b": gb, "gen_cap": int(gen_cap),
+            "length_matched": lmatch, "early_eos_a": ea, "early_eos_b": eb,
+            "hit_cap_a": (ga == gen_cap if ga is not None else None),
+            "hit_cap_b": (gb == gen_cap if gb is not None else None),
+            "decode_ms_a": (round(float(ma), 3) if _is_pos_finite(ma) else None),
+            "decode_ms_b": (round(float(mb), 3) if _is_pos_finite(mb) else None),
+            "tok_s_a": (round(float(ta), 6) if _is_pos_finite(ta) else None),
+            "tok_s_b": (round(float(tb), 6) if _is_pos_finite(tb) else None),
+            "speedup_tok_s": (round(float(tb) / float(ta), 6) if (_is_pos_finite(ta) and _is_pos_finite(tb)) else None),
+        }
+
+    w_tok_s_a = round(total_gen_a / (total_ms_a / 1000.0), 6) if (have_all_totals and total_ms_a > 0.0) else None
+    w_tok_s_b = round(total_gen_b / (total_ms_b / 1000.0), 6) if (have_all_totals and total_ms_b > 0.0) else None
+    w_speedup = round(w_tok_s_b / w_tok_s_a, 6) if (_is_pos_finite(w_tok_s_a) and _is_pos_finite(w_tok_s_b)) else None
+    return {
+        "gen_cap": int(gen_cap),
+        "per_job": per_job,
+        "total_gen_a": (total_gen_a if have_all_totals else None),
+        "total_gen_b": (total_gen_b if have_all_totals else None),
+        "total_decode_ms_a": (round(total_ms_a, 3) if have_all_totals else None),
+        "total_decode_ms_b": (round(total_ms_b, 3) if have_all_totals else None),
+        "weighted_tok_s_a": w_tok_s_a,
+        "weighted_tok_s_b": w_tok_s_b,
+        "weighted_speedup": w_speedup,
+        "all_lengths_matched": bool(all_lengths_matched),
+        "any_early_eos": bool(any_early_eos),
+        "matched_length_comparable": bool(all_lengths_matched and have_all_totals),
+    }
+
+
 def evaluate_shadow_pair_gate(
     sh0: dict[str, Any], sh2: dict[str, Any], *,
     sampled: bool = False, require_dispatches: bool = True,
@@ -3845,10 +3979,10 @@ def run_rollback_section(args: argparse.Namespace, log_dir: Path) -> dict[str, A
 
 
 def run_shadow_head_section(args: argparse.Namespace, log_dir: Path) -> dict[str, Any]:
-    """Track B2 opt-in SHADOW_HEAD section on --binary (candidate Wave-2AV binary).
+    """Track B2 opt-in SHADOW_HEAD ordered paired pilot section on --binary (candidate Wave-2AV binary).
 
-    Arms run explicit B70_MUSE_DF2_SHADOW_HEAD=0 (sh0) vs opt-in =2 (sh2, 1-bit, 64 bands, +170.3 MiB) with a matched
-    env-unset default reference (def_ref) per pair, B70_MUSE_DF2_SHADOW_STATS=1 on all arms.
+    Runs one fresh server arm per mode in fixed insertion order def_ref -> sh0 (=0 default) -> sh2 (=2 opt-in
+    1-bit, 64 bands, +170.3 MiB) with B70_MUSE_DF2_SHADOW_STATS=1 (NOT repeated ABBA).
     """
     binary = Path(args.binary)
     drafter = Path(args.drafter)
@@ -4004,8 +4138,16 @@ def run_shadow_head_section(args: argparse.Namespace, log_dir: Path) -> dict[str
         def _arm_info(r: dict[str, Any]) -> dict[str, Any]:
             tps_job = {k: (r["jobs"].get(k) or {}).get("decode_tok_s") for k in labels}
             dec_ms_job = {k: (r["jobs"].get(k) or {}).get("decode_ms") for k in labels}
+            gen_job = {
+                k: ((r["jobs"].get(k) or {}).get("gen_tokens")
+                    if isinstance((r["jobs"].get(k) or {}).get("gen_tokens"), int)
+                    else (len((r["jobs"].get(k) or {}).get("tokens") or [])
+                          if isinstance((r["jobs"].get(k) or {}).get("tokens"), list) else None))
+                for k in labels
+            }
             return {
                 "tok_s_per_job": tps_job, "decode_ms_per_job": dec_ms_job,
+                "gen_tokens_per_job": gen_job,
                 "mean_tok_s": _mean_job_metric(r["jobs"], labels, "decode_tok_s"),
                 "vram_gib": r.get("vram_gib"), "gate_ok": r.get("gate_ok"),
                 "dispatches": r.get("df2_shadow_dispatches"),
@@ -4020,13 +4162,17 @@ def run_shadow_head_section(args: argparse.Namespace, log_dir: Path) -> dict[str
         a0, a2 = _arm_info(s0), _arm_info(s2)
         m0, m2 = a0["mean_tok_s"], a2["mean_tok_s"]
         e2e_speedup = round(m2 / m0, 6) if (_is_pos_finite(m0) and _is_pos_finite(m2)) else None
+        len_timing = summarize_length_aware_timing(s0.get("jobs") or {}, s2.get("jobs") or {}, labels, gen_cap=SHADOW_HEAD_GEN)
         pairs_out[key] = {
             **g,
             "model": str(model), "quant_head": qlabel, "mode": mode, "sampled": sampled,
             "extra_args": list(extra_args), "kv": "f16", "gen": SHADOW_HEAD_GEN,
+            "allow_early_eos": True, "arm_sequence": ["def_ref", "sh0", "sh2"],
+            "design": "ordered_paired_pilot", "is_abba": False,
             "prompt_tokens": {k: len(pair_jobs[key][i][1]) for i, k in enumerate(labels)},
             "sh0": a0, "sh2": a2,
             "e2e_tok_s_sh0": m0, "e2e_tok_s_sh2": m2, "e2e_speedup_sh2_vs_sh0": e2e_speedup,
+            "timing_length_aware": len_timing,
             "prof_runs": ({t: strip_jobs(pr) for t, pr in pair_prof_rows.items()} if do_prof else {}),
             "runs": {k: strip_jobs(v) for k, v in rmap.items()},
         }
@@ -4038,9 +4184,22 @@ def run_shadow_head_section(args: argparse.Namespace, log_dir: Path) -> dict[str
 
     all_pairs_ok = all(p["pass"] for p in pairs_out.values())
     ok_all = bool(all_pairs_ok and faults_ok and tot_f == 0)
+    arm_seq = ["def_ref", "sh0", "sh2"]
+    seq_meta = classify_arm_sequence(arm_seq)
+    section_label = "Track B2 Opt-In Ordered Paired Pilot (def_ref -> sh0 -> sh2)"
+    label_ok, label_errs = validate_experiment_label(section_label, arm_seq)
+    if not label_ok:
+        raise AssertionError(f"shadow_head section label violated sequence guard: {label_errs}")
     return {
         "pass": ok_all,
-        "arithmetic": "df2_shadow_head_sh0(=0 default) vs opt-in sh2(=2 1-bit, 64 bands, +170.3 MiB) on --binary; SHADOW_STATS=1; fp4_global_fmt=off",
+        "design": seq_meta["design"],
+        "is_abba": seq_meta["is_abba"],
+        "arm_sequence": arm_seq,
+        "prof_arm_sequence": ["sh0_prof", "sh2_prof"],
+        "section_label": section_label,
+        "allow_early_eos": True,
+        "prompt_min_tokens": 256,
+        "arithmetic": "df2_shadow_head_sh0(=0 default) vs opt-in sh2(=2 1-bit, 64 bands, +170.3 MiB) ordered paired pilot on --binary; SHADOW_STATS=1; fp4_global_fmt=off",
         "kv": "f16", "gen": SHADOW_HEAD_GEN,
         "default_vram_tol_gib": SHADOW_DEFAULT_VRAM_TOL_GIB, "opt_in_vram_tol_gib": SHADOW_OPT_IN_VRAM_TOL_GIB,
         "total_new_gpu_faults": tot_f, "journal_faults": (len(j_hits) if j_ok else None),
@@ -4089,9 +4248,11 @@ def render_summary_md(r: dict[str, Any]) -> str:
         elif name == "rollback":
             detail = ", ".join(f"{k}: pass={v.get('pass')}" for k, v in (sec.get("checks") or {}).items())
         elif name == "shadow_head":
-            detail = ", ".join(
+            design = sec.get("design") or "ordered_paired_pilot"
+            detail = f"[{design}] " + ", ".join(
                 f"{k}: pass={p.get('pass')} tok/s {p.get('e2e_tok_s_sh0')}->{p.get('e2e_tok_s_sh2')} "
-                f"(x{p.get('e2e_speedup_sh2_vs_sh0')}) df2_head_x={(p.get('df2_head') or {}).get('speedup')} "
+                f"(x{p.get('e2e_speedup_sh2_vs_sh0')}, len_matched={(p.get('timing_length_aware') or {}).get('all_lengths_matched')}) "
+                f"df2_head_x={(p.get('df2_head') or {}).get('speedup')} "
                 f"disp {p.get('sh0_dispatches')}->{p.get('sh2_dispatches')}"
                 for k, p in (sec.get("pairs") or {}).items())
         lines.append(f"| {name} | {sec.get('pass')} | {detail} |")
@@ -7396,6 +7557,65 @@ def run_self_test() -> int:
                    and r_sec["pairs"]["gsq_balanced"]["df2_head"]["speedup"] == 2.0
                    and r_sec["pairs"]["gsq_balanced"]["e2e_speedup_sh2_vs_sh0"] == 1.2,
                    "run_shadow_head_section mocked baseline passes all 5 pairs with df2_head and E2E speedups")
+                # #739: sequence/label guard and length-aware timing checks.
+                ck(r_sec["design"] == "ordered_paired_pilot"
+                   and r_sec["is_abba"] is False
+                   and r_sec["arm_sequence"] == ["def_ref", "sh0", "sh2"]
+                   and r_sec["prof_arm_sequence"] == ["sh0_prof", "sh2_prof"]
+                   and validate_experiment_label(r_sec["section_label"], r_sec["arm_sequence"])[0] is True
+                   and all(p["design"] == "ordered_paired_pilot" and p["is_abba"] is False
+                           and p["timing_length_aware"]["all_lengths_matched"] is True
+                           and p["timing_length_aware"]["any_early_eos"] is False
+                           and p["timing_length_aware"]["matched_length_comparable"] is True
+                           for p in r_sec["pairs"].values()),
+                   "run_shadow_head_section labels itself as ordered_paired_pilot (not ABBA) with length-aware timing")
+                ck(classify_arm_sequence(["sh0", "sh2"])["design"] == "ordered_paired_pilot"
+                   and classify_arm_sequence(["sh0", "sh2"])["is_abba"] is False
+                   and classify_arm_sequence(["0", "1"])["is_abba"] is False
+                   and classify_arm_sequence(["def_ref", "sh0", "sh2"])["is_abba"] is False
+                   and classify_arm_sequence(["0", "1", "1", "0"])["is_abba"] is True
+                   and classify_arm_sequence(["A0", "B0", "B1", "A1"])["is_abba"] is True
+                   and classify_arm_sequence(["0", "1", "0", "1"])["design"] == "repeated_ab"
+                   and classify_arm_sequence(["0", "1", "0", "1"])["is_abba"] is False
+                   and classify_arm_sequence(["0", "0", "0", "0"])["is_abba"] is False,
+                   "classify_arm_sequence distinguishes ordered pairs and repeated AB from true repeated ABBA")
+                ck(validate_experiment_label("Live Card-0 Track B2 Opt-In ABBA", ["def_ref", "sh0", "sh2"])[0] is False
+                   and validate_experiment_label("shadow_head ABBA", ["sh0", "sh2"])[0] is False
+                   and validate_experiment_label("ABBA speed test", ["0", "1"])[0] is False
+                   and validate_experiment_label("ABBA speed test", ["0", "1", "0", "1"])[0] is False
+                   and validate_experiment_label("Track B2 Ordered Paired Pilot", ["def_ref", "sh0", "sh2"])[0] is True
+                   and validate_experiment_label("Track A IQ m16 v2 ABBA", ["0", "1", "1", "0"])[0] is True
+                   and validate_experiment_label("Track A IQ m16 v2 ABBA", ["A0", "B0", "B1", "A1"])[0] is True,
+                   "validate_experiment_label forbids ABBA labels on ordered off/on pairs and allows them only on ABBA")
+                _t_eq = summarize_length_aware_timing(
+                    {"code": {"tokens": list(range(64)), "decode_ms": 640.0, "decode_tok_s": 100.0}},
+                    {"code": {"tokens": list(range(64)), "decode_ms": 512.0, "decode_tok_s": 125.0}},
+                    ("code",), gen_cap=64)
+                ck(_t_eq["all_lengths_matched"] is True and _t_eq["any_early_eos"] is False
+                   and _t_eq["matched_length_comparable"] is True
+                   and _t_eq["weighted_tok_s_a"] == 100.0 and _t_eq["weighted_tok_s_b"] == 125.0
+                   and _t_eq["weighted_speedup"] == 1.25,
+                   "summarize_length_aware_timing computes exact matched full-cap timing")
+                _t_mismatch = summarize_length_aware_timing(
+                    {"code": {"tokens": list(range(64)), "decode_ms": 640.0, "decode_tok_s": 100.0}},
+                    {"code": {"tokens": list(range(20)), "decode_ms": 160.0, "decode_tok_s": 125.0}},
+                    ("code",), gen_cap=64)
+                ck(_t_mismatch["all_lengths_matched"] is False and _t_mismatch["any_early_eos"] is True
+                   and _t_mismatch["matched_length_comparable"] is False
+                   and _t_mismatch["per_job"]["code"]["length_matched"] is False
+                   and _t_mismatch["per_job"]["code"]["early_eos_b"] is True,
+                   "summarize_length_aware_timing flags unequal early-EOS arm lengths as non-comparable")
+                _t_multi = summarize_length_aware_timing(
+                    {"code": {"tokens": list(range(64)), "decode_ms": 640.0, "decode_tok_s": 100.0},
+                     "math": {"tokens": list(range(16)), "decode_ms": 80.0, "decode_tok_s": 200.0}},
+                    {"code": {"tokens": list(range(64)), "decode_ms": 640.0, "decode_tok_s": 100.0},
+                     "math": {"tokens": list(range(16)), "decode_ms": 80.0, "decode_tok_s": 200.0}},
+                    ("code", "math"), gen_cap=64)
+                ck(_t_multi["all_lengths_matched"] is True and _t_multi["any_early_eos"] is True
+                   and _t_multi["total_gen_a"] == 80 and _t_multi["total_decode_ms_a"] == 720.0
+                   and abs(_t_multi["weighted_tok_s_a"] - (80.0 / 0.72)) < 1e-4
+                   and abs(_t_multi["weighted_tok_s_a"] - 150.0) > 30.0,
+                   "summarize_length_aware_timing uses token-weighted throughput rather than unweighted short-job mean")
                 ck(all("B70_MUSE_DF2_SHADOW_HEAD" not in s["env_extra"] and s["expected_shadow_banner"] is False
                        for s in sh_seen if Path(s["log_path"]).name.endswith("_def_ref.log"))
                    and all(s["env_extra"].get("B70_MUSE_DF2_SHADOW_HEAD") == "0" for s in sh_seen

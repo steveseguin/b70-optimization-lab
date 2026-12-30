@@ -15,6 +15,7 @@
 // kernel_plan::gemv_runtime_plan() (runtime/gemv_plan_runtime.hpp), built again for every launch. Two caller states
 // are not in GemvPlan and are separate arguments: `drafter` (drafter_mode_on()) and `esimd_hc_up` (esimd_hc_up_enabled()).
 #include "ggml_types.hpp"
+#include "moe_xmx_policy.hpp"
 #include <string_view>
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -15416,7 +15417,8 @@ inline void launch_moe_gate_up_act(
     const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
     int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false,
-    const GemvPlan& plan = GemvPlan{}
+    const GemvPlan& plan = GemvPlan{},
+    bool exact_fp32 = false
 ) {
     if (wtype == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
         launch_xebit4_moe_gate_up_act_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
@@ -15425,12 +15427,13 @@ inline void launch_moe_gate_up_act(
     const bool use_xmx     = plan.xmx_prefill;
     const bool use_moe_xmx = plan.moe_xmx;
     const size_t n_out = W_up ? static_cast<size_t>(FF_exp) : 2u * static_cast<size_t>(FF_exp);
-    if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && K > 0 &&
+    if (b70::detail::moe_stage_allow_xmx(
+            use_xmx, use_moe_xmx, exact_fp32,
+            wtype == GGML_IQ1_S, allow_iq1s_fp16,
+            moe_iquant_xmx_type_supported(wtype), plan.family_rows(M)) &&
+        q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && K > 0 &&
         W_gate && X && exp_ids && act_out &&
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(K), n_out, exp_lo, exp_hi) &&
-        plan.family_rows(M) >= 4 &&
-        (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
-        (!moe_iquant_xmx_type_supported(wtype) || plan.family_rows(M) >= 64) &&
         moe_xmx_type_supported(wtype, K, static_cast<int>(n_out))) {
         launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi, plan);
         return;
@@ -15445,7 +15448,8 @@ inline void launch_moe_down_reduce(
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false,
-    const GemvPlan& plan = GemvPlan{}
+    const GemvPlan& plan = GemvPlan{},
+    bool exact_fp32 = false
 ) {
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_moe_down_reduce_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
@@ -15458,13 +15462,14 @@ inline void launch_moe_down_reduce(
     }
     const bool use_xmx     = plan.xmx_prefill;
     const bool use_moe_xmx = plan.moe_xmx;
-    if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && E > 0 && FF_exp > 0 &&
+    if (b70::detail::moe_stage_allow_xmx(
+            use_xmx, use_moe_xmx, exact_fp32,
+            wtype == GGML_IQ1_S, allow_iq1s_fp16,
+            moe_iquant_xmx_type_supported(wtype), plan.family_rows(M)) &&
+        q.is_in_order() && M > 0 && top_k > 0 && E > 0 && FF_exp > 0 &&
         W_down && act_in && exp_ids && exp_wts && out &&
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(FF_exp),
                                static_cast<size_t>(E), exp_lo, exp_hi) &&
-        plan.family_rows(M) >= 4 &&
-        (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
-        (!moe_iquant_xmx_type_supported(wtype) || plan.family_rows(M) >= 64) &&
         moe_xmx_type_supported(wtype, FF_exp, E)) {
         launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, 0, plan);
         return;
@@ -15520,31 +15525,22 @@ inline void launch_moe_ffn(
     const bool iquant_xmx = iquant_gu || iquant_dn;
     const size_t max_k = std::max(static_cast<size_t>(E), static_cast<size_t>(FF_exp));
     const size_t max_rows = std::max(n_gu, static_cast<size_t>(E));
-    if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && E > 0 &&
+    if (b70::detail::moe_ffn_allow_xmx(use_xmx, use_moe_xmx, exact_fp32, iquant_xmx, plan.family_rows(M), FF_exp) &&
+        q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && E > 0 &&
         W_gate && W_down && X && exp_ids && exp_wts && out &&
         moe_xmx_launch_dims_ok(M, top_k, max_k, max_rows, exp_lo, exp_hi, n_exp_total) &&
-        plan.family_rows(M) >= 4 && (FF_exp % 32 == 0) &&
-        (!iquant_xmx || (!exact_fp32 && plan.family_rows(M) >= 64)) &&
         moe_xmx_type_supported(w_gu_type, E, static_cast<int>(n_gu)) &&
         moe_xmx_type_supported(w_down_type, FF_exp, E)) {
         launch_moe_ffn_xmx(q, w_gu_type, w_down_type, use_geglu, W_gate, W_up, W_down,
                            X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, plan);
         return;
     }
-    if (exact_fp32 && iquant_gu) {
-        launch_moe_gate_up_act_scalar(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
-                                      M, top_k, FF_exp, E, exp_lo, exp_hi, plan);
-    } else {
-        launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
-                               M, top_k, FF_exp, E, exp_lo, exp_hi, !exact_fp32, plan);
-    }
-    if (exact_fp32 && iquant_dn) {
-        launch_moe_down_reduce_scalar(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
-                                      M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, plan);
-    } else {
-        launch_moe_down_reduce(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
-                               M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, !exact_fp32, plan);
-    }
+    // Pass exact_fp32 to both standalone stages so non-iquant XMX types (Q8_0/BF16/F16/K-quants)
+    // cannot bypass Lossless/verify through launch_moe_gate_up_act_xmx / launch_moe_down_reduce_xmx.
+    launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
+                           M, top_k, FF_exp, E, exp_lo, exp_hi, !exact_fp32, plan, exact_fp32);
+    launch_moe_down_reduce(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
+                           M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, !exact_fp32, plan, exact_fp32);
 }
 
 // -----------------------------------------------------------------------------

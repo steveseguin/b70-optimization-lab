@@ -388,9 +388,10 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
 
-#ifndef B70_XE_LPG
-        pci_bdfs = ARCANE_ENGINE_OP(engine_card_bdfs)(cards);
-#endif
+        if (graph) {
+            graph->stop_pci_bdf_recording();
+            pci_bdfs = graph->loaded_pci_bdfs();
+        }
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
         if (std::string(graph->spec_kind()) == "dflash2") {
             mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";
@@ -405,13 +406,13 @@ public:
         std::fprintf(
             stderr,
             "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
-            "ctx=%d slots=%d kv=%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
+            "ctx=%d slots=%d kv=%s%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             format_card_load_tag(cards, pci_bdfs).c_str(), cards.size(),
-            max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(), wire_desc(" ").c_str(),
+            max_ctx, wide_slots, kv_name(), kv_layout_desc(" ").c_str(), quality_desc(" ").c_str(), wire_desc(" ").c_str(),
             mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s
         );
@@ -585,6 +586,24 @@ public:
     }
 
     const char* kv_name() const { return fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"); }
+    // Wave-2AO (#714): actual allocated KV layout & optional scale format emitted from the loaded graph,
+    // kept distinct from legacy requested/engine-level kv_name().
+    std::string actual_kv_layout() const {
+        if (graph) {
+            std::string layout = graph->actual_kv_layout();
+            if (!layout.empty()) return layout;
+        }
+        return kv_name();
+    }
+    std::string actual_kv_scale() const {
+        return graph ? graph->actual_kv_scale() : std::string{};
+    }
+    std::string kv_layout_desc(const char* sep) const {
+        std::string out = std::string(sep) + "kv_layout=" + actual_kv_layout();
+        const std::string scale = actual_kv_scale();
+        if (!scale.empty()) out += std::string(sep) + "kv_scale=" + scale;
+        return out;
+    }
     // Wave-8G: "<sep>wire=f32|bf16" (the TP decode allreduce wire in force) on TP > 1, "" on one card.
     const char* decode_wire_active() const { return graph ? graph->decode_wire_active() : "f32"; }
     std::string wire_desc(const char* sep) const {

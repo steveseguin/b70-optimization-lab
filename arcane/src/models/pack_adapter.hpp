@@ -13,6 +13,7 @@ constexpr arcane::PackV1 with_common_hooks(arcane::PackV1 p) noexcept {
     p.abi_id = ARCANE_PACK_ABI_ID;
     p.engine_card_bdfs = [](const std::vector<int>& cards) noexcept -> std::vector<std::string> {
         try {
+            if (cards.empty()) return b70::enumerate_intel_gpu_pci_bdfs();
             const auto gpus = b70::enumerate_intel_gpus();
             std::vector<std::string> bdfs;
             for (int c : cards)

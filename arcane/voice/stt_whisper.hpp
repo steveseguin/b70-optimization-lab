@@ -1,10 +1,11 @@
 #pragma once
 // arcane/voice/stt_whisper.hpp
-// Clean-room Whisper (tiny.en) speech-to-text on CPU, plus a VAD-gated streaming front end.
+// Clean-room Whisper speech-to-text on CPU (English-only and multilingual checkpoints, 80 or 128
+// mel bins, F32 or F16 weights), plus a VAD-gated streaming front end.
 // Zero third-party dependencies: C++20 STL + POSIX + local arcane/voice headers.
 //
-//   16 kHz mono PCM -> 30 s window -> Slaney log-mel [80][3000]
-//     -> 2 convs + 4 pre-LN encoder layers [384][1500]
+//   16 kHz mono PCM -> 30 s window -> Slaney log-mel [n_mels][3000]
+//     -> 2 convs + pre-LN encoder layers [d_model][1500]
 //     -> KV-cached greedy decoder (tied output embedding) -> GPT-2 byte decoding -> text
 //
 // The encoder keeps activations channel-major [C][T] and runs every dense product through the
@@ -13,6 +14,7 @@
 // number of threads. The encoder always sees the full 30 s window the model was trained on.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -24,13 +26,17 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -132,6 +138,39 @@ inline void softmax(float* x, size_t n) {
     for (size_t i = 0; i < n; ++i) sum += static_cast<double>(x[i]);
     const float inv = static_cast<float>(1.0 / sum);
     for (size_t i = 0; i < n; ++i) x[i] *= inv;
+}
+
+// Softmax probability of `id` among all of `logits` (-inf entries count as masked). `scratch` is
+// overwritten. Returns -1 if the scores are not usable numbers.
+inline double softmax_prob(const std::vector<float>& logits, size_t id, std::vector<float>& scratch) {
+    if (id >= logits.size()) return -1.0;
+    const float peak = *std::max_element(logits.begin(), logits.end());
+    if (!std::isfinite(peak)) return -1.0;
+    scratch.resize(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) scratch[i] = logits[i] - peak;
+    const double want = std::exp(static_cast<double>(scratch[id]));
+    tts::detail::vexp(scratch.data(), scratch.data(), scratch.size());
+    double sum = 0.0;
+    for (float v : scratch) sum += static_cast<double>(v);
+    const double p = want / sum;
+    return std::isfinite(p) ? std::min(p, 1.0) : -1.0;
+}
+
+// IEEE 754 binary16 -> binary32. Every binary16 value is exactly representable, so this is
+// lossless; only integer operations are used, independent of rounding mode and F16C support.
+inline float half_to_float(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t man = h & 0x3FFu;
+    if (exp == 0x1Fu) return std::bit_cast<float>(sign | 0x7F800000u | (man << 13)); // Inf / NaN
+    if (exp != 0) return std::bit_cast<float>(sign | ((exp + 112u) << 23) | (man << 13));
+    if (man == 0) return std::bit_cast<float>(sign); // +-0
+    uint32_t e = 113;                                // subnormal: normalize the mantissa
+    while ((man & 0x400u) == 0) {
+        man <<= 1;
+        --e;
+    }
+    return std::bit_cast<float>(sign | (e << 23) | ((man & 0x3FFu) << 13));
 }
 
 // Row-major dense layer for one vector at a time (the decoder's shape).
@@ -284,10 +323,49 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Languages, in the order of Whisper's own language tokens.
+// ---------------------------------------------------------------------------
+struct WhisperLanguage {
+    std::string_view code, name;
+};
+
+inline constexpr std::array<WhisperLanguage, 100> kWhisperLanguages = {{
+    {"en", "english"}, {"zh", "chinese"}, {"de", "german"}, {"es", "spanish"}, {"ru", "russian"},
+    {"ko", "korean"}, {"fr", "french"}, {"ja", "japanese"}, {"pt", "portuguese"}, {"tr", "turkish"},
+    {"pl", "polish"}, {"ca", "catalan"}, {"nl", "dutch"}, {"ar", "arabic"}, {"sv", "swedish"},
+    {"it", "italian"}, {"id", "indonesian"}, {"hi", "hindi"}, {"fi", "finnish"}, {"vi", "vietnamese"},
+    {"he", "hebrew"}, {"uk", "ukrainian"}, {"el", "greek"}, {"ms", "malay"}, {"cs", "czech"},
+    {"ro", "romanian"}, {"da", "danish"}, {"hu", "hungarian"}, {"ta", "tamil"}, {"no", "norwegian"},
+    {"th", "thai"}, {"ur", "urdu"}, {"hr", "croatian"}, {"bg", "bulgarian"}, {"lt", "lithuanian"},
+    {"la", "latin"}, {"mi", "maori"}, {"ml", "malayalam"}, {"cy", "welsh"}, {"sk", "slovak"},
+    {"te", "telugu"}, {"fa", "persian"}, {"lv", "latvian"}, {"bn", "bengali"}, {"sr", "serbian"},
+    {"az", "azerbaijani"}, {"sl", "slovenian"}, {"kn", "kannada"}, {"et", "estonian"}, {"mk", "macedonian"},
+    {"br", "breton"}, {"eu", "basque"}, {"is", "icelandic"}, {"hy", "armenian"}, {"ne", "nepali"},
+    {"mn", "mongolian"}, {"bs", "bosnian"}, {"kk", "kazakh"}, {"sq", "albanian"}, {"sw", "swahili"},
+    {"gl", "galician"}, {"mr", "marathi"}, {"pa", "punjabi"}, {"si", "sinhala"}, {"km", "khmer"},
+    {"sn", "shona"}, {"yo", "yoruba"}, {"so", "somali"}, {"af", "afrikaans"}, {"oc", "occitan"},
+    {"ka", "georgian"}, {"be", "belarusian"}, {"tg", "tajik"}, {"sd", "sindhi"}, {"gu", "gujarati"},
+    {"am", "amharic"}, {"yi", "yiddish"}, {"lo", "lao"}, {"uz", "uzbek"}, {"fo", "faroese"},
+    {"ht", "haitian creole"}, {"ps", "pashto"}, {"tk", "turkmen"}, {"nn", "nynorsk"}, {"mt", "maltese"},
+    {"sa", "sanskrit"}, {"lb", "luxembourgish"}, {"my", "myanmar"}, {"bo", "tibetan"}, {"tl", "tagalog"},
+    {"mg", "malagasy"}, {"as", "assamese"}, {"tt", "tatar"}, {"haw", "hawaiian"}, {"ln", "lingala"},
+    {"ha", "hausa"}, {"ba", "bashkir"}, {"jw", "javanese"}, {"su", "sundanese"}, {"yue", "cantonese"},
+}};
+
+// Other accepted English names, and codes that checkpoints spell in two ways.
+inline constexpr std::array<WhisperLanguage, 20> kWhisperLanguageAliases = {{
+    {"zh", "mandarin"}, {"my", "burmese"}, {"ca", "valencian"}, {"nl", "flemish"}, {"ht", "haitian"},
+    {"lb", "letzeburgesch"}, {"ps", "pushto"}, {"pa", "panjabi"}, {"ro", "moldavian"}, {"ro", "moldovan"},
+    {"si", "sinhalese"}, {"es", "castilian"}, {"fa", "farsi"}, {"tl", "filipino"},
+    {"he", "iw"}, {"iw", "he"}, {"iw", "hebrew"}, {"jw", "jv"}, {"jv", "jw"}, {"jv", "javanese"},
+}};
+
+// ---------------------------------------------------------------------------
 // GPT-2 byte-level detokenizer.
 // ---------------------------------------------------------------------------
 class WhisperTokenizer {
 public:
+    // Token ids of the English-only checkpoints. Multilingual ones shift them; see WhisperConfig.
     static constexpr int kEot = 50256;
     static constexpr int kTimestampBegin = 50363; // <|0.00|>
     static constexpr int kTimestampEnd = 51863;   // <|30.00|>
@@ -295,12 +373,15 @@ public:
     WhisperTokenizer() = default;
 
     // vocab: the parsed vocab.json object. Ids below `eot` must be present exactly once.
-    explicit WhisperTokenizer(const weights::json_detail::JsonValue& vocab, int eot = kEot) {
+    // allow_empty: accept a last text token (id eot - 1) without bytes. Multilingual checkpoints
+    // have one at id 50256; anywhere else an empty token is an error.
+    explicit WhisperTokenizer(const weights::json_detail::JsonValue& vocab, int eot = kEot, bool allow_empty = false) {
         if (vocab.kind != weights::json_detail::JsonValue::Kind::Object || eot <= 0) {
             throw std::invalid_argument("whisper: vocab.json must be an object");
         }
         const auto u2b = unicode_to_byte();
         bytes_.resize(static_cast<size_t>(eot));
+        std::vector<bool> seen(bytes_.size(), false);
         size_t bound = 0;
         for (const auto& [key, value] : vocab.obj) {
             const uint64_t id = value.as_u64();
@@ -314,16 +395,19 @@ public:
                 piece.push_back(static_cast<char>(it->second));
                 i += len;
             }
-            if (piece.empty() || !bytes_[id].empty()) {
+            if ((piece.empty() && !(allow_empty && id + 1 == bytes_.size())) || seen[id]) {
                 throw std::invalid_argument("whisper: empty or duplicate vocab id " + std::to_string(id));
             }
+            seen[id] = true;
             bytes_[id] = std::move(piece);
             ++bound;
         }
         if (bound != bytes_.size()) throw std::invalid_argument("whisper: vocab.json does not cover every text token");
     }
 
-    static WhisperTokenizer from_file(const std::string& path) { return WhisperTokenizer(detail::read_json(path)); }
+    static WhisperTokenizer from_file(const std::string& path, int eot = kEot, bool allow_empty = false) {
+        return WhisperTokenizer(detail::read_json(path), eot, allow_empty);
+    }
 
     size_t text_tokens() const noexcept { return bytes_.size(); }
 
@@ -445,31 +529,91 @@ struct WhisperConfig {
     size_t max_initial_timestamp_index = 50;
     std::vector<int> suppress, begin_suppress;
 
+    bool multilingual = false;
+    int transcribe = -1, translate = -1; // task tokens, multilingual only; translate may be absent (-1)
+    int no_speech = -1;                  // <|nospeech|> / <|nocaptions|>; -1 = unknown, no-speech gate off
+    std::map<std::string, int> languages; // code -> token id, multilingual only
+
+    // Canonical code for a language given as "", "auto", a code ("fr") or an English name
+    // ("French"), in any case. Returns "" for automatic detection, "en" for an English-only
+    // checkpoint. The message never repeats the input, which may be arbitrary bytes.
+    std::string resolve_language(std::string_view language) const {
+        std::string l(language);
+        for (char& ch : l) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        const bool automatic = l.empty() || l == "auto";
+        if (!multilingual) {
+            if (automatic || l == "en" || l == "english") return "en";
+            throw std::invalid_argument("language must be '', 'auto', 'en' or 'english' for an English-only model");
+        }
+        if (automatic) return {};
+        if (languages.count(l)) return l;
+        const auto by_name = [&](const auto& table) {
+            for (const auto& [code, name] : table) {
+                if (name == l && languages.count(std::string(code))) return std::string(code);
+            }
+            return std::string();
+        };
+        std::string code = by_name(kWhisperLanguages);
+        if (code.empty()) code = by_name(kWhisperLanguageAliases);
+        if (code.empty()) {
+            throw std::invalid_argument("unknown language: use 'auto', a supported ISO 639 code or an English language name");
+        }
+        return code;
+    }
+
+    // True for "translate". Throws on unknown tasks and on tasks the checkpoint cannot do.
+    bool resolve_task(std::string_view task) const {
+        if (task == "transcribe") return false;
+        if (task != "translate") throw std::invalid_argument("task must be 'transcribe' or 'translate'");
+        if (!multilingual || translate < 0) throw std::invalid_argument("task 'translate' needs a multilingual model");
+        return true;
+    }
+
+    // Decoder prompt. language and task are ignored by English-only checkpoints.
+    std::vector<int> prompt(std::string_view language_code, bool to_english, bool timestamps) const {
+        std::vector<int> ids = {sot};
+        if (multilingual) {
+            const auto it = languages.find(std::string(language_code));
+            if (it == languages.end()) throw std::invalid_argument("whisper: prompt needs a known language code");
+            ids.push_back(it->second);
+            ids.push_back(to_english ? translate : transcribe);
+        }
+        if (!timestamps) ids.push_back(no_timestamps);
+        return ids;
+    }
+
+    // Most likely language given the scores after <|startoftranscript|>, and its probability
+    // among the language tokens.
+    std::pair<std::string, float> detect_language(const std::vector<float>& logits) const {
+        const std::string* best = nullptr;
+        float peak = detail::kNegInf;
+        for (const auto& [code, id] : languages) {
+            if (static_cast<size_t>(id) >= logits.size()) throw std::invalid_argument("whisper: too few scores to detect the language");
+            const float v = logits[static_cast<size_t>(id)];
+            if (!best || v > peak) {
+                best = &code;
+                peak = v;
+            }
+        }
+        if (!best || !std::isfinite(peak)) throw std::runtime_error("whisper: no finite language score");
+        double sum = 0.0;
+        for (const auto& [code, id] : languages) sum += std::exp(static_cast<double>(logits[static_cast<size_t>(id)] - peak));
+        if (!std::isfinite(sum)) throw std::runtime_error("whisper: non-finite language score");
+        return {*best, static_cast<float>(1.0 / sum)};
+    }
+
     size_t head_dim() const noexcept { return d_model / heads; }
     size_t mel_frames() const noexcept { return 2 * source_positions; }
 
     // config.json holds the geometry; generation_config.json (if present) takes precedence
     // for the token suppression lists. An existing generation_config.json must be readable.
+    // Each special token comes from the first source that has it: generation_config.json,
+    // added_tokens.json, tokenizer.json, then (standard vocabulary sizes only) Whisper's fixed
+    // layout.
     static WhisperConfig load(const std::string& dir) {
         const auto cfg = detail::read_json(dir + "/config.json");
         weights::json_detail::JsonValue gen;
-        const std::string gen_path = dir + "/generation_config.json";
-        std::error_code fs_ec;
-        const auto gen_status = std::filesystem::symlink_status(gen_path, fs_ec);
-        if (fs_ec && fs_ec != std::errc::no_such_file_or_directory) {
-            throw std::runtime_error("whisper: cannot stat " + gen_path);
-        }
-        const bool has_gen = std::filesystem::exists(gen_status);
-        if (has_gen) {
-            fs_ec.clear();
-            if (!std::filesystem::is_regular_file(gen_path, fs_ec) || fs_ec) {
-                throw std::runtime_error("whisper: generation_config.json is not a regular file");
-            }
-            gen = detail::read_json(gen_path);
-            if (gen.kind != weights::json_detail::JsonValue::Kind::Object) {
-                throw std::invalid_argument("whisper: generation_config.json must be a JSON object");
-            }
-        }
+        const bool has_gen = read_optional(dir, "generation_config.json", gen);
 
         const auto size = [&](const char* key) {
             const uint64_t v = cfg.at(key).as_u64();
@@ -498,23 +642,31 @@ struct WhisperConfig {
             }
             if (v->b) throw std::invalid_argument("whisper: scale_embedding is not supported");
         }
+        std::optional<bool> declared; // generation_config.json wins over config.json
         const weights::json_detail::JsonValue* const bool_objs[] = {&gen, &cfg};
         for (const auto* obj : bool_objs) {
             if (const auto* v = detail::find(*obj, "is_multilingual"); v) {
                 if (v->kind != weights::json_detail::JsonValue::Kind::Bool) {
                     throw std::invalid_argument("whisper: is_multilingual must be a boolean");
                 }
-                if (v->b) throw std::invalid_argument("whisper: only English-only checkpoints are supported");
+                if (!declared) declared = v->b;
             }
         }
+        const bool standard = c.vocab == kVocabV2 || c.vocab == kVocabV3;
+        c.multilingual = declared.value_or(standard || (has_gen && gen.obj.count("lang_to_id") != 0));
         const auto token = [&](const weights::json_detail::JsonValue& v) {
             const uint64_t id = v.as_u64();
             if (id >= c.vocab) throw std::invalid_argument("whisper: token id outside the vocabulary");
             return static_cast<int>(id);
         };
-        c.sot = token(cfg.at("decoder_start_token_id"));
-        c.eot = token(cfg.at("eos_token_id"));
-        if (const auto* v = detail::find(gen, "no_timestamps_token_id")) c.no_timestamps = token(*v);
+        const auto required = [&](const char* key) {
+            const auto* v = detail::find(cfg, key);
+            if (!v) v = detail::find(gen, key);
+            return token(v ? *v : cfg.at(key)); // at() reports the missing key
+        };
+        c.sot = required("decoder_start_token_id");
+        c.eot = required("eos_token_id");
+        c.load_special_tokens(dir, gen, standard, token);
         if (static_cast<size_t>(c.no_timestamps) >= c.vocab) throw std::invalid_argument("whisper: bad no-timestamps id");
         if (const auto* v = detail::find(gen, "max_initial_timestamp_index"); v) {
             const uint64_t idx = v->as_u64();
@@ -537,10 +689,152 @@ struct WhisperConfig {
         c.begin_suppress = list("begin_suppress_tokens");
         return c;
     }
+
+private:
+    static constexpr size_t kVocabV2 = 51865; // multilingual tiny ... large-v2: 99 languages
+    static constexpr size_t kVocabV3 = 51866; // large-v3 and large-v3-turbo: 100 languages
+
+    // Parses dir/name if it exists. Anything but a readable JSON object is an error, including a
+    // dangling symlink: a broken file must not look like an absent one.
+    static bool read_optional(const std::string& dir, const std::string& name, weights::json_detail::JsonValue& out) {
+        const std::string path = dir + "/" + name;
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(path, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) throw std::runtime_error("whisper: cannot stat " + path);
+        if (!std::filesystem::exists(status)) return false;
+        ec.clear();
+        if (!std::filesystem::is_regular_file(path, ec) || ec) {
+            throw std::runtime_error("whisper: " + name + " is not a regular file");
+        }
+        out = detail::read_json(path);
+        if (out.kind != weights::json_detail::JsonValue::Kind::Object) {
+            throw std::invalid_argument("whisper: " + name + " must be a JSON object");
+        }
+        return true;
+    }
+
+    // "<|fr|>" -> "fr" for two- and three-letter codes, otherwise "".
+    static std::string language_of(const std::string& t) {
+        if (t.size() < 6 || t.size() > 7 || !t.starts_with("<|") || !t.ends_with("|>")) return {};
+        std::string code = t.substr(2, t.size() - 4);
+        for (char ch : code) if (ch < 'a' || ch > 'z') return {};
+        return code;
+    }
+
+    // The same for codes Whisper defines, in either spelling. Without lang_to_id the name is the only
+    // evidence, and <|sot|>, <|eot|>, <|pad|> or <|unk|> are shaped like language tokens too.
+    static std::string known_language_of(const std::string& t) {
+        std::string code = language_of(t);
+        const auto has = [&](const auto& table) {
+            return std::any_of(table.begin(), table.end(), [&](const WhisperLanguage& l) { return l.code == code; });
+        };
+        if (!has(kWhisperLanguages) && !has(kWhisperLanguageAliases)) code.clear();
+        return code;
+    }
+
+    template <class TokenFn>
+    void load_special_tokens(const std::string& dir, const weights::json_detail::JsonValue& gen, bool standard,
+                             const TokenFn& token) {
+        using Json = weights::json_detail::JsonValue;
+        // Every <|...|> token by name, from added_tokens.json and then tokenizer.json. A file
+        // listing them must agree with the vocabulary size.
+        std::array<std::unordered_map<std::string, int>, 2> named;
+        const auto add_named = [&](size_t source, const std::string& name, const Json& id) {
+            if (name.starts_with("<|") && name.ends_with("|>")) named[source].emplace(name, token(id));
+        };
+        const auto lookup = [&](std::initializer_list<const char*> names, int fallback) {
+            for (const auto& source : named) {
+                for (const char* n : names) if (const auto it = source.find(n); it != source.end()) return it->second;
+            }
+            return fallback;
+        };
+        const Json* const gen_no_timestamps = detail::find(gen, "no_timestamps_token_id");
+        const Json* const gen_languages = detail::find(gen, "lang_to_id");
+        const Json* const gen_tasks = multilingual ? detail::find(gen, "task_to_id") : nullptr;
+        if (gen_tasks && gen_tasks->kind != Json::Kind::Object) throw std::invalid_argument("whisper: task_to_id must be an object");
+        const auto gen_task = [&](const char* task) { return gen_tasks ? detail::find(*gen_tasks, task) : nullptr; };
+
+        Json file;
+        if (read_optional(dir, "added_tokens.json", file)) {
+            for (const auto& [name, id] : file.obj) add_named(0, name, id);
+        }
+        const size_t language_count = vocab == kVocabV2 ? 99 : 100;
+        const auto languages_missing = [&] {
+            return static_cast<size_t>(std::count_if(named[0].begin(), named[0].end(), [](const auto& kv) {
+                       return !known_language_of(kv.first).empty();
+                   })) < language_count;
+        };
+        // tokenizer.json is megabytes of BPE merges; only open it if any token is still missing.
+        const bool incomplete =
+            lookup({"<|nospeech|>", "<|nocaptions|>"}, -1) < 0 ||
+            (multilingual && ((!gen_no_timestamps && lookup({"<|notimestamps|>"}, -1) < 0) ||
+                              (!gen_task("transcribe") && lookup({"<|transcribe|>"}, -1) < 0) ||
+                              (!gen_task("translate") && lookup({"<|translate|>"}, -1) < 0) ||
+                              (!gen_languages && languages_missing())));
+        if (incomplete && read_optional(dir, "tokenizer.json", file)) {
+            if (const auto* list = detail::find(file, "added_tokens")) {
+                if (list->kind != Json::Kind::Array) throw std::invalid_argument("whisper: tokenizer.json added_tokens must be an array");
+                for (const Json& t : list->arr) {
+                    if (t.kind != Json::Kind::Object) throw std::invalid_argument("whisper: tokenizer.json added token must be an object");
+                    add_named(1, t.at("content").as_string(), t.at("id"));
+                }
+            }
+        }
+        // The fixed layout ends ... <|translate|> <|transcribe|> <|startoflm|> <|startofprev|>
+        // <|nospeech|> <|notimestamps|> and then 1501 timestamps.
+        const int fixed = multilingual && standard ? static_cast<int>(vocab) - 1502 : -1;
+        if (gen_no_timestamps) no_timestamps = token(*gen_no_timestamps);
+        else if (multilingual) no_timestamps = lookup({"<|notimestamps|>"}, fixed);
+        no_speech = lookup({"<|nospeech|>", "<|nocaptions|>"}, fixed < 0 ? -1 : fixed - 1);
+        if (!multilingual) return;
+        if (no_timestamps < 0) throw std::invalid_argument("whisper: multilingual checkpoint without a no-timestamps token");
+
+        transcribe = lookup({"<|transcribe|>"}, fixed < 0 ? -1 : fixed - 4);
+        translate = lookup({"<|translate|>"}, fixed < 0 ? -1 : fixed - 5);
+        if (const Json* t = gen_task("transcribe")) transcribe = token(*t);
+        if (const Json* t = gen_task("translate")) translate = token(*t);
+        if (transcribe < 0) throw std::invalid_argument("whisper: multilingual checkpoint without a transcribe token");
+
+        if (gen_languages) {
+            if (gen_languages->kind != Json::Kind::Object) throw std::invalid_argument("whisper: lang_to_id must be an object");
+            for (const auto& [name, id] : gen_languages->obj) {
+                const std::string code = language_of(name);
+                if (code.empty()) throw std::invalid_argument("whisper: bad lang_to_id key");
+                languages[code] = token(id);
+            }
+        } else {
+            for (const auto& source : named) {
+                for (const auto& [name, id] : source) {
+                    if (const std::string code = known_language_of(name); !code.empty()) languages.emplace(code, id);
+                }
+            }
+            if (languages.empty() && standard) {
+                for (size_t i = 0; i < language_count; ++i) {
+                    languages[std::string(kWhisperLanguages[i].code)] = sot + 1 + static_cast<int>(i);
+                }
+            }
+        }
+        if (languages.empty()) throw std::invalid_argument("whisper: multilingual checkpoint without language tokens");
+
+        // All special tokens are distinct and lie between the text and the timestamps.
+        std::unordered_set<int> used;
+        const auto check = [&](int id, const char* what) {
+            if (id <= eot || id > no_timestamps || !used.insert(id).second) {
+                throw std::invalid_argument(std::string("whisper: conflicting or misplaced special token: ") + what);
+            }
+        };
+        check(sot, "start of transcript");
+        check(no_timestamps, "no-timestamps");
+        check(transcribe, "transcribe");
+        if (translate >= 0) check(translate, "translate");
+        if (no_speech >= 0) check(no_speech, "no-speech");
+        for (const auto& [code, id] : languages) check(id, code.c_str());
+    }
 };
 
 // Encoder and decoder networks. All-or-nothing: the constructor binds every tensor of
-// model.safetensors (F32, finite, exact shape, nothing left over) or throws.
+// model.safetensors (F32 or F16, finite, exact shape, nothing left over) or throws. F16 weights
+// are widened to F32 exactly.
 class WhisperModel {
 public:
     using Mat = detail::Mat;
@@ -735,8 +1029,16 @@ private:
         explicit Loader(const std::string& path) : file(path) {}
         std::vector<float> get(const std::string& name, const std::vector<size_t>& shape) {
             const weights::TensorView v = file.tensor(name, std::vector<int64_t>(shape.begin(), shape.end()));
-            if (v.dtype() != weights::DType::F32) throw std::invalid_argument("whisper: expected F32 tensor: " + name);
-            std::vector<float> out = v.read_f32();
+            std::vector<float> out;
+            if (v.dtype() == weights::DType::F16) {
+                const std::vector<uint16_t> half = v.read_f16();
+                out.resize(half.size());
+                std::transform(half.begin(), half.end(), out.begin(), detail::half_to_float);
+            } else if (v.dtype() == weights::DType::F32) {
+                out = v.read_f32();
+            } else {
+                throw std::invalid_argument("whisper: expected F32 or F16 tensor: " + name);
+            }
             if (!std::all_of(out.begin(), out.end(), [](float f) { return std::isfinite(f); })) {
                 throw std::invalid_argument("whisper: non-finite value in tensor: " + name);
             }
@@ -860,6 +1162,21 @@ struct WhisperOptions {
 
 struct TranscribeOptions {
     bool return_timestamps = false; // split windows into the model's own timestamped segments
+    std::string language;            // "" or "auto" = detect; else a code ("fr") or English name ("french")
+    std::string task = "transcribe"; // or "translate" (to English; multilingual checkpoints only)
+
+    // Windows quieter than this RMS are skipped before the encoder runs; 0 = off. Any checkpoint.
+    float min_rms = 0.0f;
+
+    // Hallucination gates. They can drop text, so English-only checkpoints, whose output predates
+    // them, ignore them unless english_only_gates is set.
+    float no_speech_threshold = 0.60f; // drop a window at P(no speech) >= this ...
+    float logprob_threshold = -1.0f;   // ... if its mean token log-probability is also below this.
+                                       // no_speech_threshold outside (0, 1] turns the gate off
+    int max_repeat_ngram = 4;          // stop when 1 to 8 tokens repeat this often in a row and keep
+                                       // one copy; below 2 = off
+    float max_compression_ratio = 2.4f; // drop the window if such a loop dominates it; <= 0 = off
+    bool english_only_gates = false;
 };
 
 struct Segment {
@@ -878,19 +1195,35 @@ struct Transcript {
     std::vector<int> tokens; // generated ids of all windows, without prompt and end token
     double audio_s = 0.0;
     SttTimings timings;
+    std::string language;        // code; "" if detection was requested but every window was skipped
+    float language_prob = 0.0f;  // 1 if forced or English-only
+    float no_speech_prob = 0.0f; // lowest over the decoded windows; 0 if unknown
+    float avg_logprob = 0.0f;    // mean over the text tokens of all kept windows; 0 without any
+    bool suppressed = false;     // no text: all audio was silent, gated, or without words
 };
+using TranscribeResult = Transcript;
 
 class WhisperSTT {
 public:
     static constexpr uint32_t kSampleRate = 16000;
     static constexpr size_t kWindowSamples = 480000; // 30 s
+    static constexpr size_t kTimestamps = 1501;      // <|0.00|> ... <|30.00|>
 
     explicit WhisperSTT(const std::string& model_dir, WhisperOptions opt = {})
         : pool_(opt.threads ? std::clamp<size_t>(opt.threads, 1, 256) : tts::detail::default_threads()),
-          model_(model_dir, pool_), tokenizer_(WhisperTokenizer::from_file(model_dir + "/vocab.json")),
-          mel_(model_.config().n_mels) {
+          model_(model_dir, pool_),
+          tokenizer_(WhisperTokenizer::from_file(
+              model_dir + "/vocab.json", model_.config().multilingual ? model_.config().eot : WhisperTokenizer::kEot,
+              model_.config().multilingual)),
+          mel_(model_.config().n_mels), name_(base_name(model_dir)) {
         const auto& c = model_.config();
-        if (c.sot != 50257 || c.mel_frames() * LogMel::kHop != kWindowSamples || c.eot != WhisperTokenizer::kEot ||
+        if (c.multilingual) {
+            // The order eot < special tokens <= no-timestamps was checked with the configuration.
+            if (c.mel_frames() * LogMel::kHop != kWindowSamples || c.target_positions < 5 ||
+                c.vocab != static_cast<size_t>(c.no_timestamps) + 1 + kTimestamps) {
+                throw std::invalid_argument("whisper: not a multilingual 30 s Whisper checkpoint");
+            }
+        } else if (c.sot != 50257 || c.mel_frames() * LogMel::kHop != kWindowSamples || c.eot != WhisperTokenizer::kEot ||
             c.no_timestamps + 1 != WhisperTokenizer::kTimestampBegin ||
             c.vocab != static_cast<size_t>(WhisperTokenizer::kTimestampEnd) + 1 || c.target_positions < 3) {
             throw std::invalid_argument("whisper: not an English-only 30 s Whisper checkpoint");
@@ -906,6 +1239,9 @@ public:
     // and safe to call from inside run_locked() without re-acquiring mu_.
     size_t tensors() const noexcept { return model_.tensors(); }
     size_t parameters() const noexcept { return model_.parameters(); }
+    // Last component of the model directory. Always valid UTF-8: other bytes become U+FFFD.
+    const std::string& name() const noexcept { return name_; }
+    bool multilingual() const noexcept { return model_.config().multilingual; }
 
     // Runs fn(model) with the shared thread pool under this instance's mutex, serialized
     // against transcribe() and every other run_locked() call. fn must not escape model.
@@ -949,23 +1285,90 @@ public:
         if (static_cast<double>(peak) + std::log(mass) > static_cast<double>(text)) mask(0, ts);
     }
 
+    // Smallest period of at most 8 tokens that `ids` ends with `repeats` times in a row; 0 if none.
+    static size_t loop_period(const std::vector<int>& ids, size_t repeats) {
+        if (repeats < 2) return 0;
+        for (size_t p = 1; p <= 8 && ids.size() / p >= repeats; ++p) {
+            if (std::equal(ids.end() - static_cast<std::ptrdiff_t>(p * (repeats - 1)), ids.end(),
+                           ids.end() - static_cast<std::ptrdiff_t>(p * repeats))) return p;
+        }
+        return 0;
+    }
+
+    // Input bytes per output byte of a small greedy LZ coder (1 byte per literal, 3 per match of
+    // at least 4 bytes). Without entropy coding it stays below zlib on ordinary text, so a high
+    // value means repetition. 0 for empty input.
+    static double compression_ratio(std::string_view s) {
+        std::unordered_map<uint32_t, size_t> last; // 4-byte key -> most recent position
+        size_t cost = 0;
+        const auto key = [&](size_t i) {
+            uint32_t k = 0;
+            for (size_t j = 0; j < 4; ++j) k = (k << 8) | static_cast<uint8_t>(s[i + j]);
+            return k;
+        };
+        for (size_t i = 0; i < s.size();) {
+            size_t len = 0;
+            if (i + 4 <= s.size()) {
+                if (const auto it = last.find(key(i)); it != last.end()) {
+                    while (i + len < s.size() && s[it->second + len] == s[i + len]) ++len;
+                }
+            }
+            const size_t used = std::max<size_t>(len, 1);
+            for (size_t j = i; j < i + used && j + 4 <= s.size(); ++j) last[key(j)] = j;
+            cost += len ? 3 : 1;
+            i += used;
+        }
+        return cost ? static_cast<double>(s.size()) / static_cast<double>(cost) : 0.0;
+    }
+
+    static double rms(const float* pcm, size_t n) {
+        double e = 0.0;
+        for (size_t i = 0; i < n; ++i) e += static_cast<double>(pcm[i]) * static_cast<double>(pcm[i]);
+        return n ? std::sqrt(e / static_cast<double>(n)) : 0.0;
+    }
+
     // Transcribes 16 kHz mono PCM of positive length. Calls from several threads are serialized.
+    // A detected language is kept for the rest of the recording once a window has produced text.
     Transcript transcribe(const std::vector<float>& pcm, const TranscribeOptions& opt = {}) {
         if (pcm.empty()) throw std::invalid_argument("whisper: empty audio input");
         for (float v : pcm) if (!std::isfinite(v)) throw std::invalid_argument("whisper: non-finite input sample");
+        const WhisperConfig& c = model_.config();
+        const std::string forced = c.resolve_language(opt.language);
+        const bool to_english = c.resolve_task(opt.task);
         const std::lock_guard<std::mutex> lock(mu_);
+        tts::detail::ScopedMatCache mat_cache_guard(mat_cache_);
         const auto t0 = std::chrono::steady_clock::now();
         Transcript r;
         r.audio_s = seconds(pcm.size());
+        r.language = forced;
+        r.language_prob = forced.empty() ? 0.0f : 1.0f;
+        std::string language = forced; // "" = detect in the next window
+        double logprob = 0.0, no_speech = std::numeric_limits<double>::infinity();
+        size_t scored = 0;
         for (const auto& [begin, end] : split_windows(pcm)) {
             const auto first = pcm.begin() + static_cast<std::ptrdiff_t>(begin);
             const auto last = pcm.begin() + static_cast<std::ptrdiff_t>(end);
             if (std::all_of(first, last, [](float v) { return v == 0.0f; })) continue; // digital silence
-            const std::vector<int> ids = decode_window(pcm.data() + begin, end - begin, opt, r.timings);
-            append_segments(r, ids, begin, end);
-            r.tokens.insert(r.tokens.end(), ids.begin(), ids.end());
+            if (opt.min_rms > 0.0f && rms(pcm.data() + begin, end - begin) < static_cast<double>(opt.min_rms)) continue;
+            const Window w = decode_window(pcm.data() + begin, end - begin, opt, language, to_english, r.timings);
+            const size_t segments = r.segments.size();
+            append_segments(r, w.ids, begin, end);
+            r.tokens.insert(r.tokens.end(), w.ids.begin(), w.ids.end());
+            const bool has_text = r.segments.size() > segments;
+            if (language.empty()) {
+                r.language = w.language;
+                r.language_prob = w.language_prob;
+                if (has_text) language = w.language;
+            }
+            if (w.no_speech_prob >= 0.0) no_speech = std::min(no_speech, w.no_speech_prob);
+            for (double lp : w.logprobs) logprob += lp;
+            scored += w.logprobs.size();
         }
-        for (const Segment& s : r.segments) r.text += (r.text.empty() ? "" : " ") + s.text;
+        const char* gap = to_english || spaced(r.language) ? " " : "";
+        for (const Segment& s : r.segments) r.text += (r.text.empty() ? "" : gap) + s.text;
+        if (std::isfinite(no_speech)) r.no_speech_prob = static_cast<float>(no_speech);
+        if (scored) r.avg_logprob = static_cast<float>(logprob / static_cast<double>(scored));
+        r.suppressed = r.text.empty();
         r.timings.total_ms = detail::ms_since(t0);
         return r;
     }
@@ -1000,8 +1403,28 @@ public:
 private:
     static double seconds(size_t samples) { return static_cast<double>(samples) / kSampleRate; }
 
-    // Greedy decoding of one window.
-    std::vector<int> decode_window(const float* pcm, size_t n, const TranscribeOptions& opt, SttTimings& tm) {
+    static std::string base_name(const std::string& dir) {
+        const std::filesystem::path p = std::filesystem::path(dir).lexically_normal();
+        return WhisperTokenizer::sanitize_utf8((p.has_filename() ? p : p.parent_path()).filename().string());
+    }
+
+    // Scripts written without spaces between words: their segments are joined directly.
+    static bool spaced(const std::string& code) {
+        for (const char* c : {"zh", "yue", "ja", "th", "lo", "my", "km", "bo"}) if (code == c) return false;
+        return true;
+    }
+
+    struct Window {
+        std::vector<int> ids;         // kept tokens; empty if the window was suppressed
+        std::vector<double> logprobs; // one per text token in ids
+        std::string language;
+        float language_prob = 1.0f;
+        double no_speech_prob = -1.0; // -1 = unknown
+    };
+
+    // Greedy decoding of one window. An empty `language` is detected from the first decoder step.
+    Window decode_window(const float* pcm, size_t n, const TranscribeOptions& opt, const std::string& language,
+                         bool to_english, SttTimings& tm) {
         const WhisperConfig& c = model_.config();
         auto t = std::chrono::steady_clock::now();
         const auto lap = [&](double& acc) {
@@ -1013,17 +1436,30 @@ private:
         const detail::Mat enc = model_.encode(mel);
         lap(tm.encoder_ms);
 
-        std::vector<int> prompt = {c.sot};
-        if (!opt.return_timestamps) prompt.push_back(c.no_timestamps);
+        Window w;
+        std::vector<float> scratch;
+        WhisperModel::DecoderState st = model_.start(enc);
+        // The scores after <|startoftranscript|> give the no-speech probability and the language.
+        std::vector<float> logits(c.vocab);
+        model_.step(st, c.sot, logits.data(), logits.size());
+        if (c.no_speech >= 0) w.no_speech_prob = detail::softmax_prob(logits, static_cast<size_t>(c.no_speech), scratch);
+        w.language = language;
+        if (language.empty()) std::tie(w.language, w.language_prob) = c.detect_language(logits);
+
+        const std::vector<int> prompt = c.prompt(w.language, to_english, opt.return_timestamps);
         // Timestamp ids are always masked in plain-text mode, so their scores are never computed.
         const size_t ts = static_cast<size_t>(c.no_timestamps) + 1;
-        std::vector<float> logits(opt.return_timestamps ? c.vocab : ts);
-        WhisperModel::DecoderState st = model_.start(enc);
-        for (size_t i = 0; i < prompt.size(); ++i) {
+        if (!opt.return_timestamps) logits.resize(ts);
+        for (size_t i = 1; i < prompt.size(); ++i) {
             model_.step(st, prompt[i], i + 1 == prompt.size() ? logits.data() : nullptr, logits.size());
         }
+        const bool gates = c.multilingual || opt.english_only_gates;
+        const size_t repeats = gates && opt.max_repeat_ngram >= 2 ? static_cast<size_t>(opt.max_repeat_ngram) : 0;
         const size_t max_new = c.target_positions - prompt.size();
-        std::vector<int> out;
+        std::vector<int>& out = w.ids;
+        std::vector<int> text;      // out without timestamps and other special tokens
+        std::vector<size_t> origin; // index in out of each text token
+        size_t loop = 0;
         for (;;) {
             const auto mask = [&](const std::vector<int>& ids) {
                 for (int id : ids) if (static_cast<size_t>(id) < logits.size()) logits[static_cast<size_t>(id)] = detail::kNegInf;
@@ -1037,12 +1473,49 @@ private:
             if (!std::isfinite(*best)) throw std::runtime_error("whisper: decoder produced no finite score");
             const int id = static_cast<int>(best - logits.begin());
             if (id == c.eot) break;
+            if (id < c.eot) {
+                const double p = detail::softmax_prob(logits, static_cast<size_t>(id), scratch);
+                if (!(p > 0.0)) throw std::runtime_error("whisper: decoder produced no finite score");
+                text.push_back(id);
+                origin.push_back(out.size());
+                w.logprobs.push_back(std::log(p));
+            }
             out.push_back(id);
+            if (id < c.eot && (loop = loop_period(text, repeats)) != 0) break;
             if (out.size() == max_new) break;
             model_.step(st, id, logits.data(), logits.size());
         }
+        if (gates) suppress_hallucination(w, text, origin, loop, repeats, out.size() == max_new, opt);
         lap(tm.decoder_ms);
-        return out;
+        return w;
+    }
+
+    // Shortens a loop to one copy of its pattern. Empties the window if the loop was nearly all of
+    // it, or if the model saw no speech and was unsure of the words.
+    void suppress_hallucination(Window& w, const std::vector<int>& text, const std::vector<size_t>& origin, size_t loop,
+                                size_t repeats, bool ran_out, const TranscribeOptions& opt) const {
+        bool drop = false;
+        // Long repeated sentences can be real speech, so repetition alone only counts together
+        // with a detected loop or a decoder that never reached the end token.
+        if ((loop || ran_out) && opt.max_compression_ratio > 0.0f) {
+            drop = compression_ratio(tokenizer_.decode(text)) > static_cast<double>(opt.max_compression_ratio);
+        }
+        if (loop) {
+            const size_t keep = text.size() - loop * (repeats - 1);
+            w.ids.resize(origin[keep]);
+            w.logprobs.resize(keep);
+        }
+        const float limit = opt.no_speech_threshold;
+        if (limit > 0.0f && limit <= 1.0f && w.no_speech_prob >= static_cast<double>(limit)) {
+            double sum = 0.0;
+            for (double lp : w.logprobs) sum += lp;
+            drop = drop || w.logprobs.empty() ||
+                   sum / static_cast<double>(w.logprobs.size()) < static_cast<double>(opt.logprob_threshold);
+        }
+        if (drop) {
+            w.ids.clear();
+            w.logprobs.clear();
+        }
     }
 
     // Splits a window's tokens at timestamp pairs; without timestamps the window is one segment.
@@ -1056,11 +1529,11 @@ private:
             if (!s.empty()) r.segments.push_back({r.segments.size(), start, std::max(start, stop), std::move(s)});
         };
         for (int id : ids) {
-            if (!WhisperTokenizer::is_timestamp(id)) {
+            if (id <= model_.config().no_timestamps) {
                 text.push_back(id);
                 continue;
             }
-            const double at = std::min(t1, t0 + WhisperTokenizer::timestamp_ms(id) / 1000.0);
+            const double at = std::min(t1, t0 + (id - model_.config().no_timestamps - 1) * 20 / 1000.0);
             close(at);
             start = at;
         }
@@ -1071,6 +1544,8 @@ private:
     WhisperModel model_;
     WhisperTokenizer tokenizer_;
     LogMel mel_;
+    std::string name_;
+    mutable tts::detail::MatCache mat_cache_;
     mutable std::mutex mu_;
 };
 
@@ -1085,6 +1560,10 @@ struct StreamingConfig {
     size_t overhang_frames = 15; // consecutive frames below offset_prob that close it (480 ms)
     size_t max_utterance_samples = 28 * 16000; // forced rollover
     size_t partial_interval_frames = 20;       // re-decode an open utterance every 640 ms; 0 = finals only
+    // If > 0 and < overhang_frames: decode once per pause, after this many quiet frames. The final
+    // always covers the complete utterance; it skips its own decode only for the built-in recognizer
+    // and only if every later sample was exactly +0.
+    size_t speculative_silence_frames = 0;
     bool emit_empty_final = false;             // acknowledge speech with no recognized words
 };
 
@@ -1124,6 +1603,7 @@ struct SttEvent {
     std::string text;
     uint64_t rev = 0; // strictly increasing until reset()
     uint64_t t0_ms = 0, t1_ms = 0; // stream time covered by the decoded audio
+    std::string language;          // code of the decode behind `text`; "" with a custom recognizer
 };
 
 // Thrown by StreamingVadStt::push() when unread input cannot be queued: over kMaxBacklog, or out of
@@ -1148,15 +1628,11 @@ public:
     using TranscribeFn = std::function<std::string(const std::vector<float>&)>;
     using ScoreFn = std::function<float(const float*, size_t)>;
 
-    StreamingVadStt(WhisperSTT& stt, const vad::SileroV5Runner& vad_template, StreamingConfig cfg = {})
-        : StreamingVadStt([&stt](const std::vector<float>& pcm) { return stt.transcribe(pcm).text; }, ScoreFn{}, cfg) {
-        // Custom recognizers may depend on length or invocation count. Only
-        // the built-in, single-window Whisper path has the padding guarantee.
-        if (cfg_.partial_interval_frames != 0) whisper_hypothesis_.emplace();
-        vad_ = vad_template;
-        if (!vad_.ready()) throw std::invalid_argument("StreamingVadStt: VAD weights are not loaded");
-        vad_.reset_state();
-    }
+    // opt.min_rms is not used: the VAD decides what is speech, and a level measured over a growing
+    // tail of silence would change the text of an utterance whose audio has not changed.
+    StreamingVadStt(WhisperSTT& stt, const vad::SileroV5Runner& vad_template, StreamingConfig cfg = {},
+                    TranscribeOptions opt = {})
+        : StreamingVadStt(stt, vad_template, cfg, std::move(opt), std::make_shared<std::string>()) {}
 
     // Custom recognizer and speech scorer (one probability per 512-sample frame).
     StreamingVadStt(TranscribeFn transcribe, ScoreFn score, StreamingConfig cfg = {})
@@ -1276,6 +1752,29 @@ public:
     void set_on_vad_transition(VadTransitionFn cb) { on_vad_transition_ = std::move(cb); }
 
 private:
+    StreamingVadStt(WhisperSTT& stt, const vad::SileroV5Runner& vad_template, StreamingConfig cfg,
+                    TranscribeOptions opt, std::shared_ptr<std::string> language)
+        : StreamingVadStt(whisper_recognizer(stt, std::move(opt), language), ScoreFn{}, cfg) {
+        language_ = std::move(language);
+        // Custom recognizers may depend on length or invocation count. Only
+        // the built-in, single-window Whisper path has the padding guarantee.
+        if (cfg_.partial_interval_frames != 0 || cfg_.speculative_silence_frames != 0) whisper_hypothesis_.emplace();
+        vad_ = vad_template;
+        if (!vad_.ready()) throw std::invalid_argument("StreamingVadStt: VAD weights are not loaded");
+        vad_.reset_state();
+    }
+
+    static TranscribeFn whisper_recognizer(WhisperSTT& stt, TranscribeOptions opt, std::shared_ptr<std::string> language) {
+        (void)stt.config().resolve_language(opt.language); // reject bad options before any audio arrives
+        (void)stt.config().resolve_task(opt.task);
+        opt.min_rms = 0.0f;
+        return [&stt, opt = std::move(opt), language = std::move(language)](const std::vector<float>& pcm) {
+            Transcript r = stt.transcribe(pcm, opt);
+            *language = std::move(r.language);
+            return std::move(r.text);
+        };
+    }
+
     void notify_vad(bool in_speech, float prob) {
         if (on_vad_transition_) {
             on_vad_transition_(in_speech, samples_seen_ * 1000 / WhisperSTT::kSampleRate, prob);
@@ -1344,6 +1843,7 @@ private:
             ++frames_since_decode_;
             const bool quiet = p < cfg_.offset_prob;
             quiet_run_ = quiet ? quiet_run_ + 1 : 0;
+            if (!quiet) speculative_ready_ = false;
             has_speech_ = has_speech_ || !quiet;
             if (quiet_run_ >= cfg_.overhang_frames) {
                 // Arm EndGuard BEFORE notify_vad so a throwing transition callback cannot
@@ -1365,8 +1865,17 @@ private:
                 return;
             }
         }
-        if (allow_partials && cfg_.partial_interval_frames != 0 && has_speech_ && frames_since_decode_ >= cfg_.partial_interval_frames) {
-            decode_partial(events);
+        if (allow_partials && has_speech_) {
+            const bool periodic =
+                cfg_.partial_interval_frames != 0 && frames_since_decode_ >= cfg_.partial_interval_frames;
+            const bool speculative = cfg_.speculative_silence_frames != 0 &&
+                                     quiet_run_ == cfg_.speculative_silence_frames && !speculative_ready_;
+            if (periodic || speculative) {
+                decode_partial(events);
+                if (cfg_.speculative_silence_frames != 0 && quiet_run_ >= cfg_.speculative_silence_frames) {
+                    speculative_ready_ = true;
+                }
+            }
         }
     }
 
@@ -1393,6 +1902,8 @@ private:
 
     void finalize(std::vector<SttEvent>& events) {
         if (!has_speech_) return; // nothing but trailing silence after a rollover
+        // Never reuse a speculative decode here: quiet samples after it can still carry speech.
+        // recognize() alone decides whether the input is unchanged.
         const std::string text = recognize();
         if (!text.empty() || emitted_ || cfg_.emit_empty_final) emit(events, "final", text);
     }
@@ -1400,7 +1911,7 @@ private:
     void emit(std::vector<SttEvent>& events, const char* type, const std::string& text) {
         const uint64_t t1 = samples_seen_ * 1000 / WhisperSTT::kSampleRate;
         const uint64_t t0 = (samples_seen_ - audio_.size()) * 1000 / WhisperSTT::kSampleRate;
-        events.push_back({type, text, ++rev_, t0, t1});
+        events.push_back({type, text, ++rev_, t0, t1, language_ ? *language_ : std::string()});
         emitted_ = true;
     }
 
@@ -1410,7 +1921,7 @@ private:
         last_words_.clear();
         stable_.clear();
         frames_since_decode_ = 0;
-        has_speech_ = emitted_ = false;
+        has_speech_ = emitted_ = speculative_ready_ = false;
     }
 
     void end_utterance() {
@@ -1430,6 +1941,7 @@ private:
 
     StreamingConfig cfg_;
     TranscribeFn transcribe_;
+    std::shared_ptr<std::string> language_; // of the latest built-in decode, written by transcribe_
     std::optional<detail::WhisperHypothesis> whisper_hypothesis_;
     ScoreFn score_;
     vad::SileroV5Runner vad_;
@@ -1440,6 +1952,7 @@ private:
     std::vector<float> audio_;             // current utterance; always ends at samples_seen_
     uint64_t samples_seen_ = 0, rev_ = 0;
     bool in_speech_ = false, has_speech_ = false, emitted_ = false;
+    bool speculative_ready_ = false;       // the current pause already had its speculative decode
     size_t onset_run_ = 0, quiet_run_ = 0, frames_since_decode_ = 0;
     std::vector<std::string> last_words_, stable_;
     VadTransitionFn on_vad_transition_;

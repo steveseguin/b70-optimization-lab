@@ -592,7 +592,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "muse_glimmer",
@@ -999,7 +1000,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Raw-completion prompt loops 'Paris. The capital of France is Paris...'; lossless defaults to dflash2=3 (78.39 tok/s, accept 95.8%) whereas opt-in balanced uses dflash2=15 (368.05 tok/s, accept 79.5%, 12.60 tok/step). Do NOT compare as matched drafter-depth throughput!",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "deepseek41",
@@ -1037,8 +1039,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -1087,7 +1089,8 @@
         }
       },
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "inkling2",
@@ -1125,8 +1128,8 @@
       "h2d_staging_status": "included_but_unattributed",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": {
@@ -1240,7 +1243,8 @@
       },
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "gemma4",
@@ -1479,7 +1483,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Raw-completion prompt emitted EOS token 106 after 4 tokens ('the possible.'); loaded 26 GiB from spinning /media/steve/3TB GREEN HDD.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "qwen35",
@@ -1670,7 +1675,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "lfm3",
@@ -1917,7 +1923,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "dense",
@@ -1955,8 +1962,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -1964,7 +1971,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "mla_moe",
@@ -2002,8 +2010,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -2011,7 +2019,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "ltx25",
@@ -2068,11 +2077,12 @@
         }
       },
       "prof_instrumented": true,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "minimax_h3",
@@ -2113,11 +2123,12 @@
         "vae_bf16": false
       },
       "prof_instrumented": true,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "nemochonk",
@@ -2140,11 +2151,13 @@
       "t_total_dev_ms_step": null,
       "collective_waits_ms_step": 0.0,
       "unattributed_gap_ms_step": null,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_ms_step": null,
       "S_g2_passed": null,
       "prof_instrumented": true,
       "tokens_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_host_ram_waived",
+      "native_fallback_share": null
     }
   ],
   "optin_ledger": [
@@ -2689,7 +2702,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "muse_glimmer",
@@ -3088,7 +3102,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Raw-completion prompt loops 'Paris. The capital of France is Paris...'; lossless defaults to dflash2=3 (78.39 tok/s, accept 95.8%) whereas opt-in balanced uses dflash2=15 (368.05 tok/s, accept 79.5%, 12.60 tok/step). Do NOT compare as matched drafter-depth throughput!",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "deepseek41",
@@ -3126,8 +3141,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -3183,7 +3198,8 @@
         }
       },
       "note": "prof1 exited cleanly via MemAvailable < 1024 MiB safety guard; prof0 succeeded (105.52 tok/s) with full native EP/DSpark/DDTree/Engram breakdown.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "inkling2",
@@ -3221,8 +3237,8 @@
       "h2d_staging_status": "included_but_unattributed",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": {
@@ -3336,7 +3352,8 @@
       },
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "gemma4",
@@ -3575,7 +3592,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Raw-completion prompt emitted EOS token 106 after 4 tokens ('the possible.'); loaded 26 GiB from spinning /media/steve/3TB GREEN HDD.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "qwen35",
@@ -3766,7 +3784,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "lfm3",
@@ -4013,7 +4032,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": null,
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "not_applicable_pre_migration"
     },
     {
       "family": "dense",
@@ -4051,8 +4071,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -4060,7 +4080,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "mla_moe",
@@ -4098,8 +4119,8 @@
       "h2d_staging_status": "unavailable",
       "unattributed_gap_ms_step": null,
       "buckets_inclusive_non_additive": false,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
       "decode_prof": null,
@@ -4107,7 +4128,8 @@
       "extra_prof": null,
       "native_dsv41_breakdown": null,
       "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_uninstrumented"
     },
     {
       "family": "ltx25",
@@ -4164,11 +4186,12 @@
         }
       },
       "prof_instrumented": true,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "minimax_h3",
@@ -4209,11 +4232,12 @@
         "vae_bf16": true
       },
       "prof_instrumented": true,
-      "native_fallback_ms_step": 0.0,
-      "native_fallback_share": 0.0,
+      "native_fallback_ms_step": null,
+      "native_fallback_share": null,
       "S_g2_passed": null,
       "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
-      "ok": true
+      "ok": true,
+      "native_fallback_status": "unavailable_missing_device_denominator"
     },
     {
       "family": "nemochonk",
@@ -4233,7 +4257,9 @@
       "unattributed_gap_ms_step": null,
       "native_fallback_ms_step": null,
       "S_g2_passed": null,
-      "ok": false
+      "ok": false,
+      "native_fallback_status": "unavailable_host_ram_waived",
+      "native_fallback_share": null
     }
   ],
   "neo40734_launch_probe": {
@@ -6032,5 +6058,18 @@
       "vram_ro_streaming_gbps": null,
       "vram_wo_streaming_gbps": null
     }
+  },
+  "matched_comparison_provenance": {
+    "issue": 741,
+    "matched_comparison_status": "unqualified_for_matched_comparison",
+    "reason": "unqualified for matched comparison: historical W71 pinned local paths, prompt text, seed and limits, but lacks checkpoint/shard/draft/PLE/video content SHA-256 & revision manifests, serialized LLM/video input token-vector fingerprints, and a tracked runner copy.",
+    "checkpoint_manifest_status": "unavailable_local_weights_not_hashed_at_w71",
+    "input_token_fingerprint_status": "unavailable_prompt_text_and_placeholder_only",
+    "runner_identity": {
+      "recorded_path": "/tmp/ikc0c/bench_phase0c_baselines.py",
+      "tracked_in_repo": false,
+      "status": "unavailable_untracked_tmp_runner"
+    },
+    "nemochonk_distinction": "Retains separate pinned host/binary/receipt distinction on steve-b70s NC7 (host_ram_unavailable_on_6card_lab); not merged into local 6-card B70 comparisons."
   }
 }

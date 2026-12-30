@@ -735,10 +735,7 @@ void bf16_prefill_pieces(int rows, bool same_input, Launch launch) {
 template<class T>
 T* alloc_pinned_readback(DeviceContext& d, size_t count) {
     if (!env_flag("B70_MUSE_PINNED_READBACK", true)) return nullptr;
-    T* p = sycl::malloc_host<T>(count, d.q);
-    if (!p) throw std::runtime_error("Muse: pinned readback allocation failed");
-    d.allocs.push_back(p);
-    return p;
+    return d.alloc_host_pinned<T>(count);
 }
 
 namespace df2 {
@@ -1695,10 +1692,10 @@ class Assistant : private History {
     }
 
     template<class Finish>
-    void propose_part(int r, int pos, int32_t anchor, int n, const Df2GumbelParams& gumbel, const Finish& finish) {
+    void propose_part(int r, int pos, int32_t anchor, int n, int forward_rows, const Df2GumbelParams& gumbel, const Finish& finish) {
         DrafterScope scope;
         Part& p = parts_[size_t(r)];
-        const int rows = n + 1;
+        const int rows = forward_rows;
         mark(r, "df2_embed");
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int step = std::min(8, rows - r0);
@@ -1873,8 +1870,9 @@ class Assistant : private History {
 
     // Both selectors consume the same global candidate list on rank zero.
     template<class Finish>
-    void propose_with(int pos, int32_t anchor, int n, const Df2GumbelParams& gumbel_in, const Finish& finish) {
-        if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
+    void propose_with(int pos, int32_t anchor, int n, int forward_rows, const Df2GumbelParams& gumbel_in, const Finish& finish) {
+        const int eff_rows = resolve_dflash_forward_rows(n, forward_rows);
+        if (eff_rows == 0 || anchor < 0 || anchor >= vocab)
             throw std::invalid_argument("Muse DFlash-2: invalid draft request");
         align(pos);
         // Draft slot s uses abs_pos = base_pos + s with base_pos = pos_ (position of anchor tokens[0] = cur).
@@ -1892,7 +1890,7 @@ class Assistant : private History {
         const double start = prof_acc_ ? wall_ms() : 0.0;
         try {
             if (tp_ == 1) {
-                propose_part(0, pos, anchor, n, eff_gumbel, finish);
+                propose_part(0, pos, anchor, n, eff_rows, eff_gumbel, finish);
                 const double submitted = prof_acc_ ? wall_ms() : 0.0;
                 queue_.wait_and_throw();
                 if (prof_acc_) {
@@ -1902,7 +1900,7 @@ class Assistant : private History {
                 }
             } else {
                 // run() drains each queue with wait_and_throw(), including rank zero.
-                gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, eff_gumbel, finish); });
+                gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, eff_rows, eff_gumbel, finish); });
                 if (prof_acc_) prof_acc_->add_host("df2_host_submit+wait", wall_ms() - start);
             }
         } catch (...) {
@@ -2154,8 +2152,9 @@ public:
         appended(n);
     }
 
-    void propose(int pos, int32_t anchor, int n, int32_t* out, const Df2GumbelParams& gumbel = {}) {
-        propose_with(pos, anchor, n, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
+    void propose(int pos, int32_t anchor, int n, int32_t* out, const Df2GumbelParams& gumbel = {},
+                 int forward_rows = 0) {
+        propose_with(pos, anchor, n, forward_rows, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
 #ifdef B70_XE_LPG
             (void)eff_gumbel;
 #endif
@@ -2184,11 +2183,11 @@ public:
     void propose_tree(int pos, int32_t anchor, int n_draft, int tree_nodes, float tree_temp, float tree_cut,
                       DdTreePlan& out_plan, const int32_t* graft_toks = nullptr, int graft_len = 0,
                       float wide_adapt_ratio = 0.f, bool* out_clipped = nullptr,
-                      const Df2GumbelParams& gumbel = {}) {
+                      const Df2GumbelParams& gumbel = {}, int forward_rows = 0) {
         if (out_clipped) *out_clipped = false;
         Df2GumbelParams eff_used{};
         try {
-            propose_with(pos, anchor, n_draft, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
+            propose_with(pos, anchor, n_draft, forward_rows, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
                 eff_used = eff_gumbel;
                 const size_t slots = n_draft * topk;
 #ifndef B70_XE_LPG

@@ -17,9 +17,231 @@
 #include <cstdio>
 
 #if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
-int main() {
-    std::printf("GPU_MUSE_2D SKIPPED (B70_XE_LPG or B70_SHARED_HOST_ONLY)\n");
-    return 0;
+// Host-only CPU policy & signed-zero regression for #685 (ASan+UBSan clean):
+// verifies wide-vs-narrow family routing (N=512 narrow vs N=528/4096 wide),
+// exact_pass_rows chunking, M8/Col16/Fast/Base hierarchy across fresh-process
+// B70_MUSE_Q8P_SIMTXMX_{AHEAD,FAST,M8} env combinations, and IEEE-754 signed-zero
+// underflow +0.0f normalization without SYCL/device execution.
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+namespace {
+int host_checks = 0, host_failures = 0;
+void host_check(bool ok, const std::string& what) {
+    ++host_checks;
+    if (!ok) {
+        ++host_failures;
+        std::printf("FAIL %s\n", what.c_str());
+    }
+}
+
+bool host_env_default_on(const char* name) {
+    const char* v = std::getenv(name);
+    return !v || std::strcmp(v, "0") != 0;
+}
+bool host_fast_env() {
+    static const bool on = host_env_default_on("B70_MUSE_Q8P_SIMTXMX_FAST");
+    return on;
+}
+bool host_ahead_env() {
+    static const bool on = host_env_default_on("B70_MUSE_Q8P_SIMTXMX_AHEAD");
+    return on;
+}
+bool host_m8_env() {
+    static const bool on = host_env_default_on("B70_MUSE_Q8P_SIMTXMX_M8");
+    return on;
+}
+
+// Mirrors try_exact() family routing under default B70_SIMD_WIDE_MAX=32.
+int host_family(int N, int M, int kpar_most = 32) {
+    const bool kpar = M <= kpar_most;
+    return (!kpar || N > 512) ? 0 : (N > 128 ? 1 : 2);
+}
+
+int host_exact_pass_rows(int remaining, int family, int force_cols, bool fast, bool ahead) {
+    if (family == 0 && !force_cols && fast && ahead && remaining >= 9) return std::min(16, remaining);
+    return remaining >= 16 ? 16 : std::min(8, remaining);
+}
+
+enum class WideKernel { M8, Col16, Fast, Base };
+WideKernel host_wide_kernel(int rows, int force_cols, bool fast, bool ahead, bool m8) {
+    if (rows >= 6 && rows <= 8 && !force_cols && fast && ahead && m8) return WideKernel::M8;
+    if (rows > 8 && rows <= 16 && !force_cols && fast && ahead) return WideKernel::Col16;
+    if (fast && !force_cols) return WideKernel::Fast;
+    return WideKernel::Base;
+}
+
+std::vector<int> host_pass_schedule(int M, int family, int force_cols, bool fast, bool ahead) {
+    std::vector<int> passes;
+    for (int m0 = 0; m0 < M;) {
+        const int r = host_exact_pass_rows(M - m0, family, force_cols, fast, ahead);
+        passes.push_back(r);
+        m0 += r;
+    }
+    return passes;
+}
+
+int run_host_env_child(bool exp_ahead, bool exp_fast, bool exp_m8) {
+    host_check(host_ahead_env() == exp_ahead, "host child AHEAD env matches");
+    host_check(host_fast_env() == exp_fast, "host child FAST env matches");
+    host_check(host_m8_env() == exp_m8, "host child M8 env matches");
+    const bool fast = host_fast_env(), ahead = host_ahead_env(), m8 = host_m8_env();
+
+    // Family routing: N=512 is narrow (family 1), N=528 and N=4096 are wide (family 0), N=128 is narrow kpar16 (family 2).
+    for (int M : {4, 5, 6, 7, 8, 9, 11, 16, 22, 23, 24, 25, 31}) {
+        host_check(host_family(128, M) == 2, "N=128 routes narrow kpar16");
+        host_check(host_family(384, M) == 1, "N=384 routes narrow kpar8");
+        host_check(host_family(512, M) == 1, "N=512 routes narrow kpar8 (not wide)");
+        host_check(host_family(528, M) == 0, "N=528 routes wide family 0");
+        host_check(host_family(4096, M) == 0, "N=4096 routes wide family 0");
+    }
+
+    // M5 boundary never uses M8; M6..8 use M8 iff fast && ahead && m8 && force_cols==0.
+    host_check(host_wide_kernel(5, 0, fast, ahead, m8) == (fast ? WideKernel::Fast : WideKernel::Base),
+               "M=5 never selects M8");
+    for (int r : {6, 7, 8}) {
+        const WideKernel want = (fast && ahead && m8) ? WideKernel::M8 : (fast ? WideKernel::Fast : WideKernel::Base);
+        host_check(host_wide_kernel(r, 0, fast, ahead, m8) == want, "M=" + std::to_string(r) + " default kernel");
+        for (int fc : {1, 2, 4})
+            host_check(host_wide_kernel(r, fc, fast, ahead, m8) == WideKernel::Base,
+                       "M=" + std::to_string(r) + " force_cols=" + std::to_string(fc) + " selects Base");
+    }
+    // M9..16: Col16 iff fast && ahead && force_cols==0; pass count splits 8+rest on rollback or force_cols!=0.
+    for (int M : {9, 11, 15, 16}) {
+        const auto sched = host_pass_schedule(M, 0, 0, fast, ahead);
+        const size_t want_passes = (M == 16 || (fast && ahead)) ? 1u : 2u;
+        host_check(sched.size() == want_passes, "M=" + std::to_string(M) + " wide pass count");
+        if (M < 16 && !(fast && ahead)) {
+            host_check(sched[0] == 8 && sched[1] == M - 8, "M=" + std::to_string(M) + " rollback splits 8+rest");
+        }
+        for (int fc : {1, 2}) {
+            const auto fc_sched = host_pass_schedule(M, 0, fc, fast, ahead);
+            host_check(fc_sched.size() == (M == 16 ? 1u : 2u), "M=" + std::to_string(M) + " force_cols pass count");
+        }
+    }
+    // M22/23/24: 16 + tail (6/7/8), where tail hits M8 iff fast && ahead && m8 && force_cols==0.
+    for (int M : {22, 23, 24}) {
+        const auto sched = host_pass_schedule(M, 0, 0, fast, ahead);
+        host_check(sched.size() == 2u && sched[0] == 16 && sched[1] == M - 16, "M=" + std::to_string(M) + " schedule 16+tail");
+        const WideKernel tail_k = host_wide_kernel(sched[1], 0, fast, ahead, m8);
+        const WideKernel want_tail = (fast && ahead && m8) ? WideKernel::M8 : (fast ? WideKernel::Fast : WideKernel::Base);
+        host_check(tail_k == want_tail, "M=" + std::to_string(M) + " tail kernel");
+    }
+    // Mixed-width {4096, 384, 528}: family 0 merges {4096, 528} while family 1 runs {384} with narrow schedule.
+    for (int M : {5, 6, 7, 8, 9, 16, 22, 23, 24, 25, 31}) {
+        const auto w_sched = host_pass_schedule(M, 0, 0, fast, ahead);
+        const auto n_sched = host_pass_schedule(M, 1, 0, fast, ahead);
+        const size_t want_n = (M <= 8 || M == 16) ? 1u : (M <= 24 ? 2u : 3u);
+        host_check(n_sched.size() == want_n && !w_sched.empty(), "mixed-width schedule M=" + std::to_string(M));
+    }
+    return host_failures ? 1 : 0;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 5 && std::strcmp(argv[1], "--host-env-child") == 0)
+        return run_host_env_child(std::strcmp(argv[2], "1") == 0, std::strcmp(argv[3], "1") == 0, std::strcmp(argv[4], "1") == 0);
+
+    // IEEE-754 signed-zero underflow arithmetic models:
+    //   1) Wide SimtXmxQ80* pairs (2l, 2l+1): alternating -1, 0 -> each lane gets -1*x + 0*x = -2^-126 -> fma(2^-24, -2^-126, acc) -> -0.0f.
+    //   2) Narrow SimtQ80PKpar pairs (l, l+16): 16x(-1), 16x(0) -> each lane gets -1*x + 0*x = -2^-126 -> -0.0f;
+    //      whereas alternating -1, 0 pairs (l, l+16)=(-1,-1) -> -2^-149 (non-zero FP32 subnormal 0x80000001).
+    {
+        const float scale = std::ldexp(1.0f, -24);
+        const float x = std::ldexp(1.0f, -126);
+        auto sim_block = [&](auto code_fn, bool pair_split16) -> uint32_t {
+            float lane0 = 0.0f;
+            const float w0 = float(code_fn(0));
+            const float w1 = float(code_fn(pair_split16 ? 16 : 1));
+            const float both = (w0 * x) + (w1 * x);
+            lane0 = std::fma(scale, both, -0.0f);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &lane0, 4);
+            return bits;
+        };
+        const auto alt_code = [](int i) { return (i & 1) ? 0 : -1; };
+        const auto half_code = [](int i) { return i < 16 ? -1 : 0; };
+        const uint32_t wide_raw = sim_block(alt_code, /*pair_split16=*/false);
+        const uint32_t narrow_raw = sim_block(half_code, /*pair_split16=*/true);
+        const uint32_t narrow_alt_subnormal = sim_block(alt_code, /*pair_split16=*/true);
+        float wide_f = 0.0f, narrow_f = 0.0f;
+        std::memcpy(&wide_f, &wide_raw, 4);
+        std::memcpy(&narrow_f, &narrow_raw, 4);
+        const float wide_norm = wide_f + 0.0f, narrow_norm = narrow_f + 0.0f;
+        uint32_t wide_norm_bits = 0, narrow_norm_bits = 0;
+        std::memcpy(&wide_norm_bits, &wide_norm, 4);
+        std::memcpy(&narrow_norm_bits, &narrow_norm, 4);
+        host_check(wide_raw == 0x80000000u, "wide (2l,2l+1) alternating -1,0 reaches -0.0f before normalization");
+        host_check(wide_norm_bits == 0x00000000u, "wide absent-bias +0.0f normalizes -0.0f to +0.0f");
+        host_check(narrow_raw == 0x80000000u, "narrow (l,l+16) 16x(-1),16x(0) reaches -0.0f before normalization");
+        host_check(narrow_norm_bits == 0x00000000u, "narrow absent-bias +0.0f normalizes -0.0f to +0.0f");
+        host_check(narrow_alt_subnormal == 0x80000001u, "narrow (l,l+16) alternating -1,0 stays non-zero subnormal -2^-149");
+    }
+
+    char exe_buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    host_check(n > 0, "readlink /proc/self/exe for host M8 rollback matrix");
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        const std::string path = exe_buf;
+        struct Cfg { const char* label; int ahead, fast, m8; };
+        const Cfg cfgs[] = {
+            {"unset defaults (AHEAD=1 FAST=1 M8=1)", -1, -1, -1},
+            {"explicit AHEAD=1 FAST=1 M8=1", 1, 1, 1},
+            {"rollback M8=0 (AHEAD=1 FAST=1 M8=0)", 1, 1, 0},
+            {"explicit M8=1 with AHEAD/FAST unset", -1, -1, 1},
+            {"rollback M8=0 with AHEAD/FAST unset", -1, -1, 0},
+            {"hierarchy AHEAD=0 overrides M8=1", 0, 1, 1},
+            {"hierarchy FAST=0 overrides AHEAD=1 M8=1", 1, 0, 1},
+            {"full rollback AHEAD=0 FAST=0 M8=0", 0, 0, 0},
+        };
+        for (const Cfg& cfg : cfgs) {
+            const bool ea = cfg.ahead < 0 || cfg.ahead != 0;
+            const bool ef = cfg.fast < 0 || cfg.fast != 0;
+            const bool em = cfg.m8 < 0 || cfg.m8 != 0;
+            std::vector<std::string> env_strings;
+            for (char** e = environ; *e; ++e) {
+                const std::string s = *e;
+                if (s.rfind("B70_MUSE_Q8P_SIMTXMX_AHEAD=", 0) == 0 ||
+                    s.rfind("B70_MUSE_Q8P_SIMTXMX_FAST=", 0) == 0 ||
+                    s.rfind("B70_MUSE_Q8P_SIMTXMX_M8=", 0) == 0) continue;
+                env_strings.push_back(s);
+            }
+            if (cfg.ahead >= 0) env_strings.push_back("B70_MUSE_Q8P_SIMTXMX_AHEAD=" + std::to_string(cfg.ahead));
+            if (cfg.fast >= 0) env_strings.push_back("B70_MUSE_Q8P_SIMTXMX_FAST=" + std::to_string(cfg.fast));
+            if (cfg.m8 >= 0) env_strings.push_back("B70_MUSE_Q8P_SIMTXMX_M8=" + std::to_string(cfg.m8));
+            std::vector<char*> envp;
+            for (auto& s : env_strings) envp.push_back(s.data());
+            envp.push_back(nullptr);
+            std::string flag = "--host-env-child", a1 = ea ? "1" : "0", a2 = ef ? "1" : "0", a3 = em ? "1" : "0";
+            char* cargv[] = {const_cast<char*>(path.c_str()), flag.data(), a1.data(), a2.data(), a3.data(), nullptr};
+            std::fflush(stdout);
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                ::execve(path.c_str(), cargv, envp.data());
+                _exit(127);
+            }
+            int status = 0;
+            pid_t w = -1;
+            if (pid > 0) {
+                do { w = ::waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+            }
+            host_check(w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                       std::string("host env child: ") + cfg.label);
+        }
+    }
+    std::printf("HOST_MUSE_2D %s checks=%d failures=%d\n", host_failures ? "FAIL" : "PASS", host_checks, host_failures);
+    return host_failures ? 1 : 0;
 }
 #else
 
@@ -243,8 +465,42 @@ void rows_as_launch_gemm(int M, F f) {   // the chunks of its loops: f(first row
         m += n;
     }
 }
+// Counts exact kernel submissions emitted through b70::prof_emit() inside try_exact().
+thread_local int g_prof_emits = 0;
+struct ScopedSubmissionCounter {
+    b70::ProfAccum dummy{};
+    b70::ProfSubSink prev;
+    static void on_emit(b70::ProfAccum&, const char*, sycl::event, double) { ++g_prof_emits; }
+    ScopedSubmissionCounter() : prev(b70::prof_sub_sink()) {
+        g_prof_emits = 0;
+        auto& s = b70::prof_sub_sink();
+        s.acc = &dummy;
+        s.label = "test_muse_2d";
+        s.sub_label = nullptr;
+        s.pending_bytes = 0.0;
+        s.add = &on_emit;
+    }
+    ~ScopedSubmissionCounter() { b70::prof_sub_sink() = prev; }
+    int count() const noexcept { return g_prof_emits; }
+};
+
+int expected_exact_family(int N, int M) {
+    static const int kpar_most = std::max(7, env_int("B70_SIMD_WIDE_MAX", 32));
+    const bool kpar = dispatch_m(M) <= kpar_most;
+    return (!kpar || N > 512) ? 0 : (N > 128 ? 1 : 2);
+}
+
+int expected_exact_submissions(int M, int family, int force_cols) {
+    int count = 0;
+    for (int m0 = 0; m0 < M;) {
+        m0 += q8::exact_pass_rows(M - m0, family, force_cols);
+        ++count;
+    }
+    return count;
+}
+
 // Exact-sized X (M * K floats) parity of production q8::try_exact() against launch_gemm on the raw Q8_0 rows, plus
-// output guard verification so an over-write past row M cannot pass silently.
+// output guard verification and exact submission-count checks so an over-write or wrong family cannot pass silently.
 void exact_check_one(sycl::queue& q, const uint8_t* raw_p, const uint8_t* w_p, const float* x_p, Buffer<float>& y_ref, Buffer<float>& z,
                      int N, int K, int M, bool long_rows, int force_cols, const std::string& what) {
     const size_t out = size_t(M) * N;
@@ -261,7 +517,19 @@ void exact_check_one(sycl::queue& q, const uint8_t* raw_p, const uint8_t* w_p, c
     const bool ref_tail = std::all_of(want.end() - long(kGuard), want.end(), [](float v) { return v == -7.0f; });
     check(ref_tail, what + " reference guard intact");
     q.fill(z.p, -7.0f, z.n);
-    must(q8::try_exact(q, one(w_p, z.p, N), x_p, K, M, long_rows, force_cols));
+    int emitted = 0;
+    {
+        ScopedSubmissionCounter sc;
+        must(q8::try_exact(q, one(w_p, z.p, N), x_p, K, M, long_rows, force_cols));
+        emitted = sc.count();
+    }
+    if (!long_rows) {
+        const int fam = expected_exact_family(N, M);
+        const int want_subs = expected_exact_submissions(M, fam, force_cols);
+        check(emitted == want_subs,
+              what + " submission count=" + std::to_string(emitted) + " want=" + std::to_string(want_subs) +
+              " family=" + std::to_string(fam));
+    }
     const auto got = z.get(out + kGuard);
     check(same_bits(got, want), what + " 0-ULP");
     const bool tail = std::all_of(got.end() - long(kGuard), got.end(), [](float v) { return v == -7.0f; });
@@ -373,27 +641,37 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
         exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0, "P1.3 neg-w all -0.0f");
     }
 
-    // Wave-2AA Astra P1.1 signed-zero underflow counterexample: scale 0x0001 (2^-24), alternating codes -1,0,
-    // X = 2^-126 -> every lane FMA rounds -2^-150 to -0.0f; GemvMRKernel stores tot + 0.0f == +0.0f.
-    // N = 528 (> 512) routes family 0 wide_rows instead of narrow_rows<8>: M = 6..8 hit SimtXmxQ80M8, 4 hits Fast, 11/16 Col16,
-    // 22..24 chunks 16 + tail, and force_cols = 1, 2 cover the baseline SimtXmxQ80 rollback configurations.
-    {
-        const int N = 528, K = 1280;
+    // Wave-2AA / #685 signed-zero underflow counterexample: scale 0x0001 (2^-24), X = 2^-126 -> every lane FMA
+    // rounds -2^-150 to -0.0f, and absent-bias +0.0f normalizes to +0.0f (0x00000000).
+    // Wide N > 512 (SimtXmxQ80*) pairs (2l, 2l+1) -> alternating (-1, 0); narrow N <= 512 (SimtQ80PKpar) pairs
+    // (l, l+16) -> 16x(-1), 16x(0) so every lane sums (-1*x + 0*x) instead of (-1*x + -1*x) = -2^-149 subnormal.
+    // Keep N=512 narrow control (family 1) alongside eligible actual wide N=528 and N=4096 (family 0):
+    // M = 6..8 hit SimtXmxQ80M8, 4/5 hit Fast, 9/11/16 hit Col16, 22..24 chunk 16 + tail, and force_cols = 1, 2
+    // cover the baseline SimtXmxQ80 rollback configurations.
+    for (int N : {512, 528, 4096}) {
+        const int K = 1280;
+        const int exp_fam = N > 512 ? 0 : 1;
         std::vector<uint8_t> uf(q8::weight_bytes(N, K));
         for (size_t b = 0; b < uf.size(); b += 34) {
             uf[b] = 0x01; uf[b + 1] = 0x00;   // FP16 2^-24
-            for (int i = 0; i < 32; ++i) uf[b + 2 + i] = uint8_t(int8_t((i & 1) ? 0 : -1));
+            for (int i = 0; i < 32; ++i) {
+                const bool neg_code = (N > 512) ? ((i & 1) == 0) : (i < 16);
+                uf[b + 2 + i] = uint8_t(int8_t(neg_code ? -1 : 0));
+            }
         }
         Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
         raw.put(uf);
         to_card(q, uf.data(), w.p, N, K);
-        for (int M : {4, 6, 7, 8, 11, 16, 22, 23, 24}) {
+        for (int M : {4, 5, 6, 7, 8, 9, 11, 16, 22, 23, 24}) {
+            check(expected_exact_family(N, M) == exp_fam,
+                  "W2AA signed-zero family N=" + std::to_string(N) + " M=" + std::to_string(M));
             std::vector<float> hx(size_t(M) * K, std::ldexp(1.0f, -126));
             Buffer<float> x_exact(q, hx.size());
             x_exact.put(hx);
             for (int fc : {0, 1, 2}) {
                 Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
-                const std::string tag = "W2AA signed-zero underflow N=" + std::to_string(N) + " M=" + std::to_string(M) +
+                const std::string tag = "W2AA signed-zero underflow N=" + std::to_string(N) +
+                                        (exp_fam == 0 ? "(wide)" : "(narrow)") + " M=" + std::to_string(M) +
                                         " force_cols=" + std::to_string(fc);
                 exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, fc, tag);
                 const auto got = z.get(size_t(M) * N);
@@ -431,37 +709,123 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
     }
 }
 
-int run_exact_env_child(bool exp_ahead, bool exp_fast) {
+int run_exact_env_child(bool exp_ahead, bool exp_fast, bool exp_m8) {
     try {
         sycl::queue q(sycl::gpu_selector_v, [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
                       sycl::property::queue::in_order{});
         check(q8::q8p_simtxmx_ahead() == exp_ahead, "child q8p_simtxmx_ahead matches env");
         check(q8::q8p_simtxmx_fast() == exp_fast, "child q8p_simtxmx_fast matches env");
+        check(q8::q8p_simtxmx_m8() == exp_m8, "child q8p_simtxmx_m8 matches env");
+        const std::string env_tag = std::string(" AHEAD=") + (exp_ahead ? "1" : "0") +
+                                    " FAST=" + (exp_fast ? "1" : "0") + " M8=" + (exp_m8 ? "1" : "0");
         for (int M = 1; M <= 32; ++M) {
             const int expect_rows = (exp_fast && exp_ahead) ? std::min(16, M) : (M >= 16 ? 16 : std::min(8, M));
             check(q8::exact_pass_rows(M, 0, 0) == expect_rows,
                   "child exact_pass_rows M=" + std::to_string(M) + " got=" + std::to_string(q8::exact_pass_rows(M, 0, 0)) +
                   " want=" + std::to_string(expect_rows));
+            // Narrow families and forced-column wide paths always chunk 16 or <=8.
+            const int expect_narrow = M >= 16 ? 16 : std::min(8, M);
+            check(q8::exact_pass_rows(M, 1, 0) == expect_narrow && q8::exact_pass_rows(M, 0, 2) == expect_narrow,
+                  "child exact_pass_rows narrow/force_cols M=" + std::to_string(M));
         }
         size_t neg_zero_inputs = 0;
         struct Sh { int N, K; };
-        for (const Sh s : {Sh{4096, 1280}, Sh{384, 1280}, Sh{528, 1280}, Sh{128, kE}}) {
+        for (const Sh s : {Sh{4096, 1280}, Sh{528, 1280}, Sh{512, 1280}, Sh{384, 1280}, Sh{128, kE}}) {
             const auto host = random_blocks(GGML_Q8_0, s.N, s.K, 0x7c11u + uint32_t(s.N + s.K));
             Buffer<uint8_t> raw(q, host.size()), w(q, host.size());
             q.memcpy(raw.p, host.data(), host.size()).wait_and_throw();
             to_card(q, host.data(), w.p, s.N, s.K);
-            for (int M : {9, 10, 11, 12, 13, 14, 15, 25, 31}) {
+            for (int M : {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 31}) {
                 const auto hx = exact_x_rows(M, s.K, uint32_t(1234 + M * 7 + s.N), neg_zero_inputs);
                 Buffer<float> x_exact(q, hx.size());
                 x_exact.put(hx);
                 Buffer<float> y_ref(q, size_t(M) * s.N + kGuard), z(q, size_t(M) * s.N + kGuard);
                 exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, false, 0,
-                                "child " + shape(s.N, s.K, M) + (exp_ahead ? " AHEAD=1" : " AHEAD=0") + (exp_fast ? " FAST=1" : " FAST=0"));
+                                "child " + shape(s.N, s.K, M) + env_tag);
+                if (s.N == 528 && (M == 5 || M == 6 || M == 7 || M == 8 || M == 9 || M == 16 || M == 22 || M == 23 || M == 24)) {
+                    for (int fc : {1, 2})
+                        exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, s.N, s.K, M, false, fc,
+                                        "child " + shape(s.N, s.K, M) + env_tag + " force_cols=" + std::to_string(fc));
+                }
+            }
+        }
+        // Signed-zero underflow check inside every (AHEAD, FAST, M8) child process at N=528 (wide) and N=512 (narrow control).
+        for (int N : {512, 528}) {
+            const int K = 1280;
+            std::vector<uint8_t> uf(q8::weight_bytes(N, K));
+            for (size_t b = 0; b < uf.size(); b += 34) {
+                uf[b] = 0x01; uf[b + 1] = 0x00;
+                for (int i = 0; i < 32; ++i) {
+                    const bool neg_code = (N > 512) ? ((i & 1) == 0) : (i < 16);
+                    uf[b + 2 + i] = uint8_t(int8_t(neg_code ? -1 : 0));
+                }
+            }
+            Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
+            raw.put(uf);
+            to_card(q, uf.data(), w.p, N, K);
+            for (int M : {5, 6, 7, 8, 9, 16, 22, 23, 24}) {
+                std::vector<float> hx(size_t(M) * K, std::ldexp(1.0f, -126));
+                Buffer<float> x_exact(q, hx.size());
+                x_exact.put(hx);
+                Buffer<float> y_ref(q, size_t(M) * N + kGuard), z(q, size_t(M) * N + kGuard);
+                const std::string tag = "child signed-zero N=" + std::to_string(N) + " M=" + std::to_string(M) + env_tag;
+                exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0, tag);
+                const auto got = z.get(size_t(M) * N);
+                check(same_bits(got, std::vector<float>(size_t(M) * N, 0.0f)), tag + " exact +0.0f bits");
+            }
+        }
+        // Mixed-width multi-matrix call ({4096, 384, 528}, K=1280) checking multi-family submission counts + 0-ULP parity.
+        {
+            const int ns[3] = {4096, 384, 528}, K = 1280;
+            const size_t sum_n = size_t(ns[0] + ns[1] + ns[2]);
+            const size_t at[3] = {0, size_t(ns[0]) * 1360, size_t(ns[0] + ns[1]) * 1360};
+            const size_t total_bytes = sum_n * 1360;
+            const auto host = random_blocks(GGML_Q8_0, int(sum_n), K, 0x6850u);
+            Buffer<uint8_t> raw(q, total_bytes), w(q, total_bytes);
+            q.memcpy(raw.p, host.data(), total_bytes).wait_and_throw();
+            for (int i = 0; i < 3; ++i) to_card(q, host.data() + at[i], w.p + at[i], ns[i], K);
+            for (int M : {5, 6, 7, 8, 9, 16, 22, 23, 24}) {
+                const auto hx = exact_x_rows(M, K, uint32_t(6850 + M), neg_zero_inputs);
+                Buffer<float> x_exact(q, hx.size());
+                x_exact.put(hx);
+                Buffer<float> y_ref(q, size_t(M) * sum_n + kGuard), z(q, size_t(M) * sum_n + kGuard);
+                q.fill(y_ref.p, -7.0f, y_ref.n);
+                {
+                    VerifyScope scope(1);
+                    size_t off = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        launch_gemm(q, GGML_Q8_0, raw.p + at[i], x_exact.p, y_ref.p + off, ns[i], K, M,
+                                    nullptr, false, false, false, std::nullopt, b70::kernel_plan::gemv_runtime_plan());
+                        off += size_t(M) * size_t(ns[i]);
+                    }
+                }
+                const auto want = y_ref.get(size_t(M) * sum_n + kGuard);
+                kq::Mats m{.type = GGML_Q8_0_P};
+                size_t off = 0;
+                for (int i = 0; i < 3; ++i) {
+                    m.add(w.p + at[i], z.p + off, ns[i]);
+                    off += size_t(M) * size_t(ns[i]);
+                }
+                for (int fc : {0, 2}) {
+                    q.fill(z.p, -7.0f, z.n);
+                    int emitted = 0;
+                    {
+                        ScopedSubmissionCounter sc;
+                        must(q8::try_exact(q, m, x_exact.p, K, M, false, fc));
+                        emitted = sc.count();
+                    }
+                    const int want_subs = expected_exact_submissions(M, 0, fc) + expected_exact_submissions(M, 1, fc);
+                    const auto got = z.get(size_t(M) * sum_n + kGuard);
+                    const std::string tag = "child mixed-width M=" + std::to_string(M) + env_tag + " fc=" + std::to_string(fc);
+                    check(emitted == want_subs, tag + " submissions=" + std::to_string(emitted) + " want=" + std::to_string(want_subs));
+                    check(same_bits(got, want), tag + " 0-ULP");
+                    check(std::all_of(got.end() - long(kGuard), got.end(), [](float v) { return v == -7.0f; }), tag + " guard");
+                }
             }
         }
         check(neg_zero_inputs > 0, "child -0.0f inputs exercised");
-        std::printf("EXACT_ENV_CHILD AHEAD=%d FAST=%d neg_zero_inputs=%zu checks=%d failures=%d %s\n", int(exp_ahead), int(exp_fast),
-                    neg_zero_inputs, checks, failures, failures ? "FAIL" : "PASS");
+        std::printf("EXACT_ENV_CHILD AHEAD=%d FAST=%d M8=%d neg_zero_inputs=%zu checks=%d failures=%d %s\n", int(exp_ahead), int(exp_fast),
+                    int(exp_m8), neg_zero_inputs, checks, failures, failures ? "FAIL" : "PASS");
         std::fflush(stdout);
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
@@ -480,17 +844,21 @@ void exact_env_rollback_matrix() {
     }
     exe_buf[n] = '\0';
     const std::string path = exe_buf;
-    struct Cfg { const char* label; int ahead, fast; };   // -1 leaves the variable unset
+    struct Cfg { const char* label; int ahead, fast, m8; };   // -1 leaves the variable unset
     const Cfg cfgs[] = {
-        {"unset defaults (AHEAD=1 FAST=1)", -1, -1},
-        {"explicit AHEAD=1 FAST=1", 1, 1},
-        {"rollback AHEAD=0 FAST=1", 0, 1},
-        {"rollback AHEAD=1 FAST=0", 1, 0},
-        {"rollback AHEAD=0 FAST=0", 0, 0},
+        {"unset defaults (AHEAD=1 FAST=1 M8=1)", -1, -1, -1},
+        {"explicit AHEAD=1 FAST=1 M8=1", 1, 1, 1},
+        {"rollback M8=0 (AHEAD=1 FAST=1 M8=0)", 1, 1, 0},
+        {"explicit M8=1 with AHEAD/FAST unset", -1, -1, 1},
+        {"rollback M8=0 with AHEAD/FAST unset", -1, -1, 0},
+        {"hierarchy AHEAD=0 overrides M8=1 (AHEAD=0 FAST=1 M8=1)", 0, 1, 1},
+        {"hierarchy FAST=0 overrides AHEAD=1 M8=1 (AHEAD=1 FAST=0 M8=1)", 1, 0, 1},
+        {"rollback AHEAD=0 FAST=0 M8=0", 0, 0, 0},
     };
     for (const Cfg& cfg : cfgs) {
         const bool exp_ahead = cfg.ahead < 0 || cfg.ahead != 0;
         const bool exp_fast = cfg.fast < 0 || cfg.fast != 0;
+        const bool exp_m8 = cfg.m8 < 0 || cfg.m8 != 0;
         // Prepare envp and argv completely before fork(); the child only calls execve() or _exit().
         std::vector<std::string> env_strings;
         for (char** e = environ; *e; ++e) {
@@ -501,14 +869,16 @@ void exact_env_rollback_matrix() {
         }
         const std::string ka = "B70_MUSE_Q8P_SIMTXMX_AHEAD=" + std::to_string(cfg.ahead);
         const std::string kf = "B70_MUSE_Q8P_SIMTXMX_FAST=" + std::to_string(cfg.fast);
+        const std::string km = "B70_MUSE_Q8P_SIMTXMX_M8=" + std::to_string(cfg.m8);
         if (cfg.ahead >= 0) env_strings.push_back(ka);
         if (cfg.fast >= 0) env_strings.push_back(kf);
+        if (cfg.m8 >= 0) env_strings.push_back(km);
         std::vector<char*> envp;
         for (auto& s : env_strings) envp.push_back(s.data());
         envp.push_back(nullptr);
-        std::string a1 = exp_ahead ? "1" : "0", a2 = exp_fast ? "1" : "0", flag = "--exact-env-child";
+        std::string a1 = exp_ahead ? "1" : "0", a2 = exp_fast ? "1" : "0", a3 = exp_m8 ? "1" : "0", flag = "--exact-env-child";
         const char* const exe = path.c_str();
-        char* cargv[] = {const_cast<char*>(exe), flag.data(), a1.data(), a2.data(), nullptr};
+        char* cargv[] = {const_cast<char*>(exe), flag.data(), a1.data(), a2.data(), a3.data(), nullptr};
         char* const* const cenvp = envp.data();
 
         std::fflush(stdout);
@@ -762,13 +1132,46 @@ void int8_bits(sycl::queue& q) {
     Buffer<float> x(q, hx.size()), y(q, size_t(512) * W), z(q, size_t(512) * W);
     x.put(hx);
     const auto single = [&](float* out, int M, bool same, int ks = 0) { must(q8::try_int8(q, one(w.p, out, N), x.p, scratch.p, scratch.n, K, M, same, ks)); };
-    // A row does not depend on the others up to 32 rows.
+    // Row-bit invariance within each WK regime (Wave-2J B70_MUSE_Q8P_QKV_KS1 routes M <= 16 to WK = 1 and
+    // M = 17..32 to WK = split_ks(N, K) = 4, which intentionally sums the 26 K-tiles in a different FP32 order:
+    // relL2 ~ 1e-7, not bit-identical). Verify exact bit identity within M <= 16 (default WK = 1), within
+    // M = 17..32 (default WK = 4), across all M = 2..31 under a fixed WK = split_ks(N, K), and tight FP32
+    // agreement across the M = 16 vs M = 32 WK transition.
     single(y.p, 32, false);
-    const auto want = y.get(size_t(32) * N);
-    for (int M : {2, 3, 8, 9, 16, 17, 24, 31}) {
+    const auto want32 = y.get(size_t(32) * N);
+    single(y.p, 16, false);
+    const auto want16 = y.get(size_t(16) * N);
+    for (int M : {2, 3, 8, 9, 16}) {
         single(z.p, M, false);
         const auto got = z.get(size_t(M) * N);
-        check(!std::memcmp(got.data(), want.data(), got.size() * 4), "int8 row bits " + shape(N, K, M));
+        check(!std::memcmp(got.data(), want16.data(), got.size() * 4), "int8 row bits (M<=16) " + shape(N, K, M));
+    }
+    for (int M : {17, 24, 31}) {
+        single(z.p, M, false);
+        const auto got = z.get(size_t(M) * N);
+        check(!std::memcmp(got.data(), want32.data(), got.size() * 4), "int8 row bits (M>16) " + shape(N, K, M));
+    }
+    {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < want16.size(); ++i) {
+            const double d = double(want16[i]) - double(want32[i]);
+            num += d * d;
+            den += double(want32[i]) * double(want32[i]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-300));
+        check(std::isfinite(rel) && rel < 1e-5,
+              "int8 WK=1 vs WK=4 cross-regime relL2=" + std::to_string(rel) + " " + shape(N, K, 16));
+    }
+    {
+        const int fixed_ks = q8::split_ks(N, K);
+        single(y.p, 32, false, fixed_ks);
+        const auto want_fixed = y.get(size_t(32) * N);
+        for (int M : {2, 3, 8, 9, 16, 17, 24, 31}) {
+            single(z.p, M, false, fixed_ks);
+            const auto got = z.get(size_t(M) * N);
+            check(!std::memcmp(got.data(), want_fixed.data(), got.size() * 4),
+                  "int8 row bits (fixed ks=" + std::to_string(fixed_ks) + ") " + shape(N, K, M));
+        }
     }
     for (int M : {2, 5, 16, 32, 33, 64, 129, 256, 257, 512}) {
         // One launch for four matrices, and the rounded rows once for all, against single launches with the same split.
@@ -986,8 +1389,8 @@ void device_tests(const Options& o) {
 
 int main(int argc, char** argv) {
 #if Q8P_PART & 1
-    if (argc == 4 && std::string(argv[1]) == "--exact-env-child")
-        return run_exact_env_child(std::strcmp(argv[2], "1") == 0, std::strcmp(argv[3], "1") == 0);
+    if (argc == 5 && std::string(argv[1]) == "--exact-env-child")
+        return run_exact_env_child(std::strcmp(argv[2], "1") == 0, std::strcmp(argv[3], "1") == 0, std::strcmp(argv[4], "1") == 0);
 #endif
     Options o;
     for (int i = 1; i < argc; ++i) {

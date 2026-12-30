@@ -42,6 +42,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "g2p_en.hpp"
 #include "simd_avx2.hpp"
 #include "weights.hpp"
@@ -97,13 +107,13 @@ public:
         next_.store(0, std::memory_order_relaxed);
         done_.store(0, std::memory_order_relaxed);
         error_ = nullptr;
-        bool wake = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            epoch_.fetch_add(1, std::memory_order_release);
-            wake = sleepers_ > 0;
+        epoch_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_all();
         }
-        if (wake) cv_.notify_all();
         run_items();
         for (size_t spins = 0; done_.load(std::memory_order_acquire) != workers_.size(); ++spins) {
             if (spins < 20000) cpu_relax(); else std::this_thread::yield();
@@ -132,9 +142,9 @@ private:
             for (int s = 0; s < 3000 && epoch_.load(std::memory_order_acquire) == seen; ++s) cpu_relax();
             if (epoch_.load(std::memory_order_acquire) == seen) {
                 std::unique_lock<std::mutex> lk(mu_);
-                ++sleepers_;
-                cv_.wait(lk, [&] { return epoch_.load(std::memory_order_acquire) != seen; });
-                --sleepers_;
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                cv_.wait(lk, [&] { return epoch_.load(std::memory_order_seq_cst) != seen; });
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
             }
             ++seen; // the caller waits for every worker, so epochs are never skipped
             if (stop_.load(std::memory_order_acquire)) return;
@@ -147,7 +157,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_.store(true, std::memory_order_release);
-            epoch_.fetch_add(1, std::memory_order_release);
+            epoch_.fetch_add(1, std::memory_order_seq_cst);
         }
         cv_.notify_all();
         for (auto& t : workers_) t.join();
@@ -159,7 +169,7 @@ private:
     std::condition_variable cv_;
     std::atomic<uint64_t> epoch_{0};
     std::atomic<bool> stop_{false};
-    size_t sleepers_ = 0;
+    std::atomic<size_t> sleepers_{0};
     void (*call_)(void*, size_t) = nullptr;
     void* ctx_ = nullptr;
     size_t count_ = 0;
@@ -168,21 +178,115 @@ private:
     std::exception_ptr error_;
 };
 
-inline size_t default_threads() {
+inline size_t physical_core_count() noexcept {
+#ifdef _WIN32
+    DWORD len = 0;
+    ::GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0 && ::GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        std::vector<uint8_t> buf(len);
+        if (::GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+            size_t cores = 0;
+            size_t off = 0;
+            while (off < len) {
+                const auto* info =
+                    reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+                if (info->Size == 0) break;
+                if (info->Relationship == RelationProcessorCore) ++cores;
+                off += info->Size;
+            }
+            if (cores > 0) return cores;
+        }
+    }
+#endif
     const size_t hw = std::thread::hardware_concurrency();
-    return std::clamp<size_t>(hw / 2, 1, 16); // one per core on SMT machines
+    return hw > 1 ? hw / 2 : 1;
+}
+
+inline size_t default_threads() {
+    return std::clamp<size_t>(physical_core_count(), 1, 16);
 }
 
 // ---------------------------------------------------------------------------
 // Row-major [C][T] matrix with zeroed margins on both sides of each row.
+// Scoped MatCache recycles large aligned buffers across a synthesis/encode pass
+// so Windows does not VirtualAlloc/VirtualFree and zero-fault multi-MB slabs.
 // ---------------------------------------------------------------------------
 inline constexpr size_t kLeft = 32;   // >= largest conv padding (kernel 11, dilation 5 -> 25)
 inline constexpr size_t kRight = 64;  // >= kLeft + one 24-wide strip of over-read
 
-struct AlignedDelete {
-    void operator()(float* p) const noexcept { ::operator delete[](p, std::align_val_t{64}); }
+class MatCache {
+public:
+    static constexpr size_t kMaxCachedFloats = 24 * 1024 * 1024; // 96 MiB cap per model instance
+
+    MatCache() = default;
+    ~MatCache() { clear(); }
+    MatCache(const MatCache&) = delete;
+    MatCache& operator=(const MatCache&) = delete;
+
+    float* acquire(size_t n, size_t& out_cap) {
+        size_t best = slots_.size();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const size_t c = slots_[i].cap;
+            if (c >= n && c <= n + (n >> 1) + 4096) {
+                if (best == slots_.size() || c < slots_[best].cap) best = i;
+            }
+        }
+        if (best < slots_.size()) {
+            const Slot s = slots_[best];
+            slots_[best] = slots_.back();
+            slots_.pop_back();
+            cached_floats_ -= s.cap;
+            out_cap = s.cap;
+            return s.ptr;
+        }
+        out_cap = n;
+        return static_cast<float*>(::operator new[](n * sizeof(float), std::align_val_t{64}));
+    }
+
+    bool release(float* p, size_t cap) noexcept {
+        if (!p || cap == 0 || cap > kMaxCachedFloats || cached_floats_ + cap > kMaxCachedFloats) {
+            return false;
+        }
+        try {
+            slots_.push_back({p, cap});
+            cached_floats_ += cap;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void clear() noexcept {
+        for (const Slot& s : slots_) {
+            ::operator delete[](s.ptr, std::align_val_t{64});
+        }
+        slots_.clear();
+        cached_floats_ = 0;
+    }
+
+private:
+    struct Slot {
+        float* ptr = nullptr;
+        size_t cap = 0;
+    };
+    std::vector<Slot> slots_;
+    size_t cached_floats_ = 0;
 };
-using Buffer = std::unique_ptr<float[], AlignedDelete>;
+
+inline MatCache*& thread_mat_cache() noexcept {
+    static thread_local MatCache* cache = nullptr;
+    return cache;
+}
+
+struct ScopedMatCache {
+    MatCache* prev;
+    explicit ScopedMatCache(MatCache& c) noexcept : prev(thread_mat_cache()) { thread_mat_cache() = &c; }
+    ~ScopedMatCache() noexcept { thread_mat_cache() = prev; }
+    ScopedMatCache(const ScopedMatCache&) = delete;
+    ScopedMatCache& operator=(const ScopedMatCache&) = delete;
+};
 
 class Mat {
 public:
@@ -196,28 +300,40 @@ public:
         stride_ = lines * 16;
         if (channels != 0 && stride_ > kMax / channels) throw std::length_error("kokoro: matrix too large");
         const size_t n = std::max<size_t>(1, channels * stride_);
-        buf_.reset(static_cast<float*>(::operator new[](n * sizeof(float), std::align_val_t{64})));
+        if (MatCache* cache = thread_mat_cache()) {
+            buf_ = cache->acquire(n, cap_);
+        } else {
+            buf_ = static_cast<float*>(::operator new[](n * sizeof(float), std::align_val_t{64}));
+            cap_ = n;
+        }
 #if defined(ARCANE_VOICE_POISON_BUFFERS)
-        std::fill(buf_.get(), buf_.get() + n, std::numeric_limits<float>::quiet_NaN());
+        std::fill(buf_, buf_ + n, std::numeric_limits<float>::quiet_NaN());
 #endif
         for (size_t c = 0; c < channels; ++c) {
-            float* base = buf_.get() + c * stride_;
+            float* base = buf_ + c * stride_;
             std::fill(base, base + kLeft, 0.0f);
             std::fill(base + kLeft + length, base + stride_, 0.0f);
         }
     }
 
+    ~Mat() { reset_buf(); }
+    Mat(const Mat&) = delete;
+    Mat& operator=(const Mat&) = delete;
+
     Mat(Mat&& other) noexcept
         : c_(std::exchange(other.c_, 0)),
           t_(std::exchange(other.t_, 0)),
           stride_(std::exchange(other.stride_, 0)),
-          buf_(std::move(other.buf_)) {}
+          cap_(std::exchange(other.cap_, 0)),
+          buf_(std::exchange(other.buf_, nullptr)) {}
     Mat& operator=(Mat&& other) noexcept {
         if (this != &other) {
+            reset_buf();
             c_ = std::exchange(other.c_, 0);
             t_ = std::exchange(other.t_, 0);
             stride_ = std::exchange(other.stride_, 0);
-            buf_ = std::move(other.buf_);
+            cap_ = std::exchange(other.cap_, 0);
+            buf_ = std::exchange(other.buf_, nullptr);
         }
         return *this;
     }
@@ -225,14 +341,24 @@ public:
     size_t channels() const noexcept { return c_; }
     size_t length() const noexcept { return t_; }
     size_t stride() const noexcept { return stride_; }
-    float* data() noexcept { return buf_.get(); }
-    const float* data() const noexcept { return buf_.get(); }
-    float* row(size_t c) noexcept { return buf_.get() + c * stride_ + kLeft; }
-    const float* row(size_t c) const noexcept { return buf_.get() + c * stride_ + kLeft; }
+    float* data() noexcept { return buf_; }
+    const float* data() const noexcept { return buf_; }
+    float* row(size_t c) noexcept { return buf_ + c * stride_ + kLeft; }
+    const float* row(size_t c) const noexcept { return buf_ + c * stride_ + kLeft; }
 
 private:
-    size_t c_ = 0, t_ = 0, stride_ = 0;
-    Buffer buf_;
+    void reset_buf() noexcept {
+        if (!buf_) return;
+        MatCache* cache = thread_mat_cache();
+        if (!cache || !cache->release(buf_, cap_)) {
+            ::operator delete[](buf_, std::align_val_t{64});
+        }
+        buf_ = nullptr;
+        cap_ = 0;
+    }
+
+    size_t c_ = 0, t_ = 0, stride_ = 0, cap_ = 0;
+    float* buf_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -260,9 +386,47 @@ inline void ukernel_scalar(const float* in, size_t in_stride, size_t channels, s
 }
 
 #if ARCANE_VOICE_SIMD_X86
-ARCANE_VOICE_TARGET_AVX2 inline void ukernel_avx2(const float* in, size_t in_stride, size_t channels,
-                                                  size_t kernel, size_t dilation, const float* w,
-                                                  const float* bias, float* out, size_t out_stride) {
+ARCANE_VOICE_INLINE_AVX2 void ukernel_avx2_k1(const float* in, size_t in_stride, size_t channels,
+                                              const float* w, const float* bias, float* out,
+                                              size_t out_stride) {
+    __m256 a0 = _mm256_set1_ps(bias[0]), a1 = a0, a2 = a0;
+    __m256 b0 = _mm256_set1_ps(bias[1]), b1 = b0, b2 = b0;
+    __m256 c0 = _mm256_set1_ps(bias[2]), c1 = c0, c2 = c0;
+    __m256 d0 = _mm256_set1_ps(bias[3]), d1 = d0, d2 = d0;
+    const float* p = in;
+    for (size_t c = 0; c < channels; ++c, p += in_stride, w += kMR) {
+        const __m256 x0 = _mm256_loadu_ps(p);
+        const __m256 x1 = _mm256_loadu_ps(p + 8);
+        const __m256 x2 = _mm256_loadu_ps(p + 16);
+        __m256 wv = _mm256_broadcast_ss(w);
+        a0 = _mm256_fmadd_ps(wv, x0, a0);
+        a1 = _mm256_fmadd_ps(wv, x1, a1);
+        a2 = _mm256_fmadd_ps(wv, x2, a2);
+        wv = _mm256_broadcast_ss(w + 1);
+        b0 = _mm256_fmadd_ps(wv, x0, b0);
+        b1 = _mm256_fmadd_ps(wv, x1, b1);
+        b2 = _mm256_fmadd_ps(wv, x2, b2);
+        wv = _mm256_broadcast_ss(w + 2);
+        c0 = _mm256_fmadd_ps(wv, x0, c0);
+        c1 = _mm256_fmadd_ps(wv, x1, c1);
+        c2 = _mm256_fmadd_ps(wv, x2, c2);
+        wv = _mm256_broadcast_ss(w + 3);
+        d0 = _mm256_fmadd_ps(wv, x0, d0);
+        d1 = _mm256_fmadd_ps(wv, x1, d1);
+        d2 = _mm256_fmadd_ps(wv, x2, d2);
+    }
+    _mm256_storeu_ps(out, a0); _mm256_storeu_ps(out + 8, a1); _mm256_storeu_ps(out + 16, a2);
+    out += out_stride;
+    _mm256_storeu_ps(out, b0); _mm256_storeu_ps(out + 8, b1); _mm256_storeu_ps(out + 16, b2);
+    out += out_stride;
+    _mm256_storeu_ps(out, c0); _mm256_storeu_ps(out + 8, c1); _mm256_storeu_ps(out + 16, c2);
+    out += out_stride;
+    _mm256_storeu_ps(out, d0); _mm256_storeu_ps(out + 8, d1); _mm256_storeu_ps(out + 16, d2);
+}
+
+ARCANE_VOICE_INLINE_AVX2 void ukernel_avx2(const float* in, size_t in_stride, size_t channels,
+                                           size_t kernel, size_t dilation, const float* w,
+                                           const float* bias, float* out, size_t out_stride) {
     __m256 a0 = _mm256_set1_ps(bias[0]), a1 = a0, a2 = a0;
     __m256 b0 = _mm256_set1_ps(bias[1]), b1 = b0, b2 = b0;
     __m256 c0 = _mm256_set1_ps(bias[2]), c1 = c0, c2 = c0;
@@ -299,24 +463,74 @@ ARCANE_VOICE_TARGET_AVX2 inline void ukernel_avx2(const float* in, size_t in_str
     out += out_stride;
     _mm256_storeu_ps(out, d0); _mm256_storeu_ps(out + 8, d1); _mm256_storeu_ps(out + 16, d2);
 }
-#endif
 
-inline void ukernel(const float* in, size_t in_stride, size_t channels, size_t kernel, size_t dilation,
-                    const float* w, const float* bias, float* out, size_t out_stride) {
-#if ARCANE_VOICE_SIMD_X86
-    if (simd::has_avx2_fma_f16c()) {
-        ukernel_avx2(in, in_stride, channels, kernel, dilation, w, bias, out, out_stride);
+ARCANE_VOICE_TARGET_AVX2 inline void conv_region_avx2(const float* in, size_t in_stride, size_t in_ch,
+                                                      size_t kernel, size_t dilation, const float* packed,
+                                                      const float* bias, size_t out_ch, float* out,
+                                                      size_t out_stride, size_t g0, size_t g1, size_t t0,
+                                                      size_t t1) {
+    constexpr size_t kBlock = 8 * kNR; // keep the active input window inside L2
+    const size_t group = in_ch * kernel * kMR;
+    static constexpr float kZeroBias[kMR] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(32) float tmp[kMR * kNR];
+    if (kernel == 1) {
+        for (size_t tb = t0; tb < t1; tb += kBlock) {
+            const size_t te = std::min(t1, tb + kBlock);
+            for (size_t g = g0; g < g1; ++g) {
+                const float* w = packed + g * group;
+                const float* b = bias ? bias + g * kMR : kZeroBias;
+                const size_t rows = std::min(kMR, out_ch - g * kMR);
+                for (size_t t = tb; t < te; t += kNR) {
+                    const size_t cols = std::min(kNR, te - t);
+                    float* o = out + g * kMR * out_stride + t;
+                    if (rows == kMR && cols == kNR) {
+                        ukernel_avx2_k1(in + t, in_stride, in_ch, w, b, o, out_stride);
+                    } else {
+                        ukernel_avx2_k1(in + t, in_stride, in_ch, w, b, tmp, kNR);
+                        for (size_t r = 0; r < rows; ++r) {
+                            std::copy(tmp + r * kNR, tmp + r * kNR + cols, o + r * out_stride);
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
-#endif
-    ukernel_scalar(in, in_stride, channels, kernel, dilation, w, bias, out, out_stride);
+    for (size_t tb = t0; tb < t1; tb += kBlock) {
+        const size_t te = std::min(t1, tb + kBlock);
+        for (size_t g = g0; g < g1; ++g) {
+            const float* w = packed + g * group;
+            const float* b = bias ? bias + g * kMR : kZeroBias;
+            const size_t rows = std::min(kMR, out_ch - g * kMR);
+            for (size_t t = tb; t < te; t += kNR) {
+                const size_t cols = std::min(kNR, te - t);
+                float* o = out + g * kMR * out_stride + t;
+                if (rows == kMR && cols == kNR) {
+                    ukernel_avx2(in + t, in_stride, in_ch, kernel, dilation, w, b, o, out_stride);
+                } else {
+                    ukernel_avx2(in + t, in_stride, in_ch, kernel, dilation, w, b, tmp, kNR);
+                    for (size_t r = 0; r < rows; ++r) {
+                        std::copy(tmp + r * kNR, tmp + r * kNR + cols, o + r * out_stride);
+                    }
+                }
+            }
+        }
+    }
 }
+#endif
 
 // Computes output channels [4*g0, min(4*g1, out_ch)) for times [t0, t1). `in` addresses the
 // input sample that kernel tap 0 sees at t = 0; t0 must be a multiple of kNR.
 inline void conv_region(const float* in, size_t in_stride, size_t in_ch, size_t kernel, size_t dilation,
                         const float* packed, const float* bias, size_t out_ch, float* out,
                         size_t out_stride, size_t g0, size_t g1, size_t t0, size_t t1) {
+#if ARCANE_VOICE_SIMD_X86
+    if (simd::has_avx2_fma_f16c()) {
+        conv_region_avx2(in, in_stride, in_ch, kernel, dilation, packed, bias, out_ch, out, out_stride,
+                         g0, g1, t0, t1);
+        return;
+    }
+#endif
     constexpr size_t kBlock = 8 * kNR; // keep the active input window inside L2
     const size_t group = in_ch * kernel * kMR;
     static constexpr float kZeroBias[kMR] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -331,9 +545,9 @@ inline void conv_region(const float* in, size_t in_stride, size_t in_ch, size_t 
                 const size_t cols = std::min(kNR, te - t);
                 float* o = out + g * kMR * out_stride + t;
                 if (rows == kMR && cols == kNR) {
-                    ukernel(in + t, in_stride, in_ch, kernel, dilation, w, b, o, out_stride);
+                    ukernel_scalar(in + t, in_stride, in_ch, kernel, dilation, w, b, o, out_stride);
                 } else {
-                    ukernel(in + t, in_stride, in_ch, kernel, dilation, w, b, tmp, kNR);
+                    ukernel_scalar(in + t, in_stride, in_ch, kernel, dilation, w, b, tmp, kNR);
                     for (size_t r = 0; r < rows; ++r) {
                         std::copy(tmp + r * kNR, tmp + r * kNR + cols, o + r * out_stride);
                     }
@@ -549,7 +763,15 @@ ARCANE_VOICE_TARGET_AVX2 inline void mean_var_avx2(const float* x, size_t n, dou
     double s = 0.0, q = 0.0;
     for (size_t i = 0; i < n8;) {
         const size_t e = std::min(n8, i + 256);
-        __m256 acc = _mm256_setzero_ps();
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (; i + 32 <= e; i += 32) {
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(x + i));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(x + i + 8));
+            a2 = _mm256_add_ps(a2, _mm256_loadu_ps(x + i + 16));
+            a3 = _mm256_add_ps(a3, _mm256_loadu_ps(x + i + 24));
+        }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
         for (; i < e; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(x + i));
         s += static_cast<double>(simd::simd_detail::hsum256_ps(acc));
     }
@@ -558,7 +780,19 @@ ARCANE_VOICE_TARGET_AVX2 inline void mean_var_avx2(const float* x, size_t n, dou
     const __m256 m = _mm256_set1_ps(static_cast<float>(mean));
     for (size_t i = 0; i < n8;) {
         const size_t e = std::min(n8, i + 256);
-        __m256 acc = _mm256_setzero_ps();
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (; i + 32 <= e; i += 32) {
+            const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(x + i), m);
+            const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(x + i + 8), m);
+            const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(x + i + 16), m);
+            const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(x + i + 24), m);
+            a0 = _mm256_fmadd_ps(d0, d0, a0);
+            a1 = _mm256_fmadd_ps(d1, d1, a1);
+            a2 = _mm256_fmadd_ps(d2, d2, a2);
+            a3 = _mm256_fmadd_ps(d3, d3, a3);
+        }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
         for (; i < e; i += 8) {
             const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(x + i), m);
             acc = _mm256_fmadd_ps(d, d, acc);
@@ -573,7 +807,7 @@ ARCANE_VOICE_TARGET_AVX2 inline void mean_var_avx2(const float* x, size_t n, dou
 }
 
 // sin(x)^2 has period pi, so reduce to [-pi/2, pi/2] and ignore the sign.
-ARCANE_VOICE_TARGET_AVX2 inline __m256 sin_squared_avx2(__m256 x) {
+ARCANE_VOICE_INLINE_AVX2 __m256 sin_squared_avx2(__m256 x) {
     const __m256 j = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.318309886183790672f)),
                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     __m256 r = _mm256_fnmadd_ps(j, _mm256_set1_ps(3.14159274101257324f), x);
@@ -587,6 +821,10 @@ ARCANE_VOICE_TARGET_AVX2 inline __m256 sin_squared_avx2(__m256 x) {
     const __m256 s = _mm256_fmadd_ps(_mm256_mul_ps(p, r2), r, r);
     __m256 res = _mm256_mul_ps(s, s);
     // Large |x| loses float range-reduction precision (and Inf/NaN follow std::sin).
+    const __m256 abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    if (_mm256_movemask_ps(_mm256_cmp_ps(abs_x, _mm256_set1_ps(1e5f), _CMP_LT_OQ)) == 0xFF) {
+        return res;
+    }
     alignas(32) float in_lanes[8];
     alignas(32) float out_lanes[8];
     _mm256_store_ps(in_lanes, x);
@@ -605,28 +843,54 @@ ARCANE_VOICE_TARGET_AVX2 inline void affine_act_avx2(const float* x, float* y, s
     const float safe_p = (act == Act::snake && std::abs(param) < 1e-6f) ? 1e-6f : param;
     const __m256 vm = _mm256_set1_ps(mean), vs = _mm256_set1_ps(scale), vo = _mm256_set1_ps(shift);
     const __m256 vp = _mm256_set1_ps(safe_p), vinv = _mm256_set1_ps(act == Act::snake ? 1.0f / safe_p : 0.0f);
-    for (size_t i = 0; i < n; i += 8) {
-        alignas(32) float lanes[8] = {};
-        const size_t m = std::min<size_t>(8, n - i);
-        __m256 v;
-        if (m == 8) {
-            v = _mm256_loadu_ps(x + i);
-        } else {
-            for (size_t k = 0; k < m; ++k) lanes[k] = x[i + k];
-            v = _mm256_load_ps(lanes);
+    size_t i = 0;
+    if (act == Act::snake) {
+        for (; i + 16 <= n; i += 16) {
+            __m256 v0 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm), vs, vo);
+            __m256 v1 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i + 8), vm), vs, vo);
+            v0 = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v0)), vinv, v0);
+            v1 = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v1)), vinv, v1);
+            _mm256_storeu_ps(y + i, v0);
+            _mm256_storeu_ps(y + i + 8, v1);
         }
-        v = _mm256_fmadd_ps(_mm256_sub_ps(v, vm), vs, vo);
+    } else if (act == Act::leaky) {
+        for (; i + 16 <= n; i += 16) {
+            __m256 v0 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm), vs, vo);
+            __m256 v1 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i + 8), vm), vs, vo);
+            v0 = _mm256_blendv_ps(v0, _mm256_mul_ps(v0, vp), v0);
+            v1 = _mm256_blendv_ps(v1, _mm256_mul_ps(v1, vp), v1);
+            _mm256_storeu_ps(y + i, v0);
+            _mm256_storeu_ps(y + i + 8, v1);
+        }
+    } else {
+        for (; i + 16 <= n; i += 16) {
+            __m256 v0 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm), vs, vo);
+            __m256 v1 = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i + 8), vm), vs, vo);
+            _mm256_storeu_ps(y + i, v0);
+            _mm256_storeu_ps(y + i + 8, v1);
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm), vs, vo);
         if (act == Act::leaky) {
             v = _mm256_blendv_ps(v, _mm256_mul_ps(v, vp), v);
         } else if (act == Act::snake) {
             v = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v)), vinv, v);
         }
-        if (m == 8) {
-            _mm256_storeu_ps(y + i, v);
-        } else {
-            _mm256_store_ps(lanes, v);
-            for (size_t k = 0; k < m; ++k) y[i + k] = lanes[k];
+        _mm256_storeu_ps(y + i, v);
+    }
+    if (i < n) {
+        alignas(32) float lanes[8] = {};
+        const size_t m = n - i;
+        for (size_t k = 0; k < m; ++k) lanes[k] = x[i + k];
+        __m256 v = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_load_ps(lanes), vm), vs, vo);
+        if (act == Act::leaky) {
+            v = _mm256_blendv_ps(v, _mm256_mul_ps(v, vp), v);
+        } else if (act == Act::snake) {
+            v = _mm256_fmadd_ps(sin_squared_avx2(_mm256_mul_ps(vp, v)), vinv, v);
         }
+        _mm256_store_ps(lanes, v);
+        for (size_t k = 0; k < m; ++k) y[i + k] = lanes[k];
     }
 }
 
@@ -634,6 +898,31 @@ ARCANE_VOICE_TARGET_AVX2 inline void exp_avx2(const float* x, float* y, size_t n
     size_t i = 0;
     for (; i + 8 <= n; i += 8) _mm256_storeu_ps(y + i, simd::simd_detail::exp256_ps(_mm256_loadu_ps(x + i)));
     for (; i < n; ++i) y[i] = std::exp(x[i]);
+}
+
+ARCANE_VOICE_TARGET_AVX2 inline void add_row_avx2(float* p, const float* q, size_t n, float scale) {
+    size_t t = 0;
+    if (scale == 1.0f) {
+        for (; t + 16 <= n; t += 16) {
+            _mm256_storeu_ps(p + t, _mm256_add_ps(_mm256_loadu_ps(p + t), _mm256_loadu_ps(q + t)));
+            _mm256_storeu_ps(p + t + 8, _mm256_add_ps(_mm256_loadu_ps(p + t + 8), _mm256_loadu_ps(q + t + 8)));
+        }
+        for (; t + 8 <= n; t += 8) {
+            _mm256_storeu_ps(p + t, _mm256_add_ps(_mm256_loadu_ps(p + t), _mm256_loadu_ps(q + t)));
+        }
+        for (; t < n; ++t) p[t] = p[t] + q[t];
+    } else {
+        const __m256 vs = _mm256_set1_ps(scale);
+        for (; t + 16 <= n; t += 16) {
+            _mm256_storeu_ps(p + t, _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(p + t), _mm256_loadu_ps(q + t)), vs));
+            _mm256_storeu_ps(p + t + 8,
+                             _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(p + t + 8), _mm256_loadu_ps(q + t + 8)), vs));
+        }
+        for (; t + 8 <= n; t += 8) {
+            _mm256_storeu_ps(p + t, _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(p + t), _mm256_loadu_ps(q + t)), vs));
+        }
+        for (; t < n; ++t) p[t] = (p[t] + q[t]) * scale;
+    }
 }
 #endif
 
@@ -700,10 +989,17 @@ inline void add_in_place(ThreadPool& pool, Mat& a, const Mat& b, float scale = 1
     if (a.channels() != b.channels() || a.length() != b.length()) {
         throw std::invalid_argument("kokoro: add shape mismatch");
     }
+    const size_t len = a.length();
+#if ARCANE_VOICE_SIMD_X86
+    if (simd::has_avx2_fma_f16c()) {
+        pool.parallel_for(a.channels(), [&](size_t c) { add_row_avx2(a.row(c), b.row(c), len, scale); });
+        return;
+    }
+#endif
     pool.parallel_for(a.channels(), [&](size_t c) {
         float* p = a.row(c);
         const float* q = b.row(c);
-        for (size_t t = 0; t < a.length(); ++t) p[t] = (p[t] + q[t]) * scale;
+        for (size_t t = 0; t < len; ++t) p[t] = (p[t] + q[t]) * scale;
     });
 }
 
@@ -779,43 +1075,46 @@ public:
         const Mat gates[2] = {dir_[0].input(pool, x), dir_[1].input(pool, x)};
         Mat y(2 * hidden_, len);
         pool.parallel_for(2, [&](size_t d) {
-            std::vector<float> h(hidden_, 0.0f), c(hidden_, 0.0f), g(4 * hidden_), e(4 * hidden_);
-            for (size_t step = 0; step < len; ++step) {
-                const size_t t = d == 0 ? step : len - 1 - step;
-                for (size_t r = 0; r < g.size(); ++r) g[r] = gates[d].row(r)[t];
-                for (size_t r = 0; r < g.size(); r += kPanel) {
-                    add_panel(dir_[d].hh.data() + r * hidden_, h.data(), hidden_, g.data() + r);
-                }
-                // sigmoid(v) = 1 / (1 + exp(-v)); tanh(v) = 1 - 2 / (1 + exp(2v))
-                for (size_t r = 0; r < g.size(); ++r) g[r] = r / hidden_ == 2 ? 2.0f * g[r] : -g[r];
-                vexp(g.data(), e.data(), e.size());
-                for (size_t i = 0; i < hidden_; ++i) {
-                    c[i] = c[i] / (1.0f + e[hidden_ + i]) +
-                           (1.0f - 2.0f / (1.0f + e[2 * hidden_ + i])) / (1.0f + e[i]);
-                    g[i] = 2.0f * c[i];
-                }
-                vexp(g.data(), g.data(), hidden_);
-                for (size_t i = 0; i < hidden_; ++i) {
-                    h[i] = (1.0f - 2.0f / (1.0f + g[i])) / (1.0f + e[3 * hidden_ + i]);
-                    y.row(d * hidden_ + i)[t] = h[i];
-                }
+#if ARCANE_VOICE_SIMD_X86
+            if (simd::has_avx2_fma_f16c()) {
+                run_dir_avx2(dir_[d].hh.data(), gates[d], y, d, hidden_, len);
+                return;
             }
+#endif
+            run_dir_scalar(dir_[d].hh.data(), gates[d], y, d, hidden_, len);
         });
         return y;
     }
 
 private:
-    // y[0..kPanel) += W h for one column-major panel.
-    static void add_panel(const float* w, const float* h, size_t cols, float* y) {
-#if ARCANE_VOICE_SIMD_X86
-        if (simd::has_avx2_fma_f16c()) { add_panel_avx2(w, h, cols, y); return; }
-#endif
-        for (size_t c = 0; c < cols; ++c, w += kPanel) {
-            for (size_t r = 0; r < kPanel; ++r) y[r] += w[r] * h[c];
+    static void run_dir_scalar(const float* hh, const Mat& gates, Mat& y, size_t d, size_t hidden, size_t len) {
+        std::vector<float> h(hidden, 0.0f), c(hidden, 0.0f), g(4 * hidden), e(4 * hidden);
+        for (size_t step = 0; step < len; ++step) {
+            const size_t t = d == 0 ? step : len - 1 - step;
+            for (size_t r = 0; r < g.size(); ++r) g[r] = gates.row(r)[t];
+            for (size_t r = 0; r < g.size(); r += kPanel) {
+                const float* w = hh + r * hidden;
+                float* dst = g.data() + r;
+                for (size_t col = 0; col < hidden; ++col, w += kPanel) {
+                    for (size_t rr = 0; rr < kPanel; ++rr) dst[rr] += w[rr] * h[col];
+                }
+            }
+            for (size_t r = 0; r < g.size(); ++r) g[r] = r / hidden == 2 ? 2.0f * g[r] : -g[r];
+            for (size_t r = 0; r < e.size(); ++r) e[r] = std::exp(g[r]);
+            for (size_t i = 0; i < hidden; ++i) {
+                c[i] = c[i] / (1.0f + e[hidden + i]) +
+                       (1.0f - 2.0f / (1.0f + e[2 * hidden + i])) / (1.0f + e[i]);
+                g[i] = 2.0f * c[i];
+            }
+            for (size_t i = 0; i < hidden; ++i) g[i] = std::exp(g[i]);
+            for (size_t i = 0; i < hidden; ++i) {
+                h[i] = (1.0f - 2.0f / (1.0f + g[i])) / (1.0f + e[3 * hidden + i]);
+                y.row(d * hidden + i)[t] = h[i];
+            }
         }
     }
 #if ARCANE_VOICE_SIMD_X86
-    ARCANE_VOICE_TARGET_AVX2 static void add_panel_avx2(const float* w, const float* h, size_t cols, float* y) {
+    ARCANE_VOICE_INLINE_AVX2 static void add_panel_avx2(const float* w, const float* h, size_t cols, float* y) {
         __m256 a[8];
         for (size_t i = 0; i < 8; ++i) a[i] = _mm256_loadu_ps(y + 8 * i);
         for (size_t c = 0; c < cols; ++c, w += kPanel) {
@@ -823,6 +1122,33 @@ private:
             for (size_t i = 0; i < 8; ++i) a[i] = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w + 8 * i), a[i]);
         }
         for (size_t i = 0; i < 8; ++i) _mm256_storeu_ps(y + 8 * i, a[i]);
+    }
+    ARCANE_VOICE_TARGET_AVX2 static void run_dir_avx2(const float* hh, const Mat& gates, Mat& y, size_t d,
+                                                      size_t hidden, size_t len) {
+        std::vector<float> h(hidden, 0.0f), c(hidden, 0.0f), g(4 * hidden), e(4 * hidden);
+        for (size_t step = 0; step < len; ++step) {
+            const size_t t = d == 0 ? step : len - 1 - step;
+            for (size_t r = 0; r < g.size(); ++r) g[r] = gates.row(r)[t];
+            for (size_t r = 0; r < g.size(); r += kPanel) {
+                add_panel_avx2(hh + r * hidden, h.data(), hidden, g.data() + r);
+            }
+            for (size_t r = 0; r < g.size(); ++r) g[r] = r / hidden == 2 ? 2.0f * g[r] : -g[r];
+            for (size_t r = 0; r + 8 <= e.size(); r += 8) {
+                _mm256_storeu_ps(e.data() + r, simd::simd_detail::exp256_ps(_mm256_loadu_ps(g.data() + r)));
+            }
+            for (size_t i = 0; i < hidden; ++i) {
+                c[i] = c[i] / (1.0f + e[hidden + i]) +
+                       (1.0f - 2.0f / (1.0f + e[2 * hidden + i])) / (1.0f + e[i]);
+                g[i] = 2.0f * c[i];
+            }
+            for (size_t i = 0; i + 8 <= hidden; i += 8) {
+                _mm256_storeu_ps(g.data() + i, simd::simd_detail::exp256_ps(_mm256_loadu_ps(g.data() + i)));
+            }
+            for (size_t i = 0; i < hidden; ++i) {
+                h[i] = (1.0f - 2.0f / (1.0f + g[i])) / (1.0f + e[3 * hidden + i]);
+                y.row(d * hidden + i)[t] = h[i];
+            }
+        }
     }
 #endif
 
@@ -1369,6 +1695,7 @@ public:
             throw std::invalid_argument("kokoro: speed must be in [0.25, 4.0]");
         }
         load_voice(voice);
+        ScopedMatCache mat_cache_guard(mat_cache_);
         const float* ref = voices_.at(voice).data() + std::min(ids.size() - 1, kVoiceRows - 1) * 2 * kStyle;
         const float* s_dec = ref;           // first half: decoder / timbre style
         const float* s_pred = ref + kStyle; // second half: prosody style
@@ -1903,6 +2230,7 @@ private:
 
     std::string dir_;
     detail::ThreadPool pool_;
+    detail::MatCache mat_cache_;
     KokoroTokenizer tokenizer_;
     std::unordered_map<std::string, std::vector<float>> voices_;
 

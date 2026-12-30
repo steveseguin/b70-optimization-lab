@@ -266,6 +266,36 @@ class SyntheticTree(unittest.TestCase):
         self.assertFalse(report["headers"])
         self.assertEqual(self.cli("--check")[0], 1)
 
+    def test_muse_wide_cache_and_qwen35_tap_bridges_reject_leaks(self):
+        muse = "src/models/muse_tu.cpp"
+        muse_api = "src/models/muse_wide_cache_api.hpp"
+        q35_tap = "src/models/qwen35_tap.hpp"
+        self.files.update({
+            muse: '#include "muse_wide_cache_api.hpp"',
+            Q35: '#include "qwen35_tap.hpp"',
+            MAIN: '#include "../src/models/muse_wide_cache_api.hpp"\n#include "../src/models/qwen35_tap.hpp"',
+            muse_api: "#include <cstdint>\n",
+            q35_tap: "#include <vector>\n",
+            "src/models/muse_glimmer_graph.hpp": "",
+            "src/models/qwen35_graph.hpp": "",
+        })
+        self.assertEqual(self.cli("--check")[0], 0)
+        # Bridge importing a private Muse graph header must fail --check.
+        self.files[muse_api] = '#include "muse_glimmer_graph.hpp"\n'
+        self.assertEqual(self.cli("--check")[0], 1)
+        self.files[muse_api] = "#include <cstdint>\n"
+        # Unrelated TU importing muse_wide_cache_api.hpp must fail --check.
+        self.files[Q4] = '#include "muse_wide_cache_api.hpp"'
+        self.assertEqual(self.cli("--check")[0], 1)
+        self.files[Q4] = ""
+        # Bridge importing a private Qwen3.5 graph header must fail --check.
+        self.files[q35_tap] = '#include "qwen35_graph.hpp"\n'
+        self.assertEqual(self.cli("--check")[0], 1)
+        self.files[q35_tap] = "#include <vector>\n"
+        # Unrelated TU importing qwen35_tap.hpp must fail --check.
+        self.files[Q4] = '#include "qwen35_tap.hpp"'
+        self.assertEqual(self.cli("--check")[0], 1)
+
     def test_missing_translation_unit_is_an_input_error(self):
         del self.files[INK]
         with self.assertRaisesRegex(ValueError, INK):
@@ -361,6 +391,21 @@ class ArcaneTree(unittest.TestCase):
         self.assertIsNone(analyzer.boundary(MAIN, MAIN, shared))
         self.assertIsNotNone(analyzer.boundary(MAIN, MAIN, private))
         self.assertIsNotNone(analyzer.boundary(MAIN, shared, private))
+
+    def test_muse_wide_cache_api_and_qwen35_tap_boundaries(self):
+        muse = "src/models/muse_tu.cpp"
+        muse_api = "src/models/muse_wide_cache_api.hpp"
+        q35_tap = "src/models/qwen35_tap.hpp"
+        headers = self.report["headers"]
+        # Both narrow host-only bridge headers have exact 2-TU fanout and zero local includes.
+        self.assertEqual(headers[muse_api]["tus"], [muse, MAIN])
+        self.assertEqual(self.report["includes"][muse_api], [])
+        self.assertNotIn(muse_api, self.report["includes"]["include/runtime/pack_abi.hpp"])
+        self.assertNotIn("src/models/muse_glimmer_graph.hpp", self.report["tus"][MAIN]["headers"])
+        self.assertNotIn("include/runtime/device.hpp", self.report["tus"][MAIN]["headers"])
+        self.assertEqual(headers[q35_tap]["tus"], [Q35, MAIN])
+        self.assertEqual(self.report["includes"][q35_tap], [])
+        self.assertNotIn("src/models/qwen35_graph.hpp", self.report["tus"][MAIN]["headers"])
 
     def test_host_sampler_and_qwen_repack_boundaries(self):
         headers = self.report["headers"]

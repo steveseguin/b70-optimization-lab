@@ -506,7 +506,7 @@ int main() {
                 uint8_t* tmp = nullptr;
                 size_t tmp_cap = 0, vram_total = 0;
                 const bool ok = m::repack_q8_0_expert_bank_inplace(q, ctx, d_bank.as<uint8_t>(), wtype, ne, N, K, tmp, tmp_cap,
-                                                                   0, vram_total);
+                                                                   eb, vram_total);
                 std::vector<uint8_t> got(raw.size());
                 q.memcpy(got.data(), d_bank.ptr, got.size()).wait_and_throw();
                 const size_t bd = byte_diffs(got.data(), expected.data(), expected.size());
@@ -559,7 +559,7 @@ int main() {
                 uint32_t wtype = b70::GGML_Q8_0;
                 uint8_t* tmp = nullptr;
                 size_t tmp_cap = 0;
-                const bool ok_bank = m::repack_matrices_inplace(q, ctx, d_bank.as<uint8_t>(), wtype, ne, N, K, tmp, tmp_cap, 0, 0);
+                const bool ok_bank = m::repack_matrices_inplace(q, ctx, d_bank.as<uint8_t>(), wtype, ne, N, K, tmp, tmp_cap, eb, 0);
                 std::vector<uint8_t> got(raw.size());
                 q.memcpy(got.data(), d_bank.ptr, got.size()).wait_and_throw();
                 for (int e = 0; e < ne; ++e)
@@ -1016,6 +1016,99 @@ int main() {
                 std::cout << "[moe DPAS ne=8] M=8 ff=1024 E=1024 relL2=" << cs.relL2 << " max_abs=" << cs.max_abs
                           << " nonfinite=" << cs.nonfinite << "\n";
                 check(ok && cs.nonfinite == 0 && cs.relL2 <= 4e-4, "DPAS ne=8 ff=1024 E=1024 relL2 <= 4e-4 vs oracle");
+            }
+
+            // Tiles of 16 hits around both edges: up to 8 hits skip the second half, 17 open a second tile.
+            {
+                // One expert takes `cnt` of 17 tokens and the others have no expert. The sets are nested, so a token has the same bits in
+                // every run that has it: neither its place in a tile, nor the padding, nor the second half may show.
+                const int ne = 8, ff = 1024, K = 1024, M = 17, tk = 1, expert = 5;
+                Bank sbank(q, ne, ff, K, 0xD16D16ull, true, false, true);
+                std::vector<float> hx, hw;
+                fill_x_vec(hx, M, K, 0xD1601ull);
+                fill_w_vec(hw, M, tk, 0xD1602ull);
+                const size_t act_floats = size_t(M) * size_t(ff), rec_floats = m::record_bytes(ff) / sizeof(float);
+                const uint32_t mark = 0x7FC0BEEFu;   // a NaN: also shows if a kernel reads what none has written
+                std::vector<float> full;             // of cnt = 17
+                for (int cnt : {17, 16, 15, 9, 8, 7, 1}) {
+                    const std::string tag = " cnt=" + std::to_string(cnt);
+                    MoeWork w(q, M, tk, ne, ff, K, false);
+                    const size_t sb = m::q8p_moe_scratch_bytes(M, tk, ne, ff, K, false);
+                    std::vector<int32_t> hids(size_t(M), -1);
+                    for (int i = 0; i < cnt; ++i) hids[size_t(i * 5 % M)] = expert;
+                    q.memcpy(w.x->ptr, hx.data(), hx.size() * sizeof(float)).wait_and_throw();
+                    q.memcpy(w.ids->ptr, hids.data(), hids.size() * sizeof(int32_t)).wait_and_throw();
+                    q.memcpy(w.wts->ptr, hw.data(), hw.size() * sizeof(float)).wait_and_throw();
+                    q.fill(w.act->as<uint32_t>(), mark, act_floats).wait_and_throw();
+                    q.fill(w.scratch->as<uint32_t>(), mark, (sb + 256) / 4).wait_and_throw();
+                    const bool ok = launch_and_wait(q, sbank, w, M, tk, ne, ff, K, false);
+                    std::vector<float> out(size_t(M) * size_t(K)), ref(out.size());
+                    std::vector<uint32_t> act(act_floats), tail(64), plan(16 + 2 * 32);
+                    q.memcpy(out.data(), w.out->ptr, out.size() * sizeof(float)).wait_and_throw();
+                    q.memcpy(act.data(), w.act->ptr, act.size() * sizeof(uint32_t)).wait_and_throw();
+                    q.memcpy(tail.data(), w.scratch->as<uint8_t>() + sb, 256).wait_and_throw();
+                    q.memcpy(plan.data(), w.scratch->ptr, plan.size() * sizeof(uint32_t)).wait_and_throw();
+                    cpu_moe_exact(sbank.gate_h.data(), sbank.up_h.data(), sbank.down_h.data(), ne, ff, K, tk, M, hx.data(), hids.data(),
+                                  hw.data(), ref.data());
+                    const CmpStats cs = compare_f32(out.data(), ref.data(), out.size());
+                    std::cout << "[moe DPAS tile]" << tag << " relL2=" << cs.relL2 << " max_abs=" << cs.max_abs
+                              << " nonfinite=" << cs.nonfinite << "\n";
+                    check(ok && cs.nonfinite == 0 && cs.relL2 <= 4e-5, "DPAS single-expert tile relL2 <= 4e-5, no NaN/Inf" + tag);
+
+                    // The plan: the expert's tiles, then one of the tokens without an expert if there are any.
+                    const uint32_t want_tiles = uint32_t((cnt + 15) / 16 + (M - cnt + 15) / 16);
+                    bool plan_ok = plan[0] == want_tiles && plan[16] == uint32_t(expert) && plan[17] == uint32_t(std::min(cnt, 16));
+                    if (cnt == 17) plan_ok = plan_ok && plan[48] == uint32_t(expert) && plan[49] == 1u;
+                    if (cnt < 17) plan_ok = plan_ok && plan[48] == 0xFFFFFFFFu && plan[49] == uint32_t(M - cnt);
+                    for (int i = 0, m0 = 0; m0 < M; ++m0) {
+                        if (hids[size_t(m0)] != expert) continue;
+                        const size_t at = size_t(16 + i / 16 * 32 + 2 + i % 16);
+                        plan_ok = plan_ok && plan[at] == (uint32_t(m0) << 16 | uint32_t(m0));   // tk = 1: slot == token
+                        ++i;
+                    }
+                    check(plan_ok, "DPAS plan: 128-byte records of up to 16 ascending hits" + tag);
+
+                    if (cnt == 17) full = out;
+                    bool same = true, zero = true, unused = true;
+                    for (int mi = 0; mi < M; ++mi) {
+                        const float* const row = out.data() + size_t(mi) * size_t(K);
+                        const bool hit = hids[size_t(mi)] == expert;
+                        if (hit) same = same && std::memcmp(row, full.data() + size_t(mi) * size_t(K), size_t(K) * sizeof(float)) == 0;
+                        else
+                            for (int k = 0; k < K; ++k) zero = zero && std::bit_cast<uint32_t>(row[k]) == 0u;
+                        for (size_t k = hit ? rec_floats : 0; k < size_t(ff); ++k) unused = unused && act[size_t(mi) * size_t(ff) + k] == mark;
+                    }
+                    for (uint32_t v : tail) unused = unused && v == mark;
+                    check(same, "DPAS rows have the same bits in tiles of any size" + tag);
+                    check(zero, "DPAS rows without an expert are +0.0f" + tag);
+                    check(unused, "DPAS writes no activation record of a skipped slot and nothing behind the scratch" + tag);
+                }
+            }
+            {
+                // All the sizes in one plan, in the LFM2.5 shape: experts 0 .. 6 take 1, 7, 8, 9, 15, 16 and 17 pairs, expert 7 takes 50
+                // and 5 pairs have no expert, spread over 32 tokens.
+                const int ne = 8, ff = 1536, K = 2048, M = 32, tk = 4;
+                Bank sbank(q, ne, ff, K, 0xD26D26ull, true, false, true);
+                MoeWork w(q, M, tk, ne, ff, K, false);
+                std::vector<float> hx, hw, out(size_t(M) * size_t(K)), ref(size_t(M) * size_t(K));
+                std::vector<int32_t> sorted, hids(size_t(M * tk));
+                const int hits[ne] = {1, 7, 8, 9, 15, 16, 17, 50};
+                for (int e = 0; e < ne; ++e) sorted.insert(sorted.end(), size_t(hits[e]), e);
+                sorted.insert(sorted.end(), hids.size() - sorted.size(), ne);
+                for (size_t i = 0; i < hids.size(); ++i) hids[i * 37 % hids.size()] = sorted[i];
+                fill_x_vec(hx, M, K, 0xD2601ull);
+                fill_w_vec(hw, M, tk, 0xD2602ull);
+                q.memcpy(w.x->ptr, hx.data(), hx.size() * sizeof(float)).wait_and_throw();
+                q.memcpy(w.ids->ptr, hids.data(), hids.size() * sizeof(int32_t)).wait_and_throw();
+                q.memcpy(w.wts->ptr, hw.data(), hw.size() * sizeof(float)).wait_and_throw();
+                const bool ok = launch_and_wait(q, sbank, w, M, tk, ne, ff, K, false);
+                q.memcpy(out.data(), w.out->ptr, out.size() * sizeof(float)).wait_and_throw();
+                cpu_moe_exact(sbank.gate_h.data(), sbank.up_h.data(), sbank.down_h.data(), ne, ff, K, tk, M, hx.data(), hids.data(),
+                              hw.data(), ref.data());
+                const CmpStats cs = compare_f32(out.data(), ref.data(), out.size());
+                std::cout << "[moe DPAS mixed tiles] M=32 ff=1536 E=2048 relL2=" << cs.relL2 << " max_abs=" << cs.max_abs
+                          << " nonfinite=" << cs.nonfinite << "\n";
+                check(ok && cs.nonfinite == 0 && cs.relL2 <= 4e-5, "DPAS mixed tiles of 1 .. 17 hits relL2 <= 4e-5, no NaN/Inf");
             }
         }
 

@@ -108,6 +108,7 @@ struct OpsDispatchPlan {
     bool fa2_esimd = true;           // B70_FA2_ESIMD
     GqaFaXmxPlan fa_xmx{};           // B70_FA_XMX, B70_FA_XMX_EXT, B70_FA_XMX_Q8
     bool splitk = true;              // B70_GQA_SPLITK
+    bool splitk_esimd = false;       // B70_GQA_SPLITK_ESIMD: non-Lossless HD=256 FP16 GQA-4 SLM ESIMD part kernel
     bool fd_gqa8 = true;             // B70_FD_GQA8
     bool flash_decode = true;        // B70_FLASH_DECODE
     bool flash_decode_wide = true;   // B70_FLASH_DECODE_WIDE

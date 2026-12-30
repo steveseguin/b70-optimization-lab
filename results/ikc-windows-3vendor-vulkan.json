@@ -1,0 +1,855 @@
+{
+  "schema": "ikc.3vendor_vulkan_receipt.v1",
+  "generated_utc": "2026-12-30T02:22:00Z",
+  "host": {
+    "name": "AI-5090",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K (20C/20T)",
+    "os": "Microsoft Windows NT 10.0.26200.0 (Windows 11 x64)",
+    "python": "3.12.10",
+    "msvc": "19.44.35215 x64"
+  },
+  "ikc_pyz": {
+    "path": "ikc/ikc.pyz",
+    "bytes": 109569,
+    "sha256": "f3059d4e167691971b8fb9bab4da60c746aa94b220ff7702c2f60b7cfbc97546"
+  },
+  "intel_xe_lpg_calibration": {
+    "sheet": "playbook/hardware/intel-xe-lpg-265k.md",
+    "pci_id": "8086:7D67",
+    "device": {
+      "board_name": "Intel(R) Graphics",
+      "target": "Intel(R) Graphics",
+      "platform_name": "Intel(R) OpenCL Graphics (integrated)",
+      "platform_version": "OpenCL 3.0 ",
+      "driver_version": "32.0.101.9261",
+      "opencl_compute_units": 64,
+      "max_clock_mhz": 2000,
+      "wavefront_width": 0,
+      "total_global_mem_bytes": 36039991296,
+      "local_mem_bytes": 65536,
+      "max_work_group_size": 1024
+    },
+    "bandwidth_512mib_gbps": {
+      "ro": {
+        "median": 46.895,
+        "max": 51.135
+      },
+      "wo": {
+        "median": 16.767,
+        "max": 17.153
+      },
+      "copy": {
+        "median": 29.949,
+        "max": 35.436
+      },
+      "triad": {
+        "median": 21.494,
+        "max": 21.834
+      },
+      "d2d_512mib": {
+        "median": 62.529,
+        "max": 65.505
+      },
+      "d2d_256mib": {
+        "median": 64.57,
+        "max": 67.831
+      }
+    },
+    "cache_sweep": [
+      {
+        "bytes": 4096,
+        "ro_gbps": 2.154,
+        "rw_gbps": 4.335
+      },
+      {
+        "bytes": 16384,
+        "ro_gbps": 8.581,
+        "rw_gbps": 17.275
+      },
+      {
+        "bytes": 32768,
+        "ro_gbps": 17.113,
+        "rw_gbps": 34.389
+      },
+      {
+        "bytes": 65536,
+        "ro_gbps": 33.934,
+        "rw_gbps": 67.154
+      },
+      {
+        "bytes": 262144,
+        "ro_gbps": 124.769,
+        "rw_gbps": 187.229
+      },
+      {
+        "bytes": 1048576,
+        "ro_gbps": 380.868,
+        "rw_gbps": 370.75
+      },
+      {
+        "bytes": 2097152,
+        "ro_gbps": 532.965,
+        "rw_gbps": 423.79
+      },
+      {
+        "bytes": 4194304,
+        "ro_gbps": 736.786,
+        "rw_gbps": 471.664
+      },
+      {
+        "bytes": 8388608,
+        "ro_gbps": 903.191,
+        "rw_gbps": 496.93
+      },
+      {
+        "bytes": 16777216,
+        "ro_gbps": 919.235,
+        "rw_gbps": 496.815
+      },
+      {
+        "bytes": 25165824,
+        "ro_gbps": 515.953,
+        "rw_gbps": 365.26
+      },
+      {
+        "bytes": 33554432,
+        "ro_gbps": 344.525,
+        "rw_gbps": 341.965
+      },
+      {
+        "bytes": 50331648,
+        "ro_gbps": 360.209,
+        "rw_gbps": 258.299
+      },
+      {
+        "bytes": 67108864,
+        "ro_gbps": 360.186,
+        "rw_gbps": 106.537
+      },
+      {
+        "bytes": 134217728,
+        "ro_gbps": 63.205,
+        "rw_gbps": 60.74
+      },
+      {
+        "bytes": 268435456,
+        "ro_gbps": 51.1,
+        "rw_gbps": 31.735
+      },
+      {
+        "bytes": 536870912,
+        "ro_gbps": 48.629,
+        "rw_gbps": 27.698
+      }
+    ],
+    "launch_latency_us": {
+      "single_sync_median": 3.8,
+      "single_sync_min": 3.2,
+      "single_sync_p90": 4.0,
+      "single_sync_max": 2274.0,
+      "burst_500_host_us_per_k": 1.257,
+      "burst_500_gpu_us_per_k": 1.255
+    },
+    "pcie_unified_gbps": {
+      "sizes": [
+        {
+          "bytes": 4096,
+          "pinned_h2d": 2.459,
+          "pinned_d2h": 2.459,
+          "pageable_h2d": 1.356,
+          "pageable_d2h": 2.622,
+          "pinned_h2d_us": 1.666
+        },
+        {
+          "bytes": 262144,
+          "pinned_h2d": 50.335,
+          "pinned_d2h": 56.565,
+          "pageable_h2d": 23.743,
+          "pageable_d2h": 54.135,
+          "pinned_h2d_us": 5.208
+        },
+        {
+          "bytes": 1048576,
+          "pinned_h2d": 66.452,
+          "pinned_d2h": 73.751,
+          "pageable_h2d": 36.606,
+          "pageable_d2h": 68.962,
+          "pinned_h2d_us": 15.781
+        },
+        {
+          "bytes": 16777216,
+          "pinned_h2d": 44.628,
+          "pinned_d2h": 46.164,
+          "pageable_h2d": 23.957,
+          "pageable_d2h": 19.056,
+          "pinned_h2d_us": 375.938
+        },
+        {
+          "bytes": 67108864,
+          "pinned_h2d": 29.807,
+          "pinned_d2h": 31.697,
+          "pageable_h2d": 16.603,
+          "pageable_d2h": 14.009,
+          "pinned_h2d_us": 2251.51
+        },
+        {
+          "bytes": 268435456,
+          "pinned_h2d": 30.001,
+          "pinned_d2h": 31.116,
+          "pageable_h2d": 17.269,
+          "pageable_d2h": 17.281,
+          "pinned_h2d_us": 8947.812
+        }
+      ]
+    }
+  },
+  "three_vendor_q8_0_planar_proof": {
+    "layout_id": "ikc:layout/q8_0-planar@1",
+    "packer_header": "spec/ikc/reference/ikc_q8_0_planar.h",
+    "shared_cpu_packed_buffers": {
+      "q8p_1024x1024_packed.bin": {
+        "bytes": 1114112,
+        "sha256": "ea4158b9bc39fd75fb97890a65e7196dce05ed2e5ea124f7b9c3fdde0af563d2"
+      },
+      "q8p_1024x1024_x.bin": {
+        "bytes": 32768,
+        "sha256": "15f7942e821e40aa3e59201ca059f041fe7e9252716b937cd27433a3504f1a05"
+      },
+      "q8p_1024x1024_ref_fp64.bin": {
+        "bytes": 65536,
+        "sha256": "ece761ce15f477ed12a7e06d284bbfc2aba509c1effc58f4990c7ee7d7b9af49"
+      },
+      "q8p_4096x4096_packed.bin": {
+        "bytes": 17825792,
+        "sha256": "85ad1c439a45cfa689e517292d5957e75792a650a244bf20f212fa7d1a2f07f8"
+      },
+      "q8p_4096x4096_x.bin": {
+        "bytes": 131072,
+        "sha256": "056c97daa0cb9f5edee398bbd54ca17cb5312746c367e2768f9ffb7bdb5020d1"
+      },
+      "q8p_4096x4096_ref_fp64.bin": {
+        "bytes": 262144,
+        "sha256": "ef39c3c91c3ad682d2db9f3420f9784493cc519976add848b40471d707e1a9d4"
+      }
+    },
+    "vendors": [
+      "NVIDIA TITAN RTX (sm_75, CUDA)",
+      "AMD Radeon RX 9060 XT (gfx1200, OpenCL)",
+      "Intel Graphics 8086:7D67 (Xe-LPG, OpenCL)"
+    ],
+    "bit_exact_cross_vendor": {
+      "1024x1024_m8_fp32_intel_vs_nvidia": {
+        "max_abs": 0.0,
+        "rel_l2": 0.0
+      },
+      "1024x1024_m8_fp16_intel_vs_nvidia": {
+        "max_abs": 0.0,
+        "rel_l2": 0.0
+      },
+      "4096x4096_m8_fp32_intel_vs_nvidia": {
+        "max_abs": 0.0,
+        "rel_l2": 0.0
+      },
+      "4096x4096_m8_fp16_intel_vs_nvidia": {
+        "max_abs": 0.0,
+        "rel_l2": 0.0
+      },
+      "intel_m_invariance_fp32": 0.0,
+      "intel_m_invariance_fp16": 0.0
+    },
+    "intel_raw_samples": {
+      "1024x1024": {
+        "N": 1024,
+        "K": 1024,
+        "packed_bytes": 1114112,
+        "fp32_act_per_m": [
+          {
+            "M": 1,
+            "max_abs": 4.06689043e-06,
+            "rel_l2": 1.276459052e-07,
+            "median_us": 111.46,
+            "eff_gbps": 10.07
+          },
+          {
+            "M": 2,
+            "max_abs": 5.017087917e-06,
+            "rel_l2": 1.265074648e-07,
+            "median_us": 219.58,
+            "eff_gbps": 5.15
+          },
+          {
+            "M": 3,
+            "max_abs": 5.017087917e-06,
+            "rel_l2": 1.246977765e-07,
+            "median_us": 328.64,
+            "eff_gbps": 3.46
+          },
+          {
+            "M": 4,
+            "max_abs": 5.017087917e-06,
+            "rel_l2": 1.232248861e-07,
+            "median_us": 436.46,
+            "eff_gbps": 2.63
+          },
+          {
+            "M": 5,
+            "max_abs": 5.017087917e-06,
+            "rel_l2": 1.225254934e-07,
+            "median_us": 543.44,
+            "eff_gbps": 2.13
+          },
+          {
+            "M": 6,
+            "max_abs": 5.017087917e-06,
+            "rel_l2": 1.221832882e-07,
+            "median_us": 650.62,
+            "eff_gbps": 1.79
+          },
+          {
+            "M": 7,
+            "max_abs": 5.653356528e-06,
+            "rel_l2": 1.21638529e-07,
+            "median_us": 757.71,
+            "eff_gbps": 1.55
+          },
+          {
+            "M": 8,
+            "max_abs": 5.653356528e-06,
+            "rel_l2": 1.206404054e-07,
+            "median_us": 863.02,
+            "eff_gbps": 1.37
+          }
+        ],
+        "fp16_act_per_m": [
+          {
+            "M": 1,
+            "max_abs": 0.003344744823,
+            "rel_l2": 0.0001804466914,
+            "median_us": 111.77
+          },
+          {
+            "M": 2,
+            "max_abs": 0.004149069977,
+            "rel_l2": 0.0001778242269,
+            "median_us": 220.0
+          },
+          {
+            "M": 3,
+            "max_abs": 0.004149069977,
+            "rel_l2": 0.0001809041651,
+            "median_us": 330.0
+          },
+          {
+            "M": 4,
+            "max_abs": 0.004268624307,
+            "rel_l2": 0.0001793644258,
+            "median_us": 436.87
+          },
+          {
+            "M": 5,
+            "max_abs": 0.004268624307,
+            "rel_l2": 0.0001773116534,
+            "median_us": 543.44
+          },
+          {
+            "M": 6,
+            "max_abs": 0.004327161783,
+            "rel_l2": 0.0001783767697,
+            "median_us": 651.25
+          },
+          {
+            "M": 7,
+            "max_abs": 0.004327161783,
+            "rel_l2": 0.0001793784901,
+            "median_us": 758.33
+          },
+          {
+            "M": 8,
+            "max_abs": 0.004429170412,
+            "rel_l2": 0.000180344846,
+            "median_us": 864.48
+          }
+        ],
+        "m_invariance_max_abs_fp32": 0.0,
+        "m_invariance_max_abs_fp16": 0.0,
+        "intel_vs_nvidia_m8_fp32": {
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "intel_vs_nvidia_m8_fp16": {
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        }
+      },
+      "4096x4096": {
+        "N": 4096,
+        "K": 4096,
+        "packed_bytes": 17825792,
+        "fp32_act_per_m": [
+          {
+            "M": 1,
+            "max_abs": 1.606389395e-05,
+            "rel_l2": 2.067380172e-07,
+            "median_us": 1725.94,
+            "eff_gbps": 10.35
+          },
+          {
+            "M": 2,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.154716587e-07,
+            "median_us": 3426.67,
+            "eff_gbps": 5.22
+          },
+          {
+            "M": 3,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.143010326e-07,
+            "median_us": 5143.54,
+            "eff_gbps": 3.48
+          },
+          {
+            "M": 4,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.15131226e-07,
+            "median_us": 7172.71,
+            "eff_gbps": 2.5
+          },
+          {
+            "M": 5,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.145039999e-07,
+            "median_us": 8951.88,
+            "eff_gbps": 2.01
+          },
+          {
+            "M": 6,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.147895771e-07,
+            "median_us": 10639.89,
+            "eff_gbps": 1.69
+          },
+          {
+            "M": 7,
+            "max_abs": 3.616920957e-05,
+            "rel_l2": 2.143457459e-07,
+            "median_us": 12511.98,
+            "eff_gbps": 1.44
+          },
+          {
+            "M": 8,
+            "max_abs": 3.832953969e-05,
+            "rel_l2": 2.148802211e-07,
+            "median_us": 14056.67,
+            "eff_gbps": 1.29
+          }
+        ],
+        "fp16_act_per_m": [
+          {
+            "M": 1,
+            "max_abs": 0.009804222313,
+            "rel_l2": 0.0001821281494,
+            "median_us": 1732.29
+          },
+          {
+            "M": 2,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001851728495,
+            "median_us": 3438.12
+          },
+          {
+            "M": 3,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001845197603,
+            "median_us": 5127.81
+          },
+          {
+            "M": 4,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001847733357,
+            "median_us": 6824.89
+          },
+          {
+            "M": 5,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001851275133,
+            "median_us": 8523.12
+          },
+          {
+            "M": 6,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001861156349,
+            "median_us": 10223.02
+          },
+          {
+            "M": 7,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001856616168,
+            "median_us": 11915.94
+          },
+          {
+            "M": 8,
+            "max_abs": 0.01090924015,
+            "rel_l2": 0.0001856340167,
+            "median_us": 13616.98
+          }
+        ],
+        "m_invariance_max_abs_fp32": 0.0,
+        "m_invariance_max_abs_fp16": 0.0,
+        "intel_vs_nvidia_m8_fp32": {
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "intel_vs_nvidia_m8_fp16": {
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        }
+      }
+    }
+  },
+  "windows_vulkan_pipeline_executable_properties": {
+    "method": "Dynamic LoadLibraryA(vulkan-1.dll) + direct minimal SPIR-V 1.0 compute shaders (clean & dynamic float[64] scratch), VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR",
+    "devices": [
+      {
+        "index": 0,
+        "name": "Intel(R) Graphics",
+        "vendor_id": "0x8086",
+        "device_id": "0x7d67",
+        "api_version": "1.4.364",
+        "driver_version": 1664045,
+        "has_pipeline_executable_properties": true,
+        "clean": {
+          "executables": [
+            {
+              "name": "compute",
+              "subgroup_size": 32,
+              "stats": [
+                {
+                  "name": "Instruction Count",
+                  "format": 2,
+                  "value": 20
+                },
+                {
+                  "name": "Basic Block Count",
+                  "format": 2,
+                  "value": 2
+                },
+                {
+                  "name": "Scratch Memory Size",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "Loop Count",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "Workgroup Memory Size",
+                  "format": 2,
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        },
+        "scratch": {
+          "executables": [
+            {
+              "name": "compute",
+              "subgroup_size": 32,
+              "stats": [
+                {
+                  "name": "Instruction Count",
+                  "format": 2,
+                  "value": 701
+                },
+                {
+                  "name": "Basic Block Count",
+                  "format": 2,
+                  "value": 2
+                },
+                {
+                  "name": "Scratch Memory Size",
+                  "format": 2,
+                  "value": 8192
+                },
+                {
+                  "name": "Loop Count",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "Workgroup Memory Size",
+                  "format": 2,
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "index": 1,
+        "name": "AMD Radeon RX 9060 XT",
+        "vendor_id": "0x1002",
+        "device_id": "0x7590",
+        "api_version": "1.4.329",
+        "driver_version": 8388981,
+        "has_pipeline_executable_properties": true,
+        "clean": {
+          "executables": [
+            {
+              "name": "ShaderProperties.cs",
+              "subgroup_size": 64,
+              "stats": [
+                {
+                  "name": "numUsedVgprs",
+                  "format": 2,
+                  "value": 2
+                },
+                {
+                  "name": "numUsedSgprs",
+                  "format": 2,
+                  "value": 5
+                },
+                {
+                  "name": "ldsSizePerLocalWorkGroup",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "ldsUsageSizeInBytes",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "scratchMemUsageInBytes",
+                  "format": 2,
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        },
+        "scratch": {
+          "executables": [
+            {
+              "name": "ShaderProperties.cs",
+              "subgroup_size": 64,
+              "stats": [
+                {
+                  "name": "numUsedVgprs",
+                  "format": 2,
+                  "value": 44
+                },
+                {
+                  "name": "numUsedSgprs",
+                  "format": 2,
+                  "value": 5
+                },
+                {
+                  "name": "ldsSizePerLocalWorkGroup",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "ldsUsageSizeInBytes",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "scratchMemUsageInBytes",
+                  "format": 2,
+                  "value": 272
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "index": 2,
+        "name": "NVIDIA TITAN RTX",
+        "vendor_id": "0x10de",
+        "device_id": "0x1e02",
+        "api_version": "1.4.341",
+        "driver_version": 2559295488,
+        "has_pipeline_executable_properties": true,
+        "clean": {
+          "executables": [
+            {
+              "name": "CS",
+              "subgroup_size": 32,
+              "stats": [
+                {
+                  "name": "Register Count",
+                  "format": 2,
+                  "value": 16
+                },
+                {
+                  "name": "Binary Size",
+                  "format": 2,
+                  "value": 256
+                },
+                {
+                  "name": "Stack Size",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "Local Memory Size",
+                  "format": 2,
+                  "value": 68719476736
+                },
+                {
+                  "name": "Shared Memory Size",
+                  "format": 2,
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        },
+        "scratch": {
+          "executables": [
+            {
+              "name": "CS",
+              "subgroup_size": 32,
+              "stats": [
+                {
+                  "name": "Register Count",
+                  "format": 2,
+                  "value": 22
+                },
+                {
+                  "name": "Binary Size",
+                  "format": 2,
+                  "value": 4352
+                },
+                {
+                  "name": "Stack Size",
+                  "format": 2,
+                  "value": 0
+                },
+                {
+                  "name": "Local Memory Size",
+                  "format": 2,
+                  "value": 68719476992
+                },
+                {
+                  "name": "Shared Memory Size",
+                  "format": 2,
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "ikc_vulkan_scans": {
+      "vk_dev0_0x8086_clean.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "404eae2f8baba35581433b172a0f491b772818a633bb369c4a3917fcae34bf04"
+        }
+      },
+      "vk_dev0_0x8086_scratch.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "e6b05e57a160659c7ee1fc2bac9696c11f2c1199f560cac37db4c0e39c626da6"
+        }
+      },
+      "vk_dev1_0x1002_clean.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "923129984d3a1772561ad9dd329a4fa99725f825c6b6126a56f167559b4172b3"
+        }
+      },
+      "vk_dev1_0x1002_scratch.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "3cec84226cc24322892ded0b658137cd8621f35db5c3e396f3720abb78bc7a19"
+        }
+      },
+      "vk_dev2_0x10de_clean.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "7d713bfa516d7d1d34e9ae095502bbcd1e34a9e7b5cb2103d6bab285102272c8"
+        }
+      },
+      "vk_dev2_0x10de_scratch.json": {
+        "exit_code": 5,
+        "result": {
+          "status": "unsupported",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_count": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "error": "driver Vulkan statistics lack spill telemetry",
+          "profile_id": "vulkan",
+          "sha256": "89519f4b53a14dae8129934129bd9d5192e3477c586318cee24e64b0cf811e14"
+        }
+      }
+    }
+  }
+}

@@ -187,7 +187,13 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
     p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
-    p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine; >1 enables continuous wide-batching).")
+    p.add_argument(
+        "--slots",
+        type=int,
+        default=None,
+        help="Wide-batch slot count (native b70_engine: 1..32 standard, 1..64 for DeepSeek-V4.1 on Wave-32+ "
+             "bundles subject to selected engine/server capabilities; >1 enables continuous wide-batching).",
+    )
     p.add_argument("--kv", choices=("f16", "q8_0", "fp4"),
                    help="KV precision override. Inkling-2 wide workers default to q8_0 for balanced/speed (use f16 to "
                         "keep 16-bit KV). DeepSeek-V4.1 accepts f16 or fp4 (fp4 is lossy and requires balanced/speed).")
@@ -635,11 +641,16 @@ def cmd_pull(args: argparse.Namespace) -> int:
     extra = {"ple_override": ple} if ple is not None else {}
     if getattr(args, "dflash", None) is not None:
         extra["dflash"] = args.dflash
+    omni = getattr(args, "omni", False)
+    if getattr(args, "audio", False) or omni:
+        extra["include_audio"] = True
+    if getattr(args, "tts", False) or omni:
+        extra["include_tts"] = True
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
         include_drafter=not args.no_drafter,
-        include_vision=args.vision,
+        include_vision=args.vision or omni,
         include_engine=not args.no_engine,
         **extra,
     )
@@ -1444,15 +1455,213 @@ def _inspect_muse_tokens(path: str, tok: GGUFTokenizer, text: str, *, chat: bool
     raise RuntimeError(f"Muse requires a matching arcane_tokenizer helper ({lines[1][:120]}).")
 
 
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+
+def _read_safetensors_header(shard_path: Path) -> tuple[int, dict[str, int], dict[str, Any]]:
+    """Read only the bounded JSON header of a single .safetensors shard (no tensor data loaded)."""
+    file_size = shard_path.stat().st_size
+    if file_size < 10:
+        raise ValueError(f"Malformed safetensors shard {shard_path.name}: file too small ({file_size} bytes).")
+    with shard_path.open("rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Malformed safetensors shard {shard_path.name}: truncated header length.")
+        header_len = int.from_bytes(raw_len, "little")
+        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+            raise ValueError(
+                f"Malformed safetensors shard {shard_path.name}: invalid header length {header_len} "
+                f"(file size {file_size})."
+            )
+        raw_header = fh.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError(f"Malformed safetensors shard {shard_path.name}: truncated JSON header.")
+    try:
+        header = json.loads(raw_header.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed safetensors shard {shard_path.name}: invalid JSON header ({exc}).") from None
+    if not isinstance(header, dict):
+        raise ValueError(f"Malformed safetensors shard {shard_path.name}: JSON header must be an object.")
+
+    data_len = file_size - 8 - header_len
+    tensor_count = 0
+    dtypes: dict[str, int] = {}
+    metadata: dict[str, Any] = {}
+    for key, val in header.items():
+        if key == "__metadata__":
+            if isinstance(val, dict):
+                metadata = dict(val)
+            continue
+        if not isinstance(val, dict):
+            raise ValueError(f"Malformed safetensors shard {shard_path.name}: tensor entry {key!r} is not an object.")
+        dtype = val.get("dtype")
+        offsets = val.get("data_offsets")
+        if (not isinstance(dtype, str) or not isinstance(offsets, list) or len(offsets) != 2
+                or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)):
+            raise ValueError(f"Malformed safetensors shard {shard_path.name}: invalid entry for tensor {key!r}.")
+        start, end = offsets
+        if start < 0 or end < start or end > data_len:
+            raise ValueError(
+                f"Malformed safetensors shard {shard_path.name}: tensor {key!r} offsets [{start}, {end}] "
+                f"out of bounds for payload size {data_len}."
+            )
+        tensor_count += 1
+        dtypes[dtype] = dtypes.get(dtype, 0) + 1
+    return tensor_count, dtypes, metadata
+
+
+def _read_safetensors_dir_meta(model_dir: Path) -> dict[str, Any]:
+    """Read-only metadata inspection of a local safetensors/XeBit4 directory (never invokes GGUF parser)."""
+    if not model_dir.is_dir():
+        raise FileNotFoundError(f"Safetensors directory does not exist: {model_dir}")
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        raise ValueError(f"Missing config.json in safetensors directory: {model_dir}")
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Cannot parse {cfg_path}: {exc}") from None
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Malformed {cfg_path}: expected a JSON object.")
+
+    shards = sorted(f for f in model_dir.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+    if not shards:
+        raise ValueError(f"No .safetensors shard files found in {model_dir}")
+
+    idx_path = model_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"Cannot parse {idx_path}: {exc}") from None
+        if not isinstance(idx_data, dict):
+            raise ValueError(f"Malformed {idx_path}: expected a JSON object.")
+        weight_map = idx_data.get("weight_map")
+        if isinstance(weight_map, dict):
+            missing = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and not (model_dir / v).is_file()})
+            if missing:
+                raise ValueError(
+                    f"Incomplete safetensors checkpoint {model_dir}: missing {len(missing)} shard(s) from "
+                    f"model.safetensors.index.json (e.g. {missing[0]})."
+                )
+
+    total_bytes = 0
+    total_tensors = 0
+    dtypes: dict[str, int] = {}
+    merged_metadata: dict[str, Any] = {}
+    shard_summaries: list[dict[str, Any]] = []
+    for shard in shards:
+        sz = shard.stat().st_size
+        t_cnt, s_dtypes, s_meta = _read_safetensors_header(shard)
+        total_bytes += sz
+        total_tensors += t_cnt
+        for dt, cnt in s_dtypes.items():
+            dtypes[dt] = dtypes.get(dt, 0) + cnt
+        for mk, mv in s_meta.items():
+            merged_metadata.setdefault(mk, mv)
+        shard_summaries.append({"filename": shard.name, "bytes": sz, "tensor_count": t_cnt})
+
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    qcfg = cfg.get("quantization_config") or (
+        text_cfg.get("quantization_config") if isinstance(text_cfg, dict) else None
+    )
+    quant_label: str | None = None
+    if isinstance(qcfg, dict):
+        qmethod = qcfg.get("quant_method") or qcfg.get("format")
+        qbits = qcfg.get("bits")
+        if qmethod and qbits:
+            quant_label = f"{qmethod} ({qbits}-bit)"
+        elif qmethod:
+            quant_label = str(qmethod)
+    if not quant_label and dtypes:
+        quant_label = "/".join(sorted(dtypes.keys()))
+
+    tok_files = [
+        name for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")
+        if (model_dir / name).is_file()
+    ]
+    return {
+        "model_type": cfg.get("model_type") or text_cfg.get("model_type"),
+        "architectures": cfg.get("architectures") if isinstance(cfg.get("architectures"), list) else [],
+        "quantization": quant_label,
+        "context_length": text_cfg.get("max_position_embeddings") or cfg.get("max_position_embeddings"),
+        "block_count": text_cfg.get("num_hidden_layers") or cfg.get("num_hidden_layers"),
+        "embedding_length": text_cfg.get("hidden_size") or cfg.get("hidden_size"),
+        "expert_count": text_cfg.get("num_experts") or cfg.get("num_experts"),
+        "expert_used_count": text_cfg.get("num_experts_per_tok") or cfg.get("num_experts_per_tok"),
+        "vocab_size": text_cfg.get("vocab_size") or cfg.get("vocab_size"),
+        "bos_token_id": text_cfg.get("bos_token_id") if text_cfg.get("bos_token_id") is not None else cfg.get("bos_token_id"),
+        "eos_token_id": text_cfg.get("eos_token_id") if text_cfg.get("eos_token_id") is not None else cfg.get("eos_token_id"),
+        "shard_count": len(shards),
+        "tensor_count": total_tensors,
+        "dtypes": dtypes,
+        "shards": shard_summaries,
+        "metadata": merged_metadata,
+        "tokenizer_files": tok_files,
+        "total_bytes": total_bytes,
+    }
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
-    """CPU-only GGUF metadata, engine routing, and native tokenizer inspector."""
+    """CPU-only GGUF or safetensors directory metadata, engine routing, and native tokenizer inspector."""
+    raw_query = Path(args.model).expanduser()
+    if raw_query.is_dir():
+        has_cfg = (raw_query / "config.json").is_file()
+        has_shards = any(f.is_file() and f.suffix.lower() == ".safetensors" for f in raw_query.iterdir())
+        if not has_cfg or not has_shards:
+            missing = []
+            if not has_cfg:
+                missing.append("config.json")
+            if not has_shards:
+                missing.append("*.safetensors shard file(s)")
+            raise ValueError(
+                f"Directory '{raw_query}' is not a valid safetensors model folder (missing {', '.join(missing)})."
+            )
+
     entry = resolve_model(args.model)
-    if not entry.local_path or not Path(entry.local_path).is_file():
+    local = Path(entry.local_path) if entry.local_path else None
+    if not local or (not local.is_file() and not local.is_dir()):
         raise FileNotFoundError(f"Model '{entry.id}' is not installed locally.")
+
+    if local.is_dir():
+        if args.tokenize is not None or args.chat is not None:
+            raise ValueError(
+                "Offline --tokenize/--chat inspection requires a GGUF file with an embedded tokenizer; "
+                "safetensors directories support metadata inspection only."
+            )
+        st_meta = _read_safetensors_dir_meta(local)
+        info: dict[str, Any] = {
+            "model": entry_to_dict(entry),
+            "format": "safetensors",
+            "safetensors": st_meta,
+            "total_shard_bytes": st_meta["total_bytes"],
+        }
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return 0
+        print(f"Model        : {entry.id} ({entry.name})")
+        print(f"Path         : {entry.local_path}")
+        print(f"Format       : safetensors ({st_meta['shard_count']} shard(s), {st_meta['tensor_count']} tensor(s))")
+        print(f"Size (total) : {_fmt_gb(st_meta['total_bytes'])}")
+        print(f"Engine       : {entry.engine} (Tier {entry.tier})")
+        print(f"Architecture : {entry.architecture}  quant={st_meta.get('quantization') or 'unknown'}")
+        if st_meta.get("context_length"):
+            print(f"Context Max  : {st_meta['context_length']}")
+        if st_meta.get("block_count"):
+            print(f"Layers / Dim : L={st_meta['block_count']}  E={st_meta.get('embedding_length') or '?'}")
+        if st_meta.get("expert_count"):
+            print(f"MoE Experts  : {st_meta['expert_count']}x{st_meta.get('expert_used_count') or '?'}")
+        tok_list = ", ".join(st_meta["tokenizer_files"]) if st_meta["tokenizer_files"] else "none detected"
+        print(
+            f"Tokenizer    : files={tok_list}  vocab={st_meta.get('vocab_size') or '?'}  "
+            f"bos={st_meta.get('bos_token_id')}  eos={st_meta.get('eos_token_id')}"
+        )
+        return 0
+
     meta = read_gguf_meta(entry.local_path, include_chat_template=False)
     total_bytes = split_shard_total_bytes(entry.local_path)
 
-    info: dict[str, Any] = {
+    info = {
         "model": entry_to_dict(entry),
         "gguf": meta,
         "total_shard_bytes": total_bytes,
@@ -1775,6 +1984,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                         help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
+    p_pull.add_argument("--audio", action="store_true", help="Also download audio encoder sidecars.")
+    p_pull.add_argument("--tts", action="store_true", help="Also download TTS and token2wav vocoder sidecars.")
+    p_pull.add_argument("--omni", action="store_true", help="Download vision, audio, and TTS sidecars (--vision --audio --tts).")
     p_pull.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (skips downloading default Engram shard).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
     p_pull.add_argument("--engine-only", action="store_true", help="Install/update the Arcane engine bundle without downloading models.")

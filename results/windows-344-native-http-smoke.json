@@ -1,0 +1,252 @@
+{
+  "issue": 344,
+  "scope_note": "Windows 11 Xe-LPG native HTTP serving smoke (physical Windows B70 remains separate).",
+  "start_utc": "2026-12-30T09:58:49.024403+00:00",
+  "end_utc": "2026-12-30T09:59:06.158355+00:00",
+  "host": {
+    "os": "Windows 11 Pro 25H2",
+    "cpu": "Intel Core Ultra 7 265K",
+    "gpu": "Intel(R) Graphics Xe-LPG (8086:7d67, 64 CUs)",
+    "driver": "32.0.101.9261"
+  },
+  "binary": {
+    "path": "arcane/build/windows-xe-lpg/arcane.exe",
+    "bytes": 23171072,
+    "sha256": "ca59393fd850b8033c2329f5d319553a4554e49e2ba132014257026c18e6d3dc"
+  },
+  "model": {
+    "filename": "gemma-4-E4B-it-Q8_0.gguf",
+    "bytes": 8192951456,
+    "sha256": "a2232a649523c36bf530f1dc3614eb8c800645c4227390381c8b05d4d6eee05a"
+  },
+  "ready_s": 4.109,
+  "worker_pids_before_disconnect": [
+    20044
+  ],
+  "worker_pids_after_disconnect": [
+    20044
+  ],
+  "zero_worker_restarts": true,
+  "checks": {
+    "health": {
+      "status": 200,
+      "body": {
+        "status": "ready",
+        "error_counts": {
+          "http_400": 0,
+          "http_500": 0,
+          "http_502_503": 0,
+          "context_length_exceeded": 0,
+          "last_error": null,
+          "worker_resets": 0
+        },
+        "model": "gemma-4-e4b-q8",
+        "version": "0.5.0-arcane",
+        "arch": "gemma4",
+        "mode": "lossless",
+        "kv": "f16",
+        "requested_kv": "f16",
+        "kv_layout": "unknown",
+        "kv_scale": null,
+        "effective_kv": "f16",
+        "max_context": 4096,
+        "card": 0,
+        "cards": "0",
+        "tp": 1,
+        "p2p": "auto",
+        "mtp": 0,
+        "mtp_adaptive": false,
+        "mtp_tau": null,
+        "mtp_tau_cum": null,
+        "spec": "none",
+        "dflash_spec": 0,
+        "draft": null,
+        "vision": null,
+        "observed_spec_kind": "none",
+        "observed_spec_depth": 0,
+        "slots": 1,
+        "tokenizer": "native",
+        "tool_dialect": "gemma4",
+        "qwen35_chat_framing": null,
+        "vision_helper": false,
+        "audio_helper": false,
+        "audio_transcription": false,
+        "audio_live_input": false,
+        "features": {
+          "audio_transcription": false,
+          "audio_live_input": false
+        },
+        "tts_helper": false,
+        "tts": {
+          "enabled": false
+        },
+        "prefix_checkpoint": {
+          "enabled": false,
+          "dir_configured": false,
+          "max_bytes": 536870912
+        },
+        "video_audio": false,
+        "native_video": false,
+        "multimodal_apis": [
+          "openai",
+          "anthropic",
+          "ollama"
+        ],
+        "capabilities": {
+          "g2": true,
+          "sampling": true,
+          "host_cache": true,
+          "vision": false,
+          "wide_mask": "0",
+          "slot_chunk": "0",
+          "wide_cache": "0",
+          "lookup": false,
+          "video": false,
+          "json_schema": false,
+          "prefix_ckpt": false,
+          "wide_cone": "0",
+          "cancel": true,
+          "wide_sampling": "0",
+          "fork_kv": false,
+          "park": "0"
+        },
+        "replicas": 1,
+        "ready_replicas": 1,
+        "total_slots": 1,
+        "in_flight": 0,
+        "continuous_batching": false,
+        "wide_mtp": false,
+        "wide_mtp_steps": 0,
+        "wide_mtp_rows": 0,
+        "wide_mtp_tokens": 0,
+        "replica_status": [
+          {
+            "index": 0,
+            "cards": "0",
+            "ready": true,
+            "capabilities": {
+              "g2": true,
+              "sampling": true,
+              "host_cache": true,
+              "vision": false,
+              "wide_mask": "0",
+              "slot_chunk": "0",
+              "wide_cache": "0",
+              "lookup": false,
+              "video": false,
+              "json_schema": false,
+              "prefix_ckpt": false,
+              "wide_cone": "0",
+              "cancel": true,
+              "wide_sampling": "0",
+              "fork_kv": false,
+              "park": "0"
+            },
+            "kv_layout": "unknown",
+            "kv_scale": null,
+            "slots": 1,
+            "in_flight": 0,
+            "requests_total": 0,
+            "tokens_generated": 0,
+            "continuous_batching": false
+          }
+        ],
+        "max_concurrent_generations": 1,
+        "client_capabilities": {
+          "chat": true,
+          "text_parts": true,
+          "sampling": true,
+          "thinking_control": false,
+          "vision": false,
+          "audio_input": false,
+          "json_schema": false,
+          "tts": false,
+          "audio_transcriptions": false,
+          "audio_live_input": false,
+          "realtime": false,
+          "stt_stream_ws": false
+        }
+      }
+    },
+    "models": {
+      "status": 200,
+      "latency_ms": 32.0,
+      "ids": [
+        "gemma-4-e4b-q8"
+      ]
+    },
+    "non_streaming_greedy": {
+      "status": 200,
+      "latency_ms": 781.0,
+      "finish_reason": "stop",
+      "content_preview": "PONG",
+      "usage": {
+        "prompt_tokens": 20,
+        "completion_tokens": 2,
+        "total_tokens": 22,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "non_streaming_sampled": {
+      "status": 200,
+      "latency_ms": 2594.0,
+      "finish_reason": "stop",
+      "content_preview": "Eleven is a prime number between 10 and 20.",
+      "usage": {
+        "prompt_tokens": 26,
+        "completion_tokens": 14,
+        "total_tokens": 40,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "streaming_sse": {
+      "status": 200,
+      "ttft_ms": 515.0,
+      "total_ms": 2250.0,
+      "delta_frames": 13,
+      "finish_reason": "stop",
+      "saw_done": true,
+      "content_preview": "1, 2, 3, 4, 5",
+      "usage": {
+        "prompt_tokens": 20,
+        "completion_tokens": 13,
+        "total_tokens": 33,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "client_disconnect_and_followup": {
+      "abort": {
+        "frames_before_rst": 3,
+        "elapsed_ms": 906.0
+      },
+      "followup_status": 200,
+      "followup_latency_ms": 1281.0,
+      "followup_finish_reason": "stop",
+      "followup_content_preview": "RECOVERED_OK",
+      "followup_usage": {
+        "prompt_tokens": 18,
+        "completion_tokens": 5,
+        "total_tokens": 23,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "shutdown": {
+      "shutdown_s": 0.015,
+      "server_exit_code": 1,
+      "orphan_arcane_pids": []
+    }
+  },
+  "windows_events": {
+    "system_gpu_whea_count": 0,
+    "app_arcane_crash_count": 0
+  },
+  "passed": true
+}

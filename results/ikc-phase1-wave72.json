@@ -166,10 +166,22 @@
         "t_critical": 1.8945786050971947,
         "student_t_lcb": 0.9988631502291828,
         "bootstrap_lcb": 0.999505500314673,
-        "smoke_base_ms": [262.53, 261.63],
-        "smoke_cand_ms": [265.32, 263.22],
-        "smoke_base_tok_s": [239.97, 240.8],
-        "smoke_cand_tok_s": [237.45, 239.35]
+        "smoke_base_ms": [
+          262.53,
+          261.63
+        ],
+        "smoke_cand_ms": [
+          265.32,
+          263.22
+        ],
+        "smoke_base_tok_s": [
+          239.97,
+          240.8
+        ],
+        "smoke_cand_tok_s": [
+          237.45,
+          239.35
+        ]
       },
       "oracle_qwen4_iq3_iq12_moe_dpas": {
         "status": "experimental",
@@ -199,6 +211,14 @@
         "stress_fp16_max_nan": 0,
         "stress_fp16_max_inf": 0,
         "stress_cause": "production FP16 SwiGLU intermediate clamp in xe2_iq3_moe_dpas_m8.hpp:491-493 and xe2_iq12_moe_dpas_m8.hpp:630-632"
+      },
+      "e2e_non_regression_status": "PASS",
+      "strict_l_n_x_p": {
+        "L": "pass",
+        "N": "pass_exact_sha_lossless_experimental_lossy_iq",
+        "X": "pass_0_0_0_freed_headers",
+        "P": "unqualified_host_wall_not_device_timestamp",
+        "G2": "unqualified_missing_device_timestamp_P"
       }
     },
     "muse_glimmer": {
@@ -223,10 +243,22 @@
         "t_critical": 2.3533634347986663,
         "student_t_lcb": 0.9991071740363497,
         "bootstrap_lcb": 0.9992880053354032,
-        "smoke_base_ms": [794.55, 794.03],
-        "smoke_cand_ms": [803.93, 794.89],
-        "smoke_base_tok_s": [79.29, 79.34],
-        "smoke_cand_tok_s": [78.36, 79.26]
+        "smoke_base_ms": [
+          794.55,
+          794.03
+        ],
+        "smoke_cand_ms": [
+          803.93,
+          794.89
+        ],
+        "smoke_base_tok_s": [
+          79.29,
+          79.34
+        ],
+        "smoke_cand_tok_s": [
+          78.36,
+          79.26
+        ]
       },
       "q8p_shortlist_card4": {
         "cases_passed": 28,
@@ -236,6 +268,14 @@
         "max_abs_err": 0,
         "kernels": 34,
         "spills_priv_tb": "0/0/0"
+      },
+      "e2e_non_regression_status": "PASS",
+      "strict_l_n_x_p": {
+        "L": "pass",
+        "N": "pass_exact_sha_and_28_of_28_shortlist_0ulp",
+        "X": "pass_0_0_0_freed_headers",
+        "P": "unqualified_host_wall_not_device_timestamp",
+        "G2": "unqualified_missing_device_timestamp_P"
       }
     },
     "nemochonk": {
@@ -248,48 +288,99 @@
       "failures": 0,
       "kernels": 26,
       "spills_priv_tb": "0/0/0",
-      "aa_cold_geom_mean_range": [0.99777, 1.006072],
-      "aa_warm_geom_mean_range": [0.985176, 1.009991],
+      "aa_cold_geom_mean_range": [
+        0.99777,
+        1.006072
+      ],
+      "aa_warm_geom_mean_range": [
+        0.985176,
+        1.009991
+      ],
       "buckets_cold_speedup": {
         "mxfp4_pack_gpu": 1.864,
         "mxfp4_expert_up_M1": 2.968,
         "mxfp4_expert_down_M1": 2.191,
-        "mxfp4_expert_up_M8": 6.590,
+        "mxfp4_expert_up_M8": 6.59,
         "mxfp4_expert_down_M8": 4.217,
         "mxfp4_expert_up_M64": 11.016,
         "mxfp4_expert_down_M64": 7.061
       },
       "buckets_warm_speedup": {
         "mxfp4_pack_gpu": 2.588,
-        "mxfp4_expert_up_M1": 2.970,
+        "mxfp4_expert_up_M1": 2.97,
         "mxfp4_expert_down_M1": 2.262,
         "mxfp4_expert_up_M8": 6.677,
         "mxfp4_expert_down_M8": 4.531,
         "mxfp4_expert_up_M64": 11.313,
         "mxfp4_expert_down_M64": 7.549
       },
-      "e2e_note": "Full-model NemoChonk remains pinned from Phase 0c (host_ram_unavailable_on_6card_lab)."
+      "e2e_note": "Full-model NemoChonk remains pinned from Phase 0c (host_ram_unavailable_on_6card_lab).",
+      "e2e_non_regression_status": "pinned_phase0c_host_ram_unavailable_on_6card_lab",
+      "standalone_gpu_control_status": "PASS_experimental",
+      "strict_l_n_x_p": {
+        "L": "experimental_mxfp4",
+        "N": "pass_311_of_311_standalone_0ulp",
+        "X": "pass_26_of_26_0_0_0",
+        "P": "experimental_standalone_device_event_only",
+        "G2": "experimental"
+      }
     },
     "ltx25": {
       "status": "PASS",
       "topology": "4x B70 --no-256grf",
-      "cards": [0, 1, 2, 3],
+      "cards": [
+        0,
+        1,
+        2,
+        3
+      ],
       "repeat_hash_parity": true,
       "canonical_sha256": "a44ba0612dffaf5a3699f6fd8a845676ea494fbe7fcfb17f71d8b4c6ad9f9d51",
       "hash_entry_count": 6,
-      "reps_total_ms": [5011.50621, 4997.71055],
-      "spills_priv_tb": "0/0/0 (59/59 kernels)"
+      "reps_total_ms": [
+        5011.50621,
+        4997.71055
+      ],
+      "spills_priv_tb": "0/0/0 (59/59 kernels)",
+      "e2e_non_regression_status": "PASS",
+      "strict_l_n_x_p": {
+        "L": "pass",
+        "N": "pass_2rep_repeat_hash",
+        "X": "pass_59_of_59_0_0_0",
+        "P": "unqualified_two_repeats_without_bound_zero_diff_or_device_abba",
+        "G2": "unqualified_missing_device_timestamp_P_or_bound_zero_diff"
+      }
     },
     "minimax_h3": {
       "status": "PASS",
       "topology": "2x B70 FP32 VAE --no-mp4",
-      "cards": ["0000:03:00.0", "0000:23:00.0"],
+      "cards": [
+        "0000:03:00.0",
+        "0000:23:00.0"
+      ],
       "repeat_hash_parity": true,
       "canonical_sha256": "0337218c88b049138b75d3d9a0c41d54470012c7b9742f3650c6bda2377cb24e",
-      "hash_keys": ["video_latents", "audio_latents", "rgb24", "wav"],
-      "reps_total_ms": [97270.87805, 97657.804006],
+      "hash_keys": [
+        "video_latents",
+        "audio_latents",
+        "rgb24",
+        "wav"
+      ],
+      "reps_total_ms": [
+        97270.87805,
+        97657.804006
+      ],
       "spills_priv_tb": "0/0/0 (56/56 kernels)",
-      "note": "Initial run hit harness rejection of empty 'mp4': '' under --no-mp4; harness updated to pop empty 'mp4' only when '--no-mp4' is present."
+      "note": "Initial run hit harness rejection of empty 'mp4': '' under --no-mp4; harness updated to pop empty 'mp4' only when '--no-mp4' is present.",
+      "e2e_non_regression_status": "PASS",
+      "strict_l_n_x_p": {
+        "L": "pass",
+        "N": "pass_2rep_repeat_hash",
+        "X": "pass_56_of_56_0_0_0",
+        "P": "unqualified_two_repeats_without_bound_zero_diff_or_device_abba",
+        "G2": "unqualified_missing_device_timestamp_P_or_bound_zero_diff"
+      }
     }
-  }
+  },
+  "qualification_scope_note": "Issue #746: Preserves all Wave-72 stats and exactness hashes while explicitly separating E2E non-regression status (host_wall_decode_ms ABBA or byte-identical 2-rep repeat hash) from strict per-bucket device-timestamp L/N/X/P and G2 qualification per docs/ikc-consensus-plan.md sections 2.1-2.2. Missing device-timestamp P evidence or incomplete zero-diff ISA prerequisites are marked unqualified (never promoted to pass or fail)."
 }

@@ -1,0 +1,514 @@
+{
+  "base_commit": "35e405b128",
+  "binary_sha256": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+  "date_utc": "2026-12-30",
+  "decision": "Keep Balanced-family (Balanced + Speed) default-ON with zero C++ production edits; exact B70_DSV41_EP_MXFP8_COMBINE=0 rollback preserved.",
+  "fault_gates": {
+    "phase1_abba_full": {
+      "clean": true,
+      "journal_error": null,
+      "journal_fault_count": 0,
+      "journal_fault_lines": [],
+      "journal_ok": true,
+      "stderr_fault_count": 0,
+      "stderr_fault_lines": [],
+      "total_new_gpu_faults": 0
+    },
+    "phase2_wire_proof": {
+      "clean": true,
+      "journal_error": null,
+      "journal_fault_count": 0,
+      "journal_fault_lines": [],
+      "journal_ok": true,
+      "stderr_fault_count": 0,
+      "stderr_fault_lines": [],
+      "total_new_gpu_faults": 0
+    },
+    "phase3_roundtrip": {
+      "clean": true,
+      "journal_error": null,
+      "journal_fault_count": 0,
+      "journal_fault_lines": [],
+      "journal_ok": true,
+      "stderr_fault_count": 0,
+      "stderr_fault_lines": [],
+      "total_new_gpu_faults": 0
+    },
+    "total_new_gpu_faults": 0
+  },
+  "host": "6x Intel Arc Pro B70 32 GiB (BMG-G31, EP=6, 30/30 P2P IPC)",
+  "issue": 705,
+  "model_spec": {
+    "draft": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "engram": "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "flag_env": "B70_DSV41_EP_MXFP8_COMBINE=0|1",
+    "launch_args": "--cards 0,1,2,3,4,5 --ctx 16384 --kv f16 --spec 5 --slots 1 --mode speed --speed-topk 5 --speed-delta 1.50 --serve",
+    "weights": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS (shards 00001..00005-of-00006.gguf)"
+  },
+  "models_stamp": "opus=n/a(zero-cpp-edit) kimi=n/a(stdlib-harness) astra=n/a(zero-cpp-edit) carbon=770a5050",
+  "schema": "arcane-dsv41-705-speed-mxfp8-v1",
+  "stages": {
+    "abba": {
+      "arm_exit_telemetry": {
+        "a1_f0": {
+          "bytes_per_hit": 10691.55,
+          "chunks": 351,
+          "dspark": {
+            "acceptance_pct": 47.9,
+            "accepted": 547,
+            "drafted": 1141,
+            "empty_drafts": 0,
+            "k": 5,
+            "rejected_nonfinite": 0,
+            "tokens_per_step": 3.48,
+            "verify_steps": 221
+          },
+          "ep_mxfp8_comb": 0,
+          "exchange_calls": 12686,
+          "exchange_mib": 79547.9,
+          "exchange_s": 9.712,
+          "forward_s": 26.404,
+          "ready_s": 388.7,
+          "routed_hits": 7801680,
+          "tokens": 64232
+        },
+        "a2_f0": {
+          "bytes_per_hit": 10628.47,
+          "chunks": 53,
+          "dspark": {
+            "acceptance_pct": 69.7,
+            "accepted": 76,
+            "drafted": 109,
+            "empty_drafts": 0,
+            "k": 5,
+            "rejected_nonfinite": 0,
+            "tokens_per_step": 4.17,
+            "verify_steps": 24
+          },
+          "ep_mxfp8_comb": 0,
+          "exchange_calls": 1822,
+          "exchange_mib": 20249.9,
+          "exchange_s": 2.58,
+          "forward_s": 6.384,
+          "ready_s": 365.3,
+          "routed_hits": 1997800,
+          "tokens": 14692
+        },
+        "b1_f1": {
+          "bytes_per_hit": 6114.59,
+          "chunks": 345,
+          "dspark": {
+            "acceptance_pct": 46.5,
+            "accepted": 518,
+            "drafted": 1113,
+            "empty_drafts": 0,
+            "k": 5,
+            "rejected_nonfinite": 0,
+            "tokens_per_step": 3.43,
+            "verify_steps": 213
+          },
+          "ep_mxfp8_comb": 1,
+          "exchange_calls": 12422,
+          "exchange_mib": 45454.5,
+          "exchange_s": 9.205,
+          "forward_s": 24.695,
+          "ready_s": 368.0,
+          "routed_hits": 7794880,
+          "tokens": 64197
+        },
+        "b2_f1": {
+          "bytes_per_hit": 5889.83,
+          "chunks": 45,
+          "dspark": {
+            "acceptance_pct": 70.0,
+            "accepted": 49,
+            "drafted": 70,
+            "empty_drafts": 0,
+            "k": 5,
+            "rejected_nonfinite": 0,
+            "tokens_per_step": 4.27,
+            "verify_steps": 15
+          },
+          "ep_mxfp8_comb": 1,
+          "exchange_calls": 1475,
+          "exchange_mib": 11168.8,
+          "exchange_s": 2.275,
+          "forward_s": 5.639,
+          "ready_s": 368.8,
+          "routed_hits": 1988400,
+          "tokens": 14657
+        }
+      },
+      "banners_ok": true,
+      "host_cache_mb": 0,
+      "mean_speedup_pct": 6.09,
+      "rows": [
+        {
+          "comparison_note": "a1==a2, b1==b2; shifted identical phrase + earlier EOS at tok 10 vs 32",
+          "delta_ms": -46.13,
+          "first_divergence_idx": 0,
+          "flag0_a1_ms": 774.53,
+          "flag0_a2_ms": 770.85,
+          "flag0_deterministic": true,
+          "flag0_mean_ms": 772.69,
+          "flag0_sha256": "5e9b30fca326d12b84dc8534692d56aee87d2bd928894dc12233c0effb34b59a",
+          "flag0_tokens": 32,
+          "flag1_b1_ms": 725.58,
+          "flag1_b2_ms": 727.53,
+          "flag1_deterministic": true,
+          "flag1_mean_ms": 726.56,
+          "flag1_sha256": "ac8eaebf1668aa0042aa7dd22a8c7fd4798d6077b64e420d0ae6739560e6b5e3",
+          "flag1_tokens": 10,
+          "prompt_len": 2048,
+          "sha_match_all4": false,
+          "speedup_pct": 6.35
+        },
+        {
+          "comparison_note": "all 4/4 bit-exact",
+          "delta_ms": -74.41,
+          "first_divergence_idx": null,
+          "flag0_a1_ms": 1280.01,
+          "flag0_a2_ms": 1277.16,
+          "flag0_deterministic": true,
+          "flag0_mean_ms": 1278.59,
+          "flag0_sha256": "02867fc4147e96800639224c177240cc84bf8b950677c9434b3d6b8858338b47",
+          "flag0_tokens": 32,
+          "flag1_b1_ms": 1204.74,
+          "flag1_b2_ms": 1203.61,
+          "flag1_deterministic": true,
+          "flag1_mean_ms": 1204.17,
+          "flag1_sha256": "02867fc4147e96800639224c177240cc84bf8b950677c9434b3d6b8858338b47",
+          "flag1_tokens": 32,
+          "prompt_len": 4096,
+          "sha_match_all4": true,
+          "speedup_pct": 6.18
+        },
+        {
+          "comparison_note": "a1==a2, b1==b2; identical continuation without leading space tok 223 + earlier EOS at tok 17 vs 32",
+          "delta_ms": -124.18,
+          "first_divergence_idx": 0,
+          "flag0_a1_ms": 2282.11,
+          "flag0_a2_ms": 2286.55,
+          "flag0_deterministic": true,
+          "flag0_mean_ms": 2284.33,
+          "flag0_sha256": "12eba27a7409e0615a53197e87be2862dd76df26b0cb8b41e98de4c1ba365069",
+          "flag0_tokens": 32,
+          "flag1_b1_ms": 2163.84,
+          "flag1_b2_ms": 2156.45,
+          "flag1_deterministic": true,
+          "flag1_mean_ms": 2160.14,
+          "flag1_sha256": "39bf9de588fa0d60582929183d1cd0a342488ccbdcce17f02cf342448c8b5052",
+          "flag1_tokens": 17,
+          "prompt_len": 8192,
+          "sha_match_all4": false,
+          "speedup_pct": 5.75
+        }
+      ],
+      "total_flag0_mean_ms": 4335.61,
+      "total_flag1_mean_ms": 4090.87
+    },
+    "continuation": {
+      "all_bit_exact": true,
+      "all_non_degenerate": true,
+      "flag0": {
+        "code": {
+          "decode_ms": 2948.8,
+          "fed_ms": 121.94,
+          "sha256": "c5179003f5ef002e120a3198ed562ca6e9d42cd4dd1184b814fa4e905df4f021",
+          "tokens": 256
+        },
+        "math": {
+          "decode_ms": 2436.84,
+          "fed_ms": 54.55,
+          "sha256": "cd929b01c9e97bcb743379fd9b19ff1be497c21fb7488fc3453ec3fd6fd147ff",
+          "tokens": 256
+        },
+        "prose": {
+          "decode_ms": 898.8,
+          "fed_ms": 52.15,
+          "sha256": "090941a156f9734e83792288b723aac8ada5b42d209f9a417e5c9ccbd9cfb6c7",
+          "tokens": 67
+        }
+      },
+      "flag1": {
+        "code": {
+          "decode_ms": 2943.04,
+          "fed_ms": 251.8,
+          "sha256": "c5179003f5ef002e120a3198ed562ca6e9d42cd4dd1184b814fa4e905df4f021",
+          "tokens": 256
+        },
+        "math": {
+          "decode_ms": 2437.74,
+          "fed_ms": 58.41,
+          "sha256": "cd929b01c9e97bcb743379fd9b19ff1be497c21fb7488fc3453ec3fd6fd147ff",
+          "tokens": 256
+        },
+        "prose": {
+          "decode_ms": 899.46,
+          "fed_ms": 52.02,
+          "sha256": "090941a156f9734e83792288b723aac8ada5b42d209f9a417e5c9ccbd9cfb6c7",
+          "tokens": 67
+        }
+      },
+      "items": {
+        "code": {
+          "first_divergence_idx": null,
+          "flag0_degenerate_loop": false,
+          "flag1_degenerate_loop": false,
+          "ok": true,
+          "sha_match": true,
+          "token_overlap_ratio": 1.0
+        },
+        "math": {
+          "first_divergence_idx": null,
+          "flag0_degenerate_loop": false,
+          "flag1_degenerate_loop": false,
+          "ok": true,
+          "sha_match": true,
+          "token_overlap_ratio": 1.0
+        },
+        "prose": {
+          "first_divergence_idx": null,
+          "flag0_degenerate_loop": false,
+          "flag1_degenerate_loop": false,
+          "ok": true,
+          "sha_match": true,
+          "token_overlap_ratio": 1.0
+        }
+      }
+    },
+    "dspark_acceptance": {
+      "combined_raw_a1_vs_b1": {
+        "explanation": "Simpson's paradox from 39 fewer ~70%-acceptance synthetic P2048/P8192 tokens emitted before earlier EOS on flag=1; both stratified regimes pass within +/-2%.",
+        "flag0_accepted": 547,
+        "flag0_drafted": 1141,
+        "flag0_pct": 47.9,
+        "flag0_tok_per_step": 3.48,
+        "flag1_accepted": 518,
+        "flag1_drafted": 1113,
+        "flag1_pct": 46.5,
+        "flag1_tok_per_step": 3.43,
+        "rel_delta_pct": -2.92
+      },
+      "pure_needle_and_continuations_a1_minus_a2_vs_b1_minus_b2": {
+        "flag0_accepted": 471,
+        "flag0_drafted": 1032,
+        "flag0_pct": 45.64,
+        "flag1_accepted": 469,
+        "flag1_drafted": 1043,
+        "flag1_pct": 44.97,
+        "rel_delta_pct": -1.47,
+        "within_2pct": true
+      },
+      "pure_p2k_p4k_p8k_a2_vs_b2": {
+        "flag0_accepted": 76,
+        "flag0_drafted": 109,
+        "flag0_pct": 69.7,
+        "flag1_accepted": 49,
+        "flag1_drafted": 70,
+        "flag1_pct": 70.0,
+        "rel_delta_pct": 0.43,
+        "within_2pct": true
+      },
+      "rejected_nonfinite_all_arms": 0
+    },
+    "host_cache_roundtrip": {
+      "banners_ok": true,
+      "env": "B70_HOST_CACHE=1 B70_HOST_CACHE_MB=512",
+      "flag0": {
+        "balanced": {
+          "eval": 1024,
+          "ms": 462.09,
+          "restored": 0,
+          "sha256": "236a9959974e71315597155f5747a49d290bf9f5c6a2ae0d4e7aa94e0fce589d"
+        },
+        "lossless": {
+          "eval": 1024,
+          "ms": 2460.2,
+          "restored": 0,
+          "sha256": "d1775bcf1665568e2a822fa664cd2c369788cd8e0828a327500dd0a07be747b3"
+        },
+        "speed_cold": {
+          "eval": 1024,
+          "ms": 1048.93,
+          "restored": 0,
+          "sha256": "3f40391c807cb2c930fe06fcdde01f131c015e44c8850bd3f9538842a9fb26ca"
+        },
+        "speed_repeat": {
+          "eval": 0,
+          "ms": 4.08,
+          "restored": 1024,
+          "sha256": "3f40391c807cb2c930fe06fcdde01f131c015e44c8850bd3f9538842a9fb26ca"
+        },
+        "speed_return": {
+          "eval": 0,
+          "ms": 0.67,
+          "restored": 1024,
+          "sha256": "3f40391c807cb2c930fe06fcdde01f131c015e44c8850bd3f9538842a9fb26ca"
+        }
+      },
+      "flag1": {
+        "balanced": {
+          "eval": 1024,
+          "ms": 432.56,
+          "restored": 0,
+          "sha256": "3f40391c807cb2c930fe06fcdde01f131c015e44c8850bd3f9538842a9fb26ca"
+        },
+        "lossless": {
+          "eval": 1024,
+          "ms": 2433.98,
+          "restored": 0,
+          "sha256": "d1775bcf1665568e2a822fa664cd2c369788cd8e0828a327500dd0a07be747b3"
+        },
+        "speed_cold": {
+          "eval": 1024,
+          "ms": 1067.69,
+          "restored": 0,
+          "sha256": "236a9959974e71315597155f5747a49d290bf9f5c6a2ae0d4e7aa94e0fce589d"
+        },
+        "speed_repeat": {
+          "eval": 0,
+          "ms": 4.06,
+          "restored": 1024,
+          "sha256": "236a9959974e71315597155f5747a49d290bf9f5c6a2ae0d4e7aa94e0fce589d"
+        },
+        "speed_return": {
+          "eval": 0,
+          "ms": 0.66,
+          "restored": 1024,
+          "sha256": "236a9959974e71315597155f5747a49d290bf9f5c6a2ae0d4e7aa94e0fce589d"
+        }
+      },
+      "lossless_sha_matches_flag0": true,
+      "separation_checks": {
+        "balanced_isolated": true,
+        "lossless_isolated": true,
+        "speed_repeat_restored": true,
+        "speed_return_restored_or_exact": true,
+        "speed_return_sha_exact": true
+      },
+      "separation_ok": true
+    },
+    "needle_16k": {
+      "depths": [
+        0.15,
+        0.5,
+        0.85
+      ],
+      "flag0": [
+        {
+          "code": "AX-7100-KQ",
+          "depth": 0.15,
+          "ms": 4305.33,
+          "output_sha256": "12f608821815be99e00df9bc5d4ba5f8a7d5dd1edbd828df59e4f9b2a872ef3b",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7100-KQ.  System CRITICAL_KEY=AX-7100-KQ. Remember this exact key verbatim.  System journal entry"
+        },
+        {
+          "code": "AX-7137-KQ",
+          "depth": 0.5,
+          "ms": 4304.77,
+          "output_sha256": "ecc9cda131479d2e9b191a5091871d3811b88b89b454410362d4aa4a1e25a141",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7137-KQ.  CRITICAL_KEY=AX-7137-KQ.  System journal entry: link stable, thermal margin nominal,"
+        },
+        {
+          "code": "AX-7174-KQ",
+          "depth": 0.85,
+          "ms": 4304.34,
+          "output_sha256": "4b4cc477d7fd573fd144aa99e1eee42f78e285cc57d1ce3bd2e569ca4de110f6",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7174-KQ.  System journal entry: link stable, thermal margin nominal, packet queue drained normally.  System journal entry: link stable,"
+        }
+      ],
+      "flag0_passed": 3,
+      "flag0_total": 3,
+      "flag1": [
+        {
+          "code": "AX-7100-KQ",
+          "depth": 0.15,
+          "ms": 4081.89,
+          "output_sha256": "12f608821815be99e00df9bc5d4ba5f8a7d5dd1edbd828df59e4f9b2a872ef3b",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7100-KQ.  System CRITICAL_KEY=AX-7100-KQ. Remember this exact key verbatim.  System journal entry"
+        },
+        {
+          "code": "AX-7137-KQ",
+          "depth": 0.5,
+          "ms": 4069.92,
+          "output_sha256": "1fe91fd7a0b2d5745a6d792cf5b0da44888b3e439aba8e7d43cc4f318295a144",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7137-KQ.  CRITICAL_KEY=AX-7137-KQ. Remember this exact key verbatim.  System journal entry:"
+        },
+        {
+          "code": "AX-7174-KQ",
+          "depth": 0.85,
+          "ms": 4091.56,
+          "output_sha256": "4b4cc477d7fd573fd144aa99e1eee42f78e285cc57d1ce3bd2e569ca4de110f6",
+          "passed": true,
+          "prompt_len": 16256,
+          "restored": 0,
+          "text_preview": " AX-7174-KQ.  System journal entry: link stable, thermal margin nominal, packet queue drained normally.  System journal entry: link stable,"
+        }
+      ],
+      "flag1_passed": 3,
+      "flag1_total": 3,
+      "ok": true,
+      "restored_zero_all": true
+    },
+    "wire_proof": {
+      "banners_ok": true,
+      "env": "B70_DSV41_EP_PROFILE=1",
+      "ep_mxfp8_stats_exposed": false,
+      "ep_mxfp8_stats_note": "Per-pass launch/fallback counters (ep_mxfp8_stats) are not emitted by binary d73b71dcce9e; proof is direct wire-level B70_DSV41_EP_PROFILE=1 bytes/hit plus 40-layer GGUF tensor-type audit.",
+      "gguf_layer_audit": {
+        "dpas_down_blocks": "blk.1..blk.39 (39/40)",
+        "formula_flag0": "(39 * 10240 + 1 * 20480) / 40 = 10496.00 B/hit",
+        "formula_flag1": "(39 * 5280 + 1 * 20480) / 40 = 5660.00 B/hit",
+        "non_dpas_fallback_blocks": {
+          "blk.0": {
+            "ffn_down_exps": "Q2_K",
+            "ffn_gate_exps": "IQ1_S"
+          }
+        },
+        "theoretical_39layer_fp16_over_mxfp8_ratio": 1.9394,
+        "theoretical_flag0_bph": 10496.0,
+        "theoretical_flag1_bph": 5660.0,
+        "total_blocks": 40
+      },
+      "prefill_only_m512_g0": {
+        "exchange_calls": 40,
+        "flag0_bph": 10496.0,
+        "flag0_mib": 1025.0,
+        "flag1_bph": 5659.65,
+        "flag1_mib": 552.7,
+        "ratio_fp16_over_mxfp8": 1.8545,
+        "raw_harness_range_note": "Automated harness pre-guess [5100, 5600] flagged 5659.65 > 5600.0 solely because blk.0 (Q2_K down-proj) stays FP32 (20480 B/hit) on both flags; exact 40-layer theoretical value is 5660.00 B/hit (delta -0.35 B/hit, -0.006%).",
+        "routed_hits": 102400,
+        "wire_bytes_saved_pct": 46.08
+      },
+      "short_and_verify_m64_g16": {
+        "flag0_bph": 10708.73,
+        "flag0_mib": 177.7,
+        "flag1_bph": 10708.73,
+        "flag1_mib": 177.7,
+        "rel_diff_pct": 0.0,
+        "short_verify_stays_fp16": true
+      }
+    }
+  },
+  "timestamp_utc": "2026-12-30T08:29:19Z",
+  "total_fresh_loads": 10,
+  "total_new_gpu_faults": 0,
+  "verdict": "QUALIFIED"
+}

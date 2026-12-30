@@ -169,6 +169,7 @@ class ModelSpec:
     roles: tuple[str, ...] = ()
     kind: str = "llm"
     model_path: str = ""
+    vision_path: str = ""
     card: str = "0"
     ctx: int = 8192
     kv: str = "f16"
@@ -485,6 +486,8 @@ def _parse_model(raw: Any, index: int, lanes: LanePolicy) -> ModelSpec:
     spec = ModelSpec(**values)
     if spec.model_path:
         spec.model_path = os.path.expanduser(spec.model_path)
+    if spec.vision_path:
+        spec.vision_path = os.path.expanduser(spec.vision_path)
     if spec.kind not in MODEL_KINDS:
         raise StudioConfigError(f"{where}: kind must be one of {', '.join(MODEL_KINDS)}")
     if spec.kind == "llm":
@@ -1300,6 +1303,7 @@ class ModelRegistry:
         try:
             while True:
                 self.ensure_loaded(entry, retry_failed=False, cancel_event=cancel_event, deadline=deadline)
+                self._check_wanted(cancel_event)
                 with self._lock:
                     # An eviction can slip in between the load and this reservation. Then load again.
                     if entry.state == "ready" and entry.pool is not None:
@@ -1363,12 +1367,34 @@ class ModelRegistry:
     def _named(self) -> list[tuple[str, ModelEntry]]:
         return [(name, e) for e in self.entries.values() for name in (e.spec.id, *e.spec.roles)]
 
+    @staticmethod
+    def _entry_has_vision(entry: ModelEntry) -> bool:
+        if entry.spec.vision_path:
+            return True
+        pool = entry.pool
+        if pool is None:
+            return False
+        primary = getattr(pool, "primary", None)
+        eng = getattr(primary, "engine", None)
+        if eng is None:
+            return False
+        caps = getattr(eng, "capabilities", None)
+        if isinstance(caps, Mapping) and "vision" in caps:
+            return caps["vision"] in (True, "1", 1)
+        return bool(getattr(eng, "vision", ""))
+
     def models_list(self) -> list[dict[str, Any]]:
         created = int(time.time())
-        return [{
-            "id": name, "object": "model", "created": created, "owned_by": "arcane", "root": e.spec.id,
-            "state": e.state, "roles": list(e.spec.roles), "kind": e.spec.kind, "vram_est_mib": e.spec.vram_est_mib,
-        } for name, e in self._named()]
+        out = []
+        for name, e in self._named():
+            has_vision = self._entry_has_vision(e)
+            out.append({
+                "id": name, "object": "model", "created": created, "owned_by": "arcane", "root": e.spec.id,
+                "state": e.state, "roles": list(e.spec.roles), "kind": e.spec.kind, "vram_est_mib": e.spec.vram_est_mib,
+                "vision": has_vision,
+                "input_modalities": ["text", "image"] if has_vision else ["text"],
+            })
+        return out
 
     def tags_list(self) -> list[dict[str, Any]]:
         out = []
@@ -1401,7 +1427,9 @@ class ModelRegistry:
                 "queued": queued[e.spec.id], "pinned": e.spec.pin, "card": e.spec.card,
                 "vram_mib": self._vram_mib(e) if self._resident(e) else 0, "vram_est_mib": e.spec.vram_est_mib,
                 "parked_bytes": e.parked_bytes if e.state == "parked" else 0,
+                "vision": self._entry_has_vision(e),
             } for e in self.entries.values()}
+            any_vision = any(m["vision"] for m in models.values())
             llms = [e for e in self.entries.values() if e.spec.kind == "llm"]
             failed = [e for e in llms if e.state == "error"
                       or (e.state in ("ready", "parked") and e.pool is not None and e.pool.all_retired())]
@@ -1430,6 +1458,10 @@ class ModelRegistry:
             "resident_host_ram_mib": resident_host_mib,
             "parked_ram_mib": parked_ram_mib,
         }
+        caps = dict(summary.get("capabilities") or {})
+        if any_vision:
+            caps["vision"] = True
+        summary["capabilities"] = caps
         summary.update({
             "status": "error" if llms and len(failed) == len(llms) else "degraded" if failed else "ready",
             "mem_available_mib": available,

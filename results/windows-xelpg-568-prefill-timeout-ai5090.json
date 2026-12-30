@@ -1,0 +1,125 @@
+{
+  "issue": "#568",
+  "date_utc": "2026-12-30T15:38:19Z",
+  "host": "AI-5090 (Windows 11 Pro 25H2 26200.7840, Intel Core Ultra 7 265K, Xe-LPG 8086:7D67, driver 32.0.101.9261)",
+  "oneapi_device_selector": "level_zero:0",
+  "engine_path": "arcane/build/windows-xe-lpg/arcane.exe",
+  "engine_bytes": 23316480,
+  "engine_sha256": "642e07c3621993a1112c4955d206eb39f555441988e9ad5e9c764eb00d0eb3be",
+  "model_name": "gemma-4-E4B-it-Q8_0.gguf",
+  "model_bytes": 8192951456,
+  "model_sha256": "a2232a649523c36bf530f1dc3614eb8c800645c4227390381c8b05d4d6eee05a",
+  "prompt_2048_tokens": 2049,
+  "prompt_4096_tokens": 4097,
+  "case_a_healthy_long_prefill_independent_budget": {
+    "prompt_tokens_target": 2048,
+    "stall_timeout_s": 2.0,
+    "prefill_stall_timeout_s": 90.0,
+    "http_status": 200,
+    "ttft_ms": 38880.14,
+    "total_ms": 42865.38,
+    "exceeded_stall_timeout_2s": true,
+    "usage": {
+      "prompt_tokens": 2049,
+      "completion_tokens": 24,
+      "total_tokens": 2073,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+    "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006",
+    "same_worker_followup_http_status": 200,
+    "same_worker_followup_ms": 799.37,
+    "same_worker_followup_text": "Four.",
+    "worker_pid_before": 36024,
+    "worker_pid_after": 36024,
+    "same_worker_pid": true,
+    "worker_resets": 0,
+    "http_502_503": 0,
+    "pass": true
+  },
+  "case_b_tiny_prefill_stall_timeout_recovery": {
+    "stall_timeout_s": 30.0,
+    "prefill_stall_timeout_s": 0.5,
+    "worker_pid_initial": 17600,
+    "stall_http_status": 502,
+    "stall_elapsed_ms": 1073.68,
+    "stall_error_body": {
+      "error": {
+        "message": "b70_engine stdout reply timed out (prefill)",
+        "type": "server_error"
+      }
+    },
+    "old_worker_pid_reaped": true,
+    "pids_immediately_after_stall": [],
+    "same_instance_post_retire_behavior": {
+      "design_note": "Standalone single-replica universal_server.py intentionally permanently retires a stalled worker (_retire_locked -> ReplicaPool.acquire raises WorkerUnavailable) rather than auto-respawning in-place; supervisor restarts server cleanly.",
+      "http_status": 503,
+      "elapsed_ms": 13.58,
+      "body": {
+        "error": {
+          "message": "No usable replicas remain, restart the worker",
+          "type": "server_error"
+        }
+      },
+      "health_status": "error",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 2,
+        "context_length_exceeded": 0,
+        "last_error": "HTTP 503 WorkerUnavailable id=req-7ac031b95b0b",
+        "worker_resets": 0
+      }
+    },
+    "supervisor_restart_recovery": {
+      "restart_ready_ms": 3991.72,
+      "new_worker_pids": [
+        36932
+      ],
+      "followup_http_status": 200,
+      "followup_elapsed_ms": 789.81,
+      "followup_content": "Four.",
+      "health_status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      }
+    },
+    "stall_log_excerpt": [
+      "[universal_server] ERROR engine stdout reply stalled for 0.5s phase=prefill cmd=KP cards=0 pid=17600, retiring worker",
+      "[universal_server] ERROR request_failure id=chatcmpl-9cb19a44d7f7 api=openai stream=0 phase=generate-before-prefill-marker replica=0 prompt_tokens=4097 max_tokens=16 ctx=5120 elapsed_ms=1061 error=WorkerPipeError",
+      "[universal_server] ERROR request_failure id=req-7ac031b95b0b api=openai stream=0 phase=prepare replica=None prompt_tokens=None max_tokens=None ctx=None elapsed_ms=0 error=WorkerUnavailable"
+    ],
+    "pass": true
+  },
+  "hygiene": {
+    "faults_before": {
+      "app_arcane_crash": 0,
+      "whea": 2,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "faults_after": {
+      "app_arcane_crash": 0,
+      "whea": 2,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "new_gpu_faults": {
+      "app_arcane_crash": 0,
+      "whea": 0,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "total_new_gpu_faults": 0,
+    "orphans_before": 0,
+    "orphans_after": 0
+  },
+  "pass": true
+}

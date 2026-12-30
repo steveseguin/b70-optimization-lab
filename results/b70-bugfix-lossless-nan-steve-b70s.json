@@ -1,0 +1,248 @@
+{
+  "wave": "b70-bugfix-qwen35-attn",
+  "track": "1a+1b",
+  "models": "opus=claude-opus-5-6(high,timeout-480s) kimi=k3.2-flash(high,track1-tests) astra=gpt-6.3-astra(high,ro-audit+reaudit+delta-check) carbon=gemini-4-pro(ro-audit+reaudit)",
+  "playbook": "updated(playbook/ANTI-PATTERNS.md:60 - GqaSplitKPartEsimd256SlmKernel small-SLM 4 KiB GQA-4 exception met with 0 spills/priv/tb)",
+  "host": "steve-b70s",
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "pci_bdf": "0000:43:00.0",
+  "base_commit": "6e58d7a840",
+  "timestamp_utc": "2026-12-30T16:11:16Z",
+  "toolchain": {
+    "kernel": "7.0.0-56-generic",
+    "icpx": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+    "ocloc": "26.44.40734.11"
+  },
+  "binary": {
+    "baseline_sha256": "8c617b8bf429471ab3836516c42ea202416563f0881a251dce929358b4104d80",
+    "kernel_bench_sha256": "2ef74d0fc7e9bed3714380e923b9a7e4423f2953c38e095cb4b90f7d919ede2e",
+    "new_sha256": "1ebecde662e70c16649cfdeece4c1413ac43689cbba1a002eda8db666359d5b1",
+    "rebuild_note": "Final 1-TU qwen35_tu.o rebuild (767s) added only hc_key() cross-mode prefix-cache isolation on top of 2ef74d0f... (1510s unified build); all kernel code and .ze_info sets identical.",
+    "zeinfo_baseline": {
+      "images": 73,
+      "kernels": 6523,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42
+    },
+    "zeinfo_new": {
+      "images": 73,
+      "kernels": 6527,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42
+    },
+    "spill_kernels_added": 0,
+    "spill_kernels_removed": 0,
+    "resource_kernels_added": 0,
+    "resource_kernels_removed": 0,
+    "build_seconds_unified": 1510,
+    "build_seconds_1tu_qwen35": 767
+  },
+  "fault_check": {
+    "command_pattern": "journalctl -k -b --no-pager | grep -cE 'Engine reset|GPU HANG|Page fault|fault'",
+    "case_sensitive": true,
+    "pre_faults": 113,
+    "post_faults": 113,
+    "diff": 0
+  },
+  "deferred_p2_notes": [
+    "arcane/include/runtime/moe_xmx_policy.hpp:12 accepts negative multiples of 32 for ff_exp; launch_moe_ffn already guards FF_exp > 0 (xe2_gemv.hpp:15529). Deferred to avoid triggering a full 8-TU rebuild for a pure-helper nit."
+  ],
+  "track_1a_raw_moe_exact_fp32": {
+    "files": [
+      "arcane/include/runtime/moe_xmx_policy.hpp",
+      "arcane/include/kernels/dpas/xe2_gemv.hpp",
+      "arcane/src/models/lfm3_graph.hpp",
+      "arcane/tests/test_lfm3_lossless_moe_xmx_policy_cpu.cpp",
+      "arcane/tests/test_lfm3_lossless_moe_xmx_dispatch_cpu.py"
+    ],
+    "cpu_policy_asan_ubsan": {
+      "result": "PASS",
+      "checks": 39315,
+      "failures": 0
+    },
+    "cpu_extracted_dispatch_asan_ubsan": {
+      "result": "PASS",
+      "checks": 2561,
+      "failures": 0,
+      "mutation_self_check": "PASS (rc=1 when exact_fp32 dropped)"
+    },
+    "live_lfm25_24b_a2b_q8_0_m102_dispatch_proof": {
+      "model_file": "LFM2.5-24B-A2B-Q8_0.gguf",
+      "measured_on_sha256": "2ef74d0fc7e9bed3714380e923b9a7e4423f2953c38e095cb4b90f7d919ede2e",
+      "prompt_tokens": 102,
+      "profiled": true,
+      "exact_parity_all_4_arms": true,
+      "common_sha16": "cf5c7265f684a5c3",
+      "pf_moe_lossless_xmx1_vs_oracle_ratio": 1.2620665382697704,
+      "pf_moe_oracle_vs_balanced_xmx_ratio": 7.094887979468683,
+      "pf_moe_lossless_xmx1_vs_balanced_xmx_ratio": 8.954220711659847,
+      "non_moe_xmx_prefill_observation": "With B70_XMX_PREFILL=1 in --mode lossless, shortconv fell 105.828->27.557 ms, attention 7.359->4.598 ms, and dense_ffn 6.404->2.181 ms (pre-existing outside Track 1a MoE scope).",
+      "arms": [
+        {
+          "name": "raw_xmx1_lossless",
+          "mode": "lossless",
+          "env": {
+            "B70_LFM3_Q8P_MOE": "0",
+            "B70_MOE_XMX": "1",
+            "B70_XMX_PREFILL": "1"
+          },
+          "n_tok": 32,
+          "sha16": "cf5c7265f684a5c3",
+          "done": "@@DONE 32 621.79",
+          "pf_wall_ms": 429.293,
+          "pf_moe_ms": 387.279,
+          "dc_wall_ms": 19.202,
+          "dc_moe_ms": 4.206,
+          "toks_head": [
+            147,
+            107,
+            100,
+            101,
+            102,
+            8,
+            597,
+            4695,
+            355,
+            13564,
+            296,
+            6234
+          ]
+        },
+        {
+          "name": "raw_xmx0_oracle",
+          "mode": "lossless",
+          "env": {
+            "B70_LFM3_Q8P_MOE": "0",
+            "B70_MOE_XMX": "0",
+            "B70_XMX_PREFILL": "0"
+          },
+          "n_tok": 32,
+          "sha16": "cf5c7265f684a5c3",
+          "done": "@@DONE 32 621.42",
+          "pf_wall_ms": 433.214,
+          "pf_moe_ms": 306.861,
+          "dc_wall_ms": 19.189,
+          "dc_moe_ms": 4.193,
+          "toks_head": [
+            147,
+            107,
+            100,
+            101,
+            102,
+            8,
+            597,
+            4695,
+            355,
+            13564,
+            296,
+            6234
+          ]
+        },
+        {
+          "name": "planar_default_lossless",
+          "mode": "lossless",
+          "env": {
+            "B70_LFM3_Q8P_MOE": "1",
+            "B70_MOE_XMX": "1"
+          },
+          "n_tok": 32,
+          "sha16": "cf5c7265f684a5c3",
+          "done": "@@DONE 32 617.48",
+          "pf_wall_ms": 172.781,
+          "pf_moe_ms": 133.311,
+          "dc_wall_ms": 19.062,
+          "dc_moe_ms": 3.616,
+          "toks_head": [
+            147,
+            107,
+            100,
+            101,
+            102,
+            8,
+            597,
+            4695,
+            355,
+            13564,
+            296,
+            6234
+          ]
+        },
+        {
+          "name": "raw_xmx1_balanced",
+          "mode": "balanced",
+          "env": {
+            "B70_LFM3_Q8P_MOE": "0",
+            "B70_MOE_XMX": "1",
+            "B70_XMX_PREFILL": "1"
+          },
+          "n_tok": 32,
+          "sha16": "cf5c7265f684a5c3",
+          "done": "@@DONE 32 622.39",
+          "pf_wall_ms": 149.515,
+          "pf_moe_ms": 43.251,
+          "dc_wall_ms": 19.222,
+          "dc_moe_ms": 4.199,
+          "toks_head": [
+            147,
+            107,
+            100,
+            101,
+            102,
+            8,
+            597,
+            4695,
+            355,
+            13564,
+            296,
+            6234
+          ]
+        }
+      ]
+    }
+  },
+  "track_1b_gqa_splitk_nan_merge": {
+    "files": [
+      "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+      "arcane/tests/test_gqa_splitk_nan_merge_gpu.cpp"
+    ],
+    "tdd_red_unfixed": {
+      "result": "FAIL",
+      "rc": 141,
+      "note": "SIGPIPE from head -n 40 after printing FAIL: HD=128 Q8_KV=0 (a) key0 K@t=0: out must be NaN but finite/other at h=0 d=0..38"
+    },
+    "gpu_fixed": {
+      "result": "PASS",
+      "checks": 307266,
+      "failures": 0,
+      "zeinfo": {
+        "sha256": "aae9d9492d9d117153823a5e1b62bb9698360cf8df1d20a4f2074bae9744f560",
+        "images": 2,
+        "kernels": 9,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "cpu_splitk_sizing": {
+      "result": "PASS",
+      "checks": 41275,
+      "failures": 0
+    },
+    "gpu_splitk_overlap": {
+      "result": "PASS",
+      "cases": 70,
+      "checks": 5174,
+      "failures": 0,
+      "zeinfo": {
+        "sha256": "21900db2b931712926eeef949aa93e5b19df2934a1eee8cbc665ce612e94764d",
+        "images": 3,
+        "kernels": 10,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    }
+  }
+}

@@ -36,13 +36,22 @@ static void check(int ok, const char *what, const char *label) {
     }
 }
 
+static FILE *open_rb(const char *path) {
+#ifdef _MSC_VER
+    FILE *f = NULL;
+    return fopen_s(&f, path, "rb") == 0 ? f : NULL;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
 /* Reads a whole file of at most cap bytes. Returns 0 on any problem. */
 static size_t read_file(const char *dir, const char *name, uint8_t *buf, size_t cap) {
     char path[1024];
     size_t n = 0;
     FILE *f;
     if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) return 0;
-    f = fopen(path, "rb");
+    f = open_rb(path);
     if (!f) return 0;
     n = fread(buf, 1, cap, f);
     if (ferror(f) || fgetc(f) != EOF) n = 0;

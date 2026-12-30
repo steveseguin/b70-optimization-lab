@@ -268,6 +268,7 @@ NativeInklingEngine::~NativeInklingEngine() = default;
 #ifndef ARCANE_DYNAMIC_PACKS
 std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcept {
     try {
+        if (cards.empty()) return enumerate_intel_gpu_pci_bdfs();
         const auto gpus = enumerate_intel_gpus();
         std::vector<std::string> bdfs;
         for (const int c : cards) {

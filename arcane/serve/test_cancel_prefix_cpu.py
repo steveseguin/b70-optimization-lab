@@ -13,6 +13,7 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import io
+import json
 import os
 import select
 import selectors
@@ -1848,6 +1849,583 @@ def _run_bounded(case, fn, *args, **kwargs):
     if call.error is not None:
         raise call.error
     return call.result
+
+
+class _ScriptedHttpSim(_PipeEngineSim):
+    """_PipeEngineSim with deterministic per-request token scripts and JSON/sampling state tracking."""
+
+    def __init__(self, *, scripts: list[list[int]] | None = None, **kwargs):
+        self.scripts: list[list[int]] = [list(s) for s in (scripts or [])]
+        self.last_prompt_ids: list[int] = []
+        self.last_restored: int = 0
+        self.last_eval: int = 0
+        self.json_cmds: list[str] = []
+        self.sampling_cmds: list[str] = []
+        self.json_active = False
+        self.sampling_active = False
+        self._active_script: list[int] | None = None
+        self._stop_ids: set[int] = set()
+        super().__init__(**kwargs)
+
+    def _begin(self, seq: int, text: str) -> None:
+        cmd, *args = text.split()
+        if cmd == "J":
+            self.json_cmds.append(text)
+            self.json_active = args[:1] != ["reset"]
+            self._send(b"@@OK")
+            self._done()
+            return
+        if cmd == "S":
+            self.sampling_cmds.append(text)
+            self.sampling_active = args[:1] != ["reset"]
+            self._send(b"@@OK")
+            self._done()
+            return
+        if cmd in ("G", "G2"):
+            self._stop_ids = {int(x) for x in args[1:]}
+            self._active_script = self.scripts.pop(0) if self.scripts else None
+        super()._begin(seq, text)
+
+    def _step_prefill(self) -> float:
+        was_mode = self.mode
+        wait = super()._step_prefill()
+        if was_mode == "prefill" and self.mode == "idle":
+            self.last_prompt_ids = list(self._prompt)
+            self.last_restored = self._restored
+            self.last_eval = self._evaluated
+        return wait
+
+    def _step_gen(self) -> float:
+        if self._active_script is None:
+            return super()._step_gen()
+        cancelled = self._cancelled() and not self.ignore_gen_x
+        if cancelled and not self.cancel_ack.is_set():
+            return 0.002
+        if cancelled:
+            self._count("gen_cancels")
+            if self._gen_n and self.cancel_commits_last:
+                with self.lock:
+                    self.kv.append(self._cur)
+            if self.err_on_cancel is not None:
+                self._fail(self.err_on_cancel)
+                return 0.0
+            self._send(b"@@DONE %d %.2f%s" % (self._gen_n, self._ms(),
+                                             b" reason=cancelled" if self._g2 else b""))
+            self._done()
+            return 0.0
+        if self._gen_n < self._gen_max and self._gen_n < len(self._active_script):
+            if self.hold_gen_after is not None and self._gen_n >= self.hold_gen_after:
+                return 0.002
+            wait = self._next_t - time.monotonic()
+            if wait > 0:
+                return wait
+            lines: list[bytes] = []
+            saw_stop_id = False
+            burst = min(self.gen_burst, self._gen_max - self._gen_n, len(self._active_script) - self._gen_n)
+            for _ in range(burst):
+                tok = self._active_script[self._gen_n]
+                if self._gen_n:
+                    with self.lock:
+                        self.kv.append(self._cur)
+                self._cur = tok
+                if tok in self._stop_ids:
+                    saw_stop_id = True
+                    lines.append(b"@@EOS")
+                    break
+                lines.append(b"@@TOK %d" % tok)
+                self._gen_n += 1
+            finished = saw_stop_id or ((self._gen_n >= self._gen_max or self._gen_n >= len(self._active_script))
+                                       and self.gen_burst > 1)
+            self._next_t = time.monotonic() + self.tok_s
+            if not finished:
+                self._send(*lines)
+                self._count("toks_sent", sum(1 for ln in lines if ln.startswith(b"@@TOK ")))
+                return 0.0
+            self._send(*lines, b"@@DONE %d %.2f" % (self._gen_n, self._ms()))
+            self._count("toks_sent", sum(1 for ln in lines if ln.startswith(b"@@TOK ")))
+            self._done()
+            return 0.0
+        self._send(b"@@DONE %d %.2f" % (self._gen_n, self._ms()))
+        self._done()
+        return 0.0
+
+
+class _HttpStopHarness(_WorkerHarness):
+    """Single-slot EngineWorker over real OS pipes driven through make_http_handler()."""
+
+    def __init__(self, case: unittest.TestCase, *, scripts: list[list[int]], pieces: dict[int, bytes] | None = None,
+                 supports_cancel: bool = True, supports_json_schema: bool = True, supports_sampling: bool = True,
+                 tok_s: float = 0.004, gen_burst: int = 1):
+        self.case = case
+        self.sim = _ScriptedHttpSim(scripts=scripts, chunk_tokens=128, chunk_s=0.001, tok_s=tok_s)
+        self.sim.gen_burst = gen_burst
+        self.proc = _StubProc(self.sim)
+        w = server.EngineWorker.__new__(server.EngineWorker)
+        self.engine = w
+        w.lock = threading.Lock()
+        w._tx_lock = threading.RLock()
+        w._rx_buf = bytearray()
+        w._in_fd = self.proc.stdin.fileno()
+        w._out_fd = self.proc.stdout.fileno()
+        if os.name == "nt":
+            w._pipe_writer = server._PipeWriter(w._in_fd)
+        else:
+            os.set_blocking(w._in_fd, False)
+        w._drain_timeout = 30.0
+        w._stall_timeout = 10.0
+        w.supports_cancel = supports_cancel
+        w.has_g2 = w.supports_g2 = True
+        w.supports_sampling = supports_sampling
+        w.supports_json_schema = supports_json_schema
+        w.ready = True
+        w.ctx = 65536
+        w.has_native_ctx = True
+        w.slots = 1
+        w.card_spec = "0"
+        w.arch = "llama"
+        w.eos_id = -1
+        w.eot_id = -1
+        w.capabilities = {
+            "cancel": "1" if supports_cancel else "0",
+            "g2": "1",
+            "sampling": "1" if supports_sampling else "0",
+            "json_schema": "1" if supports_json_schema else "0",
+        }
+        w.proc = self.proc
+        self.pieces = dict(pieces or {})
+        self.pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.engine, None)])
+        case.addCleanup(self.close)
+
+    def make_tokenizer(self, extra_pieces: dict[int, bytes] | None = None, on_piece=None):
+        table = {**self.pieces, **(extra_pieces or {})}
+
+        class _Tok:
+            def encode(self, text: str, parse_special: bool = True) -> list[int]:
+                return [ord(ch) for ch in text] or [64]
+
+            def piece_bytes(self, tid: int) -> bytes:
+                if on_piece is not None:
+                    on_piece(tid)
+                return table.get(tid, bytes([tid]) if 0 <= tid < 256 else b"?")
+
+        return _Tok()
+
+    def http(self, path: str, body: dict, *, status: int | None = 200, pieces: dict[int, bytes] | None = None,
+             wfile=None, on_piece=None, connection=None) -> tuple[int, bytes, dict[str, str]]:
+        tok = self.make_tokenizer(pieces, on_piece=on_piece)
+        handler_cls = server.make_http_handler(self.pool, tok, "mock", "fake-model", ["0"], 0)
+        h = handler_cls.__new__(handler_cls)
+        h.path = path
+        h.command = "POST"
+        h.close_connection = False
+        if connection is not None:
+            h.connection = connection
+        buf = io.BytesIO() if wfile is None else wfile
+        h.wfile = buf
+        sent_status: list[int] = []
+        sent_headers: dict[str, str] = {}
+        h.send_response = lambda code, *_a: sent_status.append(code)
+        h.send_header = lambda k, v: sent_headers.__setitem__(k, v)
+        h.end_headers = lambda: None
+        raw = json.dumps(body).encode("utf-8")
+        h.rfile = io.BytesIO(raw)
+        h.headers = {"Content-Length": str(len(raw))}
+        h.do_POST()
+        actual_status = sent_status[0] if sent_status else 0
+        if status is not None:
+            self.case.assertEqual(actual_status, status)
+        out = buf.getvalue() if isinstance(buf, io.BytesIO) else b""
+        return actual_status, out, sent_headers
+
+
+def _parse_openai_sse(raw: bytes) -> tuple[str, str | None, dict | None]:
+    frames = [line.removeprefix(b"data: ") for line in raw.splitlines() if line.startswith(b"data: ")]
+    assert frames and frames[-1] == b"[DONE]", f"missing [DONE]: {frames!r}"
+    text = []
+    finish_reason = None
+    usage = None
+    for frame in frames[:-1]:
+        obj = json.loads(frame)
+        if obj.get("usage") is not None:
+            usage = obj["usage"]
+        choices = obj.get("choices") or []
+        if choices:
+            ch = choices[0]
+            if "delta" in ch:
+                text.append(ch["delta"].get("content") or "")
+            else:
+                text.append(ch.get("text") or "")
+            if ch.get("finish_reason") is not None:
+                finish_reason = ch["finish_reason"]
+    return "".join(text), finish_reason, usage
+
+
+def _parse_anthropic_sse(raw: bytes) -> tuple[str, str | None, str | None, dict | None]:
+    events: list[tuple[str, dict]] = []
+    cur_event = ""
+    for line in raw.splitlines():
+        if line.startswith(b"event: "):
+            cur_event = line[7:].decode("utf-8")
+        elif line.startswith(b"data: "):
+            events.append((cur_event, json.loads(line[6:])))
+    text = []
+    stop_reason = None
+    stop_sequence = None
+    usage = None
+    for ev, data in events:
+        if ev == "content_block_delta" and data.get("delta", {}).get("type") == "text_delta":
+            text.append(data["delta"]["text"])
+        elif ev == "message_delta":
+            stop_reason = data.get("delta", {}).get("stop_reason")
+            stop_sequence = data.get("delta", {}).get("stop_sequence")
+            usage = data.get("usage")
+    return "".join(text), stop_reason, stop_sequence, usage
+
+
+class HttpStopCancelTests(unittest.TestCase):
+    """Issue #743: single-slot native cancel=1 interrupts decode when the HTTP byte stop matcher completes."""
+
+    def test_cross_piece_and_inside_token_stop_sends_single_x_and_drains_for_next_request(self):
+        # Cross-piece ("C" + "D") and inside-single-token ("bCDtail") stops early in a 200-token budget.
+        cases = (
+            ("cross_piece", [65, 66, 67, 68, *([69] * 196)], {}, "AB", 4),
+            ("inside_token", [65, 200, *([69] * 198)], {200: b"bCDtail"}, "Ab", 2),
+        )
+        for kind, seq1, pieces, expected_text, expected_toks in cases:
+            for stream in (False, True):
+                with self.subTest(kind=kind, stream=stream):
+                    seq2 = [88, 89, 90]  # "XYZ"
+                    h = _HttpStopHarness(self, scripts=[seq1, seq2], pieces=pieces, tok_s=0.005)
+                    body = {"prompt": "@", "max_tokens": 200, "stop": ["CD"], "stream": stream}
+                    if stream:
+                        body["stream_options"] = {"include_usage": True}
+                    _, raw1, _ = h.http("/v1/completions", body)
+                    if stream:
+                        text1, reason1, usage1 = _parse_openai_sse(raw1)
+                    else:
+                        obj1 = json.loads(raw1)
+                        text1 = obj1["choices"][0]["text"]
+                        reason1 = obj1["choices"][0]["finish_reason"]
+                        usage1 = obj1["usage"]
+                    self.assertEqual((text1, reason1), (expected_text, "stop"))
+                    self.assertEqual(usage1["completion_tokens"], expected_toks)
+
+                    snap1 = h.sim.snapshot()
+                    self.assertEqual(snap1["commands"].count("X"), 1, f"expected exactly one X: {snap1['commands']}")
+                    self.assertNotIn("R", snap1["commands"])
+                    self.assertEqual(snap1["gen_cancels"], 1)
+                    self.assertTrue(any(r.startswith(b"@@DONE") and b"reason=cancelled" in r for r in snap1["replies"]))
+                    self.assertLess(h.sim.toks_sent, 50, "decode must stop well before max_tokens=200")
+                    h.assert_healthy()
+
+                    # Immediate follow-up request succeeds cleanly on the drained pipe.
+                    _, raw2, _ = h.http("/v1/completions", {"prompt": "!", "max_tokens": 3, "stream": False})
+                    obj2 = json.loads(raw2)
+                    self.assertEqual(obj2["choices"][0]["text"], "XYZ")
+                    self.assertEqual(obj2["choices"][0]["finish_reason"], "length")
+                    self.assertEqual(obj2["usage"]["completion_tokens"], 3)
+                    self.assertEqual(h.sim.snapshot()["commands"].count("X"), 1)
+                    h.assert_healthy()
+
+    def test_partial_absent_stop_and_legacy_cancel0_and_native_stop_ids_send_no_x(self):
+        # Partial stop prefix ("C" followed by "X", and trailing "C" flushed from matcher.pending) -> no X.
+        for label, seq, max_toks, stop, exp_text in (
+            ("partial_mismatch", [65, 67, 88, 67, 89], 5, ["CD"], "ACXCY"),
+            ("trailing_partial", [65, 66, 67], 3, ["CD"], "ABC"),
+            ("absent", [65, 66, 69, 70], 4, ["CD"], "ABEF"),
+        ):
+            for stream in (False, True):
+                with self.subTest(label=label, stream=stream):
+                    h = _HttpStopHarness(self, scripts=[seq], tok_s=0.002)
+                    _, raw, _ = h.http("/v1/completions",
+                                       {"prompt": "@", "max_tokens": max_toks, "stop": stop, "stream": stream})
+                    if stream:
+                        text, reason, _ = _parse_openai_sse(raw)
+                    else:
+                        obj = json.loads(raw)
+                        text, reason = obj["choices"][0]["text"], obj["choices"][0]["finish_reason"]
+                    self.assertEqual((text, reason), (exp_text, "length"))
+                    self.assertEqual(h.sim.snapshot()["commands"].count("X"), 0)
+                    h.assert_healthy()
+
+        # Legacy cancel=0 worker: never sends X, preserves pipelined R/F/G2, zero recovery resets.
+        for stream in (False, True):
+            with self.subTest(legacy_cancel0=True, stream=stream):
+                h = _HttpStopHarness(self, scripts=[[65, 66, 67, 68, 69, 70, 71, 72], [88, 89]],
+                                     supports_cancel=False, tok_s=0.002)
+                _, raw, _ = h.http("/v1/completions",
+                                   {"prompt": "@", "max_tokens": 8, "stop": ["CD"], "stream": stream})
+                if stream:
+                    text, reason, _ = _parse_openai_sse(raw)
+                else:
+                    obj = json.loads(raw)
+                    text, reason = obj["choices"][0]["text"], obj["choices"][0]["finish_reason"]
+                self.assertEqual((text, reason), ("AB", "stop"))
+                snap = h.sim.snapshot()
+                self.assertEqual(snap["commands"].count("X"), 0)
+                self.assertEqual(h.engine.recovery_resets, 0)
+                self.assertEqual(h.sim.toks_sent, 8)
+                _, raw2, _ = h.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+                self.assertEqual(json.loads(raw2)["choices"][0]["text"], "XY")
+                h.assert_healthy()
+
+        # Native stop_token_ids (no text stop strings): G2 handles it natively, zero X.
+        h = _HttpStopHarness(self, scripts=[[65, 66, 67, 68, 69]], tok_s=0.002)
+        _, raw, _ = h.http("/v1/completions", {"prompt": "@", "max_tokens": 10, "stop_token_ids": [67]})
+        obj = json.loads(raw)
+        self.assertEqual((obj["choices"][0]["text"], obj["choices"][0]["finish_reason"]), ("AB", "stop"))
+        self.assertEqual(obj["usage"]["completion_tokens"], 2)
+        self.assertEqual(h.sim.snapshot()["commands"].count("X"), 0)
+        h.assert_healthy()
+
+    def test_anthropic_stop_sequence_streaming_and_nonstreaming(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                seq = [72, 105, 200, 201, *([69] * 100)]
+                pieces = {200: b"EN", 201: b"Dtail"}
+                h = _HttpStopHarness(self, scripts=[seq, [79, 75]], pieces=pieces, tok_s=0.005)
+                body = {
+                    "model": "fake-model",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 100,
+                    "stop_sequences": ["END"],
+                    "stream": stream,
+                }
+                _, raw, _ = h.http("/v1/messages", body)
+                if stream:
+                    text, stop_reason, stop_seq, usage = _parse_anthropic_sse(raw)
+                    out_tokens = usage["output_tokens"]
+                else:
+                    obj = json.loads(raw)
+                    text = "".join(b["text"] for b in obj["content"] if b["type"] == "text")
+                    stop_reason = obj["stop_reason"]
+                    stop_seq = obj["stop_sequence"]
+                    out_tokens = obj["usage"]["output_tokens"]
+                self.assertEqual((text, stop_reason, stop_seq, out_tokens), ("Hi", "stop_sequence", "END", 4))
+                self.assertEqual(h.sim.snapshot()["commands"].count("X"), 1)
+                self.assertEqual(h.sim.snapshot()["gen_cancels"], 1)
+                h.assert_healthy()
+
+                _, raw2, _ = h.http("/v1/messages", {
+                    "model": "fake-model",
+                    "messages": [{"role": "user", "content": "next"}],
+                    "max_tokens": 2,
+                    "stream": False,
+                })
+                obj2 = json.loads(raw2)
+                self.assertEqual(obj2["content"][0]["text"], "OK")
+                h.assert_healthy()
+
+    def test_utf8_multibyte_and_overlapping_delimiters_and_burst_usage_accuracy(self):
+        # 1. Split UTF-8 before stop ("ok" + "\xe2\x82" + "\xacSTOP") and split UTF-8 stop ("€!") after a false partial.
+        pieces = {
+            200: b"ok\xe2\x82",
+            201: b"\xac?",
+            202: b"\xe2\x82",
+            203: b"\xac!tail",
+        }
+        for stream in (False, True):
+            with self.subTest(utf8_stop=True, stream=stream):
+                h = _HttpStopHarness(self, scripts=[[200, 201, 202, 203, *([65] * 80)]], pieces=pieces, tok_s=0.004)
+                body = {
+                    "model": "fake-model",
+                    "messages": [{"role": "user", "content": "u"}],
+                    "max_tokens": 80,
+                    "stop_sequences": ["\u20ac!"],
+                    "stream": stream,
+                }
+                _, raw, _ = h.http("/v1/messages", body)
+                if stream:
+                    text, stop_reason, stop_seq, usage = _parse_anthropic_sse(raw)
+                    out_tokens = usage["output_tokens"]
+                else:
+                    obj = json.loads(raw)
+                    text = "".join(b["text"] for b in obj["content"] if b["type"] == "text")
+                    stop_reason, stop_seq = obj["stop_reason"], obj["stop_sequence"]
+                    out_tokens = obj["usage"]["output_tokens"]
+                self.assertEqual((text, stop_reason, stop_seq, out_tokens), ("ok\u20ac?", "stop_sequence", "\u20ac!", 4))
+                self.assertEqual(h.sim.snapshot()["commands"].count("X"), 1)
+                h.assert_healthy()
+
+        # 2. Overlapping delimiters ("aaab" across "a","a","a","a","b") and earliest-match ("ab" vs "bc").
+        h_ov = _HttpStopHarness(self, scripts=[[97, 97, 97, 97, 98, *([99] * 60)]], tok_s=0.004)
+        _, raw_ov, _ = h_ov.http("/v1/completions", {"prompt": "@", "max_tokens": 60, "stop": ["aaab"], "stream": True})
+        text_ov, reason_ov, _ = _parse_openai_sse(raw_ov)
+        self.assertEqual((text_ov, reason_ov), ("a", "stop"))
+        self.assertEqual(h_ov.sim.snapshot()["commands"].count("X"), 1)
+        h_ov.assert_healthy()
+
+        # 3. MTP burst: stop completes on token 2 of a 4-token burst; suppressed tail tokens must NOT inflate usage.
+        h_burst = _HttpStopHarness(self, scripts=[[65, 200, 69, 70, *([71] * 80)]],
+                                   pieces={200: b"STOPtail"}, tok_s=0.005, gen_burst=4)
+        _, raw_b, _ = h_burst.http("/v1/completions",
+                                   {"prompt": "@", "max_tokens": 80, "stop": ["STOP"], "stream": False})
+        obj_b = json.loads(raw_b)
+        self.assertEqual((obj_b["choices"][0]["text"], obj_b["choices"][0]["finish_reason"]), ("A", "stop"))
+        self.assertEqual(obj_b["usage"]["completion_tokens"], 2, "suppressed burst tail must not count")
+        self.assertEqual(h_burst.sim.snapshot()["commands"].count("X"), 1)
+        h_burst.assert_healthy()
+
+    def test_callback_failure_and_cancelled_pipe_recovery(self):
+        # 1. Streaming flush callback raises BrokenPipeError before stop completes: X sent, DONE drained, worker healthy.
+        class _FailingWriter:
+            def __init__(self):
+                self.writes = 0
+
+            def write(self, data: bytes) -> int:
+                self.writes += 1
+                if self.writes >= 2:
+                    raise BrokenPipeError("client disconnected")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        h_cb = _HttpStopHarness(self, scripts=[[65, 66, 67, 68, *([69] * 80)], [79, 75]], tok_s=0.004)
+        h_cb.http("/v1/completions", {"prompt": "@", "max_tokens": 80, "stop": ["ZZ"], "stream": True},
+                  status=200, wfile=_FailingWriter())
+        self.assertEqual(h_cb.sim.snapshot()["commands"].count("X"), 1)
+        h_cb.assert_healthy()
+        _, raw_next, _ = h_cb.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+        self.assertEqual(json.loads(raw_next)["choices"][0]["text"], "OK")
+        h_cb.assert_healthy()
+
+        # 2. Token callback error during stop-enabled request is NOT swallowed as "stop" and leaves worker healthy.
+        calls = {"n": 0}
+
+        def fail_on_second(tid: int) -> None:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("boom in piece_bytes")
+
+        h_tok = _HttpStopHarness(self, scripts=[[65, 66, *([69] * 50)], [79, 75]], tok_s=0.004)
+        st, raw_err, _ = h_tok.http("/v1/completions",
+                                    {"prompt": "@", "max_tokens": 50, "stop": ["CD"], "stream": False},
+                                    status=500, on_piece=fail_on_second)
+        self.assertEqual(st, 500)
+        self.assertIn("boom in piece_bytes", raw_err.decode("utf-8"))
+        self.assertEqual(h_tok.sim.snapshot()["commands"].count("X"), 1)
+        h_tok.assert_healthy()
+        _, raw_ok, _ = h_tok.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+        self.assertEqual(json.loads(raw_ok)["choices"][0]["text"], "OK")
+
+        # 3. Cancelled pipe recovery: engine answers cancelled G2 with @@ERR failed G2 (needs_reset) -> R recovers pipe.
+        h_rec = _HttpStopHarness(self, scripts=[[65, 66, 67, 68, *([69] * 80)], [80, 81]], tok_s=0.004)
+        h_rec.sim.err_on_cancel = b"@@ERR failed G2: synthetic cancel fault"
+        _, raw_r1, _ = h_rec.http("/v1/completions",
+                                  {"prompt": "@", "max_tokens": 80, "stop": ["CD"], "stream": False})
+        obj_r1 = json.loads(raw_r1)
+        self.assertEqual((obj_r1["choices"][0]["text"], obj_r1["choices"][0]["finish_reason"]), ("AB", "stop"))
+        self.assertEqual(h_rec.engine.recovery_resets, 1)
+        self.assertEqual(h_rec.sim.snapshot()["commands"].count("X"), 1)
+        self.assertIn("R", h_rec.sim.snapshot()["commands"])
+        h_rec.assert_healthy()
+        h_rec.sim.err_on_cancel = None
+        _, raw_r2, _ = h_rec.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+        self.assertEqual(json.loads(raw_r2)["choices"][0]["text"], "PQ")
+        h_rec.assert_healthy()
+
+    def test_same_batch_done_and_already_buffered_done_send_no_x(self):
+        # 1. Same-batch DONE: burst delivers C, D, and @@DONE in one read -> zero X sent.
+        h_same = _HttpStopHarness(self, scripts=[[67, 68], [88, 89]], tok_s=0.001, gen_burst=4)
+        _, raw_s, _ = h_same.http("/v1/completions",
+                                  {"prompt": "@", "max_tokens": 2, "stop": ["CD"], "stream": False})
+        obj_s = json.loads(raw_s)
+        self.assertEqual((obj_s["choices"][0]["text"], obj_s["choices"][0]["finish_reason"]), ("", "stop"))
+        self.assertEqual(obj_s["usage"]["completion_tokens"], 2)
+        self.assertEqual(h_same.sim.snapshot()["commands"].count("X"), 0)
+        h_same.assert_healthy()
+        _, raw_s2, _ = h_same.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+        self.assertEqual(json.loads(raw_s2)["choices"][0]["text"], "XY")
+
+        # 2. Already-buffered @@DONE: first pipe read ends mid-@@DONE line (leaving b"@@DONE" in _rx_buf);
+        # second read supplies b"\n". Next loop iteration must drain local tail with zero X sent.
+        h_buf = _HttpStopHarness(self, scripts=[[67, 68], [88, 89]], tok_s=0.001, gen_burst=4)
+        real_read_pipe = h_buf.engine._read_pipe
+        split_pending = {"active": True, "tail": b""}
+
+        def split_read_pipe(n: int) -> bytes:
+            if split_pending["tail"]:
+                out, split_pending["tail"] = split_pending["tail"], b""
+                return out
+            chunk = real_read_pipe(n)
+            if split_pending["active"] and b"@@DONE" in chunk and chunk.endswith(b"\n"):
+                split_pending["active"] = False
+                split_pending["tail"] = b"\n"
+                return chunk[:-1]
+            return chunk
+
+        with patch.object(h_buf.engine, "_read_pipe", split_read_pipe):
+            _, raw_b, _ = h_buf.http("/v1/completions",
+                                     {"prompt": "@", "max_tokens": 2, "stop": ["CD"], "stream": True})
+        text_b, reason_b, _ = _parse_openai_sse(raw_b)
+        self.assertEqual((text_b, reason_b), ("", "stop"))
+        self.assertEqual(h_buf.sim.snapshot()["commands"].count("X"), 0, "buffered @@DONE must suppress idle X")
+        h_buf.assert_healthy()
+        _, raw_b2, _ = h_buf.http("/v1/completions", {"prompt": "!", "max_tokens": 2, "stream": False})
+        self.assertEqual(json.loads(raw_b2)["choices"][0]["text"], "XY")
+
+    def test_next_request_exact_token_position_json_sampling_and_hot_prefix_mismatch(self):
+        # 1. Hot prefix mismatch after stop-cancel: req1 leaves live KV [65,66,67,...], req2 has different prompt
+        # [80,81,82] -> KP resets internally (restored=0, eval=3) and req3 extends req2's prefix cleanly.
+        h_kp = _HttpStopHarness(
+            self,
+            scripts=[
+                [65, 66, 67, 68, *([69] * 60)],  # req1: stops on "CD" -> "AB"
+                [77, 78],                         # req2: different prompt -> "MN"
+                [79, 80],                         # req3: extends req2's prompt -> "OP"
+            ],
+            tok_s=0.004,
+        )
+        _, raw1, _ = h_kp.http("/v1/completions", {"prompt": "ABC", "max_tokens": 60, "stop": ["CD"]})
+        self.assertEqual(json.loads(raw1)["choices"][0]["text"], "AB")
+        self.assertEqual(h_kp.sim.snapshot()["commands"].count("X"), 1)
+        self.assertNotIn("R", h_kp.sim.snapshot()["commands"])
+
+        _, raw2, _ = h_kp.http("/v1/completions", {"prompt": "PQR", "max_tokens": 2})
+        self.assertEqual(json.loads(raw2)["choices"][0]["text"], "MN")
+        self.assertEqual(h_kp.sim.last_prompt_ids, [80, 81, 82])
+        self.assertEqual((h_kp.sim.last_restored, h_kp.sim.last_eval), (0, 3))
+        self.assertEqual(h_kp.sim.snapshot()["kv"][:3], [80, 81, 82])
+
+        # Exact prefix extension of req2 (prompt + first fed token 'M'=77, since last token 'N' wasn't fed):
+        _, raw3, _ = h_kp.http("/v1/completions", {"prompt": "PQRMZ", "max_tokens": 2})
+        self.assertEqual(json.loads(raw3)["choices"][0]["text"], "OP")
+        self.assertEqual((h_kp.sim.last_restored, h_kp.sim.last_eval), (4, 1))
+        h_kp.assert_healthy()
+
+        # 2. JSON constrained decoding + non-greedy sampling cancelled by byte stop: next plain greedy request
+        # MUST reset both J and S before running.
+        h_js = _HttpStopHarness(
+            self,
+            scripts=[
+                [123, 34, 97, 34, 58, 49, 125, 67, 68, *([69] * 60)],  # '{"a":1}CD...'
+                [79, 75],                                              # 'OK'
+            ],
+            tok_s=0.004,
+        )
+        _, raw_j1, _ = h_js.http("/v1/completions", {
+            "prompt": "@",
+            "max_tokens": 60,
+            "stop": ["CD"],
+            "temperature": 0.7,
+            "seed": 42,
+            "response_format": {"type": "json_object"},
+        })
+        obj_j1 = json.loads(raw_j1)
+        self.assertEqual((obj_j1["choices"][0]["text"], obj_j1["choices"][0]["finish_reason"]), ('{"a":1}', "stop"))
+        self.assertEqual(h_js.sim.snapshot()["commands"].count("X"), 1)
+        self.assertTrue(h_js.sim.json_active and h_js.sim.sampling_active)
+        h_js.assert_healthy()
+
+        _, raw_j2, _ = h_js.http("/v1/completions", {"prompt": "!", "max_tokens": 2})
+        obj_j2 = json.loads(raw_j2)
+        self.assertEqual((obj_j2["choices"][0]["text"], obj_j2["choices"][0]["finish_reason"]), ("OK", "length"))
+        self.assertFalse(h_js.sim.json_active, "next unconstrained request must send J reset")
+        self.assertFalse(h_js.sim.sampling_active, "next greedy request must send S reset")
+        self.assertIn("J reset", h_js.sim.json_cmds)
+        self.assertIn("S reset", h_js.sim.sampling_cmds)
+        h_js.assert_healthy()
 
 
 if __name__ == "__main__":

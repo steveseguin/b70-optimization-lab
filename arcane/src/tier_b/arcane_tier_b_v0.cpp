@@ -22,10 +22,10 @@ static_assert(ARCANE_TB_BUFFER_ALIGN == tb::kBufferAlign);
 
 // ---- objects ------------------------------------------------------------------------------------
 
-struct __attribute__((visibility("hidden"))) arcane_tb_module {
+struct ARCANE_TB_HIDDEN arcane_tb_module {
     abi::ModuleCore core;
 };
-struct __attribute__((visibility("hidden"))) arcane_tb_plan {
+struct ARCANE_TB_HIDDEN arcane_tb_plan {
     abi::PlanCore core;
     arcane_tb_plan(abi::ModuleCore& m, size_t index) : core(m, index) {}
 };

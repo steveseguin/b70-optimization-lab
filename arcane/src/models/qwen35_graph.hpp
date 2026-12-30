@@ -18,6 +18,16 @@
 //     Q4_K/Q5_K/Q6_K/IQ4_XS projections in balanced and speed modes.
 //   - B70_QWEN35_MOE_DPAS (default 1): reversible in-place K-quant and I-quant expert
 //     layouts in balanced and speed modes. Expert parallelism keeps the full FF width per rank.
+//   - Wave-75M3A, one card, each =0 (chunk: =256) restores the previous launches exactly:
+//     B70_QWEN35_GDN_SLM_PREFILL (default 1): lossless S=128 forward chunks of M >= 16 rows use GdnPrefillSlm128Kernel.
+//     B70_QWEN35_STACK_GDN_PROJ (default 1): Q4_K [qkv;] gate; alpha; beta rows share one allocation, one GEMV at M = 1.
+//     B70_QWEN35_PLANAR_LM_HEAD (default 0, opt-in): Q6_K output.weight -> Q6_K_P (different FP32 sum order; not 0-ULP).
+//     B70_QWEN35_REUSE_XMX_SPLIT (default 1): projections of the same d_norm rows share one XMX activation split.
+//     B70_QWEN35_PREFILL_CHUNK (default 512, 256..512): prefill rows per chunk for Balanced/Speed MoE without a drafter (Lossless stays 256).
+//   - Wave-75M3B, one card, chunks of M >= 32 rows, raw Q4_K / Q6_K projections (qwen35_dense_prefill_fast.hpp):
+//     B70_QWEN35_DENSE_PF_TEAM (default 1): SLM-staged teams, up to four matrices per launch. Lossless keeps its bits.
+//     B70_QWEN35_DENSE_PF_1PLANE (default 1): Balanced/Speed teams read x as one BF16 plane (lossy; Lossless never does).
+//   - Wave-75M3C: B70_QWEN35_DENSE_PF_Q6KP (default 1): the teams also take planar Q6_K_P projections. Lossless keeps its bits.
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -38,8 +48,15 @@
 #include "xe2_vmm_kv.hpp"
 #endif
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
+#include "qwen35_dense_prefill_fast.hpp"   // Wave-75M3B/C: Q4_K / Q6_K / Q6_K_P prefill teams
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
-#include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits
+#include "minicpmo_vision.hpp" // Wave-75M4A: MiniCPM-o 5.5 image encoder (--vision, clip.projector_type minicpmo5)
+#include "minicpmo_audio.hpp"  // Wave-75M4A: MiniCPM-o 5.5 audio encoder (--audio <audio.gguf>)
+#include "minicpmo_tts.hpp"       // Wave-75M4B: MiniCPM-o 5.5 Talker (--tts <tts.gguf>)
+#include "minicpmo_token2mel.hpp" // Wave-75M4B: speech codes -> mel (--token2wav <directory>)
+#include "minicpmo_vocoder.hpp"   // Wave-75M4B: mel -> 24 kHz PCM (--token2wav <directory>)
+#include "minicpmo_canvas.hpp"    // Wave-75M4B: Canvas M-RoPE positions of a picture group (serve `CANVAS 1`)
+#include "qwen35_tap.hpp"    // host-only interfaces: hidden state and logits read-out, audio, speech, duplex
 
 #include <algorithm>
 #include <array>
@@ -49,11 +66,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -192,12 +214,121 @@ inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
     return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
 }
 
-class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface {
+// Wave-75M4B2: Canvas M-RoPE positions of a MiniCPM-o prompt, one forward chunk at a time (plain host code, no SYCL).
+// A prompt holds a picture as ordinary marker tokens around the registered rows:
+//   <image> [overview rows] </image>  then per slice  <slice> [slice rows] </slice>, and "\n" between two slice rows.
+// CanvasMropePlanner::emit_image() lays that whole group out at once, markers included. Each row here takes its place in
+// that layout, so a group may span forward chunks. The "\n" between slice rows may be missing (simplex framing has none):
+// its place stays empty. A picture without markers gets the same row positions. Text and audio rows count up by one.
+class MiniCpmOCanvasRows {
+public:
+    static constexpr int32_t IMAGE = 248078, IMAGE_END = 248079, SLICE = 248088, SLICE_END = 248089, NEWLINE = 198;
+    struct Row {
+        const minicpmo_canvas::CanvasImageSpec* spec = nullptr;   // null: a text or audio row
+        int32_t first_id = 0;                                     // of the picture
+    };
+
+    void reset(int stream_pos = 0) {
+        *this = MiniCpmOCanvasRows{};
+        pos_ = stream_pos;
+    }
+    // Where the next text row goes. Once a picture group has begun, that is behind the whole group.
+    int stream_pos() const noexcept { return pos_; }
+
+    // out: [4][M] positions, section-major (t, h, w, 0). row_at(m) is called in row order. markers: the model has the
+    // MiniCPM-o marker tokens. True when every row m sits at first_pos + m on all three axes, as in 1D RoPE.
+    template <class RowAt>
+    bool plan(int M, const int32_t* tokens, bool markers, RowAt&& row_at, std::vector<int32_t>& out, int& first_pos) {
+        const size_t rows = static_cast<size_t>(M);
+        out.assign(4 * rows, 0);
+        bool linear = true;
+        for (size_t m = 0; m < rows; ++m) {
+            const Row row = row_at(static_cast<int>(m));
+            const std::array<int32_t, 3> p = row.spec ? picture_row(row, tokens[m] - row.first_id)
+                                                      : text_row(tokens[m], markers);
+            for (size_t a = 0; a < 3; ++a) out[a * rows + m] = p[a];
+            if (m == 0) first_pos = p[0];
+            linear = linear && p[0] == first_pos + static_cast<int>(m) && p[1] == p[0] && p[2] == p[0];
+        }
+        return linear;
+    }
+
+private:
+    int pos_ = 0;
+    bool open_ = false;                 // the last row was <image>; it moves pos_ only if no picture follows
+    std::vector<int32_t> group_;        // emit_image() of the latest picture
+    int32_t group_id_ = 0;              // its first row id
+    int next_ = 0;                      // expected index in group_; 0: the group is over
+    int thumb_ = 0, slice_ = 0, cols_ = 0;
+
+    int group_rows() const noexcept { return static_cast<int>(group_.size() / 4); }
+    std::array<int32_t, 3> at(int i) const {
+        const size_t n = group_.size() / 4, k = static_cast<size_t>(i);
+        return {group_[k], group_[n + k], group_[2 * n + k]};
+    }
+    // The marker at index i of the group, or -1 for a picture row.
+    int32_t marker(int i) const noexcept {
+        if (i == 0) return IMAGE;
+        if (i <= thumb_) return -1;
+        if (i == thumb_ + 1) return IMAGE_END;
+        const int per_slice = slice_ + 2, j = (i - thumb_ - 2) % (cols_ * per_slice + 1);
+        if (j == cols_ * per_slice) return NEWLINE;
+        const int k = j % per_slice;
+        return k == 0 ? SLICE : k == slice_ + 1 ? SLICE_END : -1;
+    }
+    std::array<int32_t, 3> picture_row(const Row& row, int r) {
+        if (r == 0 || group_.empty() || group_id_ != row.first_id) {
+            minicpmo_canvas::CanvasMropePlanner planner(pos_);
+            group_ = planner.emit_image(*row.spec);
+            pos_ = planner.stream_pos();
+            group_id_ = row.first_id;
+            thumb_ = row.spec->thumb_tokens;
+            slice_ = row.spec->slice_tokens;
+            cols_ = row.spec->cols;
+        }
+        open_ = false;
+        int i = 1 + r;
+        if (r >= thumb_) {
+            if (slice_ <= 0 || cols_ <= 0) throw std::out_of_range("MiniCPM-o Canvas: picture row outside its layout");
+            const int s = (r - thumb_) / slice_;
+            i = thumb_ + 2 + s * (slice_ + 2) + s / cols_ + 1 + (r - thumb_) % slice_;
+        }
+        if (r < 0 || i >= group_rows()) throw std::out_of_range("MiniCPM-o Canvas: picture row outside its layout");
+        next_ = i + 1;
+        return at(i);
+    }
+    std::array<int32_t, 3> text_row(int32_t token, bool markers) {
+        if (open_) {   // an <image> without a picture was a plain text row
+            open_ = false;
+            ++pos_;
+        }
+        if (next_ > 0 && next_ < group_rows()) {
+            int i = next_;
+            if (token == SLICE && marker(i) == NEWLINE) ++i;
+            if (token == marker(i)) {
+                next_ = i + 1;
+                return at(i);
+            }
+        }
+        next_ = 0;
+        if (markers && token == IMAGE) {
+            open_ = true;
+            const int32_t halo = std::max(pos_ - 1, 0);
+            return {pos_, halo, halo};
+        }
+        const int32_t p = pos_++;
+        return {p, p, p};
+    }
+};
+
+class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface,
+                          public Qwen35TtsInterface, public Qwen35DuplexInterface {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
     static constexpr int MAX_WIDE_BATCH = 64;
-    static constexpr int MAX_PREFILL_CHUNK = 256;
+    static constexpr int MAX_PREFILL_CHUNK = 256;         // default chunk; scratch never holds fewer rows
+    static constexpr int PREFILL_CHUNK_LIMIT = 512;       // largest B70_QWEN35_PREFILL_CHUNK
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
     // The raw GGML type identifies the inverse permutation. Carry the layout with
@@ -212,6 +343,9 @@ public:
         return ptq1::planar_enabled() && !w.ptq_planar.valid() && w.ptr && w.type == GGML_PTQ1_0 &&
                w.n_experts == 1 && w.N > 0 && w.K > 0 && w.K % 128 == 0 && !(reinterpret_cast<uintptr_t>(w.ptr) & 3u);
     }
+
+    // Rows of LayerShard::w_gdn_stacked. The individual GDN weights are then non-owning views of its allocation.
+    enum class GdnStackMode { None, QkvZAlphaBeta, ZAlphaBeta };
 
     enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
     struct MoeLayout {
@@ -245,6 +379,8 @@ public:
         DenseWeight wgate_attn;
         DenseWeight w_ssm_alpha;
         DenseWeight w_ssm_beta;
+        DenseWeight w_gdn_stacked;     // [wqkv;] wgate_attn; w_ssm_alpha; w_ssm_beta (gdn_stack_mode), read at M = 1
+        GdnStackMode gdn_stack_mode = GdnStackMode::None;
         DenseWeight ssm_out;
         float* ssm_conv1d  = nullptr;
         float* ssm_a       = nullptr;
@@ -281,6 +417,13 @@ public:
         DenseWeight w_down_shexp;
         bool shexp_down_lossless_planar = false;
         float* w_gate_inp_shexp = nullptr; // [E] sigmoid scalar gate on shared expert
+
+        // True for a weight inside the stacked GDN allocation: an in-place repack of it would corrupt the other readers.
+        bool in_gdn_stack(const DenseWeight* w) const noexcept {
+            if (gdn_stack_mode == GdnStackMode::None) return false;
+            return w == &w_gdn_stacked || w == &wgate_attn || w == &w_ssm_alpha || w == &w_ssm_beta ||
+                   (w == &wqkv && gdn_stack_mode == GdnStackMode::QkvZAlphaBeta);
+        }
     };
 
     struct RankState {
@@ -292,7 +435,7 @@ public:
 
         int32_t* d_tokens = nullptr;
         int32_t* d_argmax = nullptr;
-        int32_t* d_mrope_pos = nullptr;   // Wave-15G: [4][MAX_PREFILL_CHUNK] M-RoPE positions (attach_vision only)
+        int32_t* d_mrope_pos = nullptr;   // Wave-15G: [4][prefill_chunk_] M-RoPE positions (attach_vision only)
         sycl::float2* d_mrope_cs_sn = nullptr;
         float* d_x = nullptr;
         float* d_norm = nullptr;
@@ -385,6 +528,16 @@ public:
     // GDN recurrence (launch_gdn_xmx_prefill). Lossless keeps the exact sequential launch_gdn_step.
     const bool gdn_xmx_enabled = env_flag("B70_QWEN35_GDN_XMX", true);
     const int gdn_xmx_min_m = std::max(16, env_int("B70_QWEN35_GDN_XMX_MIN_M", 32));
+    // Wave-75M3A (see the file header).
+    const bool gdn_slm_prefill_enabled = env_flag("B70_QWEN35_GDN_SLM_PREFILL", true);
+    const bool stack_gdn_proj_enabled = env_flag("B70_QWEN35_STACK_GDN_PROJ", true);
+    const bool planar_lm_head_enabled = env_flag("B70_QWEN35_PLANAR_LM_HEAD", false);
+    const bool reuse_xmx_split_enabled = env_flag("B70_QWEN35_REUSE_XMX_SPLIT", true);
+    // Wave-75M3B (see the file header).
+    const bool dense_pf_team_enabled = env_flag("B70_QWEN35_DENSE_PF_TEAM", true);
+    const bool dense_pf_1plane_enabled = env_flag("B70_QWEN35_DENSE_PF_1PLANE", true);
+    const bool dense_pf_q6kp_enabled = env_flag("B70_QWEN35_DENSE_PF_Q6KP", true);   // Wave-75M3C
+    int prefill_chunk_ = MAX_PREFILL_CHUNK;   // rows per forward_chunk; set once before the scratch, lowered by a drafter
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
     bool wo_layout_pending = false;  // first quality selection, or first inference for direct graph callers
@@ -545,8 +698,30 @@ public:
         return reinterpret_cast<const sycl::half*>(packed);
     }
 
+    // True when launch_gemm() runs this projection through its M > 32 launch_gemm_xmx_dpas<T, 4, 8>, the only call
+    // that honours reuse_p. It splits X into the queue's scratch: two bf16 planes of ceil(M / 32) * 32 rows, plus the
+    // 32-element sums for a type with a dmin term. Only Q4_K / Q6_K (raw or planar) take that call for every N >= 16.
+    static bool writes_wide_xmx_split(const DenseWeight& w, int N, int K, int M, const GemvPlan& plan) noexcept {
+        if (w.dense_dpas_repacked || (w.type != GGML_Q4_K && w.type != GGML_Q4_K_P &&
+                                      w.type != GGML_Q6_K && w.type != GGML_Q6_K_P)) return false;
+        const bool simd_wide = M <= plan.simd_wide_max && ((N <= 256 && K <= 2048) || (K <= 512 && N <= 2048));
+        return M > 32 && plan.xmx_prefill && !plan.verify && !simd_wide && N >= 16 && K % 256 == 0;
+    }
+    // May `next` read the split `prev` left behind? The caller launches them back to back on one in-order queue with
+    // the same X, K and M, and nothing in between splits another input. Q6_K writes no sums, so Q4_K after it must split.
+    bool can_reuse_xmx_split(const DenseWeight& prev, int prev_n, const DenseWeight& next, int next_n,
+                             int K, int M) const {
+        if (!reuse_xmx_split_enabled || tp != 1 || prism_active || M <= 32) return false;
+        const GemvPlan plan = kernel_plan::gemv_runtime_plan();
+        auto sums = [](const DenseWeight& w) { return w.type == GGML_Q4_K || w.type == GGML_Q4_K_P; };
+        return writes_wide_xmx_split(prev, prev_n, K, M, plan) && writes_wide_xmx_split(next, next_n, K, M, plan) &&
+               (sums(prev) || !sums(next));
+    }
+
+    // reuse_p: only with can_reuse_xmx_split() for the launch just before this one.
     void launch_dense_gemm(sycl::queue& q, const DenseWeight& w, const float* X, float* Y,
-                           int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) const {
+                           int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
+                           bool reuse_p = false) const {
         if (w.dense_dpas_repacked) {
             // An MTP shortlist is a prefix of whole 16-row bands. Retain the
             // full shard's reduction geometry while writing only N logits.
@@ -559,13 +734,14 @@ public:
         if (w.type == GGML_Q8_0_P && M <= 8 && q8p_dpas_active() &&
             K == w.K && q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, w.N, ::b70::prof_emit))
             return;
-        launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, false, false, std::nullopt,
+        launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, reuse_p, false, std::nullopt,
                     kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
 
     void launch_prism_gemm(sycl::queue& q, RankState& rk, const DenseWeight& w,
                            const float* X, float* Y, int N, int K, int M,
-                           const float* bias = nullptr, bool add_to_y = false, bool gdn_grouped = false) {
+                           const float* bias = nullptr, bool add_to_y = false, bool gdn_grouped = false,
+                           bool reuse_p = false) {
         const float* input = prism_active && rk.prism_forward.count(w.ptr) ? rotated_input(q, rk, X, M, K, gdn_grouped) : X;
         if (ptq10::is_prism_quant(w.type)) {
             const bool allow_xmx = allow_ptq1_xmx();
@@ -577,7 +753,94 @@ public:
                 ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
         }
         else
-            launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
+            launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y, reuse_p);
+    }
+
+    // ---- Wave-75M3B: raw Q4_K / Q6_K prefill teams. Wave-75M3C: planar Q6_K_P too.
+    bool dense_pf_1plane_active() const noexcept {
+        return dense_pf_team_enabled && dense_pf_1plane_enabled && quality_mode != QualityMode::Lossless;
+    }
+    bool dense_pf_q6kp_active() const noexcept { return dense_pf_team_enabled && dense_pf_q6kp_enabled; }
+    bool dense_pf_team_active(int M) const noexcept {
+        return dense_pf_team_enabled && tp == 1 && !prism_active && !verify_mode_on() && M >= 32;
+    }
+
+    // Whose split of x is in xmx_scratch_pool(). It knows only the address of x, so it lives in one layer half, where x is not
+    // rewritten, and any other user of the pool in between has to clear() it. Leaving the scope, also by a throw, drops it.
+    struct DensePfSplit {
+        const sycl::ext::oneapi::bfloat16* P = nullptr;
+        const float *sx = nullptr, *x = nullptr;
+        int M = 0, Mpad = 0, K = 0;
+        bool one_plane = false, has_sx = false;
+        DensePfSplit() = default;
+        ~DensePfSplit() { clear(); }
+        DensePfSplit(const DensePfSplit&) = delete;
+        DensePfSplit& operator=(const DensePfSplit&) = delete;
+        void clear() noexcept { P = nullptr, sx = nullptr, x = nullptr, M = Mpad = K = 0, one_plane = has_sx = false; }
+        bool holds(const sycl::ext::oneapi::bfloat16* p, const float* sums, const float* src, int rows, int pad, int k,
+                   bool one, bool need_sx) const noexcept {
+            return p && P == p && x == src && M == rows && Mpad == pad && K == k && one_plane == one &&
+                   (!need_sx || (has_sx && sx == sums));
+        }
+    };
+    struct DensePfOut {
+        const DenseWeight& w;
+        float* y;
+        int n;
+    };
+    // One team launch for these projections of x, all of one type. False: nothing was submitted, and the caller takes the
+    // launches it had before. need_sx: a later Q4_K launch under the same split follows a Q6_K one.
+    bool launch_dense_pf_team(sycl::queue& q, DensePfSplit& split, std::initializer_list<DensePfOut> outs, const float* x,
+                              int K, int M, bool add_to_y = false, bool need_sx = false) const {
+        namespace pf = qwen35::dense_pf;
+        if (!dense_pf_team_active(M) || !q.is_in_order() || outs.size() < 1 || outs.size() > 4) return false;
+        const GemvPlan gemv = kernel_plan::gemv_runtime_plan();
+        if (!gemv.xmx_prefill || gemv.verify) return false;
+        const int type = static_cast<int>(outs.begin()->w.type);
+        if (type != GGML_Q4_K && type != GGML_Q6_K && !(type == GGML_Q6_K_P && dense_pf_q6kp_active())) return false;
+        pf::RawTeamArgs a;
+        int i = 0;
+        for (const DensePfOut& o : outs) {
+            if (!o.w.ptr || static_cast<int>(o.w.type) != type || o.w.dense_dpas_repacked || o.w.K != K || o.w.N != o.n) return false;
+            // launch_gemm() gives these to the SIMT kernels, whose FP32 sums have another order (M = 32 only by default).
+            if (M <= gemv.simd_wide_max && ((o.n <= 256 && K <= 2048) || (K <= 512 && o.n <= 2048))) return false;
+            switch (i++) {
+                case 0: a.w0 = o.w.ptr, a.y0 = o.y, a.n0 = o.n; break;
+                case 1: a.w1 = o.w.ptr, a.y1 = o.y, a.n1 = o.n; break;
+                case 2: a.w2 = o.w.ptr, a.y2 = o.y, a.n2 = o.n; break;
+                default: a.w3 = o.w.ptr, a.y3 = o.y, a.n3 = o.n; break;
+            }
+        }
+        pf::DensePrefillTeamPlan plan;
+        plan.one_plane = dense_pf_1plane_active();
+        const bool sums = need_sx || type == GGML_Q4_K;
+        if (K < 256 || K % 256 != 0 || M < plan.min_m) return false;
+        a.K = K, a.M = M, a.Mpad = (M + 31) / 32 * 32, a.add_to_y = add_to_y;
+        // Validate non-scratch shape/alignment before growing xmx_scratch_pool().
+        {
+            alignas(64) static constexpr uint8_t kProbeP = 0;
+            alignas(16) static constexpr float kProbeSx = 0.0f;
+            pf::RawTeamArgs probe = a;
+            probe.P = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(&kProbeP);
+            probe.sx = sums ? &kProbeSx : nullptr;
+            if (!pf::raw_team_ok(type, probe, plan)) return false;
+        }
+        sycl::ext::oneapi::bfloat16* P = nullptr;
+        float* sx = nullptr;
+        const size_t plane = static_cast<size_t>(a.Mpad) * static_cast<size_t>(K);
+        xmx_scratch_pool().acquire(q, (plan.one_plane ? 1 : 2) * plane, sums ? plane / 32 : 0, P, sx);
+        a.P = P;
+        a.sx = sums ? sx : nullptr;
+        if (!pf::raw_team_ok(type, a, plan)) return false;
+        if (!split.holds(P, sx, x, M, a.Mpad, K, plan.one_plane, sums)) {
+            split.clear();
+            // launch_xmx_split_x<1> writes FP16. The team needs plane 0 of the BF16 split.
+            if (plan.one_plane) pf::launch_hi_plane_split(q, x, P, sums ? sx : nullptr, M, a.Mpad, K, ::b70::prof_emit);
+            else                launch_xmx_split_x<2>(q, x, P, sums ? sx : nullptr, M, a.Mpad, K);
+            split.P = P, split.sx = sums ? sx : nullptr, split.x = x, split.M = M, split.Mpad = a.Mpad, split.K = K;
+            split.one_plane = plan.one_plane, split.has_sx = sums;
+        }
+        return pf::try_launch_raw_team(q, type, a, plan, ::b70::prof_emit);
     }
 
     // #336: rotate once for one contiguous group of readers. Never keep a packed
@@ -993,6 +1256,38 @@ public:
             return w;
         };
 
+        // One owning allocation for the rows of several same-type tensors; each view gets its own rows of it.
+        size_t n_gdn_stacked = 0;
+        auto upload_gdn_stack = [&](int r, std::initializer_list<std::pair<const TensorInfo*, DenseWeight*>> parts) {
+            DevWeight all;
+            all.type = parts.begin()->first->type;
+            all.K = cfg.n_embd;
+            all.n_experts = 1;
+            all.row_bytes = ggml_row_bytes(all.type, all.K);
+            for (const auto& part : parts) all.N += static_cast<int>(part.first->ne[1]);
+            all.expert_bytes = all.nbytes = static_cast<size_t>(all.N) * all.row_bytes;
+            all.ptr = devs[r].alloc_dev<uint8_t>(all.nbytes);
+            size_t offset = 0;
+            for (const auto& [ti, view] : parts) {
+                DevWeight w = all;
+                w.N = static_cast<int>(ti->ne[1]);
+                w.expert_bytes = w.nbytes = static_cast<size_t>(w.N) * w.row_bytes;
+                w.ptr = all.ptr + offset;
+                offset += w.nbytes;
+                devs[r].upload_bytes_staged(w.ptr, ti->host_ptr, w.nbytes, stage, ti->file_ptr);
+                *view = w;
+            }
+            ++n_gdn_stacked;
+            return all;
+        };
+        // Views need 16-byte aligned row starts; a trunk weight that may be repacked in place must not be a view.
+        const bool gdn_stack_on = tp == 1 && !has_prism && !trunk_dense_dpas_enabled && !planar_q4k && stack_gdn_proj_enabled;
+        auto stackable = [&](const TensorInfo& ti, int rows) {
+            return gdn_stack_on && ti.type == GGML_Q4_K && ti.n_dims == 2 && cfg.n_embd % 256 == 0 &&
+                   ti.ne[0] == static_cast<uint64_t>(cfg.n_embd) && ti.ne[1] == static_cast<uint64_t>(rows) &&
+                   (ggml_row_bytes(ti.type, cfg.n_embd) * static_cast<size_t>(rows)) % 16 == 0;
+        };
+
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
         if (!ptq10::is_prism_quant(emb_ti.type)) require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
@@ -1133,10 +1428,22 @@ public:
                     lw.ssm_conv1d = upload_conv1d(conv_ti, r);
 
                     if (tp == 1) {
-                        lw.wqkv        = upload_projection(r, wqkv_ti, mf_r);
-                        lw.wgate_attn  = upload_projection(r, wga_ti, mf_r);
-                        lw.w_ssm_alpha = devs[r].upload_weight(wa_ti, stage, mf_r);
-                        lw.w_ssm_beta  = devs[r].upload_weight(wb_ti, stage, mf_r);
+                        const bool tail = stackable(wga_ti, v_dim_loc) && stackable(wa_ti, hv_local) && stackable(wb_ti, hv_local);
+                        if (tail && stackable(wqkv_ti, conv_dim_loc)) {
+                            lw.w_gdn_stacked = upload_gdn_stack(r, {{&wqkv_ti, &lw.wqkv}, {&wga_ti, &lw.wgate_attn},
+                                                                    {&wa_ti, &lw.w_ssm_alpha}, {&wb_ti, &lw.w_ssm_beta}});
+                            lw.gdn_stack_mode = GdnStackMode::QkvZAlphaBeta;
+                        } else if (tail) {
+                            lw.wqkv = upload_projection(r, wqkv_ti, mf_r);
+                            lw.w_gdn_stacked = upload_gdn_stack(r, {{&wga_ti, &lw.wgate_attn}, {&wa_ti, &lw.w_ssm_alpha},
+                                                                    {&wb_ti, &lw.w_ssm_beta}});
+                            lw.gdn_stack_mode = GdnStackMode::ZAlphaBeta;
+                        } else {
+                            lw.wqkv        = upload_projection(r, wqkv_ti, mf_r);
+                            lw.wgate_attn  = upload_projection(r, wga_ti, mf_r);
+                            lw.w_ssm_alpha = devs[r].upload_weight(wa_ti, stage, mf_r);
+                            lw.w_ssm_beta  = devs[r].upload_weight(wb_ti, stage, mf_r);
+                        }
                         lw.ssm_out     = upload_projection(r, wout_ti, mf_r);
                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
@@ -1164,7 +1471,9 @@ public:
                         lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti, r * hv_local, hv_local);
                     }
-                    to_planar(r, lw.wqkv); to_planar(r, lw.wgate_attn); to_planar(r, lw.ssm_out);
+                    if (!lw.in_gdn_stack(&lw.wqkv)) to_planar(r, lw.wqkv);
+                    if (!lw.in_gdn_stack(&lw.wgate_attn)) to_planar(r, lw.wgate_attn);
+                    to_planar(r, lw.ssm_out);
                     lw.ssm_norm   = devs[r].upload_f32(sn_ti);
                     lw.conv_state = devs[r].alloc_dev<float>(static_cast<size_t>(conv_dim_loc) * 3);
                     lw.ssm_state  = devs[r].alloc_dev<float>(static_cast<size_t>(hv_local) * S * S);
@@ -1299,6 +1608,13 @@ public:
             }
         }
 
+        // Wave-75M3A planar head: the repack needs a temporary as large as the head, beside every weight already loaded.
+        // A GGUF with its own nextn block keeps the raw head: the draft shortlist reads a row prefix, and planar has none.
+        if (tp == 1 && planar_on && !has_prism && out_w_ti && out_w_ti->type == GGML_Q6_K && planar_lm_head_enabled &&
+            cfg.nextn_predict_layers == 0 &&
+            planar_lm_head_fits(devs[0].vram_limit(), devs[0].total_vram_bytes, ranks[0].lm_head.nbytes))
+            to_planar(0, ranks[0].lm_head);
+
         for (int r = 0; r < tp; ++r) {
             if (!rp_tmp[static_cast<size_t>(r)]) continue;
             devs[r].q.wait();
@@ -1313,15 +1629,21 @@ public:
         }
         std::fprintf(stderr, "[Qwen35] Wave-13B trunk: planar=%s (%zu repacked, %zu kept raw) fuse_gu=%s lm_head=%s\n",
                      planar_on ? "on" : "off", n_planar, n_planar_raw, any_fused_gu ? "on" : "off",
-                     lm_shard ? "vocab-sharded" : "rank 0");
+                     lm_shard ? "vocab-sharded" : ranks[0].lm_head.type == GGML_Q6_K_P ? "rank 0 planar" : "rank 0");
+
+        // A drafter attaches after this constructor and lowers the chunk again (attach_mtp_source).
+        if (has_moe && tp == 1 && !has_prism && !mtp_)
+            prefill_chunk_ = choose_prefill_chunk(env_int("B70_QWEN35_PREFILL_CHUNK", PREFILL_CHUNK_LIMIT),
+                                                  devs[0].vram_limit(), devs[0].total_vram_bytes);
+        std::fprintf(stderr, "[Qwen35] Wave-75M3A: gdn_stack=%zu layers, prefill_chunk=%d\n", n_gdn_stacked, prefill_chunk_);
 
         const int scratch_ff = std::max(ff_local, shexp_ff_loc_max);
         gate_ff = std::max({scratch_ff, any_fused_gu ? 2 * ff_local : 0,
                             any_fused_shexp_gu ? 2 * shexp_ff_loc_max : 0});
-        // Wave-13A: the direct GPU P2P allreduce double-buffers d_partial: +MAX_PREFILL_CHUNK * E * 4 B per card
+        // Wave-13A: the direct GPU P2P allreduce double-buffers d_partial: +prefill_chunk_ * E * 4 B per card
         // (5 MiB at 256 x 5120), and the exported 2-phase buffer holds as much host RAM (10 MiB per card; see
         // TPAllReduce::init_p2p). B70_TP_P2P=0 / --p2p off keeps the single buffer and the host path.
-        const size_t partial_elems = static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd;
+        const size_t partial_elems = static_cast<size_t>(prefill_chunk_) * cfg.n_embd;
         tp_p2p_req = tp > 1 && tp <= TP_MAX_RANKS && tp_p2p_env_enabled() &&
                      std::all_of(devs.begin(), devs.end(), [](const DeviceContext& d) { return d.q.is_in_order(); });
         tp_p2p_on = false;
@@ -1332,12 +1654,12 @@ public:
                 rk.qk_arrive = devs[r].alloc_dev<uint32_t>(H_k);
                 devs[r].q.memset(rk.qk_arrive, 0, static_cast<size_t>(H_k) * sizeof(uint32_t));
             }
-            rk.d_tokens    = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-            rk.d_x         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-            rk.d_norm      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            rk.d_tokens    = devs[r].alloc_dev<int32_t>(prefill_chunk_);
+            rk.d_x         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * cfg.n_embd);
+            rk.d_norm      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * cfg.n_embd);
             if (prism_active) {
                 const int rot_width = std::max({cfg.n_embd, cfg.n_ff, scratch_ff, qk_dim, v_dim_loc, q_dim_loc, kv_dim_loc});
-                rk.d_rot = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * static_cast<size_t>(rot_width));
+                rk.d_rot = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * static_cast<size_t>(rot_width));
             }
             if (tp > 1) {
                 if (tp_p2p_req) {
@@ -1347,35 +1669,35 @@ public:
                     rk.d_partial = devs[r].alloc_dev<float>(partial_elems);
                 }
             }
-            rk.d_qfull     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * 2 * q_dim_loc);
-            rk.d_q         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
-            rk.d_qgate     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
-            rk.d_k         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
-            rk.d_v         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
-            rk.d_attn      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
+            rk.d_qfull     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * 2 * q_dim_loc);
+            rk.d_q         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * q_dim_loc);
+            rk.d_qgate     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * q_dim_loc);
+            rk.d_k         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * kv_dim_loc);
+            rk.d_v         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * kv_dim_loc);
+            rk.d_attn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * q_dim_loc);
 #ifndef B70_XE_LPG
             if (detail::gqa_splitk_supported_hd(cfg.head_dim))
                 rk.gqa_splitk_ws.reserve(devs[r].q, gqa_splitk_workspace_floats(8, max_ctx, h_local, cfg.head_dim));
 #endif
-            rk.d_qkv       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * conv_dim_loc);
-            rk.d_z         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * v_dim_loc);
-            rk.d_alpha_raw = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hv_local);
-            rk.d_beta_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hv_local);
-            rk.d_beta      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hv_local);
-            rk.d_g         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hv_local);
-            rk.d_gdn_q     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * qk_dim);
-            rk.d_gdn_k     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * qk_dim);
-            rk.d_gdn_v     = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * v_dim_loc);
-            rk.d_gdn_out   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * v_dim_loc);
-            rk.d_gdn_norm  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * v_dim_loc);
-            rk.d_gate      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * gate_ff);
-            rk.d_up        = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * scratch_ff);
-            rk.d_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * scratch_ff);
+            rk.d_qkv       = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * conv_dim_loc);
+            rk.d_z         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * v_dim_loc);
+            rk.d_alpha_raw = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * hv_local);
+            rk.d_beta_raw  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * hv_local);
+            rk.d_beta      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * hv_local);
+            rk.d_g         = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * hv_local);
+            rk.d_gdn_q     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * qk_dim);
+            rk.d_gdn_k     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * qk_dim);
+            rk.d_gdn_v     = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * v_dim_loc);
+            rk.d_gdn_out   = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * v_dim_loc);
+            rk.d_gdn_norm  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * v_dim_loc);
+            rk.d_gate      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * gate_ff);
+            rk.d_up        = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * scratch_ff);
+            rk.d_act       = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * scratch_ff);
             if (has_moe) {
-                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
-                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
+                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * cfg.expert_count);
+                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(prefill_chunk_) * cfg.expert_used_count);
+                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * cfg.expert_used_count);
+                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_) * cfg.expert_used_count * cfg.expert_ff_len);
                 const bool needs_expert_out = std::any_of(rk.layers.begin(), rk.layers.end(), [&](const LayerShard& lw) {
                     return lw.has_shexp || (tp == 1 && lw.is_moe &&
                         (iq12_moe_dpas::is_iq12_dpas_type(lw.w_gate_exps.type) ||
@@ -1461,6 +1783,7 @@ public:
             try { d.q.wait(); } catch (...) {}
         }
         allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
+        release_speech();
         if (prof_on_) {
             prof_prefill_.report(stderr);
             prof_decode_.report(stderr);
@@ -1472,6 +1795,8 @@ public:
         cur_pos = 0;
         last_prefill_had_picture_ = false;
         mrope_.reset();
+        canvas_planner_.reset(0);
+        for (auto& snapshot : recurrent_snapshots_) snapshot = {};   // the K/V rows below their positions are gone
         mtp_h_valid_ = false;
         reset_mtp_adaptation();
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
@@ -1508,6 +1833,18 @@ public:
         if (paged_kv()) kv_growth_.reset(); // all queues drained above, stable VA survives
 #endif
         log_kv("reset");
+    }
+
+    // The planar head's repack temporary, plus 512 MiB for the scratch that is allocated after it.
+    static constexpr bool planar_lm_head_fits(size_t limit, size_t used, size_t head_bytes) noexcept {
+        if (limit <= used) return false;
+        const size_t avail = limit - used;
+        return head_bytes <= avail && avail - head_bytes >= (size_t{512} << 20);
+    }
+    // Whole 32-row XMX tiles in [MAX_PREFILL_CHUNK, PREFILL_CHUNK_LIMIT]; the default unless 1 GiB is free for scratch.
+    static constexpr int choose_prefill_chunk(int requested, size_t limit, size_t used) noexcept {
+        const int rows = std::clamp(requested, MAX_PREFILL_CHUNK, PREFILL_CHUNK_LIMIT) / 32 * 32;
+        return limit > used && limit - used >= (size_t{1} << 30) ? rows : MAX_PREFILL_CHUNK;
     }
 
     static bool is_dense_dpas_eligible(const DevWeight& w) {
@@ -1687,7 +2024,8 @@ public:
                     return w.dense_dpas_repacked || (pack && w.type == GGML_PTQ1_0) || (pack && q8p_dpas_enabled &&
                         q8p_dpas::can_launch_q8p_dpas_m8(q, w.type, w.ptr, rk.d_norm, rk.d_x, w.N, w.K, 1));
                 };
-                // A tied output head aliases the raw embedding lookup table.
+                // A tied output head aliases the raw embedding lookup table. A planar one has no XMX form: it stays as loaded.
+                static_assert(dense_kquant_iq4xs_dpas::block_bytes(GGML_Q6_K_P) == 0, "is_dense_dpas_eligible skips Q6_K_P");
                 if (dense_dpas_enabled && rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
                 rk.uses_quality_dpas = uses_dpas(rk.lm_head);
                 for (auto& lw : rk.layers) {
@@ -1708,7 +2046,7 @@ public:
                                     &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
                                     &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
                         if (!w->ptr) continue;
-                        if (trunk_dense_dpas_enabled) {
+                        if (trunk_dense_dpas_enabled && !lw.in_gdn_stack(w)) {
                             if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
                                 (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
                                 staged |= set_planar_wo_layout(q, rk, *w, pack);
@@ -1746,8 +2084,14 @@ public:
     // valid at exactly pos, which the shared full-prefix match guarantees.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
-    bool supports_host_prefill() const override { return hc.active(1) || vision_; }
+    bool supports_host_prefill() const override {
+        return hc.active(1) || vision_ || minicpmo_vision_ || minicpmo_audio_;
+    }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    // Lossless keeps 256-row chunks so ragged prompt tails (e.g. 257 = 256 + 1) stay bit-exact vs Wave-75M2.
+    int max_prefill_chunk() const override {
+        return quality_mode == QualityMode::Lossless ? MAX_PREFILL_CHUNK : prefill_chunk_;
+    }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         last_hidden_valid_ = last_logits_valid_ = false;   // a full host-cache hit evaluates no row
         require_valid_weight_layout();
@@ -1762,7 +2106,7 @@ public:
                 const auto row = picture_rows.find(t);
                 if (row == picture_rows.end()) throw std::out_of_range("Qwen35 invalid prompt token " + std::to_string(t));
                 // Check the whole prompt before any earlier chunk can advance the recurrent state.
-                require_picture_mode(row->second.key);
+                require_row_mode(row->second.key, row->second.is_audio);
                 has_picture = true;
             }
         }
@@ -1771,10 +2115,13 @@ public:
         mtp_h_valid_ = false;
         hc.last = {};
         last_prefill_had_picture_ = has_picture;
-        if (!has_picture) return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        const int chunk_cap = max_prefill_chunk();
+        // Host-cache prefixes hold K/V of 1D positions only: Canvas M-RoPE neither restores nor saves one.
+        // With a Talker loaded, restored rows would carry no hidden states either.
+        if (!has_picture && !canvas_mrope_on_ && !tts_) return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);
 
         hc.invalidate();
-        const size_t chunk_size = std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK);
+        const size_t chunk_size = std::clamp(max_chunk, 1, chunk_cap);
         int32_t next_tok = -1;
         size_t off = 0;
         bool cancelled = false;
@@ -1791,7 +2138,8 @@ public:
         return next_tok;
     }
     void finish_request() override {
-        if (!last_prefill_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        // With a Talker the serve loop never restores a prefix (its rows would have no hidden states): save none either.
+        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -1807,8 +2155,14 @@ public:
         auto key = hc_glue::make_key(q8_kv);
         const bool uses_dpas = (prism_active && quality_mode != QualityMode::Lossless) ||
             std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
-        // Mode-specific projections affect full-attention K/V as well as recurrent state.
-        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        // Mode-specific projections and non-Lossless ESIMD Split-K affect full-attention K/V as well as recurrent state.
+        const bool uses_splitk_esimd = !q8_kv && quality_mode != QualityMode::Lossless &&
+            cfg.head_dim == 256 && (h_local % 4 == 0) && kv_local > 0 &&
+            ((h_local / kv_local) % 4 == 0) && kernel_plan::gqa_splitk_esimd_enabled();
+        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() || uses_splitk_esimd
+            ? QualityMode::Balanced : QualityMode::Lossless);
+        // One-plane teams change the bits of a Q6_K_P projection; two-plane teams do not. Bit 2 is above every QualityMode.
+        if (dense_pf_1plane_active() && dense_pf_q6kp_active()) key.quality_mode |= 4;
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -1910,7 +2264,7 @@ public:
         q.wait_and_throw();
     }
     // All M post-output_norm rows of this chunk. The drafter's resync already left them in d_vnorm. Without a drafter
-    // they borrow d_norm ([MAX_PREFILL_CHUNK, E]), which is idle between the trunk and the head.
+    // they borrow d_norm ([prefill_chunk_, E]), which is idle between the trunk and the head.
     void fill_hidden_sink(int M) {
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
@@ -1936,7 +2290,7 @@ public:
         last_hidden_valid_ = last_logits_valid_ = false;
         if (hidden_sink_) hidden_sink_->clear();
         if (json_engine_ && json_engine_->stopped()) return -1;
-        if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
+        if (M <= 0 || M > prefill_chunk_) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         if (hidden_sink_) hidden_sink_->reserve(static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd));
         prepare_kv_append(static_cast<size_t>(M));   // prefill_append (KP) may outgrow the pages the last F mapped
@@ -2111,6 +2465,7 @@ public:
         bool rope3d = false;
         bool mrope_planned = false;
         q35_vision::MropePlanner mrope_next;
+        CanvasCommit canvas_commit;   // publishes the Canvas positions when this function returns normally
         {
             std::vector<PictureSpan> spans;
             const int32_t* lookup = tokens;
@@ -2129,7 +2484,9 @@ public:
                     int count = 1;
                     while (i + count < M && count < row->second.end_id - t && tokens[i + count] == t + count) ++count;
                     std::fill_n(pic_clean.data() + i, count, 0);
-                    spans.push_back({i, count, row->second.data, &row->second.pic, row->second.key});
+                    // Audio has no grid: M-RoPE (Qwen3-VL pictures in the same prompt) places its rows like text.
+                    spans.push_back({i, count, row->second.data, row->second.is_audio ? nullptr : &row->second.pic,
+                                     row->second.key, row->second.is_audio});
                     i += count - 1;
                 }
             }
@@ -2153,7 +2510,20 @@ public:
             }
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             // Direct forward_chunk callers can bypass prefill_tokens.
-            for (const auto& span : spans) require_picture_mode(span.key);
+            for (const auto& span : spans) require_row_mode(span.key, span.is_audio);
+            if (canvas_mrope_on_) {
+                hc.invalidate();
+                canvas_commit.next = canvas_planner_;
+                size_t next_span = 0;
+                auto row_at = [&](int m) -> MiniCpmOCanvasRows::Row {
+                    while (next_span < spans.size() && m >= spans[next_span].row + spans[next_span].count) ++next_span;
+                    if (next_span == spans.size() || m < spans[next_span].row || spans[next_span].is_audio) return {};
+                    const Pic& pic = pics_.at(spans[next_span].key);
+                    return {&pic.canvas_spec, pic.first_id};
+                };
+                rope3d = !canvas_commit.next.plan(M, tokens, is_minicpmo_vision(), row_at, mrope_host_, rope_pos0);
+                canvas_commit.live = &canvas_planner_;
+            }
             prepare_kv_append(size_t(M)); // direct forward_chunk and verifier, before any layer writes
             try {
                 for (int r = 0; r < tp; ++r) {
@@ -2178,16 +2548,16 @@ public:
                     for (int r = 0; r < tp; ++r) write_registered_picture_rows(r, spans);
                 }
                 if (rope3d) {
-                    if (M > MAX_PREFILL_CHUNK || mrope_host_.size() > size_t(q35_vision::MROPE_AXES) * MAX_PREFILL_CHUNK)
-                        throw std::invalid_argument("Qwen35: M-RoPE chunk exceeds MAX_PREFILL_CHUNK");
-                    // Ordinary pageable source (a member vector); the wait below runs because spans is not empty.
+                    if (M > prefill_chunk_ || mrope_host_.size() > size_t(q35_vision::MROPE_AXES) * prefill_chunk_)
+                        throw std::invalid_argument("Qwen35: M-RoPE chunk exceeds the prefill chunk");
+                    // Ordinary pageable source (a member vector): the wait below runs for every rope3d chunk.
                     for (int r = 0; r < tp; ++r) {
                         if (!ranks[r].d_mrope_pos) throw std::logic_error("Qwen35: M-RoPE position buffer missing");
                         devs[r].q.memcpy(ranks[r].d_mrope_pos, mrope_host_.data(), mrope_host_.size() * sizeof(int32_t));
                         if (ranks[r].d_mrope_cs_sn) build_mrope_trig_table(r, M);
                     }
                 }
-                if (tp > 1 || !spans.empty()) {
+                if (tp > 1 || !spans.empty() || rope3d) {
                     for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
                 }
             } catch (...) {
@@ -2203,16 +2573,28 @@ public:
             const auto& lw = rk.layers[l];
             ProfLeaves leaf{q, lw.is_recurrent ? leaf_prof(r) : nullptr, {}};   // full attention: the caller's "attn"
 
+            DensePfSplit split;   // of rk.d_norm, then of the output projection's input; gone before the FFN norm
+
             leaf.next("gdn_qkv_z");
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
             if (!lw.is_recurrent) {
                 if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
-                    launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                    const bool qk_team = launch_dense_pf_team(q, split, {{lw.wq, rk.d_qfull, 2 * q_dim_loc}, {lw.wk, rk.d_k, kv_dim_loc}},
+                                                              rk.d_norm, cfg.n_embd, M, false, /*need_sx=*/true);
+                    if (!qk_team) launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
                     launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
-                    launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
+                    if (!qk_team) {
+                        launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
+                                          can_reuse_xmx_split(lw.wq, 2 * q_dim_loc, lw.wk, kv_dim_loc, cfg.n_embd, M));
+                        split.clear();
+                    }
+                    // Only after a wk launch of launch_gemm() may launch_gemm() reuse the split.
+                    if (!launch_dense_pf_team(q, split, {{lw.wv, rk.d_v, kv_dim_loc}}, rk.d_norm, cfg.n_embd, M))
+                        launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
+                                          !qk_team && can_reuse_xmx_split(lw.wk, kv_dim_loc, lw.wv, kv_dim_loc, cfg.n_embd, M));
+                    split.clear();
                 }
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
@@ -2231,9 +2613,13 @@ public:
 
                 if (!q8_kv) {
                     launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
+                    auto attn_plan = kernel_plan::ops_dispatch_plan<false>();
+                    // ESIMD tree reduction differs from V0 on adversarial cancellation: non-Lossless only.
+                    attn_plan.splitk_esimd = (quality_mode != QualityMode::Lossless) &&
+                                             kernel_plan::gqa_splitk_esimd_enabled();
                     launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
-                                                kernel_plan::ops_dispatch_plan<false>());
+                                                attn_plan);
                 } else {
                     launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
@@ -2242,19 +2628,53 @@ public:
                 }
 
                 launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
-                if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
-                else         launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
+                if (launch_dense_pf_team(q, split, {{lw.wo, rk.d_x, cfg.n_embd}}, rk.d_attn, q_dim_loc, M, /*add_to_y=*/true)) {}
+                else if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
+                else              launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
-                if (!launch_ptq1_attention_336(q, rk, lw, M, qkv_rows)) {
+                float* z_rows = rk.d_z;
+                const bool stacked = gdn_stack_ready(lw, M, dc_gdn);
+                // [qkv,] gate, alpha and beta in one team. alpha and beta then count as gdn_qkv_z in a profile.
+                bool team = false;
+                if (!dc_gdn && !stacked && dense_pf_team_active(M)) {
+                    const DensePfOut qkv{lw.wqkv, qkv_rows, conv_dim_loc}, z{lw.wgate_attn, rk.d_z, v_dim_loc};
+                    const DensePfOut alpha{lw.w_ssm_alpha, rk.d_alpha_raw, hv_local}, beta{lw.w_ssm_beta, rk.d_beta_raw, hv_local};
+                    team = launch_dense_pf_team(q, split, {qkv, z, alpha, beta}, rk.d_norm, cfg.n_embd, M);
+                    if (!team && launch_dense_pf_team(q, split, {z, alpha, beta}, rk.d_norm, cfg.n_embd, M)) {
+                        // qkv of another type (planar Q6_K_P): its own team on the split that is already there.
+                        if (!(lw.wqkv.type == GGML_Q6_K_P && launch_dense_pf_team(q, split, {qkv}, rk.d_norm, cfg.n_embd, M)))
+                            launch_prism_gemm(q, rk, lw.wqkv, rk.d_norm, qkv_rows, conv_dim_loc, cfg.n_embd, M);
+                        team = true;
+                    }
+                    split.clear();   // launch_gemm() may have used the scratch
+                }
+                if (team) {
+                    // projected above
+                } else if (stacked) {
+                    // Row-local GEMV arithmetic: every row equals the one its individual weight produces.
+                    float* rows = rk.d_qkv;
+                    if (lw.gdn_stack_mode == GdnStackMode::QkvZAlphaBeta) {
+                        z_rows = rows + conv_dim_loc;
+                    } else {
+                        launch_prism_gemm(q, rk, lw.wqkv, rk.d_norm, qkv_rows, conv_dim_loc, cfg.n_embd, M);
+                        rows = rk.d_z;
+                    }
+                    launch_dense_gemm(q, lw.w_gdn_stacked, rk.d_norm, rows, lw.w_gdn_stacked.N, cfg.n_embd, M);
+                } else if (!launch_ptq1_attention_336(q, rk, lw, M, qkv_rows)) {
                     launch_prism_gemm(q, rk, lw.wqkv,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M, nullptr, false, false,
+                                      can_reuse_xmx_split(lw.wqkv, conv_dim_loc, lw.wgate_attn, v_dim_loc, cfg.n_embd, M));
                 }
                 leaf.end();
-                run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
+                if (stacked) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, z_rows, z_rows + v_dim_loc,
+                                     z_rows + v_dim_loc + hv_local);
+                else if (team) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, rk.d_z, rk.d_alpha_raw, rk.d_beta_raw);
+                else         run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
                 leaf.next("gdn_out");
-                if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
-                else         launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+                if (launch_dense_pf_team(q, split, {{lw.ssm_out, rk.d_x, cfg.n_embd}}, rk.d_gdn_norm, v_dim_loc, M, /*add_to_y=*/true)) {}
+                else if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
+                else              launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
         };
 
@@ -2284,17 +2704,21 @@ public:
                 // before shared down reuses d_shexp_out. TP sums the gated partials.
                 if (lw.has_shexp) {
                     const int sff = lw.shexp_ff_local;
+                    DensePfSplit split;   // new here: the router and launch_routed_ffn() have used the scratch
                     leaf.next("moe_shexp_gu");
                     if (lw.fused_shexp_gu) {
-                        launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
+                        if (!launch_dense_pf_team(q, split, {{lw.w_gate_shexp, rk.d_gate, 2 * sff}}, rk.d_norm, cfg.n_embd, M))
+                            launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, sff, /*fused_gate_up=*/true);
                     } else {
                         launch_prism_gemm(q, rk, lw.w_gate_shexp, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
-                        launch_prism_gemm(q, rk, lw.w_up_shexp, rk.d_norm, rk.d_up, sff, cfg.n_embd, M);
+                        launch_prism_gemm(q, rk, lw.w_up_shexp, rk.d_norm, rk.d_up, sff, cfg.n_embd, M, nullptr, false, false,
+                                          can_reuse_xmx_split(lw.w_gate_shexp, sff, lw.w_up_shexp, sff, cfg.n_embd, M));
                         launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, /*fused_gate_up=*/false);
                     }
                     leaf.next("moe_shexp_down");
-                    launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                    if (!launch_dense_pf_team(q, split, {{lw.w_down_shexp, rk.d_shexp_out, cfg.n_embd}}, rk.d_act, sff, M))
+                        launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
                     leaf.next("moe_shexp_gate");
                     if (lw.w_gate_inp_shexp)
                         launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
@@ -2546,6 +2970,7 @@ public:
             throw;
         }
         mtp_ = std::move(drafter);
+        prefill_chunk_ = MAX_PREFILL_CHUNK;   // d_vnorm holds this many rows; the trunk scratch may keep more
         log_kv("attach");
         dc_ready_ = true;
         mtp_k_ = k;
@@ -2783,12 +3208,13 @@ public:
     // usable rope.dimension_sections, keeps the Phase-1 1D sequential positions. Registered pictures survive reset() and
     // finish_request(). B70_VISION_DEV_MB bounds the device slab. B70_QWEN35_VISION_HOST_MB bounds pageable
     // fallback and peer shadows. Both default to 256 MiB. Reusing a key for different content is refused.
+    // Wave-75M4A2: MiniCPM-o 5.5 pictures (a "minicpmo5" projector) and audio (attach_audio, serve `A`) take ids from the
+    // same range. Their rows stay in pageable host memory (no slab) and rotate at the 1D sequential positions unless
+    // set_canvas_mrope(true) turned Canvas M-RoPE on. Audio keys
+    // are separate from picture keys, and B70_QWEN35_VISION_HOST_MB bounds the audio rows on their own.
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
-    void attach_vision(const std::string& mmproj) {
-        if (vision_) throw std::logic_error("Qwen35Graph: an image encoder is attached already");
-        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
-            throw std::runtime_error("Qwen35Graph: --vision is not supported with a Prism model");
+    size_t parse_host_mb_cap() const {
         size_t cap = picture_host_cap_;
         const char* mb = std::getenv("B70_QWEN35_VISION_HOST_MB");
         if (mb && *mb) {
@@ -2797,6 +3223,18 @@ public:
             if (!end || *end != '\0' || v < 16 || v > 65536)
                 throw std::invalid_argument("B70_QWEN35_VISION_HOST_MB must be 16..65536");
             cap = size_t(v) << 20;
+        }
+        return cap;
+    }
+    void attach_vision(const std::string& mmproj) {
+        if (vision_ || minicpmo_vision_) throw std::logic_error("Qwen35Graph: an image encoder is attached already");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
+            throw std::runtime_error("Qwen35Graph: --vision is not supported with a Prism model");
+        const size_t cap = parse_host_mb_cap();
+        if (is_minicpmo_projector(mmproj)) {
+            attach_minicpmo_vision(mmproj);
+            picture_host_cap_ = cap;
+            return;
         }
         const int device_mb = env_int("B70_VISION_DEV_MB", 256);
         if (device_mb < 0 || device_mb > 65536) throw std::invalid_argument("B70_VISION_DEV_MB must be 0..65536");
@@ -2822,9 +3260,9 @@ public:
             vision_ = std::make_unique<q35_vision::Encoder>(mmproj, d, cfg.n_embd);
             if (want_mrope)
                 for (int r = 0; r < tp; ++r) {
-                    ranks[r].d_mrope_pos = devs[r].alloc_dev<int32_t>(size_t(q35_vision::MROPE_AXES) * MAX_PREFILL_CHUNK);
+                    ranks[r].d_mrope_pos = devs[r].alloc_dev<int32_t>(size_t(q35_vision::MROPE_AXES) * prefill_chunk_);
                     if (env_flag("B70_QWEN35_MROPE_TABLE", true))
-                        ranks[r].d_mrope_cs_sn = devs[r].alloc_dev<sycl::float2>(size_t(MAX_PREFILL_CHUNK) * (cfg.rope_dim / 2));
+                        ranks[r].d_mrope_cs_sn = devs[r].alloc_dev<sycl::float2>(size_t(prefill_chunk_) * (cfg.rope_dim / 2));
                 }
             if (device_mb && d.dev.has(sycl::aspect::ext_intel_free_memory)) {
                 const size_t free = d.effective_free_mem(kv_physical_bytes(0));
@@ -2834,14 +3272,14 @@ public:
                                                 limit - std::min(limit, d.total_vram_bytes)}) / sizeof(float);
                 if (picture_slab_count_) {
                     // This allocation is optional. Fragmentation can leave less contiguous space than the free total.
+                    d.reserve_alloc_slots(1);
                     try {
                         picture_slab_ = sycl::malloc_device<float>(picture_slab_count_, d.q);
                     } catch (const sycl::exception& ex) {
                         if (ex.code() != sycl::errc::memory_allocation) throw;
                     }
                     if (picture_slab_) {
-                        try { d.allocs.push_back(picture_slab_); }
-                        catch (...) { sycl::free(picture_slab_, d.ctx); throw; }
+                        d.allocs.push_back(picture_slab_);
                         d.total_vram_bytes += picture_slab_count_ * sizeof(float);
                     } else picture_slab_count_ = 0;
                 }
@@ -2877,15 +3315,72 @@ public:
             std::fprintf(stderr, "[Qwen35] picture rows: Phase-1 1D positions (%s)\n",
                          mrope_req ? why.c_str() : "B70_QWEN35_MROPE=0");
     }
-    bool has_vision() const { return bool(vision_); }
-    size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float) : 0; }
-    int max_picture_rows() const { return vision_ ? vision_->max_picture_rows() : 0; }
-    bool supports_vision() const override { return vision_ != nullptr; }
-    bool supports_video() const override { return static_cast<bool>(vision_); }
-    // The wire parser checks registration here. Report stale mode separately during prefill.
+    void attach_audio(const std::string& gguf_path) {
+        if (minicpmo_audio_) throw std::logic_error("Qwen35Graph: an audio encoder is attached already");
+        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type))
+            throw std::runtime_error("Qwen35Graph: --audio is not supported with a Prism model");
+        const size_t cap = parse_host_mb_cap();
+        for (const auto& d : devs)
+            if (!d.q.is_in_order()) throw std::invalid_argument("Qwen35Graph audio requires in-order queues");
+        auto encoder = std::make_unique<minicpmo_audio::MiniCpmOAudioEncoder>(devs[0], gguf_path);
+        require_projection_dim("audio", encoder->proj_dim());
+        minicpmo_audio_ = std::move(encoder);
+        picture_host_cap_ = cap;
+    }
+    bool has_vision() const { return bool(vision_ || minicpmo_vision_); }
+    bool is_minicpmo_vision() const { return bool(minicpmo_vision_); }
+    // Both encoders and the slab are already part of devs[0].total_vram_bytes: these two are for the load report only.
+    size_t vision_vram_bytes() const {
+        return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float)
+                       : (minicpmo_vision_ ? minicpmo_vision_->vram_bytes() : 0);
+    }
+    size_t audio_vram_bytes() const { return minicpmo_audio_ ? minicpmo_audio_->vram_bytes() : 0; }
+    int max_picture_rows() const {
+        constexpr int minicpmo_rows = (minicpmo_vision::MAX_CHUNK_PATCHES / (minicpmo_vision::MERGE * minicpmo_vision::MERGE)) *
+                                      (minicpmo_vision::MAX_SLICES + 1);
+        return vision_ ? vision_->max_picture_rows() : (minicpmo_vision_ ? minicpmo_rows : 0);
+    }
+    bool supports_vision() const override { return has_vision(); }
+    bool supports_video() const override { return static_cast<bool>(vision_); }   // MiniCPM-o takes still pictures only
+    bool supports_audio() const override { return bool(minicpmo_audio_); }
+    // Registered picture and audio rows. The wire parser checks registration here; prefill reports a stale mode.
     bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (picture_handler_) return picture_handler_(key, w, h, path, reply);
         add_video(key, 1, w, h, path, reply);
+    }
+    void add_audio(int key, const std::string& wav_path, std::string& reply) override {
+        if (!minicpmo_audio_) throw NoAudioError();
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("audio key must be 0.." + std::to_string(picture_span - 1));
+        constexpr uintmax_t max_bytes = uintmax_t(64) << 20;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(wav_path, ec) || ec)
+            throw std::invalid_argument(wav_path + " is not a regular file");
+        const uintmax_t bytes = std::filesystem::file_size(wav_path, ec);
+        if (ec || bytes == 0 || bytes > max_bytes)
+            throw std::invalid_argument(wav_path + " must hold 1 byte to 64 MiB");
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        Pic pic;
+        // Read & hash once from the immutable buffer (no TOCTOU reopen).
+        const auto wav_bytes = q35_vision::read_rgb(wav_path, size_t(bytes), 0, 1, 0, 0, pic.raw_content);
+        pic.projector_id = minicpmo_identity(kMiniCpmOAudioId, fast);
+        const uint32_t ukey = uint32_t(key);
+        const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/true);
+        const bool cached = held != nullptr;
+        double seconds = 0.0;
+        if (!cached) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto enc = minicpmo_audio_->encode_wav_bytes(wav_bytes.data(), wav_bytes.size(), fast, false);
+            seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            pic.count = enc.n_tokens;
+            pic.rows = std::move(enc.embd);
+            held = &store_host_rows(ukey, std::move(pic), /*is_audio=*/true);
+        }
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@AUD %d %d %d %.3f%s", key, held->count, held->first_id, seconds,
+                      cached ? " cached" : "");
+        reply = b;
     }
     void add_video(int key, int n_frames, int w, int h, const std::string& path, std::string& reply) override {
         if (!vision_) throw NoVisionError();
@@ -3002,7 +3497,308 @@ public:
         reply = std::move(result);
     }
 
+    // ---- Wave-75M4B2: MiniCPM-o 5.5 speech output (Qwen35TtsInterface). The Talker and token2wav run on rank 0's queue
+    // between forwards and keep their own caches, so the text sequence never depends on them. Their device memory is
+    // charged to devs[0].total_vram_bytes, as every other allocation on the card.
+    void attach_tts(const std::string& path) {
+        require_speech_target("--tts");
+        if (tts_) throw std::logic_error("Qwen35Graph: a TTS talker is attached already");
+        if (cfg.n_embd != minicpmo_tts::kLlmHidden)
+            throw std::runtime_error("Qwen35Graph: the MiniCPM-o talker reads hidden rows of " +
+                                     std::to_string(minicpmo_tts::kLlmHidden) + " values, the model has n_embd=" +
+                                     std::to_string(cfg.n_embd));
+        require_speech_vram("--tts", speech_file_bytes(path));
+        auto talker = std::make_unique<minicpmo_tts::TtsTalker>();   // frees its memory if anything below throws
+        talker->load(devs[0].q, path);
+        require_speech_vram("--tts", talker->vram_bytes(), /*allocated=*/true);
+        tts_vram_charged_ = talker->vram_bytes();
+        devs[0].total_vram_bytes += tts_vram_charged_;
+        tts_ = std::move(talker);
+    }
+    void attach_token2wav(const std::string& dir) {
+        require_speech_target("--token2wav");
+        if (token2mel_ || vocoder_) throw std::logic_error("Qwen35Graph: token2wav is attached already");
+        std::error_code ec;
+        const std::filesystem::path root(dir);
+        if (!std::filesystem::is_directory(root, ec) || ec) throw std::invalid_argument(dir + " is not a directory");
+        size_t file_bytes = 0;
+        auto file = [&](const char* name) {
+            const std::string path = (root / name).string();
+            file_bytes += speech_file_bytes(path);
+            return path;
+        };
+        minicpmo_token2mel::Token2MelPaths paths;
+        paths.encoder_gguf = file("encoder.gguf");
+        paths.flow_extra_gguf = file("flow_extra.gguf");
+        paths.flow_matching_gguf = file("flow_matching.gguf");
+        paths.prompt_cache_gguf = file("prompt_cache.gguf");
+        const std::string hift = file("causal_hift.gguf");
+        require_speech_vram("--token2wav", file_bytes);
+        auto mel = std::make_unique<minicpmo_token2mel::Token2Mel>();
+        auto vocoder = std::make_unique<minicpmo_vocoder::CausalVocoder>();
+        mel->load(devs[0].q, paths);
+        vocoder->load(devs[0].q, hift);
+        const size_t bytes = mel->vram_bytes() + vocoder->vram_bytes();
+        require_speech_vram("--token2wav", bytes, /*allocated=*/true);
+        t2w_vram_charged_ = bytes;
+        devs[0].total_vram_bytes += bytes;
+        token2mel_ = std::move(mel);
+        vocoder_ = std::move(vocoder);
+        pending_t2w_codes_.clear();
+        t2w_final_ = false;
+    }
+    bool supports_tts() const override { return bool(tts_); }
+    bool supports_token2wav() const override { return token2mel_ && vocoder_; }
+    size_t tts_vram_bytes() const override { return tts_ ? tts_->vram_bytes() : 0; }
+    size_t token2wav_vram_bytes() const override {
+        return supports_token2wav() ? token2mel_->vram_bytes() + vocoder_->vram_bytes() : 0;
+    }
+    void tts_reset(uint32_t seed = 42) override {
+        if (tts_) tts_->reset_kv();
+        if (supports_token2wav()) token2wav_begin_turn(seed);
+    }
+    void tts_synthesize_unit(const int32_t* text_ids, const float* thinker_hidden_f32, int n_text, bool end_of_turn,
+                             int min_new, int max_new, float temp, float rep_pen, uint32_t seed,
+                             std::vector<int32_t>& out_codes) override {
+        if (!tts_) throw NoTtsError();
+        out_codes.clear();
+        if (n_text < 0 || (n_text > 0 && (!text_ids || !thinker_hidden_f32)))
+            throw std::invalid_argument("TTS unit: missing text ids or hidden rows");
+        for (int i = 0; i < n_text; ++i)
+            if (text_ids[i] < 0 || text_ids[i] >= minicpmo_tts::kTextVocab)
+                throw std::invalid_argument("TTS unit: text id " + std::to_string(text_ids[i]) + " is outside the talker's table");
+        if (max_new < 1 || min_new < 0 || min_new > max_new)
+            throw std::invalid_argument("TTS unit: need 0 <= min_new <= max_new and max_new >= 1");
+        if (!std::isfinite(temp) || temp < 0.0f) throw std::invalid_argument("TTS unit: temperature must be finite and >= 0");
+        if (!std::isfinite(rep_pen) || rep_pen <= 0.0f)
+            throw std::invalid_argument("TTS unit: repetition penalty must be finite and > 0");
+        minicpmo_tts::TtsGenParams params;
+        params.max_new = max_new;
+        params.min_new = min_new;
+        params.temperature = temp;
+        params.repetition_penalty = rep_pen;
+        params.repetition_window = 16;
+        params.seed = seed;
+        // The condition rows stay on the card; same chunks and arithmetic as build_condition + generate_unit.
+        tts_->generate_unit_from_tokens(text_ids, thinker_hidden_f32, n_text, end_of_turn, params, out_codes);
+    }
+    void token2wav_begin_turn(uint32_t seed = 42) override {
+        if (!supports_token2wav()) throw NoToken2WavError();
+        pending_t2w_codes_.clear();
+        t2w_final_ = false;
+        token2mel_->begin_turn(seed);
+        vocoder_->begin_turn(seed);
+    }
+    // Upstream's streaming schedule: a window of 28 codes (25 + 3 of lookahead) as soon as it is there, advance by 25,
+    // and the final flush takes the rest (at most 27).
+    void token2wav_feed_codes(const int32_t* codes, int n_codes, bool is_final, std::vector<float>& out_pcm_24k) override {
+        namespace t2m = minicpmo_token2mel;
+        if (!supports_token2wav()) throw NoToken2WavError();
+        out_pcm_24k.clear();
+        if (n_codes < 0 || (n_codes > 0 && !codes)) throw std::invalid_argument("token2wav: missing codes");
+        for (int i = 0; i < n_codes; ++i)
+            if (codes[i] < 0 || codes[i] >= t2m::kMaxCodeVocab)
+                throw std::invalid_argument("token2wav: speech code " + std::to_string(codes[i]) + " is outside [0, " +
+                                            std::to_string(t2m::kMaxCodeVocab) + ")");
+        if (t2w_final_) {
+            if (n_codes == 0) return;
+            throw std::invalid_argument("token2wav: the turn is final, begin a new one first");
+        }
+        if (n_codes > 0) pending_t2w_codes_.insert(pending_t2w_codes_.end(), codes, codes + n_codes);
+        std::vector<float> pcm_all, mel, pcm;
+        auto window = [&](const int32_t* first, int n, bool last) {
+            int frames = 0;
+            token2mel_->process_window(first, n, last, mel, frames);
+            vocoder_->process_mel(frames > 0 ? mel.data() : nullptr, frames, last, pcm);
+            pcm_all.insert(pcm_all.end(), pcm.begin(), pcm.end());
+        };
+        while (pending_t2w_codes_.size() >= static_cast<size_t>(t2m::kDt)) {
+            window(pending_t2w_codes_.data(), t2m::kDt, false);
+            pending_t2w_codes_.erase(pending_t2w_codes_.begin(), pending_t2w_codes_.begin() + t2m::kChunkMain);
+        }
+        if (is_final) {
+            const int rest = static_cast<int>(pending_t2w_codes_.size());
+            window(rest > 0 ? pending_t2w_codes_.data() : nullptr, rest, true);
+            pending_t2w_codes_.clear();
+            t2w_final_ = true;
+        }
+        out_pcm_24k.swap(pcm_all);
+    }
+    bool tts_write_wav_24k(const std::string& path, const float* pcm, size_t n_samples) const override {
+        return minicpmo_vocoder::write_wav_24k_pcm16(path, pcm, n_samples);
+    }
+
+    // ---- Wave-75M4B2: duplex rewind (Qwen35DuplexInterface). The GDN layers' conv window and SSM state cannot be cut back
+    // to an earlier position, so a snapshot copies both to pageable host memory. Full-attention K/V rows need no copy: the
+    // rows below the position stay as they are until reset(), and later rows are overwritten.
+    bool supports_duplex() const override { return tp == 1 && !mtp_ && recurrent_layer_count() > 0; }
+    size_t recurrent_snapshot_bytes() const override {
+        return recurrent_layer_count() * (gdn_conv_bytes() + gdn_ssm_bytes());
+    }
+    int snapshot_recurrent(int slot_id) override {
+        auto& snapshot = checked_snapshot(slot_id);
+        RecurrentSnapshot next;
+        next.state.resize(recurrent_snapshot_bytes());
+        copy_recurrent_state(next.state, /*to_device=*/false);
+        next.pos = cur_pos;
+        next.mrope = mrope_;
+        next.canvas_on = canvas_mrope_on_;
+        next.canvas = canvas_planner_;
+        next.had_picture = last_prefill_had_picture_;
+        next.sampling_history = sampling_history;
+        next.valid = true;
+        snapshot = std::move(next);
+        return cur_pos;
+    }
+    int restore_recurrent_and_rewind(int slot_id) override {
+        auto& snapshot = checked_snapshot(slot_id);
+        if (!snapshot.valid) throw std::invalid_argument("recurrent snapshot " + std::to_string(slot_id) + " is empty");
+        if (snapshot.state.size() != recurrent_snapshot_bytes()) throw std::logic_error("Qwen35: recurrent snapshot size changed");
+        last_hidden_valid_ = last_logits_valid_ = mtp_h_valid_ = false;
+        hc.invalidate();   // its token history no longer matches the sequence
+        copy_recurrent_state(snapshot.state, /*to_device=*/true);
+        auto& q = devs[0].q;
+        auto& rk = ranks[0];
+        if (rk.qk_arrive) {
+            q.memset(rk.qk_arrive, 0, static_cast<size_t>(H_k) * sizeof(uint32_t));
+            q.wait_and_throw();
+        }
+        invalidate_rotation(rk);
+        mrope_ = snapshot.mrope;
+        canvas_mrope_on_ = snapshot.canvas_on;
+        canvas_planner_ = snapshot.canvas;
+        last_prefill_had_picture_ = snapshot.had_picture;
+        sampling_history = snapshot.sampling_history;
+        cur_pos = snapshot.pos;
+        // The next rows overwrite the K/V that a snapshot of a later position relies on.
+        for (auto& other : recurrent_snapshots_)
+            if (other.pos > cur_pos) other = {};
+        log_kv("rewind");
+        return cur_pos;
+    }
+    void drop_recurrent_snapshot(int slot_id) override { checked_snapshot(slot_id) = {}; }
+
+    // ---- Wave-75M4B2: Canvas M-RoPE (MiniCpmOCanvasRows above). Off by default: MiniCPM-o's simplex prompts use 1D
+    // positions. A switch applies to the rows fed after it.
+    void set_canvas_mrope(bool enable) override {
+        if (enable == canvas_mrope_on_) return;
+        if (enable) {
+            if (!supports_duplex()) throw NoDuplexError();
+            if (vision_) throw std::invalid_argument("Canvas M-RoPE is for MiniCPM-o pictures, not for a Qwen3-VL encoder");
+            q35_vision::MropeLayout lay;
+            lay.interleaved = true;
+            for (size_t a = 0; a < cfg.rope_sections.size(); ++a) {
+                if (a < size_t(q35_vision::MROPE_AXES)) lay.s[a] = cfg.rope_sections[a];
+                else if (cfg.rope_sections[a] != 0) throw std::invalid_argument("Canvas M-RoPE: more than 4 rope sections");
+            }
+            const std::string why = cfg.rope_sections.empty() ? std::string("no rope.dimension_sections") : lay.check(cfg.rope_dim);
+            if (!why.empty()) throw std::invalid_argument("Canvas M-RoPE: " + why);
+            auto& rk = ranks[0];
+            if (!rk.d_mrope_pos)
+                rk.d_mrope_pos = devs[0].alloc_dev<int32_t>(size_t(q35_vision::MROPE_AXES) * prefill_chunk_);
+            if (!rk.d_mrope_cs_sn)
+                rk.d_mrope_cs_sn = devs[0].alloc_dev<sycl::float2>(size_t(prefill_chunk_) * (cfg.rope_dim / 2));
+            mrope_layout_ = lay;
+            canvas_planner_.reset(cur_pos);
+        }
+        hc.invalidate();   // rows of both position schemes must never share one cached prefix
+        canvas_mrope_on_ = enable;
+    }
+    bool canvas_mrope_enabled() const override { return canvas_mrope_on_; }
+    int canvas_stream_pos() const override { return canvas_mrope_on_ ? canvas_planner_.stream_pos() : cur_pos; }
+
 private:
+    void require_speech_target(const char* flag) const {
+        if (tp != 1 || mtp_ || (cfg.arch != "qwen35" && cfg.arch != "qwen35moe"))
+            throw std::invalid_argument(std::string("Qwen35Graph: ") + flag +
+                                        " needs a qwen35 / qwen35moe model on one card without a drafter");
+        if (!devs[0].q.is_in_order())
+            throw std::invalid_argument(std::string("Qwen35Graph: ") + flag + " requires an in-order queue");
+    }
+    static size_t speech_file_bytes(const std::string& path) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec) throw std::invalid_argument(path + " is not a regular file");
+        const uintmax_t bytes = std::filesystem::file_size(path, ec);
+        if (ec || bytes == 0) throw std::invalid_argument(path + " is empty or unreadable");
+        return static_cast<size_t>(bytes);
+    }
+    // Before a load, bytes is the size of its files, which the device copy never undercuts. Afterwards (allocated) it is
+    // the exact size, no longer part of the free memory.
+    void require_speech_vram(const char* flag, size_t bytes, bool allocated = false) const {
+        const auto& d = devs[0];
+        const size_t paged = kv_physical_bytes(0), limit = d.vram_limit(), used = d.total_vram_bytes + paged;
+        bool fits = used <= limit && bytes <= limit - used;
+        if (fits && !allocated && d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+            const size_t free = d.effective_free_mem(paged), reserve = size_t(512) << 20;
+            fits = free >= reserve && bytes <= free - reserve;
+        }
+        if (!fits)
+            throw std::runtime_error(std::string("Qwen35Graph: ") + flag + " needs " + std::to_string(bytes >> 20) +
+                                     " MiB on card " + std::to_string(d.card_idx) + " (in use " + std::to_string(used >> 20) +
+                                     " MiB, limit " + std::to_string(limit >> 20) + " MiB)");
+    }
+    void release_speech() noexcept {
+        vocoder_.reset();
+        token2mel_.reset();
+        tts_.reset();
+        if (devs.empty()) return;
+        auto& used = devs[0].total_vram_bytes;
+        used -= std::min(used, tts_vram_charged_ + t2w_vram_charged_);
+        tts_vram_charged_ = t2w_vram_charged_ = 0;
+    }
+
+    struct RecurrentSnapshot {
+        bool valid = false;
+        int pos = 0;
+        std::vector<uint8_t> state;   // per GDN layer: conv_state, then ssm_state
+        q35_vision::MropePlanner mrope;
+        MiniCpmOCanvasRows canvas;
+        bool canvas_on = false;
+        bool had_picture = false;
+        std::vector<int32_t> sampling_history;
+    };
+    size_t recurrent_layer_count() const {
+        const auto& layers = ranks[0].layers;
+        return static_cast<size_t>(std::count_if(layers.begin(), layers.end(),
+                                                 [](const LayerShard& lw) { return lw.is_recurrent; }));
+    }
+    RecurrentSnapshot& checked_snapshot(int slot_id) {
+        if (!supports_duplex()) throw NoDuplexError();
+        if (slot_id < 0 || slot_id >= static_cast<int>(recurrent_snapshots_.size()))
+            throw std::invalid_argument("recurrent snapshot slot must be 0.." + std::to_string(recurrent_snapshots_.size() - 1));
+        return recurrent_snapshots_[static_cast<size_t>(slot_id)];
+    }
+    // One copy at a time, each with its own wait: the queue may discard events.
+    void copy_recurrent_state(std::vector<uint8_t>& host, bool to_device) {
+        auto& q = devs[0].q;
+        q.wait_and_throw();
+        uint8_t* at = host.data();
+        auto copy = [&](float* state, size_t bytes) {
+            if (to_device) q.memcpy(state, at, bytes);
+            else           q.memcpy(at, state, bytes);
+            q.wait_and_throw();
+            at += bytes;
+        };
+        try {
+            for (auto& lw : ranks[0].layers) {
+                if (!lw.is_recurrent) continue;
+                copy(lw.conv_state, gdn_conv_bytes());
+                copy(lw.ssm_state, gdn_ssm_bytes());
+            }
+        } catch (...) {
+            try { q.wait(); } catch (...) {}   // host must outlive every copy
+            throw;
+        }
+    }
+    struct CanvasCommit {
+        MiniCpmOCanvasRows next;
+        MiniCpmOCanvasRows* live = nullptr;
+        const int exceptions = std::uncaught_exceptions();
+        ~CanvasCommit() {
+            if (live && std::uncaught_exceptions() == exceptions) *live = std::move(next);
+        }
+    };
+
     // Row addresses track rank zero's source, either a slab slice or a pageable allocation.
     struct Pic {
         std::vector<float> rows;   // pageable fallback or lazy TP shadow
@@ -3013,17 +3809,209 @@ private:
         std::string raw_content;
         uint64_t projector_id = 0;
         uint64_t used = 0;
+        std::vector<int> chunk_counts;   // MiniCPM-o pictures: rows of the overview, then of each slice
+        minicpmo_canvas::CanvasImageSpec canvas_spec;   // MiniCPM-o pictures: their Canvas M-RoPE layout
     };
+    // Replaces the Qwen3-VL add_picture path; attach_minicpmo_vision sets it.
+    std::function<void(int key, int w, int h, const std::string& path, std::string& reply)> picture_handler_;
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
+    std::unique_ptr<minicpmo_vision::MiniCpmOVisionEncoder> minicpmo_vision_;   // instead of vision_; charges devs[0]
+    std::unique_ptr<minicpmo_audio::MiniCpmOAudioEncoder> minicpmo_audio_;      // charges devs[0]
+    // Speech output. Device memory of devs[0]'s context (devs is declared earlier, destroyed later).
+    std::unique_ptr<minicpmo_tts::TtsTalker> tts_;
+    std::unique_ptr<minicpmo_token2mel::Token2Mel> token2mel_;
+    std::unique_ptr<minicpmo_vocoder::CausalVocoder> vocoder_;
+    size_t tts_vram_charged_ = 0, t2w_vram_charged_ = 0;   // their share of devs[0].total_vram_bytes
+    std::vector<int32_t> pending_t2w_codes_;               // fed, not yet behind a window's advance
+    bool t2w_final_ = false;
+    std::array<RecurrentSnapshot, 4> recurrent_snapshots_;
+    bool canvas_mrope_on_ = false;        // set_canvas_mrope; never together with mrope_on_
+    MiniCpmOCanvasRows canvas_planner_;   // committed positions of this sequence
     std::string vision_path_;
     std::unordered_map<uint32_t, Pic> pics_;
-    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; };
-    struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; uint32_t key = 0; };
+    std::unordered_map<uint32_t, Pic> auds_;   // audio rows by audio key (d_rows stays null)
+    size_t audio_bytes_ = 0;
+    // is_audio: key names an auds_ entry, not a pics_ one.
+    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; bool is_audio = false; };
+    struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; uint32_t key = 0; bool is_audio = false; };
     std::unordered_map<int32_t, PictureRow> picture_rows;
     void require_picture_mode(uint32_t key) const {
         const auto& pic = pics_.at(key);
         if (!vision_ || pic.projector_id != vision_->projector_identity())
             throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
+    }
+    void require_row_mode(uint32_t key, bool is_audio) const {
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        if (is_audio) {
+            if (!minicpmo_audio_ || auds_.at(key).projector_id != minicpmo_identity(kMiniCpmOAudioId, fast))
+                throw std::invalid_argument("audio-mode-stale: re-register audio after quality mode change");
+        } else if (minicpmo_vision_) {
+            if (pics_.at(key).projector_id != minicpmo_identity(kMiniCpmOVisionId, fast))
+                throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
+        } else {
+            require_picture_mode(key);
+        }
+    }
+
+    // ---- Wave-75M4A2: MiniCPM-o 5.5 pictures and audio.
+    static constexpr uint64_t kMiniCpmOVisionId = 0x4d43504f35564953ull;   // "MCPO5VIS"
+    static constexpr uint64_t kMiniCpmOAudioId = 0x4d43504f35415544ull;    // "MCPO5AUD"
+    static constexpr uint64_t minicpmo_identity(uint64_t base, bool fast) noexcept {
+        return fast ? ::b70::vit_fast_fp16_identity(base) : base;
+    }
+    static bool is_minicpmo_projector(const std::string& mmproj) {
+        const GGUFFile g(mmproj, GGUFFile::SingleFileOnly{});
+        const auto it = g.meta_s.find("clip.projector_type");
+        return it != g.meta_s.end() && it->second == "minicpmo5";
+    }
+    void require_projection_dim(const char* what, int dim) const {
+        if (dim != cfg.n_embd)
+            throw std::runtime_error(std::string("Qwen35Graph: the MiniCPM-o ") + what + " encoder projects to " +
+                                     std::to_string(dim) + " values, the model needs n_embd=" + std::to_string(cfg.n_embd));
+    }
+    // attach_vision has checked that no encoder is attached and that this is no Prism model.
+    void attach_minicpmo_vision(const std::string& mmproj) {
+        for (const auto& d : devs)
+            if (!d.q.is_in_order()) throw std::invalid_argument("Qwen35Graph vision requires in-order queues");
+        auto encoder = std::make_unique<minicpmo_vision::MiniCpmOVisionEncoder>(devs[0], mmproj);
+        require_projection_dim("image", encoder->proj_dim());
+        picture_handler_ = [this](int key, int w, int h, const std::string& path, std::string& reply) {
+            add_minicpmo_picture(key, w, h, path, reply);
+        };
+        vision_path_ = mmproj;
+        minicpmo_vision_ = std::move(encoder);
+        // MiniCPM-o 5.5 rotates picture rows at 1D sequential positions, whatever rope sections the model's GGUF lists.
+        mrope_on_ = false;
+        mrope_.reset();
+        std::fprintf(stderr, "[Qwen35] picture rows: MiniCPM-o 1D sequential positions\n");
+    }
+    // The encoder's chunk grids are in merged tokens already, so omni_llm_grid() returns them unchanged. Slices of one
+    // picture share a size. A layout this cannot describe stays invalid and is refused in Canvas mode only.
+    static minicpmo_canvas::CanvasImageSpec canvas_spec_of(const minicpmo_vision::EncodedImage& image) {
+        minicpmo_canvas::CanvasImageSpec spec;
+        if (image.chunks.empty()) return spec;
+        const auto grid = [](const minicpmo_vision::EncodedChunk& c) {
+            return minicpmo_canvas::omni_llm_grid(c.n_tokens, c.grid_y, c.grid_x);   // (rows, columns)
+        };
+        const auto& overview = image.chunks[0];
+        std::tie(spec.thumb_h, spec.thumb_w) = grid(overview);
+        spec.thumb_tokens = overview.n_tokens;
+        bool ok = spec.thumb_h > 0;
+        if (image.chunks.size() > 1) {
+            const auto& slice = image.chunks[1];
+            spec.rows = image.grid_y;
+            spec.cols = image.grid_x;
+            spec.num_slices = static_cast<int>(image.chunks.size()) - 1;
+            spec.slice_tokens = slice.n_tokens;
+            std::tie(spec.slice_h, spec.slice_w) = grid(slice);
+            ok = ok && spec.slice_h > 0 && spec.num_slices == spec.calculated_num_slices() &&
+                 std::all_of(image.chunks.begin() + 1, image.chunks.end(), [&](const auto& c) {
+                     return c.grid_x == slice.grid_x && c.grid_y == slice.grid_y && c.n_tokens == slice.n_tokens;
+                 });
+        }
+        spec.num_tokens_rows = spec.calculated_num_tokens_rows();
+        spec.valid = ok && spec.num_tokens_rows > 0;
+        return spec;
+    }
+    void add_minicpmo_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        constexpr int max_side = minicpmo_vision::MAX_IMAGE_SIDE;
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
+        if (w < 1 || h < 1 || w > max_side || h > max_side)
+            throw std::invalid_argument("picture sides must be 1.." + std::to_string(max_side));
+        constexpr size_t max_rgb_bytes = size_t(256) << 20;
+        if (size_t(w) > max_rgb_bytes / 3 || size_t(h) > (max_rgb_bytes / 3) / size_t(w))
+            throw std::invalid_argument("picture RGB buffer exceeds 256 MiB host limit");
+        const bool fast = ::b70::vit_fast_fp16_enabled();
+        Pic pic;
+        const auto rgb = q35_vision::read_rgb(path, size_t(w) * size_t(h) * 3, 0, 1, w, h, pic.raw_content);
+        pic.projector_id = minicpmo_identity(kMiniCpmOVisionId, fast);
+        const uint32_t ukey = uint32_t(key);
+        const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/false);
+        const bool cached = held != nullptr;
+        double seconds = 0.0;
+        if (!cached) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto enc = minicpmo_vision_->encode_rgb(rgb.data(), w, h, fast, false);
+            seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            size_t total_elems = 0;
+            for (const auto& chunk : enc.chunks) total_elems += chunk.embd.size();
+            pic.rows.reserve(total_elems);
+            pic.chunk_counts.reserve(enc.chunks.size());
+            for (const auto& chunk : enc.chunks) {
+                pic.rows.insert(pic.rows.end(), chunk.embd.begin(), chunk.embd.end());
+                pic.chunk_counts.push_back(chunk.n_tokens);
+                pic.count += chunk.n_tokens;
+            }
+            pic.canvas_spec = canvas_spec_of(enc);
+            held = &store_host_rows(ukey, std::move(pic), /*is_audio=*/false);
+        }
+        char b[160];
+        std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s chunks=", key, held->count, held->first_id, seconds,
+                      cached ? " cached" : "");
+        std::string out = b;
+        for (size_t i = 0; i < held->chunk_counts.size(); ++i)
+            out += (i ? "," : "") + std::to_string(held->chunk_counts[i]);
+        reply = std::move(out);
+    }
+    // The rows this key holds in want's precision, or nullptr when they must be encoded. As in add_video, a key never
+    // changes its content (raw_content also covers the picture's width and height).
+    const Pic* find_host_rows(uint32_t key, const Pic& want, bool is_audio) {
+        auto& store = is_audio ? auds_ : pics_;
+        const auto it = store.find(key);
+        if (it == store.end()) return nullptr;
+        if (it->second.raw_content != want.raw_content)
+            throw std::invalid_argument((is_audio ? "audio-id-collision: key " : "image-id-collision: key ") +
+                                        std::to_string(key) + (is_audio ? " holds another clip" : " holds another picture"));
+        if (it->second.projector_id != want.projector_id) return nullptr;
+        it->second.used = ++picture_clock_;
+        return &it->second;
+    }
+    // Registers freshly encoded host rows. As in add_video, a key encoded again after a mode switch keeps its ids.
+    const Pic& store_host_rows(uint32_t key, Pic&& pic, bool is_audio) {
+        auto& store = is_audio ? auds_ : pics_;
+        const size_t E = size_t(cfg.n_embd), bytes = pic.rows.size() * sizeof(float);
+        if (pic.count < 1 || pic.rows.size() != size_t(pic.count) * E)
+            throw std::logic_error("Qwen35Graph: encoder row count does not match its rows");
+        if (const auto it = store.find(key); it != store.end()) {
+            Pic& held = it->second;
+            if (held.count != pic.count || held.chunk_counts != pic.chunk_counts)
+                throw std::logic_error("Qwen35Graph: encoded row count changed on mode switch");
+            for (auto& dv : devs) dv.q.wait_and_throw();
+            std::memcpy(held.rows.data(), pic.rows.data(), bytes);   // the registered addresses stay valid
+            held.projector_id = pic.projector_id;
+            held.used = ++picture_clock_;
+            return held;
+        }
+        if (bytes > picture_host_cap_)
+            throw std::invalid_argument("encoded rows exceed B70_QWEN35_VISION_HOST_MB");
+        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            throw std::runtime_error("Qwen35Graph: picture ID space exhausted");
+        pic.first_id = next_picture_id_;
+        const auto entry = store.emplace(key, std::move(pic)).first;
+        Pic& held = entry->second;
+        const int32_t end_id = held.first_id + held.count;
+        const q35_vision::MropePicture grid{held.first_id, 1, 1, held.count};   // unused: these rows rotate at 1D positions
+        int32_t id = held.first_id;
+        try {
+            for (; id < end_id; ++id)
+                picture_rows.emplace(id, PictureRow{held.rows.data() + size_t(id - held.first_id) * E, end_id, grid, key,
+                                                    is_audio});
+        } catch (...) {
+            while (id > held.first_id) picture_rows.erase(--id);
+            store.erase(entry);
+            throw;
+        }
+        held.used = ++picture_clock_;
+        next_picture_id_ = end_id;
+        if (is_audio) {
+            audio_bytes_ += bytes;
+            trim_audio_host_cache();
+        } else {
+            picture_bytes_ += bytes;
+            trim_picture_host_cache();
+        }
+        return held;   // the newest entry fits the cap, so the trim never evicts it
     }
     int32_t next_picture_id_ = picture_id0;
     bool last_prefill_had_picture_ = false;
@@ -3111,6 +4099,18 @@ private:
         }
     }
 
+    void trim_audio_host_cache() {
+        while (audio_bytes_ > picture_host_cap_) {
+            const auto oldest = std::min_element(auds_.begin(), auds_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            const Pic& old = oldest->second;
+            for (int i = 0; i < old.count; ++i) picture_rows.erase(old.first_id + i);
+            audio_bytes_ -= old.rows.size() * sizeof(float);
+            auds_.erase(oldest);
+        }
+    }
+
     float* plan_picture_rows(size_t elements, std::vector<Pic*>& victims) {
         if (elements > picture_slab_count_) return nullptr;
         std::vector<Pic*> residents;
@@ -3138,7 +4138,7 @@ private:
         bool device_run = false;
         for (size_t i = 0; i < spans.size(); ++i) {
             auto& span = spans[i];
-            auto& pic = pics_.at(span.key);
+            auto& pic = (span.is_audio ? auds_ : pics_).at(span.key);
             if (r == 0) pic.used = ++picture_clock_;
             if (r == 1 && pic.d_rows) {
                 // Ranks are visited in order. Switch to the pageable address once for every peer.
@@ -3224,25 +4224,44 @@ private:
 
     enum class GdnPass { Forward, Verify, Replay };
 
-    void run_gdn(int r, const LayerShard& lw, const float* qkv_rows, int M, GdnPass pass) {
+    // One GEMV of w_gdn_stacked replaces the [qkv,] gate, alpha and beta launches of this pass. Its row of N floats is
+    // written to d_qkv (QkvZAlphaBeta) or d_z (ZAlphaBeta), which hold prefill_chunk_ rows of the narrower projection.
+    bool gdn_stack_ready(const LayerShard& lw, int M, bool dc_gdn) const noexcept {
+        if (M != 1 || tp != 1 || dc_gdn || prism_active || lw.gdn_stack_mode == GdnStackMode::None) return false;
+        const bool with_qkv = lw.gdn_stack_mode == GdnStackMode::QkvZAlphaBeta;
+        const size_t tail = static_cast<size_t>(v_dim_loc) + 2u * static_cast<size_t>(hv_local);
+        const size_t need = tail + (with_qkv ? static_cast<size_t>(conv_dim_loc) : 0u);
+        const size_t have = static_cast<size_t>(prefill_chunk_) * static_cast<size_t>(with_qkv ? conv_dim_loc : v_dim_loc);
+        // The z, alpha and beta sub-rows must stay 16-byte aligned, as separate buffers are.
+        return need <= have && conv_dim_loc % 4 == 0 && v_dim_loc % 4 == 0 && hv_local % 4 == 0;
+    }
+
+    // alpha_beta_ready: the caller already projected z, alpha and beta (z_ptr, alpha_ptr, beta_ptr).
+    void run_gdn(int r, const LayerShard& lw, const float* qkv_rows, int M, GdnPass pass, bool alpha_beta_ready = false,
+                 const float* z_ptr = nullptr, const float* alpha_ptr = nullptr, const float* beta_ptr = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         const bool verify = pass == GdnPass::Verify;
         const bool replay = pass == GdnPass::Replay;
         const int offset = r * hv_local;
         const bool fused = rk.qk_arrive && qwen35_gdn::eligible(q, S, H_k, hv_local, H_v, offset, M);
-        const bool project = fused && !replay && !prism_active &&
+        const float* z_in     = alpha_beta_ready ? z_ptr     : rk.d_z;
+        const float* alpha_in = alpha_beta_ready ? alpha_ptr : rk.d_alpha_raw;
+        const float* beta_in  = alpha_beta_ready ? beta_ptr  : rk.d_beta_raw;
+        const bool project = fused && !replay && !alpha_beta_ready && !prism_active &&
             !lw.w_ssm_alpha.dense_dpas_repacked && !lw.w_ssm_beta.dense_dpas_repacked &&
             qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
         float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
         float* beta_rows = pass == GdnPass::Forward ? rk.d_beta : lw.rp_beta;
         ProfLeaves leaf{q, replay ? nullptr : leaf_prof(r), {}};   // a replay runs inside the mtp_gdn_commit span
-        if (!replay && !project) {
+        if (!replay && !project && !(alpha_beta_ready && fused)) {   // no launch, no span
             leaf.next("gdn_alpha_beta");
-            launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
-            launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+            if (!alpha_beta_ready) {
+                launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+            }
             if (!fused)
-                launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);
+                launch_gdn_beta_g(q, alpha_in, beta_in, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);
         }
         float* conv_st = verify ? lw.conv_alt : lw.conv_state;
         float* ssm_st = verify ? lw.ssm_alt : lw.ssm_state;
@@ -3270,8 +4289,8 @@ private:
             }
             args.qk_arrive = rk.qk_arrive;
             args.qk_arrive_count = static_cast<size_t>(H_k);
-            args.alpha = replay ? g_rows : rk.d_alpha_raw;
-            args.beta = replay ? beta_rows : rk.d_beta_raw;
+            args.alpha = replay ? g_rows : alpha_in;
+            args.beta = replay ? beta_rows : beta_in;
             if (project) {
                 args.w_alpha = lw.w_ssm_alpha.ptr;
                 args.w_beta = lw.w_ssm_beta.ptr;
@@ -3282,7 +4301,7 @@ private:
             args.ssm_a = lw.ssm_a;
             args.save_g = verify ? g_rows : nullptr;
             args.save_beta = verify ? beta_rows : nullptr;
-            args.z = replay ? nullptr : rk.d_z;
+            args.z = replay ? nullptr : z_in;
             args.norm = replay ? nullptr : lw.ssm_norm;
             args.out = replay ? nullptr : rk.d_gdn_norm;
             qwen35_gdn::launch(q, args, M, replay, ::b70::prof_emit);
@@ -3291,11 +4310,18 @@ private:
         launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
         launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
         launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-        if (pass != GdnPass::Forward || !launch_gdn_xmx_prefill(r, g_rows, beta_rows, ssm_st, M))
+        if (pass == GdnPass::Forward && tp == 1 && !gdn_xmx_active() && gdn_slm_prefill_enabled && S == 128 && M >= 16) {
+            // GdnPrefillSlm128Kernel: launch_gdn_step's recurrence in the same FP32 order, 16 rows per SLM fill. The
+            // ESIMD variant reduces in another order, so never let the plan pick it here.
+            auto slm_plan = kernel_plan::ops_dispatch_plan();
+            slm_plan.esimd_gdn = false;
+            launch_gdn_chunkwise_prefill_128(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out,
+                                             M, H_k, hv_local, offset, 0, slm_plan);
+        } else if (pass != GdnPass::Forward || !launch_gdn_xmx_prefill(r, g_rows, beta_rows, ssm_st, M))
             launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, offset);
         if (!replay) {
             leaf.next("gdn_norm");
-            launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+            launch_gated_rmsnorm_silu(q, rk.d_gdn_out, z_in, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
         }
     }
 
@@ -3310,15 +4336,14 @@ private:
     // FP32 rounding, so Lossless, verify scopes, DC-GDN verify / replay and short chunks return false and keep the exact
     // sequential launch_gdn_step; hc_key() files the resulting states under the non-lossless key.
     // Scratch: the prep kernel writes ceil(M / 16) * hv_local records of ITEM_BYTES that the sequential kernel reads.
-    // They borrow d_gdn_norm (0 B extra VRAM), a [MAX_PREFILL_CHUNK][hv_local * 128] FP32 allocation of its own that
+    // They borrow d_gdn_norm (0 B extra VRAM), a [prefill_chunk_][hv_local * 128] FP32 allocation of its own that
     // nothing in the recurrence reads or writes: on this in-order queue its last reader (the previous GDN layer's
     // ssm_out projection) has finished, and launch_gated_rmsnorm_silu overwrites it only after the sequential kernel.
     bool launch_gdn_xmx_prefill(int r, const float* g_rows, const float* beta_rows, float* state, int M) {
-        static_assert(MAX_PREFILL_CHUNK <= 4096, "one XMX segment per forward chunk (launch_gdn_xmx_prefill_128 seg)");
-        static_assert(static_cast<size_t>((MAX_PREFILL_CHUNK + 15) / 16) * gdnx_detail::ITEM_BYTES <=
-                          static_cast<size_t>(MAX_PREFILL_CHUNK) * 128 * sizeof(float),
+        static_assert(PREFILL_CHUNK_LIMIT <= 4096, "one XMX segment per forward chunk (launch_gdn_xmx_prefill_128 seg)");
+        static_assert(MAX_PREFILL_CHUNK % 16 == 0 && gdnx_detail::ITEM_BYTES <= size_t{16} * 128 * sizeof(float),
                       "per-v-head chunk records fit in d_gdn_norm's per-v-head capacity");
-        if (!gdn_xmx_active() || M < gdn_xmx_min_m || M > MAX_PREFILL_CHUNK || ::b70::verify_mode_on()) return false;
+        if (!gdn_xmx_active() || M < gdn_xmx_min_m || M > prefill_chunk_ || ::b70::verify_mode_on()) return false;
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         auto a64 = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };

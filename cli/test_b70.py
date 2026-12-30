@@ -329,6 +329,102 @@ class TestServingFlags(unittest.TestCase):
                 stop.assert_not_called()
                 doctor.assert_not_called()
 
+    def test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks(self):
+        """#684: expose muse_atem and deepseek_dsml in CLI/planner and capability-check actual wrapper choices."""
+        parser = main.build_parser()
+        self.assertIn("muse_atem", planner.TOOL_DIALECTS)
+        self.assertIn("deepseek_dsml", planner.TOOL_DIALECTS)
+        real_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
+        self.assertTrue(real_server.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            entry = catalog.resolve_model(str(_make_synthetic_gguf(bundle / "model.gguf", "lfm3", "LFM3")))
+            script = bundle / "serve" / "universal_server.py"
+            script.parent.mkdir()
+
+            # 1. Current real universal_server.py wrapper supports muse_atem, deepseek_dsml, generic_json, off, auto.
+            script.write_text(real_server.read_text(encoding="utf-8"), encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for dialect in ("muse_atem", "deepseek_dsml", "generic_json", "off"):
+                    opts = main._opts_from_args(parser.parse_args(["run", entry.id, "--tool-dialect", dialect]))
+                    plan = planner.build_launch_plan(entry, opts, free_cards=[0])
+                    i = plan.command.index("--tool-dialect")
+                    self.assertEqual(plan.command[i:i + 2], ["--tool-dialect", dialect])
+                # Default auto omits --tool-dialect.
+                auto_opts = main._opts_from_args(parser.parse_args(["run", entry.id]))
+                self.assertEqual(auto_opts.tool_dialect, "auto")
+                auto_plan = planner.build_launch_plan(entry, auto_opts, free_cards=[0])
+                self.assertNotIn("--tool-dialect", auto_plan.command)
+
+            # 2. Older wrapper missing BOTH muse_atem and deepseek_dsml rejects them before model load.
+            script.write_text(
+                'TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",\n'
+                '                        "mistral_deepseek", "generic_json", "off")\n'
+                'ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto")\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for missing in ("muse_atem", "deepseek_dsml"):
+                    with self.assertRaisesRegex(ValueError, missing):
+                        planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=missing), free_cards=[0])
+                for ok_dialect in ("generic_json", "off"):
+                    plan = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=ok_dialect), free_cards=[0])
+                    self.assertIn(ok_dialect, plan.command)
+                # Daemon rejects unsupported dialect before unloading active slot.
+                ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
+                active = mock.Mock()
+                ctrl.slots["current"] = active
+                with (mock.patch.object(daemon, "resolve_model", return_value=entry),
+                      mock.patch.object(daemon, "stop_worker") as stop):
+                    with self.assertRaisesRegex(ValueError, "deepseek_dsml"):
+                        ctrl.load_model({"model": entry.id, "tool_dialect": "deepseek_dsml"})
+                    self.assertIs(ctrl.slots["current"], active)
+                    stop.assert_not_called()
+
+            # 3. Older wrapper having muse_atem but missing deepseek_dsml accepts muse_atem and rejects deepseek_dsml.
+            script.write_text(
+                'TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",\n'
+                '                        "muse_atem", "mistral_deepseek", "generic_json", "off")\n'
+                'ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto")\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                plan_muse = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="muse_atem"), free_cards=[0])
+                self.assertIn("muse_atem", plan_muse.command)
+                with self.assertRaisesRegex(ValueError, "deepseek_dsml"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="deepseek_dsml"), free_cards=[0])
+
+            # 4. Legacy flag-only fixture (no choices=) rejects newer native dialects muse_atem/deepseek_dsml
+            #    while preserving generic_json/off backward compatibility.
+            script.write_text('ap.add_argument("--tool-dialect")\n', encoding="utf-8")
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                for newer in ("muse_atem", "deepseek_dsml"):
+                    with self.assertRaisesRegex(ValueError, newer):
+                        planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=newer), free_cards=[0])
+                for legacy in ("generic_json", "off"):
+                    plan = planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect=legacy), free_cards=[0])
+                    self.assertIn(legacy, plan.command)
+
+            # 5. Invalid values rejected cleanly by both argparse and programmatic planner.
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(["run", entry.id, "--tool-dialect", "not_a_real_dialect"])
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle):
+                with self.assertRaisesRegex(ValueError, "Invalid tool dialect"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(tool_dialect="not_a_real_dialect"), free_cards=[0])
+
+        # 6. CLI serve/load/switch payload pass-through for muse_atem and deepseek_dsml.
+        for dialect in ("muse_atem", "deepseek_dsml"):
+            with (tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"B70_HOME": home}),
+                  mock.patch.object(main, "_ensure_model_present", return_value=mock.Mock(id="fixture")),
+                  mock.patch("sys.stdout"), mock.patch.object(main, "_http_json", return_value={}) as http,
+                  mock.patch.object(main, "run_daemon", return_value=0) as run):
+                self.assertEqual(main.main(["serve", "fixture", "--tool-dialect", dialect]), 0)
+                self.assertEqual(run.call_args.kwargs["initial_load"]["tool_dialect"], dialect)
+                for command in ("load", "switch"):
+                    self.assertEqual(main.main([command, "fixture", "--tool-dialect", dialect]), 0)
+                    self.assertEqual(http.call_args.kwargs["payload"]["tool_dialect"], dialect)
+
 
 class TestPlannerTwoAxisPresets(unittest.TestCase):
     def test_lfm3_concurrent_preset_uses_replicas_not_wide_slots(self):
@@ -4073,6 +4169,209 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertEqual(self.flag(plan.command, "--p2p"), "off")
         self.assertEqual(plan.env["B70_TP_P2P"], "0")
 
+    def test_deepseek41_wave32_multislot_planning_and_capabilities(self):
+        """#672: capability-aware DeepSeek-V4.1 multi-slot CLI planning, rollback, VRAM budget, and daemon switch."""
+        from b70_cli import daemon as b70_daemon
+
+        repo_root = Path(__file__).resolve().parent.parent
+        srv_dir = repo_root / "arcane" / "serve"
+        real_server_bytes = (srv_dir / "universal_server.py").read_bytes()
+        engine = self.engine
+        server = self.eng / "serve" / "universal_server.py"
+        manifest_path = self.eng / "manifest.json"
+        w32_engine = _DSV41_W22V_ENGINE + b"\0deepseek41 --kv fp4\0B70_DSV41_WIDE64\0DeepSeek41: --slots must be in 1..32 (B70_DSV41_WIDE64=0), 1..64\0"
+        w25h_engine = _DSV41_W22V_ENGINE + b"\0DeepSeek41: --slots must be in 1..32\0"
+
+        # 1. Default single-slot and old-bundle single-slot remain unchanged (auto-DSpark kept, --slots omitted).
+        p1_old = self.plan()
+        self.assertNotIn("--slots", p1_old.command)
+        self.assertEqual(p1_old.concurrency, 1)
+        self.assertEqual(self.flag(p1_old.command, "--kv"), "f16")
+        self.assertIn("--draft", p1_old.command)
+
+        # 2. Capability pair checks: older engine + new wrapper (+ lying manifest claiming 64) MUST still fail closed.
+        server.write_bytes(real_server_bytes)
+        manifest_path.write_text(json.dumps({"backends": {"arcane-universal": {"deepseek41_max_slots": 64}}}), encoding="utf-8")
+        for s in (2, 32, 64):
+            with self.subTest(case="old_engine_new_server", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 1 slot.*wrapper alone"):
+                self.plan(slots=s)
+        manifest_path.unlink()
+
+        # 3. Reverse mismatch: new Wave-32 engine + older wrapper (no DEEPSEEK41_MAX_SLOTS) MUST fail naming server.
+        engine.write_bytes(w32_engine)
+        server.write_text(_DSV41_STUB_SERVER, encoding="utf-8")
+        for s in (2, 32, 64):
+            with self.subTest(case="new_engine_old_server", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane server.*supports at most 1 slot"):
+                self.plan(slots=s)
+
+        # 4. Wave-25H (32-slot) engine + real Wave-32/35 wrapper: 2/32 pass, 33/64 rejected naming engine.
+        engine.write_bytes(w25h_engine)
+        server.write_bytes(real_server_bytes)
+        self.assertEqual(self.flag(self.plan(slots=32).command, "--slots"), "32")
+        for s in (33, 64):
+            with self.subTest(case="w25h_engine", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 32 slot"):
+                self.plan(slots=s)
+
+        # 5. Matching Wave-32+ engine + real universal_server.py: 1, 2, 32, 33, 64 pass; 65 always rejected.
+        engine.write_bytes(w32_engine)
+        with mock.patch.object(sys, "path", [str(srv_dir), *sys.path]):
+            import universal_server as real_server
+        self.addCleanup(os.chdir, os.getcwd())
+        for s in (1, 2, 32, 33, 64):
+            with self.subTest(slots=s):
+                plan = self.plan(slots=s, ctx=4096)
+                self.assertEqual(plan.cards, self.SIX)
+                self.assertEqual(plan.concurrency, s)
+                self.assertEqual(plan.ctx, 4096)
+                self.assertEqual(self.flag(plan.command, "--kv"), "f16")
+                self.assertEqual(self.flag(plan.command, "--ctx"), "4096")
+                if s == 1:
+                    self.assertNotIn("--slots", plan.command)
+                    self.assertIn("--draft", plan.command)
+                else:
+                    self.assertEqual(self.flag(plan.command, "--slots"), str(s))
+                    self.assertNotIn("--draft", plan.command)
+                    self.assertNotIn("--spec", plan.command)
+                    self.assertIn(f"slots={s}", plan.topology_label)
+                    self.assertIn("plain", plan.fidelity_badge)
+                    self.assertIn("auto-DSpark disabled", plan.quality_warning or "")
+                    # Verify real universal_server.py forwards exact --slots/--ctx/--kv to one EP engine.
+                    os.chdir(plan.cwd)
+                    with mock.patch.object(real_server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen, \
+                         self.assertRaisesRegex(RuntimeError, "captured"):
+                        real_server.main(plan.command[2:])
+                    worker_argv = popen.call_args.args[0]
+                    self.assertEqual(self.flag(worker_argv, "--slots"), str(s))
+                    self.assertEqual(self.flag(worker_argv, "--ctx"), "4096")
+                    self.assertEqual(self.flag(worker_argv, "--kv"), "f16")
+        with self.assertRaisesRegex(ValueError, r"supports --slots 1\.\.64 \(got 65\)"):
+            self.plan(slots=65)
+
+        # 6. Manifest can tighten cap (e.g. manifest=32 on Wave-32 engine -> 32 passes, 33 rejected).
+        manifest_path.write_text(json.dumps({"backends": {"arcane-universal": {"deepseek41_max_slots": 32}}}), encoding="utf-8")
+        self.assertEqual(self.flag(self.plan(slots=32).command, "--slots"), "32")
+        with self.assertRaisesRegex(ValueError, "max 32 slots"):
+            self.plan(slots=33)
+        manifest_path.unlink()
+
+        # 7. B70_DSV41_WIDE64=0 rollback flag rejects 33..64 cleanly while keeping 1/2/32 working.
+        with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "0"}):
+            for ok_s in (1, 2, 32):
+                self.assertEqual(self.plan(slots=ok_s).concurrency, ok_s)
+            for bad_s in (33, 64):
+                with self.subTest(rollback_slots=bad_s), \
+                     self.assertRaisesRegex(ValueError, r"1\.\.32 when B70_DSV41_WIDE64=0"):
+                    self.plan(slots=bad_s)
+        with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "1"}):
+            self.assertEqual(self.flag(self.plan(slots=64).command, "--slots"), "64")
+
+        # 8. Profile concurrent + per-slot ctx_per_session + concurrency bounds.
+        pc = self.plan(profile="concurrent", concurrency=48, ctx_per_session=16384)
+        self.assertEqual((self.flag(pc.command, "--slots"), self.flag(pc.command, "--ctx"), pc.concurrency),
+                         ("48", "16384", 48))
+        with self.assertRaisesRegex(ValueError, r"1\.\.64 \(got 65\)"):
+            self.plan(profile="concurrent", concurrency=65)
+
+        # 9. Explicit incompatible DSpark/lookup/replicas rejected without silent feature loss.
+        for bad_kwargs, pattern in (
+            ({"slots": 2, "draft": str(self.tree["dspark"])}, "--draft.*requires --slots 1"),
+            ({"slots": 2, "spec": 3}, "--spec 3.*requires --slots 1"),
+            ({"slots": 2, "lookup": 5}, "--lookup requires --slots 1"),
+            ({"slots": 2, "replicas": 2}, "--replicas/--replica-cards"),
+            ({"slots": 2, "replica_cards": "0,1,2;3,4,5"}, "--replicas/--replica-cards"),
+        ):
+            with self.subTest(incompatible=bad_kwargs), self.assertRaisesRegex(ValueError, pattern):
+                self.plan(**bad_kwargs)
+
+        # 10. FP4 Lossless constraint preserved under multi-slot; FP4 + balanced passes.
+        with self.assertRaisesRegex(ValueError, "--kv fp4.*lossy.*balanced or speed"):
+            self.plan(slots=32, quality="lossless", kv="fp4")
+        p_fp4 = self.plan(slots=64, quality="balanced", kv="fp4", ctx=16384)
+        self.assertEqual((self.flag(p_fp4.command, "--slots"), self.flag(p_fp4.command, "--kv"),
+                          self.flag(p_fp4.command, "--mode")), ("64", "fp4", "balanced"))
+        self.assertTrue(p_fp4.fidelity_badge.startswith("BALANCED | FP4 KV"), p_fp4.fidelity_badge)
+
+        # 11. Insufficient per-rank VRAM budget rejected upfront; lowering KV precision or slots fits.
+        # At 64 slots x 16384 ctx, rank 0 FP16 KV is ~1.34 GiB (> 0.50 GiB hard budget under 1024 MiB cap),
+        # while FP4 KV is ~0.42 GiB (fits within 0.50 GiB hard budget).
+        with mock.patch.dict(os.environ, {"B70_DSV41_VRAM_CAP_MIB": "1024"}):
+            with self.assertRaisesRegex(ValueError, r"exceeds per-rank VRAM budget on rank 0 \(card 0\)"):
+                self.plan(slots=64, ctx=16384, kv="f16")
+            self.assertEqual(self.flag(self.plan(slots=64, ctx=16384, quality="balanced", kv="fp4").command, "--kv"), "fp4")
+            self.assertEqual(self.flag(self.plan(slots=16, ctx=16384, kv="f16").command, "--slots"), "16")
+
+        # 12. Mocked /health ready receipt confirmation fails closed on mismatched or missing slots.
+        plan64 = self.plan(slots=64, ctx=4096)
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        for bad_health in ({"status": "ready", "slots": 1}, {"status": "ready"}):
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(bad_health).encode("utf-8")
+            cm = mock.MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+                 mock.patch.object(planner.urllib.request, "urlopen", return_value=cm), \
+                 mock.patch.object(planner, "_terminate_pg") as term:
+                with self.assertRaisesRegex(RuntimeError, "did not confirm --slots 64"):
+                    planner.start_worker(plan64, wait_ready_s=2.0)
+                term.assert_called_once()
+        resp_ok = mock.MagicMock()
+        resp_ok.status = 200
+        resp_ok.read.return_value = json.dumps({"status": "ready", "slots": 64, "observed_spec_kind": "none"}).encode("utf-8")
+        cm_ok = mock.MagicMock()
+        cm_ok.__enter__.return_value = resp_ok
+        cm_ok.__exit__.return_value = False
+        with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(planner.urllib.request, "urlopen", return_value=cm_ok):
+            handle64 = planner.start_worker(plan64, wait_ready_s=2.0)
+        self.assertEqual(handle64.plan.concurrency, 64)
+
+        # 13. Daemon restart/switch capability changes: failing reload preserves existing active 64-slot worker.
+        fake_doc = _free_b70_report(self.SIX)
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.tree["repo"]]), \
+             mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng), \
+             mock.patch.object(b70_daemon, "pick_free_port", return_value=18130), \
+             mock.patch.object(b70_daemon, "run_doctor", return_value=fake_doc), \
+             mock.patch.object(b70_daemon, "stop_worker") as mock_stop, \
+             mock.patch.object(b70_daemon, "start_worker") as mock_start:
+            def _fake_start(plan, **_kw):
+                h = mock.MagicMock()
+                h.plan = plan
+                h.base_url.return_value = "http://127.0.0.1:18130"
+                h.ctxkeeper_url.return_value = None
+                h.process.pid = 5150
+                h.log_path = self.root / "w64.log"
+                h.started_at = 0.0
+                h.observed_spec_kind = "none"
+                h.observed_spec_depth = 0
+                h.confirmed_fidelity_badge = plan.fidelity_badge
+                return h
+            mock_start.side_effect = _fake_start
+            ctrl = b70_daemon.DaemonController("127.0.0.1", 8080)
+            ctrl.load_model({"model": str(self.tree["main"]), "slots": 64, "ctx": 4096})
+            self.assertEqual(self.flag(mock_start.call_args.args[0].command, "--slots"), "64")
+            # Capability downgrade via rollback env -> rejected BEFORE stopping active slot.
+            with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "0"}):
+                with self.assertRaisesRegex(ValueError, "B70_DSV41_WIDE64=0"):
+                    ctrl.load_model({"model": str(self.tree["main"]), "slots": 64, "ctx": 4096})
+                mock_stop.assert_not_called()
+                self.assertEqual(len(ctrl.slots), 1)
+                # Switching to 32 slots under rollback succeeds cleanly and stops the prior 64-slot worker.
+                ctrl.load_model({"model": str(self.tree["main"]), "slots": 32, "ctx": 4096})
+                mock_stop.assert_called_once()
+                self.assertEqual(self.flag(mock_start.call_args.args[0].command, "--slots"), "32")
+            # Bundle downgrade (older engine binary) -> rejected BEFORE stopping active 32-slot worker.
+            engine.write_bytes(_DSV41_ENGINE)
+            with self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 1 slot"):
+                ctrl.load_model({"model": str(self.tree["main"]), "slots": 32, "ctx": 4096})
+            self.assertEqual(mock_stop.call_count, 1)
+            self.assertEqual(len(ctrl.slots), 1)
+
     def test_spec_is_refused_for_other_models(self):
         qwen = _make_synthetic_gguf(self.root / "Qwen3.8-27B-Q4_K_M.gguf", "qwen35", "Qwen3.8")
         with self.assertRaisesRegex(ValueError, "--spec sets the DeepSeek-V4.1 DSpark depth"):
@@ -4599,13 +4898,94 @@ class TestArcaneV21Catalog(unittest.TestCase):
             self.assertEqual(catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=False, resolve_paths=False),
                              [ra, ft])
 
+    def test_dblaze_v4_managed_pull_pins_and_enforces_sha256_digests(self):
+        import hashlib
+        from b70_cli import downloader
+
+        expected_digests = {
+            "config.json": "732f6d6f74fe7f54111ba252cff614e247fb1ce1728944e28e5f0129578337ba",
+            "model.safetensors": "9cc406cf084482652d47f2f8a0792ca88e41f44a1c88fd7e1af98bbd2965240c",
+        }
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "qwen4-35b-a3b")
+
+        v4_specs = {
+            s.filename: s
+            for s in downloader.selected_model_files(entry, include_drafter=True, dflash="dblaze-v4")
+            if s.role == "dflash"
+        }
+        self.assertEqual({k: v.sha256 for k, v in v4_specs.items()}, expected_digests)
+
+        # Legacy FT and RadixArk drafters keep empty digests (existing behavior preserved).
+        for legacy_key in ("dblaze", "radixark"):
+            legacy_specs = [
+                s for s in downloader.selected_model_files(entry, include_drafter=True, dflash=legacy_key)
+                if s.role == "dflash"
+            ]
+            self.assertTrue(legacy_specs)
+            self.assertTrue(all(s.sha256 == "" for s in legacy_specs), legacy_key)
+
+        # Mocked cache reuse, wrong/same-size/empty cache replacement, and final mismatch cleanup.
+        good_bytes = b'{"dblaze_v4":"qualified"}'
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_same_size = b'X' * len(good_bytes)
+        self.assertEqual(len(bad_same_size), len(good_bytes))
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+                self.status = 200
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "config.json"
+            part = dest.with_name(dest.name + ".part")
+
+            # 1) Correct cached file is reused without any HTTP request.
+            dest.write_bytes(good_bytes)
+            with mock.patch.object(downloader.urllib.request, "urlopen", side_effect=AssertionError("unexpected fetch")):
+                out = downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+            self.assertEqual(out, dest)
+            self.assertEqual(dest.read_bytes(), good_bytes)
+
+            # 2) Same-size wrong bytes and empty cached file are both replaced by verified download.
+            for label, corrupt in (("same_size", bad_same_size), ("empty", b"")):
+                with self.subTest(cache=label):
+                    dest.write_bytes(corrupt)
+                    with mock.patch.object(downloader.urllib.request, "urlopen", return_value=_FakeResp(good_bytes)) as uo:
+                        downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+                    self.assertEqual(uo.call_count, 1)
+                    self.assertEqual(dest.read_bytes(), good_bytes)
+                    self.assertFalse(part.exists())
+
+            # 3) Final download mismatch raises ValueError, cleans up .part, and does not overwrite/accept bad bytes.
+            dest.write_bytes(bad_same_size)
+            with mock.patch.object(downloader.urllib.request, "urlopen", return_value=_FakeResp(b"corrupt-remote")):
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+            self.assertFalse(part.exists())
+            self.assertEqual(dest.read_bytes(), bad_same_size)
+
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.9-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.10-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c",
+            "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 96070232)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 96690255)
+        v210_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8")
+        ]
+        self.assertIn("muse-glimmer", v210_caps)
+        self.assertIn("deepseek41", v210_caps)
         v29_caps = catalog.ARCANE_ARCHIVE_CAPS[
             ("arcane-v2.9-universal", "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c")
         ]
@@ -4983,6 +5363,51 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
             self.assertIn("streamed experts", payload["drafter"]["disabled_reason"])
             self.assertIn("--spec 0", payload["launch_command"])
             self.assertNotIn("--draft", payload["launch_command"])
+
+    def test_1214_longctx_fp4_spec0_recipe_omits_draft_and_spec_even_with_local_dspark(self):
+        """Issue #683: v2.6 reproducible 1M FP4 CLI recipe (--spec 0) must not attach discovered DSpark."""
+        hardware.executable(self.eng / "bin" / "b70_engine").write_bytes(
+            _DSV41_ENGINE + b"\0deepseek41 --kv fp4\0"
+        )
+        (self.eng / "serve" / "universal_server.py").write_text(
+            _DSV41_STUB_SERVER + "ap.add_argument('--ple')\n# deepseek41 --kv fp4\n",
+            encoding="utf-8",
+        )
+        tree = self._make_unsloth_1214(self.root / "longctx_spec0", nested=True, with_ple=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        self.assertEqual(entry.drafter_path, str(tree["dspark"]))
+        opts = planner.LaunchOptions(
+            cards=list(self.SIX),
+            quality="balanced",
+            kv="fp4",
+            ctx=1048576,
+            spec=0,
+        )
+        plan = planner.build_launch_plan(entry, opts, free_cards=self.SIX)
+        self.assertNotIn("--draft", plan.command)
+        self.assertNotIn("--spec", plan.command)
+        self.assertEqual(plan.command[plan.command.index("--kv") + 1], "fp4")
+        self.assertEqual(plan.command[plan.command.index("--ctx") + 1], "1048576")
+        self.assertEqual(plan.command[plan.command.index("--mode") + 1], "balanced")
+
+        # Also verify the CLI `b70 plan` entrypoint parses the exact documented flags identically.
+        with mock.patch.object(main, "resolve_model", return_value=entry), \
+             mock.patch.object(planner, "detect_intel_gpus", return_value=[]), \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main.main([
+                "plan", "deepseek-v4.1-flash-1214",
+                "--cards", "0,1,2,3,4,5",
+                "--quality", "balanced",
+                "--kv", "fp4",
+                "--ctx", "1048576",
+                "--spec", "0",
+            ])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("--kv fp4", out)
+        self.assertIn("--ctx 1048576", out)
+        self.assertNotIn("--draft", out)
+        self.assertNotIn("--spec", out)
 
     def test_1214_six_cards_distinguish_resident_iq2_and_streamed_q3_or_forced_offload(self):
         tree = self._make_unsloth_1214(self.root / "six")
@@ -5520,12 +5945,47 @@ class TestVramCapPlannerWave64(unittest.TestCase):
 
 
 class TestMuseMultislotPlannerWave70B(unittest.TestCase):
-    """Issue #713: managed b70 exposes Muse Phase A --slots 2..8 only on capable Xe2 workers."""
+    """Issues #713 & #745: managed b70 exposes Muse --slots 2..8/16 only when BOTH worker and server confirm."""
 
     LEGACY_ERR = "Architecture 'muse-glimmer' requires --slots 1; use --replicas for concurrent requests."
     LEGACY_ELF = b"\x7fELF Architectures: muse-glimmer\nUsage: --lookup"
     CAPABLE_ELF = (b"\x7fELF Architectures: muse-glimmer\n"
                    b"Usage: b70_engine --model f --slots 2..8 and no --draft\x00")
+    CAPABLE_ELF_8 = CAPABLE_ELF
+    CAPABLE_ELF_16 = (b"\x7fELF Architectures: muse-glimmer\n"
+                      b"Usage: b70_engine --model f --slots 2..16 and no --draft\x00")
+    SERVER_STUB_UNVERIFIED = (
+        'ARCH = "muse-glimmer"\n'
+        'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        'ap.add_argument("--slots")\nap.add_argument("--draft")\n'
+        'ap.add_argument("--lookup")\nap.add_argument("--vision")\n'
+        'ap.add_argument("--spec")\n'
+    )
+    SERVER_STUB_GENERIC_64 = (
+        'ARCH = "muse-glimmer"\n'
+        'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        'ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64, 1..128; --slots 2..16")\n'
+        'ap.add_argument("--draft")\nap.add_argument("--lookup")\n'
+        'ap.add_argument("--vision")\nap.add_argument("--spec")\n'
+    )
+    SERVER_STUB_1 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if slots != 1 or not card_groups:\n'
+        + '        raise ValueError("Muse Glimmer needs 1, 2 or 4 cards per replica and --slots 1")\n'
+    )
+    SERVER_STUB_8 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if type(slots) is not int or (slots != 1 and (not 2 <= slots <= 8 or draft)):\n'
+        + '        raise ValueError("Muse Glimmer --slots 2..8 needs 1 card per replica and no --draft")\n'
+    )
+    SERVER_STUB_16 = (
+        SERVER_STUB_UNVERIFIED
+        + 'def validate_muse_args(card_groups, slots, dflash, mtp, mtp_adaptive, draft, spec):\n'
+        + '    if type(slots) is not int or (slots != 1 and (not 2 <= slots <= 16 or draft)):\n'
+        + '        raise ValueError("Muse Glimmer --slots 2..16 needs 1 card per replica and no --draft")\n'
+    )
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -5546,18 +6006,15 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
             os.environ.pop(key, None)
 
     def _bundle(self, engine_bytes: bytes = CAPABLE_ELF, manifest: dict | None = None,
-                manifest_name: str = "manifest.json") -> Path:
-        root = self.tmp / "bundle"
+                manifest_name: str = "manifest.json", *, server_text: str | None = None,
+                bundle_dir: Path | None = None) -> Path:
+        root = bundle_dir or (self.tmp / "bundle")
         (root / "bin").mkdir(parents=True, exist_ok=True)
         (root / "serve").mkdir(parents=True, exist_ok=True)
         engine = downloader.universal_engine_binary(root)
         engine.write_bytes(engine_bytes)
         (root / "serve" / "universal_server.py").write_text(
-            'ARCH = "muse-glimmer"\n'
-            'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
-            'ap.add_argument("--slots")\nap.add_argument("--draft")\n'
-            'ap.add_argument("--lookup")\nap.add_argument("--vision")\n'
-            'ap.add_argument("--spec")\n',
+            self.SERVER_STUB_UNVERIFIED if server_text is None else server_text,
             encoding="utf-8",
         )
         for mname in ("manifest.json", "runtime-manifest.json"):
@@ -5684,6 +6141,370 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
                 self.assertEqual(p.concurrency, 1)
                 self.assertNotIn("--slots", p.command)
                 self.assertEqual(len(p.cards), 1)
+
+    def test_mixed_worker_server_pairs_8_and_16(self):
+        pairs = (
+            ("8+8", self.CAPABLE_ELF_8, self.SERVER_STUB_8, 8, "worker.*1\\.\\.8"),
+            ("8+16", self.CAPABLE_ELF_8, self.SERVER_STUB_16, 8, "worker.*1\\.\\.8"),
+            ("16+8", self.CAPABLE_ELF_16, self.SERVER_STUB_8, 8, "server.*1\\.\\.8.*worker supports 1\\.\\.16"),
+            ("16+16", self.CAPABLE_ELF_16, self.SERVER_STUB_16, 16, "1\\.\\.16"),
+        )
+        for label, worker_elf, server_src, ceiling, err_pat in pairs:
+            root = self._bundle(worker_elf, server_text=server_src, bundle_dir=self.tmp / f"pair-{label}")
+            for slots in (8, 9, 16, 17):
+                for runner_name, runner in (("adapter", self._plan), ("managed", self._build_plan)):
+                    with self.subTest(pair=label, slots=slots, runner=runner_name):
+                        if slots <= ceiling:
+                            plan = runner(root, free_cards=[1, 2], slots=slots)
+                            self.assertEqual(self._arg(plan.command, "--slots"), str(slots))
+                            self.assertEqual(plan.concurrency, slots)
+                            self.assertEqual(plan.cards, [1])
+                        else:
+                            with self.assertRaisesRegex(ValueError, err_pat) as ctx:
+                                runner(root, free_cards=[1, 2], slots=slots)
+                            self.assertIn("matching", str(ctx.exception).lower())
+
+        # Pre-Wave-2AN single-slot server must reject even --slots 2 on a 16-slot worker.
+        s1_root = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_1, bundle_dir=self.tmp / "pair-16+1")
+        for runner in (self._plan, self._build_plan):
+            with self.assertRaisesRegex(ValueError, "only supports Muse Glimmer --slots 1"):
+                runner(s1_root, slots=2)
+
+    def test_explicit_engine_bin_override_and_source_fallback(self):
+        # 1. Explicit B70_UNIVERSAL_ENGINE_BIN inside a bundle with a mismatched 8-slot server.
+        mixed = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_8, bundle_dir=self.tmp / "override-16+8")
+        bin_path = downloader.universal_engine_binary(mixed)
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(bin_path)}):
+            p8 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+            self.assertEqual(self._arg(p8.command, "--slots"), "8")
+            for bad_slots in (9, 16):
+                with self.assertRaisesRegex(ValueError, "server.*1\\.\\.8"):
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=bad_slots), free_cards=[0])
+
+        # 2. Explicit B70_UNIVERSAL_ENGINE_BIN pointing to a standalone binary (no sibling serve/universal_server.py):
+        # find_installed_universal_engine() falls back to the repo source arcane/serve/universal_server.py (16-slot).
+        for label, elf, allow_16 in (("standalone-16", self.CAPABLE_ELF_16, True),
+                                     ("standalone-8", self.CAPABLE_ELF_8, False)):
+            alone = self.tmp / label / "bin"
+            alone.mkdir(parents=True, exist_ok=True)
+            exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+            standalone_bin = alone / exe_name
+            standalone_bin.write_bytes(elf)
+            with self.subTest(label=label), mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(standalone_bin)}):
+                p8 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+                self.assertEqual(self._arg(p8.command, "--slots"), "8")
+                self.assertEqual(Path(p8.command[1]).name, "universal_server.py")
+                if allow_16:
+                    p16 = planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=16), free_cards=[0])
+                    self.assertEqual(self._arg(p16.command, "--slots"), "16")
+                    with self.assertRaisesRegex(ValueError, "1\\.\\.16"):
+                        planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=17), free_cards=[0])
+                else:
+                    with self.assertRaisesRegex(ValueError, "worker.*1\\.\\.8"):
+                        planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=9), free_cards=[0])
+
+        # 3. Source fallback still honors the standalone binary's own sibling manifest (Xe-LPG and conflicts).
+        lpg_alone = self.tmp / "standalone-lpg"
+        (lpg_alone / "bin").mkdir(parents=True, exist_ok=True)
+        exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+        lpg_bin = lpg_alone / "bin" / exe_name
+        lpg_bin.write_bytes(self.CAPABLE_ELF_16)
+        (lpg_alone / "manifest.json").write_text(json.dumps({"xe_lpg": True}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin)}):
+            with self.assertRaises(ValueError) as ctx:
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2), free_cards=[0])
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        (lpg_alone / "manifest.json").write_text(json.dumps({"capabilities": {"muse_max_slots": 8}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin)}):
+            with self.assertRaisesRegex(ValueError, "Contradictory"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0])
+
+    def test_manifest_caps_2_8_16_and_conflicting_declarations(self):
+        # Explicit manifest caps 2, 8, 16 (and policy clamp above 16) on a verified 16-slot server.
+        for cap, expected_ceiling in ((2, 2), (8, 8), (16, 16), (24, 16)):
+            root = self._bundle(
+                self.LEGACY_ELF,
+                manifest={"capabilities": {"muse_max_slots": cap}},
+                server_text=self.SERVER_STUB_16,
+                bundle_dir=self.tmp / f"cap-{cap}",
+            )
+            with self.subTest(cap=cap):
+                ok = self._build_plan(root, slots=expected_ceiling)
+                self.assertEqual(self._arg(ok.command, "--slots"), str(expected_ceiling))
+                with self.assertRaisesRegex(ValueError, f"1\\.\\.{expected_ceiling}"):
+                    self._build_plan(root, slots=expected_ceiling + 1)
+
+        # Contradictory worker marker vs manifest declarations must fail closed (even for slots=2 or 8).
+        contradictions = (
+            ("marker8_manifest16", self.CAPABLE_ELF_8, {"capabilities": {"muse_max_slots": 16}}),
+            ("marker16_manifest8", self.CAPABLE_ELF_16, {"capabilities": {"muse_max_slots": 8}}),
+            ("marker16_manifest2", self.CAPABLE_ELF_16, {"capabilities": {"muse_max_slots": 2}}),
+            ("marker16_disabled", self.CAPABLE_ELF_16, {"capabilities": {"muse_multislot": False}}),
+            ("manifest_key_clash", self.LEGACY_ELF,
+             {"muse_max_slots": 8, "capabilities": {"muse_glimmer_max_slots": 16}}),
+            ("dual_marker_binary", self.CAPABLE_ELF_8 + b"\n" + self.CAPABLE_ELF_16, None),
+        )
+        for label, elf, manifest in contradictions:
+            root = self._bundle(elf, manifest=manifest, server_text=self.SERVER_STUB_16,
+                                bundle_dir=self.tmp / f"conflict-{label}")
+            for req_slots in (2, 8, 9):
+                with self.subTest(label=label, slots=req_slots):
+                    with self.assertRaisesRegex(ValueError, "Contradictory"):
+                        self._build_plan(root, slots=req_slots)
+
+        # Two manifest files disagreeing (manifest.json vs runtime-manifest.json).
+        two_m = self._bundle(self.LEGACY_ELF, manifest={"muse_max_slots": 8}, server_text=self.SERVER_STUB_16,
+                             bundle_dir=self.tmp / "conflict-two-manifests")
+        (two_m / "runtime-manifest.json").write_text(json.dumps({"muse_max_slots": 16}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            self._build_plan(two_m, slots=8)
+
+        # Consistent marker + manifest pairs succeed up to their confirmed limit.
+        for elf, cap in ((self.CAPABLE_ELF_8, 8), (self.CAPABLE_ELF_16, 16)):
+            ok_root = self._bundle(elf, manifest={"capabilities": {"muse_max_slots": cap}},
+                                   server_text=self.SERVER_STUB_16, bundle_dir=self.tmp / f"agree-{cap}")
+            self.assertEqual(self._arg(self._build_plan(ok_root, slots=cap).command, "--slots"), str(cap))
+
+    def test_unverified_server_script_fails_closed_above_8(self):
+        # Generic --slots text (even mentioning 1..64 or 2..16 in help) must NOT prove Muse >8 slots.
+        for label, srv_src, manifest in (
+            ("minimal_stub", self.SERVER_STUB_UNVERIFIED, None),
+            ("generic_64_help", self.SERVER_STUB_GENERIC_64, None),
+            ("generic_64_with_worker_manifest", self.SERVER_STUB_GENERIC_64, {"capabilities": {"muse_max_slots": 16}}),
+        ):
+            root = self._bundle(self.CAPABLE_ELF_16, manifest=manifest, server_text=srv_src,
+                                bundle_dir=self.tmp / f"unverified-{label}")
+            with self.subTest(label=label):
+                p8 = self._build_plan(root, slots=8)
+                self.assertEqual(self._arg(p8.command, "--slots"), "8")
+                for bad_slots in (9, 16):
+                    with self.assertRaisesRegex(ValueError, "unverified.*above --slots 8") as ctx:
+                        self._build_plan(root, slots=bad_slots)
+                    self.assertIn("matching", str(ctx.exception).lower())
+
+        # A server script that does not accept --slots at all rejects even --slots 2.
+        no_slots_srv = 'ARCH = "muse-glimmer"\nap.add_argument("--mode")\nap.add_argument("--kv")\n'
+        no_slots_root = self._bundle(self.CAPABLE_ELF_16, server_text=no_slots_srv, bundle_dir=self.tmp / "no-slots")
+        with self.assertRaisesRegex(ValueError, "only supports Muse Glimmer --slots 1"):
+            self._build_plan(no_slots_root, slots=2)
+
+        # Explicit server manifest capability confirms 9..16 on a wrapped server, but fails closed if it conflicts
+        # with an observed validate_muse_args contract.
+        wrapped = self._bundle(
+            self.CAPABLE_ELF_16,
+            manifest={"capabilities": {"muse_max_slots": 16, "muse_server_max_slots": 16}},
+            server_text=self.SERVER_STUB_UNVERIFIED,
+            bundle_dir=self.tmp / "wrapped-16",
+        )
+        self.assertEqual(self._arg(self._build_plan(wrapped, slots=16).command, "--slots"), "16")
+
+        clashing = self._bundle(
+            self.CAPABLE_ELF_16,
+            manifest={"capabilities": {"muse_max_slots": 16, "muse_server_max_slots": 16}},
+            server_text=self.SERVER_STUB_8,
+            bundle_dir=self.tmp / "wrapped-clash",
+        )
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            self._build_plan(clashing, slots=9)
+
+    def test_no_download_on_probe_and_direct_serve_and_16slot_exclusions(self):
+        # Missing bundle must fail closed WITHOUT triggering release downloads.
+        with (mock.patch.object(planner, "find_installed_universal_engine", return_value=None),
+              mock.patch.object(downloader, "install_universal_release",
+                                side_effect=AssertionError("must not download")) as dl_mock):
+            for slots in (2, 9, 16):
+                with self.assertRaises(ValueError) as ctx:
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=slots), free_cards=[0])
+                self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+            dl_mock.assert_not_called()
+
+        # Direct serve path (real repo universal_server.py): validate_muse_args and planner server probe agree on 16.
+        repo_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
+        srv_cap = planner._muse_server_capability(repo_server, repo_server.parent.parent)
+        self.assertEqual(srv_cap.observed_script_cap, 16)
+        self.assertEqual(srv_cap.effective_cap, 16)
+        self.assertFalse(srv_cap.unverified_above_8)
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_test_universal_server_muse", repo_server)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(mod)
+        for slots in (1, 2, 8, 9, 16):
+            mod.validate_muse_args(["0"], slots, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0"], 17, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0,1"], 16, "", -1, False, "", None)
+        with self.assertRaisesRegex(ValueError, "2\\.\\.16"):
+            mod.validate_muse_args(["0"], 9, "", -1, False, str(self.draft_gguf), None)
+
+        # Managed 16-slot path preserves explicit per-replica, draft/lookup/vision/sampling, and quality checks.
+        root16 = self._bundle(self.CAPABLE_ELF_16, server_text=self.SERVER_STUB_16, bundle_dir=self.tmp / "full-16")
+        rep_plan = self._build_plan(root16, free_cards=[0, 1], slots=16, replicas=2)
+        self.assertEqual(self._arg(rep_plan.command, "--slots"), "16")
+        self.assertEqual(self._arg(rep_plan.command, "--replicas"), "2")
+        self.assertEqual(rep_plan.cards, [0, 1])
+        for kwargs, pat in (
+            ({"slots": 16, "gpus": 2}, "1 card"),
+            ({"slots": 16, "draft": str(self.draft_gguf)}, "--draft"),
+            ({"slots": 16, "lookup": 2}, "--lookup"),
+            ({"slots": 16, "use_vision": True}, "--vision"),
+            ({"slots": 16, "quality": "lossless", "kv": "q8_0"}, "kv q8_0"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, pat):
+                self._build_plan(root16, **kwargs)
+
+
+class TestSafetensorsDirInspectIssue640(unittest.TestCase):
+    """Issue #640: b70 inspect supports local safetensors/XeBit4 directories without routing through read_gguf_meta."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.tmp = Path(td.name)
+
+    @staticmethod
+    def _write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes]], metadata: dict[str, str] | None = None) -> None:
+        header: dict[str, Any] = {}
+        if metadata:
+            header["__metadata__"] = metadata
+        payload = bytearray()
+        for name, (dtype, shape, raw) in tensors.items():
+            start = len(payload)
+            payload.extend(raw)
+            header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, len(payload)]}
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        path.write_bytes(len(hdr_bytes).to_bytes(8, "little") + hdr_bytes + bytes(payload))
+
+    def _make_qwen4_xebit4_dir(self, name: str = "Qwen4-35B-A3B-XeBit4") -> Path:
+        d = self.tmp / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.json").write_text(json.dumps({
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "num_hidden_layers": 40,
+                "hidden_size": 2048,
+                "max_position_embeddings": 262144,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "vocab_size": 248320,
+                "bos_token_id": 151643,
+                "eos_token_id": 151645,
+            },
+            "quantization_config": {"quant_method": "xebit4", "bits": 4},
+        }), encoding="utf-8")
+        (d / "tokenizer.json").write_text("{}", encoding="utf-8")
+        self._write_safetensors(
+            d / "model-00001-of-00002.safetensors",
+            {"model.embed_tokens.weight": ("BF16", [2, 2], b"\x00" * 8)},
+            metadata={"format": "pt"},
+        )
+        self._write_safetensors(
+            d / "model-00002-of-00002.safetensors",
+            {"model.layers.0.mlp.gate.weight": ("U8", [4], b"\x01\x02\x03\x04")},
+        )
+        (d / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.mlp.gate.weight": "model-00002-of-00002.safetensors",
+            }
+        }), encoding="utf-8")
+        return d
+
+    def test_inspect_valid_safetensors_dir_human_and_json_never_calls_gguf(self):
+        model_dir = self._make_qwen4_xebit4_dir()
+        with mock.patch.object(main, "read_gguf_meta", side_effect=AssertionError("must not parse dir as GGUF")):
+            with contextlib.redirect_stdout(io.StringIO()) as buf_json:
+                rc = main.main(["inspect", str(model_dir), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_json.getvalue())
+            self.assertEqual(payload["format"], "safetensors")
+            self.assertEqual(payload["model"]["architecture"], "qwen4exp")
+            self.assertEqual(payload["model"]["local_path"], str(model_dir.resolve()))
+            st = payload["safetensors"]
+            self.assertEqual(st["shard_count"], 2)
+            self.assertEqual(st["tensor_count"], 2)
+            self.assertEqual(st["dtypes"], {"BF16": 1, "U8": 1})
+            self.assertEqual(st["quantization"], "xebit4 (4-bit)")
+            self.assertEqual(st["block_count"], 40)
+            self.assertEqual(st["embedding_length"], 2048)
+            self.assertEqual(st["context_length"], 262144)
+            self.assertEqual(st["expert_count"], 256)
+            self.assertEqual(st["expert_used_count"], 8)
+            self.assertEqual(st["vocab_size"], 248320)
+            self.assertIn("tokenizer.json", st["tokenizer_files"])
+
+            with contextlib.redirect_stdout(io.StringIO()) as buf_txt:
+                rc2 = main.main(["inspect", str(model_dir)])
+            self.assertEqual(rc2, 0)
+            txt = buf_txt.getvalue()
+            self.assertIn("Format       : safetensors (2 shard(s), 2 tensor(s))", txt)
+            self.assertIn("Architecture : qwen4exp  quant=xebit4 (4-bit)", txt)
+            self.assertIn("Layers / Dim : L=40  E=2048", txt)
+            self.assertIn("MoE Experts  : 256x8", txt)
+
+            # Offline --tokenize fails honestly without calling read_gguf_meta.
+            with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                rc_tok = main.main(["inspect", str(model_dir), "--tokenize", "hello"])
+            self.assertNotEqual(rc_tok, 0)
+            self.assertIn("GGUF file", err_buf.getvalue())
+
+    def test_inspect_rejects_missing_or_malformed_safetensors_dirs_cleanly(self):
+        # 1. Empty directory (missing config.json and *.safetensors).
+        empty = self.tmp / "empty_dir"
+        empty.mkdir()
+        with mock.patch.object(main, "read_gguf_meta", side_effect=AssertionError("must not parse dir as GGUF")):
+            with contextlib.redirect_stderr(io.StringIO()) as err1:
+                rc1 = main.main(["inspect", str(empty)])
+            self.assertNotEqual(rc1, 0)
+            self.assertIn("config.json", err1.getvalue())
+
+            # 2. Missing shard referenced by model.safetensors.index.json.
+            broken_idx = self._make_qwen4_xebit4_dir("broken_idx")
+            (broken_idx / "model-00002-of-00002.safetensors").unlink()
+            with contextlib.redirect_stderr(io.StringIO()) as err2:
+                rc2 = main.main(["inspect", str(broken_idx)])
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("missing", err2.getvalue().lower())
+
+            # 3. Corrupted safetensors header length.
+            corrupt = self._make_qwen4_xebit4_dir("corrupt_hdr")
+            (corrupt / "model-00001-of-00002.safetensors").write_bytes((999999).to_bytes(8, "little") + b"{}")
+            with contextlib.redirect_stderr(io.StringIO()) as err3:
+                rc3 = main.main(["inspect", str(corrupt)])
+            self.assertNotEqual(rc3, 0)
+            self.assertIn("invalid header length", err3.getvalue().lower())
+
+            # 4. Malformed config.json.
+            bad_cfg = self._make_qwen4_xebit4_dir("bad_cfg")
+            (bad_cfg / "config.json").write_text("{not valid json", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err4:
+                rc4 = main.main(["inspect", str(bad_cfg)])
+            self.assertNotEqual(rc4, 0)
+            self.assertIn("config.json", err4.getvalue())
+
+            # 5. Unsupported safetensors architecture rejected cleanly without touching GGUF parser.
+            other_arch = self._make_qwen4_xebit4_dir("unsupported_arch")
+            (other_arch / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err5:
+                rc5 = main.main(["inspect", str(other_arch)])
+            self.assertNotEqual(rc5, 0)
+            self.assertIn("llama", err5.getvalue())
+
+    def test_inspect_existing_gguf_file_path_intact(self):
+        gguf_path = _make_synthetic_gguf(self.tmp / "tiny-qwen3.gguf", "qwen3", "Tiny Qwen3", ctx_len=8192)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = main.main(["inspect", str(gguf_path), "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("gguf", payload)
+        self.assertEqual(payload["gguf"]["architecture"], "qwen3")
+        self.assertEqual(payload["gguf"]["context_length"], 8192)
 
 
 if __name__ == "__main__":

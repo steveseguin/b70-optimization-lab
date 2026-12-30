@@ -1619,6 +1619,223 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual({p + n + f for p, n, f in rows[:-1]}, {4999})
         self.assertEqual(rows[-1][2], 0)
 
+    def test_wide_cone_cancel_slot_reuse_isolation(self):
+        """#677: canceled causal-cone prefill isolates recycled slot without resetting healthy sibling slots."""
+
+        class ConeNativeWorker:
+            """Deterministic fake worker mirroring DeepSeek41Graph per-slot cone_dirty/LCP/WR/WC/WN state."""
+
+            def __init__(self, *, slots=2, ctx=4096, wide_cache=True, legacy_throw_on_dirty_wr_miss=False,
+                         cached_prefixes=None, lcp_target=0):
+                self.slots = slots
+                self.ctx = ctx
+                self.arch = "deepseek41"
+                self.card_spec = "0"
+                self.mtp = 0
+                self.dflash = ""
+                self.dflash_spec = 0
+                self.wide_mtp = False
+                self.ready = True
+                self.broken = False
+                self._sampling_active = False
+                self._json_active = False
+                self.capabilities = {
+                    "wide_mask": "1",
+                    "slot_chunk": "1",
+                    "wide_cone": "1",
+                    "wide_cache": "1" if wide_cache else "0",
+                }
+                self.legacy_throw_on_dirty_wr_miss = legacy_throw_on_dirty_wr_miss
+                self.cached_prefixes = dict(cached_prefixes or {})
+                self.lcp_target = lcp_target
+                self.slot_pos = [0] * slots
+                self.slot_dirty = [False] * slots
+                self.slot_cone_end = [0] * slots
+                self.slot_hist = [[] for _ in range(slots)]
+                self.resets = 0
+                self.commands = []
+                self.on_wc = None
+
+            def reset(self):
+                self.resets += 1
+                self.commands.append(("R",))
+                for s in range(self.slots):
+                    self._reset_slot(s)
+
+            def _reset_slot(self, slot):
+                self.slot_pos[slot] = 0
+                self.slot_dirty[slot] = False
+                self.slot_cone_end[slot] = 0
+                self.slot_hist[slot] = []
+
+            def _next_token(self, slot):
+                # Deterministic function of the slot's full committed history (detects any stale leakage).
+                h = self.slot_hist[slot]
+                return (h[-1] + 1 + (len(h) * 3)) % 100000
+
+            def wide_restore_prefix(self, slot, tokens, lcp_hint=0):
+                self.commands.append(("WR", slot, len(tokens), lcp_hint))
+                best = None
+                for key in self.cached_prefixes:
+                    if len(key) < len(tokens) and tuple(tokens[:len(key)]) == key:
+                        if best is None or len(key) > len(best):
+                            best = key
+                if best is not None:
+                    self._reset_slot(slot)
+                    self.slot_hist[slot] = list(best)
+                    self.slot_pos[slot] = len(best)
+                    return len(best), 0
+                if self.slot_dirty[slot]:
+                    if self.legacy_throw_on_dirty_wr_miss:
+                        raise RuntimeError(f"DeepSeek41: slot {slot} has incomplete cone rings on WR miss")
+                    self._reset_slot(slot)
+                target = self.lcp_target if self.lcp_target < len(tokens) else 0
+                return 0, target
+
+            def wide_chunk_step(self, slot, pos0, tokens, need, future_tokens=0):
+                self.commands.append(("WC", slot, pos0, len(tokens), bool(need), future_tokens))
+                if pos0 != 0 and pos0 != self.slot_pos[slot]:
+                    raise RuntimeError(f"non-contiguous WC on slot {slot}: pos0={pos0} != {self.slot_pos[slot]}")
+                if pos0 != 0 and self.slot_dirty[slot] and future_tokens == 0 and pos0 + len(tokens) < self.slot_cone_end[slot]:
+                    raise RuntimeError(f"unsafe dirty cone continuation on slot {slot}")
+                if pos0 == 0:
+                    self._reset_slot(slot)
+                self.slot_hist[slot].extend(tokens)
+                self.slot_pos[slot] += len(tokens)
+                if future_tokens > 0:
+                    self.slot_dirty[slot] = True
+                    self.slot_cone_end[slot] = max(self.slot_cone_end[slot], pos0 + len(tokens) + future_tokens)
+                else:
+                    self.slot_dirty[slot] = False
+                    self.slot_cone_end[slot] = 0
+                if self.on_wc is not None:
+                    self.on_wc(slot, pos0, tokens, future_tokens)
+                return self._next_token(slot) if need else -1
+
+            def wide_step_masked(self, entries):
+                self.commands.append(("WN", list(entries)))
+                out = []
+                for slot, pos, tok, need in entries:
+                    if pos != 0 and self.slot_dirty[slot]:
+                        raise RuntimeError(f"DeepSeek41: slot {slot} needs its final WC (future_tokens 0) before a decode")
+                    if pos == 0:
+                        self._reset_slot(slot)
+                    elif pos != self.slot_pos[slot]:
+                        raise RuntimeError(f"non-contiguous WN on slot {slot}: {pos} != {self.slot_pos[slot]}")
+                    self.slot_hist[slot].append(tok)
+                    self.slot_pos[slot] += 1
+                    out.append(self._next_token(slot) if need else -1)
+                return out
+
+            def close(self):
+                pass
+
+        def drain_req(req):
+            toks, prefills = [], []
+            while True:
+                kind, payload = req.out_queue.get(timeout=5)
+                if kind == "prefill":
+                    prefills.append(payload)
+                elif kind == "tok":
+                    toks.append(payload)
+                elif kind == "done":
+                    return toks, payload[0], prefills
+                else:
+                    raise payload
+
+        def clean_expected(prompt, max_tokens=2, *, wide_cache=True, cached_prefixes=None):
+            w = ConeNativeWorker(slots=2, wide_cache=wide_cache, cached_prefixes=cached_prefixes)
+            s = self.scheduler(w, {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_BURST_COALESCE_MS": "0"})
+            toks, reason, _ = drain_req(s.submit(prompt, max_tokens, []))
+            return toks, reason
+
+        sibling_prompt = [50]
+        expected_sib_toks, expected_sib_reason = clean_expected(sibling_prompt, max_tokens=6)
+
+        cancel_prompt = list(range(1000, 1900))
+        fresh_cold = list(range(5000, 5600))
+        cached_pfx = tuple(range(7000, 7512))
+        fresh_hit = list(cached_pfx) + list(range(8000, 8150))
+        fresh_one_tok = [4242]
+        followup_prompt = list(range(9000, 9300))
+
+        scenarios = [
+            ("wr_miss_modern", True, False, None, fresh_cold, 0, 0),
+            ("wr_hit_modern", True, False, {cached_pfx: True}, fresh_hit, 512, 0),
+            ("one_token_fresh", True, False, None, fresh_one_tok, 0, 0),
+            ("cache_disabled", False, False, None, fresh_cold, 0, 0),
+            ("legacy_pre_b9cb55b_wr_miss", True, True, None, fresh_cold, 0, 512),
+        ]
+
+        for label, wide_cache, legacy_throw, cached, reuse_prompt, expected_restored, lcp_target in scenarios:
+            with self.subTest(scenario=label):
+                exp_reuse_toks, exp_reuse_reason = clean_expected(
+                    reuse_prompt, max_tokens=2, wide_cache=wide_cache, cached_prefixes=cached
+                )
+                exp_follow_toks, exp_follow_reason = clean_expected(
+                    followup_prompt, max_tokens=2, wide_cache=wide_cache, cached_prefixes=cached
+                )
+                worker = ConeNativeWorker(
+                    slots=2, wide_cache=wide_cache,
+                    legacy_throw_on_dirty_wr_miss=legacy_throw,
+                    cached_prefixes=cached, lcp_target=lcp_target,
+                )
+                sched = self.scheduler(
+                    worker,
+                    {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_BURST_COALESCE_MS": "0",
+                     "B70_WIDE_SLOT_PACKING": "1"},
+                )
+                cancel_ev = threading.Event()
+                dirty_seen = threading.Event()
+                reuse_gate = threading.Event()
+
+                def on_wc(slot, pos0, _tokens, future_tokens):
+                    if slot == 0 and pos0 == 0 and future_tokens > 0 and not cancel_ev.is_set():
+                        # Cancel request A immediately after its first cone chunk marks slot 0 dirty.
+                        cancel_ev.set()
+                        dirty_seen.set()
+                        reuse_gate.wait(timeout=5)
+
+                worker.on_wc = on_wc
+                with sched._cond:
+                    req_a = sched.submit(cancel_prompt, 2, [], cancel_event=cancel_ev)
+                    req_sib = sched.submit(sibling_prompt, 6, [])
+                self.assertTrue(dirty_seen.wait(timeout=5), f"{label}: request A never reached dirty cone chunk")
+                self.assertTrue(worker.slot_dirty[0])
+                # Queue fresh replacement request into recycled slot 0 while healthy sibling decodes on slot 1.
+                req_c = sched.submit(reuse_prompt, 2, [])
+                reuse_gate.set()
+
+                with self.assertRaises(concurrent.futures.CancelledError):
+                    drain_req(req_a)
+                sib_toks, sib_reason, _ = drain_req(req_sib)
+                c_toks, c_reason, c_prefills = drain_req(req_c)
+
+                self.assertEqual((sib_toks, sib_reason), (expected_sib_toks, expected_sib_reason))
+                self.assertEqual((c_toks, c_reason), (exp_reuse_toks, exp_reuse_reason))
+                if wide_cache and len(reuse_prompt) >= 2:
+                    self.assertEqual(c_prefills, [expected_restored])
+                self.assertEqual(sched.recovery_resets, 0)
+                self.assertEqual(worker.resets, 0)
+                self.assertFalse(worker.slot_dirty[0])
+                self.assertFalse(worker.slot_dirty[1])
+
+                # Follow-up slot reuse on slot 0 remains completely clean.
+                req_follow = sched.submit(followup_prompt, 2, [])
+                f_toks, f_reason, _ = drain_req(req_follow)
+                self.assertEqual((f_toks, f_reason), (exp_follow_toks, exp_follow_reason))
+                self.assertEqual(sched.recovery_resets, 0)
+                self.assertEqual(worker.resets, 0)
+
+        # Fail-closed guard check: unsafe dirty continuation (decode at pos > 0) is still refused.
+        guard_worker = ConeNativeWorker(slots=2, wide_cache=True)
+        guard_worker.wide_chunk_step(0, 0, list(range(256)), False, future_tokens=600)
+        self.assertTrue(guard_worker.slot_dirty[0])
+        with self.assertRaisesRegex(RuntimeError, "final WC"):
+            guard_worker.wide_step_masked([(0, 256, 999, 1)])
+        with self.assertRaisesRegex(RuntimeError, "unsafe dirty cone continuation"):
+            guard_worker.wide_chunk_step(0, 256, list(range(256)), False, future_tokens=0)
+
     def test_failed_chunk_fails_all_active_slots_and_resets(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
         worker.on_wide = lambda cmd: b"@@ERR failed WC: synthetic\n" if cmd == "WC" else None
@@ -4329,6 +4546,190 @@ class DeepSeekDsmlDialectTest(unittest.TestCase):
         content, calls, warning = _dsml_run([cut], "stop")
         self.assertEqual((calls, "".join(content)), ([], cut))
         self.assertIn("could not be decoded", warning)
+
+    def test_literal_dsml_tags_inside_string_and_typed_arguments_round_trip(self):
+        """#679: preserve literal DSML delimiter/closing tag text across non-streaming and arbitrary streaming splits."""
+        noop_tool = {
+            "type": "function",
+            "function": {
+                "name": "record_note",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "doc": {"type": "string"},
+                        "meta": {"type": "object"},
+                        "count": {"type": "integer"},
+                    },
+                },
+            },
+        }
+
+        def _param(k, v, string="true"):
+            attr = f' string="{string}"' if string is not None else ""
+            return f'<｜DSML｜ parameter name="{k}"{attr}>{v}</｜DSML｜ parameter>'
+
+        nested_example = (
+            "Example:\n<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="inner_noop">\n'
+            '<｜DSML｜ parameter name="x" string="true">hello — 日本語\nline2</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>\nEnd."
+        )
+        literal_cases = [
+            ("closing parameter tag", "Use </｜DSML｜ parameter> to close a parameter.\nNext line — café."),
+            ("closing invoke tag", "Close invoke with </｜DSML｜ invoke> here."),
+            ("closing calls tag", "Close frame with </｜DSML｜ calls> at end."),
+            ("opening calls tag only", "Start a frame with <｜DSML｜ calls> prefix."),
+            ("inline param pair", 'Literal <｜DSML｜ parameter name="a" string="true">v</｜DSML｜ parameter> text.'),
+            ("param pair at tail", 'Tail quote:\n<｜DSML｜ parameter name="a" string="true">1</｜DSML｜ parameter>'),
+            ("full nested DSML block", nested_example),
+            ("multiple closing tags", "Tags: </｜DSML｜ parameter> then </｜DSML｜ invoke> then </｜DSML｜ calls> still inside!"),
+        ]
+        for label, doc_val in literal_cases:
+            body = (
+                "Prose before.\n"
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("title", "Guide — " + label) + "\n"
+                + _param("doc", doc_val, "true") + "\n"
+                + _param("meta", '{"tag": "</｜DSML｜ parameter>", "ok": true}', "false") + "\n"
+                + _param("count", "42", "false") + "\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"
+                "Prose after."
+            )
+            for chunk_size in (len(body), 1, 2, 3, 7, 19):
+                chunks = [body[i:i + chunk_size] for i in range(0, len(body), chunk_size)]
+                with self.subTest(case=label, chunk_size=chunk_size):
+                    content, calls, warning = _dsml_run(chunks, tools=(noop_tool,))
+                    self.assertEqual("".join(content), "Prose before.\n\nProse after.")
+                    self.assertIsNone(warning)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["function"]["name"], "record_note")
+                    self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {
+                        "title": "Guide — " + label,
+                        "doc": doc_val,
+                        "meta": {"tag": "</｜DSML｜ parameter>", "ok": True},
+                        "count": 42,
+                    })
+
+        # Parallel invokes (parallel_tool_calls True vs False) when both contain literal DSML closers.
+        par_body = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "first </｜DSML｜ parameter> ok") + "\n"
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "second </｜DSML｜ calls> ok") + "\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([par_body[i:i + 5] for i in range(0, len(par_body), 5)], tools=(noop_tool,))
+        self.assertEqual(("".join(content), warning), ("", None))
+        self.assertEqual([json.loads(c["function"]["arguments"])["doc"] for c in calls],
+                         ["first </｜DSML｜ parameter> ok", "second </｜DSML｜ calls> ok"])
+        p_single = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, [noop_tool], parallel_tool_calls=False)
+        evs = []
+        for i in range(0, len(par_body), 5):
+            evs.extend(p_single.feed(par_body[i:i + 5]))
+        evs.extend(p_single.finish("stop"))
+        single_calls = [c for e in evs for c in e.get("tool_calls", [])]
+        self.assertEqual(len(single_calls), 1)
+        self.assertEqual(json.loads(single_calls[0]["function"]["arguments"])["doc"], "first </｜DSML｜ parameter> ok")
+
+        # Duplicate parameter and stray text between parameters/invokes are rejected cleanly as text (no partial call);
+        # malformed frame followed by valid frame returns frame 1 as text and decodes frame 2 cleanly.
+        dup = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="record_note">\n'
+            + _param("doc", "a </｜DSML｜ parameter> b") + "\n"
+            + _param("doc", "dup") + "\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([dup], tools=(noop_tool,))
+        self.assertEqual((calls, "".join(content)), ([], dup))
+        self.assertIn("could not be decoded", warning)
+
+        for malformed_label, bad_frame in (
+            ("stray between params", (
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("title", "one") + "\nstray\n"
+                + _param("doc", "two") + "\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            )),
+            ("stray between invokes", (
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("doc", "one") + "\n</｜DSML｜ invoke>\nstray\n"
+                '<｜DSML｜ invoke name="record_note">\n'
+                + _param("doc", "two") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            )),
+        ):
+            with self.subTest(malformed=malformed_label):
+                content, calls, warning = _dsml_run([bad_frame], tools=(noop_tool,))
+                self.assertEqual((calls, "".join(content)), ([], bad_frame))
+                self.assertIn("could not be decoded", warning)
+
+        bad_then_good = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n<｜DSML｜ parameter name="doc" string="true">broken\n</｜DSML｜ calls>\n'
+            'between\n'
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n' + _param("doc", "clean </｜DSML｜ calls> ok") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        content, calls, warning = _dsml_run([bad_then_good[i:i + 11] for i in range(0, len(bad_then_good), 11)], tools=(noop_tool,))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"doc": "clean </｜DSML｜ calls> ok"})
+        self.assertIn("broken", "".join(content))
+        self.assertIn("between", "".join(content))
+        self.assertIn("could not be decoded", warning)
+
+        # Length-truncated frame containing literal </｜DSML｜ calls> returns full raw text with no partial tool call.
+        trunc = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">Quote </｜DSML｜ calls> end</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>"
+        )
+        content_len, calls_len, _ = _dsml_run(list(trunc), finish_reason="length", tools=(noop_tool,))
+        self.assertEqual((calls_len, "".join(content_len)), ([], trunc))
+        content_stop, calls_stop, _ = _dsml_run(list(trunc), finish_reason="stop", tools=(noop_tool,))
+        self.assertEqual(("".join(content_stop), len(calls_stop)), ("", 1))
+        self.assertEqual(json.loads(calls_stop[0]["function"]["arguments"]), {"doc": "Quote </｜DSML｜ calls> end"})
+
+        # Bounded O(n) performance check on large benign prose and many repeated literal closers (no backtracking blowup).
+        import time as _time
+        large_prose = ("This is ordinary benign explanatory prose without DSML tags.\n" * 4000)
+        t0 = _time.monotonic()
+        content_big, calls_big, _ = _dsml_run([large_prose[i:i + 1024] for i in range(0, len(large_prose), 1024)], tools=(noop_tool,))
+        self.assertEqual((calls_big, len("".join(content_big))), ([], len(large_prose)))
+        self.assertLess(_time.monotonic() - t0, 1.0)
+
+        many_tags = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">'
+            + ("x </｜DSML｜ parameter> y " * 300)
+            + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        t1 = _time.monotonic()
+        content_many, calls_many, warning_many = _dsml_run([many_tags], tools=(noop_tool,))
+        self.assertEqual(("".join(content_many), warning_many, len(calls_many)), ("", None, 1))
+        self.assertEqual(json.loads(calls_many[0]["function"]["arguments"])["doc"], "x </｜DSML｜ parameter> y " * 300)
+        self.assertLess(_time.monotonic() - t1, 1.0)
+
+        many_calls_closers = (
+            '<｜DSML｜ calls>\n<｜DSML｜ invoke name="record_note">\n'
+            '<｜DSML｜ parameter name="doc" string="true">'
+            + ("a </｜DSML｜ calls> </｜DSML｜ parameter> b " * 300)
+            + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        t2 = _time.monotonic()
+        content_mc, calls_mc, warning_mc = _dsml_run(
+            [many_calls_closers[i:i + 17] for i in range(0, len(many_calls_closers), 17)],
+            tools=(noop_tool,),
+        )
+        self.assertEqual(("".join(content_mc), warning_mc, len(calls_mc)), ("", None, 1))
+        self.assertEqual(
+            json.loads(calls_mc[0]["function"]["arguments"])["doc"],
+            "a </｜DSML｜ calls> </｜DSML｜ parameter> b " * 300,
+        )
+        self.assertLess(_time.monotonic() - t2, 1.0)
 
     def test_think_split_then_dsml_parse_in_every_chunking(self):
         # The streaming handler's order: ThinkStreamSplitter first, then the tool parser on the answer part.

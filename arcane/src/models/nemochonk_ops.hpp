@@ -18,7 +18,8 @@
 //
 // Translation-unit kernel-count split (neither macro defined == full unmodified header):
 //   - B70_NEMOCHONK_CORE_ONLY: non-MoE core + raw MoE kernels/launchers only (no xetile16 kernels/launchers).
-//   - B70_NEMOCHONK_XETILE16_ONLY: constants, ExpertJob/ExpertGroup/ExpertSlru, scalar mxfp4/clamped_relu2, raw
+//   - B70_NEMOCHONK_XETILE16_ONLY: constants, ExpertJob/ExpertGroup/ExpertSlru, the host side of the expert copies
+//     (OneJobThread, lookahead), scalar mxfp4/clamped_relu2, raw
 //     ExpertUp/ExpertDown + launch_experts, and the xetile16 kernels/launchers only (no non-MoE core kernels).
 
 #if defined(B70_NEMOCHONK_CORE_ONLY) && defined(B70_NEMOCHONK_XETILE16_ONLY)
@@ -28,15 +29,23 @@
 #include "kernels/registry/xetile16_v0.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -551,6 +560,12 @@ public:
         for (Node& x : node_) x.pin = 0;
         epoch_ = 1;
     }
+    // The slot of a resident expert, or -1, and nothing else: no hit or miss is counted, no slot is pinned or moved.
+    int peek(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= kMoeLayers || expert < 0 || expert >= kExperts) return -1;
+        const uint16_t s = slot_of_[key(layer, expert)];
+        return s == kNone ? -1 : int(s);
+    }
     // The slot of a resident expert, or -1.
     int find(int layer, int expert) {
         const uint16_t s = slot_of_[key(layer, expert)];
@@ -604,7 +619,7 @@ private:
     struct Node { uint32_t pin = 0; uint16_t prev = kNone, next = kNone, key = 0, seg = 0; };
     struct List { uint16_t head = kNone, tail = kNone; int size = 0; };
 
-    static size_t key(int layer, int expert) { return size_t(layer) * kExperts + size_t(expert); }
+    static size_t key(int layer, int expert) noexcept { return size_t(layer) * kExperts + size_t(expert); }
     void unlink(uint16_t s) {
         const Node& x = node_[s];
         List& l = list_[x.seg];
@@ -630,6 +645,223 @@ private:
     List list_[2];   // probation, protected
     Stats stats_;
 };
+
+// ---- Expert copies, host side --------------------------------------------------------------------------------------
+
+// One thread that runs jobs in the order they were posted, at most kCapacity of them waiting or running. A job may announce that its first
+// part is done; the poster can wait for that or for the end. One thread posts and waits. It owns nothing a job touches until it has waited.
+// A job that throws takes the jobs behind it along: they are dropped, and the next wait throws the error.
+class OneJobThread {
+public:
+    static constexpr uint64_t kCapacity = 4;
+
+    OneJobThread() : thread_([this] { work(); }) {}
+    ~OneJobThread() {   // runs the posted jobs to their end first
+        {
+            const std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        thread_.join();
+    }
+    OneJobThread(const OneJobThread&) = delete;
+    OneJobThread& operator=(const OneJobThread&) = delete;
+
+    // The number of the job, counted from 1. Never blocks: a full queue is an error of the caller.
+    uint64_t post(std::function<void()> job) {
+        {
+            const std::lock_guard lock(mu_);
+            if (posted_ - ended_.load() >= kCapacity) throw std::logic_error("NemoChonk: the copy thread has too many jobs");
+            jobs_.push_back(std::move(job));
+            ++posted_;
+        }
+        wake_.notify_one();
+        return posted_;
+    }
+    void announce() {   // from inside a job, for that job alone
+        {
+            const std::lock_guard lock(mu_);
+            announced_.store(running_, std::memory_order_release);
+        }
+        done_.notify_one();
+    }
+    // For the job posted last: an announcement of a job before it does not count. Also returns when that job has ended; throws what it, or
+    // one before it, threw.
+    void wait_announced() {
+        wait(/*announced=*/true);
+        if (ended_.load(std::memory_order_acquire) >= posted_) raise();
+    }
+    void finish() {   // every job posted
+        wait(/*announced=*/false);
+        raise();
+    }
+    std::exception_ptr settle() noexcept {   // after an error, or when nothing may be running: takes the jobs' own error
+        wait(/*announced=*/false);
+        return std::exchange(error_, nullptr);
+    }
+
+private:
+    bool reached(bool announced) const noexcept {
+        return ended_.load(std::memory_order_acquire) >= posted_ || (announced && announced_.load(std::memory_order_acquire) >= posted_);
+    }
+    void wait(bool announced) noexcept {
+        for (int i = 0; i < 2000; ++i) {   // some tens of microseconds: shorter than a wake-up
+            if (reached(announced)) return;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        std::unique_lock lock(mu_);
+        done_.wait(lock, [&] { return reached(announced); });
+    }
+    void raise() {   // every job has ended, so error_ is the poster's
+        if (const std::exception_ptr e = std::exchange(error_, nullptr)) std::rethrow_exception(e);
+    }
+    void work() {
+        std::unique_lock lock(mu_);
+        for (;;) {
+            wake_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) return;
+            std::function<void()> job = std::move(jobs_.front());
+            jobs_.pop_front();
+            running_ = ended_.load() + 1;
+            const bool dropped = error_ != nullptr;
+            lock.unlock();
+            std::exception_ptr failed;
+            try {
+                if (!dropped) job();
+            } catch (...) {
+                failed = std::current_exception();
+            }
+            job = nullptr;   // what it holds goes before anyone hears of its end
+            lock.lock();
+            if (failed) error_ = failed;
+            ended_.store(running_, std::memory_order_release);
+            done_.notify_one();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable wake_, done_;
+    std::deque<std::function<void()>> jobs_;
+    std::exception_ptr error_;   // the poster reads it only once every job has ended
+    uint64_t posted_ = 0;        // written by the poster alone
+    uint64_t running_ = 0;       // the worker's
+    std::atomic<uint64_t> announced_{0}, ended_{0};   // number of the last job that did
+    bool stop_ = false;
+    std::thread thread_;   // last: it uses everything above
+};
+
+// Waits for the jobs of the thread, if there is one, when a scope is left. Only an error leaves any, and that error is the one that counts.
+// disarm() before a job that is meant to outlive the scope.
+struct SettleOnUnwind {
+    OneJobThread* thread;
+    explicit SettleOnUnwind(OneJobThread* t) : thread(t) {}
+    ~SettleOnUnwind() { if (thread) (void)thread->settle(); }
+    void disarm() noexcept { thread = nullptr; }
+    SettleOnUnwind(const SettleOnUnwind&) = delete;
+    SettleOnUnwind& operator=(const SettleOnUnwind&) = delete;
+};
+
+// B70_NEMOCHONK_LOOKAHEAD. The router of the next MoE block, run on the streams as they are before this block's feed-forward part has
+// written them, guesses the experts that block will miss. The guess only decides what is copied early: ids, weights, cache slots and their
+// order all come from the real router. For steps of up to kLaRows rows.
+inline constexpr int kLaRows = 4, kLaMax = 16;
+
+// What the host reads of a guess, and all the card keeps for one. Rows [M] of each.
+struct LaRead {
+    float logits[size_t(kLaRows) * kExperts];
+    int32_t ids[size_t(kLaRows) * kExpertsUsed];   // -1 for a row without a ranking
+};
+struct LaScratch {
+    alignas(64) float shortcut[size_t(kLaRows) * kEmbd];
+    alignas(64) LaRead read;
+    alignas(64) float wts[size_t(kLaRows) * kExpertsUsed];
+};
+static_assert(sizeof(LaRead) == 8352 && std::is_trivially_copyable_v<LaRead>);
+static_assert(offsetof(LaScratch, read) % 64 == 0 && offsetof(LaRead, ids) % 64 == 0 && offsetof(LaScratch, wts) % 64 == 0 &&
+              sizeof(LaScratch) % 64 == 0);
+// It lies in the conv input of the GDP mixer, [64][kGdpChannels] floats, behind the rows a step of kLaRows can touch. Two of them take
+// turns: the next guess may be computed before the h2d thread has read the last one.
+inline constexpr size_t kLaBase = size_t(kLaRows) * kGdpChannels;   // floats
+inline constexpr size_t kLaEnd = kLaBase + 2 * sizeof(LaScratch) / sizeof(float);
+static_assert(kLaBase * sizeof(float) % 64 == 0);
+
+// Up to `cap` guessed experts that are not in the cache, by their best logit in any row that routes to them, the smaller id first among
+// equals. Rows without a ranking and logits that are not finite do not count: a guess is never an error. Returns how many `out` got.
+inline int rank_lookahead(const LaRead& r, int M, int cap, const ExpertSlru& cache, int layer, std::array<int, kLaMax>& out) {
+    std::array<float, kExperts> best;
+    std::array<bool, kExperts> seen{};
+    std::array<int, size_t(kLaRows) * kExpertsUsed> cold;
+    int n = 0;
+    for (int m = 0; m < std::min(M, kLaRows); ++m)
+        for (int i = 0; i < kExpertsUsed; ++i) {
+            const int e = r.ids[m * kExpertsUsed + i];
+            if (e < 0 || e >= kExperts || cache.peek(layer, e) >= 0) continue;
+            const float v = r.logits[m * kExperts + e];
+            if (!nc_finite(v)) continue;
+            if (!std::exchange(seen[size_t(e)], true)) cold[size_t(n++)] = e, best[size_t(e)] = v;
+            else best[size_t(e)] = std::max(best[size_t(e)], v);
+        }
+    std::sort(cold.begin(), cold.begin() + n, [&](int a, int b) { return routes_before(best[size_t(a)], a, best[size_t(b)], b); });
+    const int take = std::clamp(std::min(cap, n), 0, kLaMax);
+    std::copy_n(cold.begin(), take, out.begin());
+    return take;
+}
+
+// The experts a guess has copied: experts[i] is the i-th of staging half `half`. Belongs to the h2d thread while it has a job.
+struct LookaheadState {
+    bool valid = false;
+    int moe_index = -1;
+    size_t half = 0;
+    int n_la = 0;
+    std::array<int, kLaMax> experts{};
+    bool covers(int layer) const noexcept { return valid && moe_index == layer; }
+    int find(int expert) const noexcept {   // its place in the half, or -1
+        for (int i = 0; i < n_la; ++i)
+            if (experts[size_t(i)] == expert) return i;
+        return -1;
+    }
+    void clear() noexcept { *this = LookaheadState{}; }
+};
+
+// One expert of a MoE step, its slot, and where its jobs and groups start.
+struct ExpertUse { int expert = 0, slot = 0, job0 = 0, group0 = 0; };
+
+// The missing experts of a step in the order they are run: la_hits that a guess has copied, then the others with a slot (`cached` in all),
+// then `overflow` without one, which run from staging in rounds of half_slots.
+struct MissPlan {
+    int la_hits = 0, cached = 0, overflow = 0;
+    std::array<int, kLaMax> la_src{};   // [la_hits] ascending: the place of each in the half of the guess
+};
+// The slots are assigned in the order of `missing`, whatever the guess was, so the cache goes through the same states with and without one.
+// A guessed expert that gets no slot is copied again like any other.
+inline MissPlan place_missing(ExpertSlru& cache, int layer, const int* missing, int n, int half_slots, const LookaheadState& la,
+                              ExpertUse* out) {
+    MissPlan p;
+    std::array<int, kExperts> slot;
+    std::array<int, kLaMax> guessed;   // by place in the half: index into missing
+    guessed.fill(-1);
+    for (int i = 0; i < n; ++i) {   // once insert() fails it fails for the rest of the step
+        slot[size_t(i)] = cache.insert(layer, missing[i]);
+        if (slot[size_t(i)] < 0) continue;
+        ++p.cached;
+        if (!la.covers(layer)) continue;
+        if (const int src = la.find(missing[i]); src >= 0) guessed[size_t(src)] = i;
+    }
+    for (int src = 0; src < kLaMax; ++src) {
+        const int i = guessed[size_t(src)];
+        if (i < 0) continue;
+        out[p.la_hits] = {missing[i], slot[size_t(i)], 0, 0};
+        p.la_src[size_t(p.la_hits++)] = src;
+        slot[size_t(i)] = -2;   // placed
+    }
+    int at = p.la_hits;
+    for (int i = 0; i < n; ++i) {
+        if (slot[size_t(i)] >= 0) out[at++] = {missing[i], slot[size_t(i)], 0, 0};
+        else if (slot[size_t(i)] == -1) out[p.cached + p.overflow] = {missing[i], p.overflow % half_slots, 0, 0}, ++p.overflow;
+    }
+    return p;
+}
 
 // Pure host validation helpers (also compiled under -DB70_SHARED_HOST_ONLY for standalone CPU tests).
 inline bool hc_ranges_overlap(const void* a, size_t asz, const void* b, size_t bsz) {
@@ -704,6 +936,12 @@ inline float join_lanes(const sycl::nd_item<2>& it, const LocalF& slm, int base,
 
 inline sycl::nd_range<2> lanes_range(size_t rows, size_t cols = kLanes) {
     return {{rows, (cols + kLanes - 1) / kLanes * kLanes}, {1, size_t(kLanes)}};
+}
+
+template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
+    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
+        (f(std::integral_constant<int, I>{}), ...);
+    }(std::make_integer_sequence<int, N>{});
 }
 
 #ifndef B70_NEMOCHONK_XETILE16_ONLY
@@ -1387,6 +1625,139 @@ struct MqaKernel : KernelBase {
     }
 };
 
+// Wave-NC10: MqaKernel for H heads a work-group, with its bits: the same sums in the same order. What differs is who computes them:
+//   - a key row is read once for H heads, and a value row once for H heads. The value rows are read kAhead at a time before they are
+//     added, still in ascending t: one load at a time was most of MqaKernel's time;
+//   - 256 lanes, one a position (scores) or one a column (values). The 64 lanes of the softmax are lanes 64 h .. 64 h + 63;
+//   - the lanes of the softmax meet in slots 0 .. 63 of their head's scores, whose own values wait in registers. So the scores are all
+//     the SLM there is: 16 KiB for two heads, 32 KiB for four;
+//   - the row comes from the group, not from the global id: the compiler has to see that `sparse` is the same for all lanes, or it puts
+//     a branch between any two loads.
+template <int H> struct MqaV2Kernel : KernelBase {
+    static_assert(H == 1 || H == 2 || H == 4);
+    static constexpr int kWg = kHeadDim, kAhead = 16;
+    static_assert(H * kLanes <= kWg && kHeadDim % 16 == 0 && kHeads % H == 0 && size_t(H) * kDsaTopK * sizeof(float) <= 32768);
+    const float* Q; const uint16_t *K, *V; const int32_t* idx; float* out; int pos, cap;
+    LocalF s;   // [H][cap]
+    MqaV2Kernel(const float* q, const uint16_t* k, const uint16_t* v, const int32_t* i, float* o, int p, int c, LocalF s_)
+        : Q(q), K(k), V(v), idx(i), out(o), pos(p), cap(c), s(s_) {}
+    // Scores a head needs room for: the longest row of the launch, and the kLanes slots.
+    static int slots(int pos, int M) { return (std::clamp(pos + M, kLanes, kDsaTopK) + 15) / 16 * 16; }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t g = it.get_group(0), m = g / size_t(kHeads / H);
+        const int seq = pos + static_cast<int>(m) + 1;
+        if (seq > kDsaTopK) run<true>(it, g, idx + m * kDsaTopK, kDsaTopK);
+        else run<false>(it, g, nullptr, seq);
+    }
+
+private:
+    template <bool SPARSE> [[clang::always_inline]] void run(const sycl::nd_item<2>& it, size_t g, const int32_t* ids, int n) const {
+        const int lane = static_cast<int>(it.get_local_id(1));
+        const float* q = Q + g * H * kHeadDim;
+        for (int t = lane; t < n; t += kWg) score(q, K + size_t(SPARSE ? ids[t] : t) * kHeadDim, t);
+        sycl::group_barrier(it.get_group());
+        softmax(it, lane, n);
+        values<SPARSE>(it, ids, n, out + g * H * kHeadDim + lane);
+    }
+
+    [[clang::always_inline]] void score(const float* q, const uint16_t* key, int t) const {
+        float acc[H][4];
+        unroll<H>([&](auto h) { unroll<4>([&](auto c) { acc[h][c] = 0.0f; }); });
+        for (int i = 0; i < kHeadDim; i += 16) {
+            sycl::vec<sycl::half, 16> k;
+            sycl::vec<float, 16> qh[H];
+            std::memcpy(&k, __builtin_assume_aligned(key + i, 32), sizeof k);
+            unroll<H>([&](auto h) { std::memcpy(&qh[h], __builtin_assume_aligned(q + int(h) * kHeadDim + i, 16), sizeof qh[h]); });
+            unroll<16>([&](auto j) {
+                const float kj = static_cast<float>(k[int(j)]);
+                unroll<H>([&](auto h) { acc[h][int(j) & 3] += qh[h][int(j)] * kj; });
+            });
+        }
+        unroll<H>([&](auto h) { s[int(h) * cap + t] = ((acc[h][0] + acc[h][1]) + (acc[h][2] + acc[h][3])) * kAttnScale; });
+    }
+
+    // Scores to weights s[t] * inv. Lane l of a head owns positions l, l + 64, ...; first is its score at l while slot l is in use.
+    [[clang::always_inline]] void softmax(const sycl::nd_item<2>& it, int lane, int n) const {
+        const auto group = it.get_group();
+        const bool active = lane < H * kLanes;
+        const int base = lane / kLanes * cap, l = lane % kLanes;
+        float first = 0.0f, mx = -FLT_MAX, acc = 0.0f, inv = 0.0f;
+        if (active) {
+            if (l < n) first = s[base + l];
+            for (int t = l; t < n; t += kLanes) { const float v = s[base + t]; mx = v > mx ? v : mx; }
+        }
+        sycl::group_barrier(group);   // every score of the head is read before slot l changes
+        if (active) s[base + l] = mx;
+        sycl::group_barrier(group);
+        if (active)
+            for (int i = 0; i < kLanes; ++i) { const float v = s[base + i]; mx = v > mx ? v : mx; }
+        sycl::group_barrier(group);
+        if (active) {
+            if (l < n) {
+                first = nc_exp(first - mx);
+                acc += first;
+            }
+            for (int t = l + kLanes; t < n; t += kLanes) {
+                const float e = nc_exp(s[base + t] - mx);
+                s[base + t] = e;
+                acc += e;
+            }
+            s[base + l] = acc;
+        }
+        sycl::group_barrier(group);
+        if (active) {
+            float total = 0.0f;
+            for (int i = 0; i < kLanes; ++i) total += s[base + i];
+            inv = 1.0f / total;
+        }
+        sycl::group_barrier(group);
+        if (active) {
+            s[base + l] = first * inv;
+            for (int t = l + kLanes; t < n; t += kLanes) s[base + t] = s[base + t] * inv;
+        }
+        sycl::group_barrier(group);
+    }
+
+    // o: this lane's column of the first head's output row.
+    template <bool SPARSE> [[clang::always_inline]] void values(const sycl::nd_item<2>& it, const int32_t* ids, int n, float* o) const {
+        namespace sx = sycl::ext::oneapi::experimental;
+        constexpr sx::properties striped{sx::data_placement_striped, sx::contiguous_memory, sx::full_group, sx::alignment<4>};
+        const auto sg = it.get_sub_group();
+        const uint16_t* column = V + size_t(sg.get_group_linear_id()) * kSimd;
+        const auto load = [&](size_t row) {
+            sycl::half v;
+            sx::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(
+                                   reinterpret_cast<const sycl::half*>(column + row * kHeadDim)).get_decorated(), v, striped);
+            return v;
+        };
+        float acc[H];
+        unroll<H>([&](auto h) { acc[h] = 0.0f; });
+        int t = 0;
+        for (; t + kAhead <= n; t += kAhead) {
+            sycl::half v[kAhead];
+            sycl::vec<float, kAhead> w[H];
+            if constexpr (SPARSE) {
+                sycl::vec<int32_t, kAhead> id;
+                std::memcpy(&id, __builtin_assume_aligned(ids + t, 4), sizeof id);
+                unroll<kAhead>([&](auto u) { v[u] = load(size_t(id[int(u)])); });
+            } else {
+                unroll<kAhead>([&](auto u) { v[u] = load(size_t(t) + size_t(int(u))); });
+            }
+            unroll<H>([&](auto h) { std::memcpy(&w[h], __builtin_assume_aligned(&s[int(h) * cap + t], 16), sizeof w[h]); });
+            unroll<kAhead>([&](auto u) {
+                const float vu = static_cast<float>(v[u]);
+                unroll<H>([&](auto h) { acc[h] += w[h][int(u)] * vu; });
+            });
+        }
+        for (; t < n; ++t) {
+            const float vt = static_cast<float>(load(size_t(SPARSE ? ids[t] : t)));
+            unroll<H>([&](auto h) { acc[h] += s[int(h) * cap + t] * vt; });
+        }
+        unroll<H>([&](auto h) { o[int(h) * kHeadDim] = acc[h]; });
+    }
+};
+
 // Wave-NC6 Lever 2B: one pass over streams computing two weighted sums and their RMS norms in verbatim join_lanes order.
 struct HcRead2NormKernel : KernelBase {
     const float *streams, *w1, *norm1, *w2, *norm2; float *out1, *out2; int D; float eps; LocalF slm;
@@ -1826,12 +2197,6 @@ struct ExpertDownKernel : KernelBase {
 
 #ifndef B70_NEMOCHONK_CORE_ONLY
 // ---- xetile16 experts ----------------------------------------------------------------------------------------------
-
-template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
-    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
-        (f(std::integral_constant<int, I>{}), ...);
-    }(std::make_integer_sequence<int, N>{});
-}
 
 // One lane (row `lane` of the band) of one tile, as xetile16_v0::pack_cpu(39, ...) orders it.
 [[clang::always_inline]] inline void pack_tile_row(const uint8_t* raw, uint32_t* dst, size_t tiles_per_band, size_t tile,
@@ -2304,8 +2669,32 @@ inline void launch_dsa_select(sycl::queue& q, const float* iq, const float* iw, 
     launch_dsa_score(q, iq, iw, ik, score, stride, pos, M);
     launch_dsa_topk(q, score, idx, stride, pos, M);
 }
+template <int H>
+inline sycl::event launch_mqa_v2(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
+                                 float* out, int pos, int M) {
+    using Kernel = MqaV2Kernel<H>;
+    if (M < 1 || pos < 0 || pos > std::numeric_limits<int>::max() - M)
+        throw std::invalid_argument("launch_mqa_v2: M must be positive and pos + M an int, pos not negative");
+    const bool sparse = pos + M > kDsaTopK;   // some row reads idx
+    if (!Q || !K || !V || !out || (sparse && !idx)) throw std::invalid_argument("launch_mqa_v2: null pointer argument");
+    const auto off = [](const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align != 0; };
+    if (off(Q, 16) || off(K, 32) || off(V, 4) || off(out, 4) || (sparse && off(idx, 4)))
+        throw std::invalid_argument("launch_mqa_v2: Q must be aligned to 16 bytes, K to 32, and V, idx and out to 4");
+    const size_t rows = size_t(M) * kHeads * kHeadDim * sizeof(float), kv = size_t(pos + M) * kHeadDim * sizeof(uint16_t);
+    if (hc_ranges_overlap(out, rows, Q, rows) || hc_ranges_overlap(out, rows, K, kv) || hc_ranges_overlap(out, rows, V, kv) ||
+        (sparse && hc_ranges_overlap(out, rows, idx, size_t(M) * kDsaTopK * sizeof(int32_t))))
+        throw std::invalid_argument("launch_mqa_v2: out overlaps an input");
+    const int cap = Kernel::slots(pos, M);
+    return q.submit([&](sycl::handler& h) {
+        LocalF s(size_t(H) * size_t(cap), h);
+        h.parallel_for(sycl::nd_range<2>({size_t(M) * (kHeads / H), size_t(Kernel::kWg)}, {1, size_t(Kernel::kWg)}),
+                       Kernel(Q, K, V, idx, out, pos, cap, s));
+    });
+}
+// mqa_v2: MqaV2Kernel, the same bits. Few rows leave most of the card idle, so they take the smaller groups; many rows fill it.
 inline sycl::event launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
-                              float* out, int pos, int M) {
+                              float* out, int pos, int M, bool mqa_v2 = false) {
+    if (mqa_v2) return M <= 8 ? launch_mqa_v2<2>(q, Q, K, V, idx, out, pos, M) : launch_mqa_v2<4>(q, Q, K, V, idx, out, pos, M);
     return q.submit([&](sycl::handler& h) {
         LocalF s(kDsaTopK, h), lanes(2 * kLanes, h);
         h.parallel_for(lanes_range(size_t(M) * kHeads), MqaKernel(Q, K, V, idx, out, pos, s, lanes));

@@ -22,7 +22,7 @@ namespace a = b70::dsv41_attn;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::string("failed: ") + #expr + " line " + std::to_string(__LINE__)); } while (false)
 
-static_assert(g::kMaxWideSlots == 64 && a::kMaxWideSlots == 64 && a::kKernelMaxSlots == 16);
+static_assert(g::kMaxWideSlots == 128 && a::kMaxWideSlots == 128 && a::kWide32Slots == 32 && a::kKernelMaxSlots == 16);
 // The device descriptors keep their Wave-25E 16-slot size (832 B for top-k).
 static_assert(sizeof(a::KernelWideAttnSlots) == 16 * (2 * sizeof(void*) + 4 * sizeof(int32_t)));
 static_assert(sizeof(a::KernelWideTopkSlots) == 16 * (4 * sizeof(void*) + 5 * sizeof(int32_t)));
@@ -53,25 +53,25 @@ int arguments() {
         }
     fill(N);
     CHECK(!error(N, 0).empty());
-    CHECK(!error(N, N + 1).empty());    // 33 rows
-    CHECK(!error(N + 1, 2).empty());    // 33 slots
+    CHECK(!error(N, N + 1).empty());    // above global host max
+    CHECK(!error(N + 1, 2).empty());    // capacity above global host max
     CHECK(!error(1, 1).empty());        // single-slot graphs never take the wide path
     CHECK(!error(16, 17).empty());      // B above a smaller capacity
-    // Duplicates anywhere in 32 rows, including across the 16-row slice boundary.
-    for (int i : {0, 15, 16, 31}) {
+    // Duplicates anywhere in N rows, including across 16/32/64-row slice boundaries.
+    for (int i : {0, 15, 16, 31, 32, 63, 64, N - 1}) {
         fill(N);
         slots[i] = slots[(i + 17) % N];
         CHECK(!error(N, N).empty());
     }
     fill(N);
-    slots[31] = N;                      // out of range at capacity 32
+    slots[N - 1] = N;                   // out of range at capacity N
     CHECK(!error(N, N).empty());
-    slots[31] = -1;
+    slots[N - 1] = -1;
     CHECK(!error(N, N).empty());
     fill(N);
     CHECK(error(N, N).empty());
     fill(2);
-    slots[0] = 20;                      // valid at 32 slots, out of range at 20
+    slots[0] = 20;                      // valid at N slots, out of range at 20
     slots[1] = 1;
     pos[1] = current[1];
     pos[0] = current[20];
@@ -84,9 +84,9 @@ int arguments() {
     pos[20] = ctx;
     CHECK(!error(N, N).empty());
     fill(N);
-    tokens[31] = vocab;
+    tokens[N - 1] = vocab;
     CHECK(!error(N, N).empty());
-    tokens[31] = -1;
+    tokens[N - 1] = -1;
     CHECK(!error(N, N).empty());
     fill(N);
     std::vector<int> short_pos(N - 1);
@@ -127,16 +127,17 @@ int sizing() {
 
 int slicing() {
     int checks = 0;
-    std::vector<unsigned char> arena(4096);
+    std::vector<unsigned char> arena(8192);
     CHECK(a::wide_slice_count(0) == 0);
+    CHECK(a::wide32_slice_count(0) == 0);
     for (int M = 1; M <= a::kMaxWideSlots; ++M) {
         const int n = a::wide_slice_count(M);
-        CHECK(n == (M <= 16 ? 1 : 2));
+        CHECK(n == (M + a::kKernelMaxSlots - 1) / a::kKernelMaxSlots);
         std::vector<int> seen(size_t(M), 0);
         int next = 0;
         for (int i = 0; i < n; ++i) {
             const a::WideSlice x = a::wide_slice(M, i);
-            CHECK(x.first == next && x.first == 16 * i);
+            CHECK(x.first == next && x.first == a::kKernelMaxSlots * i);
             CHECK(x.count >= 1 && x.count <= a::kKernelMaxSlots && x.first + x.count <= M);
             for (int r = 0; r < x.count; ++r) ++seen[size_t(x.first + r)];
             next = x.first + x.count;
@@ -151,6 +152,23 @@ int slicing() {
         CHECK(next == M);
         for (int v : seen) CHECK(v == 1);
 
+        // 32-slot slicing (fixed and even) partitions [0, M) without gaps or overlap.
+        const int n32 = a::wide32_slice_count(M);
+        CHECK(n32 == (M + a::kWide32Slots - 1) / a::kWide32Slots);
+        int next32 = 0, next_even = 0;
+        for (int i = 0; i < n32; ++i) {
+            const a::WideSlice x32 = a::wide32_slice(M, i);
+            CHECK(x32.first == next32 && x32.first == a::kWide32Slots * i);
+            CHECK(x32.count >= 1 && x32.count <= a::kWide32Slots && x32.first + x32.count <= M);
+            next32 = x32.first + x32.count;
+            const a::WideSlice xe = a::wide32_even_slice(M, i);
+            CHECK(xe.first == next_even && xe.count >= 1 && xe.count <= a::kWide32Slots && xe.first + xe.count <= M);
+            if (M >= 34) CHECK(xe.count >= 17);
+            next_even = xe.first + xe.count;
+            checks += 4;
+        }
+        CHECK(next32 == M && next_even == M);
+
         // Descriptor slicing is a lossless row map and outputs return to the same rows.
         a::WideAttnSlots attn{};
         a::WideTopkSlots topk{};
@@ -163,8 +181,8 @@ int slicing() {
             attn.n_comp[m] = 5 * m;
             topk.comp_rows_f16[m] = arena.data() + 2048 + 8 * m;
             topk.cand_in[m] = reinterpret_cast<const int32_t*>(arena.data() + 3072 + 4 * m);
-            topk.cand_out[m] = reinterpret_cast<int32_t*>(arena.data() + 3200 + 4 * m);
-            topk.topk_out[m] = reinterpret_cast<int32_t*>(arena.data() + 3328 + 4 * m);
+            topk.cand_out[m] = reinterpret_cast<int32_t*>(arena.data() + 4096 + 4 * m);
+            topk.topk_out[m] = reinterpret_cast<int32_t*>(arena.data() + 5120 + 4 * m);
             topk.pos[m] = 2000 + m;
             topk.n_comp[m] = 7 * m;
             topk.k_blk_in[m] = m;

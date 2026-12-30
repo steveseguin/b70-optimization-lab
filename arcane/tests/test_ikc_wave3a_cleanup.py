@@ -657,6 +657,50 @@ class R2DeltaRegressionTests(unittest.TestCase):
         self.assertEqual(xe.probe(appended)[0], 1)
         self.assertEqual(xe.probe(appended)[1]["spills"], 1)
 
+        # #773: Mixed .ze_info YAML + trailing compiler failure/malformed diagnostics must never false-pass.
+        clean_ze = b"kernels:\n  - name: k\n    execution_env:\n      simd_size: 16\n"
+        self.assertEqual(xe.probe(clean_ze)[0], 0)
+        # Valid YAML whose kernel name resembles error terms must still pass cleanly.
+        error_like_name = (b"kernels:\n  - name: error_build_failed_exit_1\n"
+                           b"    execution_env:\n      simd_size: 16\n")
+        self.assertEqual(xe.probe(error_like_name)[:1], (0,))
+        self.assertEqual(xe.probe(error_like_name)[1]["status"], "pass")
+        # Scratch-only metadata remains WARN (exit 0).
+        scratch_ze = clean_ze + b"      scratch_size: 64\n"
+        self.assertEqual((xe.probe(scratch_ze)[0], xe.probe(scratch_ze)[1]["status"]), (0, "warn"))
+        # Standalone log-only failure still fails with spills=0.
+        c_log, r_log = xe.probe(b"error: compilation failed\n", exit_code=0)
+        self.assertEqual((c_log, r_log["status"], r_log["spills"]), (1, "fail", 0))
+        # Appended failure diagnostics fail even with explicit exit_code=0 and do not invent spill counts.
+        for trailer in (
+            b"error: compilation failed\n",
+            b"build failed\n",
+            b"ocloc exit code: 1\n",
+            b"ocloc exit code: -11\n",
+            b"...\nerror: compilation failed\n",
+            b"malformed trailing diagnostic text\n",
+        ):
+            for ex in (None, 0):
+                with self.subTest(trailer=trailer, exit_code=ex):
+                    c_m, r_m = xe.probe(clean_ze + trailer, exit_code=ex)
+                    self.assertEqual((c_m, r_m["status"], r_m["spills"]), (1, "fail", 0))
+                    self.assertIn("error", r_m)
+                    self.assertNotIn("register spill", r_m["error"])
+        # CLI integration (plain and JSON) on mixed .ze_info + failure trailer.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mixed_fail.txt"
+            p.write_bytes(clean_ze + b"error: compilation failed\n")
+            c_plain, out_plain = run_cli(["scan", str(p), "--profile", "intel-xe"])
+            self.assertEqual(c_plain, 1)
+            self.assertTrue(out_plain.startswith("FAIL [intel-xe]"), out_plain)
+            self.assertIn("spills=0", out_plain)
+            self.assertIn("compiler diagnostic", out_plain)
+            c_json, out_json = run_cli(["scan", str(p), "--profile", "intel-xe", "--json"])
+            self.assertEqual(c_json, 1)
+            doc = json.loads(out_json)
+            self.assertEqual((doc["status"], doc["spills"]), ("fail", 0))
+            self.assertEqual(doc["error"], "compiler diagnostic")
+
         vk = cli.profile("vulkan")
         nested = {"pipelines": [{"stats": {"Spill Count": 0}, "executables": [{"stats": {"Spill Count": 2}}]}]}
         self.assertEqual(vk.probe(json.dumps(nested).encode())[0], 5)

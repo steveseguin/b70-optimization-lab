@@ -979,6 +979,9 @@ template <bool PLANAR> struct ShadowRescoreKernel : KernelProps {
 
 // The token of the largest logit, the smallest token among equals: what launch_argmax() gives over the same rows. Like there, only a
 // logit above -1e38f counts, and without one (all NaN, say) the token is 0.
+// WANT_MARGIN=false keeps the exact 512 B SLM / single-reduction path when out_margin is null.
+// WANT_MARGIN=true also writes how far that logit is above the second largest (0 for a tie or when fewer than two count).
+template <bool WANT_MARGIN = false>
 struct BandArgmaxKernel : KernelProps {
     static constexpr int kGroup = 64;
     const uint32_t* kept;
@@ -987,41 +990,81 @@ struct BandArgmaxKernel : KernelProps {
     int keep;
     sycl::local_accessor<float, 1> value;
     sycl::local_accessor<int32_t, 1> token;
+    sycl::local_accessor<float, 1> second;
+    float* margin;
     BandArgmaxKernel(const uint32_t* k, const float* l, int32_t* o, int n, const sycl::local_accessor<float, 1>& v,
-                     const sycl::local_accessor<int32_t, 1>& t)
-        : kept(k), logits(l), out(o), keep(n), value(v), token(t) {}
+                     const sycl::local_accessor<int32_t, 1>& t, const sycl::local_accessor<float, 1>& v2 = {}, float* out_margin = nullptr)
+        : kept(k), logits(l), out(o), keep(n), value(v), token(t), second(v2), margin(out_margin) {}
     void operator()(sycl::nd_item<1> it) const {
         const auto group = it.get_group();
         const int tid = static_cast<int>(it.get_local_id(0));
-        float v = -1e38f;
+        float v = -1e38f, v2 = -1e38f;   // the largest and the second largest; equal when the largest occurs twice
         int32_t t = 0;   // no token is smaller, so a logit equal to -1e38f does not replace it
         const auto better = [&](float ov, int32_t ot) { return ov > v || (ov == v && ot < t); };
         for (int i = tid; i < keep * kBandRows; i += kGroup) {
             const float ov = logits[i];
             const int32_t ot = static_cast<int32_t>(kept[i / kBandRows]) * kBandRows + i % kBandRows;
-            if (better(ov, ot)) v = ov, t = ot;
+            if (better(ov, ot)) {
+                if constexpr (WANT_MARGIN) v2 = v;
+                v = ov;
+                t = ot;
+            } else if constexpr (WANT_MARGIN) {
+                if (ov > v2) v2 = ov;
+            }
         }
         value[tid] = v;
         token[tid] = t;
+        if constexpr (WANT_MARGIN) second[tid] = v2;
         sycl::group_barrier(group);
         for (int stride = kGroup / 2; stride > 0; stride /= 2) {
-            if (tid < stride && better(value[tid + stride], token[tid + stride])) {
-                v = value[tid + stride];
-                t = token[tid + stride];
-                value[tid] = v;
-                token[tid] = t;
+            if (tid < stride) {
+                const float ov = value[tid + stride];
+                const int32_t ot = token[tid + stride];
+                if constexpr (WANT_MARGIN) {
+                    const float ov2 = second[tid + stride];
+                    if (better(ov, ot)) {
+                        v2 = ov2 > v ? ov2 : v;
+                        v = ov;
+                        t = ot;
+                    } else if (ov > v2) {   // ov2 is no larger than ov
+                        v2 = ov;
+                    }
+                    value[tid] = v;
+                    token[tid] = t;
+                    second[tid] = v2;
+                } else {
+                    if (better(ov, ot)) {
+                        v = ov;
+                        t = ot;
+                        value[tid] = v;
+                        token[tid] = t;
+                    }
+                }
             }
             sycl::group_barrier(group);
         }
-        if (tid == 0) *out = t;
+        if (tid != 0) return;
+        *out = t;
+        if constexpr (WANT_MARGIN)
+            if (margin) *margin = v2 <= -1e38f || v <= -1e38f || v == v2 ? 0.0f : v - v2;   // v == v2: also two infinities
     }
 };
-inline sycl::event launch_band_argmax(sycl::queue& q, const uint32_t* kept, const float* logits, int keep, int32_t* out) {
+// out_margin: null, or one float on the card (BandArgmaxKernel).
+inline sycl::event launch_band_argmax(sycl::queue& q, const uint32_t* kept, const float* logits, int keep, int32_t* out,
+                                      float* out_margin = nullptr) {
+    if (!out_margin) {
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> value(BandArgmaxKernel<false>::kGroup, h);
+            sycl::local_accessor<int32_t, 1> token(BandArgmaxKernel<false>::kGroup, h);
+            h.parallel_for(sycl::nd_range<1>(BandArgmaxKernel<false>::kGroup, BandArgmaxKernel<false>::kGroup),
+                           BandArgmaxKernel<false>(kept, logits, out, keep, value, token));
+        });
+    }
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> value(BandArgmaxKernel::kGroup, h);
-        sycl::local_accessor<int32_t, 1> token(BandArgmaxKernel::kGroup, h);
-        h.parallel_for(sycl::nd_range<1>(BandArgmaxKernel::kGroup, BandArgmaxKernel::kGroup),
-                       BandArgmaxKernel(kept, logits, out, keep, value, token));
+        sycl::local_accessor<float, 1> value(BandArgmaxKernel<true>::kGroup, h), second(BandArgmaxKernel<true>::kGroup, h);
+        sycl::local_accessor<int32_t, 1> token(BandArgmaxKernel<true>::kGroup, h);
+        h.parallel_for(sycl::nd_range<1>(BandArgmaxKernel<true>::kGroup, BandArgmaxKernel<true>::kGroup),
+                       BandArgmaxKernel<true>(kept, logits, out, keep, value, token, second, out_margin));
     });
 }
 
@@ -1036,11 +1079,13 @@ struct ShadowHead {
 // *out = the draft token for the one activation row x [K], 64-byte aligned. On the card: scratch [shadow_scratch(N).floats], 64-byte aligned,
 // and kept [kMaxKeep]. Afterwards scratch holds the band scores and, from shadow_scratch(N).logits on, the exact logits of the
 // shadow_keep(mode) bands listed in kept: 16 for kept[0], then 16 for kept[1], ... Four launches, nothing waits for the host. In-order queue.
+// out_margin (optional, one float on the card): the lead of the draft's logit over the second largest of the bands kept.
 template <class Emit = NoEmit>
 inline void launch_shadow_argmax(sycl::queue& q, const ShadowHead& a, const float* x, float* scratch, uint32_t* kept, int32_t* out,
-                                 [[maybe_unused]] const Emit& emit = {}) {
+                                 [[maybe_unused]] const Emit& emit = {}, [[maybe_unused]] float* out_margin = nullptr) {
     if (!q.is_in_order() || !shadow_shape_ok(a.mode, a.N, a.K) || !a.shadow || !a.W || !x || !scratch || !kept || !out ||
         (a.planar && !on_8_bytes(a.W)) ||
+        (out_margin && (reinterpret_cast<uintptr_t>(out_margin) & 3u)) ||
         ((reinterpret_cast<uintptr_t>(a.shadow) | reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch)) & 63u))
         throw std::invalid_argument("launch_shadow_argmax: unsupported head or buffers");
 #ifndef B70_XE_LPG
@@ -1065,7 +1110,7 @@ inline void launch_shadow_argmax(sycl::queue& q, const ShadowHead& a, const floa
         return q.parallel_for(sycl::nd_range<1>(size_t(keep) * Kernel::kGroup, Kernel::kGroup), Kernel(a.W, x, kept, logits, a.N, a.K));
     };
     emit(a.planar ? rescore.template operator()<true>() : rescore.template operator()<false>());
-    emit(launch_band_argmax(q, kept, logits, keep, out));
+    emit(launch_band_argmax(q, kept, logits, keep, out, out_margin));
 #endif
 }
 

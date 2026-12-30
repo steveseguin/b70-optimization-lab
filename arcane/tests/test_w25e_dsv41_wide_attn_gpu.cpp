@@ -7,8 +7,8 @@
 #include <type_traits>
 
 using namespace b70::dsv41_attn;
-static_assert(kMaxWideSlots == 64 && kKernelMaxSlots == 16 && std::is_trivially_copyable_v<WideAttnSlots> &&
-              std::is_trivially_copyable_v<WideTopkSlots>);
+static_assert(kMaxWideSlots == 128 && kWide32Slots == 32 && kKernelMaxSlots == 16 &&
+              std::is_trivially_copyable_v<WideAttnSlots> && std::is_trivially_copyable_v<WideTopkSlots>);
 
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
 int main() { return 0; }
@@ -21,7 +21,8 @@ int main() { return 0; }
 
 namespace {
 using Half = sycl::half;
-constexpr int N = kMaxWideSlots, C = 8193, D = kHeads * kHeadDim, I = kIdxHeads * kIdxDim;
+constexpr int N = 64, C = 8193, D = kHeads * kHeadDim, I = kIdxHeads * kIdxDim;
+static_assert(kMaxWideSlots >= N);
 constexpr int R = kSwa * kHeadDim, B = kCandTopKBlocks;
 constexpr size_t S = select_scratch_floats_needed(1);
 constexpr auto variant = MlaDpasVariant::H32_SPLIT_SLM;
@@ -286,7 +287,7 @@ struct Test {
                                                   wide.scores, M*S - 1, wide.idx, M*S); }, "short scores");
         M = 0;
         rejects(tiled, "empty M");
-        M = N + 1;
+        M = kMaxWideSlots + 1;
         rejects(topk, "oversize M");
         M = 4;
         std::puts("NEGATIVE_IO PASS");

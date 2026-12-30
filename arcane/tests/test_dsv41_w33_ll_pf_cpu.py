@@ -11,8 +11,10 @@ no icpx/ocloc, no engine build):
    - Q6_K `210 B` (`105` `uint16_t`) odd/even superblock dword alignment math (`b = 0..31`, verifying byte offsets
      and extracted values of `ql`, `qh`, `scales`, `d` for both `b%2==0` and `b%2==1`, plus tight packed ASan bounds).
    - `ranges_ok` simulation: 64-byte alignment, null, zero bytes, `uintptr_t` overflow, pairwise overlap rejection.
-   - Supported 4 dominant MoE formats (`GGML_IQ2_XXS`, `GGML_IQ2_S`, `GGML_IQ3_XXS`, `GGML_IQ1_S`) and 6 Q6_K shapes
-     (`wq_b 32768x1280`, `wo_b 5120x8192`, `wo_a 8x1024x4096`, `wq_a 1280x5120`, `dual_qkv 1280+512x5120`, `engram 25600x6144`).
+   - Production MoE format policy compiled directly from `deepseek41_lossless_moe_pf_fast.hpp` (`GGML_IQ2_XXS`,
+     `GGML_IQ2_XS`, `GGML_IQ2_S`, `GGML_IQ3_XXS`, `GGML_IQ1_S`, rejecting `GGML_IQ1_M` / `GGML_Q2_K` / `GGML_Q6_K`)
+     and 6 Q6_K shapes (`wq_b 32768x1280`, `wo_b 5120x8192`, `wo_a 8x1024x4096`, `wq_a 1280x5120`,
+     `dual_qkv 1280+512x5120`, `engram 25600x6144`).
 2. Track A source markers (strict under `--require-track-a` or `W33_REQUIRE_TRACK_A=1`; otherwise print
    `TRACK_A_PENDING_NOTE` and pass, matching the parallel-track convention).
    (`W33B1` Q6_K was dropped zero-sunk-cost after Card 4 benchmarks: 0-ULP 383/383 and 0 spills, but 0.572x-0.863x baseline.)
@@ -32,6 +34,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "arcane" / "src" / "models"
 MOE_HEADER = MODELS / "deepseek41_lossless_moe_pf_fast.hpp"
+W33A_GPU_TEST = ROOT / "arcane" / "tests" / "test_w33a_dsv41_ll_moe_pf_fast_gpu.cpp"
 SLICE_HEADER = MODELS / "deepseek41_lossless_prefill_slice.hpp"
 PF_BASE_HEADER = MODELS / "deepseek41_lossless_pf_fast.hpp"
 GRAPH_HEADER = MODELS / "deepseek41_graph.hpp"
@@ -72,6 +75,8 @@ def extract_block(text: str, anchor: str) -> str:
 
 
 CPP_SIMULATION = r'''
+#include "deepseek41_lossless_moe_pf_fast.hpp"
+
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -87,6 +92,7 @@ CPP_SIMULATION = r'''
 
 // GGML type IDs mirrored from arcane/include/loaders/ggml_types.hpp (checked against ggml_types.hpp in Python).
 enum GgmlType : uint32_t {
+    GGML_Q2_K = 10,
     GGML_Q5_K = 13,
     GGML_Q6_K = 14,
     GGML_IQ2_XXS = 16,
@@ -431,16 +437,14 @@ static void check_ranges_ok() {
     std::printf("W33_RANGES_OK_SIM ok\n");
 }
 
-// ---- 4. Supported MoE formats and 6 Q6_K shapes ----
-static bool moe_format_supported(uint32_t type) noexcept {
-    return type == GGML_IQ2_XXS || type == GGML_IQ2_S || type == GGML_IQ3_XXS || type == GGML_IQ1_S;
-}
+// ---- 4. Production MoE format policy (from deepseek41_lossless_moe_pf_fast.hpp) and 6 Q6_K shapes ----
+namespace llm = b70::dsv41_ll_moe_pf_fast;
+
 static bool moe_shape_ok(uint32_t type, int K, int FF, int n_local, int n_hits, float limit) noexcept {
-    constexpr int kMaxPrefillHits = 16384;
-    if (!moe_format_supported(type)) return false;
-    if (K != 5120 || FF != 2304 || n_local != 64) return false;
+    if (!llm::supported_format(type)) return false;
+    if (K != llm::kEmbd || FF != llm::kFf || n_local != llm::kExperts) return false;
     if (K % 256 != 0 || FF % 256 != 0) return false;
-    if (n_hits < 1 || n_hits > kMaxPrefillHits) return false;
+    if (n_hits < 1 || n_hits > llm::kMaxHits) return false;
     if (!(limit > 0.0f) || !std::isfinite(limit)) return false;
     return true;
 }
@@ -473,18 +477,49 @@ static bool q6_m_ok(Q6Family f, int M, bool engram_env_on, bool in_order) noexce
 }
 
 static void check_formats_and_q6k_shapes() {
-    // 4 dominant MoE formats supported; others rejected.
-    for (uint32_t t : {uint32_t(GGML_IQ2_XXS), uint32_t(GGML_IQ2_S), uint32_t(GGML_IQ3_XXS), uint32_t(GGML_IQ1_S)}) {
-        require(moe_format_supported(t), "4 dominant MoE formats supported");
+    // All 5 production MoE formats (W33A + W34B1 IQ2_XS) supported via actual header predicates; others rejected.
+    constexpr uint32_t supported_fmts[5] = {
+        uint32_t(GGML_IQ2_XXS), uint32_t(GGML_IQ2_XS), uint32_t(GGML_IQ2_S),
+        uint32_t(GGML_IQ3_XXS), uint32_t(GGML_IQ1_S),
+    };
+    for (uint32_t t : supported_fmts) {
+        require(llm::supported_format(t), "all 5 production MoE formats supported");
+        require(llm::format_pass_enabled(t, true) && llm::format_pass_enabled(t, false),
+                "all 5 production MoE formats enabled for gate_up and down");
+        require(llm::gate_up_pass_enabled(t, t) && llm::down_pass_enabled(t),
+                "decoupled gate_up/down pass helpers accept supported formats");
+        require(llm::block_bytes(t) > 0 && llm::grid_bytes(t) > 0, "valid block/grid bytes");
+        require(llm::group_hits(t) == (t == GGML_IQ3_XXS ? llm::kMinGroupCap : llm::kMaxGroup),
+                "group_hits matches production cap");
         require(moe_shape_ok(t, 5120, 2304, 64, 256, 10.0f), "valid GateUp MoE geometry accepted");
         require(!moe_shape_ok(t, 5120, 2304, 32, 256, 10.0f), "wrong n_local rejected");
         require(!moe_shape_ok(t, 5120, 2304, 64, 0, 10.0f), "n_hits=0 rejected");
         require(!moe_shape_ok(t, 5120, 2304, 64, 256, 0.0f), "zero clamp_limit rejected");
         require(!moe_shape_ok(t, 5120, 2304, 64, 256, std::numeric_limits<float>::infinity()), "inf limit rejected");
         require(!moe_shape_ok(t, 5120, 2304, 64, 256, std::numeric_limits<float>::quiet_NaN()), "NaN limit rejected");
+        for (uint32_t d : supported_fmts) {
+            require(llm::supported_block(t, t, d), "all 5x5 supported gate/up/down pairs accepted");
+            const uint32_t other = (t == supported_fmts[0]) ? supported_fmts[1] : supported_fmts[0];
+            require(!llm::supported_block(t, other, d), "mismatched gate/up rejected");
+            require(!llm::gate_up_pass_enabled(t, other), "mismatched gate/up rejected by gate_up_pass_enabled");
+        }
     }
-    require(!moe_format_supported(GGML_IQ1_M) && !moe_format_supported(GGML_IQ2_XS) && !moe_format_supported(GGML_Q6_K),
-            "IQ1_M / IQ2_XS / Q6_K not in 4-format MoE fast path");
+    require(llm::block_bytes(GGML_IQ2_XS) == 74 && llm::grid_bytes(GGML_IQ2_XS) == 4096 &&
+                llm::group_hits(GGML_IQ2_XS) == 12,
+            "IQ2_XS exact block_bytes/grid_bytes/group_hits");
+    for (uint32_t bad : {uint32_t(GGML_IQ1_M), uint32_t(GGML_Q2_K), uint32_t(GGML_Q6_K)}) {
+        require(!llm::supported_format(bad) && !llm::format_pass_enabled(bad, true) &&
+                    !llm::format_pass_enabled(bad, false) && !llm::gate_up_pass_enabled(bad, bad) &&
+                    !llm::down_pass_enabled(bad) && !llm::supported_block(bad, bad, GGML_IQ2_S) &&
+                    !llm::supported_block(GGML_IQ2_S, GGML_IQ2_S, bad),
+                "unsupported formats (IQ1_M / Q2_K / Q6_K) rejected across all policy helpers");
+    }
+    {
+        llm::ModeScope on(llm::Mode::on);
+        require(llm::supported_block(GGML_IQ2_XS, GGML_IQ2_XS, GGML_IQ2_S), "Mode::on accepts IQ2_XS + IQ2_S");
+        require(!llm::supported_block(GGML_IQ1_M, GGML_IQ1_M, GGML_IQ2_S), "Mode::on still rejects IQ1_M");
+        require(!llm::supported_block(GGML_IQ2_S, GGML_IQ2_S, GGML_Q2_K), "Mode::on still rejects Q2_K");
+    }
     require(q6k_rb(5120) == 20u * 210u && q6k_rb(2304) == 9u * 210u, "K=5120 -> 20 blocks, K=2304 -> 9 blocks");
     require(5120 / 256 == 20 && 2304 / 256 == 9, "GateUp 20 and Down 9 exact 256-K blocks");
 
@@ -583,16 +618,42 @@ class DeepSeek41W33LlPfCpuTests(unittest.TestCase):
             self.assertIn(token, slice_src)
 
         gguf_src = GGUF_HEADER.read_text(encoding="utf-8")
-        for name, val in (("GGML_Q5_K", 13), ("GGML_Q6_K", 14), ("GGML_IQ2_XXS", 16), ("GGML_IQ2_XS", 17),
-                          ("GGML_IQ3_XXS", 18), ("GGML_IQ1_S", 19), ("GGML_IQ2_S", 22), ("GGML_IQ1_M", 29)):
+        for name, val in (("GGML_Q2_K", 10), ("GGML_Q5_K", 13), ("GGML_Q6_K", 14), ("GGML_IQ2_XXS", 16),
+                          ("GGML_IQ2_XS", 17), ("GGML_IQ3_XXS", 18), ("GGML_IQ1_S", 19), ("GGML_IQ2_S", 22),
+                          ("GGML_IQ1_M", 29)):
             self.assertIsNotNone(re.search(rf"\b{name}\s*=\s*{val}\b", gguf_src),
                                  f"{name} == {val} in ggml_types.hpp matches C++ simulation enum")
         print("W33 baseline anchors & GGML IDs PASS", flush=True)
 
+    def test_w33a_gpu_fixture_never_submits_supported_iq2xs_dummy_pointers(self) -> None:
+        """Issue #674 regression guard: W33A guards() must not pass supported GGML_IQ2_XS into dummy-address refusal."""
+        src = W33A_GPU_TEST.read_text(encoding="utf-8")
+        guards_blk = extract_block(src, "void guards(")
+        # Find the unsupported-format refusal loop inside guards().
+        m = re.search(r"for\s*\(\s*uint32_t\s+t\s*:\s*\{([^}]+)\}\s*\)", guards_blk)
+        self.assertIsNotNone(m, "guards() must retain an unsupported-format refusal loop")
+        refusal_fmts = m.group(1)
+        self.assertNotIn("GGML_IQ2_XS", refusal_fmts,
+                         "GGML_IQ2_XS is supported since W34B1 and must NOT enter dummy-pointer refusal loop")
+        self.assertIn("GGML_IQ1_M", refusal_fmts)
+        self.assertIn("GGML_Q2_K", refusal_fmts)
+
+        pair_blk = extract_block(src, "void pair_checks(")
+        for fmt in ("GGML_IQ2_XXS", "GGML_IQ2_XS", "GGML_IQ2_S", "GGML_IQ3_XXS", "GGML_IQ1_S"):
+            self.assertIn(fmt, pair_blk, f"pair_checks() must cover supported format {fmt}")
+        self.assertNotIn("!llm::supported_block(GGML_IQ2_XS", pair_blk,
+                         "pair_checks() must treat IQ2_XS as positively supported, not rejected")
+        print("W33A GPU guard regression check PASS", flush=True)
+
     def test_cpp_asan_ubsan_simulation(self) -> None:
         flags = [
-            "-O2", "-std=c++20", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
+            "-O2", "-std=c++20", "-DB70_SHARED_HOST_ONLY",
+            "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
             "-g", "-no-pie", "-fno-sanitize-recover=all",
+            f"-I{ROOT / 'arcane' / 'include'}",
+            f"-I{ROOT / 'arcane' / 'include' / 'loaders'}",
+            f"-I{ROOT / 'arcane' / 'include' / 'runtime'}",
+            f"-I{MODELS}",
         ]
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
                    UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")

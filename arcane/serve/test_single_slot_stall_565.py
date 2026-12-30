@@ -134,10 +134,147 @@ class SingleSlotStallTest(unittest.TestCase):
         args = ["--engine-bin", "fake", "--model", "fake.gguf"]
         with patch.dict(os.environ, B70_SERVER_STALL_TIMEOUT="75"):
             parser = server.build_arg_parser()
-            self.assertEqual(parser.parse_args(args).stall_timeout, 75)
+            parsed = parser.parse_args(args)
+            self.assertEqual(parsed.stall_timeout, 75)
+            self.assertIsNone(parsed.prefill_stall_timeout)
             self.assertEqual(parser.parse_args(args + ["--stall-timeout", "90"]).stall_timeout, 90)
+            self.assertEqual(parser.parse_args(args + ["--prefill-stall-timeout", "900"]).prefill_stall_timeout, 900)
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args(args + ["--stall-timeout", "nan"])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(args + ["--prefill-stall-timeout", "0"])
+        with patch.dict(os.environ, B70_PREFILL_STALL_TIMEOUT="600"):
+            parser = server.build_arg_parser()
+            self.assertEqual(parser.parse_args(args).prefill_stall_timeout, 600)
+            self.assertEqual(parser.parse_args(args + ["--prefill-stall-timeout", "420"]).prefill_stall_timeout, 420)
+
+    def test_separate_prefill_stall_budget_allows_long_prefill_while_catching_decode_stall(self):
+        """#568: healthy prefill exceeding decode stall budget completes & next request succeeds,
+        while a decode stall still trips promptly at the shorter decode budget."""
+        for cancel_cap in (False, True):
+            with self.subTest(cancel_cap=cancel_cap):
+                child = subprocess.Popen([sys.executable, "-u", "-c", """
+import sys, time
+cancel = sys.argv[1] == "1"
+print("@@CAP g2=1" + (" cancel=1" if cancel else ""), flush=True)
+print("@@READY ctx=65536 slots=1", flush=True)
+req = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if line == "Q":
+        break
+    if line == "R":
+        print("@@OK", flush=True)
+    elif line.startswith("F ") or line.startswith("KP "):
+        req += 1
+        if req == 1:
+            time.sleep(0.42)  # exceeds 0.18s decode stall_timeout, within 1.5s prefill_stall_timeout
+        print("@@FED 2 101 10.0", flush=True)
+    elif line.startswith("G2 ") or line.startswith("G "):
+        if req <= 2:
+            print(f"@@TOK {100 + req}", flush=True)
+            print(f"@@TOK {200 + req}", flush=True)
+            print("@@DONE 2 5.0", flush=True)
+        else:
+            print("@@TOK 301", flush=True)
+            time.sleep(5)  # stall during decode
+""", "1" if cancel_cap else "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+                with child, patch.object(server.subprocess, "Popen", return_value=child):
+                    pool = fixtures.spawn(["0"], stall_timeout=0.18, prefill_stall_timeout=1.5)
+                    engine = pool.primary.engine
+                    self.assertEqual(engine._stall_timeout, 0.18)
+                    self.assertEqual(engine._prefill_stall_timeout, 1.5)
+                    with contextlib.closing(pool), contextlib.redirect_stderr(io.StringIO()) as log:
+                        out1 = []
+                        engine.generate([11, 12], 4, [], out1.append)
+                        self.assertEqual(out1, [101, 201])
+                        self.assertFalse(pool.all_retired())
+
+                        out2 = []
+                        engine.generate([13, 14], 4, [], out2.append)
+                        self.assertEqual(out2, [102, 202])
+                        self.assertFalse(pool.all_retired())
+
+                        started = time.monotonic()
+                        out3 = []
+                        with self.assertRaisesRegex(server.WorkerPipeError, "timed out"):
+                            engine.generate([15, 16], 4, [], out3.append)
+                        elapsed = time.monotonic() - started
+                        self.assertEqual(out3, [301])
+                        # Must trip near the 0.18s decode budget, well below the 1.5s prefill budget.
+                        self.assertLess(elapsed, 0.9)
+                        self.assertTrue(pool.all_retired())
+                        err_log = log.getvalue()
+                        self.assertIn("stalled for 0.18s", err_log)
+                        self.assertIn("phase=decode", err_log)
+                        self.assertIn("cmd=G2", err_log)
+
+    def test_truly_stalled_prefill_retires_and_queued_caller_never_consumes_late_reply(self):
+        """#568: prefill exceeding prefill_stall_timeout retires cleanly with phase/cmd/timeout log,
+        and a queued caller gets WorkerPipeError rather than consuming any late @@FED/@@TOK."""
+        for cancel_cap in (False, True):
+            with self.subTest(cancel_cap=cancel_cap):
+                child = subprocess.Popen([sys.executable, "-u", "-c", """
+import sys, time
+cancel = sys.argv[1] == "1"
+print("@@CAP g2=1" + (" cancel=1" if cancel else ""), flush=True)
+print("@@READY ctx=65536 slots=1", flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if line == "Q":
+        break
+    if line == "R":
+        print("@@OK", flush=True)
+    elif line.startswith("F ") or line.startswith("KP "):
+        time.sleep(0.9)  # exceeds 0.35s prefill_stall_timeout, then attempts a late reply
+        try:
+            print("@@FED 2 999 900.0", flush=True)
+            print("@@TOK 999", flush=True)
+            print("@@DONE 1 1.0", flush=True)
+        except BrokenPipeError:
+            pass
+        time.sleep(5)
+""", "1" if cancel_cap else "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+                with child, patch.object(server.subprocess, "Popen", return_value=child):
+                    pool = fixtures.spawn(["0"], stall_timeout=0.15, prefill_stall_timeout=0.35)
+                    engine = pool.primary.engine
+                    entered = threading.Event()
+                    queued = threading.Event()
+
+                    def queued_peer():
+                        self.assertTrue(entered.wait(2))
+                        queued.set()
+                        return engine.encode_text("SECRET_USER_PROMPT")
+
+                    with contextlib.closing(pool), concurrent.futures.ThreadPoolExecutor(1) as executor, \
+                            contextlib.redirect_stderr(io.StringIO()) as log:
+                        orig_write = engine._write_all_guarded if cancel_cap else engine._write_all
+
+                        def notify_write(*args, **kwargs):
+                            if engine.lock.locked():
+                                entered.set()
+                                self.assertTrue(queued.wait(2))
+                            return orig_write(*args, **kwargs)
+
+                        target_attr = "_write_all_guarded" if cancel_cap else "_write_all"
+                        with patch.object(engine, target_attr, notify_write):
+                            started = time.monotonic()
+                            peer = executor.submit(queued_peer)
+                            with self.assertRaisesRegex(server.WorkerPipeError, "timed out"):
+                                engine.generate([42, 43], 4, [], lambda _: None)
+                            with self.assertRaises(server.WorkerPipeError):
+                                peer.result(timeout=2)
+                        elapsed = time.monotonic() - started
+                        self.assertGreaterEqual(elapsed, 0.30)
+                        self.assertLess(elapsed, 1.5)
+                        self.assertTrue(pool.all_retired())
+                        self.assertFalse(engine.lock.locked())
+                        self.assertIsNotNone(child.returncode)
+                        err_log = log.getvalue()
+                        self.assertIn("stalled for 0.35s", err_log)
+                        self.assertIn("phase=prefill", err_log)
+                        self.assertIn("cmd=KP" if cancel_cap else "cmd=F", err_log)
+                        self.assertNotIn("SECRET_USER_PROMPT", err_log)
 
     def test_unresponsive_worker_releases_queued_tokenizer(self):
         for phase, threaded in (("prefill", False), ("decode", True), ("write", False)):
@@ -366,6 +503,74 @@ sys.exit(0)
                 self.assertIsNotNone(child.returncode)
                 self.assertFalse(writer._thread.is_alive())
 
+    def test_slow_write_within_budget_succeeds_and_keeps_writer(self):
+        # Slow reader pauses 35ms per 4 KiB chunk across a ~48 KiB command (>0.3s total),
+        # crossing _PipeWriter.write()'s 0.2s poll interval while still succeeding well
+        # within the 3.0s stall_timeout budget.
+        child, pool = self.spawn_child("""
+import hashlib, sys, time
+print("@@READY ctx=65536 slots=1")
+pending = bytearray()
+while True:
+    part = sys.stdin.buffer.read1(4096)
+    if not part:
+        break
+    pending.extend(part)
+    while b"\\n" in pending:
+        line, _, tail = pending.partition(b"\\n")
+        pending = bytearray(tail)
+        if line == b"Q":
+            sys.exit(0)
+        print("@@HASH " + hashlib.sha256(line).hexdigest(), flush=True)
+    if pending:
+        time.sleep(0.035)
+""", 3.0)
+        engine = pool.primary.engine
+        writer = engine._pipe_writer
+        self.assertIsNotNone(writer)
+        wire = b"F " + b"12345 " * 8000 + b"\n"  # ~48 KiB
+        started = time.monotonic()
+        with engine.lock:
+            engine._write_all(wire)
+            self.assertEqual(engine._readline_bytes().strip(),
+                             b"@@HASH " + hashlib.sha256(wire[:-1]).hexdigest().encode())
+            # Follow-up small command reuses the exact same writer thread cleanly.
+            engine._write_all(b"R\n")
+            self.assertEqual(engine._readline_bytes().strip(),
+                             b"@@HASH " + hashlib.sha256(b"R").hexdigest().encode())
+        elapsed = time.monotonic() - started
+        self.assertGreater(elapsed, 0.2, "expected slow write to cross 0.2s poll interval")
+        self.assertLess(elapsed, 2.5)
+        self.assertIs(engine._pipe_writer, writer)
+        self.assertFalse(engine.broken)
+        pool.close()
+        self.assertEqual(child.returncode, 0)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_repeated_stalled_write_restarts_leak_no_threads_or_children(self):
+        def stdin_threads():
+            return [t for t in threading.enumerate() if t.name == "arcane-engine-stdin" and t.is_alive()]
+
+        base_threads = len(stdin_threads())
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                child, pool = self.spawn_child("""
+import time
+print("@@READY ctx=65536 slots=1")
+time.sleep(5)
+""", 0.15)
+                engine = pool.primary.engine
+                writer = engine._pipe_writer
+                started = time.monotonic()
+                with contextlib.redirect_stderr(io.StringIO()), engine.lock:
+                    with self.assertRaisesRegex(server.WorkerPipeError, "stdin write timed out"):
+                        engine._write_all(b"F " + b"12345 " * 50000 + b"\n")
+                self.assertLess(time.monotonic() - started, 2.0)
+                pool.close()
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(writer._thread.is_alive())
+        self.assertEqual(len(stdin_threads()), base_threads)
+
 
 class PipeWriterOwnershipTest(unittest.TestCase):
     def test_pending_write_does_not_hold_close_or_reuse_parent_descriptor(self):
@@ -402,3 +607,74 @@ class PipeWriterOwnershipTest(unittest.TestCase):
         self.assertFalse(writer._thread.is_alive())
         with self.assertRaises(OSError):
             os.fstat(writer._fd)
+
+    def test_no_command_reuse_after_partial_write_timeout(self):
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        drainer = None
+        try:
+            with self.assertRaises(TimeoutError):
+                writer.write(b"x" * (1024 * 1024), time.monotonic() + 0.1)
+            # Even before close(), a second command cannot reuse a timed-out writer.
+            with self.assertRaises(BrokenPipeError):
+                writer.write(b"R\n", time.monotonic() + 1.0)
+            # Even if the reader drains and unblocks the first write, the poisoned
+            # writer must still refuse any subsequent command.
+            drained = bytearray()
+
+            def drain():
+                while True:
+                    chunk = os.read(rd, 65536)
+                    if not chunk:
+                        break
+                    drained.extend(chunk)
+
+            drainer = threading.Thread(target=drain, daemon=True)
+            drainer.start()
+            # Give the writer thread a moment to observe the drained pipe and finish its failed call.
+            time.sleep(0.05)
+            with self.assertRaises(BrokenPipeError):
+                writer.write(b"R\n", time.monotonic() + 1.0)
+        finally:
+            os.close(fd)
+            writer.close()
+            if drainer is not None:
+                drainer.join(timeout=2)
+            os.close(rd)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_single_writer_thread_hot_path_overhead_bounded(self):
+        rd, fd = os.pipe()
+        writer = server._PipeWriter(fd)
+        total_bytes = 500 * len(b"G2 1\n")
+        received = bytearray()
+
+        def consume():
+            while len(received) < total_bytes:
+                chunk = os.read(rd, 65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+
+        reader = threading.Thread(target=consume, daemon=True)
+        reader.start()
+        try:
+            thread_ident = writer._thread.ident
+            before_threads = len([t for t in threading.enumerate() if t.name == "arcane-engine-stdin"])
+            started = time.perf_counter()
+            deadline = time.monotonic() + 5.0
+            for _ in range(500):
+                writer.write(b"G2 1\n", deadline)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            after_threads = len([t for t in threading.enumerate() if t.name == "arcane-engine-stdin"])
+            self.assertEqual(writer._thread.ident, thread_ident)
+            self.assertEqual(after_threads, before_threads)
+            self.assertLess(elapsed_ms / 500.0, 5.0, f"hot-path write too slow: {elapsed_ms / 500.0:.3f} ms/cmd")
+            print(f"pipe_writer hot-path: 500 small writes in {elapsed_ms:.2f} ms ({elapsed_ms * 2.0:.1f} us/cmd)")
+        finally:
+            os.close(fd)
+            writer.close()
+            reader.join(timeout=2)
+            os.close(rd)
+        self.assertEqual(len(received), total_bytes)
+        self.assertFalse(writer._thread.is_alive())

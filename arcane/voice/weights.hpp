@@ -490,7 +490,9 @@ public:
             if (sh.kind != json_detail::JsonValue::Kind::Array) {
                 throw std::runtime_error("safetensors: shape must be array in " + kv.first);
             }
-            uint64_t numel = 1;
+            const uint64_t esz = dtype_size(m.dtype);
+            bool has_zero = false;
+            m.shape.reserve(sh.arr.size());
             for (const auto& d : sh.arr) {
                 if (d.kind != json_detail::JsonValue::Kind::Number ||
                     (!d.text.empty() && d.text[0] == '-')) {
@@ -500,13 +502,20 @@ public:
                 if (dim > static_cast<uint64_t>(INT64_MAX)) {
                     throw std::runtime_error("safetensors: invalid shape dimension in " + kv.first);
                 }
-                if (dim != 0 && numel > data_size_ / dim + 1) {
-                    throw std::runtime_error("safetensors: shape element count overflow in " + kv.first);
-                }
-                numel *= dim;
+                if (dim == 0) has_zero = true;
                 m.shape.push_back(static_cast<int64_t>(dim));
             }
-            const uint64_t esz = dtype_size(m.dtype);
+            uint64_t numel = has_zero ? 0 : 1;
+            if (!has_zero) {
+                const uint64_t max_elems = data_size_ / esz;
+                for (const int64_t sdim : m.shape) {
+                    const uint64_t dim = static_cast<uint64_t>(sdim);
+                    if (numel > max_elems / dim) {
+                        throw std::runtime_error("safetensors: shape element count overflow in " + kv.first);
+                    }
+                    numel *= dim;
+                }
+            }
             if (numel > data_size_ / esz) {
                 throw std::runtime_error("safetensors: tensor byte size exceeds file data section: " + kv.first);
             }

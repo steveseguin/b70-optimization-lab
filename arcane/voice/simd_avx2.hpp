@@ -25,12 +25,16 @@
 // cl emits explicit intrinsics without /arch:AVX2. Keep them out of the
 // baseline entry points, including when the linker runs code generation.
 #define ARCANE_VOICE_TARGET_AVX2 __declspec(noinline)
+// Internal AVX2 helpers called strictly from inside ARCANE_VOICE_TARGET_AVX2 entry points.
+#define ARCANE_VOICE_INLINE_AVX2 __forceinline
 #else
 #define ARCANE_VOICE_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define ARCANE_VOICE_INLINE_AVX2 __attribute__((target("avx2,fma,f16c"), always_inline)) inline
 #endif
 #else
 #define ARCANE_VOICE_SIMD_X86 0
 #define ARCANE_VOICE_TARGET_AVX2
+#define ARCANE_VOICE_INLINE_AVX2 inline
 #endif
 
 namespace arcane::voice::simd {
@@ -295,7 +299,7 @@ inline void snake_f32(const float* x, float* y, size_t n, float alpha = 1.0f) {
 #if ARCANE_VOICE_SIMD_X86
 namespace simd_detail {
 
-ARCANE_VOICE_TARGET_AVX2 inline float hsum256_ps(__m256 v) {
+ARCANE_VOICE_INLINE_AVX2 float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 s = _mm_add_ps(lo, hi);
@@ -306,7 +310,7 @@ ARCANE_VOICE_TARGET_AVX2 inline float hsum256_ps(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-ARCANE_VOICE_TARGET_AVX2 inline __m256 exp256_ps(__m256 x) {
+ARCANE_VOICE_INLINE_AVX2 __m256 exp256_ps(__m256 x) {
     const __m256 max_x = _mm256_set1_ps(88.3762626647949f);
     const __m256 min_x = _mm256_set1_ps(-88.3762626647949f);
     const __m256 nan_mask = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
@@ -338,7 +342,7 @@ ARCANE_VOICE_TARGET_AVX2 inline __m256 exp256_ps(__m256 x) {
     return res;
 }
 
-ARCANE_VOICE_TARGET_AVX2 inline __m256 sin256_ps(__m256 x) {
+ARCANE_VOICE_INLINE_AVX2 __m256 sin256_ps(__m256 x) {
     const __m256 orig_x = x;
     const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u)));
     __m256 sign = _mm256_and_ps(x, sign_mask);
@@ -367,6 +371,9 @@ ARCANE_VOICE_TARGET_AVX2 inline __m256 sin256_ps(__m256 x) {
     res = _mm256_xor_ps(res, _mm256_and_ps(neg_mask, sign_mask));
     res = _mm256_xor_ps(res, sign);
     // Large |x| loses float range-reduction precision (and Inf/NaN must match std::sin).
+    if (_mm256_movemask_ps(_mm256_cmp_ps(ax, _mm256_set1_ps(1e5f), _CMP_LT_OQ)) == 0xFF) {
+        return res;
+    }
     alignas(32) float in_lanes[8];
     alignas(32) float out_lanes[8];
     _mm256_store_ps(in_lanes, orig_x);
@@ -402,7 +409,7 @@ ARCANE_VOICE_TARGET_AVX2 inline void f32_to_f16(const float* src, uint16_t* dst,
     for (; i < n; ++i) dst[i] = f32_to_f16_bits_scalar(src[i]);
 }
 
-ARCANE_VOICE_TARGET_AVX2 inline float dot_f32(const float* a, const float* b, size_t n) {
+ARCANE_VOICE_INLINE_AVX2 float dot_f32_body(const float* a, const float* b, size_t n) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     size_t i = 0;
@@ -416,7 +423,7 @@ ARCANE_VOICE_TARGET_AVX2 inline float dot_f32(const float* a, const float* b, si
     return r;
 }
 
-ARCANE_VOICE_TARGET_AVX2 inline float dot_f32_f16(const float* a, const uint16_t* b_h, size_t n) {
+ARCANE_VOICE_INLINE_AVX2 float dot_f32_f16_body(const float* a, const uint16_t* b_h, size_t n) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     size_t i = 0;
@@ -432,10 +439,18 @@ ARCANE_VOICE_TARGET_AVX2 inline float dot_f32_f16(const float* a, const uint16_t
     return r;
 }
 
+ARCANE_VOICE_TARGET_AVX2 inline float dot_f32(const float* a, const float* b, size_t n) {
+    return dot_f32_body(a, b, n);
+}
+
+ARCANE_VOICE_TARGET_AVX2 inline float dot_f32_f16(const float* a, const uint16_t* b_h, size_t n) {
+    return dot_f32_f16_body(a, b_h, n);
+}
+
 ARCANE_VOICE_TARGET_AVX2 inline void gemv_f32(const float* w, const float* x, float* y,
                                               size_t rows, size_t cols, bool accum) {
     for (size_t r = 0; r < rows; ++r) {
-        float v = dot_f32(w + r * cols, x, cols);
+        float v = dot_f32_body(w + r * cols, x, cols);
         if (accum) y[r] += v; else y[r] = v;
     }
 }
@@ -443,7 +458,7 @@ ARCANE_VOICE_TARGET_AVX2 inline void gemv_f32(const float* w, const float* x, fl
 ARCANE_VOICE_TARGET_AVX2 inline void gemv_f32_f16(const uint16_t* w, const float* x, float* y,
                                                   size_t rows, size_t cols, bool accum) {
     for (size_t r = 0; r < rows; ++r) {
-        float v = dot_f32_f16(x, w + r * cols, cols);
+        float v = dot_f32_f16_body(x, w + r * cols, cols);
         if (accum) y[r] += v; else y[r] = v;
     }
 }

@@ -1,0 +1,119 @@
+{
+  "schema": "muse-676-685-live-v1",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, Card 0)",
+  "driver": "1.18.40734+11",
+  "git_commit_676": "fd610cefa8",
+  "git_commit_685_pre_fix": "a30a77a4b5",
+  "git_commit_685_seal": "0abce0a672",
+  "git_head_685_seal": "ede9cfe6ed",
+  "total_new_gpu_faults": 0,
+  "TOTAL_NEW_GPU_FAULTS": 0,
+  "issue_676": {
+    "status": "PASS",
+    "journal_since_utc": "2026-12-30 07:04:37",
+    "total_checks": 9560,
+    "total_failures": 0,
+    "tests": [
+      {
+        "source": "arcane/tests/test_muse_2x_gqa16_q8_slm_gpu.cpp",
+        "args": ["--verify"],
+        "verdict": "GPU_MUSE_2X_GQA_SLM PASS",
+        "checks": 4001,
+        "failures": 0,
+        "skips": 64,
+        "skip_note": "64 SKIPPED s=4 (insufficient tiles) cases",
+        "regime_children": "11 DISPATCH_ENV_CHILD passed (2x S8_V2=1: 32/32 each, 6x S8_V2=1: 25/25 each, 3x S8_V2=0: 39/39 each)"
+      },
+      {
+        "source": "arcane/tests/test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp",
+        "defines": ["-DW2H_PARTS=1"],
+        "args": ["--no-bench"],
+        "verdict": "GPU_MUSE_2H_PARTIAL PASS",
+        "checks": 382,
+        "failures": 0,
+        "regime_children": "QKV_M32_CHILD M32_SPLIT=1: 16/16; M32_SPLIT=0: 14/14; STAGE qkv 0.7s"
+      },
+      {
+        "source": "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp",
+        "args": ["--no-bench"],
+        "verdict": "GPU_MUSE_2P_Q8KV PASS",
+        "checks": 5177,
+        "failures": 0,
+        "skips": 9,
+        "skip_note": "gqa poison prepare refused H=32/KV=2 pos=3000 swa=19 (2x each for M=4,7,16 + 1x each for M=17,24,32 = 9)",
+        "regime_children": "4 REGIME_CHILD passed (SLM=0 V2=1, SLM=0 V2=0, SLM=1 V2=1, SLM=1 V2=0: 21/21 each)"
+      }
+    ]
+  },
+  "issue_685_seal": {
+    "status": "PASS",
+    "fix_commit": "0abce0a672",
+    "head_tested": "ede9cfe6ed",
+    "journal_since_utc": "2026-12-30 07:55:27",
+    "journal_baseline_faults": 4543,
+    "journal_after_faults": 4543,
+    "total_new_gpu_faults": 0,
+    "source": "arcane/tests/test_muse_2d_q8p_int8_gpu.cpp",
+    "args": ["--no-bench"],
+    "verdict": "GPU_MUSE_2D_PARTIAL PASS",
+    "exit_code": 0,
+    "checks": 3187,
+    "failures": 0,
+    "stages": {
+      "repack": {"checks": 290, "failures": 0, "time_s": 0.8},
+      "exact": {"checks": 3004, "failures": 0, "time_s": 3.6, "neg_zero_inputs": 1077798, "zero_ulp": true},
+      "accuracy": {"checks_pre_final": 3186, "failures": 0, "time_s": 0.9}
+    },
+    "exact_env_children": [
+      {"config": "AHEAD=1 FAST=1 M8=1 (unset defaults)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit M8=1, AHEAD/FAST unset)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback M8=0, AHEAD/FAST unset)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=0 FAST=1 M8=1 (hierarchy AHEAD=0 overrides M8=1)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=0 M8=1 (hierarchy FAST=0 overrides AHEAD=1 M8=1)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=0 FAST=0 M8=0", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"}
+    ]
+  },
+  "issue_685": {
+    "status": "FAIL",
+    "superseded_by": "issue_685_seal (PASS after 0abce0a672)",
+    "journal_since_utc": "2026-12-30 07:24:04",
+    "source": "arcane/tests/test_muse_2d_q8p_int8_gpu.cpp",
+    "args": ["--no-bench"],
+    "verdict": "GPU_MUSE_2D_PARTIAL FAIL",
+    "checks": 3178,
+    "failures": 46,
+    "exact_0ulp_parity_passed": true,
+    "int8_row_bits_invariance_passed": false,
+    "unresolved_accuracy_failures": true,
+    "wide_n528_n4096_signed_zero_passed": true,
+    "narrow_n128_kpar16_signed_zero_passed": true,
+    "exact_env_children": [
+      {"config": "AHEAD=1 FAST=1 M8=1 (unset defaults)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit M8=1, AHEAD/FAST unset)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback M8=0, AHEAD/FAST unset)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=0 FAST=1 M8=1 (hierarchy AHEAD=0 overrides M8=1)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=1 FAST=0 M8=1 (hierarchy FAST=0 overrides AHEAD=1 M8=1)", "checks": 624, "failures": 9, "only_n512_fixture": true},
+      {"config": "AHEAD=0 FAST=0 M8=0", "checks": 624, "failures": 9, "only_n512_fixture": true}
+    ],
+    "parent_failure_breakdown": {
+      "n512_signed_zero_assertions": 33,
+      "exact_env_child_rollups": 8,
+      "stage_exact_summary_total": 41,
+      "stage_accuracy_int8_row_bits_failures": 5,
+      "stage_accuracy_failed_rows": [
+        "int8 row bits N=4096 K=6656 M=2",
+        "int8 row bits N=4096 K=6656 M=3",
+        "int8 row bits N=4096 K=6656 M=8",
+        "int8 row bits N=4096 K=6656 M=9",
+        "int8 row bits N=4096 K=6656 M=16"
+      ],
+      "note": "check() suppresses stdout after failure #40 (checks=3177 was printed before the final check(stages > 0) at L1351 bringing the total to checks=3178). Running --only accuracy separately revealed the exact 5 int8 row-bits memcmp mismatches vs M=32 (L1107-1114; 174 checks, 5 failures). All 9 synthetic int8 FP64 accuracy checks (6.45e-03..2.75e-02) and QuantKernel sharing checks passed; max measured exact error <= 4.8e-07 (min 0.0e+00 omitted because an unmeasured shape remains zero-initialized at L1085-1093). Unconfirmed hypothesis: the documented M<=16 reduction-order change in arcane/src/models/muse_glimmer_q8p_int8.hpp:1100-1148 may explain the 5 row-bit mismatches."
+    },
+    "root_cause": "Explains 41/46 failures (STAGE exact: 33 parent + 8 child rollups, 72 child assertions); the remaining 5/46 failures (STAGE accuracy int8 row bits N=4096 K=6656 M={2,3,8,9,16}) are separate and unresolved. Wave AA (decc69623f) fills the signed-zero fixture with alternating (-1, 0, -1, 0) int8 codes at FP16 scale 2^-24 and X=2^-126 in BOTH the parent loop (arcane/tests/test_muse_2d_q8p_int8_gpu.cpp:636, asserted at L654) AND the duplicated child loop (L734, asserted at L747). Wide SimtXmxQ80 (N>512) pairs adjacent (2k, 2k+1) so each pair sums -1+0=-1 (-2^-150 -> -0.0f -> +0.0f). N=512 routes to narrow SimtQ80PKpar/launch_gemv_kpar, which pairs (l, l+16); for every even l both lanes are -1, producing (-2^-126 + -2^-126) * 2^-24 = -2^-149 (a non-zero FP32 subnormal). Both launch_gemv_kpar and SimtQ80PKpar matched 0-ULP on line 652; only the invalid same_bits(got, +0.0f) assertion (L654 parent, L747 child) failed (unlike line 668 N=128 kpar16 which uses 16x(-1), 16x(0) and passed)."
+  }
+}

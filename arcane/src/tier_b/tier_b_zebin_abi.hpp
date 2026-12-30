@@ -20,7 +20,19 @@
 
 #include "../../include/tier_b/arcane_tier_b_v0.h"  // layer 1: status codes and the Level Zero table, shared by both
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <bit>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +50,15 @@
 #include <utility>
 #include <vector>
 
-namespace arcane_tb_internal __attribute__((visibility("hidden"))) {
+#ifndef ARCANE_TB_HIDDEN
+#if defined(__GNUC__) || defined(__clang__)
+#define ARCANE_TB_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define ARCANE_TB_HIDDEN
+#endif
+#endif
+
+namespace arcane_tb_internal ARCANE_TB_HIDDEN {
 
 using Status = arcane_tb_status_t;
 
@@ -609,7 +629,13 @@ struct ModuleCore {
     ze_result_t close() {
         const ze_module_handle_t m = std::exchange(module, nullptr);
         const ze_result_t r = m ? l0.zeModuleDestroy(m) : ZE_RESULT_SUCCESS;
-        if (void* const h = std::exchange(loader, nullptr)) dlclose(h);
+        if (void* const h = std::exchange(loader, nullptr)) {
+#ifdef _WIN32
+            ::FreeLibrary(static_cast<HMODULE>(h));
+#else
+            dlclose(h);
+#endif
+        }
         return r;
     }
     ~ModuleCore() { close(); }
@@ -654,12 +680,23 @@ inline void load_ops(ModuleCore& m, const arcane_tb_l0_ops_t* given) {
         return;
     }
     // The caller already has a context, so this is normally one more reference to the loader in use.
+#ifdef _WIN32
+    m.loader = static_cast<void*>(
+        ::LoadLibraryExA("ze_loader.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+#else
     m.loader = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
     require(m.loader != nullptr, ARCANE_TB_ERR_L0_RUNTIME);
     m.l0.struct_size = sizeof m.l0;
+#ifdef _WIN32
+#define TIER_B_LOAD(fn)                                                                                \
+    m.l0.fn = std::bit_cast<decltype(m.l0.fn)>(::GetProcAddress(static_cast<HMODULE>(m.loader), #fn)); \
+    require(m.l0.fn != nullptr, ARCANE_TB_ERR_L0_RUNTIME);
+#else
 #define TIER_B_LOAD(fn)                                                  \
     m.l0.fn = reinterpret_cast<decltype(m.l0.fn)>(dlsym(m.loader, #fn)); \
     require(m.l0.fn != nullptr, ARCANE_TB_ERR_L0_RUNTIME);
+#endif
     TIER_B_L0_FUNCTIONS(TIER_B_LOAD)
 #undef TIER_B_LOAD
 }

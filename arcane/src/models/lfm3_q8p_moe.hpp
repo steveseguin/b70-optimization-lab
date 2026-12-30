@@ -10,9 +10,11 @@
 // xe2_gemv.hpp writes and launch_gemm reads. A bank is its experts one behind the other, each with its own two planes.
 //
 //   M = 1             Lfm3MoeQ8PGateUpActM1Kernel, Lfm3MoeQ8PDownReduceM1Kernel          exact FP32
-//   M >= 2            Lfm3MoeQ8PPlanKernel sorts the (token, k) pairs by expert into tiles of up to 8, on the GPU, then
-//     exact           Lfm3MoeQ8PGateUpActExactKernel, Lfm3MoeQ8PDownReduceExactKernel    the bits of M = 1 for every row
-//     DPAS, M >= 8    Lfm3MoeQ8PQuantXKernel, Lfm3MoeQ8PGateUpActDpasKernel, Lfm3MoeQ8PDownDpasKernel,
+//   M >= 2            Lfm3MoeQ8PPlanKernelT sorts the (token, k) pairs by expert into tiles, on the GPU, then
+//     exact           tiles of up to 8 pairs
+//                     Lfm3MoeQ8PGateUpActExactKernel, Lfm3MoeQ8PDownReduceExactKernel    the bits of M = 1 for every row
+//     DPAS, M >= 8    tiles of up to 16 pairs, so that a load of weights serves two DPAS of 8 rows
+//                     Lfm3MoeQ8PQuantXKernel, Lfm3MoeQ8PGateUpActDpasKernel, Lfm3MoeQ8PDownDpasKernel,
 //                     Lfm3MoeQ8PReduceKernel                                             s8 x s8 -> s32, not lossless
 //
 // Exact is the arithmetic of the scalar Q8_0 kernels of launch_moe_ffn: 16 lanes, lane l takes elements 2 l and 2 l + 1 of a
@@ -97,7 +99,9 @@ static_assert(q8p_expert_bytes(1536, 2048) == 3342336);
 
 inline constexpr int kMaxTopK = 16, kMaxExperts = 256;
 inline constexpr int kMaxPairs = 1024;    // (token, k) of one plan. try_launch_moe_q8p splits a longer M.
-inline constexpr int kTileHits = 8;       // pairs of one expert that a thread takes at once
+inline constexpr int kTileHits = 8;       // exact: pairs of one expert that a thread takes at once
+inline constexpr int kDpasHalfHits = 8;   // rows of one DPAS
+inline constexpr int kDpasTileHits = 2 * kDpasHalfHits;   // DPAS: pairs that share a load of weights
 inline constexpr int kDpasMinRows = 8;    // below, balanced and speed run the exact kernels, too
 
 // Shapes that the kernels below read. Both dimensions in 64s keep every row, expert and activation on a cache line.
@@ -110,7 +114,20 @@ constexpr bool q8p_moe_dpas_shape(int ff_exp, int n_embd) noexcept {
     return ff_exp >= 1024 && ff_exp % 256 == 0 && n_embd >= 1024 && n_embd % 256 == 0;
 }
 constexpr int chunk_rows(int M, int top_k) noexcept { return std::min(M, kMaxPairs / top_k); }
-constexpr int max_tiles(int pairs, int n_experts) noexcept { return std::min(pairs, pairs / kTileHits + n_experts + 1); }
+// Dwords of a tile in the plan: expert, hits, one dword per hit, rounded up to cache lines.
+template <int TILE_HITS>
+inline constexpr int kTileDwords = (TILE_HITS + 2 + 15) / 16 * 16;
+static_assert(kTileDwords<kTileHits> == 16 && kTileDwords<kDpasTileHits> == 32);
+// Every expert, and the ids out of range as one more, can end in a tile that is not full.
+template <int TILE_HITS>
+constexpr int max_tiles_for(int pairs, int n_experts) noexcept { return std::min(pairs, pairs / TILE_HITS + n_experts + 1); }
+constexpr int max_tiles(int pairs, int n_experts) noexcept { return max_tiles_for<kTileHits>(pairs, n_experts); }
+constexpr int max_dpas_tiles(int pairs, int n_experts) noexcept { return max_tiles_for<kDpasTileHits>(pairs, n_experts); }
+// Bytes of the plan: a line for the number of tiles, then the tiles.
+template <int TILE_HITS>
+constexpr size_t plan_bytes(int pairs, int n_experts) noexcept {
+    return 64 + size_t(max_tiles_for<TILE_HITS>(pairs, n_experts)) * size_t(kTileDwords<TILE_HITS>) * 4;
+}
 // Rounded x: 64 bytes per block of 32 (high bytes, low bytes), then one FP32 step per block.
 constexpr size_t record_bytes(int K) noexcept { return (size_t(K) * 2 + size_t(K / 32) * 4 + 63) & ~size_t(63); }
 
@@ -119,12 +136,11 @@ constexpr size_t record_bytes(int K) noexcept { return (size_t(K) * 2 + size_t(K
 constexpr size_t q8p_moe_scratch_bytes(int max_m, int top_k, int n_experts, int ff_exp, int n_embd, bool exact_only = false) noexcept {
     if (max_m <= 0 || !q8p_moe_launchable(top_k, ff_exp, n_embd, n_experts)) return 0;
     const int rows = chunk_rows(max_m, top_k), pairs = rows * top_k;
-    const size_t plan = 64 + size_t(max_tiles(pairs, n_experts)) * 64;
-    if (exact_only || max_m < kDpasMinRows || !q8p_moe_dpas_shape(ff_exp, n_embd)) return plan;
-    return plan + size_t(rows) * record_bytes(n_embd) + size_t(pairs) * size_t(n_embd) * 4;
+    if (exact_only || max_m < kDpasMinRows || !q8p_moe_dpas_shape(ff_exp, n_embd)) return plan_bytes<kTileHits>(pairs, n_experts);
+    return plan_bytes<kDpasTileHits>(pairs, n_experts) + size_t(rows) * record_bytes(n_embd) + size_t(pairs) * size_t(n_embd) * 4;
 }
 static_assert(q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048, true) == 12416);
-static_assert(q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048) == 9515136);
+static_assert(q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048) == 9519296);
 
 }   // namespace b70::lfm3::q8p_moe
 
@@ -433,10 +449,13 @@ struct Lfm3MoeQ8PDownReduceM1Kernel : EsimdProps {
 // ---------------------------------------------------------------------------------------------------------------------
 // M >= 2: the plan
 // ---------------------------------------------------------------------------------------------------------------------
-// plan[0]: 16 dwords, the first one the number of tiles. Then a tile per 16 dwords: expert (-1: ids out of range), hits, and per
+// plan[0]: 16 dwords, the first one the number of tiles. Then a tile per kTileDwords: expert (-1: ids out of range), hits, and per
 // hit token << 16 | slot, with slot = token * top_k + k ascending. One work-group; thread t counts the experts t, t + 64, ...
-struct Lfm3MoeQ8PPlanKernel : EsimdProps {
-    static constexpr int kThreads = 64;
+template <int TILE_HITS>
+struct Lfm3MoeQ8PPlanKernelT : EsimdProps {
+    static constexpr int kThreads = 64, kShift = TILE_HITS == 8 ? 3 : 4;
+    static constexpr size_t kDwords = size_t(kTileDwords<TILE_HITS>);
+    static_assert(TILE_HITS == 1 << kShift);
     static constexpr uint32_t COUNTS = kMaxPairs * 4, SLM = 8192;
     static_assert(COUNTS + (kMaxExperts + 16) * 4 <= SLM);
     const int32_t* ids;
@@ -473,13 +492,13 @@ struct Lfm3MoeQ8PPlanKernel : EsimdProps {
         for (int b = t; b < buckets; b += kThreads) {
             const uint32_t n = es::slm_block_load<uint32_t, 1>(COUNTS + uint32_t(b) * 4u, kDword)[0];
             if (n == 0) continue;
-            uint32_t* const rec = plan + 16 + size_t(tiles_before(b)) * 16;
+            uint32_t* const rec = plan + 16 + size_t(tiles_before(b)) * kDwords;
             #pragma unroll 1
-            for (uint32_t i = 0; i * kTileHits < n; ++i) {
+            for (uint32_t i = 0; i * TILE_HITS < n; ++i) {
                 es::simd<uint32_t, 2> head;
                 head[0] = b == n_experts ? 0xffffffffu : uint32_t(b);
-                head[1] = n - i * kTileHits < uint32_t(kTileHits) ? n - i * kTileHits : uint32_t(kTileHits);
-                es::block_store<uint32_t, 2>(rec + size_t(i) * 16, head, kDword);
+                head[1] = n - i * TILE_HITS < uint32_t(TILE_HITS) ? n - i * TILE_HITS : uint32_t(TILE_HITS);
+                es::block_store<uint32_t, 2>(rec + size_t(i) * kDwords, head, kDword);
             }
             uint32_t h = 0;
             #pragma unroll 1
@@ -490,7 +509,7 @@ struct Lfm3MoeQ8PPlanKernel : EsimdProps {
                     const uint32_t slot = uint32_t(g) * 16u + es::fbl(m);
                     m &= m - 1u;
                     const uint32_t token = (slot * recip) >> 16;
-                    es::block_store<uint32_t, 1>(rec + size_t(h / kTileHits) * 16 + 2 + h % kTileHits,
+                    es::block_store<uint32_t, 1>(rec + size_t(h / TILE_HITS) * kDwords + 2 + h % TILE_HITS,
                                                  es::simd<uint32_t, 1>(token << 16 | slot), kDword);
                     ++h;
                 }
@@ -507,18 +526,23 @@ struct Lfm3MoeQ8PPlanKernel : EsimdProps {
         #pragma unroll 1
         for (int b = 0; b < bucket; b += 16) {
             es::simd<uint32_t, 16> c = es::slm_block_load<uint32_t, 16>(COUNTS + uint32_t(b) * 4u, kLine);
-            c = (c + uint32_t(kTileHits - 1)) >> 3;
+            c = (c + uint32_t(TILE_HITS - 1)) >> kShift;
             c.merge(es::simd<uint32_t, 16>(0u), step + b >= bucket);
             n += es::reduce<uint32_t>(c, std::plus<>());
         }
         return n;
     }
 };
-static_assert(kTileHits == 8);
+using Lfm3MoeQ8PPlanKernel = Lfm3MoeQ8PPlanKernelT<kTileHits>;
+using Lfm3MoeQ8PPlanDpasKernel = Lfm3MoeQ8PPlanKernelT<kDpasTileHits>;
 
 ESIMD_INLINE uint32_t plan_tiles(const uint32_t* plan) SYCL_ESIMD_FUNCTION { return es::block_load<uint32_t, 1>(plan, kDword)[0]; }
 ESIMD_INLINE es::simd<uint32_t, 16> plan_tile(const uint32_t* plan, uint32_t i) SYCL_ESIMD_FUNCTION {
     return es::block_load<uint32_t, 16>(plan + 16 + size_t(i) * 16, kLine);
+}
+using DpasTile = es::simd<uint32_t, kTileDwords<kDpasTileHits>>;
+ESIMD_INLINE DpasTile dpas_tile(const uint32_t* plan, uint32_t i) SYCL_ESIMD_FUNCTION {
+    return es::block_load<uint32_t, kTileDwords<kDpasTileHits>>(plan + 16 + size_t(i) * size_t(kTileDwords<kDpasTileHits>), kLine);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -718,8 +742,10 @@ struct Lfm3MoeQ8PQuantXKernel : EsimdProps {   // a thread per row and 256 K
     }
 };
 
-using HitSum = es::simd<float, kTileHits * 16>;   // [hit][16 rows]
-struct Surface {                                  // one expert matrix for 2D loads
+using HitSum = es::simd<float, kDpasHalfHits * 16>;   // [hit][16 rows], of half a tile
+using HalfPtr = es::simd<uint64_t, kDpasHalfHits>;
+using HalfPlane = es::simd<int8_t, kDpasHalfHits * 32>;   // [hit][32 K]
+struct Surface {   // one expert matrix for 2D loads
     const uint32_t *q, *d;
     unsigned N, K;
 };
@@ -729,129 +755,170 @@ ESIMD_INLINE Surface surface_of(const uint8_t* expert, int N, int K) SYCL_ESIMD_
 ESIMD_INLINE es::simd<uint32_t, 64> scales_2d(const Surface& s, int n, int b256) SYCL_ESIMD_FUNCTION {   // [block pair][16 rows][2]
     return esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(s.d, s.K / 16 - 1, s.N - 1, s.K / 16 - 1, b256 * 4, n);
 }
-// 16 rows from n on, 32 K, times the two planes of 8 hits.
-ESIMD_INLINE void dpas_block(const Surface& s, int n, int block, es::simd<uint32_t, 64>& scales, int i, const es::simd<int8_t, 256>& hi,
-                             const es::simd<int8_t, 256>& lo, const es::simd<float, kTileHits>& step, HitSum& acc) SYCL_ESIMD_FUNCTION {
+ESIMD_INLINE V16 scales_of(es::simd<uint32_t, 64>& scales, int i) SYCL_ESIMD_FUNCTION {   // of the 16 rows, block i of 8
+    return es::simd<hf, 16>(scales.template bit_cast_view<hf>().template select<16, 2>((i >> 1) * 32 + (i & 1)));
+}
+ESIMD_INLINE es::simd<int8_t, 512> codes_2d(const Surface& s, int n, int block) SYCL_ESIMD_FUNCTION {   // 16 rows, 32 K, as DPAS reads them
     es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(s.q, s.K - 1, s.N - 1, s.K - 1, block * 8, n);
-    const es::simd<int8_t, 512> w = v.template bit_cast_view<int8_t>();
-    es::simd<int32_t, 128> D = xmx::dpas<8, 8, int32_t>(w, hi);
-    D <<= 8;
-    D = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(D, w, lo);
-    es::simd<float, 128> f = D;
-    const V16 d = es::simd<hf, 16>(scales.template bit_cast_view<hf>().template select<16, 2>((i >> 1) * 32 + (i & 1)));
+    return v.template bit_cast_view<int8_t>();
+}
+ESIMD_INLINE es::simd<float, 64> load_steps(const HalfPtr& ptr, int K, int b256) SYCL_ESIMD_FUNCTION {   // [hit][block]
+    es::simd<float, 64> steps;
     #pragma unroll
-    for (int c = 0; c < kTileHits; ++c) {
+    for (int c = 0; c < kDpasHalfHits; ++c) {
+        const uint64_t p = ptr[c];
+        steps.template select<8, 1>(c * 8) = es::block_load<float, 8>(reinterpret_cast<const float*>(p + uint64_t(K) * 2 + uint64_t(b256) * 32),
+                                                                      es::properties{es::alignment<32>});
+    }
+    return steps;
+}
+ESIMD_INLINE void load_planes(const HalfPtr& ptr, int block, HalfPlane& hi, HalfPlane& lo) SYCL_ESIMD_FUNCTION {
+    #pragma unroll
+    for (int c = 0; c < kDpasHalfHits; ++c) {
+        const uint64_t p = ptr[c];
+        es::simd<uint32_t, 16> v = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(p + uint64_t(block) * 64), kLine);
+        hi.template select<32, 1>(c * 32) = v.template bit_cast_view<int8_t>().template select<32, 1>(0);
+        lo.template select<32, 1>(c * 32) = v.template bit_cast_view<int8_t>().template select<32, 1>(32);
+    }
+}
+// 16 rows and 32 K of codes w with the scales d, times the two planes of 8 hits.
+ESIMD_INLINE void dpas_half(const es::simd<int8_t, 512>& w, const V16& d, const HalfPlane& hi, const HalfPlane& lo,
+                            const es::simd<float, kDpasHalfHits>& step, HitSum& acc) SYCL_ESIMD_FUNCTION {
+    es::simd<int32_t, 128> D = xmx::dpas<8, kDpasHalfHits, int32_t>(w, hi);
+    D <<= 8;
+    D = xmx::dpas<8, kDpasHalfHits, int32_t, int32_t, int8_t, int8_t>(D, w, lo);
+    es::simd<float, 128> f = D;
+    #pragma unroll
+    for (int c = 0; c < kDpasHalfHits; ++c) {
         const V16 ds = d * float(step[c]);
         acc.template select<16, 1>(c * 16) = esx::fma(V16(f.template select<16, 1>(c * 16)), ds, V16(acc.template select<16, 1>(c * 16)));
     }
 }
-// Rows n .. n + 31 of a, and of b with TWO, against the records of the hits.
+// Rows n .. n + 15 of a, and of b with TWO, against the records of the hits: 0 .. 7 into a0 and b0, 8 .. 15 into a1 and b1. The codes of
+// a block are loaded once for both halves. Without a hit 8 the second half costs neither loads nor DPAS, and a1 and b1 stay.
 template <bool TWO>
-ESIMD_INLINE void dpas_rows(const Surface& a, const Surface& b, int n, const uint8_t* rec, size_t stride, es::simd<uint32_t, kTileHits> index,
-                            HitSum& a0, HitSum& a1, HitSum& b0, HitSum& b1) SYCL_ESIMD_FUNCTION {
+ESIMD_INLINE void dpas_rows(const Surface& a, const Surface& b, int n, const uint8_t* rec, size_t stride, es::simd<uint32_t, kDpasTileHits> index,
+                            bool second, HitSum& a0, HitSum& a1, HitSum& b0, HitSum& b1) SYCL_ESIMD_FUNCTION {
     const int K = int(a.K);
-    const HitPtr ptr = HitPtr(index) * uint64_t(stride) + uint64_t(reinterpret_cast<uintptr_t>(rec));
+    const uint64_t base = uint64_t(reinterpret_cast<uintptr_t>(rec));
+    const HalfPtr ptr0 = HalfPtr(index.template select<kDpasHalfHits, 1>(0)) * uint64_t(stride) + base;
+    const HalfPtr ptr1 = HalfPtr(index.template select<kDpasHalfHits, 1>(kDpasHalfHits)) * uint64_t(stride) + base;
     #pragma unroll 1
     for (int b256 = 0; b256 < K / 256; ++b256) {
-        es::simd<uint32_t, 64> da0 = scales_2d(a, n, b256), da1 = scales_2d(a, n + 16, b256), db0, db1;
-        if constexpr (TWO) db0 = scales_2d(b, n, b256), db1 = scales_2d(b, n + 16, b256);
-        es::simd<float, 64> steps;   // [hit][block]
-        #pragma unroll
-        for (int c = 0; c < kTileHits; ++c) {
-            const uint64_t p = ptr[c];
-            steps.template select<8, 1>(c * 8) = es::block_load<float, 8>(reinterpret_cast<const float*>(p + uint64_t(K) * 2 + uint64_t(b256) * 32),
-                                                                          es::properties{es::alignment<32>});
-        }
+        es::simd<uint32_t, 64> sa = scales_2d(a, n, b256), sb;
+        if constexpr (TWO) sb = scales_2d(b, n, b256);
+        es::simd<float, 64> steps0 = load_steps(ptr0, K, b256);
+        es::simd<float, 64> steps1 = 0.0f;
+        if (second) steps1 = load_steps(ptr1, K, b256);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int block = b256 * 8 + i;
-            es::simd<int8_t, 256> hi, lo;
-            #pragma unroll
-            for (int c = 0; c < kTileHits; ++c) {
-                const uint64_t p = ptr[c];
-                es::simd<uint32_t, 16> v = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(p + uint64_t(block) * 64), kLine);
-                hi.template select<32, 1>(c * 32) = v.template bit_cast_view<int8_t>().template select<32, 1>(0);
-                lo.template select<32, 1>(c * 32) = v.template bit_cast_view<int8_t>().template select<32, 1>(32);
+            const es::simd<int8_t, 512> wa = codes_2d(a, n, block);
+            const V16 da = scales_of(sa, i);
+            es::simd<int8_t, 512> wb;
+            V16 db;
+            if constexpr (TWO) wb = codes_2d(b, n, block), db = scales_of(sb, i);
+            {
+                HalfPlane hi, lo;
+                load_planes(ptr0, block, hi, lo);
+                const es::simd<float, kDpasHalfHits> step = steps0.template select<kDpasHalfHits, 8>(i);
+                dpas_half(wa, da, hi, lo, step, a0);
+                if constexpr (TWO) dpas_half(wb, db, hi, lo, step, b0);
             }
-            const es::simd<float, kTileHits> step = steps.template select<kTileHits, 8>(i);
-            dpas_block(a, n, block, da0, i, hi, lo, step, a0);
-            dpas_block(a, n + 16, block, da1, i, hi, lo, step, a1);
-            if constexpr (TWO) {
-                dpas_block(b, n, block, db0, i, hi, lo, step, b0);
-                dpas_block(b, n + 16, block, db1, i, hi, lo, step, b1);
+            if (second) {
+                HalfPlane hi, lo;
+                load_planes(ptr1, block, hi, lo);
+                const es::simd<float, kDpasHalfHits> step = steps1.template select<kDpasHalfHits, 8>(i);
+                dpas_half(wa, da, hi, lo, step, a1);
+                if constexpr (TWO) dpas_half(wb, db, hi, lo, step, b1);
             }
         }
     }
 }
 // The hits of a tile. Places without one repeat the first, so that their loads stay valid; nothing of them is stored.
-ESIMD_INLINE es::simd<uint32_t, kTileHits> padded_hits(es::simd<uint32_t, 16> rec, uint32_t cnt) SYCL_ESIMD_FUNCTION {
-    const es::simd<uint32_t, kTileHits> place(0u, 1u);
-    es::simd<uint32_t, kTileHits> hit = rec.template select<kTileHits, 1>(2);
-    hit.merge(es::simd<uint32_t, kTileHits>(uint32_t(rec[2])), place >= cnt);
+ESIMD_INLINE es::simd<uint32_t, kDpasTileHits> padded_hits(DpasTile rec, uint32_t cnt) SYCL_ESIMD_FUNCTION {
+    const es::simd<uint32_t, kDpasTileHits> place(0u, 1u);
+    es::simd<uint32_t, kDpasTileHits> hit = rec.template select<kDpasTileHits, 1>(2);
+    hit.merge(es::simd<uint32_t, kDpasTileHits>(uint32_t(rec[2])), place >= cnt);
     return hit;
 }
 
-// A thread per tile and 32 activation rows, which leave as one rounded block. The act buffer holds a record per slot, ff * 4 bytes apart.
+// A thread per tile and 16 activation rows. Two neighbours have the 32 rows that leave as one rounded block: each writes its activations
+// into SLM [pair][hit][32 rows], and after the barrier the even one rounds and stores the even hits and the odd one the others.
+// The act buffer holds a record per slot, ff * 4 bytes apart.
 struct Lfm3MoeQ8PGateUpActDpasKernel : EsimdProps {
+    static constexpr int kThreads = 8;   // all of one tile: they return together or meet at the barrier
+    static constexpr uint32_t kHitBytes = 32 * 4, kPairBytes = kDpasTileHits * kHitBytes, SLM = kThreads / 2 * kPairBytes;
+    static_assert(SLM == 8192);
     Weights w;
     const uint8_t* x_rec;
     const uint32_t* plan;
     float* act;
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
         const uint32_t tile = uint32_t(it.get_global_id(0));
-        const int block = int(it.get_global_id(1));
+        const int part = int(it.get_global_id(1)), t = int(it.get_local_id(1)), odd = t & 1;
         if (tile >= plan_tiles(plan)) return;
-        es::simd<uint32_t, 16> rec = plan_tile(plan, tile);
+        const DpasTile rec = dpas_tile(plan, tile);
         const int eid = int(uint32_t(rec[0])), cnt = int(uint32_t(rec[1]));
         if (eid < 0) return;   // Lfm3MoeQ8PReduceKernel skips these slots
-        const es::simd<uint32_t, kTileHits> hit = padded_hits(rec, uint32_t(cnt));
-        const size_t at = size_t(eid) * w.bytes;
-        HitSum g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-        dpas_rows<true>(surface_of(w.gate + at, w.ff, w.E), surface_of(w.up + at, w.ff, w.E), block * 32, x_rec, record_bytes(w.E),
-                        es::simd<uint32_t, kTileHits>(hit >> 16), g0, g1, u0, u1);
-        #pragma unroll
-        for (int c = 0; c < kTileHits; ++c) {
-            if (c < cnt) {
-                es::simd<float, 32> g, u;
-                g.template select<16, 1>(0) = g0.template select<16, 1>(c * 16);
-                g.template select<16, 1>(16) = g1.template select<16, 1>(c * 16);
-                u.template select<16, 1>(0) = u0.template select<16, 1>(c * 16);
-                u.template select<16, 1>(16) = u1.template select<16, 1>(c * 16);
-                es::simd<int8_t, 64> planes;
-                es::simd<float, 1> step;
-                quantize_block(swiglu<32>(g, u), planes, step);
-                uint8_t* const out = reinterpret_cast<uint8_t*>(act + size_t(uint32_t(hit[c]) & 0xffffu) * size_t(w.ff));
-                es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(out + size_t(block) * 64),
-                                              es::simd<uint32_t, 16>(planes.template bit_cast_view<uint32_t>()), kLine);
-                es::block_store<float, 1>(reinterpret_cast<float*>(out + size_t(w.ff) * 2 + size_t(block) * 4), step, kDword);
-            }
+        const uint32_t pair = uint32_t(t >> 1) * kPairBytes;
+        {
+            const es::simd<uint32_t, kDpasTileHits> token = padded_hits(rec, uint32_t(cnt)) >> 16;
+            const size_t at = size_t(eid) * w.bytes;
+            HitSum g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+            dpas_rows<true>(surface_of(w.gate + at, w.ff, w.E), surface_of(w.up + at, w.ff, w.E), part * 16, x_rec, record_bytes(w.E), token,
+                            cnt > kDpasHalfHits, g0, g1, u0, u1);
+            share_half(g0, u0, 0, cnt, pair + uint32_t(odd) * 64u);
+            if (cnt > kDpasHalfHits) share_half(g1, u1, kDpasHalfHits, cnt, pair + uint32_t(odd) * 64u);
+        }
+        es::barrier();
+        const size_t block = size_t(part >> 1);
+        const uint32_t* const hits = plan + 16 + size_t(tile) * size_t(kTileDwords<kDpasTileHits>) + 2;
+        #pragma unroll 1
+        for (int c = odd; c < cnt; c += 2) {
+            es::simd<int8_t, 64> planes;
+            es::simd<float, 1> step;
+            quantize_block(es::slm_block_load<float, 32>(pair + uint32_t(c) * kHitBytes, kLine), planes, step);
+            const uint32_t slot = es::block_load<uint32_t, 1>(hits + c, kDword)[0] & 0xffffu;
+            uint8_t* const out = reinterpret_cast<uint8_t*>(act + size_t(slot) * size_t(w.ff));
+            es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(out + block * 64),
+                                          es::simd<uint32_t, 16>(planes.template bit_cast_view<uint32_t>()), kLine);
+            es::block_store<float, 1>(reinterpret_cast<float*>(out + size_t(w.ff) * 2 + block * 4), step, kDword);
         }
     }
+    static ESIMD_INLINE void share_half(HitSum& g, HitSum& u, int first, int cnt, uint32_t to) SYCL_ESIMD_FUNCTION {
+        #pragma unroll
+        for (int c = 0; c < kDpasHalfHits; ++c)
+            if (first + c < cnt)
+                es::slm_block_store<float, 16>(to + uint32_t(first + c) * kHitBytes,
+                                               swiglu<16>(V16(g.template select<16, 1>(c * 16)), V16(u.template select<16, 1>(c * 16))), kLine);
+    }
 };
-struct Lfm3MoeQ8PDownDpasKernel : EsimdProps {   // a thread per tile and 32 output rows
+struct Lfm3MoeQ8PDownDpasKernel : EsimdProps {   // a thread per tile and 16 output rows
     Weights w;
     const float* act;
     const uint32_t* plan;
     float* slots;   // [slot][E]
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         const uint32_t tile = uint32_t(it.get_global_id(0));
-        const int n = int(it.get_global_id(1)) * 32;
+        const int n = int(it.get_global_id(1)) * 16;
         if (tile >= plan_tiles(plan)) return;
-        es::simd<uint32_t, 16> rec = plan_tile(plan, tile);
+        const DpasTile rec = dpas_tile(plan, tile);
         const int eid = int(uint32_t(rec[0])), cnt = int(uint32_t(rec[1]));
         if (eid < 0) return;
-        const es::simd<uint32_t, kTileHits> slot = padded_hits(rec, uint32_t(cnt)) & 0xffffu;
+        es::simd<uint32_t, kDpasTileHits> slot = padded_hits(rec, uint32_t(cnt)) & 0xffffu;
         const Surface s = surface_of(w.down + size_t(eid) * w.bytes, w.E, w.ff);
         HitSum y0 = 0.0f, y1 = 0.0f;
-        dpas_rows<false>(s, s, n, reinterpret_cast<const uint8_t*>(act), size_t(w.ff) * 4, slot, y0, y1, y0, y1);
+        dpas_rows<false>(s, s, n, reinterpret_cast<const uint8_t*>(act), size_t(w.ff) * 4, slot, cnt > kDpasHalfHits, y0, y1, y0, y1);
+        store_half(y0, slot.template select<kDpasHalfHits, 1>(0), cnt, n);
+        if (cnt > kDpasHalfHits) store_half(y1, slot.template select<kDpasHalfHits, 1>(kDpasHalfHits), cnt - kDpasHalfHits, n);
+    }
+    ESIMD_INLINE void store_half(HitSum& y, es::simd<uint32_t, kDpasHalfHits> slot, int cnt, int n) const SYCL_ESIMD_FUNCTION {
         #pragma unroll
-        for (int c = 0; c < kTileHits; ++c) {
-            if (c < cnt) {
-                float* const out = slots + size_t(uint32_t(slot[c])) * size_t(w.E) + n;
-                es::block_store<float, 16>(out, V16(y0.template select<16, 1>(c * 16)), kLine);
-                es::block_store<float, 16>(out + 16, V16(y1.template select<16, 1>(c * 16)), kLine);
-            }
-        }
+        for (int c = 0; c < kDpasHalfHits; ++c)
+            if (c < cnt)
+                es::block_store<float, 16>(slots + size_t(uint32_t(slot[c])) * size_t(w.E) + n, V16(y.template select<16, 1>(c * 16)), kLine);
     }
 };
 struct Lfm3MoeQ8PReduceKernel : EsimdProps {   // a thread per token and 64 columns
@@ -912,22 +979,25 @@ inline bool try_launch_moe_q8p(sycl::queue& q, const uint8_t* w_gate, const uint
     uint8_t* x_rec = nullptr;
     float* slots = nullptr;
     if (dpas) {   // an exact_only scratch ends behind the plan
-        x_rec = static_cast<uint8_t*>(scratch) + 64 + size_t(max_tiles(step * top_k, n_experts)) * 64;
+        x_rec = static_cast<uint8_t*>(scratch) + plan_bytes<kDpasTileHits>(step * top_k, n_experts);
         slots = reinterpret_cast<float*>(x_rec + size_t(step) * record_bytes(n_embd));
     }
 
     for (size_t m0 = 0; m0 < size_t(M); m0 += size_t(step)) {   // size_t: M + step may not fit an int
         const int rows = int(std::min(size_t(step), size_t(M) - m0)), pairs = rows * top_k;
-        const size_t first = m0 * T, tiles = size_t(max_tiles(pairs, n_experts));
+        const size_t first = m0 * T;
         const float* const x = d_x + m0 * E;
         const int32_t* const ids = d_exp_ids + first;
         const float* const wts = d_exp_wts + first;
         float *const act = d_act + first * FF, *const out = d_out + m0 * E;
 
-        Lfm3MoeQ8PPlanKernel p;
-        p.ids = ids, p.plan = plan, p.pairs = pairs, p.n_experts = n_experts, p.recip = uint32_t((65536 + top_k - 1) / top_k);
-        launch(R1(Lfm3MoeQ8PPlanKernel::kThreads, Lfm3MoeQ8PPlanKernel::kThreads), p);
+        auto sort_pairs = [&](auto p) {
+            p.ids = ids, p.plan = plan, p.pairs = pairs, p.n_experts = n_experts, p.recip = uint32_t((65536 + top_k - 1) / top_k);
+            launch(R1(p.kThreads, p.kThreads), p);
+        };
         if (!dpas) {
+            sort_pairs(Lfm3MoeQ8PPlanKernel{});
+            const size_t tiles = size_t(max_tiles(pairs, n_experts));
             Lfm3MoeQ8PGateUpActExactKernel g;
             g.w = w, g.x = x, g.plan = plan, g.act = act;
             launch(R2({tiles, FF / 2}, {1, 8}), g);
@@ -937,15 +1007,17 @@ inline bool try_launch_moe_q8p(sycl::queue& q, const uint8_t* w_gate, const uint
             launch(R1(E / Down::kRows * Down::kThreads, Down::kThreads), d);
             continue;
         }
+        sort_pairs(Lfm3MoeQ8PPlanDpasKernel{});
+        const size_t tiles = size_t(max_dpas_tiles(pairs, n_experts));
         Lfm3MoeQ8PQuantXKernel qx;
         qx.x = x, qx.rec = x_rec, qx.K = n_embd;
         launch(R2({size_t(rows), E / 256}, {1, 1}), qx);
         Lfm3MoeQ8PGateUpActDpasKernel g;
         g.w = w, g.x_rec = x_rec, g.plan = plan, g.act = act;
-        launch(R2({tiles, FF / 32}, {1, 8}), g);
+        launch(R2({tiles, FF / 16}, {1, size_t(g.kThreads)}), g);
         Lfm3MoeQ8PDownDpasKernel d;
         d.w = w, d.act = act, d.plan = plan, d.slots = slots;
-        launch(R2({tiles, E / 32}, {1, 8}), d);
+        launch(R2({tiles, E / 16}, {1, 8}), d);
         Lfm3MoeQ8PReduceKernel r;
         r.slots = slots, r.ids = ids, r.wts = wts, r.out = out, r.top_k = top_k, r.E = n_embd, r.n_experts = n_experts;
         launch(R2({size_t(rows), E / 64}, {1, 4}), r);

@@ -796,7 +796,154 @@ void test_bal_m16_q4k_policy() {
           "no assistant (spec_k == 0) keeps empty policy on Q4_K");
 }
 
+void test_stepk_initial_gear_and_graph_policy() {
+    using b70::QualityMode;
+    using b70::muse::resolve_graph_spec_policy;
+    using b70::muse::stepk_initial_gear;
+
+    // #694: All 18 admitted gear combinations (non-Lossless hi=3..15, Lossless hi=3..7).
+    for (int hi = 3; hi <= 15; ++hi) {
+        const int want = (hi >= 15) ? 15 : (hi >= 7 ? 7 : 3);
+        check(stepk_initial_gear(3, hi, hi) == want,
+              "stepk_initial_gear non-Lossless picks greatest allowed gear <= hi=" + std::to_string(hi));
+    }
+    for (int hi = 3; hi <= 7; ++hi) {
+        check(stepk_initial_gear(3, hi, 3) == 3,
+              "stepk_initial_gear Lossless stays at K=3 for hi=" + std::to_string(hi));
+    }
+    check(stepk_initial_gear(3, 15, 2) == 3, "stepk_initial_gear desired < lo falls back to lo");
+
+    // Balanced and Speed with opt-in B70_MUSE_STEPK_CALIB=1 across explicit DDTree node ceilings.
+    for (QualityMode mode : {QualityMode::Balanced, QualityMode::Speed}) {
+        const auto r_unbounded = resolve_graph_spec_policy(
+            mode, /*spec_k=*/3, /*spec_explicit=*/false, "", "", "", "auto",
+            /*bf16x2_dpas=*/true, /*xmx=*/true,
+            /*bal_m16_env=*/true, /*has_kq=*/true, /*bal_m16_q4k=*/false, /*int8_path=*/true,
+            /*stepk_calib_env=*/true, /*ll_adapt_env=*/false,
+            /*ddtree_nodes_explicit=*/false, /*ddtree_nodes_override=*/0);
+        check(r_unbounded.stepk_policy && same_policy(r_unbounded.policy, {15, 3, 15, true}),
+              "StepKCalib Balanced/Speed unbounded hi=15 starts at K=15 (not K=3)");
+
+        for (int nodes : {15, 14, 8, 7, 6, 3}) {
+            const int want_start = (nodes >= 15) ? 15 : (nodes >= 7 ? 7 : 3);
+            const auto r = resolve_graph_spec_policy(
+                mode, 3, false, "", "", "", "auto", true, true,
+                true, true, false, true, true, false, true, nodes);
+            check(r.stepk_policy && same_policy(r.policy, {want_start, 3, nodes, 3 < nodes}),
+                  "StepKCalib Balanced/Speed hi=" + std::to_string(nodes) + " -> start=" + std::to_string(want_start));
+        }
+
+        // hi < 3 disables StepKCalib cleanly when DDTree is active.
+        for (int nodes : {1, 2}) {
+            const auto r = resolve_graph_spec_policy(
+                mode, 3, false, "", "", "", "auto", true, true,
+                false, false, false, false, true, false, true, nodes);
+            check(!r.stepk_policy, "StepKCalib disabled when DDTree explicit nodes < 3");
+        }
+
+        // When DDTree is explicitly off, ddtree_nodes_override does not cap hi.
+        const auto r_dd_off = resolve_graph_spec_policy(
+            mode, 3, false, "", "", "", "0", true, true,
+            false, false, false, false, true, false, true, 2);
+        check(r_dd_off.stepk_policy && same_policy(r_dd_off.policy, {15, 3, 15, true}),
+              "StepKCalib ignores ddtree_nodes_override when B70_MUSE_DDTREE=0");
+    }
+
+    // Lossless with ll_adapt + KQ target + StepKCalib=1 always starts at 3 for hi in 3..7; hi<3 disables.
+    for (int nodes : {15, 7, 6, 3}) {
+        const int want_hi = std::min(7, nodes);
+        const auto r = resolve_graph_spec_policy(
+            QualityMode::Lossless, 3, false, "", "", "", "auto", true, true,
+            true, true, false, true, true, true, true, nodes);
+        check(r.stepk_policy && same_policy(r.policy, {3, 3, want_hi, 3 < want_hi}),
+              "StepKCalib Lossless starts at K=3 with hi=" + std::to_string(want_hi));
+    }
+    const auto r_ll_low = resolve_graph_spec_policy(
+        QualityMode::Lossless, 3, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, true, true, 2);
+    check(!r_ll_low.stepk_policy && same_policy(r_ll_low.policy, {3, 3, 7, true}),
+          "StepKCalib Lossless hi<3 disables stepk and falls back to LL adapt {3,3,7,true}");
+
+    const auto r_ll_noadapt = resolve_graph_spec_policy(
+        QualityMode::Lossless, 3, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, /*ll_adapt_env=*/false, false, 0);
+    check(!r_ll_noadapt.stepk_policy && same_policy(r_ll_noadapt.policy, {3, 3, 3, false}),
+          "StepKCalib Lossless without ll_adapt stays disabled and fixed K=3");
+
+    // Default OFF (B70_MUSE_STEPK_CALIB=0) never activates stepk_policy in any mode.
+    for (QualityMode mode : {QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}) {
+        const auto r_off = resolve_graph_spec_policy(
+            mode, 3, false, "", "", "", "auto", true, true,
+            false, true, false, true, /*stepk_calib_env=*/false, true, false, 0);
+        check(!r_off.stepk_policy, "STEPK_CALIB default OFF never activates stepk_policy");
+    }
+
+    // Explicit --spec / env overrides take precedence over StepKCalib=1.
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, 9, /*spec_explicit=*/true, "", "", "", "auto", true, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "explicit --spec disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, 3, false, "2,8", "", "", "auto", true, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "B70_MUSE_DEPTH_ADAPT disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, 3, false, "", "5", "", "auto", true, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "B70_MUSE_BAL_SPEC disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Speed, 3, false, "", "", "7", "auto", true, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "B70_MUSE_SPEED_SPEC disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, /*spec_k=*/0, false, "", "", "", "auto", true, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "target-only spec_k=0 disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, 3, false, "", "", "", "auto", /*bf16x2_dpas=*/false, true,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "missing bf16x2_dpas disables StepKCalib");
+    check(!resolve_graph_spec_policy(
+              QualityMode::Balanced, 3, false, "", "", "", "auto", true, /*xmx=*/false,
+              true, true, false, true, true, false, false, 0).stepk_policy,
+          "missing xmx disables StepKCalib");
+
+    // Mode transitions carrying spec_k across calls (Lossless -> Balanced -> Speed -> Lossless -> Balanced).
+    int cur_spec_k = 3;
+    const auto t1 = resolve_graph_spec_policy(
+        QualityMode::Lossless, cur_spec_k, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, true, false, 0);
+    check(t1.stepk_policy && same_policy(t1.policy, {3, 3, 7, true}), "transition 1: Lossless -> K=3..7");
+    cur_spec_k = t1.policy.start;
+    const auto t2 = resolve_graph_spec_policy(
+        QualityMode::Balanced, cur_spec_k, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, true, false, 0);
+    check(t2.stepk_policy && same_policy(t2.policy, {15, 3, 15, true}), "transition 2: Lossless->Balanced snaps to K=15");
+    cur_spec_k = t2.policy.start;
+    const auto t3 = resolve_graph_spec_policy(
+        QualityMode::Speed, cur_spec_k, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, true, /*ddtree_nodes_explicit=*/true, /*ddtree_nodes_override=*/10);
+    check(t3.stepk_policy && same_policy(t3.policy, {7, 3, 10, true}), "transition 3: Balanced->Speed(hi=10) snaps to K=7");
+    cur_spec_k = t3.policy.start;
+    const auto t4 = resolve_graph_spec_policy(
+        QualityMode::Lossless, cur_spec_k, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, /*ll_adapt_env=*/false, false, 0);
+    check(!t4.stepk_policy && same_policy(t4.policy, {3, 3, 3, false}), "transition 4: Speed->Lossless(no ll_adapt) disables stepk");
+    cur_spec_k = t4.policy.start;
+    const auto t5 = resolve_graph_spec_policy(
+        QualityMode::Balanced, cur_spec_k, false, "", "", "", "auto", true, true,
+        true, true, false, true, /*stepk_calib_env=*/false, false, false, 0);
+    check(!t5.stepk_policy && t5.bal_m16 && same_policy(t5.policy, {15, 15, 15, false}),
+          "transition 5: Balanced with STEPK_CALIB=0 preserves bal_m16 override");
+    const auto t_xelpg = resolve_graph_spec_policy(
+        QualityMode::Balanced, 3, false, "", "", "", "auto", true, true,
+        true, true, false, true, true, true, false, 0, /*is_xe_lpg=*/true);
+    check(!t_xelpg.stepk_policy && !t_xelpg.bal_m16 && same_policy(t_xelpg.policy, {6, 3, 15, true}),
+          "Xe-LPG flag skips B70 bal_m16/stepk/ll_adapt cleanly");
+}
+
 void test_bypass_proposal_cap() {
+    using b70::muse::bypass_proposal_bound;
     using b70::muse::bypass_proposal_cap;
     for (int cfg : {0, 1, 2, 15, 31})
         for (bool active : {false, true})
@@ -815,6 +962,64 @@ void test_bypass_proposal_cap() {
     check(bypass_proposal_cap(15, true, false, 4) == 15, "non-explicit DDTree config never caps bypass");
     check(bypass_proposal_cap(15, false, true, 4) == 15, "inactive DDTree never caps bypass");
     check(bypass_proposal_cap(0, true, true, 4) == 0, "cap=0 stays 0");
+
+    // #695: Full graph-side bypass_proposal_bound grid (15 explicit node counts x 3 depths x 6 rem_gen x 6 rem_ctx):
+    // 1125 positive-cap cells must exactly equal the ordinary DDTree proposal bound min(depth, cfg, rem_gen-1, rem_ctx-1),
+    // and 1-token output/context tails (rem == 1) must yield 0.
+    int positive_cap_cells = 0;
+    for (int nodes = 1; nodes <= 15; ++nodes) {
+        for (int depth : {3, 7, 15}) {
+            for (int max_new : {1, 2, 4, 8, 16, 64}) {
+                for (int rem_ctx : {1, 2, 4, 8, 16, 64}) {
+                    const int ctx = 4096;
+                    const int pos = ctx - rem_ctx;
+                    const int got = bypass_proposal_bound(
+                        /*pl_bypass_env=*/true, /*has_assistant=*/true, depth, max_new, ctx, pos,
+                        /*ddtree_active=*/true, /*ddtree_nodes_explicit=*/true, nodes);
+                    const int tree_nodes = std::min({nodes, max_new - 1, ctx - pos - 1});
+                    const int ordinary_n_draft = std::max(0, std::min(depth, tree_nodes));
+                    if (max_new > 1 && rem_ctx > 1) ++positive_cap_cells;
+                    check(got == ordinary_n_draft,
+                          "bypass_proposal_bound matches ordinary DDTree bound");
+                }
+            }
+        }
+    }
+    check(positive_cap_cells == 1125, "bypass_proposal_bound covered all 1125 positive-cap cells");
+
+    // Explicit 1, 2, 7, 15, auto/unset, DDTree off, depth 3/7/15, 1-token tails, zero cap, rollback & proposals clamp.
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, true, true, 1) == 1,
+          "bypass_proposal_bound explicit nodes=1 caps to 1 (not 15)");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, true, true, 2) == 2,
+          "bypass_proposal_bound explicit nodes=2 caps to 2 (not 1)");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, true, true, 7) == 7,
+          "bypass_proposal_bound explicit nodes=7 caps to 7 (not 6)");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, true, true, 15) == 15,
+          "bypass_proposal_bound explicit nodes=15 caps to 15 (not 14)");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, true, false, 1) == 15,
+          "bypass_proposal_bound auto/unset ignores non-explicit ddtree_nodes_cfg");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 100, false, true, 1) == 15,
+          "bypass_proposal_bound DDTree off ignores explicit ddtree_nodes_cfg");
+    check(bypass_proposal_bound(true, true, 3, 64, 4096, 100, true, true, 7) == 3,
+          "bypass_proposal_bound depth=3 < nodes=7 stays 3");
+    check(bypass_proposal_bound(true, true, 7, 64, 4096, 100, true, true, 15) == 7,
+          "bypass_proposal_bound depth=7 < nodes=15 stays 7");
+    check(bypass_proposal_bound(true, true, 15, 2, 4096, 100, true, true, 15) == 1,
+          "bypass_proposal_bound 1-proposal output tail (max_new=2) caps to 1");
+    check(bypass_proposal_bound(true, true, 15, 1, 4096, 100, true, true, 15) == 0,
+          "bypass_proposal_bound 1-token output tail (max_new=1) returns 0");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 4094, true, true, 15) == 1,
+          "bypass_proposal_bound 1-proposal context tail (ctx-pos=2) caps to 1");
+    check(bypass_proposal_bound(true, true, 15, 64, 4096, 4095, true, true, 15) == 0,
+          "bypass_proposal_bound 1-token context tail (ctx-pos=1) returns 0");
+    check(bypass_proposal_bound(true, true, 0, 64, 4096, 100, true, true, 7) == 0,
+          "bypass_proposal_bound zero depth cap returns 0");
+    check(bypass_proposal_bound(true, true, 31, 64, 4096, 100, false, false, 0) == df2::proposals,
+          "bypass_proposal_bound clamps depth > df2::proposals to df2::proposals");
+    check(bypass_proposal_bound(false, true, 15, 64, 4096, 100, true, true, 7) == 0,
+          "B70_MUSE_PL_BYPASS=0 rollback forces bypass bound to 0");
+    check(bypass_proposal_bound(true, false, 15, 64, 4096, 100, true, true, 7) == 0,
+          "no assistant forces bypass bound to 0");
 }
 } // namespace
 
@@ -832,6 +1037,7 @@ int main() {
     test_bypass_reset_and_sliding();
     test_bypass_max_probe_and_micro_timing();
     test_bal_m16_q4k_policy();
+    test_stepk_initial_gear_and_graph_policy();
     test_bypass_proposal_cap();
 
     if (failures) {

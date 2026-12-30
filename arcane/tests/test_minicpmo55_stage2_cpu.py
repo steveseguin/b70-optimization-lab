@@ -141,6 +141,7 @@ struct GraphBase {
 };
 struct Graph final : GraphBase, Qwen35TapInterface {
     static constexpr int MAX_PREFILL_CHUNK = 256;
+    int prefill_chunk_ = MAX_PREFILL_CHUNK;
     struct { int n_embd = 4, vocab_size = 12; float rms_eps = 0; } cfg;
     struct { sycl::queue q; } devs[2];
     Rank ranks[2];
@@ -338,6 +339,7 @@ namespace detail { inline bool verify_mode_flag() { return false; } }
 K(launch_rmsnorm) K(launch_split_q_gate) K(launch_head_rmsnorm) K(launch_rope) K(launch_kv_write_f16) K(launch_kv_write_q8)
 K(launch_mul_sigmoid_gate) K(launch_moe_route) K(launch_scale_inplace) K(launch_swiglu) K(launch_add_sigmoid_gated_shexp)
 K(launch_add_inplace) K(launch_gdn_beta_g) K(launch_conv1d_silu_split) K(launch_head_l2_norm) K(launch_gdn_step)
+K(launch_gdn_chunkwise_prefill_128)
 K(launch_gated_rmsnorm_silu) K(launch_moe_ffn) K(launch_moe_gate_up_act) K(launch_qwen35_p2p_add)
 K(launch_qwen35_p2p_add_rmsnorm) K(apply_mrope_table)
 template <bool Q8, class... A> void launch_gqa_attn_impl(sycl::queue& q, A&&...) { q.work(); }
@@ -345,7 +347,9 @@ namespace q35_vision { K(launch_mrope) }
 namespace kernel_plan {
 inline int gemv_runtime_plan() { return 0; }
 inline int kquant_down_plan() { return 0; }
-template <bool = false> int ops_dispatch_plan() { return 0; }
+struct Ops { bool esimd_gdn = true; bool splitk_esimd = false; };
+inline bool gqa_splitk_esimd_enabled() { return true; }
+template <bool = false> Ops ops_dispatch_plan() { return {}; }
 }
 struct DpasEvents { sycl::event pack, gate_up, down, reduce; };
 inline DpasEvents packed(sycl::queue& q, bool with_gu) {
@@ -389,7 +393,7 @@ template <class Emit> void launch(sycl::queue& q, const Args&, int, bool, Emit e
 }
 enum class QualityMode { Lossless, Balanced, Speed };
 inline int dispatch_m(int) { return 8; }
-struct DevWeight { uint32_t type = 0; uint8_t* ptr = nullptr; };
+struct DevWeight { uint32_t type = 0; uint8_t* ptr = nullptr; int N = 0; };
 struct TPAllReduce {
     static constexpr int DIAG_OTHER = 0;
     int tp = 1;
@@ -401,6 +405,7 @@ struct TPAllReduce {
 };
 struct Graph {
     struct DenseWeight : DevWeight { bool dense_dpas_repacked = false; };
+    enum class GdnStackMode { None, QkvZAlphaBeta, ZAlphaBeta };
     enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
     struct MoeLayout { MoeReader gu = MoeReader::Raw, down = MoeReader::Raw; };
     struct IqGrids { uint32_t iq3s[1], iq3xxs[1], iq2s[1], iq2xs[1], iq2xxs[1], iq1m[1]; };
@@ -428,9 +433,9 @@ struct Graph {
     TPAllReduce allreduce;
     ProfAccum* active_prof_ = nullptr;
     int tp, n_trunk = 0, cur_pos = 0, S = 128, H_k = 1, H_v = 1, hv_local = 1, h_local = 1, kv_local = 1, ff_local = 4,
-        exp_local = 8, qk_dim = 4, v_dim_loc = 4, conv_dim_loc = 4, mrope_ = 0, mrope_layout_ = 0;
+        exp_local = 8, qk_dim = 4, v_dim_loc = 4, conv_dim_loc = 4, mrope_ = 0, mrope_layout_ = 0, prefill_chunk_ = 256;
     bool q8_kv = false, prism_active = false, gdn_zerocopy_verify = true, moe_dpas_enabled = true, tp_p2p_on = false,
-         fuse_p2p_norm_ = false, fuse_p2p_add_ = true;
+         fuse_p2p_norm_ = false, fuse_p2p_add_ = true, gdn_slm_prefill_enabled = true;
     QualityMode quality_mode = QualityMode::Balanced;
     float store[512]{}, partial[512]{};   // buffers are never read, only compared; sized for M=20*n_embd=80
     uint32_t arrive = 0;
@@ -449,9 +454,16 @@ struct Graph {
     size_t gdn_conv_bytes() const { return 4; }
     size_t gdn_ssm_bytes() const { return 4; }
     void invalidate_rotation(RankState&) const {}
+    static constexpr uint32_t GGML_Q6_K_P = 1014;
+    struct DensePfSplit { void clear() noexcept {} };
+    struct DensePfOut { const DevWeight& w; float* y; int n; };
+    bool dense_pf_team_active(int) const noexcept { return false; }
+    bool launch_dense_pf_team(sycl::queue&, DensePfSplit&, std::initializer_list<DensePfOut>, const float*, int, int, bool = false, bool = false) const { return false; }
     template <class... A> bool launch_ptq1_attention_336(A&&...) { return false; }
     template <class... A> bool launch_ptq1_gate_up_swiglu(A&&...) { return false; }
     template <class... A> bool launch_gdn_xmx_prefill(A&&...) { return false; }
+    bool gdn_xmx_active() const { return false; }
+    template <class... A> bool can_reuse_xmx_split(A&&...) const { return false; }
     template <class... A> void launch_dense_gemm(sycl::queue& q, A&&...) { q.work(); }
     template <class... A> void launch_prism_gemm(sycl::queue& q, RankState&, A&&...) { q.work(); }
 @GDN@
@@ -657,13 +669,15 @@ class Stage2(unittest.TestCase):
     # ---- A2
     def test_tap_header_is_small_and_host_only(self):
         text = TAP.read_text(encoding="utf-8")
-        self.assertLess(len(text.splitlines()), 40)
-        self.assertEqual(re.findall(r"#\s*include\s*(\S+)", text), ["<cstddef>", "<vector>"])
+        self.assertLess(len(text.splitlines()), 120)
+        self.assertEqual(re.findall(r"#\s*include\s*(\S+)", text),
+                         ["<cstddef>", "<cstdint>", "<stdexcept>", "<string>", "<vector>"])
         self.run_program("tap-header")
 
     def test_tap_reads_only_the_live_row(self):
         self.run_program("tap")
-        self.assertIn("class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface {", GRAPH)
+        self.assertIn("class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface,\n"
+                      "                          public Qwen35TtsInterface, public Qwen35DuplexInterface {", GRAPH)
         fc = method("    int32_t forward_chunk(")
         self.assertLess(fc.index("hidden_sink_->reserve("), fc.index("run_trunk("))
 

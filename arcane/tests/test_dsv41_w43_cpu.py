@@ -32,6 +32,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import warnings
@@ -48,6 +49,7 @@ PREFILL_SLICE_HEADER = MODELS / "deepseek41_lossless_prefill_slice.hpp"
 DSPARK_HEADER = MODELS / "deepseek41_dspark.hpp"
 EP_HEADER = ARCANE_DIR / "include" / "runtime" / "dsv41_ep.hpp"
 MOE_INT8_HEADER = MODELS / "deepseek41_moe_int8_fast.hpp"
+W29K_GPU_TEST = ARCANE_DIR / "tests" / "test_w29k_dsv41_tok512_gpu.cpp"
 HC_HEADER = ARCANE_DIR / "include" / "runtime" / "xe2_host_cache.hpp"
 MLA_MOE_TU = MODELS / "mla_moe_tu.cpp"
 ENGINE_CPP = ARCANE_DIR / "tools" / "b70_engine.cpp"
@@ -1678,6 +1680,255 @@ class DeepSeek41W43CpuTests(unittest.TestCase):
         for n in notes:
             print(n, flush=True)
         self.assertTrue(notes)  # Informational only; never fails.
+
+    def test_tok512_w43_w47_real_predicate_contract_asan_ubsan(self) -> None:
+        """Issue #696: real failing CPU contract compiled directly from deepseek41_moe_int8_fast.hpp predicates."""
+        src = read_text_resilient(MOE_INT8_HEADER)
+        self.assertTrue(src, "deepseek41_moe_int8_fast.hpp must exist")
+        m_min = re.search(r"inline\s+constexpr\s+int\s+kMinRows\s*=\s*\d+\s*;", src)
+        if m_min is None:
+            m_min = re.search(r"inline\s+constexpr\s+int\s+kMinRows\s*=\s*\d+[^;]*;", src)
+        self.assertIsNotNone(m_min, "kMinRows declaration not found in deepseek41_moe_int8_fast.hpp")
+        start = src.find("inline constexpr int kMinRowsIq2")
+        self.assertGreater(start, 0, "kMinRowsIq2 anchor not found in deepseek41_moe_int8_fast.hpp")
+        tok_wins_at = src.find("inline bool tok_wins(", start)
+        self.assertGreater(tok_wins_at, start, "tok_wins() not found in deepseek41_moe_int8_fast.hpp")
+        tok_wins_open = src.find("{", tok_wins_at)
+        tok_wins_end = _brace_end(src, tok_wins_open)
+        predicate_slice = src[start:tok_wins_end]
+        self.assertIn("iq2xs_m512_enabled", predicate_slice)
+        self.assertIn("iq2xxs_tok512_enabled", predicate_slice)
+        self.assertIn("tok_tall_wins", predicate_slice)
+        self.assertIn("tok_formats", predicate_slice)
+        self.assertIn("tok_wins", predicate_slice)
+
+        # Verify try_launch() dispatch & output-dtype contract + graph banner distinction.
+        tl_at = src.find("inline bool try_launch(")
+        self.assertGreater(tl_at, 0, "try_launch() not found")
+        tl_body_open = src.find(") {", tl_at)
+        self.assertGreater(tl_body_open, tl_at, "try_launch() body opening brace not found")
+        try_launch_blk = norm_code(src[tl_at:_brace_end(src, tl_body_open + 2)])
+        self.assertIn("if (tr && !tok_wins(gu_type, dn_type, p, iq2s, opt)) return false;", try_launch_blk)
+        self.assertIn("dn_type != GGML_IQ2_XS || p.n_tiles_9to16 == 0 || (opt.iq2xs_m512 && p.M > kMaxRowsIq2xsDownV4)",
+                      try_launch_blk)
+        self.assertIn("if constexpr (WT == GGML_IQ2_XS)", try_launch_blk)
+        self.assertIn("DownWideKernel<WT, T>", try_launch_blk)
+        self.assertIn("if (mx) go.template operator()<WT>(opt.mx.data);", try_launch_blk)
+        self.assertIn("else if (out_hf) go.template operator()<WT>(out_hf);", try_launch_blk)
+        self.assertIn("else go.template operator()<WT>(out);", try_launch_blk)
+
+        graph_src = read_text_resilient(GRAPH_HEADER)
+        banner_blk = norm_code(extract_block_text(graph_src, "bool iq2xxs_tok512_effective()"))
+        self.assertIn("e.gate.type == GGML_IQ2_XXS && e.down.type != GGML_IQ2_XS", banner_blk,
+                      "iq2xxs_tok512_effective() static banner must exclude IQ2_XS down (distinct from short-plan tok_wins)")
+
+        harness = (
+            '#define B70_SHARED_HOST_ONLY 1\n'
+            '#include "ggml_types.hpp"\n'
+            '#include "dsv41_ep_types.hpp"\n'
+            '#undef B70_SHARED_HOST_ONLY\n'
+            '#include <cstdint>\n'
+            '#include <cstdio>\n'
+            '#include <cstdlib>\n'
+            '#include <stdexcept>\n'
+            '#include <string>\n'
+            'namespace dp { struct Dsv41MoEDpasPreparedPlan { int M = 0; bool use_inline = false; bool meta_uploaded = true; int n_tiles_9to16 = 0; }; }\n'
+            'namespace b70::dsv41_moe_int8_probe {\n'
+            'using namespace b70;\n'
+            + m_min.group(0) + '\n'
+            + predicate_slice + '\n'
+            + r'''
+static void req(bool ok, const std::string& msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+
+int main() {
+    // 1. Env rollback check (driven by subprocess env in Python).
+    const char* env_xs = std::getenv("B70_DSV41_IQ2XS_M512");
+    const char* env_xxs = std::getenv("B70_DSV41_IQ2XXS_TOK512");
+    (void)env_xxs;
+    const bool want_xs_env = !(env_xs && env_xs[0] == '0' && env_xs[1] == '\0');
+    req(iq2xs_m512_enabled() == want_xs_env, "iq2xs_m512_enabled env mismatch");
+    const bool want_xxs_env =
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+        false;
+#else
+        !(env_xxs && env_xxs[0] == '0' && env_xxs[1] == '\0');
+#endif
+    req(iq2xxs_tok512_enabled() == want_xxs_env, "iq2xxs_tok512_enabled env/guard mismatch");
+    const Options def_opt{};
+    req(def_opt.iq2xs_m512 == want_xs_env && def_opt.iq2xxs_tok512 == want_xxs_env, "Options default env mismatch");
+
+    // 2. Exhaustive matrix over M, short/tall, metadata/inline, format pairs, and every Option flag.
+    const int ms[] = {16, 17, 19, 20, 47, 48, 128, 129, 300, 301, 512, 513};
+    const uint32_t gates[] = {GGML_IQ1_S, GGML_IQ2_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_M, GGML_Q2_K};
+    const uint32_t downs[] = {GGML_IQ2_XXS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ2_XS, GGML_IQ1_S, GGML_IQ1_M, GGML_Q2_K};
+    size_t checks = 0;
+
+    for (int M : ms) {
+        for (uint32_t gt : gates) {
+            for (uint32_t dt : downs) {
+                for (int iq2s_i = 0; iq2s_i < 2; ++iq2s_i) {
+                    const bool iq2s = iq2s_i != 0;
+                    for (int v_mask = 0; v_mask < 5; ++v_mask) {
+                        // v_mask: 0=all on, 1=v2 off, 2=v3 off, 3=v4 off, 4=allow_down off
+                        for (int flags = 0; flags < 16; ++flags) {
+                            Options o{};
+                            o.v2 = (v_mask != 1);
+                            o.v3 = (v_mask != 2);
+                            o.v4 = (v_mask != 3);
+                            o.allow_gate_up = true;
+                            o.allow_down = (v_mask != 4);
+                            o.tok300 = (flags & 1) != 0;
+                            o.tok512 = (flags & 2) != 0;
+                            o.iq2xs_m512 = (flags & 4) != 0;
+                            o.iq2xxs_tok512 = (flags & 8) != 0;
+
+                            // Expected down_wins (v2=v3=v4=true inside tok_formats).
+                            const bool exp_gu = (gt == GGML_IQ1_S && M >= 17) ||
+                                                (gt == GGML_IQ2_XXS && M >= 17) ||
+                                                (iq2s && gt == GGML_IQ2_S && M >= 17);
+                            const int exp_xs_max = o.iq2xs_m512 ? 512 : 300;
+                            const bool exp_dn = (iq2s && dt == GGML_IQ2_XS && M >= 17 && M <= exp_xs_max) ||
+                                                (dt == GGML_IQ3_XXS && M >= 17) ||
+                                                (dt == GGML_IQ2_XXS && M >= 17) ||
+                                                (iq2s && dt == GGML_IQ2_S && M >= 17);
+                            const bool exp_tall_win = o.tok300 && o.tok512 &&
+                                (gt == GGML_IQ1_S || gt == GGML_IQ2_S || (o.iq2xxs_tok512 && gt == GGML_IQ2_XXS));
+                            const int exp_max_rows = exp_tall_win ? 512 : (o.tok300 || gt == GGML_IQ2_XXS ? 300 : 128);
+                            const bool exp_fmt = o.v2 && o.v3 && o.v4 && o.allow_gate_up && o.allow_down &&
+                                                 exp_gu && exp_dn && M <= exp_max_rows;
+                            req(tok_tall_wins(gt, o) == exp_tall_win, "tok_tall_wins mismatch");
+                            req(tok_max_rows(gt, o) == exp_max_rows, "tok_max_rows mismatch");
+                            req(tok_formats(gt, dt, M, iq2s, o) == exp_fmt, "tok_formats mismatch");
+                            ++checks;
+
+                            for (int tall_i = 0; tall_i < 2; ++tall_i) {
+                                const dp::Dsv41MoEDpasPreparedPlan p{M, false, true, tall_i ? 4 : 0};
+                                bool exp_win = false;
+                                if (exp_fmt) {
+                                    if (tall_i) {
+                                        exp_win = exp_tall_win &&
+                                            (dt != GGML_IQ2_XS || (gt != GGML_IQ2_XXS && o.iq2xs_m512 && M > 300));
+                                    } else {
+                                        exp_win = (gt != GGML_IQ1_S || M <= 128) || (gt == GGML_IQ1_S && o.tok300);
+                                    }
+                                }
+                                req(tok_wins(gt, dt, p, iq2s, o) == exp_win, "tok_wins mismatch");
+                                ++checks;
+                            }
+                            // Inline and unuploaded metadata must always refuse.
+                            const dp::Dsv41MoEDpasPreparedPlan p_inl{M, true, true, 0};
+                            const dp::Dsv41MoEDpasPreparedPlan p_nom{M, false, false, 0};
+                            req(!tok_wins(gt, dt, p_inl, iq2s, o), "use_inline must refuse");
+                            req(!tok_wins(gt, dt, p_nom, iq2s, o), "meta_uploaded=false must refuse");
+                            // allow_gate_up=false must always refuse.
+                            Options o_nogu = o;
+                            o_nogu.allow_gate_up = false;
+                            req(!tok_formats(gt, dt, M, iq2s, o_nogu), "allow_gate_up=false must refuse");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Explicit targeted assertions for Wave-43B (IQ2_XS) and Wave-47B (IQ2_XXS) edge cases.
+    const Options cur{.tok300 = true, .tok512 = true, .iq2xs_m512 = true, .iq2xxs_tok512 = true};
+    const Options w43_off{.tok300 = true, .tok512 = true, .iq2xs_m512 = false, .iq2xxs_tok512 = true};
+    const Options w47_off{.tok300 = true, .tok512 = true, .iq2xs_m512 = true, .iq2xxs_tok512 = false};
+    // IQ1_S / IQ2_XS tall: M=300 declined, M=301 & M=512 accepted with iq2xs_m512, declined on rollback, M=513 declined.
+    req(!tok_wins(GGML_IQ1_S, GGML_IQ2_XS, {300, false, true, 4}, true, cur), "IQ1_S/IQ2_XS tall M=300 declined");
+    req(tok_wins(GGML_IQ1_S, GGML_IQ2_XS, {301, false, true, 4}, true, cur), "IQ1_S/IQ2_XS tall M=301 accepted");
+    req(tok_wins(GGML_IQ1_S, GGML_IQ2_XS, {512, false, true, 4}, true, cur), "IQ1_S/IQ2_XS tall M=512 accepted");
+    req(!tok_wins(GGML_IQ1_S, GGML_IQ2_XS, {513, false, true, 4}, true, cur), "IQ1_S/IQ2_XS tall M=513 declined");
+    req(!tok_wins(GGML_IQ1_S, GGML_IQ2_XS, {301, false, true, 4}, true, w43_off), "IQ1_S/IQ2_XS tall rollback declined");
+    // Mixed IQ2_XXS / IQ2_XS: short eligible at M=301..512 when both flags on; tall intentionally excluded!
+    req(tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {301, false, true, 0}, true, cur), "IQ2_XXS/IQ2_XS short M=301 accepted");
+    req(tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {512, false, true, 0}, true, cur), "IQ2_XXS/IQ2_XS short M=512 accepted");
+    req(!tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {301, false, true, 4}, true, cur), "IQ2_XXS/IQ2_XS tall M=301 excluded");
+    req(!tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {512, false, true, 4}, true, cur), "IQ2_XXS/IQ2_XS tall M=512 excluded");
+    req(!tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {301, false, true, 0}, true, w47_off), "IQ2_XXS/IQ2_XS short M=301 needs iq2xxs_tok512");
+    req(!tok_wins(GGML_IQ2_XXS, GGML_IQ2_XS, {301, false, true, 0}, true, w43_off), "IQ2_XXS/IQ2_XS short M=301 needs iq2xs_m512");
+    // IQ2_XXS / {IQ2_XXS, IQ2_S, IQ3_XXS}: short & tall M=301..512 admitted with iq2xxs_tok512; declined on rollback.
+    for (uint32_t dt : {uint32_t(GGML_IQ2_XXS), uint32_t(GGML_IQ2_S), uint32_t(GGML_IQ3_XXS)}) {
+        req(tok_wins(GGML_IQ2_XXS, dt, {301, false, true, 0}, true, cur), "IQ2_XXS short M=301 accepted");
+        req(tok_wins(GGML_IQ2_XXS, dt, {512, false, true, 4}, true, cur), "IQ2_XXS tall M=512 accepted");
+        req(!tok_wins(GGML_IQ2_XXS, dt, {301, false, true, 0}, true, w47_off), "IQ2_XXS short M=301 rollback declined");
+        req(!tok_wins(GGML_IQ2_XXS, dt, {300, false, true, 4}, true, w47_off), "IQ2_XXS tall M=300 rollback declined");
+    }
+    // down_wins without v4 caps IQ2_XS at 128 even when m512=true.
+    req(down_wins(GGML_IQ2_XS, 128, true, true, true, false, true), "IQ2_XS v4=false M=128 accepted");
+    req(!down_wins(GGML_IQ2_XS, 129, true, true, true, false, true), "IQ2_XS v4=false M=129 declined");
+    req(!down_wins(GGML_IQ2_XS, 128, false, true, true, true, true), "IQ2_XS iq2s=false declined");
+
+    std::printf("W43_W47_TOK512_PREDICATE_PASS checks=%zu\n", checks);
+    return 0;
+}
+} // namespace b70::dsv41_moe_int8_probe
+int main() { return b70::dsv41_moe_int8_probe::main(); }
+'''
+        )
+
+        inc_flags = [
+            f"-I{ARCANE_DIR / 'include' / 'loaders'}",
+            f"-I{ARCANE_DIR / 'include' / 'runtime'}",
+        ]
+        base_flags = [
+            "-O2", "-std=c++20", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
+            "-g", "-no-pie", "-fno-sanitize-recover=all", *inc_flags,
+        ]
+        base_env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
+                        UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
+        with tempfile.TemporaryDirectory(prefix="w43-tok512-pred-") as tmp:
+            tmp_path = Path(tmp)
+            base_env["TMPDIR"] = tmp
+            cpp_path = tmp_path / "tok512_pred.cpp"
+            exe_bmg = tmp_path / "tok512_pred_bmg"
+            exe_lpg = tmp_path / "tok512_pred_lpg"
+            cpp_path.write_text(harness, encoding="utf-8")
+
+            r1 = subprocess.run(["g++", *base_flags, str(cpp_path), "-o", str(exe_bmg)],
+                                capture_output=True, text=True, env=base_env, timeout=120)
+            self.assertEqual(r1.returncode, 0, f"tok512 predicate compile failed\n{r1.stdout}\n{r1.stderr}")
+            r2 = subprocess.run(["g++", *base_flags, "-DB70_XE_LPG", str(cpp_path), "-o", str(exe_lpg)],
+                                capture_output=True, text=True, env=base_env, timeout=120)
+            self.assertEqual(r2.returncode, 0, f"tok512 LPG predicate compile failed\n{r2.stdout}\n{r2.stderr}")
+
+            for xs_val, xxs_val in ((None, None), ("1", "1"), ("00", "00"), ("0", "1"), ("1", "0"), ("0", "0")):
+                run_env = dict(base_env)
+                run_env.pop("B70_DSV41_IQ2XS_M512", None)
+                run_env.pop("B70_DSV41_IQ2XXS_TOK512", None)
+                if xs_val is not None:
+                    run_env["B70_DSV41_IQ2XS_M512"] = xs_val
+                if xxs_val is not None:
+                    run_env["B70_DSV41_IQ2XXS_TOK512"] = xxs_val
+                run = subprocess.run(["timeout", "60", str(exe_bmg)], capture_output=True, text=True,
+                                     env=run_env, timeout=70)
+                self.assertEqual(run.returncode, 0,
+                                 f"tok512 predicate run (xs={xs_val}, xxs={xxs_val}) failed\n{run.stdout}\n{run.stderr}")
+                self.assertIn("W43_W47_TOK512_PREDICATE_PASS", run.stdout)
+            run_lpg = subprocess.run(["timeout", "60", str(exe_lpg)], capture_output=True, text=True,
+                                     env=base_env, timeout=70)
+            self.assertEqual(run_lpg.returncode, 0, f"tok512 LPG run failed\n{run_lpg.stdout}\n{run_lpg.stderr}")
+            self.assertIn("W43_W47_TOK512_PREDICATE_PASS", run_lpg.stdout)
+            print(run_lpg.stdout.strip(), flush=True)
+
+    def test_w29k_gpu_fixture_pins_w43_w47_flags_and_covers_new_policy(self) -> None:
+        """Issue #696: W29K fixture must pin historical baseline off and test W43B/W47B defaults + rollbacks."""
+        src = read_text_resilient(W29K_GPU_TEST)
+        self.assertTrue(src, "test_w29k_dsv41_tok512_gpu.cpp must exist")
+        code = strip_cpp_comments(src)
+        self.assertIn(".iq2xs_m512 = false", code)
+        self.assertIn(".iq2xxs_tok512 = false", code)
+        self.assertIn(".iq2xs_m512 = true", code)
+        self.assertIn(".iq2xxs_tok512 = true", code)
+        self.assertIn("run_opt(", code)
+        self.assertIn("w47_static_eligible_new", code)
+        self.assertIn("w47_xxs_xs_short_accepted", code)
+        self.assertIn("w47_xxs_xs_tall_declined", code)
+        # Historical W29K baseline must never use bare `const i8::Options on{}` without explicit pinning.
+        self.assertNotIn("const i8::Options on{}", code)
 
     def test_test_file_self_hygiene(self) -> None:
         txt = Path(__file__).resolve().read_text(encoding="utf-8")

@@ -15,6 +15,7 @@
 //                     sums run in another order, so not for Lossless.
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "muse_glimmer_fa2_128.hpp"
+#include "muse_glimmer_gqa16_policy.hpp"
 #include "muse_glimmer_int8_fast.hpp"
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_tree.hpp"
@@ -2387,42 +2388,12 @@ private:
 // The kernel the graph runs, by test_muse_2k_q8_kv_xmx_gpu.cpp.
 inline constexpr int kGqa16Q8Grf = 128, kGqa16Q8Ahead = 1;
 
-// B70_MUSE_GQA16_Q8_S8_V2=0 rolls back to Wave 2P q8s8::tile. Default on.
-inline bool gqa16_q8_s8_v2_enabled() noexcept {
-    static const bool on = [] {
-        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_S8_V2");
-        return !v || std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-
-// B70_MUSE_GQA16_Q8_SLM=1 (default) selects cooperative FP16 SLM dequant on the Muse H=32, KV=2 shape when V2 is enabled. =0 is the Wave-2U V2 path.
-// Setting B70_MUSE_GQA16_Q8_S8_V2=0 overrides SLM and rolls back to Wave-2P q8s8::tile.
-inline bool gqa16_q8_slm_enabled() noexcept {
-    static const bool on = [] {
-        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_SLM");
-        return !v || std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-
-// B70_MUSE_GQA16_Q8_SLM_TWG=1 (default) shares one AHEAD=2 tile across two row tiles at M=9..32 (T_WG=2 beat T_WG=4 by ~3% at M=32).
-// =0 restores Wave-2X T_WG=1/AHEAD=1; B70_MUSE_GQA16_Q8_SLM=0 still bypasses both SLM variants.
-inline bool gqa16_q8_slm_twg_enabled() noexcept {
-    static const bool on = [] {
-        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_SLM_TWG");
-        return !v || std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-
-// B70_MUSE_GQA16_Q8_SLM_V2=1 (default) runs EsimdGqa16SplitKQ8Roles at M=1..32. =0 restores the kernels of Wave 2Y: T_WG=1 up to 8 rows, 2 above.
-// The older switches (S8_V2=0, SLM=0, SLM_TWG=0) keep their meaning and override this one.
+// The switches S8_V2, SLM, SLM_TWG and M1_FAST are in muse_glimmer_gqa16_policy.hpp.
+// B70_MUSE_GQA16_Q8_SLM_V2=0 (default) runs the kernels of Wave 2Y: T_WG=1 up to 8 rows, T_WG=2 above. =1 (or true, on, yes) opts in to
+// EsimdGqa16SplitKQ8Roles, which was not faster on card 0 at 64K and 128K keys (#682). The older switches (S8_V2=0, SLM=0, SLM_TWG=0)
+// keep their meaning and override this one. One linear row takes EsimdGqa16M1S8Kernel with either value, see B70_MUSE_GQA16_M1_FAST.
 inline bool gqa16_q8_slm_v2_enabled() noexcept {
-    static const bool on = [] {
-        const char* const v = std::getenv("B70_MUSE_GQA16_Q8_SLM_V2");
-        return !v || std::strcmp(v, "0") != 0;
-    }();
+    static const bool on = gqa16_q8_slm_v2_from_env(std::getenv("B70_MUSE_GQA16_Q8_SLM_V2"));
     return on;
 }
 
@@ -2454,7 +2425,7 @@ template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
 inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, GqaSplitKWorkspace& splitk_ws,
                                    const GqaGateQuant& gq = {}, bool v2 = gqa16_q8_s8_v2_enabled(), bool slm = false) {
     using Roles = EsimdGqa16SplitKQ8Roles<WIDE>;
-    const bool roles = v2 && slm && a.n_kv_heads == 2 && gqa16_q8_slm_twg_enabled() && gqa16_q8_slm_v2_enabled();
+    const bool roles = gqa16_q8_roles_selected(v2, slm, gqa16_q8_slm_twg_enabled(), gqa16_q8_slm_v2_enabled(), a.n_kv_heads);
     if constexpr (H_WG == 16 && GRF == 128 && AHEAD == 1) {
         if (roles) a.splits = Roles::fit_splits(a);   // before the partitions are laid out; the caller's scratch is large enough
     }
@@ -2679,15 +2650,6 @@ struct EsimdGqa16M1S8Kernel {
     }
 };
 
-// B70_MUSE_GQA16_M1_FAST=1 (default) runs one-row Q8_0 steps on EsimdGqa16M1S8Kernel. =0: EsimdGqa16SplitKQ8Roles, as before Wave 2AO.
-inline bool gqa16_m1_fast_enabled() noexcept {
-    static const bool on = [] {
-        const char* const v = std::getenv("B70_MUSE_GQA16_M1_FAST");
-        return !v || !*v || std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-
 // One-row Q8_0 attention, linear history: Q [n_heads, 128], out [n_heads, 128], both 64-byte aligned like c.k and c.v; the scales 8.
 // The keys are 0 .. kv_pos, or the last swa_window of them. Needs an in-order queue, n_kv_heads == 2, n_heads == 32, head_dim == 128.
 // force_splits: 0 takes gqa16_m1_auto_splits, else 1 .. kGqa16M1MaxSplits (more than there are tiles of 32 keys leaves some empty).
@@ -2718,14 +2680,13 @@ inline bool gqa16_m1_fast_enabled() noexcept {
 
 // False: nothing was submitted, take try_launch_muse_gqa16<true>. Above 16 rows there is no other path. gq and merged as above.
 // use_s8_dpas: the S8 kernel (V2 of Wave 2U by default, B70_MUSE_GQA16_Q8_S8_V2=0 for Wave 2P), else that of Wave 2K.
-// m1_fast: one linear row takes try_launch_gqa16_m1_s8 where EsimdGqa16SplitKQ8Roles would run. The older switches still win.
+// m1_fast: one linear row takes try_launch_gqa16_m1_s8, by gqa16_m1_fast_takes_step(). S8_V2=0, SLM=0 and SLM_TWG=0 still win; SLM_V2 has no say.
 template <bool WIDE, class Meta>
 [[nodiscard]] inline bool try_launch_gqa16_xmx_q8_as(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                      int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window, const Meta* meta,
                                                      const GqaGateQuant& gq, bool* merged, bool use_s8_dpas = false, bool m1_fast = false) {
     if constexpr (!WIDE) {
-        if (m1_fast && use_s8_dpas && M == 1 && !meta && n_kv_heads == 2 && detail::gqa_splitk_enabled() && gqa16_q8_s8_v2_enabled() &&
-            gqa16_q8_slm_enabled() && gqa16_q8_slm_twg_enabled() && gqa16_q8_slm_v2_enabled() &&
+        if (gqa16_m1_fast_takes_step(gqa16_m1_switches(m1_fast, detail::gqa_splitk_enabled()), use_s8_dpas, WIDE, M, meta != nullptr, n_kv_heads) &&
             try_launch_gqa16_m1_s8(q, splitk_ws, Q, c, out, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
             if (merged) *merged = false;                       // the merge that gates takes two rows or more
             return true;

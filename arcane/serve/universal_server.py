@@ -87,6 +87,30 @@ def _voice_bridge() -> tuple[Any, Any]:
     return ws_stdlib, realtime_bridge
 
 
+def _vision_shm_ring_module() -> Any | None:
+    """Lazy loader for vision_shm_ring; returns None in minimal single-file bundles."""
+    try:
+        if __package__:
+            from . import vision_shm_ring
+        else:
+            import vision_shm_ring
+        return vision_shm_ring
+    except ImportError:
+        return None
+
+
+def _omni_vision_policy_module() -> Any | None:
+    """Lazy loader for omni_vision_policy; returns None in minimal single-file bundles."""
+    try:
+        if __package__:
+            from . import omni_vision_policy
+        else:
+            import omni_vision_policy
+        return omni_vision_policy
+    except ImportError:
+        return None
+
+
 def _voice_server_url(value: str) -> str:
     """Normalized http://HOST:PORT of an `arcane-voice --serve` on this computer.
 
@@ -682,6 +706,20 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
 
 _DSML_INVOKE_HEAD = re.compile(re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">')
 _DSML_PARAMETER_HEAD = re.compile(re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>')
+_DSML_STRUCT_TAG = re.compile(
+    r"(?P<inv_open>" + re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">)'
+    r"|(?P<inv_close>" + re.escape(_DSML_INVOKE[1]) + r")"
+    r"|(?P<param_open>" + re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>)'
+    r"|(?P<param_close>" + re.escape(_DSML_PARAMETER[1]) + r")"
+)
+_DSML_DEFER_BOUNDARIES = (_DSML_PARAMETER[1], _DSML_INVOKE[1], _DSML_CALLS[0])
+_DSML_DEFER_BOUNDARY = re.compile("|".join(map(re.escape, _DSML_DEFER_BOUNDARIES)))
+_DSML_MAX_TAGS = 4096
+_DSML_MAX_DEFERRED_CHARS = 262144
+
+
+class _DsmlDuplicateParameterError(ValueError):
+    """Raised when a DSML invoke repeats a parameter name (never recovered as literal text)."""
 
 
 def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> Any:
@@ -703,14 +741,8 @@ def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> A
     return value
 
 
-def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
-    """Decode the inside of one <｜DSML｜ calls> frame.
-
-    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
-    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
-    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
-    anything else rejects the whole frame (it is then returned as text).
-    """
+def _dsml_calls_strict(body: str, schemas: dict | None = None) -> list[dict]:
+    """Fast linear pass for ordinary DSML frames with no literal closing tags inside parameter values."""
     calls: list[dict] = []
     pos = 0
     while True:
@@ -735,7 +767,7 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                 raise ValueError("invalid or unterminated DSML invoke block")
             key = param[1]
             if key in args:
-                raise ValueError("duplicate parameter " + key)
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
             close = body.find(_DSML_PARAMETER[1], param.end())
             if close < 0:
                 raise ValueError("unterminated DSML parameter")
@@ -743,6 +775,131 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                                               params.get(key) if isinstance(params, dict) else None)
             pos = close + len(_DSML_PARAMETER[1])
         calls.append({"name": name, "arguments": args})
+
+
+def _dsml_calls_literal_safe(body: str, schemas: dict | None = None) -> list[dict]:
+    """O(n) non-backtracking DP parser preserving literal DSML delimiter/closing tags inside parameter values (#679).
+
+    Every invoke and parameter must still be explicitly closed, parameter names are unique per invoke, and
+    only whitespace may appear between structural tags. A literal </｜DSML｜ parameter> inside a parameter body
+    is skipped when it cannot lead to a valid complete frame to len(body).
+    """
+    events: list[tuple[int, int, str, re.Match[str]]] = []
+    for m in _DSML_STRUCT_TAG.finditer(body):
+        kind = m.lastgroup
+        if kind is not None:
+            events.append((m.start(), m.end(), kind, m))
+            if len(events) > _DSML_MAX_TAGS:
+                raise ValueError("DSML structural tag limit exceeded")
+    if not events:
+        raise ValueError("empty or invalid DSML calls block")
+
+    n_body = len(body)
+    can_inv: dict[int, bool] = {}
+    can_param: dict[int, bool] = {}
+    chosen_close: dict[int, int] = {}
+    nearest_valid_pclose = -1
+
+    # Single right-to-left sweep: O(K) with zero recursion or exponential backtracking.
+    for i in range(len(events) - 1, -1, -1):
+        start, end, kind, _ = events[i]
+        if kind == "inv_close":
+            nxt = _skip_space(body, end)
+            can_param[start] = (nxt == n_body) or can_inv.get(nxt, False)
+        elif kind == "param_close":
+            nxt = _skip_space(body, end)
+            if can_param.get(nxt, False):
+                nearest_valid_pclose = i
+        elif kind == "param_open":
+            if nearest_valid_pclose >= 0:
+                can_param[start] = True
+                chosen_close[start] = nearest_valid_pclose
+        elif kind == "inv_open":
+            nxt = _skip_space(body, end)
+            can_inv[start] = can_param.get(nxt, False)
+
+    pos = _skip_space(body, 0)
+    if pos == n_body or not can_inv.get(pos, False):
+        raise ValueError("invalid or unterminated DSML calls block")
+
+    event_idx_at = {ev[0]: idx for idx, ev in enumerate(events)}
+    calls: list[dict] = []
+    while pos < n_body:
+        inv_idx = event_idx_at.get(pos)
+        if inv_idx is None or events[inv_idx][2] != "inv_open":
+            raise ValueError("invalid DSML invoke tag")
+        _, pos, _, head = events[inv_idx]
+        name = head.group(2)
+        params = (schemas or {}).get(name) or {}
+        args: dict[str, Any] = {}
+        while True:
+            pos = _skip_space(body, pos)
+            p_idx = event_idx_at.get(pos)
+            if p_idx is None:
+                raise ValueError("invalid or unterminated DSML invoke block")
+            ev = events[p_idx]
+            if ev[2] == "inv_close":
+                pos = _skip_space(body, ev[1])
+                break
+            if ev[2] != "param_open":
+                raise ValueError("invalid or unterminated DSML invoke block")
+            p_start, p_end, _, param = ev
+            key = param.group(5)
+            if key in args:
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
+            c_idx = chosen_close.get(p_start)
+            if c_idx is None:
+                raise ValueError("unterminated DSML parameter")
+            inner_depth = 0
+            saw_unmatched_close = False
+            for inner_ev in events[p_idx + 1:c_idx]:
+                if inner_ev[2] == "param_open":
+                    inner_depth += 1
+                elif inner_ev[2] == "param_close":
+                    if inner_depth > 0:
+                        inner_depth -= 1
+                    else:
+                        saw_unmatched_close = True
+            if saw_unmatched_close and inner_depth > 0:
+                raise ValueError("ambiguous or malformed text between DSML parameters")
+            c_start, c_end, _, _ = events[c_idx]
+            args[key] = _dsml_parameter_value(body[p_end:c_start], param.group(6),
+                                              params.get(key) if isinstance(params, dict) else None)
+            pos = c_end
+        calls.append({"name": name, "arguments": args})
+    if not calls:
+        raise ValueError("empty DSML calls block")
+    return calls
+
+
+def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
+    """Decode the inside of one <｜DSML｜ calls> frame.
+
+    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
+    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
+    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
+    literal DSML closing tags inside parameter values are preserved via bounded O(n) boundary matching.
+    """
+    try:
+        return _dsml_calls_strict(body, schemas)
+    except _DsmlDuplicateParameterError:
+        raise
+    except ValueError:
+        if _DSML_PARAMETER[1] not in body:
+            raise
+        return _dsml_calls_literal_safe(body, schemas)
+
+
+def _dsml_body_valid(body: str, schemas: dict | None = None) -> bool:
+    """True when a candidate DSML frame body is already complete and decodable."""
+    stripped = body.strip()
+    if not stripped or not stripped.endswith(_DSML_INVOKE[1]):
+        return False
+    try:
+        _dsml_calls(stripped, schemas)
+        return True
+    except ValueError:
+        return False
 
 
 def _schema_json_types(schema: Any) -> set[str]:
@@ -1066,6 +1223,9 @@ class ToolCallParser:
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
         self.deferred = None   # index in parts of an ambiguous </tool_call>
+        self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parameter_scan = 0  # skip text through the last resolved parameter boundary
         self.parts = []
         self.depth = 0
@@ -1178,6 +1338,31 @@ class ToolCallParser:
             return False
         return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
 
+    @staticmethod
+    def _parts_end_with_stripped(parts: list[str], extra: str, suffix: str) -> bool:
+        """O(len(suffix)) check for whether (''.join(parts) + extra).rstrip().endswith(suffix)."""
+        need = len(suffix)
+        tail_chunks: list[str] = []
+        collected = 0
+        skipping_ws = True
+        for chunk in [extra, *reversed(parts)]:
+            if not chunk:
+                continue
+            if skipping_ws:
+                stripped = chunk.rstrip()
+                if not stripped:
+                    continue
+                skipping_ws = False
+                chunk = stripped
+            take = min(len(chunk), need - collected)
+            tail_chunks.append(chunk[len(chunk) - take:])
+            collected += take
+            if collected >= need:
+                break
+        if collected < need:
+            return False
+        return "".join(reversed(tail_chunks)) == suffix
+
     def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
         if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
             body = prefix + body + end
@@ -1194,6 +1379,9 @@ class ToolCallParser:
         body = "".join(self.parts)
         self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parts.clear()
         if (self.dialect == "chatml_qwen" and prefix == "<tool_call>" and closed
                 and len(body) <= _BARE_ARGS_SPACE_LIMIT and not body.strip()):
@@ -1276,6 +1464,9 @@ class ToolCallParser:
                 self.json_frame = None
                 self.qwen_tag = ""
                 self.deferred = None
+                self.dsml_deferred = None
+                self.dsml_await_boundary = False
+                self.dsml_deferred_chars = 0
                 self.parameter_scan = 0
                 continue
             if self.bare == "name":
@@ -1343,6 +1534,36 @@ class ToolCallParser:
                 self.deferred = None
                 text = text[boundary.end():]
                 continue
+            if self.dsml_await_boundary and self.dsml_deferred is not None:
+                # A preceding </｜DSML｜ calls> may be literal text inside a parameter or the end of a
+                # malformed/nested frame. Inspect only new text until an inner closer or a new calls opener decides.
+                boundary = _DSML_DEFER_BOUNDARY.search(text)
+                if boundary is None:
+                    keep = self._suffix(text, _DSML_DEFER_BOUNDARIES)
+                    frag = text[:len(text) - keep]
+                    self.parts.append(frag)
+                    self.dsml_deferred_chars += len(frag)
+                    self.pending = text[len(text) - keep:]
+                    if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                        tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+                        del self.parts[self.dsml_deferred:]
+                        self.pending = ""
+                        events.extend(self._complete(end))
+                        text = tail
+                        continue
+                    break
+                if boundary[0] == _DSML_CALLS[0]:
+                    tail = "".join(self.parts[self.dsml_deferred + 1:])
+                    del self.parts[self.dsml_deferred:]
+                    events.extend(self._complete(end))
+                    text = tail + text
+                    continue
+                frag = text[:boundary.end()]
+                self.parts.append(frag)
+                self.dsml_deferred_chars += len(frag)
+                self.dsml_await_boundary = False
+                text = text[boundary.end():]
+                continue
             if end:
                 pos = text.find(end)
                 if pos < 0:
@@ -1350,12 +1571,45 @@ class ToolCallParser:
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
+                    if self.dsml_deferred is not None:
+                        self.dsml_deferred_chars += len(fragment)
+                        if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                            tail = "".join(self.parts[self.dsml_deferred + 1:]) + text[len(text) - keep:]
+                            del self.parts[self.dsml_deferred:]
+                            events.extend(self._complete(end))
+                            text = tail
+                            continue
                     self.pending = text[len(text) - keep:]
                     break
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
                     continue
+                if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+                    duplicate_err = False
+                    valid_now = False
+                    body_len = sum(map(len, self.parts)) + pos
+                    if self._parts_end_with_stripped(self.parts, text[:pos], _DSML_INVOKE[1]):
+                        candidate = "".join(self.parts) + text[:pos]
+                        nested_open = candidate.count(_DSML_CALLS[0]) > candidate.count(_DSML_CALLS[1])
+                        if not nested_open:
+                            stripped = candidate.strip()
+                            try:
+                                _dsml_calls(stripped, self.schemas)
+                                valid_now = True
+                            except _DsmlDuplicateParameterError:
+                                duplicate_err = True
+                            except ValueError:
+                                pass
+                    if not valid_now and not duplicate_err and body_len <= _DSML_MAX_DEFERRED_CHARS:
+                        self.parts.append(text[:pos])
+                        if self.dsml_deferred is None:
+                            self.dsml_deferred = len(self.parts)
+                        self.parts.append(end)
+                        self.dsml_await_boundary = True
+                        self.dsml_deferred_chars = 0
+                        text = text[pos + len(end):]
+                        continue
                 if self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0] \
                         and not self.json_frame:
                     body = "".join(self.parts[self.parameter_scan:]) + text[:pos]
@@ -1386,12 +1640,28 @@ class ToolCallParser:
         parsed again. Anything else is returned as text.
         """
         events = []
-        if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0] and finish_reason != "length":
-            # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
-            self.parts.append(self.pending)
+        while self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+            if self.dsml_deferred is None:
+                if finish_reason != "length":
+                    # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+                break
+            if finish_reason != "length":
+                full_body = "".join(self.parts) + self.pending
+                if _dsml_body_valid(full_body, self.schemas):
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+            dsml_close = _DSML_CALLS[1]
+            tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+            del self.parts[self.dsml_deferred:]
             self.pending = ""
-            events.extend(self._complete("", closed=False))
-            return events
+            events.extend(self._complete(dsml_close))
+            events.extend(self.feed(tail))
         close = _TOOL_FRAMES["chatml_qwen"][1]
         while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
                and finish_reason != "length"):
@@ -1409,6 +1679,9 @@ class ToolCallParser:
         self.parts.clear()
         self.pending = self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         if tail or self.empty_marker:
             events.append(self._content(tail))
         return events
@@ -2953,6 +3226,65 @@ def _sampling_command(req: dict[str, Any]) -> bytes | None:
             f"rep={rep} rep_n={rep_n} seed={seed}\n").encode("ascii")
 
 
+def _worker_forbids_exclusive_f(engine: Any, scheduler: Any | None = None) -> bool:
+    """True when a multi-slot worker rejects single-sequence exclusive F/G commands (#793).
+
+    DeepSeek-V4.1's multi-slot graph (wide_slots_ > 1) enforces WC/W-only execution in
+    check_chunk() and rejects exclusive F/G with an error that triggers worker recovery.
+    Other wide graphs (Qwen4, Gemma4, Dense, Muse, Inkling2) support draining wide slots
+    for exclusive F/G unless their @@CAP explicitly advertises exclusive_f=0.
+    """
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("exclusive_f") == "0":
+        return True
+    slots = int(getattr(engine, "slots", 1) or 1)
+    return (slots > 1 or scheduler is not None) and getattr(engine, "arch", "") == "deepseek41"
+
+
+def _wide_sampling_available(engine: Any, scheduler: Any | None) -> bool:
+    """True when non-greedy sampling runs natively on wide slots (WS) without exclusive F/G."""
+    if scheduler is None:
+        return False
+    return bool(getattr(scheduler, "wide_sampling_enabled", False)
+                or getattr(engine, "supports_wide_sampling", False))
+
+
+def _worker_can_sample(engine: Any, scheduler: Any | None) -> bool:
+    """True when a replica can actually execute non-greedy sampling without hitting a forbidden route."""
+    if _worker_forbids_exclusive_f(engine, scheduler):
+        return _wide_sampling_available(engine, scheduler)
+    return bool(getattr(engine, "supports_sampling", False) or _wide_sampling_available(engine, scheduler))
+
+
+def _exclusive_f_rejection_reason(
+    engine: Any,
+    scheduler: Any | None,
+    *,
+    has_sampling: bool = False,
+    has_json: bool = False,
+    has_images: bool = False,
+) -> str | None:
+    """Return a client-facing error when a request requires exclusive F/G on a worker that forbids it."""
+    if not _worker_forbids_exclusive_f(engine, scheduler):
+        return None
+    reasons: list[str] = []
+    if has_sampling and not _wide_sampling_available(engine, scheduler):
+        reasons.append("non-greedy sampling (wide_sampling=0)")
+    if has_json:
+        reasons.append("constrained JSON/grammar output")
+    if has_images:
+        reasons.append("native image input")
+    if not reasons:
+        return None
+    arch = getattr(engine, "arch", "this") or "this"
+    slots = int(getattr(engine, "slots", 1) or 1)
+    joined = ", ".join(reasons)
+    return (
+        f"This multi-slot {arch} worker (slots={slots}) cannot run exclusive single-sequence F/G decoding "
+        f"required for {joined}; use greedy decoding on multi-slot workers or start the worker with --slots 1"
+    )
+
+
 # Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
 QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
 _QWEN4_EFFORT_ALIASES = {
@@ -3783,6 +4115,116 @@ def gguf_architecture(model_path: str | Path) -> str:
     return value.lower() if isinstance(value, str) else ""
 
 
+_MINICPMO55_NAME_RE = re.compile(r"minicpm[-_]?o[-_]?5|minicpmo55", re.IGNORECASE)
+MINICPMO_DEFAULT_MAX_SLICE_NUMS = 9
+MINICPMO_MIN_SLICE_NUMS = 1
+MINICPMO_MAX_SLICE_NUMS = 9
+
+
+def is_minicpmo55_model(
+    model_path: str | Path | None = None,
+    vision_path: str | Path | None = None,
+    model_name: str = "",
+) -> bool:
+    """Identify MiniCPM-o 5.5 from GGUF general.name, vision clip.projector_type, filename, or model_name."""
+    if isinstance(model_name, str) and model_name and _MINICPMO55_NAME_RE.search(model_name):
+        return True
+    for candidate in (model_path, vision_path):
+        if not candidate:
+            continue
+        try:
+            path = Path(candidate)
+        except TypeError:
+            continue
+        if _MINICPMO55_NAME_RE.search(path.name):
+            return True
+        try:
+            if not path.is_file():
+                continue
+            meta = _gguf_metadata(path, ("general.name", "clip.projector_type"))
+        except (OSError, ValueError, struct.error, UnicodeError):
+            continue
+        gname = meta.get("general.name", "")
+        if isinstance(gname, str) and _MINICPMO55_NAME_RE.search(gname):
+            return True
+        proj = meta.get("clip.projector_type", "")
+        if isinstance(proj, str) and proj.lower() == "minicpmo5":
+            return True
+    return False
+
+
+def is_minicpmo55_vision_worker(engine: Any) -> bool:
+    """True when an EngineWorker serves MiniCPM-o 5.5 vision (<image>/<slice> framing)."""
+    if getattr(engine, "vision_framing", "") == "minicpmo5":
+        return True
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("vision_chunks") == "1" or caps.get("vision_framing") == "minicpmo5":
+        return True
+    return is_minicpmo55_model(getattr(engine, "model_path", None), getattr(engine, "vision", None))
+
+
+def is_minicpmo55_vision(engine: Any, pic_ids: Any = None) -> bool:
+    """True when registered picture rows carry MiniCPM-o chunk metadata or belong to a MiniCPM-o 5.5 worker."""
+    return bool(getattr(pic_ids, "chunks", ())) or is_minicpmo55_vision_worker(engine)
+
+
+def parse_max_slice_nums(value: Any, *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    """Validate opt-in MiniCPM-o max_slice_nums (1..9, strict default 9 full-detail lossless)."""
+    if value is None:
+        if (isinstance(default, bool) or not isinstance(default, int)
+                or not MINICPMO_MIN_SLICE_NUMS <= default <= MINICPMO_MAX_SLICE_NUMS):
+            raise ChatRequestError("max_slice_nums must be an integer between 1 and 9")
+        return default
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not MINICPMO_MIN_SLICE_NUMS <= value <= MINICPMO_MAX_SLICE_NUMS):
+        raise ChatRequestError("max_slice_nums must be an integer between 1 and 9")
+    return value
+
+
+def _request_max_slice_nums(req: Mapping[str, Any], *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    """Resolve optional request-level max_slice_nums (top-level or nested extra_body)."""
+    raw = req.get("max_slice_nums")
+    extra = req.get("extra_body")
+    has_extra = isinstance(extra, Mapping) and "max_slice_nums" in extra
+    if raw is None:
+        if has_extra:
+            raw = extra.get("max_slice_nums")
+        return parse_max_slice_nums(raw, default=default)
+    top_val = parse_max_slice_nums(raw, default=default)
+    if has_extra and extra.get("max_slice_nums") is not None:
+        extra_val = parse_max_slice_nums(extra.get("max_slice_nums"), default=default)
+        if top_val != extra_val:
+            raise ChatRequestError("max_slice_nums and extra_body.max_slice_nums disagree")
+    return top_val
+
+
+def _worker_supports_max_slice_nums(engine: Any) -> bool:
+    caps = getattr(engine, "capabilities", None) or {}
+    if "max_slice_nums" in caps:
+        return caps.get("max_slice_nums") == "1"
+    return bool(getattr(engine, "supports_max_slice_nums", False))
+
+
+def _worker_supports_shm_ring(engine: Any) -> bool:
+    """True only when worker explicitly advertises shm_ring=1 (opt-in negotiation)."""
+    caps = getattr(engine, "capabilities", None)
+    if isinstance(caps, Mapping) and "shm_ring" in caps:
+        return caps.get("shm_ring") == "1"
+    return bool(getattr(engine, "supports_shm_ring", False))
+
+
+def supports_omni_video(engine: Any) -> bool:
+    """True when a vision worker supports persistent WebSocket omni video streaming (e.g. MiniCPM-o 5.5)."""
+    if not _vision_enabled(engine):
+        return False
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("omni_video") == "1":
+        return True
+    if is_minicpmo55_vision_worker(engine):
+        return True
+    return _native_video_enabled(engine)
+
+
 def _deepseek41_slot_cap() -> tuple[int, str]:
     """The slot limit under B70_DSV41_WIDE64=0 / B70_DSV41_WIDE128=0 (exact "0"), as in b70_engine."""
     if os.environ.get("B70_DSV41_WIDE64") == "0":
@@ -3796,10 +4238,17 @@ def max_slots_for(arch: str) -> int:
     return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
-def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
+def resolve_mode_kv(
+    mode: str | None,
+    kv: str | None,
+    arch: str = "",
+    *,
+    minicpmo55: bool = False,
+) -> tuple[str, str]:
     """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
     balanced. An FP16-KV-only architecture keeps f16 by default and refuses an explicit Q8_0 KV; DeepSeek-V4.1
-    additionally accepts explicit --kv fp4 in balanced/speed (never lossless) and only on arch=deepseek41."""
+    additionally accepts explicit --kv fp4 in balanced/speed (never lossless) and only on arch=deepseek41.
+    Muse Glimmer and MiniCPM-o 5.5 default to f16 in balanced/speed and allow explicit --kv q8/q8_0 opt-in."""
     eff_kv = "q8" if kv == "q8_0" else kv
     if eff_kv == "fp4" and arch != "deepseek41":
         raise ValueError(f"--kv fp4 is supported only on arch=deepseek41 (got arch={arch or 'unknown'})")
@@ -3819,10 +4268,11 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
                 raise ValueError(f"deepseek41 --kv fp4 supports --mode balanced or speed, got --mode {eff_mode}")
             return eff_mode, "fp4"
         return eff_mode, "f16"
-    if arch == "muse-glimmer":
+    if arch == "muse-glimmer" or minicpmo55 or arch == "minicpmo55":
         eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
         if eff_mode == "lossless" and eff_kv == "q8":
-            raise ValueError("arch=muse-glimmer --mode lossless requires --kv f16")
+            label = "minicpmo55" if (minicpmo55 or arch == "minicpmo55") else f"arch={arch}"
+            raise ValueError(f"{label} --mode lossless requires --kv f16")
         return eff_mode, ("f16" if eff_kv is None else eff_kv)
     eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
     if eff_kv is None:
@@ -4001,13 +4451,15 @@ class _PictureMarker(str):
 
 
 class _ImageSource(str):
-    """An image URL carrying its OpenAI ``detail`` level (low | high | auto)."""
+    """An image URL carrying its OpenAI ``detail`` level (low | high | auto) and optional ``max_slice_nums``."""
 
     detail: str = "auto"
+    max_slice_nums: int | None = None
 
-    def __new__(cls, url: str, detail: str = "auto") -> "_ImageSource":
+    def __new__(cls, url: str, detail: str = "auto", max_slice_nums: int | None = None) -> "_ImageSource":
         obj = super().__new__(cls, url)
         obj.detail = detail
+        obj.max_slice_nums = max_slice_nums
         return obj
 
 
@@ -4089,6 +4541,14 @@ def _image_detail(part: dict) -> str:
     if detail not in _DETAIL_MAX_SIDE:
         raise ChatRequestError("image_url.detail must be one of low, high or auto")
     return detail
+
+
+def _image_max_slice_nums(part: dict, *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    image_url = part.get("image_url")
+    val = image_url.get("max_slice_nums") if isinstance(image_url, dict) else None
+    if val is None:
+        val = part.get("max_slice_nums")
+    return parse_max_slice_nums(val, default=default)
 
 
 def _video_max_frames() -> int:
@@ -4224,10 +4684,13 @@ class _PipeWriter:
     cannot recycle the descriptor under a pending write.
     """
 
-    def __init__(self, fd: int):
+    def __init__(self, fd: int, *, clock=None):
         self._fd = os.dup(fd)
+        self._clock = clock
+        self._last_write_finish_ts: float | None = None
         self._requests = queue.Queue(maxsize=1)
         self._stopping = threading.Event()
+        self._poisoned = False
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="arcane-engine-stdin")
         try:
@@ -4236,29 +4699,52 @@ class _PipeWriter:
             os.close(self._fd)
             raise
 
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
     def _run(self) -> None:
         try:
             while not self._stopping.is_set():
                 item = self._requests.get()
                 if item is None or self._stopping.is_set():
+                    if item is not None:
+                        _, reply, _ = item
+                        with suppress(concurrent.futures.InvalidStateError):
+                            reply.set_exception(BrokenPipeError("engine writer stopped"))
                     break
                 data, reply, deadline = item
                 remaining = None
                 try:
+                    if self._poisoned:
+                        raise BrokenPipeError("engine stdin pipe corrupted after failed write")
                     remaining = memoryview(data)
                     while remaining:
                         if self._stopping.is_set():
                             raise BrokenPipeError("engine writer stopped")
-                        if deadline is not None and time.monotonic() >= deadline:
+                        if self._poisoned:
+                            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
+                        if deadline is not None and self._now() >= deadline:
                             raise TimeoutError("engine stdin write timed out")
                         written = os.write(self._fd, remaining)
                         if written <= 0:
                             raise BrokenPipeError("engine stdin closed")
                         remaining = remaining[written:]
+                    # Record actual writer completion timestamp immediately after final os.write (#571).
+                    finish_ts = self._now()
+                    self._last_write_finish_ts = finish_ts
+                    if self._stopping.is_set():
+                        raise BrokenPipeError("engine writer stopped")
+                    if self._poisoned:
+                        raise BrokenPipeError("engine stdin pipe corrupted after failed write")
+                    if deadline is not None and finish_ts > deadline:
+                        raise TimeoutError("engine stdin write timed out")
                 except Exception as exc:
-                    reply.set_exception(exc)
+                    self._poisoned = True
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_exception(exc)
                 else:
-                    reply.set_result(None)
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_result(None)
                 finally:
                     # Do not retain a cold long-context command while idle.
                     del item, data, reply, remaining
@@ -4268,7 +4754,9 @@ class _PipeWriter:
     def write(self, data: bytes, deadline: float | None) -> None:
         if self._stopping.is_set():
             raise BrokenPipeError("engine writer stopped")
-        if deadline is not None and deadline <= time.monotonic():
+        if self._poisoned:
+            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
+        if deadline is not None and deadline <= self._now():
             raise TimeoutError("engine stdin write timed out")
         reply = concurrent.futures.Future()
         # EngineWorker's lock serializes every call. A full queue signals
@@ -4278,14 +4766,15 @@ class _PipeWriter:
         except queue.Full:
             raise BrokenPipeError("engine stdin writer already busy") from None
         while True:
-            timeout = 0.2 if deadline is None else max(0.0, min(0.2, deadline - time.monotonic()))
+            timeout = 0.2 if deadline is None else max(0.0, min(0.2, deadline - self._now()))
             try:
                 reply.result(timeout=timeout)
                 return
             except concurrent.futures.TimeoutError:
                 if self._stopping.is_set():
                     raise BrokenPipeError("engine writer stopped") from None
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and self._now() >= deadline:
+                    self._poisoned = True
                     raise TimeoutError("engine stdin write timed out") from None
 
     def close(self) -> None:
@@ -4293,7 +4782,11 @@ class _PipeWriter:
         # Drop an abandoned command if its caller timed out before the
         # writer ever took it. No further submit can occur under the lock.
         with suppress(queue.Empty):
-            self._requests.get_nowait()
+            abandoned = self._requests.get_nowait()
+            if abandoned is not None:
+                _, reply, _ = abandoned
+                with suppress(concurrent.futures.InvalidStateError):
+                    reply.set_exception(BrokenPipeError("engine writer stopped"))
         with suppress(queue.Full):
             self._requests.put_nowait(None)
         # The owner reaps the direct child first. Never let an inherited
@@ -4583,7 +5076,9 @@ def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
 
 
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
-                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+                      audio_helper: Any = None, video_audio: bool = False, *,
+                      default_max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS
+                      ) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -4634,7 +5129,8 @@ def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = No
                 if not isinstance(url, str) or not url:
                     raise ChatRequestError("image_url must contain an image URL or local path")
                 marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-                images[marker] = _ImageSource(url, _image_detail(part))
+                img_ms = _image_max_slice_nums(part, default=default_max_slice_nums)
+                images[marker] = _ImageSource(url, _image_detail(part), img_ms)
                 parts.append({"type": "text", "text": marker})
             marked.append({**message, "content": parts})
         return marked, images
@@ -5242,20 +5738,202 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     return _picture_ids(engine, reply, key, "video")
 
 
-def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
+class _RegisteredPicture(list):
+    """Registered vision token IDs carrying optional chunk metadata from ``@@IMG ... chunks=...``."""
+
+    def __init__(
+        self,
+        iterable=(),
+        *,
+        chunks: tuple[int, ...] = (),
+        cached: bool = False,
+        encode_seconds: float | None = None,
+        key: int = 0,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ) -> None:
+        super().__init__(iterable)
+        self.chunks: tuple[int, ...] = tuple(chunks)
+        self.cached: bool = bool(cached)
+        self.encode_seconds: float | None = encode_seconds
+        self.key: int = int(key)
+        self.max_slice_nums: int = int(max_slice_nums)
+
+
+def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
+    """Detach and unlink any negotiated SHM RGB ring attached to ``engine`` (idempotent)."""
+    ring = getattr(engine, "_vision_shm_ring", None)
+    if ring is None:
+        return
+    try:
+        engine._vision_shm_ring = None
+    except AttributeError:
+        pass
+    try:
+        if send_close:
+            mod = _vision_shm_ring_module()
+            if mod is not None and not getattr(engine, "broken", False):
+                cmd = mod.format_shm_close_command(ring).encode("ascii")
+                writer = getattr(engine, "_write_all", None)
+                if callable(writer):
+                    with suppress(Exception):
+                        writer(cmd)
+    finally:
+        with suppress(Exception):
+            ring.close()
+
+
+def _ensure_worker_shm_ring(engine: Any) -> Any | None:
+    """Lazily negotiate a bounded SHM RGB ring when worker advertises ``shm_ring=1``.
+
+    Returns the attached ``VisionShmRing`` on success, or ``None`` so the caller falls
+    back cleanly to legacy pipe ``I`` without leaking shared memory.
+    """
+    if not _worker_supports_shm_ring(engine):
+        return None
+    if getattr(engine, "_vision_shm_ring_failed", False):
+        return None
+    existing = getattr(engine, "_vision_shm_ring", None)
+    if existing is not None and not getattr(existing, "is_closed", False):
+        return existing
+    mod = _vision_shm_ring_module()
+    if mod is None:
+        return None
+    neg = mod.parse_shm_ring_caps(engine)
+    if not neg.supported:
+        return None
+    ring = None
+    try:
+        ring = mod.VisionShmRing.create(
+            slot_count=neg.slot_count,
+            slot_payload_bytes=neg.slot_payload_bytes,
+        )
+        attach_cmd = mod.format_shm_attach_command(ring).encode("ascii")
+        reply = _exchange_line(engine, attach_cmd).split()
+        if not mod.parse_shm_attach_reply(reply, ring):
+            ring.close()
+            try:
+                engine._vision_shm_ring_failed = True
+            except AttributeError:
+                pass
+            return None
+        try:
+            engine._vision_shm_ring = ring
+        except AttributeError:
+            pass
+        return ring
+    except Exception:
+        if ring is not None:
+            with suppress(Exception):
+                ring.close()
+        try:
+            engine._vision_shm_ring_failed = True
+        except AttributeError:
+            pass
+        return None
+
+
+def _register_image_via_shm_ring(
+    engine: Any,
+    key: int,
+    width: int,
+    height: int,
+    pixels: bytes | bytearray | memoryview | tuple[memoryview, ...],
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> list[int] | None:
+    """Publish raw RGB24 through a negotiated SHM ring, or return None to fall back to ``I``."""
+    ring = _ensure_worker_shm_ring(engine)
+    if ring is None:
+        return None
+    mod = _vision_shm_ring_module()
+    if mod is None:
+        return None
+    expected_bytes = width * height * 3
+    if expected_bytes > ring.slot_payload_bytes:
+        return None
+    try:
+        lease = ring.publish(
+            pixels,
+            width,
+            height,
+            frame_key=key,
+            max_slice_nums=max_slice_nums,
+        )
+    except (mod.ShmRingFullError, mod.ShmRingClosedError):
+        return None
+    try:
+        wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
+        reply = _exchange_line(engine, wire_cmd).split()
+    except Exception:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise
+    if reply[:1] == [b"@@ERR"]:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
+    try:
+        ring.host_ack_after_wire_reply(lease.seq)
+    except Exception:
+        with suppress(Exception):
+            ring.abort_in_flight(lease.seq)
+        raise
+    return _picture_ids(engine, reply, key, "picture", max_slice_nums=max_slice_nums)
+
+
+def _register_image(
+    engine: Any,
+    source: str | tuple[int, int, bytes],
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> list[int]:
     if isinstance(source, (_DecodedVideo, _VideoSource)):
         return _register_video(engine, source)
+    ms = parse_max_slice_nums(max_slice_nums)
+    if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not _worker_supports_max_slice_nums(engine):
+        raise UnsupportedInput(
+            "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+            "(never silently drop slices)"
+        )
     width, height, pixels = _read_image(source) if isinstance(source, str) else source
-    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    key_prefix = f"{width}x{height}:" if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS else f"{width}x{height}:ms={ms}:"
+    digest = hashlib.sha256(key_prefix.encode())
     digest.update(pixels)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
-    reply = _stage_rgb_command(engine, pixels, "arcane-img-", lambda name: f"I {key} {width} {height} {name}\n")
+    # Opt-in bounded SHM raw-RGB ring when worker explicitly advertises shm_ring=1;
+    # seamless fallback to legacy pipe I whenever absent, unattached, full, or oversized.
+    # Stateless single-image HTTP requests never touch temporal slice caches.
+    if _worker_supports_shm_ring(engine):
+        shm_pic = _register_image_via_shm_ring(
+            engine, key, width, height, pixels, max_slice_nums=ms
+        )
+        if shm_pic is not None:
+            return shm_pic
+    wire = (
+        (lambda name: f"I {key} {width} {height} {name}\n")
+        if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+        else (lambda name: f"I {key} {width} {height} {name} max_slices={ms}\n")
+    )
+    reply = _stage_rgb_command(engine, pixels, "arcane-img-", wire)
     if reply[:1] == [b"@@ERR"]:
         raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "picture")
+    return _picture_ids(engine, reply, key, "picture", max_slice_nums=ms)
 
 
-def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[int]:
+def _register_image_with_slices(engine: Any, source: Any, max_slice_nums: int) -> list[int]:
+    if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        return _register_image(engine, source)
+    return _register_image(engine, source, max_slice_nums=max_slice_nums)
+
+
+def _picture_ids(
+    engine: Any,
+    reply: list[bytes],
+    key: int,
+    what: str,
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> _RegisteredPicture:
     if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
         raise RuntimeError(f"Unexpected {what} encoder reply")
     rows, first = map(int, reply[2:4])
@@ -5263,10 +5941,94 @@ def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[i
         raise RuntimeError(f"Invalid {what} token range")
     if rows > engine.ctx:
         raise ContextLengthExceeded(f"Encoded {what} exceeds the worker context")
-    return list(range(first, first + rows))
+    encode_seconds: float | None = None
+    if len(reply) >= 5 and reply[4] != b"cached" and b"=" not in reply[4]:
+        try:
+            sec = float(reply[4].decode("ascii"))
+            if math.isfinite(sec) and sec >= 0.0:
+                encode_seconds = sec
+        except (ValueError, UnicodeDecodeError):
+            encode_seconds = None
+    cached = False
+    chunks: tuple[int, ...] = ()
+    seen_chunks = False
+    for token in reply[4:]:
+        if token == b"cached":
+            cached = True
+        elif token.startswith(b"chunks="):
+            if seen_chunks:
+                raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
+            seen_chunks = True
+            raw_chunks = token[len(b"chunks="):]
+            if not raw_chunks:
+                raise RuntimeError(f"Empty chunks= field in {what} encoder reply")
+            parsed: list[int] = []
+            for item in raw_chunks.split(b","):
+                if not item or not item.isascii() or not item.isdigit():
+                    raise RuntimeError(f"Invalid chunks= entry in {what} encoder reply")
+                count = int(item)
+                if count <= 0:
+                    raise RuntimeError(f"Non-positive chunks= entry in {what} encoder reply")
+                parsed.append(count)
+            if sum(parsed) != rows:
+                raise RuntimeError(
+                    f"chunks= sum ({sum(parsed)}) does not match {what} row count ({rows})"
+                )
+            chunks = tuple(parsed)
+    try:
+        engine.last_picture_chunks = chunks
+    except AttributeError:
+        pass
+    return _RegisteredPicture(
+        range(first, first + rows),
+        chunks=chunks,
+        cached=cached,
+        encode_seconds=encode_seconds,
+        key=key,
+        max_slice_nums=max_slice_nums,
+    )
 
 
 def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
+    if is_minicpmo55_vision(engine, pic_ids):
+        raw_chunks = tuple(getattr(pic_ids, "chunks", ()) or ())
+        if raw_chunks:
+            if (any(isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in raw_chunks)
+                    or sum(raw_chunks) != len(pic_ids)):
+                raise RuntimeError("Invalid MiniCPM-o picture chunk layout")
+            chunks = raw_chunks
+        else:
+            if not pic_ids:
+                raise RuntimeError("Invalid empty picture token range")
+            chunks = (len(pic_ids),)
+        img_start = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+        img_end = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+        if len(img_start) != 1 or len(img_end) != 1:
+            raise ChatRequestError("minicpmo5 vision requires single-token <image> and </image> delimiters")
+        slice_start: list[int] = []
+        slice_end: list[int] = []
+        if len(chunks) > 1:
+            slice_start = encode_chat_segments(tok, [("<slice>", True)], worker=engine, framing=framing)
+            slice_end = encode_chat_segments(tok, [("</slice>", True)], worker=engine, framing=framing)
+            if len(slice_start) != 1 or len(slice_end) != 1:
+                raise ChatRequestError("minicpmo5 vision requires single-token <slice> and </slice> delimiters")
+        total_len = len(pic_ids) + 2 * len(chunks)
+        if total_len > engine.ctx:
+            raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
+        out: list[int] = []
+        off = 0
+        for idx, count in enumerate(chunks):
+            span = list(pic_ids[off:off + count])
+            off += count
+            if idx == 0:
+                out.extend(img_start)
+                out.extend(span)
+                out.extend(img_end)
+            else:
+                out.extend(slice_start)
+                out.extend(span)
+                out.extend(slice_end)
+        return out
     arch = getattr(engine, "arch", "")
     if arch == "gemma4":
         begin, finish = "<|image>", "<image|>"
@@ -5291,14 +6053,25 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str 
     return start + pic_ids + end
 
 
-def _encode_image_segments(tok, segs, engine, images, *, framing: str | None = None):
+def _encode_image_segments(
+    tok,
+    segs,
+    engine,
+    images,
+    *,
+    framing: str | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    image_max_slices: Mapping[str, int] | None = None,
+):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
     seen = set()
     for text, special in segs:
         for fragment in marker_pattern.split(text):
             if fragment in images:
-                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment]), framing=framing))
+                ms = image_max_slices.get(fragment, max_slice_nums) if image_max_slices else max_slice_nums
+                pic = _register_image_with_slices(engine, images[fragment], ms)
+                ids.extend(_wrap_vision_ids(tok, engine, pic, framing=framing))
                 seen.add(fragment)
             elif fragment:
                 ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine, framing=framing))
@@ -5412,7 +6185,42 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv")
+_OPTIONAL_BOOLEAN_CAPABILITIES = (
+    "lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout",
+    "vision_chunks", "max_slice_nums", "shm_ring",
+)
+
+
+def _parse_muse_global_fp4_env(env: dict[str, str] | None) -> tuple[bool, str | None]:
+    """Mirror b70::muse::fp4kv::env_global_fp4() for fail-closed Muse Wave-2AO checks (#714)."""
+    if not env:
+        return False, None
+    raw_switch = (env.get("B70_MUSE_GLOBAL_KV_FP4") or "").strip().lower()
+    if raw_switch in ("", "0", "off", "false"):
+        return False, None
+    if raw_switch not in ("1", "on", "true"):
+        raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4={raw_switch}; 0 or 1 expected")
+    raw_fmt = (env.get("B70_MUSE_GLOBAL_KV_FP4_FMT") or "").strip().lower()
+    if raw_fmt in ("", "f16"):
+        return True, "f16"
+    if raw_fmt == "e8m0":
+        return True, "e8m0"
+    raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4_FMT={raw_fmt}; f16 or e8m0 expected")
+
+
+def _worker_kv_layout(worker: Any) -> str:
+    """Actual KV layout confirmed by @@READY kv_layout=, or 'unknown' on older binaries (#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    return layout if isinstance(layout, str) and layout else "unknown"
+
+
+def _worker_effective_kv(worker: Any) -> str:
+    """Effective KV summary for /health: actual layout[:scale] when reported, else legacy kv (#612/#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    if isinstance(layout, str) and layout:
+        scale = getattr(worker, "observed_kv_scale", None)
+        return f"{layout}:{scale}" if isinstance(scale, str) and scale else layout
+    return getattr(worker, "kv", "unknown")
 
 _PREFIX_CACHE_DEFAULT_BYTES = 536870912
 
@@ -5518,6 +6326,12 @@ class EngineWorker:
     _sampling_active = False
     supports_json_schema = False
     supports_prefix_ckpt = False
+    supports_max_slice_nums = False
+    supports_shm_ring = False
+    _vision_shm_ring: Any = None
+    _vision_shm_ring_failed: bool = False
+    vision_framing: str = ""
+    last_picture_chunks: tuple[int, ...] = ()
     _supports_park: bool = False
     _parked: bool = False
     _json_active = False
@@ -5537,6 +6351,10 @@ class EngineWorker:
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
     _stall_timeout: float | None = None
+    _prefill_stall_timeout: float | None = None
+    _reply_timeout_override: float | None = None
+    _reply_phase: str = ""
+    _reply_command: str = ""
     _reply_deadline: float | None = None
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
@@ -5592,10 +6410,13 @@ class EngineWorker:
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+        prefill_stall_timeout: float | None = None,
         env_override: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
+        if prefill_stall_timeout is not None and (not math.isfinite(prefill_stall_timeout) or prefill_stall_timeout <= 0):
+            raise ValueError("--prefill-stall-timeout must be finite and greater than zero")
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
         self._drain_timeout = drain_timeout
@@ -5710,7 +6531,19 @@ class EngineWorker:
         self.kv = kv
         self.requested_kv = kv
         self.observed_kv: str | None = None
+        self.supports_kv_layout = False
+        self.observed_kv_layout: str | None = None
+        self.observed_kv_scale: str | None = None
+        # Defer strict Muse FP4 env parsing until @@READY confirms arch == "muse-glimmer" (#714),
+        # so malformed inherited Muse-only env vars never reject unrelated Qwen/DeepSeek workers.
+        self._muse_fp4_env: dict[str, str] = {
+            k: proc_env[k] for k in ("B70_MUSE_GLOBAL_KV_FP4", "B70_MUSE_GLOBAL_KV_FP4_FMT")
+            if k in proc_env
+        }
+        self._requested_muse_global_fp4 = False
+        self._requested_muse_global_fp4_fmt: str | None = None
         self.mode = mode
+        self.requested_mode = mode
         self.wire = "f32"
         self.p2p = p2p
         self.eos_id = -1
@@ -5768,6 +6601,7 @@ class EngineWorker:
                 os.set_blocking(self._in_fd, False)
             if self.slots == 1:
                 self._stall_timeout = stall_timeout
+                self._prefill_stall_timeout = prefill_stall_timeout
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
             try:
@@ -5800,8 +6634,20 @@ class EngineWorker:
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
+                self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
+                self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
+                self.supports_shm_ring = self.capabilities.get("shm_ring") == "1"
+                self.vision_framing = (
+                    "minicpmo5"
+                    if (
+                        self.capabilities.get("vision_framing") == "minicpmo5"
+                        or self.capabilities.get("vision_chunks") == "1"
+                        or is_minicpmo55_model(getattr(self, "model_path", None), getattr(self, "vision", None))
+                    )
+                    else self.capabilities.get("vision_framing", "")
+                )
                 reported_wide_mtp = None
                 for tok in fields[1:]:
                     if "=" in tok:
@@ -5814,6 +6660,10 @@ class EngineWorker:
                         elif k == "kv":
                             self.kv = v
                             self.observed_kv = v
+                        elif k == "kv_layout":
+                            self.observed_kv_layout = v or None
+                        elif k == "kv_scale":
+                            self.observed_kv_scale = v or None
                         elif k == "mode":
                             self.mode = v
                         elif k == "wire":
@@ -5867,12 +6717,55 @@ class EngineWorker:
                 break
 
     def _require_kv_support(self) -> None:
-        """Fail closed when --kv fp4 was requested but @@READY did not confirm kv=fp4."""
+        """Fail closed when requested FP4 KV is unsupported or unconfirmed by @@READY."""
         if getattr(self, "requested_kv", None) == "fp4" and getattr(self, "observed_kv", None) != "fp4":
             raise RuntimeError(
                 f"b70_engine did not confirm --kv fp4 (@@READY reported kv={getattr(self, 'observed_kv', None)!r}). "
                 "Rebuild or update the worker."
             )
+        # Wave-2AO (#714): Muse global FP4 KV opt-in (B70_MUSE_GLOBAL_KV_FP4=1) must fail closed on
+        # malformed env values, unsupported modes/topologies, and older binaries omitting kv_layout/kv_scale,
+        # scoped strictly to confirmed Muse arch so unrelated Qwen/DeepSeek workers ignore Muse-only env vars.
+        if getattr(self, "arch", "") == "muse-glimmer":
+            muse_env = getattr(self, "_muse_fp4_env", None)
+            if muse_env is not None:
+                req_fp4, req_fmt = _parse_muse_global_fp4_env(muse_env)
+                self._requested_muse_global_fp4 = req_fp4
+                self._requested_muse_global_fp4_fmt = req_fmt
+        if getattr(self, "arch", "") == "muse-glimmer" and getattr(self, "_requested_muse_global_fp4", False):
+            req_kv = getattr(self, "requested_kv", None)
+            req_mode = getattr(self, "requested_mode", getattr(self, "mode", None))
+            obs_mode = getattr(self, "mode", None)
+            tp = getattr(self, "observed_tp", None) or getattr(self, "tp", 1)
+            if req_kv not in ("q8", "q8_0"):
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires --kv q8_0 (requested kv={req_kv!r})."
+                )
+            if req_mode == "lossless" or obs_mode == "lossless":
+                raise RuntimeError(
+                    "Muse B70_MUSE_GLOBAL_KV_FP4=1 is lossy and cannot run with --mode lossless."
+                )
+            if tp != 1:
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires one card (tp={tp!r})."
+                )
+            obs_layout = getattr(self, "observed_kv_layout", None)
+            obs_scale = getattr(self, "observed_kv_scale", None)
+            want_scale = getattr(self, "_requested_muse_global_fp4_fmt", None) or "f16"
+            if not obs_layout:
+                raise RuntimeError(
+                    "b70_engine did not report kv_layout in @@READY (actual layout is unknown; "
+                    "older binary does not confirm Muse B70_MUSE_GLOBAL_KV_FP4=1). Rebuild or update the worker."
+                )
+            if "fp4" not in obs_layout:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse global FP4 KV (@@READY reported kv_layout={obs_layout!r})."
+                )
+            if obs_scale != want_scale:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse FP4 KV scale {want_scale!r} "
+                    f"(@@READY reported kv_scale={obs_scale!r})."
+                )
 
     def _require_muse_support(self) -> None:
         """Confirm the requested Muse topology and companions before serving."""
@@ -5929,11 +6822,33 @@ class EngineWorker:
         elif self._close_stdin_deferred or self._close_stdout_deferred:
             self._close_pipes(reaped=self.proc.poll() is not None, tx_timeout=self._tx_close_wait)
 
-    def _stalled(self, operation: str) -> WorkerPipeError:
-        print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
+    def _effective_prefill_stall_timeout(self) -> float | None:
+        """Separate single-slot prefill stall budget (#568); inherits _stall_timeout when unset."""
+        if self._stall_timeout is None:
+            return None
+        return self._stall_timeout if self._prefill_stall_timeout is None else self._prefill_stall_timeout
+
+    @staticmethod
+    def _wire_command_label(data: bytes) -> str:
+        """Extract only the wire command opcode (never prompt or user text) for stall logs."""
+        first_line = data.split(b"\n", 1)[0]
+        opcode = first_line.split(b" ", 1)[0]
+        if opcode and opcode.isascii() and len(opcode) <= 16:
+            return opcode.decode("ascii", errors="replace")
+        return ""
+
+    def _stalled(self, operation: str, *, phase: str = "", command: str = "",
+                 timeout: float | None = None) -> WorkerPipeError:
+        effective = self._stall_timeout if timeout is None else timeout
+        extra = ""
+        if phase:
+            extra += f" phase={phase}"
+        if command:
+            extra += f" cmd={command}"
+        print(f"[universal_server] ERROR engine {operation} stalled for {effective}s{extra} "
               f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
         self._retire_locked()
-        return WorkerPipeError(f"b70_engine {operation} timed out")
+        return WorkerPipeError(f"b70_engine {operation} timed out" + (f" ({phase})" if phase else ""))
 
     def _open_abort_pipe(self) -> None:
         self._abort_r, self._abort_w = os.pipe()
@@ -5997,11 +6912,12 @@ class EngineWorker:
         """The absolute limit for writing `data`, and what makes the error to raise once it has passed."""
         quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
         if quit_deadline is not None:
-            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out")
+            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out (phase=quit cmd=Q)")
         if self._drain_deadline is not None:
             return self._drain_deadline, lambda: TimeoutError("Engine drain timed out")
+        cmd_label = self._wire_command_label(data)
         return (None if self._stall_timeout is None else time.monotonic() + self._stall_timeout,
-                lambda: self._stalled("stdin write"))
+                lambda: self._stalled("stdin write", phase="write", command=cmd_label, timeout=self._stall_timeout))
 
     def _close_stdin(self) -> None:
         """Under _tx_lock."""
@@ -6245,10 +7161,12 @@ class EngineWorker:
     def _read_pipe(self, size: int) -> bytes:
         # A process-free caller can supply synchronous reads until it needs a timed wait.
         timed = self._startup_cancel is not None or self._drain_deadline is not None
-        # #565: the HTTP thread holds the only transaction lock even before
+        # #565 / #568: the HTTP thread holds the only transaction lock even before
         # recovery. Time one complete reply, never the queue or the whole G.
-        if self._stall_timeout is not None and not timed and self._reply_deadline is None:
-            self._reply_deadline = time.monotonic() + self._stall_timeout
+        reply_budget = (self._reply_timeout_override
+                        if self._reply_timeout_override is not None else self._stall_timeout)
+        if reply_budget is not None and not timed and self._reply_deadline is None:
+            self._reply_deadline = time.monotonic() + reply_budget
         try:
             if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
                 chunk = self._read_threaded_pipe(size)
@@ -6257,7 +7175,8 @@ class EngineWorker:
         except TimeoutError as exc:
             if self._drain_deadline is not None or self._reply_deadline is None:
                 raise
-            raise self._stalled("stdout reply") from exc
+            raise self._stalled("stdout reply", phase=self._reply_phase, command=self._reply_command,
+                                timeout=reply_budget) from exc
         if b"\n" in chunk:
             self._reply_deadline = None
             if self._stall_timeout is None:  # else it has one slot and no scheduler, whose _wait_drained() reads this
@@ -6937,7 +7856,15 @@ class EngineWorker:
                         self._recover_request()
                     raise
                 self._write_all(req_wire[2:])
-            fed = self._readline_bytes().strip()
+            self._reply_timeout_override = self._effective_prefill_stall_timeout()
+            self._reply_phase = "prefill"
+            self._reply_command = "F"
+            try:
+                fed = self._readline_bytes().strip()
+            finally:
+                self._reply_timeout_override = None
+                self._reply_phase = ""
+                self._reply_command = ""
             if not fed.startswith(b"@@FED"):
                 self._recover_request(g_pending=True)
                 _check_request_error(fed)
@@ -6953,6 +7880,8 @@ class EngineWorker:
             try:
                 if on_prefill is not None:
                     on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
+                self._reply_phase = "decode"
+                self._reply_command = "G2" if self.has_g2 else "G"
                 while not done:
                     if cancel_event is not None and cancel_event.is_set():
                         raise concurrent.futures.CancelledError()
@@ -6999,6 +7928,9 @@ class EngineWorker:
                 if not self.broken:
                     self._recover_request(g_pending=True, batch=lines, remaining_tokens=max_tokens - gen_n)
                 raise
+            finally:
+                self._reply_phase = ""
+                self._reply_command = ""
             if session_id and cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
@@ -7155,8 +8087,9 @@ class EngineWorker:
                     except TimeoutError:
                         if x_sent:
                             continue
-                        if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                        prefill_budget = self._effective_prefill_stall_timeout()
+                        if prefill_budget is not None and time.monotonic() - last_progress >= prefill_budget:
+                            raise self._stalled("stdout reply", phase="prefill", command="KP", timeout=prefill_budget)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -7258,7 +8191,8 @@ class EngineWorker:
                         if x_sent:
                             continue
                         if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                            raise self._stalled("stdout reply", phase="decode",
+                                                command="G2" if self.has_g2 else "G", timeout=self._stall_timeout)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -7406,6 +8340,7 @@ class EngineWorker:
                     self.sigkill_sent = self.proc.sigkill_sent = True
                     self.proc.wait(timeout=3)
         finally:
+            _close_worker_shm_ring(self, send_close=False)
             # A failed terminate/wait can leave the child running and a reader blocked in os.read. Joining it
             # would hold the transaction lock forever, and closing stdout would break the pipe under a live child.
             # A later close() finishes the job once the child is reaped.
@@ -7700,6 +8635,8 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
+        self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
         self._leader_streak = 0
 
@@ -7760,6 +8697,24 @@ class ContinuousBatchScheduler:
             req.out_queue.put(("done", ("length", 0)))
             return req
         with self._cond:
+            if req.requires_f:
+                excl_err = _exclusive_f_rejection_reason(
+                    self.worker,
+                    self,
+                    has_sampling=req.sampling is not None,
+                    has_json=req.json_cmd is not None,
+                    has_images=bool(requires_f and req.json_cmd is None and req.sampling is None),
+                )
+                if excl_err is None and _worker_forbids_exclusive_f(self.worker, self):
+                    arch = getattr(self.worker, "arch", "this") or "this"
+                    slots = int(getattr(self.worker, "slots", 1) or 1)
+                    excl_err = (
+                        f"This multi-slot {arch} worker (slots={slots}) cannot run exclusive single-sequence "
+                        "F/G decoding; use greedy wide-batch decoding or start the worker with --slots 1"
+                    )
+                if excl_err is not None:
+                    req.out_queue.put(("err", UnsupportedInput(excl_err)))
+                    return req
             if (req.sampling is not None and req.requires_f and self._wide_sampling
                     and not getattr(self.worker, "supports_sampling", False)):
                 # WS applies only to wide slots. An exclusive F/G transaction would skip S and run greedy.
@@ -7772,7 +8727,7 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
                 return req
             self._waiting.append(req)
-            self.waiting_count = len(self._waiting)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return req
 
@@ -7790,6 +8745,7 @@ class ContinuousBatchScheduler:
                 self._fail_fork_job_locked(job, WorkerUnavailable("Continuous batch scheduler is stopped"))
                 return job
             self._fork_jobs.append(job)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return job
 
@@ -7861,7 +8817,7 @@ class ContinuousBatchScheduler:
             with self._cond:
                 if req in self._waiting:  # not started: do not wait for the requests before it
                     self._waiting.remove(req)
-                    self.waiting_count = len(self._waiting)
+                    self.waiting_count = len(self._waiting) + len(self._fork_jobs)
                 self._cond.notify_all()
             raise
         finally:
@@ -7967,6 +8923,26 @@ class ContinuousBatchScheduler:
                     self.waiting_count = 0
                     return
 
+                # Reap any queued fork jobs cancelled while waiting behind active work.
+                if self._fork_jobs:
+                    kept_forks: collections.deque[_ForkFanoutJob] = collections.deque()
+                    while self._fork_jobs:
+                        fj = self._fork_jobs.popleft()
+                        fj_cancel = getattr(fj, "cancel_event", None)
+                        fj_stop = getattr(fj, "stop_check", None)
+                        if ((fj_cancel is not None and fj_cancel.is_set())
+                                or (fj_stop is not None and fj_stop())):
+                            fj.cancelled = True
+                            try:
+                                fj.out_queue.put(None)
+                            except Exception:
+                                pass
+                            finally:
+                                fj.done.set()
+                        else:
+                            kept_forks.append(fj)
+                    self._fork_jobs = kept_forks
+
                 # Exclusive barrier with a bounded turn for queued normal requests: one fork
                 # fan-out is never allowed to starve _waiting under a continuous fork stream.
                 serve_normal = (bool(self._waiting) and bool(self._free_slots)
@@ -8008,7 +8984,7 @@ class ContinuousBatchScheduler:
 
                 self._cond.notify_all()
                 self.active_count = len(self._active) + int(single is not None) + int(fork_job is not None)
-                self.waiting_count = len(self._waiting)
+                self.waiting_count = len(self._waiting) + len(self._fork_jobs)
 
             if single is not None:
                 try:
@@ -8079,6 +9055,7 @@ class ContinuousBatchScheduler:
     def _reset_worker(self) -> None:
         # R also makes every slot greedy. If it fails, the worker is retired or reset again.
         self.slot_last_ws.clear()
+        self._cone_dirty_slots.clear()
         self.worker.reset()
 
     def _sync_slot_sampling(self) -> bool:
@@ -8238,11 +9215,11 @@ class ContinuousBatchScheduler:
                 m.pending = b""
                 return pending
 
-            def consume_generated(i: int, next_tok: int) -> None:
+            def consume_generated(i: int, next_tok: int) -> bool:
                 pending_tok[i] = next_tok
                 if next_tok in stop_ids:
                     finish(i, "stop", matcher_pending(i))
-                    return
+                    return False
                 gen_count[i] += 1
                 raw = piece_bytes(next_tok)
                 matcher = matchers[i]
@@ -8252,6 +9229,7 @@ class ContinuousBatchScheduler:
                     finish(i, "stop")
                 elif gen_count[i] >= gen_budget[i] or (max_ctx and kv_pos[i] >= max_ctx):
                     finish(i, "length", matcher_pending(i))
+                return True
 
             if cancelled():
                 stop_cancelled()
@@ -8291,7 +9269,16 @@ class ContinuousBatchScheduler:
                 chunk = prefix_ids[pos0:pos0 + self._FORK_PREFILL_CHUNK]
                 worker_touched = True
                 self.worker.wide_chunk_step(0, pos0, chunk, False)
-                pos0 += len(chunk)
+                n_chunk = len(chunk)
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += n_chunk
+                    self.total_wide_prefill_positions += n_chunk
+                    self.total_wide_chunk_steps += 1
+                    self.total_wide_chunk_tokens += n_chunk
+                    self.max_batch_seen = max(self.max_batch_seen, 1)
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, 0)
+                pos0 += n_chunk
                 if max_ctx and pos0 >= max_ctx and pos0 < plen:
                     raise ContextLengthExceeded("Shared prefix exceeds worker context")
 
@@ -8330,25 +9317,39 @@ class ContinuousBatchScheduler:
                     break
                 worker_touched = True
                 toks = self.worker.wide_step_masked(entries)
-                if cancelled():
-                    stop_cancelled()
-                    break
                 if len(toks) != len(live):
                     raise WorkerError(f"Wide fan-out reply length {len(toks)} != live slots {len(live)}")
-                for s, next_tok in zip(live, toks):
-                    if done[s]:
-                        continue
-                    if in_suffix[s]:
-                        suf_pos[s] += 1
-                        kv_pos[s] += 1
-                        if suf_pos[s] < len(suf_ids[s]):
-                            if max_ctx and kv_pos[s] >= max_ctx:
-                                finish(s, "length", matcher_pending(s))
+                prefill_positions = sum(in_suffix[s] for s in live)
+                positions = len(live)
+                max_slot_id = max(live)
+                output_tokens = 0
+                step_cancelled = cancelled()
+                if not step_cancelled:
+                    for s, next_tok in zip(live, toks):
+                        if done[s]:
                             continue
-                        in_suffix[s] = False
-                    else:
-                        kv_pos[s] += 1
-                    consume_generated(s, next_tok)
+                        if in_suffix[s]:
+                            suf_pos[s] += 1
+                            kv_pos[s] += 1
+                            if suf_pos[s] < len(suf_ids[s]):
+                                if max_ctx and kv_pos[s] >= max_ctx:
+                                    finish(s, "length", matcher_pending(s))
+                                continue
+                            in_suffix[s] = False
+                        else:
+                            kv_pos[s] += 1
+                        if consume_generated(s, next_tok):
+                            output_tokens += 1
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += positions
+                    self.total_wide_prefill_positions += prefill_positions
+                    self.total_wide_output_tokens += output_tokens
+                    self.max_batch_seen = max(self.max_batch_seen, len(live))
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
+                if step_cancelled:
+                    stop_cancelled()
+                    break
         except concurrent.futures.CancelledError:
             stop_cancelled()
         except Exception as exc:
@@ -8393,6 +9394,9 @@ class ContinuousBatchScheduler:
                 rows = [[token] for token in self.worker.wide_step_masked(entries)]
             else:
                 rows = [[token] for token in self.worker.wide_step(args)]
+            for req in batch:
+                if req.pos == 0:
+                    self._cone_dirty_slots.discard(req.slot)
 
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
@@ -8578,7 +9582,18 @@ class ContinuousBatchScheduler:
                     self._cancel_active(req.slot)
                     return
                 lcp_hint = self._compute_burst_lcp_hint(req)
-                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                try:
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                except RuntimeError:
+                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                        raise
+                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                    self._cone_dirty_slots.discard(req.slot)
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                self._cone_dirty_slots.discard(req.slot)
             else:
                 restored, lcp_target = 0, 0
             req.wr_checked = True
@@ -8590,6 +9605,9 @@ class ContinuousBatchScheduler:
             if restored > 0:
                 with self._cond:
                     self.total_wide_cache_restored_tokens += restored
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -8612,6 +9630,10 @@ class ContinuousBatchScheduler:
         future = self._cone_future_tokens(req, n)
         next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final,
                                                **({"future_tokens": future} if future > 0 else {}))
+        if future > 0:
+            self._cone_dirty_slots.add(req.slot)
+        else:
+            self._cone_dirty_slots.discard(req.slot)
         req.pos += n
         req.prompt_idx += n
         output_tokens = 0
@@ -8878,6 +9900,8 @@ class ReplicaPool:
                     "cards": r.card_spec,
                     "ready": ready,
                     "capabilities": _health_capabilities(caps),
+                    "kv_layout": _worker_kv_layout(r.engine),
+                    "kv_scale": getattr(r.engine, "observed_kv_scale", None),
                     "slots": r.engine.slots,
                     "in_flight": r.in_flight,
                     "requests_total": r.requests_total,
@@ -9150,6 +10174,7 @@ def _spawn_replicas(
     prefix_cache_max_bytes: int | None = None,
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
     stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    prefill_stall_timeout: float | None = None,
     embed_host: bool | None = None,
     moe_host_gb: str | None = None,
     xeh: str | None = None,
@@ -9206,6 +10231,7 @@ def _spawn_replicas(
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
             stall_timeout=stall_timeout,
+            prefill_stall_timeout=prefill_stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
             **({"env_override": env_override} if env_override else {}),
         )
@@ -10316,6 +11342,16 @@ def _drain_seconds(value: str) -> float:
     return seconds
 
 
+def _max_slice_nums_arg(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an integer between 1 and 9") from exc
+    if not MINICPMO_MIN_SLICE_NUMS <= parsed <= MINICPMO_MAX_SLICE_NUMS:
+        raise argparse.ArgumentTypeError("expected an integer between 1 and 9")
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -10347,9 +11383,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
     ap.add_argument("--stall-timeout", type=_drain_seconds, metavar="SECONDS",
                     default=os.environ.get("B70_SERVER_STALL_TIMEOUT", _DEFAULT_STALL_TIMEOUT),
-                    help="Single-slot worker timeout per reply (including prefill) or POSIX pipe write. "
-                         "Increase for slow long-context prefills "
+                    help="Single-slot worker timeout per reply or pipe write; decode/write/quit always use this "
                          "(B70_SERVER_STALL_TIMEOUT, default %(default)s seconds)")
+    _prefill_stall_env = os.environ.get("B70_PREFILL_STALL_TIMEOUT") or os.environ.get("B70_SERVER_PREFILL_STALL_TIMEOUT")
+    ap.add_argument("--prefill-stall-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=_prefill_stall_env if _prefill_stall_env else None,
+                    help="Optional separate single-slot prefill (F/KP -> @@FED) stall budget without relaxing "
+                         "decode, write or quit stall protection "
+                         "(B70_PREFILL_STALL_TIMEOUT, default: inherit --stall-timeout)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -10401,6 +11442,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
+    ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+                    metavar="1..9",
+                    help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
+                         "values < 9 require worker max_slice_nums=1 capability)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto",
                     help="Function call format (auto reads the model's tokenizer chat template)")
@@ -10473,6 +11518,10 @@ def _ollama_chat_request(body: dict) -> dict:
     req = {"stream": _parse_strict_bool(body.get("stream", True), "stream")}
     if "format" in body:
         req["format"] = body["format"]
+    if "max_slice_nums" in body:
+        req["max_slice_nums"] = body["max_slice_nums"]
+    elif "max_slice_nums" in options:
+        req["max_slice_nums"] = options["max_slice_nums"]
     # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
     # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
     # model's default path; any other JSON type is a client error, not a silent drop.
@@ -10572,7 +11621,7 @@ def _ollama_generate_request(body: dict) -> dict:
     messages = ([{"role": "system", "content": system}] if system else []) + [user]
     if not prompt and not user.get("images"):
         messages = []  # Same lifecycle probe as /api/chat with no messages.
-    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format")}
+    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format", "max_slice_nums")}
     return _ollama_chat_request({**chat, "messages": messages})
 
 
@@ -10610,7 +11659,12 @@ def _anthropic_image_part(block: dict) -> dict:
         url = source["url"]
     else:
         raise ChatRequestError("image source.type must be base64 or url")
-    return {"type": "image_url", "image_url": {"url": url}}
+    part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url}}
+    if "max_slice_nums" in block:
+        part["max_slice_nums"] = block["max_slice_nums"]
+    elif "max_slice_nums" in source:
+        part["max_slice_nums"] = source["max_slice_nums"]
+    return part
 
 
 def _anthropic_tool_result(block: dict) -> dict:
@@ -10656,6 +11710,8 @@ def _anthropic_chat_request(body: dict) -> dict:
     req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
     if config is not None:
         req["output_config"] = config
+    if "max_slice_nums" in body:
+        req["max_slice_nums"] = body["max_slice_nums"]
     for name in ("temperature", "top_p", "top_k"):
         if body.get(name) is not None:
             req[name] = body[name]
@@ -11269,6 +12325,9 @@ class _RealtimeTurn:
         if sampling is not None and (getattr(eng, "supports_sampling", False) or (
                 scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
             command = _sampling_command(sampling)
+            excl_err = _exclusive_f_rejection_reason(eng, scheduler, has_sampling=command is not None)
+            if excl_err is not None:
+                raise UnsupportedInput(excl_err)
         elif self.strict_params and sampling is not None and (names := _non_greedy_params(sampling)):
             raise UnsupportedInput("This engine build does not support non-greedy sampling (sampling=0): "
                                    + ", ".join(names))
@@ -11781,12 +12840,14 @@ def make_http_handler(
     auth_exempt_paths: tuple[str, ...] = ("/health", "/api/version"),
     voice_server: str = "",
     voice_token: str | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
 ) -> type[BaseHTTPRequestHandler]:
     """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry).
 
     voice_server is the loopback URL of an `arcane-voice --serve`. It gets voice_token, by default auth_token.
     """
     ws = bridge = None
+    default_max_slice_nums = parse_max_slice_nums(max_slice_nums)
     if voice_server:
         voice_server = _voice_server_url(voice_server)
         ws, bridge = _voice_bridge()
@@ -11948,14 +13009,14 @@ def make_http_handler(
             "client_capabilities": {
                 "chat": chat,
                 "text_parts": chat,
-                "sampling": chat and all(getattr(r.engine, "supports_sampling", False)
-                                         or (getattr(r.engine, "supports_wide_sampling", False)
-                                             and getattr(r, "scheduler", None) is not None) for r in live),
+                "sampling": chat and all(_worker_can_sample(r.engine, getattr(r, "scheduler", None)) for r in live),
                 "thinking_control": chat and thinking,
                 "vision": chat and vision,
                 "audio_input": chat and bool(audio_helper),
                 "json_schema": chat and getattr(primary_eng, "supports_json_schema", False)
-                               and all(getattr(r.engine, "supports_json_schema", False) for r in live),
+                               and all(getattr(r.engine, "supports_json_schema", False)
+                                       and not _worker_forbids_exclusive_f(r.engine, getattr(r, "scheduler", None))
+                                       for r in live),
                 "tts": bool(tts_helper or voice_server),
                 "audio_transcriptions": bool(audio_helper or voice_server),
                 "audio_live_input": live_manager is not None,
@@ -12081,12 +13142,16 @@ def make_http_handler(
                 self._json(200, {"models": registry.tags_list()})
                 return
             health = registry.health_summary()
+            caps = {**health["capabilities"], **voice_capabilities}
+            if vision_helper is not None:
+                caps["vision"] = True
             self._json(503 if health["status"] == "error" else 200, {
                 **health,
-                "capabilities": {**health["capabilities"], **voice_capabilities},
+                "capabilities": caps,
                 "error_counts": error_counts(),
                 "version": ARCANE_API_VERSION,
                 "studio": True,
+                "vision_helper": vision_helper is not None,
                 "audio_helper": bool(audio_helper),
                 "audio_live_input": live_manager is not None,
                 "tts_helper": bool(tts_helper),
@@ -12179,7 +13244,7 @@ def make_http_handler(
             capabilities = ["completion"]
             if dialect not in (None, "none", "off"):
                 capabilities.append("tools")
-            if (eng is not None and _vision_enabled(eng)) or vision_helper is not None:
+            if (eng is not None and _vision_enabled(eng)) or bool(spec.vision_path) or vision_helper is not None:
                 capabilities.append("vision")
             try:
                 modified = datetime.fromtimestamp(os.path.getmtime(spec.model_path), timezone.utc)
@@ -12272,10 +13337,28 @@ def make_http_handler(
                     return
             llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
                                    _RealtimeTurn.generate)
+            if entry is not None:
+                entry_pool = getattr(entry, "pool", None)
+                entry_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
+                omni_video_ok = (
+                    supports_omni_video(entry_eng)
+                    if entry_eng is not None
+                    else (
+                        bool(getattr(entry.spec, "vision_path", None))
+                        and is_minicpmo55_model(
+                            getattr(entry.spec, "model_path", None),
+                            getattr(entry.spec, "vision_path", None),
+                            entry.spec.id,
+                        )
+                    )
+                )
+            else:
+                omni_video_ok = supports_omni_video(pool.primary.engine)
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
                 bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
-                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model)
+                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model,
+                                      supports_video=omni_video_ok)
 
         def _transcription_stream(self) -> None:
             """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
@@ -12427,7 +13510,10 @@ def make_http_handler(
                     "arch": primary_eng.arch,
                     "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
-                    "effective_kv": primary_eng.kv,
+                    "requested_kv": getattr(primary_eng, "requested_kv", primary_eng.kv),
+                    "kv_layout": _worker_kv_layout(primary_eng),
+                    "kv_scale": getattr(primary_eng, "observed_kv_scale", None),
+                    "effective_kv": _worker_effective_kv(primary_eng),
                     "max_context": primary_eng.ctx,
                     "card": default_card,
                     "cards": cards_display,
@@ -12443,6 +13529,11 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "vision_framing": (
+                        "minicpmo5" if is_minicpmo55_vision_worker(primary_eng)
+                        else (getattr(primary_eng, "vision_framing", "") or None)
+                    ),
+                    "vision_max_slice_nums_default": default_max_slice_nums,
                     "observed_spec_kind": primary_eng.observed_spec_kind,
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
@@ -12464,6 +13555,8 @@ def make_http_handler(
                     },
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
+                    "omni_video_streaming": supports_omni_video(primary_eng),
+                    "vision_shm_ring": bool(getattr(primary_eng, "supports_shm_ring", False)),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
                     # The native view of the workers. Without a voice server it stays exactly that.
@@ -13444,6 +14537,7 @@ def make_http_handler(
                 max_tokens = _MAX_GENERATION_TOKENS if req.get(limit_field) is None else req[limit_field]
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
+                req_max_slice_nums = _request_max_slice_nums(req, default=default_max_slice_nums)
                 if registry is not None:
                     # Reject whatever does not depend on the model now. Loading it can evict a healthy one.
                     chat = req.get("messages", []) if path != "/v1/completions" else []
@@ -13522,6 +14616,7 @@ def make_http_handler(
                 is_chat = ollama or anthropic or path == "/v1/chat/completions"
                 framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
+                image_max_slices: dict[str, int] = {}
                 if is_chat:
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
@@ -13535,12 +14630,21 @@ def make_http_handler(
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU
                     # image lock is held and, except in a studio, before a replica is counted.
                     messages = _transcribe_chat_audio(messages, audio_helper)
-                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper,
-                                                             audio_helper=audio_helper, video_audio=video_audio)
+                    messages, image_urls = _mark_chat_images(
+                        messages, primary_eng, vision_helper,
+                        audio_helper=audio_helper, video_audio=video_audio,
+                        default_max_slice_nums=req_max_slice_nums,
+                    )
+                    image_max_slices = {
+                        marker: parse_max_slice_nums(getattr(src, "max_slice_nums", None), default=req_max_slice_nums)
+                        for marker, src in image_urls.items()
+                        if not isinstance(src, _VideoSource)
+                    }
                     images = _decode_images(image_urls)
                     if images and not _vision_enabled(primary_eng):
                         messages = vision_helper.splice(messages, image_urls, images)
                         images = {}
+                        image_max_slices = {}
 
                 def add_warning(issue: str) -> None:
                     prior = extra_hdrs.get("X-Arcane-Warning")
@@ -13572,6 +14676,15 @@ def make_http_handler(
                             add_warning(
                                 f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                             )
+                    excl_err = _exclusive_f_rejection_reason(
+                        target_eng,
+                        target.scheduler,
+                        has_sampling=result is not None,
+                        has_json=json_cmd is not None,
+                        has_images=is_chat and bool(images),
+                    )
+                    if excl_err is not None:
+                        raise UnsupportedInput(excl_err)
                     if (result is not None and not getattr(target_eng, "supports_sampling", False)
                             and (json_cmd is not None or bool(images) or target.scheduler is None)):
                         # WS configures wide slots only; exclusive F/G (JSON/grammar, images, single-slot) skips S.
@@ -13608,6 +14721,12 @@ def make_http_handler(
                     if muse_segments:
                         native_chat = ""
                     if images:
+                        if (any(ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS for ms in image_max_slices.values())
+                                and not _worker_supports_max_slice_nums(eng)):
+                            raise UnsupportedInput(
+                                "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+                                "(never silently drop slices)"
+                            )
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
                         family = "LFM3" if eng.arch == "lfm3" else "LFM2"
@@ -13631,8 +14750,16 @@ def make_http_handler(
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
                             prompt_ids = _splice_native_markers(
-                                tok, prompt_ids, eng, images,
-                                lambda image: _wrap_vision_ids(tok, eng, _register_image(eng, image)))
+                                tok, prompt_ids, eng,
+                                {marker: (marker, image) for marker, image in images.items()},
+                                lambda pair: _wrap_vision_ids(
+                                    tok, eng,
+                                    _register_image_with_slices(
+                                        eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
+                                    ),
+                                    framing=framing,
+                                ),
+                            )
                         stop_strs = []
                     elif eng.arch == "muse-glimmer":
                         segs = _format_muse_segments(
@@ -13668,8 +14795,14 @@ def make_http_handler(
                         )
                     if not native_chat:
                         segs = tool_prompt.segments(segs)
-                        prompt_ids = (_encode_image_segments(tok, segs, eng, images, framing=framing) if images
-                                      else encode_chat_segments(tok, segs, worker=eng, framing=framing))
+                        prompt_ids = (
+                            _encode_image_segments(
+                                tok, segs, eng, images, framing=framing,
+                                max_slice_nums=req_max_slice_nums, image_max_slices=image_max_slices,
+                            )
+                            if images
+                            else encode_chat_segments(tok, segs, worker=eng, framing=framing)
+                        )
                 else:
                     prompt_str = str(req.get("prompt") or "")
                     if isinstance(tok, NativeEngineTokenizer):
@@ -13773,6 +14906,7 @@ def make_http_handler(
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
                 single_slot = replica.scheduler is None and isinstance(eng, EngineWorker)
+                native_cancel = single_slot and bool(getattr(eng, "supports_cancel", False))
                 check_client = stream if replica.scheduler is not None else single_slot
                 cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=single_slot)
                              if check_client and isinstance(client, socket.socket) else threading.Event())
@@ -13796,7 +14930,7 @@ def make_http_handler(
                         visible = matcher.push(token_piece(tid))
                         if visible:
                             emit_bytes(visible)
-                        if matcher.matched and (replica.scheduler is not None or checkpoint_session):
+                        if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
                     deliver = filter_token if matcher.stops else on_token
@@ -13812,6 +14946,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
+                                                       or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,
                             **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
@@ -14274,13 +15409,18 @@ def _studio_engine_options(spec: Any) -> tuple[str, str, str]:
     """Validate one configured model against its checkpoint: (arch, mode, kv)."""
     if not spec.model_path or not Path(spec.model_path).exists():
         raise ValueError(f"model {spec.id!r}: model_path does not exist: {spec.model_path or '(unset)'}")
-    if spec.mode not in ("lossless", "balanced", "speed") or spec.kv not in ("f16", "q8", "q8_0", "fp4"):
+    if getattr(spec, "vision_path", "") and not Path(spec.vision_path).is_file():
+        raise ValueError(f"model {spec.id!r}: vision_path does not exist: {spec.vision_path}")
+    if spec.mode not in ("lossless", "balanced", "speed") or (
+        spec.kv is not None and spec.kv not in ("f16", "q8", "q8_0", "fp4")
+    ):
         raise ValueError(f"model {spec.id!r}: unsupported mode {spec.mode!r} or kv {spec.kv!r}")
     arch = gguf_architecture(spec.model_path)
+    minicpmo55 = is_minicpmo55_model(spec.model_path, getattr(spec, "vision_path", None), getattr(spec, "id", ""))
     try:
         if spec.slots > max_slots_for(arch):
             raise ValueError(f"slots must be 1..{max_slots_for(arch)} (got {spec.slots})")
-        mode, kv = resolve_mode_kv(spec.mode, spec.kv, arch)
+        mode, kv = resolve_mode_kv(spec.mode, spec.kv, arch, minicpmo55=minicpmo55)
         if arch == "muse-glimmer":
             validate_muse_args([spec.card], spec.slots, "", -1, False, "", None)
         elif arch == "deepseek41":
@@ -14303,7 +15443,9 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
                     engine_bin=args.engine_bin, on_card=args.on_card or None, card_groups=[spec.card],
                     gguf=spec.model_path, expected_arch=arch, ctx=spec.ctx, kv=kv, mtp=-1, slots=spec.slots, ple="",
                     mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, dflash_spec=None, mode=mode,
+                    vision=getattr(spec, "vision_path", "") or "",
                     startup_cancel=stop, drain_timeout=args.drain_timeout, stall_timeout=args.stall_timeout,
+                    prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
                     env_override=spec.env)
             except _StartupCancelled as exc:
                 # A request thread, unlike main(), does not handle this BaseException.
@@ -14443,7 +15585,7 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
             strict_params=args.strict_params, tool_dialect=args.tool_dialect,
             qwen35_chat_framing=args.qwen35_chat_framing, audio_helper=audio_helper, tts_helper=tts_helper,
             max_live_audio_sessions=args.max_live_audio_sessions, video_audio=args.video_audio,
-            max_in_flight=args.max_in_flight, registry=registry, **access)
+            max_in_flight=args.max_in_flight, registry=registry, max_slice_nums=args.max_slice_nums, **access)
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         if args.exit_on_replica_exhaustion:
             listener.replica_exhausted = lambda: not stop.is_set() and bool(registry.all_retired())
@@ -14621,8 +15763,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.vision_helper_card is not None and args.vision_helper_card < 0:
         ap.error("--vision-helper-card must be a nonnegative card index")
 
+    model_is_minicpmo55 = is_minicpmo55_model(args.model, args.vision, args.model_name)
     try:
-        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
+        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch, minicpmo55=model_is_minicpmo55)
         if model_arch == "muse-glimmer":
             validate_muse_args(card_groups, args.slots, args.dflash, args.mtp, args.mtp_adaptive,
                                args.draft, args.dflash_spec, mtp_tau=args.mtp_tau, mtp_tau_cum=args.mtp_tau_cum,
@@ -14643,6 +15786,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
     elif model_arch == "muse-glimmer" and eff_mode != "lossless" and args.kv is None:
         print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
+              file=sys.stderr, flush=True)
+    elif model_is_minicpmo55 and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] minicpmo55: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
               file=sys.stderr, flush=True)
     if model_arch == "deepseek41" and eff_kv == "fp4":
         print(f"[universal_server] deepseek41: --kv fp4 enables lossy FP4 KV (opt-in, mode={eff_mode}, not lossless)",
@@ -14709,6 +15855,7 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
             drain_timeout=args.drain_timeout,
             stall_timeout=args.stall_timeout,
+            prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)
@@ -14788,6 +15935,7 @@ def main(argv: list[str] | None = None) -> int:
             video_minimax_h3_binary=args.video_minimax_h3_binary or (str(sibling_h3_bin) if (sibling_h3_bin.is_file() and os.access(sibling_h3_bin, os.X_OK)) else None),
             video_minimax_h3_model_dir=args.video_minimax_h3_model_dir or None,
             video_vae_dir=args.video_vae_dir or None,
+            max_slice_nums=args.max_slice_nums,
             **access,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
