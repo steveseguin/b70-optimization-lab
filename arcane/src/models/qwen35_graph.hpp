@@ -3564,8 +3564,6 @@ public:
         if (!std::isfinite(temp) || temp < 0.0f) throw std::invalid_argument("TTS unit: temperature must be finite and >= 0");
         if (!std::isfinite(rep_pen) || rep_pen <= 0.0f)
             throw std::invalid_argument("TTS unit: repetition penalty must be finite and > 0");
-        std::vector<float> cond;
-        tts_->build_condition(text_ids, thinker_hidden_f32, n_text, end_of_turn, cond);
         minicpmo_tts::TtsGenParams params;
         params.max_new = max_new;
         params.min_new = min_new;
@@ -3573,7 +3571,8 @@ public:
         params.repetition_penalty = rep_pen;
         params.repetition_window = 16;
         params.seed = seed;
-        tts_->generate_unit(cond.data(), static_cast<int>(cond.size() / minicpmo_tts::kHidden), params, out_codes);
+        // The condition rows stay on the card; same chunks and arithmetic as build_condition + generate_unit.
+        tts_->generate_unit_from_tokens(text_ids, thinker_hidden_f32, n_text, end_of_turn, params, out_codes);
     }
     void token2wav_begin_turn(uint32_t seed = 42) override {
         if (!supports_token2wav()) throw NoToken2WavError();
