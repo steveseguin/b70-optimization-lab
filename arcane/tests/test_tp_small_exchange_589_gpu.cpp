@@ -557,8 +557,9 @@ struct Tp589PeerPublishKernel {
 };
 
 // Remote peer consumer kernel executed concurrently on a distinct physical GPU (no host-wide wait between
-// publisher and consumer!). Performs bounded-timeout system-scope acquire and copies peer-published FP32/BF16
-// bytes into consumer-owned verification buffers.
+// publisher and consumer!). Uses host-USM cross-GPU staging (sycl::malloc_host — distinct from
+// tp_allreduce.hpp L1338-1402 rank-local device mailbox + peer allocation) and performs bounded-timeout
+// system-scope acquire (18M spin watchdog matching tp_allreduce.hpp).
 struct Tp589PeerConsumeKernel {
     const uint16_t* peer_bf16;
     const float* peer_f32;
@@ -599,35 +600,90 @@ struct Tp589PeerConsumeKernel {
     }
 };
 
+std::string device_physical_id(const sycl::device& d) {
+    if (d.has(sycl::aspect::ext_intel_pci_address)) {
+        try {
+            return "bdf=" + d.get_info<sycl::ext::intel::info::device::pci_address>();
+        } catch (...) {}
+    }
+    if (d.has(sycl::aspect::ext_intel_device_info_uuid)) {
+        try {
+            const auto uuid = d.get_info<sycl::ext::intel::info::device::uuid>();
+            char hex[33]{};
+            for (size_t i = 0; i < 16u; ++i) {
+                std::snprintf(hex + 2u * i, 3u, "%02x", static_cast<unsigned>(uuid[i]));
+            }
+            return std::string("uuid=") + hex;
+        } catch (...) {}
+    }
+    return "name=" + d.get_info<sycl::info::device::name>();
+}
+
 void run_sycl_gpu_abba() {
     auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     check(!gpus.empty(), "SYCL GPU mode requires at least 1 GPU device");
     if (gpus.empty()) return;
 
-    const bool multi_gpu = (gpus.size() >= 2u);
-    std::vector<sycl::device> ctx_devs = multi_gpu ? std::vector<sycl::device>{gpus[0], gpus[1]}
-                                                   : std::vector<sycl::device>{gpus[0]};
-    sycl::context shared_ctx(ctx_devs);
-    sycl::queue q_pub(shared_ctx, ctx_devs[0], sycl::property::queue::in_order{});
-    sycl::queue q_con(shared_ctx, multi_gpu ? ctx_devs[1] : ctx_devs[0], sycl::property::queue::in_order{});
-
-    if (multi_gpu) {
-        std::printf("[GPU MULTI-RANK PEER VISIBILITY] pub=%s | con=%s\n",
-                    ctx_devs[0].get_info<sycl::info::device::name>().c_str(),
-                    ctx_devs[1].get_info<sycl::info::device::name>().c_str());
-    } else {
-        std::printf("[GPU SINGLE-DEVICE FALLBACK] only 1 GPU detected (%s) — publisher-only timing; "
-                    "DOES NOT verify cross-GPU PCIe peer visibility!\n",
-                    ctx_devs[0].get_info<sycl::info::device::name>().c_str());
+    // Select two GPUs with STRICTLY DISTINCT physical PCI BDF / UUID (never silently pair duplicate backends!).
+    sycl::device dev0 = gpus[0];
+    const std::string id0 = device_physical_id(dev0);
+    sycl::device dev1 = gpus[0];
+    std::string id1 = id0;
+    bool multi_gpu = false;
+    for (size_t i = 1u; i < gpus.size(); ++i) {
+        const std::string idi = device_physical_id(gpus[i]);
+        if (idi != id0) {
+            dev1 = gpus[i];
+            id1 = idi;
+            multi_gpu = true;
+            break;
+        }
     }
 
-    const std::vector<size_t> shapes = {2048u, 5120u, 6656u, 16384u, 26624u, 6659u};
+    std::vector<sycl::device> ctx_devs = multi_gpu ? std::vector<sycl::device>{dev0, dev1}
+                                                   : std::vector<sycl::device>{dev0};
+    sycl::context shared_ctx(ctx_devs);
+    sycl::queue q_pub(shared_ctx, dev0, sycl::property::queue::in_order{});
+    sycl::queue q_con(shared_ctx, multi_gpu ? dev1 : dev0, sycl::property::queue::in_order{});
+
+    if (multi_gpu) {
+        std::printf("[GPU MULTI-RANK PEER VISIBILITY (HOST-USM CROSS-GPU STAGING)] "
+                    "pub=%s (%s) | con=%s (%s)\n"
+                    "  note: uses sycl::malloc_host cross-GPU staging (distinct from tp_allreduce.hpp L1338-1402 "
+                    "rank-local device mailbox + peer allocation)\n",
+                    dev0.get_info<sycl::info::device::name>().c_str(), id0.c_str(),
+                    dev1.get_info<sycl::info::device::name>().c_str(), id1.c_str());
+    } else {
+        std::printf("[GPU SINGLE-DEVICE FALLBACK] <2 distinct physical GPUs detected (%s, %s) — publisher-only timing; "
+                    "DOES NOT verify cross-GPU PCIe peer visibility!\n",
+                    dev0.get_info<sycl::info::device::name>().c_str(), id0.c_str());
+    }
+
+    // Production shapes (incl. Muse M=8 53248, 65536 cutoff, 65537 above cutoff, Muse M=16 106496 + gather cap=32).
+    struct GpuShape {
+        size_t count;
+        ExchangeKind kind;
+    };
+    const std::vector<GpuShape> shapes = {
+        {2048u,   ExchangeKind::P2pAllReduceSeparate},
+        {5120u,   ExchangeKind::P2pAllReduceSeparate},
+        {6656u,   ExchangeKind::P2pRowGatherUncapped},
+        {6659u,   ExchangeKind::P2pAllReduceSeparate},
+        {16384u,  ExchangeKind::P2pAllReduceSeparate},
+        {26624u,  ExchangeKind::P2pRowGatherUncapped},
+        {53248u,  ExchangeKind::P2pRowGatherUncapped},
+        {65536u,  ExchangeKind::P2pAllReduceSeparate},
+        {65537u,  ExchangeKind::P2pRowGatherUncapped},
+        {106496u, ExchangeKind::P2pRowGatherUncapped},
+    };
     constexpr size_t kGuard = 16u;
     constexpr int kIters = 16; // Verified on EVERY iteration & BOTH phases (no identical-payload reuse!)
-    constexpr uint64_t kMaxSpins = 200000000ull;
+    constexpr uint64_t kMaxSpins = 18000000ull; // Production-safe 18M spin watchdog (matching tp_allreduce.hpp)
 
-    for (size_t count : shapes) {
-        // Double-buffered host-USM shared staging + mailbox so publisher & remote peer share real PCIe/host memory.
+    for (const auto& sc : shapes) {
+        const size_t count = sc.count;
+        const ExchangeKind kind = sc.kind;
+        // Double-buffered host-USM cross-GPU staging + mailbox (explicitly distinct from device-local P2P mailbox).
         float* h_src_bufs[2] = {
             sycl::malloc_host<float>(count, shared_ctx),
             sycl::malloc_host<float>(count, shared_ctx),
@@ -653,7 +709,8 @@ void run_sycl_gpu_abba() {
         uint32_t seq = 0u;
         for (int arm_id : kAbbaOrder) {
             const ArmSpec& arm = kArms[static_cast<size_t>(arm_id)];
-            const auto plan = plan_chunk_publisher(2, count, arm.geom, arm.fence_mode);
+            const auto plan = plan_chunk_publisher(2, count, arm.geom, arm.fence_mode, PolicyConfig{}, kind);
+            const bool use_minfence_kernel = plan.minfence_applied;
             double arm_us_accum = 0.0;
             bool arm_ok = true;
 
@@ -686,20 +743,20 @@ void run_sycl_gpu_abba() {
                 const sycl::nd_range<1> pub_nr(plan.global_items, plan.wg_size);
                 const auto t0 = std::chrono::steady_clock::now();
 
-                // Launch publisher on GPU 0.
-                if (arm.geom == PublisherGeom::Wg256x4 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
+                // Launch publisher on GPU 0 (uses plan.minfence_applied so >65536 runs baseline cleanly!).
+                if (arm.geom == PublisherGeom::Wg256x4 && !use_minfence_kernel)
                     q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<256, 4, false>{
                         h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
-                else if (arm.geom == PublisherGeom::Wg128x8 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
+                else if (arm.geom == PublisherGeom::Wg128x8 && !use_minfence_kernel)
                     q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<128, 8, false>{
                         h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
-                else if (arm.geom == PublisherGeom::Wg64x16 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
+                else if (arm.geom == PublisherGeom::Wg64x16 && !use_minfence_kernel)
                     q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<64, 16, false>{
                         h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
-                else if (arm.geom == PublisherGeom::Wg256x4 && arm.fence_mode == FenceMode::SinglePublisherSystem)
+                else if (arm.geom == PublisherGeom::Wg256x4 && use_minfence_kernel)
                     q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<256, 4, true>{
                         h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
-                else if (arm.geom == PublisherGeom::Wg128x8 && arm.fence_mode == FenceMode::SinglePublisherSystem)
+                else if (arm.geom == PublisherGeom::Wg128x8 && use_minfence_kernel)
                     q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<128, 8, true>{
                         h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else
@@ -744,10 +801,12 @@ void run_sycl_gpu_abba() {
                               : "GPU single-device fallback 0-ULP FP32+BF16 across every seq & phase");
         }
 
-        std::printf("[GPU %s ABBA count=%5zu] 256x4_base=%.2fus 128x8_base=%.2fus 64x16_base=%.2fus | "
+        std::printf("[GPU %s ABBA count=%6zu kind=%s] 256x4_base=%.2fus 128x8_base=%.2fus 64x16_base=%.2fus | "
                     "256x4_min=%.2fus 128x8_min=%.2fus 64x16_min=%.2fus\n",
                     multi_gpu ? "PEER" : "1GPU",
-                    count, us_sum[0], us_sum[1], us_sum[2], us_sum[3], us_sum[4], us_sum[5]);
+                    count,
+                    kind == ExchangeKind::P2pRowGatherUncapped ? "gather32" : "ar16",
+                    us_sum[0], us_sum[1], us_sum[2], us_sum[3], us_sum[4], us_sum[5]);
 
         for (int ph = 0; ph < 2; ++ph) {
             sycl::free(h_src_bufs[ph], shared_ctx);

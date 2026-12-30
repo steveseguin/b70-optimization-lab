@@ -4,30 +4,34 @@
 // state machine (#636). Pure C++20 stdlib header: zero SYCL/GPU dependencies, zero disk
 // I/O, zero edits to qwen4_graph.hpp.
 //
+// Stage 1 Scope Clarification:
+//   Explicitly distinguishes `RecurrentRestoreMode::GpuD2DRecurrentCopy` (both FP16 KV
+//   prefix and aligned recurrent/SSM checkpoint copied D2D on GPU) from
+//   `RecurrentRestoreMode::HostRecurrentRestore` (FP16 KV prefix copied D2D while recurrent
+//   state is restored from host checkpoint).
+//
 // Invariants enforced by construction:
 //   1. Strictly opt-in (default-OFF): B70_WIDE_D2D_PREFIX_COPY stays disabled unless
 //      explicitly enabled with valid bounded max_slots and max_copy_bytes; invalid env
 //      values fail closed (enabled=false, invalid_env=true).
-//   2. Immutable prefix-span pinning on donor live slot via move-only RAII DonorPinLease:
-//        - While a DonorPinLease is alive on a donor slot, mutations (begin_slot_mutation),
-//          resets (reset_slot), and evictions (evict_slot) CANNOT mutate or reclaim the
-//          donor slot's GPU buffers; in FailIfPinned mode they refuse with DonorPinnedBusy
-//          and mark the donor ineligible for any new D2D clones.
-//   3. Exact recurrent/SSM checkpoint alignment at the prefix boundary:
-//        - Cloning requires BOTH donor.kv_tokens >= prefix_len (matching prefix_hash) AND
-//          donor.has_recurrent_ckpt_at_prefix && donor.recurrent_ckpt_len == prefix_len!
-//        - Any mismatch (mutating/canceled/evicted donor, mode_epoch/kv_epoch mismatch,
-//          prefix hash mismatch, or missing/misaligned recurrent checkpoint) fails closed
-//          immediately with FallbackToHostCache and submits 0 D2D copies!
-//   4. Explicit compute + BCS producer/consumer fences:
-//        - Waits on WaitDonorComputeFenceFn(donor_compute_fence_id) BEFORE reading donor VRAM.
-//        - Submits SubmitD2DCopyFn(donor_kv, target_kv, kv_bytes, donor_rec, target_rec, rec_bytes,
-//          out_bcs_fence_id) OUTSIDE core_->mu_.
-//        - Waits on WaitBcsCopyDoneFn(bcs_fence_id) BEFORE reporting copy completion.
-//        - Any fence/copy failure or thrown exception rolls back the donor pin cleanly!
+//   2. Immutable prefix-span pinning on donor live slot via move-only RAII DonorPinLease,
+//      PLUS exclusive target-slot write lease preventing concurrent clones to the same target
+//      and rejecting donor-vs-target or KV-vs-recurrent handle/range aliasing.
+//   3. Exact recurrent/SSM checkpoint alignment at the prefix boundary & capture provenance:
+//      cloning requires mode_epoch/kv_epoch/prefix_hash match, kv_tokens >= prefix_len, and
+//      (for GpuD2DRecurrentCopy) exact recurrent_ckpt_len == prefix_len; any mismatch fails
+//      closed with FallbackToHostCache and submits 0 D2D copies.
+//   4. Pre-allocated private per-transaction quarantine record BEFORE DMA submission:
+//        - Guaranteed no-submit (`submit_d2d_copy` returns false with `bcs_fence_id == 0`,
+//          no throw) releases donor pin & target lease cleanly with zero quarantine.
+//        - Failed/thrown `wait_bcs_copy_done` OR post-submit throw with `bcs_fence_id == 0`
+//          (unknown completion!) splices the pre-allocated quarantine record (0-alloc noexcept)
+//          pinning BOTH donor AND target slots & handles until `drain_quarantine()` confirms
+//          either the specific BCS fence (`bcs_fence_id != 0`) or an explicit full GPU context
+//          drain (`bcs_fence_id == 0`). While quarantined: donor mutation/republish/evict/
+//          shutdown AND target reuse / unsafe host fallback are ALL refused fail-closed!
 //   5. Foreign-handle & stale-epoch rejection on DonorPinLease / DonorPinToken with zero
-//      state mutations, dedicated lifecycle_mu_ serializing configure()/shutdown(), and
-//      zero-allocation rollback.
+//      state mutations, dedicated lifecycle_mu_ serializing configure()/shutdown().
 
 #include <algorithm>
 #include <atomic>
@@ -38,11 +42,13 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,6 +65,16 @@ inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a > std::numeric_limits<uint64_t>::max() - b) return false;
     out = a + b;
     return true;
+}
+
+inline bool ranges_overlap_or_overflow(uint64_t base_a, uint64_t len_a,
+                                       uint64_t base_b, uint64_t len_b) noexcept {
+    if (base_a == 0u || base_b == 0u) return false;
+    if (base_a == base_b) return true;
+    uint64_t end_a = 0u, end_b = 0u;
+    if (!checked_add_u64(base_a, std::max<uint64_t>(1u, len_a), end_a)) return true;
+    if (!checked_add_u64(base_b, std::max<uint64_t>(1u, len_b), end_b)) return true;
+    return base_a < end_b && base_b < end_a;
 }
 
 inline std::string trim_ascii_lower(const char* raw) {
@@ -89,12 +105,17 @@ inline bool parse_strict_u64(const std::string& s, uint64_t& out) noexcept {
 
 inline constexpr uint32_t kWideD2DDefaultMaxSlots = 64u;
 inline constexpr uint32_t kWideD2DHardMaxSlots = 256u;
-inline constexpr uint64_t kWideD2DDefaultMaxCopyBytes = 1024ull << 20; // 1 GiB (fits 32K FP16 KV + GDN ckpt)
+inline constexpr uint64_t kWideD2DDefaultMaxCopyBytes = 1024ull << 20; // 1 GiB
 inline constexpr uint64_t kWideD2DHardMaxCopyBytes = 4096ull << 20;    // 4 GiB ceiling
 
 enum class WideD2DDrainMode : uint8_t {
     FailIfPinned = 0,
     WaitForPinned = 1
+};
+
+enum class RecurrentRestoreMode : uint8_t {
+    GpuD2DRecurrentCopy = 0,   // KV prefix + aligned recurrent/SSM checkpoint both copied D2D on GPU
+    HostRecurrentRestore = 1   // KV prefix copied D2D; recurrent/SSM checkpoint restored from host cache
 };
 
 enum class WideD2DStatus : uint8_t {
@@ -113,7 +134,10 @@ enum class WideD2DStatus : uint8_t {
     BcsCopyFenceFailed = 12,
     BusyActivePins = 13,
     ShuttingDown = 14,
-    AllocFailed = 15
+    AllocFailed = 15,
+    TargetBusy = 16,
+    HandleAliased = 17,
+    SlotQuarantined = 18
 };
 
 inline constexpr const char* wide_d2d_status_name(WideD2DStatus s) noexcept {
@@ -134,6 +158,9 @@ inline constexpr const char* wide_d2d_status_name(WideD2DStatus s) noexcept {
         case WideD2DStatus::BusyActivePins: return "BusyActivePins";
         case WideD2DStatus::ShuttingDown: return "ShuttingDown";
         case WideD2DStatus::AllocFailed: return "AllocFailed";
+        case WideD2DStatus::TargetBusy: return "TargetBusy";
+        case WideD2DStatus::HandleAliased: return "HandleAliased";
+        case WideD2DStatus::SlotQuarantined: return "SlotQuarantined";
     }
     return "Unknown";
 }
@@ -208,7 +235,12 @@ struct WideD2DPrefixCopyConfig {
 struct WideD2DBackend {
     // Wait until donor slot's producer compute kernel has finished writing its prefix KV & ckpt.
     std::function<bool(uint64_t donor_compute_fence_id)> wait_donor_compute_done;
-    // Submit D2D copy of both FP16 KV prefix span and exact recurrent/SSM checkpoint into target slot.
+    // Submit D2D copy of FP16 KV prefix span (and optional GPU recurrent checkpoint).
+    // Contract:
+    //   - Return false with out_bcs_fence_id == 0 (no throw): guaranteed NO DMA submitted.
+    //   - Return true with out_bcs_fence_id != 0: DMA submitted; wait_bcs_copy_done(fence) must finish.
+    //   - Throw (even if out_bcs_fence_id == 0) OR return false with out_bcs_fence_id != 0:
+    //     completion is unknown / partial -> drained or quarantined!
     std::function<bool(uint64_t donor_kv_handle, uint64_t target_kv_handle, uint64_t kv_bytes,
                        uint64_t donor_rec_handle, uint64_t target_rec_handle, uint64_t rec_bytes,
                        uint64_t& out_bcs_fence_id)>
@@ -239,6 +271,9 @@ struct DonorSlotDescriptor {
     uint64_t recurrent_ckpt_gpu_handle = 0;
     uint64_t recurrent_ckpt_bytes = 0;
     uint64_t donor_compute_fence_id = 0; // 0 if already drained, >0 if compute fence pending
+    // Optional buffer capacities (0 = use exact kv_prefix_bytes / recurrent_ckpt_bytes).
+    uint64_t kv_capacity_bytes = 0;
+    uint64_t recurrent_capacity_bytes = 0;
 };
 
 struct WideD2DCloneRequest {
@@ -250,15 +285,21 @@ struct WideD2DCloneRequest {
     uint64_t prefix_hash = 0;
     uint64_t target_kv_gpu_handle = 0;
     uint64_t target_rec_gpu_handle = 0;
+    // Optional explicit capacities & recurrent restore mode (defaults preserve Stage 1 GPU D2D copy).
+    uint64_t target_kv_capacity_bytes = 0;
+    uint64_t target_rec_capacity_bytes = 0;
+    RecurrentRestoreMode recurrent_mode = RecurrentRestoreMode::GpuD2DRecurrentCopy;
 
     bool valid() const noexcept {
+        const bool rec_ok = (recurrent_mode == RecurrentRestoreMode::HostRecurrentRestore) ||
+                            (target_rec_gpu_handle != 0u);
         return donor_slot_id != target_slot_id &&
                expected_mode_epoch >= 1u &&
                expected_kv_epoch >= 1u &&
                prefix_len >= 1u &&
                prefix_hash != 0u &&
                target_kv_gpu_handle != 0u &&
-               target_rec_gpu_handle != 0u;
+               rec_ok;
     }
 };
 
@@ -269,6 +310,12 @@ struct WideD2DCloneReceipt {
     uint64_t kv_bytes_copied = 0;
     uint64_t recurrent_bytes_copied = 0;
     uint64_t bcs_fence_id = 0;
+    // Capture provenance recorded at copy time.
+    uint64_t donor_incarnation = 0;
+    uint64_t mode_epoch = 0;
+    uint64_t kv_epoch = 0;
+    uint64_t prefix_hash = 0;
+    RecurrentRestoreMode recurrent_mode = RecurrentRestoreMode::GpuD2DRecurrentCopy;
 };
 
 struct DonorPinToken {
@@ -287,15 +334,31 @@ struct DonorPinToken {
     }
 };
 
+struct WideD2DQuarantineEntry {
+    uint32_t donor_slot_id = 0;
+    uint32_t target_slot_id = 0;
+    uint64_t donor_kv_handle = 0;
+    uint64_t donor_rec_handle = 0;
+    uint64_t target_kv_handle = 0;
+    uint64_t target_rec_handle = 0;
+    uint64_t bcs_fence_id = 0;       // 0 => completion_unknown (requires explicit full context drain!)
+    bool completion_unknown = false; // true if post-submit throw yielded no fence ID
+};
+
 struct WideD2DMetrics {
     uint64_t registered_donors = 0;
     uint64_t active_donor_pins = 0;
+    uint64_t active_target_writes = 0;
+    uint64_t quarantined_dmas = 0;
     uint64_t clones_succeeded = 0;
     uint64_t fallback_to_host_cache = 0;
     uint64_t kv_bytes_copied = 0;
     uint64_t recurrent_bytes_copied = 0;
     uint64_t oversize_rejections = 0;
     uint64_t donor_busy_rejections = 0;
+    uint64_t target_busy_rejections = 0;
+    uint64_t alias_rejections = 0;
+    uint64_t quarantined_rejections = 0;
     uint64_t donor_compute_fences_waited = 0;
     uint64_t donor_compute_fence_failures = 0;
     uint64_t donor_compute_fence_exceptions = 0;
@@ -343,7 +406,29 @@ struct CopierCore {
 
     WideD2DBackend backend{};
     std::unordered_map<uint32_t, std::shared_ptr<DonorRecord>> donors;
+    std::vector<uint32_t> active_target_writes_by_slot;     // pre-sized to max_slots (0-alloc hot path)
+    std::vector<uint32_t> quarantined_pins_by_slot;         // BOTH donor & target slot quarantine pins
+    std::list<WideD2DQuarantineEntry> quarantined_dmas;     // pre-allocated per-tx nodes spliced noexcept!
     WideD2DMetrics metrics{};
+
+    bool slot_is_quarantined_locked(uint32_t slot_id) const noexcept {
+        return slot_id < quarantined_pins_by_slot.size() && quarantined_pins_by_slot[slot_id] > 0u;
+    }
+
+    bool handle_is_quarantined_locked(uint64_t h) const noexcept {
+        if (h == 0u) return false;
+        for (const auto& q : quarantined_dmas) {
+            if (q.donor_kv_handle == h || q.donor_rec_handle == h ||
+                q.target_kv_handle == h || q.target_rec_handle == h) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool target_slot_busy_locked(uint32_t slot_id) const noexcept {
+        return slot_id < active_target_writes_by_slot.size() && active_target_writes_by_slot[slot_id] > 0u;
+    }
 
     void release_donor_pin_noexcept(const std::shared_ptr<DonorRecord>& rec) noexcept {
         if (!rec) return;
@@ -501,17 +586,35 @@ public:
         return core_->enabled && !core_->closing;
     }
 
+    // Returns false if target_slot_id has an active D2D write lease or undrained quarantined DMA!
+    // Callers MUST check this before falling back to HostPrefixCache writes into target_slot_id!
+    bool is_target_safe_for_host_fallback(uint32_t target_slot_id) const noexcept {
+        std::lock_guard<std::mutex> lk(core_->mu);
+        if (target_slot_id >= core_->max_slots) return false;
+        return !core_->slot_is_quarantined_locked(target_slot_id) &&
+               !core_->target_slot_busy_locked(target_slot_id);
+    }
+
+    bool is_slot_quarantined(uint32_t slot_id) const noexcept {
+        std::lock_guard<std::mutex> lk(core_->mu);
+        return core_->slot_is_quarantined_locked(slot_id);
+    }
+
     WideD2DMetrics metrics() const noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
         WideD2DMetrics m = core_->metrics;
         m.registered_donors = core_->donors.size();
         m.active_donor_pins = core_->active_pins_total;
+        m.quarantined_dmas = core_->quarantined_dmas.size();
+        uint64_t active_targets = 0u;
+        for (uint32_t v : core_->active_target_writes_by_slot) active_targets += v;
+        m.active_target_writes = active_targets;
         m.epoch = core_->epoch;
         m.enabled = core_->enabled && !core_->closing;
         return m;
     }
 
-    // Serialized by lifecycle_mu_. Drains active pins/copies before installing new config.
+    // Serialized by lifecycle_mu_. Drains active pins/copies; refuses if quarantined DMAs remain!
     WideD2DStatus configure(const WideD2DPrefixCopyConfig& cfg,
                             WideD2DBackend backend,
                             WideD2DDrainMode drain_mode = WideD2DDrainMode::FailIfPinned) {
@@ -530,10 +633,15 @@ public:
                     return WideD2DStatus::AllocFailed;
                 }
                 core_->donors.reserve(static_cast<size_t>(cfg.max_slots) * 2u + 8u);
+                core_->active_target_writes_by_slot.assign(cfg.max_slots, 0u);
+                core_->quarantined_pins_by_slot.assign(cfg.max_slots, 0u);
             } catch (...) {
                 ++core_->metrics.alloc_failures;
                 return WideD2DStatus::AllocFailed;
             }
+        } else {
+            core_->active_target_writes_by_slot.clear();
+            core_->quarantined_pins_by_slot.clear();
         }
         core_->enabled = cfg.enabled;
         core_->closing = false;
@@ -550,11 +658,27 @@ public:
         return drain_under_lifecycle_locked(drain_mode, /*mark_disabled=*/true);
     }
 
-    // Publish or refresh a live donor slot descriptor (refuses if slot is currently pinned!).
+    // Publish or refresh a live donor slot descriptor (refuses if slot is pinned, active target, or quarantined!).
     WideD2DStatus publish_donor_slot(const DonorSlotDescriptor& desc) {
         if (desc.kv_gpu_handle == 0u || desc.mode_epoch == 0u || desc.kv_epoch == 0u) {
             return WideD2DStatus::InvalidRequest;
         }
+        const uint64_t kv_cap = desc.kv_capacity_bytes ? desc.kv_capacity_bytes : desc.kv_prefix_bytes;
+        const uint64_t rec_cap = desc.recurrent_capacity_bytes ? desc.recurrent_capacity_bytes : desc.recurrent_ckpt_bytes;
+        if (desc.kv_capacity_bytes != 0u && desc.kv_capacity_bytes < desc.kv_prefix_bytes) {
+            return WideD2DStatus::InvalidRequest;
+        }
+        if (desc.recurrent_capacity_bytes != 0u && desc.recurrent_capacity_bytes < desc.recurrent_ckpt_bytes) {
+            return WideD2DStatus::InvalidRequest;
+        }
+        if (desc.recurrent_ckpt_gpu_handle != 0u &&
+            wide_d2d_detail::ranges_overlap_or_overflow(desc.kv_gpu_handle, kv_cap,
+                                                        desc.recurrent_ckpt_gpu_handle, rec_cap)) {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.alias_rejections;
+            return WideD2DStatus::HandleAliased;
+        }
+
         std::shared_ptr<wide_d2d_detail::DonorRecord> fresh_rec;
         try {
             bool inject_fail = false;
@@ -580,6 +704,16 @@ public:
         if (!core_->enabled) return WideD2DStatus::Disabled;
         if (core_->closing) return WideD2DStatus::ShuttingDown;
         if (desc.slot_id >= core_->max_slots) return WideD2DStatus::InvalidRequest;
+        if (core_->slot_is_quarantined_locked(desc.slot_id) ||
+            core_->handle_is_quarantined_locked(desc.kv_gpu_handle) ||
+            core_->handle_is_quarantined_locked(desc.recurrent_ckpt_gpu_handle)) {
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
+        if (core_->target_slot_busy_locked(desc.slot_id)) {
+            ++core_->metrics.target_busy_rejections;
+            return WideD2DStatus::TargetBusy;
+        }
 
         auto it = core_->donors.find(desc.slot_id);
         if (it != core_->donors.end()) {
@@ -605,11 +739,19 @@ public:
         return WideD2DStatus::Ok;
     }
 
-    // Mark a donor slot as mutating / canceled / evicted. If any DonorPinLease is currently active
-    // on that donor, refuses mutation fail-closed with DonorPinnedBusy (while marking the slot
-    // ineligible for any new D2D clones!).
+    // Mark a slot as mutating. Refuses fail-closed if pinned, quarantined, or active target!
     WideD2DStatus begin_slot_mutation(uint32_t slot_id) noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
+        if (core_->slot_is_quarantined_locked(slot_id)) {
+            auto it = core_->donors.find(slot_id);
+            if (it != core_->donors.end()) it->second->mutating = true;
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
+        if (core_->target_slot_busy_locked(slot_id)) {
+            ++core_->metrics.target_busy_rejections;
+            return WideD2DStatus::TargetBusy;
+        }
         auto it = core_->donors.find(slot_id);
         if (it == core_->donors.end()) return WideD2DStatus::Ok;
         it->second->mutating = true;
@@ -622,6 +764,19 @@ public:
 
     WideD2DStatus evict_or_cancel_slot(uint32_t slot_id) noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
+        if (core_->slot_is_quarantined_locked(slot_id)) {
+            auto it = core_->donors.find(slot_id);
+            if (it != core_->donors.end()) {
+                it->second->canceled_or_evicted = true;
+                it->second->alive = false;
+            }
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
+        if (core_->target_slot_busy_locked(slot_id)) {
+            ++core_->metrics.target_busy_rejections;
+            return WideD2DStatus::TargetBusy;
+        }
         auto it = core_->donors.find(slot_id);
         if (it == core_->donors.end()) return WideD2DStatus::Ok;
         it->second->canceled_or_evicted = true;
@@ -634,104 +789,109 @@ public:
         return WideD2DStatus::Ok;
     }
 
-    // Acquire an explicit RAII DonorPinLease validating immutable prefix & exact recurrent alignment.
+    // Acquire an explicit RAII DonorPinLease validating immutable prefix, capacity, aliasing,
+    // quarantine status, and exact recurrent alignment.
     WideD2DStatus pin_donor_prefix(const WideD2DCloneRequest& req, DonorPinLease& out_pin) noexcept {
         out_pin.release();
         if (!req.valid()) return WideD2DStatus::InvalidRequest;
 
         std::lock_guard<std::mutex> lk(core_->mu);
-        if (!core_->enabled) return WideD2DStatus::Disabled;
-        if (core_->closing) return WideD2DStatus::ShuttingDown;
-        if (req.donor_slot_id >= core_->max_slots || req.target_slot_id >= core_->max_slots) {
-            return WideD2DStatus::InvalidRequest;
-        }
-
-        auto it = core_->donors.find(req.donor_slot_id);
-        if (it == core_->donors.end()) {
-            ++core_->metrics.fallback_to_host_cache;
-            return WideD2DStatus::FallbackToHostCache;
-        }
-        const auto& rec = it->second;
-        const auto& d = rec->desc;
-
-        // Fail closed cleanly to HostPrefixCache on ANY eligibility, epoch, or recurrent-boundary mismatch!
-        const bool donor_eligible =
-            rec->alive && !rec->mutating && !rec->canceled_or_evicted &&
-            d.mode_epoch == req.expected_mode_epoch &&
-            d.kv_epoch == req.expected_kv_epoch &&
-            d.kv_tokens >= req.prefix_len &&
-            d.prefix_len == req.prefix_len &&
-            d.prefix_hash == req.prefix_hash &&
-            d.kv_prefix_bytes >= 1u &&
-            d.has_recurrent_ckpt_at_prefix &&
-            d.recurrent_ckpt_len == req.prefix_len &&
-            d.recurrent_ckpt_gpu_handle != 0u &&
-            d.recurrent_ckpt_bytes >= 1u;
-
-        if (!donor_eligible) {
-            ++core_->metrics.fallback_to_host_cache;
-            return WideD2DStatus::FallbackToHostCache;
-        }
-
-        uint64_t total_bytes = 0;
-        if (!wide_d2d_detail::checked_add_u64(d.kv_prefix_bytes, d.recurrent_ckpt_bytes, total_bytes) ||
-            total_bytes > core_->max_copy_bytes) {
-            ++core_->metrics.oversize_rejections;
-            return WideD2DStatus::CopyOversize;
-        }
-
-        if (rec->active_pins == 0u) {
-            rec->pin_generation = ++core_->next_pin_generation;
-        }
-        ++rec->active_pins;
-        ++core_->active_pins_total;
-        core_->metrics.active_donor_pins = core_->active_pins_total;
-        out_pin = DonorPinLease(
-            core_, rec, core_->instance_id, core_->epoch,
-            rec->donor_incarnation, rec->pin_generation,
-            req.donor_slot_id, req.prefix_len, req.prefix_hash);
-        return WideD2DStatus::Ok;
+        return pin_donor_prefix_locked(req, out_pin, /*reserve_target=*/false);
     }
 
     // End-to-end live-slot D2D prefix clone:
-    //   1. Acquires RAII DonorPinLease (fails closed to FallbackToHostCache on any mismatch!).
-    //   2. Copies backend inside try/catch BEFORE incrementing inflight_copies!
-    //   3. Waits on WaitDonorComputeFenceFn if donor has pending compute fence.
-    //   4. Submits D2D copy of FP16 KV prefix + aligned recurrent/SSM checkpoint; if submit fails
-    //      or throws AFTER writing a nonzero partial bcs_fence_id, drains wait_bcs_copy_done BEFORE
-    //      releasing the donor pin so donor VRAM is never unpinned with an in-flight BCS DMA!
-    //   5. Waits on WaitBcsCopyDoneFn before releasing pin and returning WideD2DCloneReceipt.
+    //   1. Pre-allocates private quarantine node OUTSIDE lock BEFORE DMA submission!
+    //   2. Atomically pins donor AND reserves exclusive target write lease, validating capacity,
+    //      donor-vs-target handle/range non-aliasing, and quarantine status.
+    //   3. Copies backend inside try/catch BEFORE incrementing inflight_copies!
+    //   4. Waits on WaitDonorComputeFenceFn before reading donor VRAM.
+    //   5. Submits D2D copy; on guaranteed no-submit (return false, fence==0, no throw) releases
+    //      donor pin & target lease cleanly. On failed/thrown wait_bcs_copy_done OR post-submit
+    //      throw with fence==0 (unknown completion), splices the pre-allocated quarantine node
+    //      (0-alloc noexcept) pinning BOTH donor & target slots/handles until drain_quarantine()!
     WideD2DStatus clone_prefix_d2d(const WideD2DCloneRequest& req, WideD2DCloneReceipt& out_receipt) {
         out_receipt = {};
-        DonorPinLease pin;
-        WideD2DStatus pin_st = pin_donor_prefix(req, pin);
-        if (pin_st != WideD2DStatus::Ok) return pin_st;
+        if (!req.valid()) return WideD2DStatus::InvalidRequest;
 
+        // Pre-allocate private per-transaction quarantine list node OUTSIDE lock BEFORE any mutation!
+        std::list<WideD2DQuarantineEntry> tx_qnode;
+        try {
+            tx_qnode.emplace_back();
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.alloc_failures;
+            return WideD2DStatus::AllocFailed;
+        }
+
+        DonorPinLease pin;
         DonorSlotDescriptor d_copy{};
         WideD2DBackend backend_copy{};
+        uint64_t donor_incarnation = 0u;
         {
             std::lock_guard<std::mutex> lk(core_->mu);
+            WideD2DStatus pin_st = pin_donor_prefix_locked(req, pin, /*reserve_target=*/true);
+            if (pin_st != WideD2DStatus::Ok) return pin_st;
+
             try {
                 backend_copy = core_->backend;
             } catch (...) {
+                // Roll back reserved target write lease; `pin` destructor releases donor pin cleanly.
+                if (req.target_slot_id < core_->active_target_writes_by_slot.size() &&
+                    core_->active_target_writes_by_slot[req.target_slot_id] > 0u) {
+                    --core_->active_target_writes_by_slot[req.target_slot_id];
+                }
                 ++core_->metrics.alloc_failures;
                 return WideD2DStatus::AllocFailed;
             }
             d_copy = pin.rec_->desc;
+            donor_incarnation = pin.donor_incarnation();
             ++core_->inflight_copies;
         }
 
-        // RAII guard ensures inflight_copies decrements and notifies on every exit path!
-        struct InflightGuard {
+        // RAII guard ensures target write lease & inflight_copies always release on exit!
+        struct InflightAndTargetGuard {
             std::shared_ptr<wide_d2d_detail::CopierCore> core;
-            ~InflightGuard() noexcept {
+            uint32_t target_slot = 0u;
+            ~InflightAndTargetGuard() noexcept {
                 if (core) {
                     std::lock_guard<std::mutex> lk(core->mu);
+                    if (target_slot < core->active_target_writes_by_slot.size() &&
+                        core->active_target_writes_by_slot[target_slot] > 0u) {
+                        --core->active_target_writes_by_slot[target_slot];
+                    }
                     if (core->inflight_copies > 0) --core->inflight_copies;
                     core->state_cv.notify_all();
                 }
             }
-        } inflight_guard{core_};
+        } inflight_guard{core_, req.target_slot_id};
+
+        const bool copy_rec_on_gpu = (req.recurrent_mode == RecurrentRestoreMode::GpuD2DRecurrentCopy);
+        const uint64_t rec_donor_h = copy_rec_on_gpu ? d_copy.recurrent_ckpt_gpu_handle : 0u;
+        const uint64_t rec_target_h = copy_rec_on_gpu ? req.target_rec_gpu_handle : 0u;
+        const uint64_t rec_bytes = copy_rec_on_gpu ? d_copy.recurrent_ckpt_bytes : 0u;
+
+        auto quarantine_both_noexcept = [&](uint64_t fence_id, bool completion_unknown) noexcept {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            auto it = tx_qnode.begin();
+            *it = WideD2DQuarantineEntry{
+                req.donor_slot_id,
+                req.target_slot_id,
+                d_copy.kv_gpu_handle,
+                rec_donor_h,
+                req.target_kv_gpu_handle,
+                rec_target_h,
+                fence_id,
+                completion_unknown,
+            };
+            core_->quarantined_dmas.splice(core_->quarantined_dmas.end(), tx_qnode, it);
+            if (req.donor_slot_id < core_->quarantined_pins_by_slot.size()) {
+                ++core_->quarantined_pins_by_slot[req.donor_slot_id];
+            }
+            if (req.target_slot_id < core_->quarantined_pins_by_slot.size()) {
+                ++core_->quarantined_pins_by_slot[req.target_slot_id];
+            }
+            core_->state_cv.notify_all();
+        };
 
         // Step 1: Wait on donor compute fence BEFORE reading donor VRAM!
         if (d_copy.donor_compute_fence_id != 0u) {
@@ -752,8 +912,8 @@ public:
             ++core_->metrics.donor_compute_fences_waited;
         }
 
-        // Step 2: Submit D2D copy of KV prefix + aligned recurrent checkpoint OUTSIDE core_->mu!
-        uint64_t bcs_fence_id = 0;
+        // Step 2: Submit D2D copy OUTSIDE core_->mu!
+        uint64_t bcs_fence_id = 0u;
         bool copy_ok = false;
         bool copy_threw = false;
         try {
@@ -761,20 +921,18 @@ public:
                           d_copy.kv_gpu_handle,
                           req.target_kv_gpu_handle,
                           d_copy.kv_prefix_bytes,
-                          d_copy.recurrent_ckpt_gpu_handle,
-                          req.target_rec_gpu_handle,
-                          d_copy.recurrent_ckpt_bytes,
+                          rec_donor_h,
+                          rec_target_h,
+                          rec_bytes,
                           bcs_fence_id) &&
                       (bcs_fence_id != 0u);
         } catch (...) {
             copy_ok = false;
             copy_threw = true;
-            // Do NOT zero bcs_fence_id: if backend submitted DMA and wrote a nonzero fence
-            // before returning false or throwing, we MUST drain wait_bcs_copy_done while
-            // DonorPinLease still protects donor VRAM!
         }
         if (!copy_ok) {
             if (bcs_fence_id != 0u) {
+                // Partial DMA submitted with fence ID: try to drain while donor & target are still held!
                 bool partial_bcs_ok = false;
                 bool partial_bcs_threw = false;
                 try {
@@ -783,21 +941,31 @@ public:
                     partial_bcs_ok = false;
                     partial_bcs_threw = true;
                 }
-                std::lock_guard<std::mutex> lk(core_->mu);
                 if (partial_bcs_ok) {
+                    std::lock_guard<std::mutex> lk(core_->mu);
                     ++core_->metrics.bcs_fences_waited;
                 } else {
-                    ++core_->metrics.bcs_fence_failures;
-                    if (partial_bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+                    {
+                        std::lock_guard<std::mutex> lk(core_->mu);
+                        ++core_->metrics.bcs_fence_failures;
+                        if (partial_bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+                    }
+                    // Failed/thrown drain of partial DMA -> QUARANTINE BOTH donor & target!
+                    quarantine_both_noexcept(bcs_fence_id, /*completion_unknown=*/false);
                 }
+            } else if (copy_threw) {
+                // Post-submit throw with bcs_fence_id == 0: cannot prove DMA was not enqueued!
+                // QUARANTINE BOTH donor & target until explicit full GPU context drain!
+                quarantine_both_noexcept(0u, /*completion_unknown=*/true);
             }
+            // Note: return false with bcs_fence_id == 0 and !copy_threw => guaranteed no-submit (no quarantine).
             std::lock_guard<std::mutex> lk(core_->mu);
             ++core_->metrics.d2d_copy_failures;
             if (copy_threw) ++core_->metrics.d2d_copy_exceptions;
             return WideD2DStatus::D2DCopyFailed;
         }
 
-        // Step 3: Wait on BCS D2D copy-done fence BEFORE returning receipt (donor stays pinned until done!).
+        // Step 3: Wait on BCS D2D copy-done fence BEFORE returning receipt!
         bool bcs_ok = false;
         bool bcs_threw = false;
         try {
@@ -807,9 +975,13 @@ public:
             bcs_threw = true;
         }
         if (!bcs_ok) {
-            std::lock_guard<std::mutex> lk(core_->mu);
-            ++core_->metrics.bcs_fence_failures;
-            if (bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+                if (bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+            }
+            // DMA may STILL be running on GPU -> QUARANTINE BOTH donor & target handles/slots!
+            quarantine_both_noexcept(bcs_fence_id, /*completion_unknown=*/false);
             return WideD2DStatus::BcsCopyFenceFailed;
         }
 
@@ -818,7 +990,7 @@ public:
             ++core_->metrics.bcs_fences_waited;
             ++core_->metrics.clones_succeeded;
             core_->metrics.kv_bytes_copied += d_copy.kv_prefix_bytes;
-            core_->metrics.recurrent_bytes_copied += d_copy.recurrent_ckpt_bytes;
+            core_->metrics.recurrent_bytes_copied += rec_bytes;
         }
 
         out_receipt = WideD2DCloneReceipt{
@@ -826,10 +998,89 @@ public:
             req.target_slot_id,
             req.prefix_len,
             d_copy.kv_prefix_bytes,
-            d_copy.recurrent_ckpt_bytes,
-            bcs_fence_id
+            rec_bytes,
+            bcs_fence_id,
+            donor_incarnation,
+            d_copy.mode_epoch,
+            d_copy.kv_epoch,
+            d_copy.prefix_hash,
+            req.recurrent_mode
         };
         return WideD2DStatus::Ok;
+    }
+
+    // Drain quarantined DMAs once their fence (`wait_fence_fn(bcs_fence_id)`) or explicit full GPU
+    // context drain (`full_context_drain_fn()`, required for `completion_unknown == true` / fence==0)
+    // confirms GPU quiescence! Fails closed on null/false/throwing callbacks.
+    size_t drain_quarantine(const std::function<bool(uint64_t)>& wait_fence_fn,
+                            const std::function<bool()>& full_context_drain_fn = nullptr) {
+        std::list<WideD2DQuarantineEntry> batch;
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            if (core_->quarantined_dmas.empty()) return 0u;
+            batch.splice(batch.end(), core_->quarantined_dmas);
+        }
+
+        bool full_drain_attempted = false;
+        bool full_drain_ok = false;
+        size_t drained = 0u;
+        std::list<WideD2DQuarantineEntry> keep;
+
+        for (auto it = batch.begin(); it != batch.end();) {
+            auto next = std::next(it);
+            bool entry_ok = false;
+            if (it->completion_unknown || it->bcs_fence_id == 0u) {
+                if (!full_drain_attempted) {
+                    full_drain_attempted = true;
+                    if (full_context_drain_fn) {
+                        try { full_drain_ok = full_context_drain_fn(); }
+                        catch (...) { full_drain_ok = false; }
+                    }
+                }
+                entry_ok = full_drain_ok;
+            } else {
+                if (wait_fence_fn) {
+                    try { entry_ok = wait_fence_fn(it->bcs_fence_id); }
+                    catch (...) { entry_ok = false; }
+                }
+                if (!entry_ok && full_context_drain_fn) {
+                    if (!full_drain_attempted) {
+                        full_drain_attempted = true;
+                        try { full_drain_ok = full_context_drain_fn(); }
+                        catch (...) { full_drain_ok = false; }
+                    }
+                    entry_ok = full_drain_ok;
+                }
+            }
+
+            if (!entry_ok) {
+                keep.splice(keep.end(), batch, it);
+                it = next;
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                if (it->donor_slot_id < core_->quarantined_pins_by_slot.size() &&
+                    core_->quarantined_pins_by_slot[it->donor_slot_id] > 0u) {
+                    --core_->quarantined_pins_by_slot[it->donor_slot_id];
+                }
+                if (it->target_slot_id < core_->quarantined_pins_by_slot.size() &&
+                    core_->quarantined_pins_by_slot[it->target_slot_id] > 0u) {
+                    --core_->quarantined_pins_by_slot[it->target_slot_id];
+                }
+            }
+            ++drained;
+            batch.erase(it);
+            it = next;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            if (!keep.empty()) core_->quarantined_dmas.splice(core_->quarantined_dmas.end(), keep);
+            core_->state_cv.notify_all();
+        }
+        return drained;
     }
 
     // Foreign-copier, stale-epoch, and monotonic donor_incarnation + pin_generation ABA validation.
@@ -896,13 +1147,148 @@ public:
     }
 
 private:
+    WideD2DStatus pin_donor_prefix_locked(const WideD2DCloneRequest& req,
+                                          DonorPinLease& out_pin,
+                                          bool reserve_target) noexcept {
+        if (!core_->enabled) return WideD2DStatus::Disabled;
+        if (core_->closing) return WideD2DStatus::ShuttingDown;
+        if (req.donor_slot_id >= core_->max_slots || req.target_slot_id >= core_->max_slots) {
+            return WideD2DStatus::InvalidRequest;
+        }
+
+        // Reject quarantined target slot or target handles BEFORE touching donor!
+        if (core_->slot_is_quarantined_locked(req.target_slot_id) ||
+            core_->handle_is_quarantined_locked(req.target_kv_gpu_handle) ||
+            core_->handle_is_quarantined_locked(req.target_rec_gpu_handle)) {
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
+        if (core_->slot_is_quarantined_locked(req.donor_slot_id)) {
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
+        // Reject concurrent writes to the same target slot, or writing to a slot currently pinned as a donor!
+        if (reserve_target) {
+            if (core_->target_slot_busy_locked(req.target_slot_id)) {
+                ++core_->metrics.target_busy_rejections;
+                return WideD2DStatus::TargetBusy;
+            }
+            auto tgt_as_donor = core_->donors.find(req.target_slot_id);
+            if (tgt_as_donor != core_->donors.end() && tgt_as_donor->second->active_pins > 0u) {
+                ++core_->metrics.target_busy_rejections;
+                return WideD2DStatus::TargetBusy;
+            }
+        }
+        // Donor cannot be read while another clone is writing to it!
+        if (core_->target_slot_busy_locked(req.donor_slot_id)) {
+            ++core_->metrics.donor_busy_rejections;
+            return WideD2DStatus::DonorPinnedBusy;
+        }
+
+        auto it = core_->donors.find(req.donor_slot_id);
+        if (it == core_->donors.end()) {
+            ++core_->metrics.fallback_to_host_cache;
+            return WideD2DStatus::FallbackToHostCache;
+        }
+        const auto& rec = it->second;
+        const auto& d = rec->desc;
+
+        const bool copy_rec_on_gpu = (req.recurrent_mode == RecurrentRestoreMode::GpuD2DRecurrentCopy);
+        const bool rec_eligible = !copy_rec_on_gpu ||
+            (d.has_recurrent_ckpt_at_prefix &&
+             d.recurrent_ckpt_len == req.prefix_len &&
+             d.recurrent_ckpt_gpu_handle != 0u &&
+             d.recurrent_ckpt_bytes >= 1u);
+
+        const bool donor_eligible =
+            rec->alive && !rec->mutating && !rec->canceled_or_evicted &&
+            d.mode_epoch == req.expected_mode_epoch &&
+            d.kv_epoch == req.expected_kv_epoch &&
+            d.kv_tokens >= req.prefix_len &&
+            d.prefix_len == req.prefix_len &&
+            d.prefix_hash == req.prefix_hash &&
+            d.kv_prefix_bytes >= 1u &&
+            rec_eligible;
+
+        if (!donor_eligible) {
+            ++core_->metrics.fallback_to_host_cache;
+            return WideD2DStatus::FallbackToHostCache;
+        }
+
+        const uint64_t rec_bytes = copy_rec_on_gpu ? d.recurrent_ckpt_bytes : 0u;
+        uint64_t total_bytes = 0u;
+        if (!wide_d2d_detail::checked_add_u64(d.kv_prefix_bytes, rec_bytes, total_bytes) ||
+            total_bytes > core_->max_copy_bytes) {
+            ++core_->metrics.oversize_rejections;
+            return WideD2DStatus::CopyOversize;
+        }
+
+        // Capacity checks when target capacities are explicitly provided.
+        if (req.target_kv_capacity_bytes != 0u && req.target_kv_capacity_bytes < d.kv_prefix_bytes) {
+            return WideD2DStatus::InvalidRequest;
+        }
+        if (copy_rec_on_gpu && req.target_rec_capacity_bytes != 0u &&
+            req.target_rec_capacity_bytes < d.recurrent_ckpt_bytes) {
+            return WideD2DStatus::InvalidRequest;
+        }
+
+        // Strict donor-vs-target and KV-vs-recurrent handle/interval alias rejection!
+        const uint64_t d_kv_len = d.kv_capacity_bytes ? d.kv_capacity_bytes : d.kv_prefix_bytes;
+        const uint64_t t_kv_len = req.target_kv_capacity_bytes ? req.target_kv_capacity_bytes : d.kv_prefix_bytes;
+        const uint64_t d_rec_h = copy_rec_on_gpu ? d.recurrent_ckpt_gpu_handle : 0u;
+        const uint64_t d_rec_len = copy_rec_on_gpu
+            ? (d.recurrent_capacity_bytes ? d.recurrent_capacity_bytes : d.recurrent_ckpt_bytes) : 0u;
+        const uint64_t t_rec_h = copy_rec_on_gpu ? req.target_rec_gpu_handle : 0u;
+        const uint64_t t_rec_len = copy_rec_on_gpu
+            ? (req.target_rec_capacity_bytes ? req.target_rec_capacity_bytes : d.recurrent_ckpt_bytes) : 0u;
+
+        using wide_d2d_detail::ranges_overlap_or_overflow;
+        const bool aliased =
+            ranges_overlap_or_overflow(d.kv_gpu_handle, d_kv_len, req.target_kv_gpu_handle, t_kv_len) ||
+            ranges_overlap_or_overflow(d.kv_gpu_handle, d_kv_len, t_rec_h, t_rec_len) ||
+            ranges_overlap_or_overflow(d_rec_h, d_rec_len, req.target_kv_gpu_handle, t_kv_len) ||
+            ranges_overlap_or_overflow(d_rec_h, d_rec_len, t_rec_h, t_rec_len) ||
+            ranges_overlap_or_overflow(d.kv_gpu_handle, d_kv_len, d_rec_h, d_rec_len) ||
+            ranges_overlap_or_overflow(req.target_kv_gpu_handle, t_kv_len, t_rec_h, t_rec_len);
+        if (aliased) {
+            ++core_->metrics.alias_rejections;
+            return WideD2DStatus::HandleAliased;
+        }
+
+        if (rec->active_pins == 0u) {
+            rec->pin_generation = ++core_->next_pin_generation;
+        }
+        ++rec->active_pins;
+        ++core_->active_pins_total;
+        core_->metrics.active_donor_pins = core_->active_pins_total;
+        if (reserve_target) {
+            ++core_->active_target_writes_by_slot[req.target_slot_id];
+        }
+        out_pin = DonorPinLease(
+            core_, rec, core_->instance_id, core_->epoch,
+            rec->donor_incarnation, rec->pin_generation,
+            req.donor_slot_id, req.prefix_len, req.prefix_hash);
+        return WideD2DStatus::Ok;
+    }
+
     WideD2DStatus drain_under_lifecycle_locked(WideD2DDrainMode drain_mode, bool mark_disabled) {
         std::unique_lock<std::mutex> lk(core_->mu);
+        // Never allow configure/shutdown to tear down while quarantined DMAs may still touch GPU buffers!
+        if (!core_->quarantined_dmas.empty()) {
+            ++core_->metrics.quarantined_rejections;
+            return WideD2DStatus::SlotQuarantined;
+        }
         if (drain_mode == WideD2DDrainMode::FailIfPinned) {
             if (core_->active_pins_total > 0) return WideD2DStatus::BusyActivePins;
             core_->closing = true;
             core_->state_cv.notify_all();
             core_->state_cv.wait(lk, [&] { return core_->inflight_copies == 0; });
+            if (!core_->quarantined_dmas.empty()) {
+                core_->closing = false;
+                core_->state_cv.notify_all();
+                ++core_->metrics.quarantined_rejections;
+                return WideD2DStatus::SlotQuarantined;
+            }
             if (core_->active_pins_total > 0) {
                 core_->closing = false;
                 core_->state_cv.notify_all();
@@ -914,11 +1300,19 @@ private:
             core_->state_cv.wait(lk, [&] {
                 return core_->active_pins_total == 0 && core_->inflight_copies == 0;
             });
+            if (!core_->quarantined_dmas.empty()) {
+                core_->closing = false;
+                core_->state_cv.notify_all();
+                ++core_->metrics.quarantined_rejections;
+                return WideD2DStatus::SlotQuarantined;
+            }
         }
         core_->donors.clear();
         if (mark_disabled) {
             core_->enabled = false;
             core_->closing = false;
+            core_->active_target_writes_by_slot.clear();
+            core_->quarantined_pins_by_slot.clear();
             ++core_->epoch;
         } else {
             core_->closing = false;

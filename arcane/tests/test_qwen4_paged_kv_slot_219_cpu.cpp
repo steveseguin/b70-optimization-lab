@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -40,10 +42,17 @@ struct FakeQwen4VmmBackend {
     int fail_map_on_call = 0;
     bool fail_unmap = false;
     bool fail_free = false;
+    std::function<void(uint32_t, uint32_t, uint32_t)> on_map_hook;
 
     Qwen4VmmCallbacks make_callbacks() {
         Qwen4VmmCallbacks cb{};
         cb.map_page = [this](uint32_t g, uint32_t slot, uint32_t page, uint64_t bytes) -> uint64_t {
+            std::function<void(uint32_t, uint32_t, uint32_t)> hook;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                hook = on_map_hook;
+            }
+            if (hook) hook(g, slot, page);
             std::lock_guard<std::mutex> lk(mu);
             ++map_calls;
             const auto key = std::make_tuple(g, slot, page);
@@ -146,6 +155,60 @@ void test_default_off_and_exact_overcommit_math() {
           "#219: page-aligned slot_stride_rows pads 131071 -> 131072 (exact 128 MiB VA stride)");
     check(g1x_unaligned.legacy_flat_committed_bytes(7u, 1024u) == (uint64_t{19756} << 20),
           "#219: 1x B70 unaligned 131071/S8 legacy flat commit == exact 19,756 MiB");
+
+    // Proactive #219 overflow guard: huge page_bytes = 2^63 must fail closed!
+    Qwen4KvGeometry ovf = make_tp2_mtp_geom(4u, 1024u);
+    ovf.page_bytes = uint64_t{1} << 63;
+    check(!ovf.valid(), "#219 overflow: huge page_bytes=2^63 rejected by geom.valid()");
+}
+
+void test_proactive_lease_during_commit_and_zero_committed() {
+    FakeQwen4VmmBackend be;
+    PolicyConfig cfg{};
+    cfg.enabled = true;
+    cfg.geom = make_tp2_mtp_geom(4u, 32768u);
+    cfg.vram_budget_bytes = uint64_t{512} << 20;
+    Qwen4PerWidthVmmOracle oracle(cfg, be.make_callbacks());
+
+    SlotToken tok0{};
+    check(oracle.acquire_slot(0u, tok0), "#219 lease: acquire slot 0");
+    {
+        auto zero_lease = oracle.acquire_read_lease(tok0);
+        check(!zero_lease.valid(), "#219 lease: acquire_read_lease refused on 0-committed slot");
+    }
+    check(oracle.commit_rows(tok0, 1024u), "#219 lease: commit initial 1K rows");
+    auto lease0 = oracle.acquire_read_lease(tok0);
+    check(lease0.valid() && lease0.committed_rows() == 1024u, "#219 lease: lease0 snapshots committed_rows=1024");
+
+    // Extend to 8192 rows (group 0 needs page 1, group 1 needs pages 1..3); pause on group 0 page 1, fail next!
+    std::promise<void> in_map;
+    std::promise<void> resume_map;
+    auto resume_fut = resume_map.get_future().share();
+    be.fail_map_on_call = static_cast<int>(be.map_calls) + 2;
+    be.on_map_hook = [&](uint32_t g, uint32_t, uint32_t p) {
+        if (g == 0u && p == 1u) {
+            in_map.set_value();
+            resume_fut.wait();
+        }
+    };
+    bool ok = true;
+    std::thread th([&]() { ok = oracle.commit_rows(tok0, 8192u); });
+    in_map.get_future().wait();
+    {
+        auto blocked = oracle.acquire_read_lease(tok0);
+        check(!blocked.valid(), "#219 lease: acquire_read_lease refused while committing==true");
+    }
+    check(!oracle.release_slot(tok0), "#219 lease: release_slot refused while committing==true");
+    resume_map.set_value();
+    th.join();
+    be.on_map_hook = nullptr;
+
+    check(!ok && be.mapped_va.count({0u, 0u, 0u}) == 1u && be.mapped_va.count({1u, 0u, 0u}) == 1u &&
+              be.mapped_va.count({0u, 0u, 1u}) == 0u && be.va_exclusivity_violations == 0u,
+          "#219 lease: partial rollback unmaps ONLY newly mapped pages, keeping reader's page 0 intact");
+    lease0.release();
+    check(oracle.release_slot(tok0) && be.mapped_va.empty() && be.live_phys.empty(),
+          "#219 lease: clean release after lease0 drops");
 }
 
 void test_tp2_mtp_independent_slot_commit_release_and_va_exclusivity() {
@@ -257,6 +320,7 @@ void test_unaligned_slot_ctx_131071_and_tsan() {
 
 int main() {
     test_default_off_and_exact_overcommit_math();
+    test_proactive_lease_during_commit_and_zero_committed();
     test_tp2_mtp_independent_slot_commit_release_and_va_exclusivity();
     test_unaligned_slot_ctx_131071_and_tsan();
 

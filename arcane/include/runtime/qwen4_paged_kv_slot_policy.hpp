@@ -42,6 +42,12 @@
 namespace b70::qwen4_paged_kv {
 
 inline constexpr uint64_t kDefaultVmmPageBytes = uint64_t{2} << 20; // 2 MiB Level Zero VMM page
+inline constexpr uint64_t kMinVmmPageBytes = uint64_t{4} << 10;     // 4 KiB floor
+inline constexpr uint64_t kMaxVmmPageBytes = uint64_t{1} << 30;     // 1 GiB ceiling
+inline constexpr uint32_t kMaxLayers = 1024u;
+inline constexpr uint32_t kMaxRowBytes = 65536u;
+inline constexpr uint32_t kMaxSlotCtx = 16777216u;
+inline constexpr uint32_t kMaxWideSlots = 1024u;
 
 inline bool parse_qwen4_per_width_vmm_env(const char* raw) noexcept {
     if (!raw || !*raw) return false;
@@ -50,10 +56,33 @@ inline bool parse_qwen4_per_width_vmm_env(const char* raw) noexcept {
     return s == "1" || s == "on" || s == "true" || s == "yes";
 }
 
-inline constexpr uint64_t align_up_u64(uint64_t value, uint64_t align) noexcept {
-    if (align <= 1u) return value;
+inline constexpr bool is_power_of_two_u64(uint64_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline constexpr bool checked_align_up_u64(uint64_t value, uint64_t align, uint64_t& out) noexcept {
+    if (align == 0u) return false;
+    if (align == 1u) { out = value; return true; }
     const uint64_t rem = value % align;
-    return rem == 0u ? value : (value + (align - rem));
+    if (rem == 0u) { out = value; return true; }
+    return checked_add_u64(value, align - rem, out);
+}
+
+inline constexpr uint64_t align_up_u64(uint64_t value, uint64_t align) noexcept {
+    uint64_t out = 0u;
+    return checked_align_up_u64(value, align, out) ? out : std::numeric_limits<uint64_t>::max();
 }
 
 struct WidthGroupSpec {
@@ -73,11 +102,26 @@ struct Qwen4KvGeometry {
     uint64_t page_bytes = kDefaultVmmPageBytes;
 
     bool valid() const noexcept {
-        if (layer_row_bytes.empty() || wide_slots == 0u || slot_ctx == 0u || page_bytes < 4096u) {
+        if (layer_row_bytes.empty() || layer_row_bytes.size() > kMaxLayers) return false;
+        if (wide_slots == 0u || wide_slots > kMaxWideSlots) return false;
+        if (slot_ctx == 0u || slot_ctx > kMaxSlotCtx) return false;
+        if (page_bytes < kMinVmmPageBytes || page_bytes > kMaxVmmPageBytes ||
+            !is_power_of_two_u64(page_bytes)) {
+            return false;
+        }
+        uint64_t total_planes = 0u, max_bundle = 0u;
+        if (!checked_mul_u64(2u, layer_row_bytes.size(), total_planes) ||
+            !checked_mul_u64(total_planes, page_bytes, max_bundle) || max_bundle == 0u) {
             return false;
         }
         for (uint32_t r : layer_row_bytes) {
-            if (r == 0u || (page_bytes % r) != 0u) return false;
+            if (r == 0u || r > kMaxRowBytes || (page_bytes % r) != 0u) return false;
+            uint64_t raw_stride = 0u, va_stride = 0u;
+            if (!checked_mul_u64(slot_ctx, r, raw_stride) ||
+                !checked_align_up_u64(raw_stride, page_bytes, va_stride)) {
+                return false;
+            }
+            if (va_stride / page_bytes > std::numeric_limits<uint32_t>::max()) return false;
         }
         return true;
     }
@@ -216,10 +260,12 @@ public:
         SlotReadLease(const SlotReadLease&) = delete;
         SlotReadLease& operator=(const SlotReadLease&) = delete;
         SlotReadLease(SlotReadLease&& o) noexcept
-            : owner_(o.owner_), slot_(o.slot_), incarnation_(o.incarnation_) {
+            : owner_(o.owner_), slot_(o.slot_), incarnation_(o.incarnation_),
+              committed_rows_(o.committed_rows_) {
             o.owner_ = nullptr;
             o.slot_ = 0;
             o.incarnation_ = 0;
+            o.committed_rows_ = 0;
         }
         SlotReadLease& operator=(SlotReadLease&& o) noexcept {
             if (this != &o) {
@@ -227,17 +273,20 @@ public:
                 owner_ = o.owner_;
                 slot_ = o.slot_;
                 incarnation_ = o.incarnation_;
+                committed_rows_ = o.committed_rows_;
                 o.owner_ = nullptr;
                 o.slot_ = 0;
                 o.incarnation_ = 0;
+                o.committed_rows_ = 0;
             }
             return *this;
         }
         ~SlotReadLease() { release(); }
 
-        bool valid() const noexcept { return owner_ != nullptr && incarnation_ != 0u; }
+        bool valid() const noexcept { return owner_ != nullptr && incarnation_ != 0u && committed_rows_ > 0u; }
         uint32_t slot() const noexcept { return slot_; }
         uint64_t incarnation() const noexcept { return incarnation_; }
+        uint32_t committed_rows() const noexcept { return committed_rows_; }
 
         void release() noexcept {
             if (owner_ && incarnation_ != 0u) {
@@ -246,15 +295,17 @@ public:
             owner_ = nullptr;
             slot_ = 0;
             incarnation_ = 0;
+            committed_rows_ = 0;
         }
 
     private:
         friend class Qwen4PerWidthVmmOracle;
-        SlotReadLease(Qwen4PerWidthVmmOracle* owner, uint32_t slot, uint64_t inc) noexcept
-            : owner_(owner), slot_(slot), incarnation_(inc) {}
+        SlotReadLease(Qwen4PerWidthVmmOracle* owner, uint32_t slot, uint64_t inc, uint32_t committed_rows) noexcept
+            : owner_(owner), slot_(slot), incarnation_(inc), committed_rows_(committed_rows) {}
         Qwen4PerWidthVmmOracle* owner_ = nullptr;
         uint32_t slot_ = 0;
         uint64_t incarnation_ = 0;
+        uint32_t committed_rows_ = 0;
     };
 
     Qwen4PerWidthVmmOracle(PolicyConfig cfg, Qwen4VmmCallbacks cb)
@@ -310,13 +361,19 @@ public:
     SlotReadLease acquire_read_lease(const SlotToken& tok) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         auto* s = validate_token_locked(tok);
-        if (!s || s->releasing) return SlotReadLease{};
+        if (!s || s->releasing || s->committing) return SlotReadLease{};
         if (s->quarantined_unmap_pins > 0u) {
             ++stats_.quarantined_va_rejections;
             return SlotReadLease{};
         }
+        if (s->committed_rows == 0u) return SlotReadLease{};
+        bool has_any_pages = false;
+        for (const auto& gp : s->group_pages) {
+            if (!gp.empty()) { has_any_pages = true; break; }
+        }
+        if (!has_any_pages) return SlotReadLease{};
         ++s->active_read_leases;
-        return SlotReadLease(this, tok.slot, tok.incarnation);
+        return SlotReadLease(this, tok.slot, tok.incarnation, s->committed_rows);
     }
 
     // Atomically commit per-slot pages across ALL width groups up to `end_pos` (0 bytes on untouched slots!).
@@ -354,15 +411,24 @@ public:
                         return false;
                     }
                     const uint32_t delta = target_pages[g] - st;
+                    uint64_t grp_bytes = 0u, next_est = 0u;
+                    if (!checked_mul_u64(delta, groups_[g].page_bundle_bytes, grp_bytes) ||
+                        !checked_add_u64(est_need_bytes, grp_bytes, next_est)) {
+                        ++stats_.budget_rejections;
+                        return false;
+                    }
                     total_delta_pages += delta;
-                    est_need_bytes += static_cast<uint64_t>(delta) * groups_[g].page_bundle_bytes;
+                    est_need_bytes = next_est;
                 }
             }
             if (total_delta_pages == 0u) {
                 s->committed_rows = std::max(s->committed_rows, end_pos);
                 return true;
             }
-            if (total_charged_vram_bytes_locked() + est_need_bytes > cfg_.vram_budget_bytes) {
+            uint64_t charged = 0u, next_total = 0u;
+            if (!total_charged_vram_bytes_locked(charged) ||
+                !checked_add_u64(charged, est_need_bytes, next_total) ||
+                next_total > cfg_.vram_budget_bytes) {
                 ++stats_.budget_rejections;
                 return false;
             }
@@ -401,7 +467,10 @@ public:
                     return false;
                 }
             }
-            if (total_charged_vram_bytes_locked() + est_need_bytes > cfg_.vram_budget_bytes) {
+            uint64_t charged = 0u, next_total = 0u;
+            if (!total_charged_vram_bytes_locked(charged) ||
+                !checked_add_u64(charged, est_need_bytes, next_total) ||
+                next_total > cfg_.vram_budget_bytes) {
                 ++stats_.budget_rejections;
                 return false;
             }
@@ -706,9 +775,10 @@ private:
         if (slots_[slot].active_read_leases > 0u) --slots_[slot].active_read_leases;
     }
 
-    uint64_t total_charged_vram_bytes_locked() const noexcept {
-        return stats_.live_committed_vram_bytes + stats_.pending_failed_free_vram_bytes +
-               reserved_inflight_vram_bytes_;
+    bool total_charged_vram_bytes_locked(uint64_t& out) const noexcept {
+        uint64_t t1 = 0u;
+        return checked_add_u64(stats_.live_committed_vram_bytes, stats_.pending_failed_free_vram_bytes, t1) &&
+               checked_add_u64(t1, reserved_inflight_vram_bytes_, out);
     }
 
     const PolicyConfig cfg_;

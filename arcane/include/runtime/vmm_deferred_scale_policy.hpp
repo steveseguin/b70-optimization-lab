@@ -40,6 +40,12 @@
 namespace b70::vmm_deferred_scale {
 
 inline constexpr uint64_t kDefaultVmmPageBytes = uint64_t{2} << 20; // 2 MiB Level Zero VMM page
+inline constexpr uint64_t kMinVmmPageBytes = uint64_t{4} << 10;     // 4 KiB floor
+inline constexpr uint64_t kMaxVmmPageBytes = uint64_t{1} << 30;     // 1 GiB ceiling
+inline constexpr uint32_t kMaxKvOwnerLayers = 1024u;
+inline constexpr uint32_t kMaxKvDim = 65536u;
+inline constexpr uint32_t kMaxSlotCtx = 16777216u;
+inline constexpr uint32_t kMaxWideSlots = 1024u;
 
 // Strictly default-OFF env parser for B70_GEMMA4_VMM_DEFERRED_SCALES.
 inline bool parse_vmm_deferred_scales_env(const char* raw) noexcept {
@@ -49,10 +55,33 @@ inline bool parse_vmm_deferred_scales_env(const char* raw) noexcept {
     return s == "1" || s == "on" || s == "true" || s == "yes";
 }
 
-inline constexpr uint64_t align_up_u64(uint64_t value, uint64_t align) noexcept {
-    if (align <= 1u) return value;
+inline constexpr bool is_power_of_two_u64(uint64_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+inline constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline constexpr bool checked_align_up_u64(uint64_t value, uint64_t align, uint64_t& out) noexcept {
+    if (align == 0u) return false;
+    if (align == 1u) { out = value; return true; }
     const uint64_t rem = value % align;
-    return rem == 0u ? value : (value + (align - rem));
+    if (rem == 0u) { out = value; return true; }
+    return checked_add_u64(value, align - rem, out);
+}
+
+inline constexpr uint64_t align_up_u64(uint64_t value, uint64_t align) noexcept {
+    uint64_t out = 0u;
+    return checked_align_up_u64(value, align, out) ? out : std::numeric_limits<uint64_t>::max();
 }
 
 struct ScalePoolGeometry {
@@ -63,8 +92,25 @@ struct ScalePoolGeometry {
     uint64_t vmm_page_bytes = kDefaultVmmPageBytes;
 
     bool valid() const noexcept {
-        return n_kv_owner_layers > 0u && kv_dim >= 32u && (kv_dim % 32u) == 0u &&
-               slot_ctx > 0u && wide_slots > 0u && vmm_page_bytes >= 4096u;
+        if (n_kv_owner_layers == 0u || n_kv_owner_layers > kMaxKvOwnerLayers) return false;
+        if (kv_dim < 32u || kv_dim > kMaxKvDim || (kv_dim % 32u) != 0u) return false;
+        if (slot_ctx == 0u || slot_ctx > kMaxSlotCtx) return false;
+        if (wide_slots == 0u || wide_slots > kMaxWideSlots) return false;
+        if (vmm_page_bytes < kMinVmmPageBytes || vmm_page_bytes > kMaxVmmPageBytes ||
+            !is_power_of_two_u64(vmm_page_bytes)) {
+            return false;
+        }
+        uint64_t planes = 0u, bundle = 0u, raw_stride = 0u, va_stride = 0u, eager_row = 0u, eager_slot = 0u, eager_all = 0u;
+        const uint64_t row_per_plane = static_cast<uint64_t>(kv_dim / 32u) * 2u;
+        if (!checked_mul_u64(2u, n_kv_owner_layers, planes)) return false;
+        if (!checked_mul_u64(planes, vmm_page_bytes, bundle) || bundle == 0u) return false;
+        if (!checked_mul_u64(slot_ctx, row_per_plane, raw_stride)) return false;
+        if (!checked_align_up_u64(raw_stride, vmm_page_bytes, va_stride)) return false;
+        if (va_stride / vmm_page_bytes > std::numeric_limits<uint32_t>::max()) return false;
+        if (!checked_mul_u64(planes, row_per_plane, eager_row)) return false;
+        if (!checked_mul_u64(eager_row, slot_ctx, eager_slot)) return false;
+        if (!checked_mul_u64(eager_slot, wide_slots, eager_all)) return false;
+        return true;
     }
 
     // Bytes for ONE plane (K or V) of ONE layer for ONE token row: (kv_dim / 32) * sizeof(fp16).
@@ -160,10 +206,13 @@ public:
         SlotReadLease(const SlotReadLease&) = delete;
         SlotReadLease& operator=(const SlotReadLease&) = delete;
         SlotReadLease(SlotReadLease&& o) noexcept
-            : owner_(o.owner_), slot_(o.slot_), incarnation_(o.incarnation_) {
+            : owner_(o.owner_), slot_(o.slot_), incarnation_(o.incarnation_),
+              committed_pages_(o.committed_pages_), committed_rows_(o.committed_rows_) {
             o.owner_ = nullptr;
             o.slot_ = 0;
             o.incarnation_ = 0;
+            o.committed_pages_ = 0;
+            o.committed_rows_ = 0;
         }
         SlotReadLease& operator=(SlotReadLease&& o) noexcept {
             if (this != &o) {
@@ -171,17 +220,23 @@ public:
                 owner_ = o.owner_;
                 slot_ = o.slot_;
                 incarnation_ = o.incarnation_;
+                committed_pages_ = o.committed_pages_;
+                committed_rows_ = o.committed_rows_;
                 o.owner_ = nullptr;
                 o.slot_ = 0;
                 o.incarnation_ = 0;
+                o.committed_pages_ = 0;
+                o.committed_rows_ = 0;
             }
             return *this;
         }
         ~SlotReadLease() { release(); }
 
-        bool valid() const noexcept { return owner_ != nullptr && incarnation_ != 0u; }
+        bool valid() const noexcept { return owner_ != nullptr && incarnation_ != 0u && committed_pages_ > 0u; }
         uint32_t slot() const noexcept { return slot_; }
         uint64_t incarnation() const noexcept { return incarnation_; }
+        uint32_t committed_pages() const noexcept { return committed_pages_; }
+        uint32_t committed_rows() const noexcept { return committed_rows_; }
 
         void release() noexcept {
             if (owner_ && incarnation_ != 0u) {
@@ -190,15 +245,21 @@ public:
             owner_ = nullptr;
             slot_ = 0;
             incarnation_ = 0;
+            committed_pages_ = 0;
+            committed_rows_ = 0;
         }
 
     private:
         friend class DeferredScaleResidencyOracle;
-        SlotReadLease(DeferredScaleResidencyOracle* owner, uint32_t slot, uint64_t inc) noexcept
-            : owner_(owner), slot_(slot), incarnation_(inc) {}
+        SlotReadLease(DeferredScaleResidencyOracle* owner, uint32_t slot, uint64_t inc,
+                      uint32_t committed_pages, uint32_t committed_rows) noexcept
+            : owner_(owner), slot_(slot), incarnation_(inc),
+              committed_pages_(committed_pages), committed_rows_(committed_rows) {}
         DeferredScaleResidencyOracle* owner_ = nullptr;
         uint32_t slot_ = 0;
         uint64_t incarnation_ = 0;
+        uint32_t committed_pages_ = 0;
+        uint32_t committed_rows_ = 0;
     };
 
     DeferredScaleResidencyOracle(PolicyOracleConfig cfg, ScaleVmmCallbacks cb)
@@ -209,7 +270,12 @@ public:
         if (!cb_.map_page || !cb_.unmap_page || !cb_.free_phys) {
             throw std::invalid_argument("DeferredScaleResidencyOracle: all ScaleVmmCallbacks must be non-null");
         }
-        page_bundle_bytes_ = uint64_t{2} * cfg_.geom.n_kv_owner_layers * cfg_.geom.vmm_page_bytes;
+        uint64_t planes = 0u;
+        if (!checked_mul_u64(2u, cfg_.geom.n_kv_owner_layers, planes) ||
+            !checked_mul_u64(planes, cfg_.geom.vmm_page_bytes, page_bundle_bytes_) ||
+            page_bundle_bytes_ == 0u) {
+            throw std::overflow_error("DeferredScaleResidencyOracle: page_bundle_bytes overflow");
+        }
         const uint32_t max_pages = cfg_.geom.pages_per_slot_per_plane();
         slots_.resize(cfg_.geom.wide_slots);
         for (auto& s : slots_) {
@@ -242,17 +308,21 @@ public:
         return true;
     }
 
-    // Refuses conflicting reads if slot is invalid, releasing, or has quarantined VA unmap pins!
+    // Refuses conflicting reads if slot is invalid, releasing, committing, uncommitted (0 pages),
+    // or has quarantined VA unmap pins! Snapshots committed_pages & committed_rows so active
+    // readers only ever access [0, start_page), strictly disjoint from future partial-commit rollback!
     SlotReadLease acquire_read_lease(const SlotToken& tok) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         auto* s = validate_token_locked(tok);
-        if (!s || s->releasing) return SlotReadLease{};
+        if (!s || s->releasing || s->committing) return SlotReadLease{};
         if (s->quarantined_unmap_pins > 0u) {
             ++stats_.quarantined_va_rejections;
             return SlotReadLease{};
         }
+        if (s->committed_pages.empty() || s->committed_rows == 0u) return SlotReadLease{};
         ++s->active_read_leases;
-        return SlotReadLease(this, tok.slot, tok.incarnation);
+        return SlotReadLease(this, tok.slot, tok.incarnation,
+                             static_cast<uint32_t>(s->committed_pages.size()), s->committed_rows);
     }
 
     // Commit deferred scale pages up to `end_pos` for `tok` (0 physical bytes on untouched slots!).
@@ -285,8 +355,11 @@ public:
                 return false;
             }
             delta_pages = target_pages - start_page;
-            const uint64_t need_bytes = static_cast<uint64_t>(delta_pages) * page_bundle_bytes_;
-            if (total_charged_vram_bytes_locked() + need_bytes > cfg_.vram_budget_bytes) {
+            uint64_t need_bytes = 0u, charged = 0u, next_total = 0u;
+            if (!checked_mul_u64(delta_pages, page_bundle_bytes_, need_bytes) ||
+                !total_charged_vram_bytes_locked(charged) ||
+                !checked_add_u64(charged, need_bytes, next_total) ||
+                next_total > cfg_.vram_budget_bytes) {
                 ++stats_.budget_rejections;
                 return false;
             }
@@ -317,8 +390,11 @@ public:
                 ++stats_.quarantined_va_rejections;
                 return false;
             }
-            need_bytes = static_cast<uint64_t>(delta_pages) * page_bundle_bytes_;
-            if (total_charged_vram_bytes_locked() + need_bytes > cfg_.vram_budget_bytes) {
+            uint64_t charged = 0u, next_total = 0u;
+            if (!checked_mul_u64(delta_pages, page_bundle_bytes_, need_bytes) ||
+                !total_charged_vram_bytes_locked(charged) ||
+                !checked_add_u64(charged, need_bytes, next_total) ||
+                next_total > cfg_.vram_budget_bytes) {
                 ++stats_.budget_rejections;
                 return false;
             }
@@ -620,9 +696,10 @@ private:
         if (slots_[slot].active_read_leases > 0u) --slots_[slot].active_read_leases;
     }
 
-    uint64_t total_charged_vram_bytes_locked() const noexcept {
-        return stats_.live_committed_vram_bytes + stats_.pending_failed_free_vram_bytes +
-               reserved_inflight_vram_bytes_;
+    bool total_charged_vram_bytes_locked(uint64_t& out) const noexcept {
+        uint64_t t1 = 0u;
+        return checked_add_u64(stats_.live_committed_vram_bytes, stats_.pending_failed_free_vram_bytes, t1) &&
+               checked_add_u64(t1, reserved_inflight_vram_bytes_, out);
     }
 
     const PolicyOracleConfig cfg_;

@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -44,10 +46,17 @@ struct FakeVmmScaleBackend {
     int fail_map_on_call = 0;   // 1-indexed call number to fail map_page
     bool fail_unmap = false;
     bool fail_free = false;
+    std::function<void(uint32_t, uint32_t)> on_map_hook;
 
     ScaleVmmCallbacks make_callbacks() {
         ScaleVmmCallbacks cb{};
         cb.map_page = [this](uint32_t slot, uint32_t page_idx, uint64_t bytes) -> uint64_t {
+            std::function<void(uint32_t, uint32_t)> hook;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                hook = on_map_hook;
+            }
+            if (hook) hook(slot, page_idx);
             std::lock_guard<std::mutex> lk(mu);
             ++map_calls;
             const auto key = std::make_pair(slot, page_idx);
@@ -140,6 +149,94 @@ void test_default_off_and_gemma4_geometry() {
     try { DeferredScaleResidencyOracle o(def, bad); }
     catch (const std::invalid_argument&) { threw = true; }
     check(threw, "#244: null unmap_page callback rejected fail-closed");
+
+    // Huge page_size (e.g. 2^63 with n_kv_owner_layers=4 -> naive 2*4*2^63 wraps to 0!) MUST fail closed!
+    PolicyOracleConfig overflow_cfg{};
+    overflow_cfg.geom.n_kv_owner_layers = 4;
+    overflow_cfg.geom.kv_dim = 1024;
+    overflow_cfg.geom.slot_ctx = 1024;
+    overflow_cfg.geom.wide_slots = 4;
+    overflow_cfg.geom.vmm_page_bytes = uint64_t{1} << 63;
+    check(!overflow_cfg.geom.valid(), "#244 overflow: huge page_size=2^63 rejected by geom.valid()");
+    bool threw_ovf = false;
+    try { DeferredScaleResidencyOracle o(overflow_cfg, be.make_callbacks()); }
+    catch (const std::invalid_argument&) { threw_ovf = true; }
+    check(threw_ovf, "#244 overflow: huge page_size=2^63 rejected fail-closed in constructor");
+
+    // Non-power-of-two page_size rejected fail-closed.
+    overflow_cfg.geom.vmm_page_bytes = (uint64_t{3} << 20);
+    check(!overflow_cfg.geom.valid(), "#244 overflow: non-power-of-two page_size rejected");
+}
+
+void test_lease_during_commit_barrier_and_zero_committed_refusal() {
+    FakeVmmScaleBackend be;
+    PolicyOracleConfig cfg{};
+    cfg.enabled = true;
+    cfg.geom.n_kv_owner_layers = 4; // 16 MiB bundle, 32768 rows/page
+    cfg.geom.kv_dim = 1024;
+    cfg.geom.slot_ctx = 131072;
+    cfg.geom.wide_slots = 4;
+    cfg.vram_budget_bytes = uint64_t{256} << 20;
+
+    DeferredScaleResidencyOracle oracle(cfg, be.make_callbacks());
+    SlotToken tok0{};
+    check(oracle.acquire_slot(0, tok0), "#244 lease: acquire slot 0");
+
+    // 1. Read lease on 0-committed slot MUST be refused!
+    {
+        auto zero_lease = oracle.acquire_read_lease(tok0);
+        check(!zero_lease.valid(), "#244 lease: acquire_read_lease refused on 0-committed slot");
+    }
+
+    // 2. Commit page 0 (32768 rows), acquire reader lease0 (snapshots committed_pages=1, committed_rows=32768).
+    check(oracle.commit_rows(tok0, 32768u), "#244 lease: commit page 0");
+    auto lease0 = oracle.acquire_read_lease(tok0);
+    check(lease0.valid() && lease0.committed_pages() == 1u && lease0.committed_rows() == 32768u,
+          "#244 lease: lease0 snapshots old committed page=1 / rows=32768");
+
+    // 3. Start concurrent commit extending pages 1..2 (98304 rows); block inside map_page(page=1),
+    //    then fail on page 2 so rollback unmaps ONLY page 1 (NEVER page 0 held by lease0!).
+    std::promise<void> entered_map1;
+    std::promise<void> resume_map1;
+    auto resume_fut = resume_map1.get_future().share();
+    be.fail_map_on_call = 3; // call 1 = page0 (done), call 2 = page1 (OK), call 3 = page2 (FAIL!)
+    be.on_map_hook = [&](uint32_t, uint32_t p) {
+        if (p == 1u) {
+            entered_map1.set_value();
+            resume_fut.wait();
+        }
+    };
+
+    bool commit_ok = true;
+    std::thread committer([&]() {
+        commit_ok = oracle.commit_rows(tok0, 98304u);
+    });
+    entered_map1.get_future().wait();
+
+    // While commit_rows is in-flight (`committing == true`):
+    //   - New acquire_read_lease MUST be refused!
+    //   - release_slot MUST be refused!
+    {
+        auto blocked_lease = oracle.acquire_read_lease(tok0);
+        check(!blocked_lease.valid(), "#244 lease: acquire_read_lease refused while committing==true");
+    }
+    check(!oracle.release_slot(tok0), "#244 lease: release_slot refused while committing==true");
+
+    // Resume commit -> page 1 maps OK, page 2 fails -> rollback unmaps ONLY page 1, leaving page 0 intact!
+    resume_map1.set_value();
+    committer.join();
+    be.on_map_hook = nullptr;
+
+    check(!commit_ok, "#244 lease: partial extension to page 2 failed cleanly");
+    check(be.mapped_va.count({0, 0}) == 1u && be.mapped_va.count({0, 1}) == 0u &&
+              be.va_exclusivity_violations == 0u && be.double_free_violations == 0u &&
+              oracle.stats().live_committed_vram_bytes == (uint64_t{16} << 20),
+          "#244 lease: partial-commit rollback ONLY unmapped new page 1; reader's page 0 stayed mapped!");
+
+    // Drop lease0 -> release_slot now cleanly unmaps page 0!
+    lease0.release();
+    check(oracle.release_slot(tok0) && be.mapped_va.empty() && be.live_phys.empty(),
+          "#244 lease: after lease0 drops, release_slot cleanly frees page 0");
 }
 
 void test_va_exclusivity_on_partial_rollback_retry() {
@@ -328,6 +425,7 @@ void test_concurrent_tsan() {
 
 int main() {
     test_default_off_and_gemma4_geometry();
+    test_lease_during_commit_barrier_and_zero_committed_refusal();
     test_va_exclusivity_on_partial_rollback_retry();
     test_partial_alloc_rollback_quarantine_and_aba();
     test_concurrent_tsan();
