@@ -69,7 +69,7 @@ On the exact same CPU-packed `ikc:layout/q8_0-planar@1` weights (`spec/ikc/refer
 
 - **`1024×1024` (`1.06 MiB` packed, `M=1..8`):** FP32-act `max_abs = 5.65e-6`, `rel_l2 = 1.28e-7`, `M=1` `10.24 µs` (`109.6 GB/s`); FP16-act `rel_l2 = 1.81e-4`; `M=1..8` row invariance = **`0.0`** (bit-exact).
 - **`4096×4096` (`17.00 MiB` packed, `M=1..8`):** FP32-act `max_abs = 3.83e-5`, `rel_l2 = 2.15e-7`, `M=1` `79.33 µs` (`225.1 GB/s`, simple single-warp-per-row reference kernel); FP16-act `rel_l2 = 1.86e-4`; `M=1..8` row invariance = **`0.0`** (bit-exact).
-- **Cross-vendor parity vs AMD RX 9060 XT (`gfx1200`):** **`max_abs = 0.0`**, **`rel_l2 = 0.0`** (bit-identical across all 32,768 elements for both FP32-act and FP16-act).
+- **Cross-vendor parity vs AMD RX 9060 XT (`gfx1200`):** **`max_abs = 0.0`**, **`rel_l2 = 0.0`** (bit-identical across all `40,960` `M=8` outputs per precision: `8,192` for `1024×1024` + `32,768` for `4096×4096`).
 
 ## 7. Sources & Cross-References
 

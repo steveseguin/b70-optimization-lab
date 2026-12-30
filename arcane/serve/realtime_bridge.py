@@ -12,7 +12,23 @@ Python stdlib only. The engines are injected; the defaults speak to `arcane-voic
   llm.run_turn(messages, on_text=, on_tx_id=, cancel_event=, sampling=, max_tokens=)
       Holds an engine lease only while it runs, and returns once the engine is drained. Calls
       on_tx_id(tx_id, cancel) when the engine transaction starts; cancel(tx_id) sends the out-of-band X for it.
-  tts.open(text, voice=) -> call with read() -> s16le mono 24 kHz bytes, and abort() from another thread.
+  tts.open(text, voice=, speed=) -> call with read() -> s16le mono 24 kHz bytes, and abort() from another thread.
+
+Wire dialects (P3A default vs OpenAI GA):
+  - P3A (default): flat session.* fields (voice, turn_detection, input_audio_sample_rate, modalities,
+    max_response_output_tokens); emits response.audio.delta, response.audio_transcript.delta, response.audio.done,
+    response.audio_transcript.done, and response.done (output content type "audio").
+  - OpenAI GA: activated explicitly via ?protocol=ga / ?wire=ga on /v1/realtime (or wire_protocol="ga"),
+    session.type="realtime", nested session.audio / session.output_modalities / session.max_output_tokens, or
+    response.audio / response.input / response.output_modalities / response.max_output_tokens. Supports nested
+    session.audio.{input.{format,turn_detection},output.{voice,speed,format}}, per-response
+    response.audio.output.{voice,speed,format}, response.conversation ("auto"|"none"), inline response.input text
+    messages, and conversation.item.create text messages; emits response.output_audio.delta,
+    response.output_audio_transcript.delta, response.output_audio.done, response.output_audio_transcript.done, and
+    response.done (output content type "output_audio") with matching response_id, item_id, output_index, content_index.
+  - Unsupported options (tools, semantic_vad, non-PCM16 or non-24kHz output audio formats, speed outside [0.25, 4.0],
+    text-only modalities, non-text response.input items, unknown keys) fail with a structured `error` event rather than
+    being silently accepted.
 
 Threads per session: the caller's (client events), STT reader, LLM worker (one run at a time, so a cancelled run is
 drained before the next KP), TTS worker, socket writers, and a timer per utterance. close() joins them all.
@@ -33,7 +49,7 @@ from collections import deque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .ws_stdlib import StopEvent, WebSocket, WsClosed, ws_connect, ws_upgrade
@@ -54,6 +70,20 @@ _VAD_FRAME_MS = 32
 # Use a shorter silence hold for conversations. Send every setting on reset: STT retains omitted values.
 _VAD_DEFAULTS = {"type": "server_vad", "create_response": True, "interrupt_response": True,
                  "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 352}
+_SPEED_RANGE = (0.25, 4.0)
+_SESSION_KEYS = frozenset({
+    "type", "model", "instructions", "voice", "modalities", "output_modalities",
+    "input_audio_format", "output_audio_format", "input_audio_sample_rate",
+    "temperature", "max_response_output_tokens", "max_output_tokens",
+    "turn_detection", "audio",
+})
+_RESPONSE_KEYS = frozenset({
+    "instructions", "voice", "modalities", "output_modalities",
+    "temperature", "max_response_output_tokens", "max_output_tokens",
+    "conversation", "audio", "input",
+})
+_VAD_KEYS = frozenset({"type", "create_response", "interrupt_response",
+                       "threshold", "prefix_padding_ms", "silence_duration_ms"})
 
 
 class RealtimeError(ValueError):
@@ -370,13 +400,15 @@ class HttpTts:
         self._url, self._timeout, self._body = base_url.rstrip("/") + "/v1/audio/speech", timeout, body
         self._headers = headers
 
-    def open(self, text: str, voice: str) -> _TtsCall:
+    def open(self, text: str, voice: str, *, speed: float | None = None) -> _TtsCall:
         stripped = text.strip()
         # Stream chunked PCM when the clause contains multiple sentences so the first streams before later ones
         # synthesize; single-sentence clauses synthesize in one Kokoro call and keep exact duration for truncate().
         stream = any(c in stripped[:-1] for c in ".!?\n") if len(stripped) > 1 else False
-        return _TtsCall(self._url, {**self._body, "input": text, "voice": voice, "response_format": "pcm",
-                                    "stream": stream}, self._timeout, self._headers)
+        payload = {**self._body, "input": text, "voice": voice, "response_format": "pcm", "stream": stream}
+        if speed is not None:
+            payload["speed"] = speed
+        return _TtsCall(self._url, payload, self._timeout, self._headers)
 
 
 class LeasedLlm:
@@ -452,6 +484,18 @@ class _Item:
         self.text = "".join(c.text for c in self.played_clauses)
 
 
+@dataclass(frozen=True)
+class _ResponseSpec:
+    instructions: str | None = None
+    voice: str | None = None
+    speed: float | None = None
+    temperature: float | None = None
+    has_temperature: bool = False
+    max_tokens: int | str | None = None
+    input_messages: tuple[dict[str, str], ...] | None = None
+    conversation: str = "auto"
+
+
 @dataclass(eq=False)
 class _Utterance:
     """Committed input without a transcript yet. Times are STT stream times, and unknown without VAD."""
@@ -460,7 +504,7 @@ class _Utterance:
     last_ms: int | None  # a final up to here or later is the last one; None also while the end is still unknown
     timer: threading.Timer | None = None
     respond: bool = False  # a response.create waits for this transcript
-    respond_instructions: str | None = None
+    respond_spec: _ResponseSpec | None = None
     expired: bool = False  # reported as failed; stays in the queue to absorb the answer that STT still owes
 
 
@@ -470,6 +514,12 @@ class _Turn:
     response_id: str
     item: _Item           # in the conversation from the start of the turn, without text until its end
     messages: list[dict]  # the conversation when the turn was created
+    ga: bool = False
+    voice: str = "af_heart"
+    speed: float | None = None
+    temperature: float | None = None
+    max_tokens: int | str = 512
+    store_in_conversation: bool = True
     halted: bool = False  # by us. llm_cancel_ev does not tell: the engine sets that one itself when it finishes
     llm_cancel_ev: threading.Event = field(default_factory=threading.Event)
     tx: tuple[int, Callable] | None = None  # the running engine transaction, until its X has been sent
@@ -501,10 +551,16 @@ class RealtimeSession:
     def __init__(self, ws: WebSocket, *, stt_factory: Callable[[Callable[[dict], None]], Any], llm: Any, tts: Any,
                  model: str = "arcane", instructions: str = "", voice: str = "af_heart", max_tokens: int = 512,
                  starts_in_think: bool = False, final_timeout_s: float = 5.0, idle_s: float = 30.0,
-                 join_timeout_s: float = 10.0, reset_timeout_s: float = 10.0) -> None:
+                 join_timeout_s: float = 10.0, reset_timeout_s: float = 10.0,
+                 wire_protocol: str = "p3a") -> None:
+        proto = wire_protocol.strip().lower() if isinstance(wire_protocol, str) else ""
+        if proto not in ("p3a", "beta", "ga"):
+            raise ValueError(f"wire_protocol must be 'p3a', 'beta', or 'ga', got {wire_protocol!r}")
         self.ws, self._stt_factory, self._llm, self._tts = ws, stt_factory, llm, tts
         self._starts_in_think, self._final_timeout, self._idle = starts_in_think, final_timeout_s, idle_s
         self._join_timeout, self._reset_timeout = join_timeout_s, reset_timeout_s
+        self._ga = proto == "ga"
+        self._speed: float | None = None
         self.config: dict[str, Any] = {
             "id": _id("sess"), "object": "realtime.session", "model": model, "modalities": ["audio", "text"],
             "instructions": instructions, "voice": voice, "input_audio_format": "pcm16",
@@ -525,7 +581,7 @@ class RealtimeSession:
         self._parts_ms: int | None = None    # t1_ms of the latest of them
         # _respond: the transcript a response.create waited for is there, but later commits are still transcribed.
         self._respond = self._unanswered = False
-        self._respond_instructions: str | None = None
+        self._respond_spec: _ResponseSpec | None = None
         self._closed = False
         self._input_ms = 0.0
         self._manual_samples = 0             # buffered by STT, in manual mode
@@ -607,7 +663,7 @@ class RealtimeSession:
                 self._error(f"speech recognition is unavailable: {exc}", "stt_unavailable", kind="server_error")
                 code, reason = 1011, "speech recognition unavailable"
                 return
-            self._emit("session.created", session=self.config)
+            self._emit("session.created", session=self._session_payload())
             while True:
                 try:
                     message = self.ws.recv(self._idle)
@@ -681,6 +737,161 @@ class RealtimeSession:
         except Exception as exc:
             self._error(f"{type(exc).__name__}: {exc}", "server_error", None, event_id, "server_error")
 
+    def _session_payload(self) -> dict[str, Any]:
+        if not self._ga:
+            return dict(self.config)
+        return {
+            "id": self.config["id"],
+            "object": "realtime.session",
+            "type": "realtime",
+            "model": self.config["model"],
+            "instructions": self.config["instructions"],
+            "output_modalities": list(self.config["modalities"]),
+            "temperature": self.config["temperature"],
+            "max_output_tokens": self.config["max_response_output_tokens"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": self.config["input_audio_sample_rate"]},
+                    "turn_detection": self.config["turn_detection"],
+                },
+                "output": {
+                    "format": {"type": "audio/pcm", "rate": TTS_RATE},
+                    "voice": self.config["voice"],
+                    "speed": 1.0 if self._speed is None else self._speed,
+                },
+            },
+        }
+
+    @staticmethod
+    def _is_number(value: Any, low: float, high: float) -> bool:
+        return type(value) in (int, float) and low <= value <= high
+
+    @staticmethod
+    def _validate_modalities(value: Any, param: str) -> list[str]:
+        if (not isinstance(value, list) or not value
+                or any(not isinstance(m, str) for m in value)
+                or len(set(value)) != len(value)):
+            raise RealtimeError(f"{param} must be a non-empty list of unique modality names", param=param)
+        unknown = [m for m in value if m not in ("audio", "text")]
+        if unknown:
+            raise RealtimeError(f"{param} contains unsupported modality {unknown[0]!r}", "unsupported_value", param)
+        if "audio" not in value:
+            raise RealtimeError(f'{param} must include "audio" (text-only output is not supported)',
+                                "unsupported_value", param)
+        return list(value)
+
+    @staticmethod
+    def _validate_audio_format(value: Any, param: str, *, allowed_rates: tuple[int, ...]) -> int | None:
+        if value == "pcm16":
+            return None
+        if not isinstance(value, dict):
+            raise RealtimeError(f'{param} must be "pcm16" or {{"type": "audio/pcm", "rate": ...}}',
+                                "unsupported_value", param)
+        if value.get("type") != "audio/pcm":
+            raise RealtimeError(f'{param}.type must be "audio/pcm"', "unsupported_value", f"{param}.type")
+        extra = set(value) - {"type", "rate"}
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported audio format option {bad!r}", "unsupported_value", f"{param}.{bad}")
+        if "rate" in value:
+            rate = value["rate"]
+            if type(rate) is not int or rate not in allowed_rates:
+                rates = " or ".join(str(r) for r in allowed_rates)
+                raise RealtimeError(f"{param}.rate must be the integer {rates}", "unsupported_value", f"{param}.rate")
+            return rate
+        return None
+
+    @classmethod
+    def _validate_audio_output(cls, value: Any, param: str) -> tuple[str | None, float | None]:
+        if not isinstance(value, dict):
+            raise RealtimeError(f"{param} must be an object", param=param)
+        extra = set(value) - {"voice", "speed", "format"}
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported audio output option {bad!r}", "unsupported_value", f"{param}.{bad}")
+        voice = None
+        if "voice" in value:
+            if not isinstance(value["voice"], str) or not value["voice"]:
+                raise RealtimeError(f"{param}.voice must be a voice name", param=f"{param}.voice")
+            voice = value["voice"]
+        speed = None
+        if "speed" in value:
+            raw_speed = value["speed"]
+            if not cls._is_number(raw_speed, *_SPEED_RANGE):
+                raise RealtimeError(
+                    f"{param}.speed must be a number from {_SPEED_RANGE[0]} to {_SPEED_RANGE[1]}",
+                    param=f"{param}.speed")
+            speed = float(raw_speed)
+        if "format" in value:
+            cls._validate_audio_format(value["format"], f"{param}.format", allowed_rates=(TTS_RATE,))
+        return voice, speed
+
+    @classmethod
+    def _validate_turn_detection(cls, current: dict | None, vad: Any, param: str) -> dict | None:
+        if vad is None:
+            return None
+        if not isinstance(vad, dict) or vad.get("type", "server_vad") != "server_vad":
+            raise RealtimeError(f'{param} must be null or {{"type": "server_vad"}}', param=param)
+        extra = set(vad) - _VAD_KEYS
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported turn_detection option {bad!r}", "unsupported_value", f"{param}.{bad}")
+        merged = {**(current or _VAD_DEFAULTS), **vad}
+        for name in ("create_response", "interrupt_response"):
+            if not isinstance(merged[name], bool):
+                raise RealtimeError(f"turn_detection.{name} must be a boolean", param=f"{param}.{name}")
+        for name, high in (("threshold", 1), ("prefix_padding_ms", 10000), ("silence_duration_ms", 10000)):
+            low = _VAD_FRAME_MS if name == "silence_duration_ms" else 0
+            if not cls._is_number(merged[name], low, high):
+                raise RealtimeError(f"turn_detection.{name} must be a number from {low} to {high}",
+                                    param=f"{param}.{name}")
+        if merged["threshold"] <= _MIN_THRESHOLD:
+            raise RealtimeError(f"turn_detection.threshold must be above {_MIN_THRESHOLD}: speech ends "
+                                f"{_MIN_THRESHOLD} below it, so it would never end",
+                                param=f"{param}.threshold")
+        return merged
+
+    @staticmethod
+    def _parse_message_item(raw: Any, param: str) -> tuple[str | None, str, str]:
+        if not isinstance(raw, dict):
+            raise RealtimeError(f"{param} must be an object", param=param)
+        if raw.get("type") != "message":
+            raise RealtimeError(f'{param}.type must be "message"', "unsupported_value", f"{param}.type")
+        extra = set(raw) - {"type", "role", "content", "id", "status"}
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported message item field {bad!r}", "unsupported_value", f"{param}.{bad}")
+        role = raw.get("role")
+        if role not in ("user", "assistant", "system"):
+            raise RealtimeError(f'{param}.role must be "user", "assistant", or "system"', param=f"{param}.role")
+        item_id = raw.get("id")
+        if item_id is not None and (not isinstance(item_id, str) or not item_id):
+            raise RealtimeError(f"{param}.id must be a non-empty string", param=f"{param}.id")
+        if "status" in raw and not isinstance(raw["status"], str):
+            raise RealtimeError(f"{param}.status must be a string", param=f"{param}.status")
+        content = raw.get("content")
+        if not isinstance(content, list) or not content:
+            raise RealtimeError(f"{param}.content must be a non-empty list", param=f"{param}.content")
+        allowed_part_types = ("output_text", "text") if role == "assistant" else ("input_text", "text")
+        parts: list[str] = []
+        for idx, part in enumerate(content):
+            p_param = f"{param}.content[{idx}]"
+            if not isinstance(part, dict):
+                raise RealtimeError(f"{p_param} must be an object", param=p_param)
+            if part.get("type") not in allowed_part_types:
+                expected = " or ".join(f'"{t}"' for t in allowed_part_types)
+                raise RealtimeError(f"{p_param}.type must be {expected}", "unsupported_value", f"{p_param}.type")
+            p_extra = set(part) - {"type", "text"}
+            if p_extra:
+                bad = sorted(p_extra)[0]
+                raise RealtimeError(f"Unsupported content part field {bad!r}", "unsupported_value",
+                                    f"{p_param}.{bad}")
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise RealtimeError(f"{p_param}.text must be a string", param=f"{p_param}.text")
+            parts.append(text)
+        return item_id, role, "".join(parts)
+
     def _on_session_update(self, event: dict) -> None:
         update, new = event.get("session"), {}
 
@@ -690,44 +901,104 @@ class RealtimeSession:
                     raise RealtimeError(f"session.{name} must be {expected}", param=f"session.{name}")
                 new[name] = update[name]
 
-        def number(value: Any, low: float, high: float) -> bool:
-            return type(value) in (int, float) and low <= value <= high
-
         if not isinstance(update, dict):
             raise RealtimeError("session must be an object", param="session")
+        extra = set(update) - _SESSION_KEYS
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported session option {bad!r}", "unsupported_value", f"session.{bad}")
+        ga_hint = False
+        if "type" in update:
+            if update["type"] != "realtime":
+                raise RealtimeError('session.type must be "realtime"', "unsupported_value", "session.type")
+            ga_hint = True
+        if "model" in update and update["model"] != self.config["model"]:
+            raise RealtimeError("session.model cannot be changed on an active session",
+                                "unsupported_value", "session.model")
         take("instructions", lambda v: isinstance(v, str), "a string")
         take("voice", lambda v: isinstance(v, str) and bool(v), "a voice name")
         for name in ("input_audio_format", "output_audio_format"):
             take(name, lambda v: v == "pcm16", '"pcm16"')
         take("input_audio_sample_rate", lambda v: type(v) is int and v in (16000, 24000),
              "the integer 16000 or 24000")
-        take("temperature", lambda v: v is None or number(v, 0, 2), "a number from 0 to 2, or null")
+        take("temperature", lambda v: v is None or self._is_number(v, 0, 2), "a number from 0 to 2, or null")
         take("max_response_output_tokens", lambda v: v == "inf" or (type(v) is int and 1 <= v <= 1 << 20),
              'a positive integer or "inf"')
+        if "max_output_tokens" in update:
+            ga_hint = True
+            val = update["max_output_tokens"]
+            if not (val == "inf" or (type(val) is int and 1 <= val <= 1 << 20)):
+                raise RealtimeError('session.max_output_tokens must be a positive integer or "inf"',
+                                    param="session.max_output_tokens")
+            if "max_response_output_tokens" in new and new["max_response_output_tokens"] != val:
+                raise RealtimeError("session.max_output_tokens conflicts with session.max_response_output_tokens",
+                                    param="session.max_output_tokens")
+            new["max_response_output_tokens"] = val
+        if "modalities" in update:
+            new["modalities"] = self._validate_modalities(update["modalities"], "session.modalities")
+        if "output_modalities" in update:
+            ga_hint = True
+            mods = self._validate_modalities(update["output_modalities"], "session.output_modalities")
+            if "modalities" in new and set(new["modalities"]) != set(mods):
+                raise RealtimeError("session.output_modalities conflicts with session.modalities",
+                                    param="session.output_modalities")
+            new["modalities"] = mods
         if "turn_detection" in update:
-            vad = update["turn_detection"]
-            if vad is not None and (not isinstance(vad, dict) or vad.get("type", "server_vad") != "server_vad"):
-                raise RealtimeError('session.turn_detection must be null or {"type": "server_vad"}',
-                                    param="session.turn_detection")
-            if vad is not None:
-                vad = {**(self.config["turn_detection"] or _VAD_DEFAULTS), **vad}
-                for name in ("create_response", "interrupt_response"):
-                    if not isinstance(vad[name], bool):
-                        raise RealtimeError(f"turn_detection.{name} must be a boolean",
-                                            param=f"session.turn_detection.{name}")
-                for name, high in (("threshold", 1), ("prefix_padding_ms", 10000), ("silence_duration_ms", 10000)):
-                    low = _VAD_FRAME_MS if name == "silence_duration_ms" else 0
-                    if not number(vad[name], low, high):
-                        raise RealtimeError(f"turn_detection.{name} must be a number from {low} to {high}",
-                                            param=f"session.turn_detection.{name}")
-                if vad["threshold"] <= _MIN_THRESHOLD:
-                    raise RealtimeError(f"turn_detection.threshold must be above {_MIN_THRESHOLD}: speech ends "
-                                        f"{_MIN_THRESHOLD} below it, so it would never end",
-                                        param="session.turn_detection.threshold")
-            new["turn_detection"] = vad
+            new["turn_detection"] = self._validate_turn_detection(
+                self.config["turn_detection"], update["turn_detection"], "session.turn_detection")
+        new_speed: float | None = None
+        if "audio" in update:
+            ga_hint = True
+            audio = update["audio"]
+            if not isinstance(audio, dict):
+                raise RealtimeError("session.audio must be an object", param="session.audio")
+            audio_extra = set(audio) - {"input", "output"}
+            if audio_extra:
+                bad = sorted(audio_extra)[0]
+                raise RealtimeError(f"Unsupported session.audio option {bad!r}",
+                                    "unsupported_value", f"session.audio.{bad}")
+            if "input" in audio:
+                ain = audio["input"]
+                if not isinstance(ain, dict):
+                    raise RealtimeError("session.audio.input must be an object", param="session.audio.input")
+                ain_extra = set(ain) - {"format", "turn_detection"}
+                if ain_extra:
+                    bad = sorted(ain_extra)[0]
+                    raise RealtimeError(f"Unsupported session.audio.input option {bad!r}",
+                                        "unsupported_value", f"session.audio.input.{bad}")
+                if "format" in ain:
+                    rate = self._validate_audio_format(
+                        ain["format"], "session.audio.input.format", allowed_rates=(16000, 24000))
+                    if rate is not None:
+                        if "input_audio_sample_rate" in new and new["input_audio_sample_rate"] != rate:
+                            raise RealtimeError(
+                                "session.audio.input.format.rate conflicts with session.input_audio_sample_rate",
+                                param="session.audio.input.format.rate")
+                        new["input_audio_sample_rate"] = rate
+                if "turn_detection" in ain:
+                    vad = self._validate_turn_detection(
+                        self.config["turn_detection"], ain["turn_detection"], "session.audio.input.turn_detection")
+                    if "turn_detection" in new and new["turn_detection"] != vad:
+                        raise RealtimeError(
+                            "session.audio.input.turn_detection conflicts with session.turn_detection",
+                            param="session.audio.input.turn_detection")
+                    new["turn_detection"] = vad
+            if "output" in audio:
+                voice, speed = self._validate_audio_output(audio["output"], "session.audio.output")
+                if voice is not None:
+                    if "voice" in new and new["voice"] != voice:
+                        raise RealtimeError("session.audio.output.voice conflicts with session.voice",
+                                            param="session.audio.output.voice")
+                    new["voice"] = voice
+                if speed is not None:
+                    new_speed = speed
         seq = None
         with self._section():
             old, self.config = self._stt_config(self.config), {**self.config, **new}
+            if ga_hint:
+                self._ga = True
+            if new_speed is not None:
+                self._speed = new_speed
             stt_config = self._stt_config(self.config)
             if stt_config != old:
                 seq = self._reset_input()  # a new config drops the audio STT has buffered
@@ -739,7 +1010,7 @@ class RealtimeSession:
                 self._lose_stt(str(exc))
                 return
         with self._section():
-            self._emit("session.updated", session=self.config)
+            self._emit("session.updated", session=self._session_payload())
 
     @staticmethod
     def _stt_config(config: dict) -> dict:
@@ -767,7 +1038,7 @@ class RealtimeSession:
         if self._respond:
             self._error("The audio to respond to was discarded", "input_audio_discarded")
         self._listening = self._respond = False
-        self._respond_instructions = self._item_id = self._start_ms = self._parts_ms = None
+        self._respond_spec = self._item_id = self._start_ms = self._parts_ms = None
         self._manual_samples = 0
         self._parts.clear()
         for timer in self._reset_timers:
@@ -821,18 +1092,125 @@ class RealtimeSession:
         options = event.get("response", {})
         if not isinstance(options, dict):
             raise RealtimeError("response must be an object", param="response")
+        extra = set(options) - _RESPONSE_KEYS
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported response option {bad!r}", "unsupported_value", f"response.{bad}")
+        ga_hint = False
         instructions = options.get("instructions")
         if instructions is not None and not isinstance(instructions, str):
             raise RealtimeError("response.instructions must be a string", param="response.instructions")
+        voice: str | None = None
+        if "voice" in options:
+            if not isinstance(options["voice"], str) or not options["voice"]:
+                raise RealtimeError("response.voice must be a voice name", param="response.voice")
+            voice = options["voice"]
+        if "modalities" in options:
+            mods = self._validate_modalities(options["modalities"], "response.modalities")
+        else:
+            mods = None
+        if "output_modalities" in options:
+            ga_hint = True
+            omods = self._validate_modalities(options["output_modalities"], "response.output_modalities")
+            if mods is not None and set(mods) != set(omods):
+                raise RealtimeError("response.output_modalities conflicts with response.modalities",
+                                    param="response.output_modalities")
+        has_temperature, temperature = False, None
+        if "temperature" in options:
+            has_temperature, temperature = True, options["temperature"]
+            if temperature is not None and not self._is_number(temperature, 0, 2):
+                raise RealtimeError("response.temperature must be a number from 0 to 2, or null",
+                                    param="response.temperature")
+        max_tokens: int | str | None = None
+        if "max_response_output_tokens" in options:
+            val = options["max_response_output_tokens"]
+            if not (val == "inf" or (type(val) is int and 1 <= val <= 1 << 20)):
+                raise RealtimeError('response.max_response_output_tokens must be a positive integer or "inf"',
+                                    param="response.max_response_output_tokens")
+            max_tokens = val
+        if "max_output_tokens" in options:
+            ga_hint = True
+            val = options["max_output_tokens"]
+            if not (val == "inf" or (type(val) is int and 1 <= val <= 1 << 20)):
+                raise RealtimeError('response.max_output_tokens must be a positive integer or "inf"',
+                                    param="response.max_output_tokens")
+            if max_tokens is not None and max_tokens != val:
+                raise RealtimeError("response.max_output_tokens conflicts with response.max_response_output_tokens",
+                                    param="response.max_output_tokens")
+            max_tokens = val
+        conversation = options.get("conversation", "auto")
+        if conversation not in ("auto", "none"):
+            raise RealtimeError('response.conversation must be "auto" or "none"', param="response.conversation")
+        speed: float | None = None
+        if "audio" in options:
+            ga_hint = True
+            audio = options["audio"]
+            if not isinstance(audio, dict):
+                raise RealtimeError("response.audio must be an object", param="response.audio")
+            audio_extra = set(audio) - {"output"}
+            if audio_extra:
+                bad = sorted(audio_extra)[0]
+                raise RealtimeError(f"Unsupported response.audio option {bad!r}",
+                                    "unsupported_value", f"response.audio.{bad}")
+            if "output" in audio:
+                out_voice, out_speed = self._validate_audio_output(audio["output"], "response.audio.output")
+                if out_voice is not None:
+                    if voice is not None and voice != out_voice:
+                        raise RealtimeError("response.audio.output.voice conflicts with response.voice",
+                                            param="response.audio.output.voice")
+                    voice = out_voice
+                if out_speed is not None:
+                    speed = out_speed
+        input_messages: tuple[dict[str, str], ...] | None = None
+        if "input" in options:
+            ga_hint = True
+            raw_input = options["input"]
+            if not isinstance(raw_input, list):
+                raise RealtimeError("response.input must be a list", param="response.input")
+            parsed: list[dict[str, str]] = []
+            for idx, raw_item in enumerate(raw_input):
+                _iid, role, text = self._parse_message_item(raw_item, f"response.input[{idx}]")
+                parsed.append({"role": role, "content": text})
+            input_messages = tuple(parsed)
+        spec = _ResponseSpec(
+            instructions=instructions, voice=voice, speed=speed,
+            temperature=temperature, has_temperature=has_temperature, max_tokens=max_tokens,
+            input_messages=input_messages, conversation=conversation)
         with self._section():
             if self._turn is not None or self._respond or any(u.respond for u in self._live):
                 raise RealtimeError("A response is already in progress", "conversation_already_has_active_response")
-            if live := self._live:
-                live[-1].respond, live[-1].respond_instructions = True, instructions  # once it is transcribed
-            elif not self._messages(instructions):
+            if spec.input_messages is not None or spec.conversation == "none":
+                if not self._messages(spec.instructions, spec.input_messages, spec.conversation):
+                    raise RealtimeError("The conversation is empty", "conversation_empty")
+                if ga_hint:
+                    self._ga = True
+                self._start_turn(spec)
+            elif live := self._live:
+                if ga_hint:
+                    self._ga = True
+                live[-1].respond, live[-1].respond_spec = True, spec  # once it is transcribed
+            elif not self._messages(spec.instructions):
                 raise RealtimeError("The conversation is empty", "conversation_empty")
             else:
-                self._start_turn(instructions)
+                if ga_hint:
+                    self._ga = True
+                self._start_turn(spec)
+
+    def _on_item_create(self, event: dict) -> None:
+        if event.get("previous_item_id") is not None:
+            raise RealtimeError("conversation.item.create does not support previous_item_id insertion",
+                                "unsupported_value", "previous_item_id")
+        item_id, role, text = self._parse_message_item(event.get("item"), "item")
+        if role == "system":
+            raise RealtimeError('conversation.item.create item.role must be "user" or "assistant"',
+                                param="item.role")
+        with self._section():
+            item = _Item(item_id or _id("item"), role, text)
+            self._add_item(item)
+            content_type = "output_text" if role == "assistant" else "input_text"
+            payload = {"id": item.id, "object": "realtime.item", "type": "message", "role": role,
+                       "status": "completed", "content": [{"type": content_type, "text": text}]}
+            self._emit("conversation.item.added" if self._ga else "conversation.item.created", item=payload)
 
     def _on_response_cancel(self, event: dict) -> None:
         with self._section():
@@ -864,6 +1242,7 @@ class RealtimeSession:
         "input_audio_buffer.clear": _on_clear,
         "response.create": _on_response_create,
         "response.cancel": _on_response_cancel,
+        "conversation.item.create": _on_item_create,
         "conversation.item.truncate": _on_truncate,
     }
 
@@ -1050,7 +1429,7 @@ class RealtimeSession:
             self._add_item(_Item(utterance.id, "user", text))
             self._unanswered = True
         if utterance.respond:
-            self._respond, self._respond_instructions = True, utterance.respond_instructions
+            self._respond, self._respond_spec = True, utterance.respond_spec
         return utterance
 
     def _fail(self, utterance: _Utterance, message: str, code: str, kind: str) -> None:
@@ -1058,7 +1437,7 @@ class RealtimeSession:
         self._emit("conversation.item.input_audio_transcription.failed", item_id=utterance.id,
                    content_index=0, error={"type": kind, "code": code, "param": None, "message": message})
         if utterance.respond:
-            utterance.respond, utterance.respond_instructions = False, None
+            utterance.respond, utterance.respond_spec = False, None
             self._error(f"There is no transcript to respond to: {message}", code, kind=kind)
 
     def _add_item(self, item: _Item) -> None:
@@ -1074,23 +1453,36 @@ class RealtimeSession:
         if self._closed or not (auto or self._respond):
             return
         if self._turn is None:
-            if self._messages(self._respond_instructions):
-                self._start_turn(self._respond_instructions)
+            spec = self._respond_spec or _ResponseSpec()
+            if self._messages(spec.instructions, spec.input_messages, spec.conversation):
+                self._start_turn(spec)
             else:
                 self._respond = self._unanswered = False
-                self._respond_instructions = None
+                self._respond_spec = None
                 self._error("No speech was recognized, so there is nothing to respond to", "conversation_empty")
         elif vad is not None and vad["interrupt_response"]:
             # Starts the new turn; otherwise it starts after this one.
             self._end_turn(self._turn, "cancelled", reason="turn_detected")
 
-    def _start_turn(self, instructions: str | None = None) -> None:
+    def _start_turn(self, spec: _ResponseSpec | None = None) -> None:
+        spec = spec or _ResponseSpec()
         self.turn_epoch += 1
         self._respond = self._unanswered = False
-        self._respond_instructions = None
+        self._respond_spec = None
         item = _Item(_id("item"), "assistant")
-        turn = self._turn = _Turn(self.turn_epoch, _id("resp"), item, self._messages(instructions))
-        self._add_item(item)  # now, so that what the user says during the turn comes after it
+        store = spec.conversation != "none"
+        turn = self._turn = _Turn(
+            self.turn_epoch, _id("resp"), item,
+            self._messages(spec.instructions, spec.input_messages, spec.conversation),
+            ga=self._ga,
+            voice=spec.voice if spec.voice is not None else self.config["voice"],
+            speed=spec.speed if spec.speed is not None else self._speed,
+            temperature=spec.temperature if spec.has_temperature else self.config["temperature"],
+            max_tokens=spec.max_tokens if spec.max_tokens is not None else self.config["max_response_output_tokens"],
+            store_in_conversation=store,
+        )
+        if store:
+            self._add_item(item)  # now, so that what the user says during the turn comes after it
         self._emit("response.created", response=self._response(turn, "in_progress", []))
         self._llm_q.put(turn)
 
@@ -1128,15 +1520,18 @@ class RealtimeSession:
         self._turn = None
         heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
         turn.item.cut(heard_ms if truncate_ms is None else min(heard_ms, truncate_ms))
-        if not turn.clauses:  # the client has never heard of this item
+        if not turn.clauses and turn.store_in_conversation:  # the client has never heard of this item
             self.items = [item for item in self.items if item is not turn.item]
         text, output = turn.item.text, []
         if turn.clauses:
-            self._emit("response.audio_transcript.done", transcript=text, **turn.ref)
-            self._emit("response.audio.done", **turn.ref)
+            transcript_done = "response.output_audio_transcript.done" if turn.ga else "response.audio_transcript.done"
+            audio_done = "response.output_audio.done" if turn.ga else "response.audio.done"
+            content_type = "output_audio" if turn.ga else "audio"
+            self._emit(transcript_done, transcript=text, **turn.ref)
+            self._emit(audio_done, **turn.ref)
             output.append({"id": turn.item.id, "object": "realtime.item", "type": "message", "role": "assistant",
                            "status": "completed" if status == "completed" else "incomplete",
-                           "content": [{"type": "audio", "transcript": text}]})
+                           "content": [{"type": content_type, "transcript": text}]})
         details = None
         if status == "cancelled":
             details = {"type": "cancelled", "reason": reason}
@@ -1148,16 +1543,25 @@ class RealtimeSession:
             self._emit("conversation.item.truncated", item_id=turn.item.id, content_index=0, audio_end_ms=truncate_ms)
         self._maybe_respond()
 
-    def _messages(self, instructions: str | None) -> list[dict]:
+    def _messages(self, instructions: str | None,
+                  inline_messages: tuple[dict[str, str], ...] | None = None,
+                  conversation: str = "auto") -> list[dict]:
         instructions = self.config["instructions"] if instructions is None else instructions
         messages = [{"role": "system", "content": instructions}] if instructions else []
-        for item in self.items:
-            if not item.text:
+        if inline_messages is not None:
+            source = inline_messages
+        elif conversation == "none":
+            source = ()
+        else:
+            source = ({"role": item.role, "content": item.text} for item in self.items if item.text)
+        for msg in source:
+            text = msg["content"]
+            if not text:
                 continue
-            if messages and messages[-1]["role"] == item.role:  # chat templates want alternating roles
-                messages[-1]["content"] += " " + item.text
+            if messages and messages[-1]["role"] == msg["role"]:  # chat templates want alternating roles
+                messages[-1]["content"] += " " + text
             else:
-                messages.append({"role": item.role, "content": item.text})
+                messages.append({"role": msg["role"], "content": text})
         return messages
 
     def _on_tx_id(self, turn: _Turn, tx_id: int, cancel: Callable[[int], Any]) -> None:
@@ -1173,7 +1577,7 @@ class RealtimeSession:
                 if self._turn is not turn:
                     continue
                 turn.llm_running = True
-                temperature, limit = self.config["temperature"], self.config["max_response_output_tokens"]
+                temperature, limit = turn.temperature, turn.max_tokens
             think, split = ThinkStripper(self._starts_in_think), ClauseSplitter()
 
             def on_text(text: str, turn: _Turn = turn, think: ThinkStripper = think,
@@ -1212,9 +1616,10 @@ class RealtimeSession:
             with self._section():
                 if self._turn is not turn:
                     continue
-                voice = self.config["voice"]
+                voice, speed = turn.voice, turn.speed
             try:
-                call = self._tts.open(text.strip(), voice=voice)
+                call = (self._tts.open(text.strip(), voice=voice) if speed is None
+                        else self._tts.open(text.strip(), voice=voice, speed=speed))
                 with self._section():
                     if self._turn is not turn:
                         self._post.append(call.abort)  # cancelled during open()
@@ -1240,6 +1645,8 @@ class RealtimeSession:
 
     def _speak(self, turn: _Turn, text: str, pcm: bytes, *, first: bool = True) -> bool:
         ref = turn.ref
+        transcript_delta = "response.output_audio_transcript.delta" if turn.ga else "response.audio_transcript.delta"
+        audio_delta = "response.output_audio.delta" if turn.ga else "response.audio.delta"
         with self._section():
             if self._turn is not turn:
                 return False
@@ -1247,7 +1654,7 @@ class RealtimeSession:
             start, turn.samples = turn.samples, turn.samples + n_samples
             if first:
                 turn.clauses.append(Clause(text, start * 1000 // TTS_RATE, turn.samples * 1000 // TTS_RATE, n_samples))
-                self._emit("response.audio_transcript.delta", delta=text, **ref)
+                self._emit(transcript_delta, delta=text, **ref)
             else:
                 prev = turn.clauses[-1]
                 turn.clauses[-1] = replace(prev, end_ms=turn.samples * 1000 // TTS_RATE,
@@ -1257,7 +1664,7 @@ class RealtimeSession:
 
             def count(n: int = len(chunk) // 2) -> None:
                 turn.delivered += n
-            message = json.dumps({"type": "response.audio.delta", "event_id": _id("event"), **ref,
+            message = json.dumps({"type": audio_delta, "event_id": _id("event"), **ref,
                                   "delta": base64.b64encode(chunk).decode("ascii")})
             # Blocks while the client is behind. A cancel empties the queue, and the guard then stops this turn.
             if not self.ws.send(message, tag=turn.tag, guard=lambda: self.turn_epoch == turn.epoch, on_dequeue=count):
@@ -1270,6 +1677,26 @@ def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str |
                    allow_origin: Callable[[str], bool] | None = None, stop_event: StopEvent | None = None,
                    **session_options: Any) -> None:
     """Serve GET /v1/realtime on an http.server handler, with STT and TTS from `arcane-voice --serve` at voice_url."""
+    if "wire_protocol" not in session_options:
+        query = parse_qs(urlsplit(getattr(handler, "path", "") or "").query)
+        raw_protocol = (query.get("protocol") or [""])[0].strip().lower()
+        raw_wire = (query.get("wire") or [""])[0].strip().lower()
+        if raw_protocol and raw_wire and raw_protocol != raw_wire:
+            body = b"Conflicting protocol and wire query parameters"
+            handler.close_connection = True
+            handler.wfile.write((f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode("ascii") + body)
+            return
+        raw_proto = raw_protocol or raw_wire
+        if raw_proto:
+            if raw_proto not in ("p3a", "beta", "ga"):
+                body = f"Unsupported realtime wire protocol {raw_proto!r}; expected 'ga' or 'p3a'".encode("utf-8")
+                handler.close_connection = True
+                handler.wfile.write((f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode("ascii")
+                                    + body)
+                return
+            session_options["wire_protocol"] = raw_proto
     ws = ws_upgrade(handler, protocols=("realtime",), authorize=authorize, allow_origin=allow_origin,
                     stop_event=stop_event)
     if ws is None:

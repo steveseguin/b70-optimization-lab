@@ -15,7 +15,7 @@ One CPU pass packed both weight matrices once with [`spec/ikc/reference/ikc_q8_0
 | `1024×1024` FP16-act | `4.43e-3` / `1.81e-4` | **`0.0` (bit-exact)** | **`0.0` (bit-exact)** | **`0.0`** |
 | `4096×4096` FP16-act | `1.09e-2` / `1.86e-4` | **`0.0` (bit-exact)** | **`0.0` (bit-exact)** | **`0.0`** |
 
-All three GPU vendors match **bit-for-bit (`0.0` ULP)** across every output element (`32,768` FP32 values per precision).
+All three GPU vendors match **bit-for-bit (`0.0` ULP)** across every `M=8` output element of both matrices (`8×1024 + 8×4096 = 40,960` FP32 outputs per precision; `8,192` for `1024×1024` and `32,768` for `4096×4096`). Note that FP32-act passes both `rel_l2` (`<= 5e-4`) and `max_abs` (`<= 3e-3`) oracle bounds, while FP16-act passes scale-invariant `rel_l2` (`1.81e-4`/`1.86e-4`) and exceeds `max_abs` (`4.43e-3`/`1.09e-2`) on the unnormalized `4×`-outlier synthetic activations. This proves same-byte cross-vendor kernel agreement on two synthetic matrix shapes, not full-model token parity or end-to-end heterogeneous model qualification.
 
 ## 2. Live Windows Vulkan `VK_KHR_pipeline_executable_properties` Audit (All 3 Vendors)
 

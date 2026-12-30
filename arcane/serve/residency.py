@@ -1300,6 +1300,7 @@ class ModelRegistry:
         try:
             while True:
                 self.ensure_loaded(entry, retry_failed=False, cancel_event=cancel_event, deadline=deadline)
+                self._check_wanted(cancel_event)
                 with self._lock:
                     # An eviction can slip in between the load and this reservation. Then load again.
                     if entry.state == "ready" and entry.pool is not None:

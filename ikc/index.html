@@ -86,7 +86,7 @@
     <p class="eyebrow">Open specification · Vendor-neutral · Zero SYCL requirement</p>
     <h1>Inference Kernel Contract (IKC)</h1>
     <p class="pitch">Open, hardware-agnostic building blocks for custom GPU inference kernels. Take one piece. Keep your engine.</p>
-    <p>Custom GPU inference engines keep reinventing incompatible weight layouts, unverified kernels, and broken benchmarks. IKC gives Intel, AMD, NVIDIA, and Vulkan engines — and hybrid multi-vendor setups splitting one model across different cards — a shared way to describe memory layouts, declare numerical accuracy, inspect compiled kernels for spills, and measure speed honestly. Every backend runs its own fastest bare-metal code for &gt;99% hardware saturation with no forced runtime or framework.</p>
+    <p>Custom GPU inference engines keep reinventing incompatible weight layouts, unverified kernels, and broken benchmarks. IKC gives Intel, AMD, NVIDIA, and Vulkan engines a shared way to describe memory layouts, declare measured numerical accuracy contracts, inspect compiled kernels for spills, and measure speed honestly. IKC lets every backend keep its own native bare-metal kernels — targeting measured hardware ceilings with no forced runtime or framework — as building blocks toward multi-vendor model splits.</p>
     <div class="ikc-actions">
       <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (107 KiB) ↓</a>
       <a class="ikc-btn ghost" href="#layers">4-layer schematic ↓</a>
@@ -103,8 +103,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 109,569 bytes (107.0 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>f3059d4e167691971b8fb9bab4da60c746aa94b220ff7702c2f60b7cfbc97546</code></p>
+          <strong>ikc.pyz · 110,097 bytes (107.5 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>394e676aa8181b44c9c69a7702f25fc0a79c75136eb3e8dae107627445743c82</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -146,7 +146,7 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
       <article class="ikc-card">
         <span class="ikc-tag">Layer 2 · MIT-0</span>
         <h3>Numerics Contracts</h3>
-        <p>Every kernel declares <code>EXACT</code>, <code>BOUNDED</code> (with measured error limits and domain), or <code>LOSSY</code>. Split a single model across Intel, AMD, and NVIDIA cards without silent precision drift.</p>
+        <p>Every kernel declares <code>EXACT</code>, <code>BOUNDED</code> (with measured error limits and domain), or <code>LOSSY</code>. Share declared error bounds across Intel, AMD, and NVIDIA kernels as building blocks toward multi-vendor deployments (full heterogeneous model scheduling and token parity still require per-model qualification).</p>
         <ul>
           <li><a href="../arcane/include/kernels/registry/oracles_v0.json">Oracle registry (oracles_v0.json)</a></li>
           <li><a href="../arcane/include/kernels/registry/layouts_v0.json">Layout registry (layouts_v0.json)</a></li>

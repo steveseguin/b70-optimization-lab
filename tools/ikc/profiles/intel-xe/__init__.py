@@ -58,6 +58,39 @@ def register(sub, root):
     p.set_defaults(func=cmd_g0_validate, default_root=root, conformance=False)
 
 
+_ZEINFO_TOP_RE = re.compile(
+    r"^(?:version|kernels|functions|global_host_access_table|"
+    r"kernels?_misc_info|strings|user_attributes|l1_cache_policy|"
+    r"global_variables|external_functions|export_functions|"
+    r"program_scope_global_variables|kernel_cost_info|module_cost_info):(?:[ \t].*)?$"
+)
+
+
+def _trailing_non_yaml_lines(text):
+    """Return lines outside recognized top-level .ze_info YAML sections."""
+    in_yaml = False
+    trailing = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped == "---":
+            in_yaml = True
+            continue
+        if stripped == "...":
+            in_yaml = False
+            continue
+        if not raw[0].isspace():
+            if _ZEINFO_TOP_RE.match(raw):
+                in_yaml = True
+            else:
+                in_yaml = False
+                trailing.append(raw)
+        elif not in_yaml:
+            trailing.append(raw)
+    return trailing
+
+
 def probe(blob, exit_code=None):
     """Scan only data. Spills and invalid SIMD fail; scratch-only usage warns."""
     from .diagnostics import check_log, parse_ocloc_log
@@ -73,6 +106,7 @@ def probe(blob, exit_code=None):
     if blob[:4] in (b"\x03\x02\x23\x07", b"\x07\x23\x02\x03"):
         return unsupported
     extra_hits = []
+    compiler_error = None
     if b"\x7fELF" in blob:
         # A host ELF may contain embedded EM_INTELGT images. Malformed
         # device sections still raise, while host-only binaries are unsupported.
@@ -89,12 +123,25 @@ def probe(blob, exit_code=None):
                            error="invalid UTF-8 in text artifact")
         if re.search(r"(?m)^kernels:[ \t]*\r?$", text) and "execution_env:" in text:
             rows = _inventory_kernels(blob, 0)
-            # Scan lines outside YAML spill fields so appended diagnostics without `...` are caught once.
-            non_yaml_spill = "\n".join(
-                ln for ln in text.splitlines()
-                if not re.match(r"^\s+(?:spill(?:_mem(?:ory)?)?_size|spill_fill(?:_bytes)?)\s*:", ln)
-            )
-            extra_hits = [h for h in parse_ocloc_log(non_yaml_spill, "artifact") if h["bytes"] > 0]
+            trailing = _trailing_non_yaml_lines(text)
+            if trailing:
+                trailing_text = "\n".join(trailing)
+                extra_hits = [h for h in parse_ocloc_log(trailing_text, "artifact") if h["bytes"] > 0]
+                diag_err = check_log(trailing_text, 0)
+                if diag_err:
+                    # Keep positive numeric spills distinct from non-spill compiler failures.
+                    if not extra_hits or any(
+                        check_log(ln, 0) and not any(h["bytes"] > 0 for h in parse_ocloc_log(ln, "artifact"))
+                        for ln in trailing
+                    ):
+                        compiler_error = diag_err
+                else:
+                    # Fail closed on unrecognized trailing lines outside YAML metadata unless
+                    # every trailing line is an explicit benign ocloc success or 0-spill line.
+                    for ln in trailing:
+                        if check_log(ln, None) is not None and not parse_ocloc_log(ln, "artifact"):
+                            compiler_error = "ambiguous or malformed trailing diagnostic in .ze_info artifact"
+                            break
         else:
             hits = parse_ocloc_log(text, "artifact")
             error = check_log(text, exit_code)
@@ -121,7 +168,7 @@ def probe(blob, exit_code=None):
         else:
             row["status"] = "pass"
     violating = len({id(r) for r in spill_rows + simd_bad_rows}) + len(extra_hits)
-    code = int(bool(violating))
+    code = int(bool(violating or compiler_error))
     status = "fail" if code else ("warn" if warn_rows else "pass")
     result = dict(status=status, variants=rows, violations=violating,
                   kernel_count=len(rows), spills=len(spill_rows) + len(extra_hits),
@@ -134,6 +181,8 @@ def probe(blob, exit_code=None):
             reasons.append("register spill detected")
         if simd_bad_rows:
             reasons.append("invalid simd_size detected")
+        if compiler_error:
+            reasons.append(compiler_error)
         result["error"] = "; ".join(reasons)
     return code, result
 

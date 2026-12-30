@@ -792,6 +792,235 @@ class ForkFanoutSchedulerTest(unittest.TestCase):
             if kind in ("done", "err"):
                 break
 
+    def test_fork_fanout_wide_health_counters_exact_accounting(self):
+        worker = ScriptedWideWorker(slots=4)
+        sched = self.make_scheduler(worker)
+        replica = server.ReplicaWorker(index=0, card_spec="0", engine=worker, scheduler=sched)
+        pool = server.ReplicaPool([replica])
+
+        # 2 prefix tokens, 1 suffix token per 2 targets, 2 generated non-EOS IDs per target.
+        # Expected: 1 WC (2 pos), 1 FK (1 dest, NOT prefill), 2 WN (4 pos: 2 prefill + 2 decode).
+        responder, _ = per_slot_scripts({0: [65, 66], 1: [67, 68]})
+        worker.wn_responder = responder
+        job = self.make_job(["fr", "de"], [10, 11], [[50], [60]], max_tokens=2, stop_ids={2})
+        events = collect_job(sched, job)
+
+        self.assertEqual(len(worker.wc_calls), 1)
+        self.assertEqual(len(worker.fk_calls), 1)
+        self.assertEqual(worker.fk_calls, [(0, 2, [1])])
+        self.assertEqual(len(worker.wn_calls), 2)
+        grouped = group_by_lang(events)
+        self.assertEqual(grouped["fr"]["text"], "AB")
+        self.assertEqual(grouped["de"]["text"], "CD")
+
+        expected = {
+            "wide_steps": 3,
+            "wide_tokens": 6,
+            "wide_prefill_positions": 4,
+            "wide_decode_positions": 2,
+            "wide_output_tokens": 4,
+            "wide_chunk_steps": 1,
+            "wide_chunk_tokens": 2,
+            "max_batch_seen": 2,
+            "max_wide_slot_id_seen": 1,
+            "waiting_requests": 0,
+        }
+        st = sched.stats()
+        hs = pool.health_summary()["replica_status"][0]
+        for key, val in expected.items():
+            self.assertEqual(st[key], val, f"stats[{key!r}]")
+            self.assertEqual(hs[key], val, f"health_summary[{key!r}]")
+
+        # Verify EOS stop token on decode counts its decode position but NOT wide_output_tokens.
+        responder2, _ = per_slot_scripts({0: [65, 2], 1: [2]})
+        worker.wn_responder = responder2
+        collect_job(sched, self.make_job(["fr", "de"], [10, 11], [[50], [60]], max_tokens=4, stop_ids={2}))
+        # Delta from second job: 1 WC (2 prefill), WN#1 (2 prefill, 1 non-EOS output on s0, EOS on s1),
+        # WN#2 (1 decode on s0 -> EOS, 0 non-EOS outputs) -> +3 steps, +5 tokens, +4 prefill, +1 decode, +1 output.
+        st2 = sched.stats()
+        self.assertEqual(st2["wide_steps"], 6)
+        self.assertEqual(st2["wide_tokens"], 11)
+        self.assertEqual(st2["wide_prefill_positions"], 8)
+        self.assertEqual(st2["wide_decode_positions"], 3)
+        self.assertEqual(st2["wide_output_tokens"], 5)
+        self.assertEqual(st2["wide_chunk_steps"], 2)
+        self.assertEqual(st2["wide_chunk_tokens"], 4)
+
+    def test_fork_fanout_counters_normal_failed_and_cancelled_semantics(self):
+        # 1. Normal W/WC accounting remains unchanged (1 WC of 3 prefill pos + 1 WN of 1 decode pos).
+        worker = ScriptedWideWorker(slots=4)
+        sched = self.make_scheduler(worker)
+        worker.wn_responder = lambda entries: [65 if e[3] else -1 for e in entries]
+        normal = sched.submit([10, 11, 12], 2, [2])
+        while True:
+            kind, _ = normal.out_queue.get(timeout=5.0)
+            if kind in ("done", "err"):
+                break
+        st_normal = sched.stats()
+        self.assertEqual(st_normal["wide_steps"], 2)
+        self.assertEqual(st_normal["wide_tokens"], 4)
+        self.assertEqual(st_normal["wide_chunk_steps"], 1)
+        self.assertEqual(st_normal["wide_chunk_tokens"], 3)
+        self.assertEqual(st_normal["wide_prefill_positions"], 3)
+        self.assertEqual(st_normal["wide_decode_positions"], 1)
+        self.assertEqual(st_normal["wide_output_tokens"], 2)
+        self.assertEqual(st_normal["max_batch_seen"], 1)
+        self.assertEqual(st_normal["max_wide_slot_id_seen"], 0)
+
+        # 2. Failed/unacknowledged WC does not increment any counter.
+        w_fail_wc = ScriptedWideWorker(slots=4)
+        s_fail_wc = self.make_scheduler(w_fail_wc)
+
+        def boom_wc(*args):
+            raise RuntimeError("synthetic WC failure")
+
+        w_fail_wc.on_wc = boom_wc
+        events = collect_job(s_fail_wc, self.make_job(["fr", "de"], [1, 2], [[50], [60]]))
+        self.assertTrue(any(isinstance(e.get("error"), RuntimeError) for e in events))
+        st_fail_wc = s_fail_wc.stats()
+        self.assertEqual(st_fail_wc["wide_steps"], 0)
+        self.assertEqual(st_fail_wc["wide_tokens"], 0)
+        self.assertEqual(st_fail_wc["wide_prefill_positions"], 0)
+        self.assertEqual(st_fail_wc["wide_output_tokens"], 0)
+        self.assertEqual(st_fail_wc["wide_chunk_steps"], 0)
+        self.assertEqual(st_fail_wc["wide_chunk_tokens"], 0)
+        self.assertEqual(st_fail_wc["max_batch_seen"], 0)
+        self.assertEqual(st_fail_wc["max_wide_slot_id_seen"], -1)
+
+        # 3. Failed/unacknowledged WN (exception or short reply) does not increment WN counters.
+        w_fail_wn = ScriptedWideWorker(slots=4)
+        s_fail_wn = self.make_scheduler(w_fail_wn)
+
+        def boom_wn(entries):
+            raise RuntimeError("synthetic WN failure")
+
+        w_fail_wn.wn_responder = boom_wn
+        collect_job(s_fail_wn, self.make_job(["fr", "de"], [1, 2], [[50], [60]]))
+        st_fail_wn = s_fail_wn.stats()
+        # Only the acknowledged WC (2 tokens on slot 0) was counted.
+        self.assertEqual(st_fail_wn["wide_steps"], 1)
+        self.assertEqual(st_fail_wn["wide_tokens"], 2)
+        self.assertEqual(st_fail_wn["wide_prefill_positions"], 2)
+        self.assertEqual(st_fail_wn["wide_decode_positions"], 0)
+        self.assertEqual(st_fail_wn["wide_output_tokens"], 0)
+        self.assertEqual(st_fail_wn["wide_chunk_steps"], 1)
+        self.assertEqual(st_fail_wn["wide_chunk_tokens"], 2)
+        self.assertEqual(st_fail_wn["max_batch_seen"], 1)
+        self.assertEqual(st_fail_wn["max_wide_slot_id_seen"], 0)
+
+        w_fail_wn.wn_responder = lambda entries: []  # short/malformed reply
+        collect_job(s_fail_wn, self.make_job(["fr", "de"], [1, 2], [[50], [60]]))
+        st_short_wn = s_fail_wn.stats()
+        self.assertEqual(st_short_wn["wide_steps"], 2)
+        self.assertEqual(st_short_wn["wide_tokens"], 4)
+        self.assertEqual(st_short_wn["wide_chunk_steps"], 2)
+        self.assertEqual(st_short_wn["wide_chunk_tokens"], 4)
+
+        # 4. Cancellation after acknowledged WN still counts the acked WN positions (and 0 delivered outputs).
+        w_cancel = ScriptedWideWorker(slots=4)
+        s_cancel = self.make_scheduler(w_cancel)
+        cancel_ev = threading.Event()
+
+        def cancel_after_wn(entries):
+            cancel_ev.set()
+            return [65 if e[3] else -1 for e in entries]
+
+        w_cancel.wn_responder = cancel_after_wn
+        job_c = self.make_job(["fr", "de"], [1, 2], [[50], [60]], cancel_event=cancel_ev)
+        events_c = collect_job(s_cancel, job_c)
+        self.assertTrue(job_c.cancelled)
+        self.assertEqual(events_c, [])
+        st_c = s_cancel.stats()
+        self.assertEqual(st_c["wide_steps"], 2)               # 1 WC + 1 acked WN
+        self.assertEqual(st_c["wide_tokens"], 4)              # 2 WC + 2 WN
+        self.assertEqual(st_c["wide_prefill_positions"], 4)   # 2 WC + 2 WN suffix prefill
+        self.assertEqual(st_c["wide_decode_positions"], 0)
+        self.assertEqual(st_c["wide_output_tokens"], 0)       # cancelled before output delivery
+        self.assertEqual(st_c["wide_chunk_steps"], 1)
+        self.assertEqual(st_c["wide_chunk_tokens"], 2)
+        self.assertEqual(st_c["max_batch_seen"], 2)
+        self.assertEqual(st_c["max_wide_slot_id_seen"], 1)
+
+    def test_fork_fanout_waiting_requests_counts_one_per_job_and_resets(self):
+        # 1. Queued behind held active normal request -> waiting_requests += 1 (not N), then 0 after pop.
+        worker = ScriptedWideWorker(slots=4)
+        worker.normal_wn_gate = threading.Event()
+        sched = self.make_scheduler(worker)
+        replica = server.ReplicaWorker(index=0, card_spec="0", engine=worker, scheduler=sched)
+        pool = server.ReplicaPool([replica])
+
+        normal = sched.submit([42], 5, [2])
+        self.assertTrue(worker.normal_wn_entered.wait(timeout=5.0))
+
+        seen_at_wc = []
+        worker.on_wc = lambda *a: seen_at_wc.append(sched.stats())
+
+        job = self.make_job(["fr", "de", "es"], [1, 2], [[50], [60], [70]])
+        sched.submit_fork_fanout(job)
+        self.assertEqual(sched.stats()["waiting_requests"], 1)
+        self.assertEqual(pool.health_summary()["replica_status"][0]["waiting_requests"], 1)
+        self.assertEqual(sched.stats()["active_slots"], 1)
+
+        worker.normal_wn_gate.set()
+        drain_job(job)
+        while True:
+            kind, _ = normal.out_queue.get(timeout=5.0)
+            if kind in ("done", "err"):
+                break
+        self.assertEqual(seen_at_wc[0]["waiting_requests"], 0)
+        self.assertEqual(seen_at_wc[0]["active_slots"], 1)  # legacy active_count convention preserved
+        self.assertEqual(sched.stats()["waiting_requests"], 0)
+
+        # 2. Queued fork cancelled before pop -> waiting_requests returns to 0 and WC never runs.
+        w2 = ScriptedWideWorker(slots=4)
+        w2.normal_wn_gate = threading.Event()
+        s2 = self.make_scheduler(w2)
+        n2 = s2.submit([42], 5, [2])
+        self.assertTrue(w2.normal_wn_entered.wait(timeout=5.0))
+        cancel_ev = threading.Event()
+        j2 = self.make_job(["fr", "de", "es"], [1, 2], [[50], [60], [70]], cancel_event=cancel_ev)
+        s2.submit_fork_fanout(j2)
+        self.assertEqual(s2.stats()["waiting_requests"], 1)
+        cancel_ev.set()
+        w2.normal_wn_gate.set()
+        self.assertTrue(j2.done.wait(timeout=5.0))
+        while True:
+            kind, _ = n2.out_queue.get(timeout=5.0)
+            if kind in ("done", "err"):
+                break
+        self.assertTrue(j2.cancelled)
+        self.assertEqual(w2.wc_calls, [])
+        self.assertEqual(s2.stats()["waiting_requests"], 0)
+
+        # 3. Queued forks on scheduler shutdown -> waiting_requests returns to 0.
+        w3 = ScriptedWideWorker(slots=4)
+        w3.normal_wn_gate = threading.Event()
+        s3 = self.make_scheduler(w3)
+        n3 = s3.submit([42], 5, [2])
+        self.assertTrue(w3.normal_wn_entered.wait(timeout=5.0))
+        j3a = self.make_job(["fr", "de"], [1, 2], [[50], [60]])
+        j3b = self.make_job(["es", "it", "pt"], [3, 4], [[50], [60], [70]])
+        s3.submit_fork_fanout(j3a)
+        s3.submit_fork_fanout(j3b)
+        self.assertEqual(s3.stats()["waiting_requests"], 2)  # 1 per fork job, not 5
+        closer = threading.Thread(target=s3.close, daemon=True)
+        closer.start()
+        with s3._cond:
+            for _ in range(500):
+                if s3._stopped:
+                    break
+                s3._cond.wait(timeout=0.01)
+        w3.normal_wn_gate.set()
+        closer.join(timeout=5.0)
+        self.assertTrue(j3a.done.is_set() and j3b.done.is_set())
+        self.assertTrue(j3a.cancelled and j3b.cancelled)
+        self.assertEqual(s3.stats()["waiting_requests"], 0)
+        self.assertEqual(s3.stats()["active_slots"], 0)
+        while True:
+            kind, _ = n3.out_queue.get(timeout=5.0)
+            if kind in ("done", "err"):
+                break
+
 
 class FakeFanoutPool:
     """Minimal pool for ModelRegistry spawn_fn returning a scripted wide replica."""

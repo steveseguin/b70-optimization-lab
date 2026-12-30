@@ -2732,7 +2732,13 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
                 mock.patch.object(server, "os", SimpleNamespace(name="posix")):
             mem_kwargs = server._studio_registry_memory_kwargs()
         self.assertEqual(mem_kwargs["vram_free_mib_fn"], wired_probe)
-        reg = res.ModelRegistry(make_config(specs, budget=budget), spawn, **mem_kwargs)
+        reg = res.ModelRegistry(
+            make_config(specs, budget=budget),
+            spawn,
+            mem_available_mib_fn=lambda: 200_000,
+            swap_used_mib_fn=lambda: 0,
+            **mem_kwargs,
+        )
         self.addCleanup(reg.close)
 
         ep = reg.ensure_loaded(reg.resolve("p"))
@@ -2748,6 +2754,74 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
         self.assertEqual(reg.resolve("q").state, "ready")
         self.assertFalse(pools["q"][0].closed)
         self.assertGreater(len(probe_calls), 0)
+
+    def test_acquire_abandons_cancelled_caller_after_cold_load_and_ready_admission(self):
+        # #748: A caller cancelled during cold spawn or right after ready-model lane admission
+        # must raise RequestCancelledError without acquiring a replica or leaking in_flight/lanes,
+        # while leaving the newly loaded model ready for subsequent callers.
+        spec = make_spec("m", card="0", vram_est_mib=4096, host_ram_est_mib=512, slots=1)
+        spawn_calls = 0
+        acquire_calls = 0
+
+        class _CountingPool(FakePool):
+            def acquire(self):
+                nonlocal acquire_calls
+                acquire_calls += 1
+                return super().acquire()
+
+        cancel_cold = threading.Event()
+
+        def spawn(s):
+            nonlocal spawn_calls
+            spawn_calls += 1
+            cancel_cold.set()  # Caller disconnects while cold spawn is underway.
+            return {"pool": _CountingPool(s), "measured_vram_mib": s.vram_est_mib}
+
+        reg = make_registry([spec], spawn)
+        self.addCleanup(reg.close)
+        entry = reg.resolve("m")
+
+        with self.assertRaises(res.RequestCancelledError):
+            reg.acquire("m", cancel_event=cancel_cold)
+
+        self.assertEqual(spawn_calls, 1)
+        self.assertEqual(entry.state, "ready")
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(acquire_calls, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
+        self.assertEqual(reg._gates["m"].waiting, 0)
+
+        # Ready-model admission boundary: cancel becomes set right after lane admission, before reservation.
+        class _TriggerAfterFirstCheck:
+            def __init__(self):
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 2
+
+        cancel_ready = _TriggerAfterFirstCheck()
+        with self.assertRaises(res.RequestCancelledError):
+            reg.acquire("m", cancel_event=cancel_ready)
+
+        self.assertEqual(spawn_calls, 1)
+        self.assertEqual(entry.state, "ready")
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(acquire_calls, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
+        self.assertEqual(reg._gates["m"].waiting, 0)
+
+        # Subsequent healthy caller reuses the ready pool without spawning again.
+        lease = reg.acquire("m")
+        try:
+            self.assertEqual(spawn_calls, 1)
+            self.assertEqual(acquire_calls, 1)
+            self.assertEqual(entry.in_flight, 1)
+            self.assertEqual(reg._gates["m"].in_flight, 1)
+        finally:
+            reg.release(*lease, handle=lease.handle)
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
 
     def test_post_ready_park_probe_goes_dark_fails_closed(self):
         # Astra R2 P1: parking a ready victim that keeps 24000 MiB residual VRAM on a 32768 MiB card

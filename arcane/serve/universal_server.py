@@ -7772,7 +7772,7 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
                 return req
             self._waiting.append(req)
-            self.waiting_count = len(self._waiting)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return req
 
@@ -7790,6 +7790,7 @@ class ContinuousBatchScheduler:
                 self._fail_fork_job_locked(job, WorkerUnavailable("Continuous batch scheduler is stopped"))
                 return job
             self._fork_jobs.append(job)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return job
 
@@ -7861,7 +7862,7 @@ class ContinuousBatchScheduler:
             with self._cond:
                 if req in self._waiting:  # not started: do not wait for the requests before it
                     self._waiting.remove(req)
-                    self.waiting_count = len(self._waiting)
+                    self.waiting_count = len(self._waiting) + len(self._fork_jobs)
                 self._cond.notify_all()
             raise
         finally:
@@ -7967,6 +7968,26 @@ class ContinuousBatchScheduler:
                     self.waiting_count = 0
                     return
 
+                # Reap any queued fork jobs cancelled while waiting behind active work.
+                if self._fork_jobs:
+                    kept_forks: collections.deque[_ForkFanoutJob] = collections.deque()
+                    while self._fork_jobs:
+                        fj = self._fork_jobs.popleft()
+                        fj_cancel = getattr(fj, "cancel_event", None)
+                        fj_stop = getattr(fj, "stop_check", None)
+                        if ((fj_cancel is not None and fj_cancel.is_set())
+                                or (fj_stop is not None and fj_stop())):
+                            fj.cancelled = True
+                            try:
+                                fj.out_queue.put(None)
+                            except Exception:
+                                pass
+                            finally:
+                                fj.done.set()
+                        else:
+                            kept_forks.append(fj)
+                    self._fork_jobs = kept_forks
+
                 # Exclusive barrier with a bounded turn for queued normal requests: one fork
                 # fan-out is never allowed to starve _waiting under a continuous fork stream.
                 serve_normal = (bool(self._waiting) and bool(self._free_slots)
@@ -8008,7 +8029,7 @@ class ContinuousBatchScheduler:
 
                 self._cond.notify_all()
                 self.active_count = len(self._active) + int(single is not None) + int(fork_job is not None)
-                self.waiting_count = len(self._waiting)
+                self.waiting_count = len(self._waiting) + len(self._fork_jobs)
 
             if single is not None:
                 try:
@@ -8238,11 +8259,11 @@ class ContinuousBatchScheduler:
                 m.pending = b""
                 return pending
 
-            def consume_generated(i: int, next_tok: int) -> None:
+            def consume_generated(i: int, next_tok: int) -> bool:
                 pending_tok[i] = next_tok
                 if next_tok in stop_ids:
                     finish(i, "stop", matcher_pending(i))
-                    return
+                    return False
                 gen_count[i] += 1
                 raw = piece_bytes(next_tok)
                 matcher = matchers[i]
@@ -8252,6 +8273,7 @@ class ContinuousBatchScheduler:
                     finish(i, "stop")
                 elif gen_count[i] >= gen_budget[i] or (max_ctx and kv_pos[i] >= max_ctx):
                     finish(i, "length", matcher_pending(i))
+                return True
 
             if cancelled():
                 stop_cancelled()
@@ -8291,7 +8313,16 @@ class ContinuousBatchScheduler:
                 chunk = prefix_ids[pos0:pos0 + self._FORK_PREFILL_CHUNK]
                 worker_touched = True
                 self.worker.wide_chunk_step(0, pos0, chunk, False)
-                pos0 += len(chunk)
+                n_chunk = len(chunk)
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += n_chunk
+                    self.total_wide_prefill_positions += n_chunk
+                    self.total_wide_chunk_steps += 1
+                    self.total_wide_chunk_tokens += n_chunk
+                    self.max_batch_seen = max(self.max_batch_seen, 1)
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, 0)
+                pos0 += n_chunk
                 if max_ctx and pos0 >= max_ctx and pos0 < plen:
                     raise ContextLengthExceeded("Shared prefix exceeds worker context")
 
@@ -8330,25 +8361,39 @@ class ContinuousBatchScheduler:
                     break
                 worker_touched = True
                 toks = self.worker.wide_step_masked(entries)
-                if cancelled():
-                    stop_cancelled()
-                    break
                 if len(toks) != len(live):
                     raise WorkerError(f"Wide fan-out reply length {len(toks)} != live slots {len(live)}")
-                for s, next_tok in zip(live, toks):
-                    if done[s]:
-                        continue
-                    if in_suffix[s]:
-                        suf_pos[s] += 1
-                        kv_pos[s] += 1
-                        if suf_pos[s] < len(suf_ids[s]):
-                            if max_ctx and kv_pos[s] >= max_ctx:
-                                finish(s, "length", matcher_pending(s))
+                prefill_positions = sum(in_suffix[s] for s in live)
+                positions = len(live)
+                max_slot_id = max(live)
+                output_tokens = 0
+                step_cancelled = cancelled()
+                if not step_cancelled:
+                    for s, next_tok in zip(live, toks):
+                        if done[s]:
                             continue
-                        in_suffix[s] = False
-                    else:
-                        kv_pos[s] += 1
-                    consume_generated(s, next_tok)
+                        if in_suffix[s]:
+                            suf_pos[s] += 1
+                            kv_pos[s] += 1
+                            if suf_pos[s] < len(suf_ids[s]):
+                                if max_ctx and kv_pos[s] >= max_ctx:
+                                    finish(s, "length", matcher_pending(s))
+                                continue
+                            in_suffix[s] = False
+                        else:
+                            kv_pos[s] += 1
+                        if consume_generated(s, next_tok):
+                            output_tokens += 1
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += positions
+                    self.total_wide_prefill_positions += prefill_positions
+                    self.total_wide_output_tokens += output_tokens
+                    self.max_batch_seen = max(self.max_batch_seen, len(live))
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
+                if step_cancelled:
+                    stop_cancelled()
+                    break
         except concurrent.futures.CancelledError:
             stop_cancelled()
         except Exception as exc:

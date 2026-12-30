@@ -10,6 +10,7 @@ import base64
 import concurrent.futures
 import contextlib
 import http.server
+import io
 import json
 import socket
 import struct
@@ -19,6 +20,7 @@ import time
 import types
 import unittest
 import unittest.mock
+import wave
 from pathlib import Path
 
 if __package__:
@@ -785,15 +787,16 @@ class FakeTts:
     """10 ms of audio per character. Holds in read() for a text that contains `hold`, until aborted."""
 
     def __init__(self, hold=None):
-        self.hold, self.texts, self.voices = hold, [], []
+        self.hold, self.texts, self.voices, self.speeds = hold, [], [], []
         self.reading, self.aborted = threading.Event(), threading.Event()
         self.fail = self.on_open = None
 
-    def open(self, text, voice):
+    def open(self, text, voice, speed=None):
         if self.on_open is not None:
             self.on_open()
         self.texts.append(text)
         self.voices.append(voice)
+        self.speeds.append(speed)
         return self.Call(self, text)
 
     class Call:
@@ -1857,6 +1860,214 @@ class BargeInTests(SessionCase):
             {"role": "user", "content": "Two"}])
 
 
+class GaWireContractTests(SessionCase):
+    """OpenAI GA Realtime wire contract while preserving default P3A behavior."""
+
+    @staticmethod
+    def pcm16_to_wav(pcm: bytes) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rt.TTS_RATE)
+            wf.writeframes(pcm)
+        return buf.getvalue()
+
+    def test_ga_session_nested_audio_inline_input_and_wav_output(self):
+        self.session(FakeLlm([FIRST + SECOND], ["Follow up."]))
+        # Default session starts in P3A until GA is explicitly negotiated.
+        self.assertNotIn("type", self.created["session"])
+        self.send("session.update", session={
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 16000}, "turn_detection": None},
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "af_sky", "speed": 1.25},
+            },
+        })
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["type"], "realtime")
+        self.assertEqual(updated["output_modalities"], ["audio"])
+        self.assertEqual(updated["audio"]["input"], {"format": {"type": "audio/pcm", "rate": 16000},
+                                                     "turn_detection": None})
+        self.assertEqual(updated["audio"]["output"], {"format": {"type": "audio/pcm", "rate": 24000},
+                                                      "voice": "af_sky", "speed": 1.25})
+        self.assertEqual(self.stt.calls[-2], ("config", {"vad": "off", "encoding": "pcm_s16le", "sample_rate": 16000}))
+
+        # Inline GA response.input with per-response audio.output.{voice,speed} override and conversation="none".
+        self.send("response.create", response={
+            "conversation": "none",
+            "output_modalities": ["audio"],
+            "instructions": "Speak clearly.",
+            "audio": {"output": {"voice": "bf_emma", "speed": 1.5}},
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hello from TTS.Rocks GA client."}],
+            }],
+        })
+        done = self.until("response.done")
+        turn_events = self.log[2:]
+        kinds = [e["type"] for e in turn_events]
+        collapsed = [k for i, k in enumerate(kinds) if i == 0 or kinds[i - 1] != k]
+        self.assertEqual(collapsed, [
+            "response.created", "response.output_audio_transcript.delta", "response.output_audio.delta",
+            "response.output_audio_transcript.delta", "response.output_audio.delta",
+            "response.output_audio_transcript.done", "response.output_audio.done", "response.done"])
+        # Zero beta/P3A audio event names emitted in GA mode.
+        self.assertFalse(any(k.startswith(("response.audio.", "response.audio_transcript.")) for k in kinds))
+
+        resp_id = turn_events[0]["response"]["id"]
+        item_id = done["response"]["output"][0]["id"]
+        self.assertEqual(done["response"]["id"], resp_id)
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"],
+                         [{"type": "output_audio", "transcript": FIRST + SECOND}])
+        for ev in turn_events[1:-1]:
+            self.assertEqual((ev["response_id"], ev["item_id"], ev["output_index"], ev["content_index"]),
+                             (resp_id, item_id, 0, 0))
+
+        # Verify exact inline text reached LLM, voice/speed overrides reached TTS, and conversation="none" kept history empty.
+        self.assertEqual(self.llm.calls[0]["messages"], [
+            {"role": "system", "content": "Speak clearly."},
+            {"role": "user", "content": "Hello from TTS.Rocks GA client."},
+        ])
+        self.assertEqual(self.tts.voices, ["bf_emma", "bf_emma"])
+        self.assertEqual(self.tts.speeds, [1.5, 1.5])
+        self.assertEqual(self.history(), [])
+
+        # Collect GA PCM16 deltas into a real WAV and validate headers and byte count.
+        pcm = b"".join(base64.b64decode(e["delta"]) for e in turn_events if e["type"] == "response.output_audio.delta")
+        expected_pcm = b"\x01\x02" * 240 * (len(FIRST.strip()) + len(SECOND.strip()))
+        self.assertEqual(pcm, expected_pcm)
+        wav_bytes = self.pcm16_to_wav(pcm)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 2, rt.TTS_RATE))
+            self.assertGreater(wf.getnframes(), 0)
+            self.assertEqual(wf.readframes(wf.getnframes()), expected_pcm)
+
+        # Next GA turn without per-response override inherits session voice/speed ("af_sky", 1.25).
+        self.send("response.create", response={
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second."}]}],
+        })
+        self.until("response.done")
+        self.assertEqual(self.tts.voices[-1], "af_sky")
+        self.assertEqual(self.tts.speeds[-1], 1.25)
+
+    def test_ga_rejects_unsupported_session_and_response_options_explicitly(self):
+        self.session(FakeLlm(["Healthy."]))
+        before_config, before_ga = dict(self.s.config), self.s._ga
+
+        bad_sessions = [
+            ({"type": "transcription"}, "session.type"),
+            ({"tools": [{"type": "function", "name": "f"}]}, "session.tools"),
+            ({"tool_choice": "auto"}, "session.tool_choice"),
+            ({"model": "other-model"}, "session.model"),
+            ({"output_modalities": ["text"]}, "session.output_modalities"),
+            ({"output_modalities": ["audio", "video"]}, "session.output_modalities"),
+            ({"audio": {"unknown": {}}}, "session.audio.unknown"),
+            ({"audio": {"output": {"speed": 0}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": 4.5}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": True}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": "fast"}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"voice": ""}}}, "session.audio.output.voice"),
+            ({"audio": {"output": {"format": {"type": "audio/pcmu"}}}}, "session.audio.output.format.type"),
+            ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}},
+             "session.audio.output.format.rate"),
+            ({"audio": {"input": {"noise_reduction": {"type": "near_field"}}}},
+             "session.audio.input.noise_reduction"),
+            ({"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}},
+             "session.audio.input.turn_detection"),
+            ({"audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}}},
+             "session.audio.input.format.rate"),
+            ({"voice": "a", "audio": {"output": {"voice": "b"}}}, "session.audio.output.voice"),
+        ]
+        for idx, (payload, expected_param) in enumerate(bad_sessions):
+            eid = f"bad_sess_{idx}"
+            self.send("session.update", session=payload, event_id=eid)
+            err = self.until("error")["error"]
+            self.assertEqual(err["event_id"], eid, payload)
+            self.assertEqual(err["param"], expected_param, payload)
+        # None of the rejected updates mutated session config or flipped wire protocol.
+        self.assertEqual(self.s.config, before_config)
+        self.assertEqual(self.s._ga, before_ga)
+
+        bad_responses = [
+            ({"tools": []}, "response.tools"),
+            ({"conversation": "bogus"}, "response.conversation"),
+            ({"output_modalities": ["text"]}, "response.output_modalities"),
+            ({"audio": {"input": {}}}, "response.audio.input"),
+            ({"audio": {"output": {"speed": -0.5}}}, "response.audio.output.speed"),
+            ({"audio": {"output": {"format": {"type": "audio/pcma"}}}}, "response.audio.output.format.type"),
+            ({"input": "not-a-list"}, "response.input"),
+            ({"input": [{"type": "item_reference", "id": "item_1"}]}, "response.input[0].type"),
+            ({"input": [{"type": "message", "role": "user",
+                         "content": [{"type": "input_audio", "audio": "AA=="}]}]},
+             "response.input[0].content[0].type"),
+            ({"input": []}, None),  # conversation_empty
+        ]
+        for idx, (payload, expected_param) in enumerate(bad_responses):
+            eid = f"bad_resp_{idx}"
+            self.send("response.create", response=payload, event_id=eid)
+            err = self.until("error")["error"]
+            self.assertEqual(err["event_id"], eid, payload)
+            if expected_param is not None:
+                self.assertEqual(err["param"], expected_param, payload)
+            else:
+                self.assertEqual(err["code"], "conversation_empty", payload)
+        self.assertEqual(self.s._ga, before_ga)
+
+        # Session stays healthy and default P3A voice-to-voice turn still emits P3A event names.
+        self.stt.say("Still works")
+        done = self.until("response.done")
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"][0]["type"], "audio")
+        self.assertIn("response.audio.delta", [e["type"] for e in self.log])
+        self.assertNotIn("response.output_audio.delta", [e["type"] for e in self.log])
+        self.assertEqual(self.tts.speeds, [None])
+
+    def test_ga_complete_cancel_and_barge_in_ordering(self):
+        self.session(FakeLlm([FIRST + SECOND, HOLD], ["Recovered."]), FakeTts(hold="second"), wire_protocol="ga")
+        self.assertEqual(self.created["session"]["type"], "realtime")
+
+        # 1. Explicit client response.cancel mid-TTS under GA event names.
+        self.send("response.create", response={
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Go."}]}],
+        })
+        delta = self.until("response.output_audio.delta")
+        self.assertTrue(self.tts.reading.wait(WAIT))
+        self.send("response.cancel", response_id=delta["response_id"])
+        done = self.until("response.done")
+        self.assertEqual(done["response"]["status"], "cancelled")
+        self.assertEqual(done["response"]["status_details"]["reason"], "client_cancelled")
+        self.assertEqual(done["response"]["output"][0]["content"],
+                         [{"type": "output_audio", "transcript": FIRST}])
+        self.assertEqual(self.types()[-3:], [
+            "response.output_audio_transcript.done", "response.output_audio.done", "response.done"])
+        # Matching IDs across done events and no stale deltas after output_audio.done.
+        done_idx = next(i for i, e in enumerate(self.log) if e["type"] == "response.output_audio.done")
+        self.assertEqual(self.log[done_idx]["response_id"], delta["response_id"])
+        self.assertEqual(self.log[done_idx]["item_id"], delta["item_id"])
+        self.assertFalse(any(e["type"] == "response.output_audio.delta" for e in self.log[done_idx + 1:]))
+
+        # 2. Complete turn via conversation.item.create in GA mode emits conversation.item.added + GA audio events.
+        self.tts.hold = None
+        mark = len(self.log)
+        self.send("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next."}],
+        })
+        added = self.until("conversation.item.added")
+        self.assertEqual(added["item"]["role"], "user")
+        self.send("response.create")
+        done2 = self.until("response.done")
+        self.assertEqual(done2["response"]["status"], "completed")
+        turn2_types = [e["type"] for e in self.log[mark:]]
+        self.assertIn("response.output_audio.delta", turn2_types)
+        self.assertIn("response.output_audio.done", turn2_types)
+        self.assertNotIn("response.audio.delta", turn2_types)
+
+
 class ShutdownTests(SessionCase):
     def test_stop_event_in_mid_response(self):
         stop = ws.StopEvent()
@@ -1993,10 +2204,10 @@ class AdapterTests(ThreadCheckedCase):
             handler.wfile.write(pcm)
         return self.http_server(stream, speak)
 
-    def realtime_client(self, llm, voice, **options):
+    def realtime_client(self, llm, voice, query="", **options):
         host = self.http_server(
             lambda handler: rt.serve_realtime(handler, llm=llm, voice_url=f"http://{voice}", **options))
-        client = ws.ws_connect(f"ws://{host}/v1/realtime", protocols=("realtime", "openai-insecure-api-key.k"))
+        client = ws.ws_connect(f"ws://{host}/v1/realtime{query}", protocols=("realtime", "openai-insecure-api-key.k"))
         self.addCleanup(client.close)
         self.assertEqual(client.protocol, "realtime")
         return client
@@ -2048,6 +2259,50 @@ class AdapterTests(ThreadCheckedCase):
         request = self.requests[0]
         self.assertEqual((request["temperature"], request["model"], request["stream"]), (0, "main", True))
         self.assertEqual(request["messages"], [{"role": "user", "content": "Tell me"}])
+
+    def test_ga_query_param_full_stack_turn_and_bad_protocol_rejected(self):
+        voice, llm = self.voice_server(token="v0ice"), self.llm_server()
+        for q in ("?protocol=ga", "?wire=ga"):
+            with self.subTest(query=q):
+                self.speech.clear()
+                self.requests.clear()
+                client = self.realtime_client(rt.HttpLlm(f"http://{llm}", "main"), voice, query=q,
+                                              voice_token="v0ice", authorize=lambda token: token == "k")
+                created = self.until(client, "session.created")
+                self.assertEqual(created["session"]["type"], "realtime")
+                client.send(json.dumps({
+                    "type": "response.create",
+                    "response": {
+                        "conversation": "none",
+                        "audio": {"output": {"voice": "bf_emma", "speed": 1.2}},
+                        "input": [{"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": "Say hello"}]}],
+                    },
+                }))
+                events = []
+                while True:
+                    ev = json.loads(client.recv(WAIT))
+                    self.assertNotEqual(ev["type"], "error", ev)
+                    events.append(ev)
+                    if ev["type"] == "response.done":
+                        break
+                kinds = [e["type"] for e in events]
+                self.assertIn("response.output_audio.delta", kinds)
+                self.assertIn("response.output_audio.done", kinds)
+                self.assertNotIn("response.audio.delta", kinds)
+                pcm = b"".join(base64.b64decode(e["delta"]) for e in events
+                               if e["type"] == "response.output_audio.delta")
+                self.assertEqual(pcm, b"\x01\x00" * 2400)
+                self.assertEqual(self.speech, [{"input": FIRST.strip(), "voice": "bf_emma", "response_format": "pcm",
+                                                "stream": False, "speed": 1.2}])
+                self.assertEqual(self.requests[0]["messages"], [{"role": "user", "content": "Say hello"}])
+                client.close()
+
+        host = self.http_server(lambda handler: rt.serve_realtime(handler, llm=rt.HttpLlm(f"http://{llm}", "main"),
+                                                                  voice_url=f"http://{voice}", voice_token="v0ice"))
+        with self.assertRaises(ws.HandshakeError) as caught:
+            ws.ws_connect(f"ws://{host}/v1/realtime?protocol=bogus", protocols=("realtime",))
+        self.assertEqual(caught.exception.status, 400)
 
     def test_streaming_tts_delivers_first_chunk_before_rest_and_cancels_cleanly(self):
         first_chunk, second_chunk = b"\x01\x00" * 1200, b"\x02\x00" * 1200
