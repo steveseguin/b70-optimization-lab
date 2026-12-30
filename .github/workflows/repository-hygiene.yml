@@ -1504,6 +1504,14 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime \
             arcane/tests/test_vision_weight_stream_ring_671_cpu.cpp -o "$RUNNER_TEMP/test_vision_weight_stream_ring_671_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vision_weight_stream_ring_671_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_host_kv_layer_stage_670_cpu.cpp -o "$RUNNER_TEMP/test_host_kv_layer_stage_670_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_host_kv_layer_stage_670_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_asym_tp2_partition_655_cpu.cpp -o "$RUNNER_TEMP/test_asym_tp2_partition_655_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_asym_tp2_partition_655_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
