@@ -492,14 +492,15 @@ public:
         for (int i = 0; i < 2; ++i) {
             if (!buf_[i]) continue;
             if (busy_[i] || (completion_unknown_ && had_submission_)) {
-                // Completion not established: quarantine source AND associated destination without freeing.
-                // Uses pre-allocated spare_nodes_ (O(1) noexcept splice, 0 heap allocations).
+                // Completion not established: quarantine ONLY FastLoader's own host staging source
+                // buffer (O(1) noexcept splice, 0 heap allocations) and mark the associated
+                // DeviceContext destination unknown. Never register DeviceContext-owned destination
+                // pointers here: DeviceContext is the single canonical owner of its device allocs,
+                // preventing double-free if DeviceContext's subsequent wait() succeeds (#667).
                 quarantine_->commit_from_pool_noexcept(
                     spare_nodes_, buf_[i], /*is_source=*/true, owner_ctx_id_, /*free_failed=*/false);
                 if (dst_[i]) {
                     backend_.mark_dest_unknown(dst_[i]);
-                    quarantine_->commit_from_pool_noexcept(
-                        spare_nodes_, dst_[i], /*is_source=*/false, owner_ctx_id_, /*free_failed=*/false);
                 }
                 buf_[i] = nullptr;
                 dst_[i] = nullptr;
@@ -575,8 +576,9 @@ class HostSourceCopyGuard {
 public:
     HostSourceCopyGuard(std::shared_ptr<T> src, WaitQueueFn wait_q,
                         bool* dest_unknown = nullptr,
-                        DmaQuarantine* quarantine = &DmaQuarantine::global())
-        : ticket_(DmaQuarantine::prepare_host_owner(std::move(src))),
+                        DmaQuarantine* quarantine = &DmaQuarantine::global(),
+                        uint64_t owner_ctx_id = b70::dma::kAnyHostContextId)
+        : ticket_(DmaQuarantine::prepare_host_owner(std::move(src), owner_ctx_id)),
           wait_q_(std::move(wait_q)),
           dest_unknown_(dest_unknown),
           quarantine_(quarantine ? quarantine : &DmaQuarantine::global()) {}

@@ -823,7 +823,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         {
             auto ids_src = std::make_shared<std::vector<uint32_t>>(16, 42u);
             weak_ids = ids_src;
-            HostSourceCopyGuard guard(ids_src, [&] { env.wait_queue(); }, &dev_unknown, &quar);
+            HostSourceCopyGuard guard(ids_src, [&] { env.wait_queue(); }, &dev_unknown, &quar, ctx_id);
             env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_src->data()), 64);
             guard.mark_submitted();
             // Simulate wait_and_throw() throwing before mark_completed(), with fallback wait_queue() also throwing.
@@ -931,7 +931,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
             weak_ids = ids_src2;
             ScopedNewGuard outer_check(/*fail=*/false);
             {
-                HostSourceCopyGuard guard2(ids_src2, [&] { env.wait_queue(); }, &dev_unknown, &quar);
+                HostSourceCopyGuard guard2(ids_src2, [&] { env.wait_queue(); }, &dev_unknown, &quar, ctx_id);
                 env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_src2->data()), 64);
                 guard2.mark_submitted();
                 ids_src2.reset();
@@ -977,26 +977,45 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         env_a.fail_wait_queue = true;
         env_b.fail_wait_queue = false;
 
-        // Quarantine both a device dest and a host source under ctx_a (context A stays alive: retire_on_fail=false).
+        // Quarantine a device dest, a host source, and a context-bound HostOwnerTicket under ctx_a.
         auto t_src_a = DmaQuarantine::prepare_entry(src_a, /*is_source=*/true, ctx_a);
         quar.commit_entry_noexcept(t_src_a, /*free_failed=*/false);
+        std::weak_ptr<std::vector<uint32_t>> weak_host_a;
+        {
+            auto host_a = std::make_shared<std::vector<uint32_t>>(8, 55u);
+            weak_host_a = host_a;
+            HostSourceCopyGuard g_a(host_a, [&] { env_a.wait_queue(); }, &unknown_a, &quar, ctx_a);
+            g_a.mark_submitted();
+        }
+        check(!weak_host_a.expired() && quar.host_owner_count_for_context(ctx_a) == 1,
+              "#667 ctx-binding: ctx_a host owner quarantined under ctx_a");
+
         const auto res_a1 = run_prod_release_device_allocs(
             allocs_a, spare_a, ctx_a, unknown_a, env_a, quar, /*retire_on_fail=*/false);
         check(!res_a1.synced && res_a1.quarantined_now == 1 && unknown_a,
               "#667 ctx-binding: ctx_a quarantined dst_a on wait failure");
 
-        // Context B releases its own allocation cleanly: MUST NOT touch ctx_a's dst_a or src_a!
+        // Context B releases its own allocation AND calls try_release(..., ctx_b):
+        // MUST NOT touch ctx_a's dst_a, src_a, OR ctx_a's host owner!
         const auto res_b = run_prod_release_device_allocs(
             allocs_b, spare_b, ctx_b, unknown_b, env_b, quar, /*retire_on_fail=*/true);
-        check(res_b.synced && res_b.freed_live == 1 && res_b.freed_quarantined_retry == 0,
+        const size_t freed_b_try = quar.try_release(
+            [&] { env_b.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env_b.free_host(static_cast<uint8_t*>(p));
+                else env_b.free_device(p);
+            },
+            ctx_b);
+        check(res_b.synced && res_b.freed_live == 1 && res_b.freed_quarantined_retry == 0 && freed_b_try == 0,
               "#667 ctx-binding: ctx_b freed only its own live alloc");
         check(env_b.foreign_free_violations == 0 && env_b.dev_allocs.empty() && env_b.dev_free_counts[dst_b] == 1,
               "#667 ctx-binding: zero foreign-context free attempts by ctx_b");
-        check(quar.contains_for_context(dst_a, false, ctx_a) && quar.contains_for_context(src_a, true, ctx_a),
-              "#667 ctx-binding: ctx_a entries remain untouched after ctx_b teardown");
+        check(quar.contains_for_context(dst_a, false, ctx_a) && quar.contains_for_context(src_a, true, ctx_a) &&
+                  !weak_host_a.expired() && quar.host_owner_count_for_context(ctx_a) == 1,
+              "#667 ctx-binding: ctx_a entries & host owner remain untouched after ctx_b teardown/try_release");
 
         // Context A recovers: calling production release_device_allocs_safe with EMPTY allocs_a retries ONLY
-        // ctx_a's device entry (dst_a) and MUST leave ctx_a's source entry (src_a) untouched!
+        // ctx_a's device entry (dst_a) and MUST leave ctx_a's source entry (src_a) & host owner untouched!
         env_a.fail_wait_queue = false;
         const auto res_a2 = run_prod_release_device_allocs(
             allocs_a, spare_a, ctx_a, unknown_a, env_a, quar, /*retire_on_fail=*/false);
@@ -1004,18 +1023,19 @@ void test_fast_loader_dma_ownership_and_quarantine() {
               "#667 ctx-binding: ctx_a context-bound retry freed dst_a exactly once");
         check(env_a.dev_allocs.empty() && env_a.dev_free_counts[dst_a] == 1,
               "#667 ctx-binding: dst_a freed on owning env_a");
-        check(quar.contains_for_context(src_a, true, ctx_a) && env_a.host_allocs.size() == 1,
-              "#667 ctx-binding: release_device_allocs_safe did NOT drop/swallow ctx_a source entry");
+        check(quar.contains_for_context(src_a, true, ctx_a) && env_a.host_allocs.size() == 1 && !weak_host_a.expired(),
+              "#667 ctx-binding: release_device_allocs_safe did NOT drop/swallow ctx_a source entry or host owner");
 
-        // Clean up src_a explicitly.
+        // Clean up src_a + host_a explicitly via ctx_a try_release.
         const size_t freed_src = quar.try_release(
             [&] { env_a.wait_queue(); },
             [&](void* p, bool is_src) {
                 if (is_src) env_a.free_host(static_cast<uint8_t*>(p));
             },
             ctx_a);
-        check(freed_src == 1 && quar.total_entries() == 0 && env_a.host_allocs.empty(),
-              "#667 ctx-binding: source entry released cleanly");
+        check(freed_src == 1 && weak_host_a.expired() && quar.host_owner_count() == 0 &&
+                  quar.total_entries() == 0 && env_a.host_allocs.empty(),
+              "#667 ctx-binding: source entry & context-bound host owner released cleanly");
     }
 
     // 11. Fail-closed process-retirement on teardown (retire_on_fail=true) + concurrent TSan stress test.
@@ -1079,6 +1099,64 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         for (auto& th : threads) th.join();
         check(total_freed.load() == 64 && total_violations.load() == 0 && shared_quar.total_entries() == 0,
               "#667 tsan-concurrent: 4 threads x 16 context-bound quarantine/retry cycles clean");
+    }
+
+    // 12. EXACT auditor negative test for double-free transition (#667):
+    //     Loader wait fails during ~FastLoaderLifetime() -> sets dest unknown and quarantines ONLY
+    //     loader-owned staging buffers (NOT duplicating DeviceContext-owned dst into DmaQuarantine).
+    //     Then env.fail_wait_queue transitions to FALSE BEFORE first DeviceContext cleanup!
+    //     DeviceContext cleanup must free dst EXACTLY ONCE (zero duplicate free attempts!).
+    {
+        FakeDmaEnv env;
+        DmaQuarantine quar;
+        std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
+        bool dev_unknown = false;
+        uint8_t* dst = env.alloc_dev(512, dev_allocs, &spare_nodes);
+        env.new_op_starts_completed = false;
+        env.new_op_throws_on_wait = true;
+        env.fail_wait_queue = true;
+        uint8_t* s0 = nullptr;
+        uint8_t* s1 = nullptr;
+        {
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
+            check(fl.init_buffers(256), "#667 no-double-free: init_buffers ok");
+            s0 = fl.slot_buf(0);
+            s1 = fl.slot_buf(1);
+            const int slot = fl.acquire_slot();
+            fl.submit_one(slot, dst, 0, 256, dst);
+            // Unwind ~FastLoaderLifetime() while wait_event AND wait_queue both fail!
+        }
+        // Loader quarantined ONLY its own source staging buffers (s0, s1) and notified dest unknown;
+        // dst remains owned exclusively by DeviceContext (NOT duplicated in DmaQuarantine!).
+        check(env.has_marked_unknown_dest(dst), "#667 no-double-free: loader notified dest unknown");
+        check(quar.contains_for_context(s0, true, ctx_id) && quar.contains_for_context(s1, true, ctx_id),
+              "#667 no-double-free: loader staging buffers quarantined");
+        check(!quar.contains_for_context(dst, false, ctx_id),
+              "#667 no-double-free: DeviceContext-owned dst NOT duplicated into DmaQuarantine by loader");
+
+        // Now queue wait RECOVERS (fail_wait_queue = false) AFTER loader scope and BEFORE DeviceContext cleanup!
+        env.fail_wait_queue = false;
+        const auto res = run_prod_release_device_allocs(
+            dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/true);
+        check(res.synced && res.freed_live == 1 && res.freed_quarantined_retry == 0 && !dev_unknown,
+              "#667 no-double-free: DeviceContext freed live dst once with 0 duplicate retry frees");
+        check(env.dev_free_calls == 1 && env.dev_free_counts[dst] == 1 &&
+                  env.foreign_free_violations == 0 && env.premature_free_violations == 0 && env.dev_allocs.empty(),
+              "#667 no-double-free: ZERO duplicate free attempts on canonical GPU base dst");
+
+        // Remaining loader staging buffers release cleanly once via try_release.
+        const size_t freed_src = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
+        check(freed_src == 2 && env.host_free_counts[s0] == 1 && env.host_free_counts[s1] == 1 &&
+                  env.dev_free_counts[dst] == 1 && env.host_allocs.empty() && quar.total_entries() == 0,
+              "#667 no-double-free: all staging and device pointers freed exactly 1x total");
     }
 }
 

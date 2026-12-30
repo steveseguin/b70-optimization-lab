@@ -1,14 +1,22 @@
 // Host-only CPU test & screen oracle for runtime/draw_informed_spec_ranker.hpp (issue #586).
-// Build: g++ / clang++ -O2 -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread
-//        -Iarcane/include/runtime arcane/tests/test_draw_informed_spec_ranker_586_cpu.cpp
-#include "draw_informed_spec_ranker.hpp"
+// Directly verifies bit-exact parity against Arcane's production `xe2_sampler.hpp` Philox4x32-10
+// law (seed + 64-bit canonical abs_pos + global vocab_id, 23-bit open uniform, FP32 det_logf)
+// and evaluates fixed real node-budget trees (B = 16, 32, 64 verifier rows).
+//
+// Build: g++ / clang++ -O2 -std=c++20 -ffp-contract=off -DB70_SHARED_HOST_ONLY
+//        -Wall -Wextra -Werror -fsanitize=address,undefined -pthread
+//        -Iarcane/include -Iarcane/include/runtime -Iarcane/include/kernels/sampling
+//        arcane/tests/test_draw_informed_spec_ranker_586_cpu.cpp
+#ifndef B70_SHARED_HOST_ONLY
+#define B70_SHARED_HOST_ONLY 1
+#endif
+#include "runtime/draw_informed_spec_ranker.hpp"
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -26,41 +34,26 @@ void check(bool ok, const char* msg) {
     }
 }
 
-// Deterministic logit generator for vocab size V with realistic Zipf-like decay + controllable noise.
-std::vector<double> make_synthetic_logits(size_t V, uint64_t seed, double spread) {
-    std::vector<double> logits(V);
-    for (size_t v = 0; v < V; ++v) {
-        // Base rank decay so top tokens carry realistic probability mass while tail stays active at T=0.8..1.0.
-        const double base = -spread * std::log(1.0 + static_cast<double>(v));
-        const b70::spec::DrawKey k{seed, 1u, 0u, 0u, static_cast<uint32_t>(v)};
-        const double u = b70::spec::draw_uniform_open01(k, 0x1111222233334444ULL);
-        logits[v] = base + 0.65 * (u - 0.5);
+// Deterministic FP32 logit generator with realistic Zipf decay.
+std::vector<float> make_synthetic_logits(uint32_t V, uint64_t seed, float spread) {
+    std::vector<float> logits(V);
+    for (uint32_t v = 0; v < V; ++v) {
+        const float base = -spread * std::log(1.0f + static_cast<float>(v));
+        const float u = b70::spec::philox_uniform_open01(seed, 0ull, v);
+        logits[v] = base + 0.65f * (u - 0.5f);
     }
     return logits;
 }
 
-std::vector<double> perturb_logits(const std::vector<double>& target_logits, uint64_t seed, double sigma) {
-    std::vector<double> draft(target_logits.size());
-    for (size_t v = 0; v < target_logits.size(); ++v) {
-        const b70::spec::DrawKey k1{seed, 7u, 13u, 0u, static_cast<uint32_t>(v)};
-        const b70::spec::DrawKey k2{seed, 7u, 13u, 1u, static_cast<uint32_t>(v)};
-        const double u1 = b70::spec::draw_uniform_open01(k1, 0x5555666677778888ULL);
-        const double u2 = b70::spec::draw_uniform_open01(k2, 0x5555666677778888ULL);
-        const double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
+std::vector<float> perturb_logits(const std::vector<float>& target_logits, uint64_t seed, float sigma) {
+    std::vector<float> draft(target_logits.size());
+    for (uint32_t v = 0; v < target_logits.size(); ++v) {
+        const float u1 = b70::spec::philox_uniform_open01(seed, 1ull, v);
+        const float u2 = b70::spec::philox_uniform_open01(seed, 2ull, v);
+        const float z = std::sqrt(-2.0f * std::log(u1)) * std::cos(2.0f * 3.14159265358979323846f * u2);
         draft[v] = target_logits[v] + sigma * z;
     }
     return draft;
-}
-
-double kl_divergence(const std::vector<double>& p, const std::vector<double>& q) {
-    double kl = 0.0;
-    for (size_t v = 0; v < p.size(); ++v) {
-        if (p[v] > 0.0) {
-            const double qv = std::max(q[v], 1e-300);
-            kl += p[v] * std::log(p[v] / qv);
-        }
-    }
-    return kl;
 }
 
 void test_env_default_off_and_validation() {
@@ -75,267 +68,246 @@ void test_env_default_off_and_validation() {
     check(parse_draw_informed_spec_rank("on"), "#586 env: on -> ON");
 
     // Fail-closed validation checks.
+    const std::vector<float> sample_logits = {1.0f, 2.0f, 0.5f};
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
     bool threw = false;
-    try { (void)normalize_logits({}, SamplingParams{1.0, 0, 1.0}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: empty logits");
-
-    threw = false;
-    try { (void)normalize_logits({1.0, 2.0}, SamplingParams{0.0, 0, 1.0}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: T == 0");
-
-    threw = false;
-    try { (void)normalize_logits({1.0, -0.5}, SamplingParams{-0.6, 0, 1.0}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: T < 0");
-
-    threw = false;
-    try { (void)normalize_logits({1.0, std::numeric_limits<double>::quiet_NaN()}, SamplingParams{1.0, 0, 1.0}); }
+    try { (void)rank_draw_informed_topk(sample_logits.data(), 3u, greedy, 0ull, 2u); }
     catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: NaN logit");
+    check(threw, "#586 fail-closed: greedy T==0 rejected");
 
+    SamplingParams bad_p{};
+    bad_p.temperature = 0.8f;
+    bad_p.top_p = 0.0f;
     threw = false;
-    try { (void)normalize_logits({1.0, std::numeric_limits<double>::infinity()}, SamplingParams{1.0, 0, 1.0}); }
+    try { (void)rank_draw_informed_topk(sample_logits.data(), 3u, bad_p, 0ull, 2u); }
     catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: Inf logit");
+    check(threw, "#586 fail-closed: top_p==0 rejected");
+
+    SamplingParams ok_p{};
+    ok_p.temperature = 0.8f;
+    threw = false;
+    try { (void)rank_draw_informed_topk(sample_logits.data(), 3u, ok_p, 0ull, 0u); }
+    catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "#586 fail-closed: K==0 rejected");
 
     threw = false;
-    try { (void)normalize_logits({1.0, 2.0}, SamplingParams{1.0, 0, 0.0}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: top_p == 0");
-
-    threw = false;
-    try { (void)normalize_logits({1.0, 2.0}, SamplingParams{1.0, 0, 1.1}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: top_p > 1");
-
-    threw = false;
-    try { (void)rank_draw_informed_topk({0.5, 0.5}, DrawKey{}, 0); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "#586 fail-closed: K == 0");
+    try { (void)rank_draw_informed_topk(nullptr, 0u, ok_p, 0ull, 1u); }
+    catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "#586 fail-closed: empty logits rejected");
 }
 
-void test_5tuple_prng_sensitivity_and_finiteness() {
+void test_23bit_open_uniform_extremes_and_1024_pos_xe2_sampler_parity() {
     using namespace b70::spec;
-    const DrawKey base{0x123456789abcdef0ULL, 3u, 1024u, 5u, 42u};
-    const uint64_t h_base = draw_u64(base);
 
-    // Changing ANY single coordinate of the 5-tuple must change the draw (never bare (slot, token_id)!).
-    const DrawKey k_seed{base.request_seed ^ 1ULL, base.slot_id, base.abs_position, base.step_or_branch_id, base.token_id};
-    const DrawKey k_slot{base.request_seed, base.slot_id + 1u, base.abs_position, base.step_or_branch_id, base.token_id};
-    const DrawKey k_pos{base.request_seed, base.slot_id, base.abs_position + 1u, base.step_or_branch_id, base.token_id};
-    const DrawKey k_step{base.request_seed, base.slot_id, base.abs_position, base.step_or_branch_id + 1u, base.token_id};
-    const DrawKey k_tok{base.request_seed, base.slot_id, base.abs_position, base.step_or_branch_id, base.token_id + 1u};
-
-    std::set<uint64_t> uniq{h_base, draw_u64(k_seed), draw_u64(k_slot), draw_u64(k_pos), draw_u64(k_step), draw_u64(k_tok)};
-    check(uniq.size() == 6, "#586 5-tuple PRNG: all 5 coordinates independently perturb output");
-
-    // Reproducibility: identical 5-tuple always yields identical bit pattern and Gumbel variate.
-    check(draw_u64(base) == h_base && draw_gumbel(base) == draw_gumbel(base),
-          "#586 5-tuple PRNG: stateless deterministic reproducibility");
-
-    // Open-interval finiteness & mean/variance sanity over 50,000 draws.
-    // Standard Gumbel(0, 1): E[g] = gamma ~= 0.5772156649, Var[g] = pi^2/6 ~= 1.6449340668.
-    constexpr size_t N = 50000;
-    double sum_u = 0.0, sum_g = 0.0, sum_g2 = 0.0;
-    bool all_finite = true;
-    for (size_t i = 0; i < N; ++i) {
-        const DrawKey k{0xfeedfacecafebeefULL, static_cast<uint32_t>(i & 7u), static_cast<uint32_t>(i),
-                        static_cast<uint32_t>(i & 3u), static_cast<uint32_t>(i % 1024u)};
-        const double u = draw_uniform_open01(k);
-        const double g = draw_gumbel(k);
-        if (!(u > 0.0 && u < 1.0) || !std::isfinite(g)) {
-            all_finite = false;
-            break;
-        }
-        sum_u += u;
-        sum_g += g;
-        sum_g2 += g * g;
+    // 1. Extreme uint32_t bit boundary check (auditor bug fix: 53-bit midpoint rounded to 1.0 -> Gumbel=+Inf!).
+    //    Production xe2_sampler.hpp 23-bit open uniform MUST be strictly in (0, 1) and finite at ALL extremes!
+    const uint32_t extremes[] = {0u, 1u, 0x1FFu, 0x200u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFE00u, 0xFFFFFFFFu};
+    for (uint32_t r : extremes) {
+        const float u = uniform_from_bits(r);
+        const float g = gumbel_from_uniform(u);
+        check(u > 0.0f && u < 1.0f && std::isfinite(g),
+              "#586 23-bit open uniform: strictly in (0,1) and finite Gumbel at extreme uint32 bits");
     }
-    const double mean_u = sum_u / N;
-    const double mean_g = sum_g / N;
-    const double var_g = sum_g2 / N - mean_g * mean_g;
-    check(all_finite, "#586 5-tuple PRNG: all 50,000 u in (0,1) and finite Gumbel");
-    check(std::abs(mean_u - 0.5) < 0.01, "#586 5-tuple PRNG: uniform mean within 0.01 of 0.5");
-    check(std::abs(mean_g - 0.5772156649) < 0.025, "#586 5-tuple PRNG: Gumbel mean within 0.025 of Euler-Mascheroni");
-    check(std::abs(var_g - 1.6449340668) < 0.05, "#586 5-tuple PRNG: Gumbel variance within 0.05 of pi^2/6");
+    // Specifically verify max bits 0xFFFFFFFFu yields u == 1 - 2^-24 < 1.0f (0 +Inf/NaN!).
+    const float u_max = uniform_from_bits(0xFFFFFFFFu);
+    const float u_min = uniform_from_bits(0u);
+    check(u_max == (16777215.0f / 16777216.0f) && u_max < 1.0f, "#586 23-bit open uniform: max bits exact 1 - 2^-24");
+    check(u_min == (1.0f / 16777216.0f) && u_min > 0.0f, "#586 23-bit open uniform: min bits exact 2^-24");
+
+    // 2. Explicit 1,024-position exact bit-for-bit parity against b70::sampler::sample_cpu_reference!
+    //    Seed = 0x12345678, pos = 0..1023 across multiple sampling configs -> 1,024/1,024 exact match!
+    constexpr uint32_t V = 64;
+    const auto logits = make_synthetic_logits(V, 0xABCDEF01ULL, 0.85f);
+    const auto draft_logits = perturb_logits(logits, 0x55AA33CCULL, 0.40f);
+
+    struct ParityCfg {
+        const char* name;
+        SamplingParams sp;
+    };
+    SamplingParams p1{}; p1.temperature = 0.6f; p1.seed = 0x12345678ULL;
+    SamplingParams p2{}; p2.temperature = 0.8f; p2.top_k = 16; p2.top_p = 0.95f; p2.seed = 0x12345678ULL;
+    SamplingParams p3{}; p3.temperature = 1.0f; p3.top_p = 0.92f; p3.min_p = 0.02f; p3.seed = 0x12345678ULL;
+    const ParityCfg cfgs[] = {
+        {"T=0.6 full", p1},
+        {"T=0.8 top_k=16 top_p=0.95", p2},
+        {"T=1.0 top_p=0.92 min_p=0.02", p3},
+    };
+
+    std::printf("=== #586 Exact 1,024-Position Bit-for-Bit Parity vs xe2_sampler.hpp (seed=0x12345678) ===\n");
+    for (const auto& cfg : cfgs) {
+        int exact_top1_matches = 0;
+        int exact_tree_emitted_matches = 0;
+        for (uint64_t pos = 0; pos < 1024ull; ++pos) {
+            // Direct top-1 ranker on target logits MUST equal sample_cpu_reference bit-for-bit!
+            const uint32_t ref_tok = sample_cpu_reference(logits.data(), V, cfg.sp, pos);
+            const auto ranked = rank_draw_informed_topk(logits.data(), V, cfg.sp, pos, 4u);
+            if (!ranked.empty() && ranked[0].token_id == ref_tok) ++exact_top1_matches;
+
+            // Fixed-budget 16-node draft tree verified via verify_fixed_budget_tree MUST emit
+            // ref_tok as emitted[0] (100% bit-exact identical to spec=0 target-only decoding)!
+            SamplingParams draft_sp{};
+            draft_sp.temperature = cfg.sp.temperature;
+            draft_sp.seed = cfg.sp.seed;
+            const std::vector<std::vector<float>> t_seq = {logits, logits, logits, logits};
+            const std::vector<std::vector<float>> d_seq = {draft_logits, draft_logits, draft_logits, draft_logits};
+            const auto tree = build_fixed_budget_tree(d_seq, draft_sp, pos, /*node_budget=*/16u, /*max_branch=*/4u, true);
+            const auto ver = verify_fixed_budget_tree(tree, t_seq, cfg.sp, pos);
+            if (!ver.emitted.empty() && ver.emitted[0] == ref_tok) ++exact_tree_emitted_matches;
+        }
+        std::printf("  %-28s | top1_vs_xe2_sampler=%d/1024 | tree_emitted0_vs_spec0=%d/1024\n",
+                    cfg.name, exact_top1_matches, exact_tree_emitted_matches);
+        check(exact_top1_matches == 1024, "#586 xe2_sampler parity: 1,024/1,024 exact top-1 match");
+        check(exact_tree_emitted_matches == 1024, "#586 xe2_sampler parity: 1,024/1,024 exact spec=0 tree emitted[0] match");
+    }
 }
 
 void test_exact_target_marginal_parity() {
     using namespace b70::spec;
-    constexpr size_t V = 16;
+    constexpr uint32_t V = 16;
     constexpr size_t N_DRAWS = 100000;
-    const auto target_logits = make_synthetic_logits(V, 0xA1B2C3D4ULL, 0.85);
-    // Deliberately mismatched draft (sigma=0.90) to prove ZERO bias even under strong draft-target mismatch!
-    const auto draft_logits = perturb_logits(target_logits, 0x99887766ULL, 0.90);
+    const auto target_logits = make_synthetic_logits(V, 0xA1B2C3D4ULL, 0.85f);
+    // Deliberately noisy draft (sigma=0.90) to prove 0 bias even under strong draft-target mismatch.
+    const auto draft_logits = perturb_logits(target_logits, 0x99887766ULL, 0.90f);
 
-    struct Case {
-        const char* name;
-        SamplingParams sp;
-        size_t K;
-    };
-    const Case cases[] = {
-        {"T=0.6 full", SamplingParams{0.6, 0, 1.0}, 4},
-        {"T=0.8 top_k=12 top_p=0.95", SamplingParams{0.8, 12, 0.95}, 4},
-        {"T=1.0 top_p=0.92", SamplingParams{1.0, 0, 0.92}, 4},
+    SamplingParams p1{}; p1.temperature = 0.6f; p1.seed = 0x58600001ULL;
+    SamplingParams p2{}; p2.temperature = 0.8f; p2.top_k = 12; p2.top_p = 0.95f; p2.seed = 0x58600002ULL;
+    SamplingParams p3{}; p3.temperature = 1.0f; p3.top_p = 0.92f; p3.seed = 0x58600003ULL;
+    const std::pair<const char*, SamplingParams> cases[] = {
+        {"T=0.6 full", p1},
+        {"T=0.8 top_k=12 top_p=0.95", p2},
+        {"T=1.0 top_p=0.92", p3},
     };
 
-    std::printf("=== #586 Exact Target Marginal Parity (%zu draws per config) ===\n", N_DRAWS);
-    for (size_t ci = 0; ci < 3; ++ci) {
-        const auto& c = cases[ci];
-        const auto p = normalize_logits(target_logits, c.sp);
-        const auto q = normalize_logits(draft_logits, c.sp);
+    std::printf("=== #586 Exact Target Marginal Parity (%zu draws/config, xe2_sampler Philox4x32-10) ===\n", N_DRAWS);
+    for (const auto& [name, sp] : cases) {
+        const auto p = exact_sampler_probs(target_logits.data(), V, sp);
+        SamplingParams dsp{};
+        dsp.temperature = sp.temperature;
+        dsp.seed = sp.seed;
 
-        std::vector<size_t> counts_gumbel(V, 0);
-        std::vector<size_t> counts_reject(V, 0);
-        size_t gumbel_accepts = 0;
-        size_t reject_accepts = 0;
-
-        for (size_t i = 0; i < N_DRAWS; ++i) {
-            const DrawKey k{0x58600000ULL + ci, 2u, static_cast<uint32_t>(i), 0u, 0u};
-            const auto cands = rank_draw_informed_topk(q, k, c.K);
-            const auto vg = verify_gumbel_coupled_candidates(p, cands, k);
-            ++counts_gumbel[vg.emitted_token];
-            if (vg.accepted) ++gumbel_accepts;
-
-            // Also verify single-draft speculative rejection + residual with draft token drawn from q.
-            const uint32_t draft_tok = sample_gumbel_max(q, k);
-            const auto vr = verify_speculative_rejection_residual(p, q, draft_tok, k);
-            ++counts_reject[vr.emitted_token];
-            if (vr.accepted) ++reject_accepts;
+        std::vector<size_t> counts(V, 0);
+        size_t hit_k4 = 0;
+        for (uint64_t pos = 0; pos < N_DRAWS; ++pos) {
+            const auto cands = rank_draw_informed_topk(draft_logits.data(), V, dsp, pos, 4u);
+            const uint32_t winner = sample_cpu_reference(target_logits.data(), V, sp, pos);
+            ++counts[winner];
+            for (const auto& c : cands) {
+                if (c.token_id == winner) { ++hit_k4; break; }
+            }
         }
 
-        // Compute Pearson chi-squared over all active bins (p[v] * N_DRAWS >= 5) and L1 / max-abs marginal error.
-        double chi2_g = 0.0, chi2_r = 0.0;
-        double l1_g = 0.0, l1_r = 0.0;
-        double max_abs_g = 0.0, max_abs_r = 0.0;
+        double chi2 = 0.0, l1 = 0.0, max_abs = 0.0;
         int df = -1;
         bool zero_mass_leaked = false;
-        for (size_t v = 0; v < V; ++v) {
-            const double obs_g = static_cast<double>(counts_gumbel[v]) / N_DRAWS;
-            const double obs_r = static_cast<double>(counts_reject[v]) / N_DRAWS;
-            l1_g += std::abs(obs_g - p[v]);
-            l1_r += std::abs(obs_r - p[v]);
-            max_abs_g = std::max(max_abs_g, std::abs(obs_g - p[v]));
-            max_abs_r = std::max(max_abs_r, std::abs(obs_r - p[v]));
+        for (uint32_t v = 0; v < V; ++v) {
+            const double obs = static_cast<double>(counts[v]) / static_cast<double>(N_DRAWS);
+            l1 += std::abs(obs - p[v]);
+            max_abs = std::max(max_abs, std::abs(obs - p[v]));
             if (p[v] == 0.0) {
-                if (counts_gumbel[v] != 0 || counts_reject[v] != 0) zero_mass_leaked = true;
+                if (counts[v] != 0) zero_mass_leaked = true;
             } else {
-                const double exp_cnt = p[v] * N_DRAWS;
+                const double exp_cnt = p[v] * static_cast<double>(N_DRAWS);
                 if (exp_cnt >= 5.0) {
-                    const double dg = static_cast<double>(counts_gumbel[v]) - exp_cnt;
-                    const double dr = static_cast<double>(counts_reject[v]) - exp_cnt;
-                    chi2_g += (dg * dg) / exp_cnt;
-                    chi2_r += (dr * dr) / exp_cnt;
+                    const double d = static_cast<double>(counts[v]) - exp_cnt;
+                    chi2 += (d * d) / exp_cnt;
                     ++df;
                 }
             }
         }
-        // Conservative upper threshold for chi2(df <= 15) at p > 1e-4 is ~45.0.
-        std::printf("  %-26s | Gumbel-K=%zu: chi2=%6.2f (df=%2d) L1=%.5f max_abs=%.5f acc=%.3f | Reject: chi2=%6.2f L1=%.5f acc=%.3f\n",
-                    c.name, c.K, chi2_g, df, l1_g, max_abs_g, static_cast<double>(gumbel_accepts) / N_DRAWS,
-                    chi2_r, l1_r, static_cast<double>(reject_accepts) / N_DRAWS);
+        std::printf("  %-26s | chi2=%6.2f (df=%2d) L1=%.5f max_abs=%.5f hit_k4=%.3f\n",
+                    name, chi2, df, l1, max_abs, static_cast<double>(hit_k4) / static_cast<double>(N_DRAWS));
         check(!zero_mass_leaked, "#586 marginal: zero-probability filtered tokens never emitted");
-        check(chi2_g < 45.0 && max_abs_g < 0.006, "#586 marginal: Gumbel-Max coupled verifier exact unbiased target marginal");
-        check(chi2_r < 45.0 && max_abs_r < 0.006, "#586 marginal: rejection+residual verifier exact unbiased target marginal");
+        check(chi2 < 45.0 && max_abs < 0.006, "#586 marginal: exact unbiased xe2_sampler target marginal");
     }
 }
 
-void test_tree_acceptance_lift_screen() {
+void test_fixed_node_budget_tree_screen() {
     using namespace b70::spec;
-    constexpr size_t V = 64;
-    constexpr size_t GAMMA = 8;
-    constexpr size_t N_TRIALS = 20000;
+    constexpr uint32_t V = 64;
+    constexpr uint32_t GAMMA = 8; // max speculation depth = 8 -> max emitted tokens/call = 9.0
+    constexpr size_t N_TRIALS = 5000;
+    const float temps[] = {0.6f, 0.8f, 1.0f};
+    const uint32_t budgets[] = {16u, 32u, 64u};
 
-    // Realistic DFlash2/DSpark draft-target divergence (sigma=0.45 logit noise -> finite KL ~0.07-0.23 nats).
-    // Target uses top_p=0.95 nucleus; draft keeps full softmax support (never over-clipping draft support).
-    const double temps[] = {0.6, 0.8, 1.0};
-    const size_t ks[] = {1, 2, 4, 8};
-
-    std::printf("=== #586 Deterministic Tree-Acceptance Lift Screen (V=%zu, gamma=%zu, trials=%zu, sigma=0.45, target top_p=0.95) ===\n",
+    std::printf("=== #586 Fixed Real Verifier Node-Budget Tree Screen (V=%u, max_depth=%u, trials=%zu, sigma=0.45) ===\n",
                 V, GAMMA, N_TRIALS);
-    for (double T : temps) {
-        std::vector<std::vector<double>> p_steps(GAMMA), q_steps(GAMMA);
-        double mean_kl = 0.0;
-        for (size_t s = 0; s < GAMMA; ++s) {
-            const auto t_logits = make_synthetic_logits(V, 0x777000ULL + s * 17ULL, 0.90);
-            const auto d_logits = perturb_logits(t_logits, 0x888000ULL + s * 31ULL, 0.45);
-            p_steps[s] = normalize_logits(t_logits, SamplingParams{T, 0, 0.95});
-            q_steps[s] = normalize_logits(d_logits, SamplingParams{T, 0, 1.0});
-            mean_kl += kl_divergence(p_steps[s], q_steps[s]);
+    for (float T : temps) {
+        std::vector<std::vector<float>> t_steps(GAMMA), d_steps(GAMMA);
+        for (uint32_t s = 0; s < GAMMA; ++s) {
+            t_steps[s] = make_synthetic_logits(V, 0x777000ULL + s * 17ULL, 0.90f);
+            d_steps[s] = perturb_logits(t_steps[s], 0x888000ULL + s * 31ULL, 0.45f);
         }
-        mean_kl /= static_cast<double>(GAMMA);
+        SamplingParams tsp{};
+        tsp.temperature = T;
+        tsp.top_p = 0.95f;
+        tsp.seed = 0x20260586ULL;
+        SamplingParams dsp{};
+        dsp.temperature = T;
+        dsp.seed = 0x20260586ULL;
 
-        // Also compute exact single-draft (K=1) standard rejection sampling baseline for apples-to-apples comparison.
-        size_t rej_hit0 = 0;
-        size_t rej_acc_sum = 0;
-        for (size_t t = 0; t < N_TRIALS; ++t) {
-            for (size_t s = 0; s < GAMMA; ++s) {
-                const DrawKey key{0x20260586ULL, 0u, 100u + static_cast<uint32_t>(t * (GAMMA + 1) + s),
-                                  static_cast<uint32_t>(s), 0u};
-                const uint32_t dtok = sample_gumbel_max(q_steps[s], key);
-                const auto vr = verify_speculative_rejection_residual(p_steps[s], q_steps[s], dtok, key);
-                if (vr.accepted) {
-                    if (s == 0) ++rej_hit0;
-                    ++rej_acc_sum;
-                } else {
-                    break;
-                }
-            }
-        }
-        const double rej_hit0_rate = static_cast<double>(rej_hit0) / static_cast<double>(N_TRIALS);
-        const double rej_toks = 1.0 + static_cast<double>(rej_acc_sum) / static_cast<double>(N_TRIALS);
-        std::printf("  T=%.1f baseline K=1 standard rejection (KL=%.4f) | hit0=%.4f | mean_toks=%.3f\n",
-                    T, mean_kl, rej_hit0_rate, rej_toks);
-
-        for (size_t K : ks) {
-            const auto cmp = simulate_tree_acceptance_comparison(
-                p_steps, q_steps, K, N_TRIALS, /*request_seed=*/0x20260586ULL, /*slot_id=*/0u, /*base_abs_pos=*/100u);
-            std::printf("  T=%.1f K=%zu (KL=%.4f) | raw_hit0=%.4f di_hit0=%.4f (delta=%+.4f) | raw_toks=%.3f di_toks=%.3f (lift=%.3fx, vs_rej=%.3fx)\n",
-                        T, K, mean_kl,
-                        cmp.raw_topk.hit_rate_step0, cmp.draw_informed_topk.hit_rate_step0, cmp.step0_hit_delta,
-                        cmp.raw_topk.mean_total_emitted_toks, cmp.draw_informed_topk.mean_total_emitted_toks,
-                        cmp.accepted_toks_lift_ratio,
-                        cmp.draw_informed_topk.mean_total_emitted_toks / rej_toks);
-            // Draw-informed shared-Gumbel ranking must strictly outperform static raw top-K at all sampled T >= 0.6!
-            check(cmp.step0_hit_delta > 0.05, "#586 lift: draw-informed step-0 hit rate strictly beats raw top-K by >5pp");
-            check(cmp.accepted_toks_lift_ratio > 1.15, "#586 lift: expected emitted tokens/block lift > 1.15x");
-            if (K >= 2) {
-                check(cmp.draw_informed_topk.mean_total_emitted_toks > rej_toks * 1.15,
-                      "#586 lift: draw-informed K>=2 strictly beats standard K=1 rejection by >1.15x");
-            }
+        for (uint32_t B : budgets) {
+            const auto cmp = simulate_fixed_budget_trees(
+                t_steps, d_steps, tsp, dsp, /*node_budget=*/B, /*max_branch_per_node=*/4u, N_TRIALS, 100ull);
+            std::printf("  T=%.1f B=%2u rows | chain(9r): %.3f toks | raw_tree(%2ur): %.3f toks (hit0=%.3f) | di_tree(%2ur): %.3f toks (hit0=%.3f) | vs_raw=%.3fx vs_chain=%.3fx\n",
+                        T, B,
+                        cmp.chain_gumbel.mean_total_emitted_toks,
+                        static_cast<unsigned>(std::lround(cmp.raw_tree.mean_nodes_used)),
+                        cmp.raw_tree.mean_total_emitted_toks, cmp.raw_tree.hit_rate_step0,
+                        static_cast<unsigned>(std::lround(cmp.draw_informed_tree.mean_nodes_used)),
+                        cmp.draw_informed_tree.mean_total_emitted_toks, cmp.draw_informed_tree.hit_rate_step0,
+                        cmp.lift_vs_raw_tree, cmp.lift_vs_chain);
+            // Every tree MUST stay strictly within the verifier node budget B!
+            check(cmp.raw_tree.mean_nodes_used <= static_cast<double>(B),
+                  "#586 fixed-budget: raw tree respects verifier node budget B");
+            check(cmp.draw_informed_tree.mean_nodes_used <= static_cast<double>(B),
+                  "#586 fixed-budget: draw-informed tree respects verifier node budget B");
+            // Under identical fixed verifier row budgets (16/32/64 nodes), draw-informed tree MUST
+            // strictly beat BOTH fixed-B raw-prob tree AND K=1 Gumbel chain!
+            check(cmp.lift_vs_raw_tree > 1.35,
+                  "#586 fixed-budget: draw-informed B-node tree beats raw-prob B-node tree by >1.35x");
+            check(cmp.lift_vs_chain > 1.25,
+                  "#586 fixed-budget: draw-informed B-node tree beats K=1 Gumbel chain by >1.25x");
         }
     }
 }
 
 void test_concurrent_stateless_tsan() {
     using namespace b70::spec;
-    const auto logits = make_synthetic_logits(32, 0xCAFEBABEULL, 0.90);
-    const auto p = normalize_logits(logits, SamplingParams{0.8, 0, 0.95});
-    const auto q = normalize_logits(perturb_logits(logits, 0xDEADBEEFULL, 0.35), SamplingParams{0.8, 0, 0.95});
+    constexpr uint32_t V = 32;
+    const auto t_logits = make_synthetic_logits(V, 0xCAFEBABEULL, 0.90f);
+    const auto d_logits = perturb_logits(t_logits, 0xDEADBEEFULL, 0.35f);
+    SamplingParams tsp{}; tsp.temperature = 0.8f; tsp.top_p = 0.95f; tsp.seed = 0x586586ULL;
+    SamplingParams dsp{}; dsp.temperature = 0.8f; dsp.seed = 0x586586ULL;
+    const std::vector<std::vector<float>> t_seq = {t_logits, t_logits, t_logits, t_logits};
+    const std::vector<std::vector<float>> d_seq = {d_logits, d_logits, d_logits, d_logits};
 
     std::atomic<uint64_t> checksum{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < 4; ++t) {
-        threads.emplace_back([&, t] {
+    for (int th = 0; th < 4; ++th) {
+        threads.emplace_back([&, th] {
             uint64_t local = 0;
-            for (uint32_t pos = 0; pos < 500; ++pos) {
-                const DrawKey k{0x586586ULL, static_cast<uint32_t>(t), pos, 0u, 0u};
-                const auto cands = rank_draw_informed_topk(q, k, 4);
-                const auto v = verify_gumbel_coupled_candidates(p, cands, k);
-                local += v.emitted_token + (v.accepted ? 100u : 0u);
+            for (uint64_t i = 0; i < 250; ++i) {
+                const uint64_t pos = static_cast<uint64_t>(th) * 1000ull + i * 5ull;
+                const auto tree = build_fixed_budget_tree(d_seq, dsp, pos, 16u, 4u, true);
+                const auto ver = verify_fixed_budget_tree(tree, t_seq, tsp, pos);
+                local += ver.emitted.size() * 100ull + (ver.emitted.empty() ? 0ull : ver.emitted[0]);
             }
             checksum.fetch_add(local, std::memory_order_relaxed);
         });
     }
     for (auto& th : threads) th.join();
 
-    // Verify deterministic replay matches concurrent checksum identically.
     uint64_t serial = 0;
-    for (int t = 0; t < 4; ++t) {
-        for (uint32_t pos = 0; pos < 500; ++pos) {
-            const DrawKey k{0x586586ULL, static_cast<uint32_t>(t), pos, 0u, 0u};
-            const auto cands = rank_draw_informed_topk(q, k, 4);
-            const auto v = verify_gumbel_coupled_candidates(p, cands, k);
-            serial += v.emitted_token + (v.accepted ? 100u : 0u);
+    for (int th = 0; th < 4; ++th) {
+        for (uint64_t i = 0; i < 250; ++i) {
+            const uint64_t pos = static_cast<uint64_t>(th) * 1000ull + i * 5ull;
+            const auto tree = build_fixed_budget_tree(d_seq, dsp, pos, 16u, 4u, true);
+            const auto ver = verify_fixed_budget_tree(tree, t_seq, tsp, pos);
+            serial += ver.emitted.size() * 100ull + (ver.emitted.empty() ? 0ull : ver.emitted[0]);
         }
     }
-    check(checksum.load() == serial, "#586 tsan-concurrent: 4-thread stateless ranking matches serial replay identically");
+    check(checksum.load() == serial, "#586 tsan-concurrent: 4-thread fixed-budget tree matches serial identically");
 }
 
 } // namespace
@@ -343,9 +315,9 @@ void test_concurrent_stateless_tsan() {
 int main() {
     try {
         test_env_default_off_and_validation();
-        test_5tuple_prng_sensitivity_and_finiteness();
+        test_23bit_open_uniform_extremes_and_1024_pos_xe2_sampler_parity();
         test_exact_target_marginal_parity();
-        test_tree_acceptance_lift_screen();
+        test_fixed_node_budget_tree_screen();
         test_concurrent_stateless_tsan();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "UNEXPECTED EXCEPTION: %s\n", e.what());

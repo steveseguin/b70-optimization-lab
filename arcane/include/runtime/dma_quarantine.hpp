@@ -58,11 +58,17 @@ struct EntryTicket {
     void reset() noexcept { node.clear(); }
 };
 
-// Pre-allocated single-node ticket for a host shared_ptr owner (allocated BEFORE DMA submission).
-struct HostOwnerTicket {
-    std::list<std::shared_ptr<void>> node;
+// Pre-allocated single-node ticket for a host shared_ptr owner (allocated BEFORE DMA submission),
+// strictly bound to its owning context ID so foreign contexts never drop another context's host source!
+struct HostOwnerEntry {
+    std::shared_ptr<void> owner;
+    uint64_t owner_ctx_id = kAnyHostContextId;
+};
 
-    bool armed() const noexcept { return !node.empty() && node.front() != nullptr; }
+struct HostOwnerTicket {
+    std::list<HostOwnerEntry> node;
+
+    bool armed() const noexcept { return !node.empty() && node.front().owner != nullptr; }
     void reset() noexcept { node.clear(); }
 };
 
@@ -87,10 +93,11 @@ public:
     // Allocate a HostOwnerTicket BEFORE issuing DMA. May throw std::bad_alloc before DMA begins;
     // once constructed, committing to quarantine is strictly noexcept with 0 heap allocations.
     template <class T>
-    static HostOwnerTicket prepare_host_owner(std::shared_ptr<T> owner) {
+    static HostOwnerTicket prepare_host_owner(std::shared_ptr<T> owner,
+                                              uint64_t owner_ctx_id = kAnyHostContextId) {
         HostOwnerTicket t;
         if (owner) {
-            t.node.push_back(std::static_pointer_cast<void>(std::move(owner)));
+            t.node.push_back(HostOwnerEntry{std::static_pointer_cast<void>(std::move(owner)), owner_ctx_id});
         }
         return t;
     }
@@ -152,7 +159,7 @@ public:
     // Guarantees the shared_ptr host DMA source buffer is NEVER destroyed on bad_alloc!
     void commit_host_owner_noexcept(HostOwnerTicket& ticket) noexcept {
         if (ticket.node.empty()) return;
-        if (!ticket.node.front()) {
+        if (!ticket.node.front().owner) {
             ticket.node.clear();
             return;
         }
@@ -204,7 +211,7 @@ public:
             }
         }
         std::list<QuarantineEntry> pending;
-        std::list<std::shared_ptr<void>> owners_to_drop;
+        std::list<HostOwnerEntry> owners_to_drop;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto it = entries_.begin(); it != entries_.end();) {
@@ -216,7 +223,14 @@ public:
                 it = next;
             }
             if (release_host_owners) {
-                owners_to_drop.splice(owners_to_drop.end(), host_owners_);
+                // Context-bound host owner release: ONLY drop host owners belonging to owner_ctx_id!
+                for (auto it = host_owners_.begin(); it != host_owners_.end();) {
+                    auto next = std::next(it);
+                    if (it->owner_ctx_id == owner_ctx_id) {
+                        owners_to_drop.splice(owners_to_drop.end(), host_owners_, it);
+                    }
+                    it = next;
+                }
             }
         }
         // Drop host owners outside the lock after completion is established.
@@ -301,6 +315,13 @@ public:
         return host_owners_.size();
     }
 
+    size_t host_owner_count_for_context(uint64_t owner_ctx_id) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& h : host_owners_) if (h.owner_ctx_id == owner_ctx_id) ++n;
+        return n;
+    }
+
     bool contains(const void* ptr, bool is_source) const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& e : entries_) {
@@ -335,7 +356,7 @@ public:
 private:
     mutable std::mutex mu_;
     std::list<QuarantineEntry> entries_;
-    std::list<std::shared_ptr<void>> host_owners_;
+    std::list<HostOwnerEntry> host_owners_;
 };
 
 struct ReleaseDeviceAllocsResult {

@@ -1,78 +1,68 @@
 # Issue #618 — Q8P / HC-INT8 DPAS Unbias Cancellation Precision Screen (Stage 1)
 
 **Date:** 2026-12-30  
-**Host:** `AI-5090` (Windows 11 + WSL2 Ubuntu; bit-exact FP32 IEEE-754 simulation, `-O2 -fno-fast-math`)  
-**Scope:** Stage 1 CPU precision screen + ALU cost audit (zero production kernel edits).  
+**Host:** `AI-5090` (Windows 11 + WSL2 Ubuntu; bit-exact IEEE-754 binary16 stored scales + FP32 simulation, `-O2 -fno-fast-math`)  
+**Scope:** Stage 1 CPU precision screen (zero production kernel edits).  
 **Production targets audited:**
-- [`arcane/src/models/qwen4_q8p_prefill_fast.hpp`](../arcane/src/models/qwen4_q8p_prefill_fast.hpp) (`L198-208`, `L353-415`) — deferred post-`K` unbias `fma(dsum, -12582912.0f, acc) * scale` with alternating odd-`K` negation (`if (h) d = -d; dsum += d;`).
-- [`arcane/src/models/qwen4_hc_int8_prefill_fast.hpp`](../arcane/src/models/qwen4_hc_int8_prefill_fast.hpp) (`L140-157`, `L230-265`) — group-local pre-subtract `pre = -kBias * (d0 + d1 + d2 + d3)` folded into `rescale(acc, mul, pre)` before 4 `add_block()` calls.
+- [`arcane/src/models/qwen4_q8p_prefill_fast.hpp`](../arcane/src/models/qwen4_q8p_prefill_fast.hpp) (`L329-334`, `L353-415`) — binary16 (`hf`) weight scales widened to FP32, alternating odd-`K` negation (`if (h) d = -d; dsum += d;`), deferred post-`K` `fma(dsum, -12582912.0f, acc) * scale`, including `K < 1024` gather path (`L325`).
+- [`arcane/src/models/qwen4_hc_int8_prefill_fast.hpp`](../arcane/src/models/qwen4_hc_int8_prefill_fast.hpp):
+  - `HcDownInjectInt8Kernel` (`L170-305`): actual `K = 8192` (`64` groups × `128` elems = `256` 32-elem blocks), binary16 weight scales (`L238-240`), `KS = 3` (`ROUNDS = 11`, team 2 ragged `10` blocks / `20` groups) and `KS = 4` (`ROUNDS = 8`) team partitioning + SLM reduction (`L295-305`).
+  - `HcUpPreMeanInt8Kernel` (`L405-480`): actual `K = 256` (`kLoGroups = 4` groups × `2` weight blocks = `64` elems), binary16 weight scales (`L448-449`), `pre = (d0 + d1) * -kBias`, `lo.mul[0] = s[3]`, `lo.mul[g] = s[g-1]/s[g]`.
 
-**Reproducible test harness:** [`arcane/tests/test_q8p_unbias_618_cpu.cpp`](../arcane/tests/test_q8p_unbias_618_cpu.cpp) (`16/16 PASS` under GCC ASan+UBSan and Clang ASan+UBSan, `detect_leaks=1`).
+**Reproducible test harness:** [`arcane/tests/test_q8p_unbias_618_cpu.cpp`](../arcane/tests/test_q8p_unbias_618_cpu.cpp) (`28/28 PASS` under GCC ASan+UBSan and Clang ASan+UBSan, `detect_leaks=1`).
 
 ---
 
 ## 1. Mechanism Audited
 
-Both prefill fast kernels exploit the exact IEEE-754 FP32 integer-in-mantissa representation:
-- DPAS accumulates signed `int8 × int8` dot products starting from `kFloatOneAndHalf23 = 0x4b400000` (`12582912.0f = 1.5 × 2²³`).
-- Because every 32-element int8 dot product satisfies `|int_dot| <= 32 × 127 × 128 = 520,192 < 2²²`, bit-casting the DPAS `int32` output yields the **exact** FP32 value `f = 12582912.0f + float(int_dot)`, and `f - 12582912.0f` recovers `float(int_dot)` with **0 ULP error**.
-- **Where cancellation occurs today:**
-  1. **`qwen4_q8p_prefill_fast.hpp` (deferred post-`K` unbias):** Accumulates `acc = fma(f, d, acc)` across all `K / 32` blocks and only subtracts `dsum * 12582912.0f` once at the end of `K`. Whenever even/odd block scales do not cancel cleanly (`|dsum|` large) or the true dot product is small relative to `12582912.0f × sum(|d|)`, `acc` carries an `O(1.26e7 × sum(d))` bias term throughout the `K` loop, discarding up to `16–24` bits of FP32 mantissa precision before final subtraction.
-  2. **`qwen4_hc_int8_prefill_fast.hpp` (group-local pre-subtract):** Subtracts `pre = -12582912.0f × (d0 + d1 + d2 + d3)` into `acc` *before* adding the 4 biased `fma(f_j, d_j, acc)` terms. Inside every 128-element scale group, `acc` swings to `-4 × 12582912.0f × d` before cancelling back to the true group dot, losing `10–20` bits of mantissa precision on small or cancelling groups.
+Both prefill fast kernels encode signed `int8 × int8` DPAS dot products in FP32 by starting DPAS from `kFloatOneAndHalf23 = 0x4b400000` (`12582912.0f = 1.5 × 2²³`). Because every 32-element `int8` dot satisfies `|int_dot| <= 520,192 < 2²²`, `f - 12582912.0f` recovers exact `float(int_dot)` with `0` ULP error.
+
+- **Current Q8P (`qwen4_q8p_prefill_fast.hpp`):** Accumulates `acc = fma(f, d, acc)` across all `K / 32` blocks and subtracts `dsum * 12582912.0f` once post-`K`. Whenever `|dsum|` is non-trivial or non-zero block dots cancel across `K`, `acc` carries an `O(1.26e7 × sum(d))` bias term that truncates low mantissa bits before final unbiasing.
+- **Current HC-INT8 (`qwen4_hc_int8_prefill_fast.hpp`):** Folds `pre = -kBias * sum(d_group)` into `rescale(acc, mul, pre)` *before* adding the group's 4 (HC-down) or 2 (HC-up) biased `add_block()` terms, swinging `acc` to `-4 * kBias * d` / `-2 * kBias * d` on every scale group.
+- **Candidate (Immediate Per-Block Unbias):** Unbias each DPAS output tile immediately (`dot_f = f - 12582912.0f; acc = fma(dot_f, d, acc)`) so the `1.5 × 2²³` bias never multiplies `d` or enters `acc`.
 
 ---
 
-## 2. Measured Bit-Exact FP32 Error vs FP64 Reference (`K = 4096`, `512` rows)
+## 2. Measured Bit-Exact Binary16-Scale FP32 Error vs FP64 Reference (`256` Rows / Workload)
 
-Exact results from [`test_q8p_unbias_618_cpu.cpp`](../arcane/tests/test_q8p_unbias_618_cpu.cpp) (`GCC` and `Clang` identical to last digit):
+All weight scales are quantized to exact IEEE-754 binary16 (`fp32 -> uint16_t -> fp32`) and all block dots are computed from legal `int8_t[32]` vectors (`GCC` and `Clang` identical):
 
-### 2.1 `qwen4_q8p_prefill_fast.hpp` (`128` blocks × `32` elements = `K = 4096`)
+### 2.1 `qwen4_q8p_prefill_fast.hpp` (Binary16 `d`, Legal `int8_t[32]` Blocks, Ragged `K`)
 
-| Workload | Variant | Relative L2 Error | Max Abs Error | p99 ULP | Max ULP | Rel L2 Improvement vs Current |
+| Workload | Variant | Relative L2 Error *(or L2 Err if ref=0)* | Max Abs Error | p99 ULP | Max ULP | Rel L2 / Max Abs Improvement |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **W1: Normal balanced rows** | Current (deferred post-`K`) | `6.718e-05` | `5.349e-02` | `34,741` | `8,049,015` | `1.0×` |
-| | Chunk-4 periodic unbias | `1.573e-05` | `8.363e-03` | `22,503` | `412,994` | `4.3×` |
-| | **Per-block (`f - kBias`)** | **`1.920e-07`** | **`1.317e-04`** | **`91`** | **`9,440`** | **`350×`** |
-| | Per-block + Neumaier | `4.453e-08` | `4.012e-05` | `21` | `3,792` | `1,509×` |
-| **W2: Alternating scales (huge `|dsum|`)** | Current (deferred post-`K`) | `3.517e-03` | `8.756e-01` | `2,892,224` | `47,953,309` | `1.0×` |
-| | Chunk-4 periodic unbias | `5.149e-05` | `2.177e-02` | `60,901` | `661,023` | `68.3×` |
-| | **Per-block (`f - kBias`)** | **`2.122e-07`** | **`1.539e-04`** | **`107`** | **`363`** | **`16,574×`** |
-| | Per-block + Neumaier | `4.307e-08` | `3.186e-05` | `21` | `598` | `81,658×` |
-| **W3: Near-zero net dot (cancellation)** | Current (deferred post-`K`) | `1.039e+00` | `1.325e+00` | `73,115,109` | `92,563,305` | `1.0×` |
-| | Chunk-4 periodic unbias | `4.785e-02` | `6.380e-02` | `116,058,070` | `133,667,484` | `21.7×` |
-| | **Per-block (`f - kBias`)** | **`2.091e-07`** | **`9.075e-07`** | **`107`** | **`435`** | **`4,968,914×`** |
-| | Per-block + Neumaier | `4.351e-08` | `1.596e-07` | `20` | `85` | `23,879,568×` |
+| **W1: Normal balanced (`K = 4096`)** | Current (deferred post-`K`) | `3.455e-05` | `2.685e-02` | `70,148` | `377,126` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`2.035e-07`** | **`1.665e-04`** | **`86`** | **`289`** | **`170×`** (`rel_l2`) |
+| **W2: Alternating binary16 scales (`K = 4096`)** | Current (deferred post-`K`) | `4.424e-04` | `3.579e-01` | `457,121` | `3,178,552` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`2.378e-07`** | **`2.962e-04`** | **`66`** | **`4,754`** | **`1,860×`** (`rel_l2`) |
+| **W3a: Per-block exact-zero control (`int_dot=0` all blocks)** | Current / Per-block | `0.000e+00` / `0.000e+00` | `0.0` / `0.0` | `0` / `0` | `0` / `0` | Exact control (binary16 `sum(d)` exact in FP32) |
+| **W3b: Paired opposite-sign exact-zero cancel (`ref = 0.0`)** | Current (deferred post-`K`) | `4.850e-01` *(L2)* | `8.000e-02` | — | — | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`7.699e-05`** *(L2)* | **`1.663e-05`** | — | — | **`6,299×`** (`L2`) / **`4,811×`** (`max_abs`) |
+| **W4: Ragged `K = 320` (`10` blks, `<1024` gather path)** | Current / **Per-block** | `5.261e-05` / **`7.282e-08`** | `8.748e-03` / **`2.159e-05`** | `189,639` / **`85`** | `2,628,936` / **`450`** | **`722×`** (`rel_l2`) |
+| **W4: Ragged `K = 640` (`20` blks, `<1024` gather path)** | Current / **Per-block** | `8.681e-05` / **`9.313e-08`** | `2.147e-02` / **`3.855e-05`** | `55,669` / **`22`** | `635,881` / **`44`** | **`932×`** (`rel_l2`) |
+| **W4: Ragged `K = 1536` (`48` blks)** | Current / **Per-block** | `1.788e-04` / **`1.128e-07`** | `8.970e-02` / **`6.181e-05`** | `121,470` / **`64`** | `880,164` / **`663`** | **`1,585×`** (`rel_l2`) |
 
-### 2.2 `qwen4_hc_int8_prefill_fast.hpp` (`32` groups × `128` elements = `K = 4096`)
+### 2.2 Actual `qwen4_hc_int8_prefill_fast.hpp` Geometries (Binary16 `d`)
 
-| Workload | Variant | Relative L2 Error | Max Abs Error | p99 ULP | Max ULP | Rel L2 Improvement vs Current |
+| Workload | Variant | Relative L2 Error | Max Abs Error | p99 ULP | Max ULP | Rel L2 Improvement |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **W4a: Normal HC-INT8 rows** | Current (`pre = -kBias*sum(d)`) | `5.752e-05` | `7.333e-02` | `22,692` | `44,342` | `1.0×` |
-| | **Per-block (`f - kBias`)** | **`2.364e-07`** | **`3.589e-04`** | **`58`** | **`214`** | **`243×`** |
-| | Per-block + Neumaier | `5.535e-08` | `8.628e-05` | `18` | `38` | `1,039×` |
-| **W4b: HC-INT8 group-local cancellation** | Current (`pre = -kBias*sum(d)`) | `1.583e-02` | `4.516e-02` | `13,641,051` | `143,858,686` | `1.0×` |
-| | **Per-block (`f - kBias`)** | **`2.141e-07`** | **`1.312e-06`** | **`107`** | **`224`** | **`73,937×`** |
-| | Per-block + Neumaier | `5.606e-08` | `1.861e-07` | `39` | `54` | `282,376×` |
+| **W5a: HC-down `K = 8192`, `KS = 3` (ragged team 2, normal)** | Current (`pre = -kBias*sum(d)`) | `2.459e-05` | `1.371e-02` | `13,572` | `84,280` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`2.197e-07`** | **`1.566e-04`** | **`142`** | **`568`** | **`112×`** |
+| **W5b: HC-down `K = 8192`, `KS = 4` (normal)** | Current (`pre = -kBias*sum(d)`) | `2.453e-05` | `1.336e-02` | `10,430` | `83,896` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`1.800e-07`** | **`1.408e-04`** | **`134`** | **`1,080`** | **`136×`** |
+| **W5c: HC-down `K = 8192`, `KS = 3` (scale-ratio extremes)** | Current (`pre = -kBias*sum(d)`) | `1.490e-03` | `2.799e-01` | `1,997,989` | `6,982,999` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`3.356e-07`** | **`8.326e-05`** | **`165`** | **`727`** | **`4,440×`** |
+| **W6a: HC-up `K = 256` (`4` groups × `2` blocks, normal)** | Current (`pre = -kBias*(d0+d1)`) | `1.429e-05` | `7.718e-03` | `8,543` | `21,220` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`7.298e-08`** | **`4.595e-05`** | **`30`** | **`37`** | **`196×`** |
+| **W6b: HC-up `K = 256` (scale-ratio extremes)** | Current (`pre = -kBias*(d0+d1)`) | `1.666e-03` | `1.104e-01` | `2,833,387` | `7,700,805` | `1.0×` |
+| | **Per-block (`f - kBias`)** | **`6.523e-08`** | **`8.423e-06`** | **`30`** | **`71`** | **`25,540×`** |
 
 ---
 
-## 3. Exact ALU & Register Cost Audit (Xe2 ESIMD)
+## 3. Honest Stage 1 Caveat & Recommendation
 
-Per 32-element `K`-block, for `MT` row-blocks of `8 × 16` (`128` outputs each):
+> [!IMPORTANT]
+> **GRF register usage, spill counts, and wall-clock prefill throughput impact are strictly theoretical until measured on live B70 hardware via standalone AOT `.ze_info` inspection and inclusive prefill ABBA benchmarking.** Do NOT assume zero-spill or zero-latency impact from source-level instruction counting alone: adding `f - kBias` (`+1` FP32 vector add/sub per DPAS tile) while removing `dsum`/`pre` changes IGC live ranges and scheduling and must pass standalone AOT `.ze_info` (`0` spill) + inclusive prefill ABBA on `steve-b70s` before any production kernel edit is promoted.
 
-| Mechanism | Extra Inner-Loop Vector Ops / Block | Removed Ops / Live Registers | Precision Floor (`rel_l2`) |
-| :--- | :--- | :--- | :--- |
-| **Current Q8P (deferred post-`K`)** | `0` | Needs `dsum` GRF (`simd<float,16>`), `dsum += d` per block, `if (h) d = -d`, and `MT×8` post-`K` `fma`s | `6.7e-5` normal, `3.5e-3` alt-scale, `>100%` cancel |
-| **Chunk-4 periodic unbias** | Adds `sub_acc`/`sub_dsum` GRF pressure (`+MT×128` floats!) + `MT×8` `fma`+`add` every 4 blocks | Still suffers `4.8%` relative error on W3 cancellation | `1.6e-5` normal, `4.8e-2` cancel |
-| **Per-block immediate unbias (`f - kBias`)** | **`+MT×8` FP32 `add/sub` (`simd<float,16>`) per DPAS tile** (`1` FP32 add per `8×8×32 = 2048` int8 MACs + `1` FP32 `fma`) | **Drops `dsum` live GRF, drops `dsum += d`, drops post-`K` unbias `fma`s (Q8P), and drops `pre = -kBias*(d0+d1+d2+d3)` (HC-INT8)!** | **`~2.0e-7` across ALL workloads (normal + adversarial!)** |
-| **Per-block + Neumaier** | `+5×` FP32 vector ops + `+MT×128` live `c` GRF registers (spills on B70!) | Not viable for ESIMD GRF budget; only `~4×` better than per-block | `~4.5e-8` |
-
----
-
-## 4. Stage 1 Recommendation
-
-- **Verdict: STAGE 1 GO for Immediate Per-Block Unbias (`f = f - 12582912.0f` before `fma(f, d, acc)`), NO-GO for Chunk-4 and NO-GO for Neumaier in ESIMD.**
-- **Why:**
-  1. Immediate per-block unbias eliminates the `1.5 × 2²³` bias swing *before* scaling by `d`, cutting relative L2 error by **`243×–350×`** on normal rows and **`16,574×–4.97×10⁶×`** on alternating-scale / cancellation rows (restoring native `~2e-7` FP32 accuracy everywhere).
-  2. It requires **zero extra GRF registers** (actually *frees* `dsum` in `qwen4_q8p_prefill_fast.hpp` and eliminates `pre` in `qwen4_hc_int8_prefill_fast.hpp`!), whereas Chunk-4 needs a second accumulator tile and still fails W3 (`4.8%` error), and Neumaier doubles accumulator GRFs.
-  3. **Next (Stage 2 on live B70 hardware):** A/B benchmark the `+1` FP32 vector `add` (`f + (-kBias)`) per DPAS tile in `qwen4_q8p_prefill_fast.hpp` and `qwen4_hc_int8_prefill_fast.hpp` on `steve-b70s` (measuring both throughput delta and real Qwen4 prefill logit parity vs FP64/FP32 reference), gated behind standard `0` spill / `0` regression checks.
+- **Verdict: STAGE 1 PRECISION GO for immediate per-block unbias (`f - 12582912.0f`) to advance to Stage 2 live B70 AOT `.ze_info` + inclusive prefill ABBA qualification.**
+- Across real binary16 stored scales, legal `int8_t[32]` blocks, ragged `K`-tails, actual HC-down (`K = 8192`, `KS = 3/4`), and actual HC-up (`K = 256`, 2-block groups), immediate per-block unbias cuts FP32 relative L2 error vs FP64 by **`112×–196×`** on normal rows and **`1,860×–25,540×`** on alternating-scale, paired-cancellation, and scale-ratio-extreme rows (restoring `~6.5e-8..3.4e-7` native FP32 precision).

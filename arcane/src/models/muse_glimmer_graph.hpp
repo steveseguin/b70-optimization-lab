@@ -1627,7 +1627,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                 return why = "host out of memory reserving device tracking", false;
             }
             auto ids_src = std::make_shared<std::vector<uint32_t>>(std::move(base.ids));
-            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown);
+            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown,
+                                                &muse::DmaQuarantine::global(), d.quarantine_ctx_id);
             d.q.memcpy(ids, ids_src->data(), id_bytes);
             ids_guard.mark_submitted();
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);

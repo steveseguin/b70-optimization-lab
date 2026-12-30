@@ -1528,8 +1528,8 @@ jobs:
             -Iarcane/include -Iarcane/include/kernels/quant \
             arcane/tests/test_fitq2_conformance_687_cpu.cpp -o "$RUNNER_TEMP/test_fitq2_conformance_687_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_fitq2_conformance_687_cpu"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Iarcane/include -Iarcane/include/runtime \
+          g++ -std=c++20 -O2 -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/kernels/sampling \
             arcane/tests/test_draw_informed_spec_ranker_586_cpu.cpp -o "$RUNNER_TEMP/test_draw_informed_spec_ranker_586_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_draw_informed_spec_ranker_586_cpu"
           g++ -std=c++20 -O2 -fno-fast-math -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \

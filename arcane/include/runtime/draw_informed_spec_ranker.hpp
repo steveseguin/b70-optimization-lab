@@ -2,27 +2,29 @@
 // runtime/draw_informed_spec_ranker.hpp — Draw-Informed Speculative Candidate Ranking
 // (Stage 1 CPU Oracle & Screen, issue #586; Zero Entropy Speculation / DICE style).
 //
-// Pure C++20 stdlib header (zero SYCL, zero GPU TU coupling, zero VRAM state).
+// Directly reuses Arcane's EXACT production sampler law from
+// `arcane/include/kernels/sampling/xe2_sampler.hpp` (Philox4x32-10 keyed strictly on
+// `(seed, uint64_t abs_pos, uint32_t vocab_id)`, 23-bit strictly-open uniform
+// `(2*(r>>9)+1) * 2^-24`, deterministic IEEE FP32 `det_logf`/`det_expf`, `gumbel_score`,
+// `scored_better`, `sample_cpu_reference`, and `spec_accept_gumbel_tree`).
 //
 // Key invariants:
-//   1. Default-OFF runtime toggle (B70_DRAW_INFORMED_SPEC_RANK=0 default). Core math
+//   1. Default-OFF runtime toggle (`B70_DRAW_INFORMED_SPEC_RANK=0` default). Core math
 //      functions NEVER read environment variables directly.
-//   2. Stateless counter-based PRNG strictly keyed on the FULL 5-tuple:
-//        (request_seed, slot_id, abs_position, step_or_branch_id, token_id)
-//      NEVER a bare (slot, token_id) shorthand! Changing any single coordinate completely
-//      decorrelates the uniform draw u in (0, 1) and Gumbel variate g = -ln(-ln(u)).
-//   3. Zero extra VRAM: Gumbel draws are regenerated statelessly on demand from the 5-tuple.
-//   4. Exact target marginal preservation:
-//      - Under Gumbel-Max shared-draw coupling, ranking draft candidates by
-//          s_draft(v) = log q(v) + g(key(v))
-//        and verifying against target winner
-//          x* = argmax_v (log p(v) + g(key(v)))
-//        produces EXACT target marginal distribution P(emit = v) == p(v) for ANY draft q,
-//        candidate budget K >= 1, temperature T > 0, top_k, and top_p!
-//      - Also includes exact speculative rejection + residual verification keyed on the same
-//        5-tuple PRNG so both verification contracts can be cross-checked directly.
-//   5. Fail-closed validation: rejects non-positive temperature, NaN/Inf logits, invalid
-//      top_p, empty vocab, or K == 0.
+//   2. Bit-exact parity with `xe2_sampler.hpp` (`L67-101`, `L181-183`, `L518-554`):
+//      - Canonical key is strictly `(seed, uint64_t abs_pos, uint32_t vocab_id)`.
+//      - Never depends on slot ID, tree traversal order, or branch recycling, so seeded
+//        speculative output is 100% bit-for-bit identical to `spec=0` target-only decoding!
+//      - 23-bit open uniform `uniform_from_bits(r)` is strictly in `[2^-24, 1 - 2^-24]`
+//        for every uint32_t `r` (including `0xFFFFFFFFu` and `0u`), guaranteeing finite
+//        Gumbel variates (0 +Inf/NaN).
+//   3. Zero extra VRAM: Gumbel draws are regenerated statelessly on demand from
+//      `(seed, abs_pos, vocab_id)`.
+//   4. Fixed real verifier node budget (`B = 16, 32, 64` total nodes, where node 0 is root
+//      and nodes `1..B-1` are allocated draft tokens with explicit `parent[i] < i`, `token[i]`,
+//      and `depth[i]`): every tree is verified by `b70::sampler::spec_accept_gumbel_tree`.
+
+#include "kernels/sampling/xe2_sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,7 +32,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <numeric>
+#include <queue>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -39,7 +41,6 @@
 namespace b70::spec {
 
 // ---- Default-OFF feature gate (B70_DRAW_INFORMED_SPEC_RANK) ----
-// Empty, unset, or unrecognized -> default_on (strictly false in Stage 1).
 inline bool parse_draw_informed_spec_rank(const char* value, bool default_on = false) noexcept {
     if (!value) return default_on;
     std::string_view s(value);
@@ -57,453 +58,409 @@ inline bool parse_draw_informed_spec_rank_env() noexcept {
     return parse_draw_informed_spec_rank(std::getenv("B70_DRAW_INFORMED_SPEC_RANK"), /*default_on=*/false);
 }
 
-// ---- Strict 5-tuple stateless counter-based PRNG ----
-struct DrawKey {
-    uint64_t request_seed = 0;
-    uint32_t slot_id = 0;
-    uint32_t abs_position = 0;
-    uint32_t step_or_branch_id = 0;
+// Re-export exact production Philox4x32-10 draw primitives from xe2_sampler.hpp.
+using b70::sampler::SamplingParams;
+using b70::sampler::SpecTreeResult;
+using b70::sampler::det_expf;
+using b70::sampler::det_logf;
+using b70::sampler::gumbel_from_uniform;
+using b70::sampler::gumbel_score;
+using b70::sampler::philox_gumbel;
+using b70::sampler::philox_uniform_open01;
+using b70::sampler::sample_cpu_reference;
+using b70::sampler::scored_better;
+using b70::sampler::spec_accept_gumbel_tree;
+using b70::sampler::uniform_from_bits;
+
+struct RankedCandidate {
     uint32_t token_id = 0;
+    float score = -std::numeric_limits<float>::infinity();
+    float logit = -std::numeric_limits<float>::infinity();
+};
 
-    constexpr DrawKey with_token(uint32_t tok) const noexcept {
-        return DrawKey{request_seed, slot_id, abs_position, step_or_branch_id, tok};
+inline void validate_ranker_inputs(const float* logits, uint32_t V, const SamplingParams& p, size_t K) {
+    if (!logits || V == 0u) throw std::invalid_argument("draw_informed_spec_ranker: empty logits");
+    if (K == 0u) throw std::invalid_argument("draw_informed_spec_ranker: K must be >= 1");
+    if (const auto reason = b70::sampler::validate_sampling_params(p); !reason.empty()) {
+        throw std::invalid_argument(reason);
     }
+    if (p.is_greedy()) {
+        throw std::invalid_argument("draw_informed_spec_ranker: requires sampled temperature > 0");
+    }
+}
 
-    constexpr DrawKey with_step(uint32_t step_branch) const noexcept {
-        return DrawKey{request_seed, slot_id, abs_position, step_branch, token_id};
+// Resolve exact kept mask matching xe2_sampler.hpp (min_p, top_k, top_p with exact 2^40 integer mass).
+inline std::vector<uint8_t> compute_kept_mask(const float* logits, uint32_t V, const SamplingParams& p,
+                                              float& out_gmax) {
+    if (!logits || V == 0u) throw std::invalid_argument("compute_kept_mask: empty logits");
+    const auto shards = b70::sampler::split_shards(logits, V, 1);
+    const auto gm = b70::sampler::shard_row_max(shards[0]);
+    if (gm.argmax == b70::sampler::kNoToken) {
+        throw std::invalid_argument("compute_kept_mask: no finite live logits");
     }
+    out_gmax = gm.max;
+    const float inv_temp = 1.0f / p.temperature;
+    const float min_p = p.has_min_p() ? p.min_p : 0.0f;
+
+    uint64_t cut = b70::sampler::kNoCut;
+    if (p.has_top_k() || p.has_top_p()) {
+        const uint64_t total = b70::sampler::shard_mass_le(shards[0], gm.max, inv_temp, 0.0f, b70::sampler::kNoCut).mass;
+        auto reduce = [&](uint64_t c) {
+            return b70::sampler::shard_mass_le(shards[0], gm.max, inv_temp, min_p, c);
+        };
+        cut = b70::sampler::host_bisect_cut(reduce, p, total, nullptr);
+    }
+    std::vector<uint8_t> kept(V, 0u);
+    for (uint32_t id = 0; id < V; ++id) {
+        if (b70::sampler::kept_token(logits[id], id, gm.max, inv_temp, min_p, cut)) {
+            kept[id] = 1u;
+        }
+    }
+    return kept;
+}
+
+// Baseline: rank top-K draft candidates by raw draft logit (tie-break lower token_id).
+inline std::vector<RankedCandidate> rank_raw_topk_logits(const float* draft_logits,
+                                                         uint32_t V,
+                                                         const SamplingParams& p,
+                                                         size_t K) {
+    validate_ranker_inputs(draft_logits, V, p, K);
+    float gmax = 0.0f;
+    const auto kept = compute_kept_mask(draft_logits, V, p, gmax);
+    std::vector<RankedCandidate> cands;
+    cands.reserve(V);
+    for (uint32_t id = 0; id < V; ++id) {
+        if (!kept[id]) continue;
+        cands.push_back(RankedCandidate{id, (draft_logits[id] - gmax) / p.temperature, draft_logits[id]});
+    }
+    const size_t k_eff = std::min(K, cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k_eff), cands.end(),
+                      [](const RankedCandidate& a, const RankedCandidate& b) {
+                          return scored_better(a.score, a.token_id, b.score, b.token_id);
+                      });
+    cands.resize(k_eff);
+    return cands;
+}
+
+// Draw-informed top-K draft candidate ranking using EXACT production xe2_sampler.hpp
+// Philox4x32-10 Gumbel-Max score:
+//   score(id) = (draft_logits[id] - gmax) * (1.0f / temperature) + philox_gumbel(seed, abs_pos, id)
+// Tie-broken identically by `scored_better` (higher score, then lower global token_id).
+// When called on target logits with K >= 1, cands[0].token_id is BIT-EXACT IDENTICAL to
+// `b70::sampler::sample_cpu_reference(logits, V, p, abs_pos)`!
+inline std::vector<RankedCandidate> rank_draw_informed_topk(const float* draft_logits,
+                                                            uint32_t V,
+                                                            const SamplingParams& p,
+                                                            uint64_t abs_pos,
+                                                            size_t K) {
+    validate_ranker_inputs(draft_logits, V, p, K);
+    float gmax = 0.0f;
+    const auto kept = compute_kept_mask(draft_logits, V, p, gmax);
+    const float inv_temp = 1.0f / p.temperature;
+
+    std::vector<RankedCandidate> cands;
+    cands.reserve(V);
+    for (uint32_t id = 0; id < V; ++id) {
+        if (!kept[id]) continue;
+        const float sc = gumbel_score(draft_logits[id], id, gmax, inv_temp, p.seed, abs_pos);
+        cands.push_back(RankedCandidate{id, sc, draft_logits[id]});
+    }
+    const size_t k_eff = std::min(K, cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k_eff), cands.end(),
+                      [](const RankedCandidate& a, const RankedCandidate& b) {
+                          return scored_better(a.score, a.token_id, b.score, b.token_id);
+                      });
+    cands.resize(k_eff);
+    return cands;
+}
+
+// Compute exact target probability vector (after temperature, min_p, top_k, top_p) using xe2_sampler.hpp's
+// deterministic det_expf and kept_token law (for chi-squared / marginal parity checks).
+inline std::vector<double> exact_sampler_probs(const float* logits, uint32_t V, const SamplingParams& p) {
+    float gmax = 0.0f;
+    const auto kept = compute_kept_mask(logits, V, p, gmax);
+    const float inv_temp = 1.0f / p.temperature;
+    std::vector<double> probs(V, 0.0);
+    double sum = 0.0;
+    for (uint32_t id = 0; id < V; ++id) {
+        if (!kept[id]) continue;
+        const double w = static_cast<double>(det_expf((logits[id] - gmax) * inv_temp));
+        probs[id] = w;
+        sum += w;
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+        throw std::runtime_error("exact_sampler_probs: degenerate sum");
+    }
+    const double inv = 1.0 / sum;
+    for (double& v : probs) v *= inv;
+    return probs;
+}
+
+// ---- Fixed Real Verifier Node Budget Tree (node 0 = root; total nodes <= node_budget) ----
+// Matches `b70::sampler::spec_accept_gumbel_tree(parent, token, n_nodes, winners)` directly!
+// Every verify call evaluates strictly `n_nodes <= node_budget` verifier rows (e.g. 16, 32, 64),
+// NEVER an unbudgeted K^gamma exponential tree!
+struct FixedBudgetSpecTree {
+    std::vector<int32_t> parent;   // parent[0] = -1; parent[i] < i for i > 0
+    std::vector<uint32_t> token;   // token[0] = root sentinel; token[i] = draft candidate for node i
+    std::vector<uint32_t> depth;   // depth[0] = 0; depth[i] = depth[parent[i]] + 1
+    uint32_t max_depth = 0;
+    uint32_t n_nodes() const noexcept { return static_cast<uint32_t>(parent.size()); }
 };
 
 namespace detail {
 
-inline constexpr uint64_t splitmix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
-
-inline constexpr uint64_t rotl64(uint64_t x, int r) noexcept {
-    return (x << r) | (x >> (64 - r));
+// Compute normalized log-probabilities of draft logits under temperature (full draft support, no clipping).
+inline std::vector<float> draft_log_probs(const float* logits, uint32_t V, float temp) {
+    float mx = -std::numeric_limits<float>::infinity();
+    for (uint32_t id = 0; id < V; ++id) {
+        if (b70::sampler::live_logit(logits[id]) && logits[id] > mx) mx = logits[id];
+    }
+    const float inv_t = 1.0f / temp;
+    double z = 0.0;
+    for (uint32_t id = 0; id < V; ++id) {
+        if (b70::sampler::live_logit(logits[id])) {
+            z += static_cast<double>(det_expf((logits[id] - mx) * inv_t));
+        }
+    }
+    const float log_z = static_cast<float>(std::log(std::max(z, 1e-300)));
+    std::vector<float> lp(V, -std::numeric_limits<float>::infinity());
+    for (uint32_t id = 0; id < V; ++id) {
+        if (b70::sampler::live_logit(logits[id])) {
+            lp[id] = (logits[id] - mx) * inv_t - log_z;
+        }
+    }
+    return lp;
 }
 
 } // namespace detail
 
-// Multi-lane domain-separated stateless 64-bit counter PRNG keyed strictly on ALL 5 coordinates:
-// (request_seed, slot_id, abs_position, step_or_branch_id, token_id) + optional sub-stream domain.
-inline constexpr uint64_t draw_u64(const DrawKey& k, uint64_t domain = 0x586A5F4449434531ULL) noexcept {
-    const uint64_t lane0 = k.request_seed ^ domain;
-    const uint64_t lane1 = (static_cast<uint64_t>(k.slot_id) << 32) | static_cast<uint64_t>(k.abs_position);
-    const uint64_t lane2 = (static_cast<uint64_t>(k.step_or_branch_id) << 32) | static_cast<uint64_t>(k.token_id);
-
-    uint64_t s0 = detail::splitmix64(lane0 ^ 0x243f6a8885a308d3ULL);
-    uint64_t s1 = detail::splitmix64(lane1 ^ 0x13198a2e03707344ULL);
-    uint64_t s2 = detail::splitmix64(lane2 ^ 0xa4093822299f31d0ULL);
-
-    // 3 rounds of ARX + multiply-xorshift diffusion across all 3 state words.
-    for (int r = 0; r < 3; ++r) {
-        s0 += s1;
-        s1 = detail::rotl64(s1, 13) ^ s0;
-        s2 += s0;
-        s0 = detail::rotl64(s0, 32);
-        s1 += s2;
-        s2 = detail::rotl64(s2, 17) ^ s1;
-        s0 ^= detail::splitmix64(s2 + static_cast<uint64_t>(r) * 0x9e3779b97f4a7c15ULL);
+// Build a fixed-node-budget (n_nodes <= node_budget) speculative tree via best-first expansion:
+//   - If `draw_informed == false` (Raw-Prob Fixed-Budget Tree):
+//       Node priority = cumulative draft log-probability along the path from root (`sum log q(v)`).
+//   - If `draw_informed == true` (Draw-Informed Gumbel-Advantage Fixed-Budget Tree):
+//       At each node depth d (canonical `abs_pos = base_pos + d`), ranks children by EXACT
+//       `xe2_sampler.hpp` `gumbel_score(draft_logits, v, gmax, inv_temp, seed, base_pos + d)`.
+//       Child margin penalty is `s_cand - s_best <= 0` (0 for the Gumbel top-1 winner at that depth,
+//       small negative for close runner-ups, large negative when top-1 won decisively!).
+//       Node priority = cumulative Gumbel-margin score along the path (ties -> shallower, then lower id).
+//       Result: spends the fixed B-node verifier budget deep along high-confidence Gumbel winners
+//       and branches ONLY where the shared Gumbel draw has a close runner-up!
+inline FixedBudgetSpecTree build_fixed_budget_tree(
+    const std::vector<std::vector<float>>& draft_logits_by_depth,
+    const SamplingParams& draft_params,
+    uint64_t base_abs_pos,
+    uint32_t node_budget,
+    uint32_t max_branch_per_node,
+    bool draw_informed) {
+    if (node_budget < 2u || draft_logits_by_depth.empty() || max_branch_per_node == 0u) {
+        throw std::invalid_argument("build_fixed_budget_tree: invalid budget/depth/branching");
     }
-    return detail::splitmix64(s0 ^ s1 ^ s2);
-}
+    const uint32_t max_d = static_cast<uint32_t>(draft_logits_by_depth.size());
+    const uint32_t V = static_cast<uint32_t>(draft_logits_by_depth[0].size());
+    const float inv_temp = 1.0f / draft_params.temperature;
 
-// Strictly open-interval uniform u in (0, 1) with 53-bit precision:
-//   u = ((bits >> 11) + 0.5) * 2^-53  in [2^-54, 1 - 2^-54]
-// Guarantees -log(u) > 0 and -log(-log(u)) is always finite (never +/-Inf or NaN).
-inline double draw_uniform_open01(const DrawKey& k, uint64_t domain = 0x586A5F4449434531ULL) noexcept {
-    const uint64_t bits = draw_u64(k, domain) >> 11; // 53 bits in [0, 2^53 - 1]
-    constexpr double kInv2Pow53 = 1.0 / 9007199254740992.0; // 2^-53
-    return (static_cast<double>(bits) + 0.5) * kInv2Pow53;
-}
-
-// Standard Gumbel(0, 1) variate: g = -ln(-ln(u)), exact for Gumbel-Max Categorical sampling.
-inline double draw_gumbel(const DrawKey& k, uint64_t domain = 0x586A5F4449434531ULL) noexcept {
-    const double u = draw_uniform_open01(k, domain);
-    return -std::log(-std::log(u));
-}
-
-// ---- Temperature + top_k + top_p distribution normalization (fail-closed) ----
-struct SamplingParams {
-    double temperature = 1.0;
-    size_t top_k = 0;       // 0 = disabled (full vocab)
-    double top_p = 1.0;     // in (0, 1]; 1.0 = disabled
-};
-
-inline void validate_sampling_params(const SamplingParams& sp) {
-    if (!std::isfinite(sp.temperature) || sp.temperature <= 0.0) {
-        throw std::invalid_argument("draw_informed_spec_ranker: temperature must be finite and > 0");
-    }
-    if (!std::isfinite(sp.top_p) || sp.top_p <= 0.0 || sp.top_p > 1.0) {
-        throw std::invalid_argument("draw_informed_spec_ranker: top_p must be finite and in (0, 1]");
-    }
-}
-
-// Converts raw logits -> normalized double probabilities with temperature, top_k, and top_p.
-// Fails closed on empty logits or any NaN/Inf logit.
-inline std::vector<double> normalize_logits(const std::vector<double>& logits, const SamplingParams& sp) {
-    if (logits.empty()) {
-        throw std::invalid_argument("draw_informed_spec_ranker: empty logits");
-    }
-    validate_sampling_params(sp);
-
-    const size_t V = logits.size();
-    double max_scaled = -std::numeric_limits<double>::infinity();
-    std::vector<double> scaled(V);
-    for (size_t i = 0; i < V; ++i) {
-        if (!std::isfinite(logits[i])) {
-            throw std::invalid_argument("draw_informed_spec_ranker: non-finite logit");
-        }
-        scaled[i] = logits[i] / sp.temperature;
-        if (scaled[i] > max_scaled) max_scaled = scaled[i];
-    }
-
-    std::vector<double> probs(V, 0.0);
-    double sum = 0.0;
-    for (size_t i = 0; i < V; ++i) {
-        probs[i] = std::exp(scaled[i] - max_scaled);
-        sum += probs[i];
-    }
-    if (!std::isfinite(sum) || sum <= 0.0) {
-        throw std::runtime_error("draw_informed_spec_ranker: degenerate softmax sum");
-    }
-    const double inv_sum = 1.0 / sum;
-    for (double& p : probs) p *= inv_sum;
-
-    // Apply top_k and/or top_p nucleus filtering with deterministic tie-breaking (smaller token_id first).
-    if ((sp.top_k > 0 && sp.top_k < V) || sp.top_p < 1.0) {
-        std::vector<uint32_t> order(V);
-        std::iota(order.begin(), order.end(), 0u);
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            if (probs[a] != probs[b]) return probs[a] > probs[b];
-            return a < b;
-        });
-
-        size_t keep = (sp.top_k > 0 && sp.top_k < V) ? sp.top_k : V;
-        if (sp.top_p < 1.0) {
-            double cum = 0.0;
-            size_t p_keep = 0;
-            for (size_t i = 0; i < keep; ++i) {
-                cum += probs[order[i]];
-                p_keep = i + 1;
-                if (cum >= sp.top_p) break;
+    // Precompute per-depth top-`max_branch_per_node` step options (with exact canonical abs_pos = base_abs_pos + d).
+    struct StepOpt {
+        uint32_t token_id;
+        float step_priority; // <= 0; 0 for Gumbel top-1, log q(v) for raw-prob
+    };
+    std::vector<std::vector<StepOpt>> step_opts(max_d);
+    for (uint32_t d = 0; d < max_d; ++d) {
+        const auto& logits = draft_logits_by_depth[d];
+        if (draw_informed) {
+            const auto cands = rank_draw_informed_topk(
+                logits.data(), V, draft_params, base_abs_pos + d, max_branch_per_node);
+            const float best_sc = cands.empty() ? 0.0f : cands[0].score;
+            step_opts[d].reserve(cands.size());
+            for (const auto& c : cands) {
+                // Margin below Gumbel top-1 (<= 0). Slight depth discount (-0.05f) prefers earlier
+                // close runner-ups over very deep speculative branches at identical margin.
+                step_opts[d].push_back(StepOpt{c.token_id, (c.score - best_sc) - 0.05f});
             }
-            keep = std::max<size_t>(1u, p_keep);
+        } else {
+            const auto lp = detail::draft_log_probs(logits.data(), V, draft_params.temperature);
+            const auto cands = rank_raw_topk_logits(logits.data(), V, draft_params, max_branch_per_node);
+            step_opts[d].reserve(cands.size());
+            for (const auto& c : cands) {
+                step_opts[d].push_back(StepOpt{c.token_id, lp[c.token_id]});
+            }
         }
-
-        std::vector<double> filtered(V, 0.0);
-        double fsum = 0.0;
-        for (size_t i = 0; i < keep; ++i) {
-            const uint32_t idx = order[i];
-            filtered[idx] = probs[idx];
-            fsum += probs[idx];
-        }
-        if (!std::isfinite(fsum) || fsum <= 0.0) {
-            throw std::runtime_error("draw_informed_spec_ranker: degenerate filtered sum");
-        }
-        const double inv_fsum = 1.0 / fsum;
-        for (double& p : filtered) p *= inv_fsum;
-        return filtered;
     }
-    return probs;
+    (void)inv_temp;
+
+    FixedBudgetSpecTree tree;
+    tree.parent.reserve(node_budget);
+    tree.token.reserve(node_budget);
+    tree.depth.reserve(node_budget);
+    tree.parent.push_back(-1);
+    tree.token.push_back(0u);
+    tree.depth.push_back(0u);
+
+    struct FrontierItem {
+        float priority;
+        int32_t parent_idx;
+        uint32_t depth;
+        uint32_t token_id;
+        bool operator<(const FrontierItem& o) const noexcept {
+            if (priority != o.priority) return priority < o.priority; // max-heap
+            if (depth != o.depth) return depth > o.depth;             // prefer shallower on tie
+            return token_id > o.token_id;
+        }
+    };
+
+    std::priority_queue<FrontierItem> pq;
+    for (const auto& opt : step_opts[0]) {
+        pq.push(FrontierItem{opt.step_priority, 0, 1u, opt.token_id});
+    }
+
+    while (tree.n_nodes() < node_budget && !pq.empty()) {
+        const FrontierItem cur = pq.top();
+        pq.pop();
+        const int32_t idx = static_cast<int32_t>(tree.n_nodes());
+        tree.parent.push_back(cur.parent_idx);
+        tree.token.push_back(cur.token_id);
+        tree.depth.push_back(cur.depth);
+        if (cur.depth > tree.max_depth) tree.max_depth = cur.depth;
+
+        if (cur.depth < max_d) {
+            for (const auto& opt : step_opts[cur.depth]) {
+                pq.push(FrontierItem{cur.priority + opt.step_priority, idx, cur.depth + 1u, opt.token_id});
+            }
+        }
+    }
+    return tree;
 }
 
-inline void validate_prob_dist(const std::vector<double>& p, const char* label) {
-    if (p.empty()) throw std::invalid_argument(std::string(label) + ": empty distribution");
-    double sum = 0.0;
-    for (double v : p) {
-        if (!std::isfinite(v) || v < 0.0) {
-            throw std::invalid_argument(std::string(label) + ": invalid probability entry");
-        }
-        sum += v;
-    }
-    if (!std::isfinite(sum) || std::abs(sum - 1.0) > 1e-6) {
-        throw std::invalid_argument(std::string(label) + ": probabilities do not sum to 1");
-    }
+// Build a fixed-budget K=1 linear chain (depth = min(max_depth, node_budget - 1)) for baseline comparison.
+inline FixedBudgetSpecTree build_fixed_budget_chain(
+    const std::vector<std::vector<float>>& draft_logits_by_depth,
+    const SamplingParams& draft_params,
+    uint64_t base_abs_pos,
+    uint32_t node_budget,
+    bool draw_informed) {
+    return build_fixed_budget_tree(
+        draft_logits_by_depth, draft_params, base_abs_pos,
+        std::min<uint32_t>(node_budget, static_cast<uint32_t>(draft_logits_by_depth.size()) + 1u),
+        /*max_branch_per_node=*/1u, draw_informed);
 }
 
-// ---- Candidate Ranking: Raw Top-K vs Draw-Informed Gumbel-Max Top-K ----
-struct RankedCandidate {
-    uint32_t token_id = 0;
-    double score = -std::numeric_limits<double>::infinity();
-    double draft_prob = 0.0;
+// Verify ANY FixedBudgetSpecTree against target logits at each depth using the EXACT production
+// `b70::sampler::sample_cpu_reference` + `b70::sampler::spec_accept_gumbel_tree`!
+// Every verify row `i` sits at canonical `abs_pos = base_abs_pos + tree.depth[i]`.
+// Guaranteed bit-exact identical emitted tokens to `spec=0` target-only decoding!
+inline SpecTreeResult verify_fixed_budget_tree(
+    const FixedBudgetSpecTree& tree,
+    const std::vector<std::vector<float>>& target_logits_by_depth,
+    const SamplingParams& target_params,
+    uint64_t base_abs_pos) {
+    const uint32_t n = tree.n_nodes();
+    const uint32_t V = static_cast<uint32_t>(target_logits_by_depth[0].size());
+    // Target winner at depth d depends ONLY on (target_logits[d], target_params, canonical abs_pos = base + d).
+    std::vector<uint32_t> winner_by_depth(target_logits_by_depth.size(), 0u);
+    for (size_t d = 0; d < target_logits_by_depth.size(); ++d) {
+        winner_by_depth[d] = sample_cpu_reference(
+            target_logits_by_depth[d].data(), V, target_params, base_abs_pos + d);
+    }
+    std::vector<uint32_t> winners(n, 0u);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t d = tree.depth[i];
+        winners[i] = (d < winner_by_depth.size()) ? winner_by_depth[d] : 0u;
+    }
+    return spec_accept_gumbel_tree(tree.parent.data(), tree.token.data(), n, winners.data());
+}
+
+struct FixedBudgetSimStats {
+    uint32_t node_budget = 0;
+    double mean_nodes_used = 0.0;
+    double hit_rate_step0 = 0.0;
+    double mean_accepted_draft_toks = 0.0;
+    double mean_total_emitted_toks = 0.0; // accepted + 1 bonus token
+    double emitted_per_verify_row = 0.0;  // mean_total_emitted_toks / mean_nodes_used
 };
 
-// Baseline: rank top-K candidates by raw draft probability q(v) (deterministic tie-break).
-inline std::vector<RankedCandidate> rank_raw_topk(const std::vector<double>& q, size_t K) {
-    validate_prob_dist(q, "rank_raw_topk(q)");
-    if (K == 0) throw std::invalid_argument("rank_raw_topk: K must be >= 1");
-    const size_t V = q.size();
-    const size_t k_eff = std::min(K, V);
-
-    std::vector<RankedCandidate> all;
-    all.reserve(V);
-    for (size_t v = 0; v < V; ++v) {
-        all.push_back(RankedCandidate{static_cast<uint32_t>(v), q[v], q[v]});
-    }
-    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k_eff), all.end(),
-                      [](const RankedCandidate& a, const RankedCandidate& b) {
-                          if (a.score != b.score) return a.score > b.score;
-                          return a.token_id < b.token_id;
-                      });
-    all.resize(k_eff);
-    return all;
-}
-
-// Draw-informed ranking (Zero Entropy Speculation / DICE style):
-// Ranks top-K draft candidates by shared-draw Gumbel score:
-//   s_draft(v) = log q(v) + g(request_seed, slot_id, abs_position, step_or_branch_id, v)
-// Zero extra VRAM: g(...) is statelessly evaluated from the 5-tuple DrawKey.
-inline std::vector<RankedCandidate> rank_draw_informed_topk(const std::vector<double>& q,
-                                                            const DrawKey& base_key,
-                                                            size_t K) {
-    validate_prob_dist(q, "rank_draw_informed_topk(q)");
-    if (K == 0) throw std::invalid_argument("rank_draw_informed_topk: K must be >= 1");
-    const size_t V = q.size();
-    const size_t k_eff = std::min(K, V);
-
-    std::vector<RankedCandidate> all;
-    all.reserve(V);
-    for (size_t v = 0; v < V; ++v) {
-        const double pv = q[v];
-        const double score = (pv > 0.0)
-                                 ? (std::log(pv) + draw_gumbel(base_key.with_token(static_cast<uint32_t>(v))))
-                                 : -std::numeric_limits<double>::infinity();
-        all.push_back(RankedCandidate{static_cast<uint32_t>(v), score, pv});
-    }
-    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k_eff), all.end(),
-                      [](const RankedCandidate& a, const RankedCandidate& b) {
-                          if (a.score != b.score) return a.score > b.score;
-                          return a.token_id < b.token_id;
-                      });
-    all.resize(k_eff);
-    return all;
-}
-
-// Exact target Gumbel-Max sample using the SAME 5-tuple DrawKey.
-// Mathematical identity: P(sample_gumbel_max(p, key) == v) == p[v] for all v.
-inline uint32_t sample_gumbel_max(const std::vector<double>& p, const DrawKey& base_key) {
-    validate_prob_dist(p, "sample_gumbel_max(p)");
-    uint32_t best_tok = 0;
-    double best_score = -std::numeric_limits<double>::infinity();
-    bool found = false;
-    for (size_t v = 0; v < p.size(); ++v) {
-        if (p[v] <= 0.0) continue;
-        const double s = std::log(p[v]) + draw_gumbel(base_key.with_token(static_cast<uint32_t>(v)));
-        if (!found || s > best_score) {
-            best_score = s;
-            best_tok = static_cast<uint32_t>(v);
-            found = true;
-        }
-    }
-    if (!found) throw std::runtime_error("sample_gumbel_max: no positive probability mass");
-    return best_tok;
-}
-
-// ---- Exact Verification Contracts ----
-struct VerifyResult {
-    bool accepted = false;
-    int accepted_rank = -1; // index into candidates [0..K-1] if accepted, else -1
-    uint32_t emitted_token = 0;
+struct FixedBudgetSimComparison {
+    uint32_t node_budget = 0;
+    FixedBudgetSimStats chain_gumbel;     // K=1 Gumbel chain (up to depth+1 rows)
+    FixedBudgetSimStats raw_tree;         // Fixed-B raw-probability tree
+    FixedBudgetSimStats draw_informed_tree; // Fixed-B draw-informed Gumbel-advantage tree
+    double lift_vs_raw_tree = 1.0;        // draw_informed.mean_total / raw_tree.mean_total
+    double lift_vs_chain = 1.0;           // draw_informed.mean_total / chain_gumbel.mean_total
 };
 
-// 1. Exact Gumbel-Max Coupled Tree Verification (Zero Entropy Speculation / DICE):
-//    Computes exact target draw x* = argmax_v (log p(v) + g(base_key.with_token(v))).
-//    If x* is among the K draft candidates, returns accepted=true (with its candidate rank);
-//    otherwise returns accepted=false and emits exact x*.
-//    Marginal distribution of emitted_token is IDENTICALLY p(v) regardless of candidates or q!
-inline VerifyResult verify_gumbel_coupled_candidates(const std::vector<double>& p_target,
-                                                     const std::vector<RankedCandidate>& candidates,
-                                                     const DrawKey& base_key) {
-    const uint32_t target_tok = sample_gumbel_max(p_target, base_key);
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        if (candidates[i].token_id == target_tok) {
-            return VerifyResult{/*accepted=*/true, static_cast<int>(i), target_tok};
-        }
-    }
-    return VerifyResult{/*accepted=*/false, -1, target_tok};
-}
-
-// 2. Exact Speculative Rejection + Residual Verification (single draft token x ~ q):
-//    Accepts x with probability min(1, p(x) / q(x)); on rejection samples from residual
-//    r(v) = max(0, p(v) - q(v)) / sum_u max(0, p(u) - q(u)).
-//    Uses the 5-tuple DrawKey with distinct domain constants for accept test and residual draw.
-//    Mathematical identity: P(emitted_token == v) == p(v) for all v.
-inline VerifyResult verify_speculative_rejection_residual(const std::vector<double>& p_target,
-                                                          const std::vector<double>& q_draft,
-                                                          uint32_t draft_tok,
-                                                          const DrawKey& base_key) {
-    validate_prob_dist(p_target, "verify_rejection(p)");
-    validate_prob_dist(q_draft, "verify_rejection(q)");
-    if (p_target.size() != q_draft.size() || draft_tok >= p_target.size()) {
-        throw std::invalid_argument("verify_speculative_rejection_residual: size/token mismatch");
-    }
-    const double qx = q_draft[draft_tok];
-    const double px = p_target[draft_tok];
-    const double accept_prob = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
-
-    constexpr uint64_t kAcceptDomain = 0x586A52454A414343ULL;
-    constexpr uint64_t kResidDomain = 0x586A524553494431ULL;
-    const double u_acc = draw_uniform_open01(base_key.with_token(draft_tok), kAcceptDomain);
-    if (u_acc < accept_prob) {
-        return VerifyResult{/*accepted=*/true, 0, draft_tok};
-    }
-
-    const size_t V = p_target.size();
-    std::vector<double> resid(V, 0.0);
-    double rsum = 0.0;
-    for (size_t v = 0; v < V; ++v) {
-        const double diff = p_target[v] - q_draft[v];
-        if (diff > 0.0) {
-            resid[v] = diff;
-            rsum += diff;
-        }
-    }
-    if (rsum <= 0.0) {
-        // Exact match (p == q): draft_tok is always accepted numerically.
-        return VerifyResult{/*accepted=*/true, 0, draft_tok};
-    }
-    const double inv_rsum = 1.0 / rsum;
-    for (double& r : resid) r *= inv_rsum;
-
-    // Sample residual via inverse-CDF using 5-tuple PRNG.
-    const double u_res = draw_uniform_open01(base_key.with_token(0u), kResidDomain);
-    double cum = 0.0;
-    uint32_t chosen = static_cast<uint32_t>(V - 1);
-    for (size_t v = 0; v < V; ++v) {
-        cum += resid[v];
-        if (u_res <= cum && resid[v] > 0.0) {
-            chosen = static_cast<uint32_t>(v);
-            break;
-        }
-    }
-    return VerifyResult{/*accepted=*/false, -1, chosen};
-}
-
-// ---- Multi-Step Deterministic Tree-Acceptance Simulator ----
-// Simulates a DFlash2 / DSpark draft block of depth `gamma` steps where at each step s in [0, gamma),
-// the verifier checks up to K ranked candidates against the target distribution.
-// If step s hits (x* in candidates), speculation continues to step s+1; on first miss,
-// the block emits the target's exact correction token x* and stops (total tokens = accepted + 1).
-struct TreeSimSummary {
-    double hit_rate_step0 = 0.0;            // single-step P(x* in C_K)
-    double mean_accepted_draft_toks = 0.0;  // E[accepted] in [0, gamma]
-    double mean_total_emitted_toks = 0.0;   // E[accepted + 1] in [1, gamma + 1]
-    double mean_accepted_rank = 0.0;        // average candidate rank when accepted
-};
-
-// Evaluates both raw top-K draft ranking and draw-informed top-K Gumbel-coupled ranking
-// on the exact same (p_steps, q_steps) sequence and 5-tuple seeds.
-struct TreeSimComparison {
-    TreeSimSummary raw_topk;
-    TreeSimSummary draw_informed_topk;
-    double step0_hit_delta = 0.0;           // draw_informed - raw
-    double accepted_toks_lift_ratio = 1.0;  // draw_informed.mean_total / raw.mean_total
-};
-
-inline TreeSimComparison simulate_tree_acceptance_comparison(
-    const std::vector<std::vector<double>>& p_steps,
-    const std::vector<std::vector<double>>& q_steps,
-    size_t K,
+inline FixedBudgetSimComparison simulate_fixed_budget_trees(
+    const std::vector<std::vector<float>>& target_logits_by_depth,
+    const std::vector<std::vector<float>>& draft_logits_by_depth,
+    const SamplingParams& target_params,
+    const SamplingParams& draft_params,
+    uint32_t node_budget,
+    uint32_t max_branch_per_node,
     size_t n_trials,
-    uint64_t request_seed,
-    uint32_t slot_id,
-    uint32_t base_abs_pos) {
-    if (p_steps.empty() || p_steps.size() != q_steps.size()) {
-        throw std::invalid_argument("simulate_tree_acceptance_comparison: mismatched step count");
+    uint64_t base_abs_pos) {
+    if (target_logits_by_depth.size() != draft_logits_by_depth.size() || target_logits_by_depth.empty()) {
+        throw std::invalid_argument("simulate_fixed_budget_trees: mismatched depth vectors");
     }
-    if (K == 0 || n_trials == 0) {
-        throw std::invalid_argument("simulate_tree_acceptance_comparison: K and n_trials must be >= 1");
-    }
-    const size_t gamma = p_steps.size();
+    const uint32_t gamma = static_cast<uint32_t>(target_logits_by_depth.size());
+    const uint32_t V = static_cast<uint32_t>(target_logits_by_depth[0].size());
 
-    size_t raw_hit0 = 0, di_hit0 = 0;
-    size_t raw_acc_sum = 0, di_acc_sum = 0;
-    size_t raw_rank_sum = 0, di_rank_sum = 0;
-    size_t raw_rank_cnt = 0, di_rank_cnt = 0;
+    // Pre-build raw tree once (raw draft logits do not depend on the Gumbel draw).
+    const auto raw_tree_proto = build_fixed_budget_tree(
+        draft_logits_by_depth, draft_params, base_abs_pos, node_budget, max_branch_per_node, /*draw_informed=*/false);
 
-    // Precompute raw top-K candidate sets (invariant across trials since raw top-K ignores the draw).
-    std::vector<std::vector<RankedCandidate>> raw_cands(gamma);
-    for (size_t s = 0; s < gamma; ++s) {
-        raw_cands[s] = rank_raw_topk(q_steps[s], K);
-    }
+    uint64_t chain_hit0 = 0, raw_hit0 = 0, di_hit0 = 0;
+    uint64_t chain_acc = 0, raw_acc = 0, di_acc = 0;
+    uint64_t chain_nodes = 0, raw_nodes = 0, di_nodes = 0;
 
     for (size_t t = 0; t < n_trials; ++t) {
-        bool raw_alive = true;
-        bool di_alive = true;
-        for (size_t s = 0; s < gamma; ++s) {
-            // Distinct abs_position per trial + distinct step_or_branch_id per draft step!
-            const DrawKey key{
-                request_seed,
-                slot_id,
-                base_abs_pos + static_cast<uint32_t>(t * (gamma + 1) + s),
-                static_cast<uint32_t>(s),
-                0u
-            };
-            // Exact target sample shared by both baselines on this trial/step (paired comparison!).
-            const uint32_t target_tok = sample_gumbel_max(p_steps[s], key);
+        const uint64_t pos0 = base_abs_pos + static_cast<uint64_t>(t) * static_cast<uint64_t>(gamma + 2u);
 
-            if (raw_alive) {
-                int hit_idx = -1;
-                for (size_t i = 0; i < raw_cands[s].size(); ++i) {
-                    if (raw_cands[s][i].token_id == target_tok) {
-                        hit_idx = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (hit_idx >= 0) {
-                    if (s == 0) ++raw_hit0;
-                    ++raw_acc_sum;
-                    raw_rank_sum += static_cast<size_t>(hit_idx);
-                    ++raw_rank_cnt;
-                } else {
-                    raw_alive = false;
-                }
-            }
-
-            if (di_alive) {
-                const auto di_cands = rank_draw_informed_topk(q_steps[s], key, K);
-                int hit_idx = -1;
-                for (size_t i = 0; i < di_cands.size(); ++i) {
-                    if (di_cands[i].token_id == target_tok) {
-                        hit_idx = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (hit_idx >= 0) {
-                    if (s == 0) ++di_hit0;
-                    ++di_acc_sum;
-                    di_rank_sum += static_cast<size_t>(hit_idx);
-                    ++di_rank_cnt;
-                } else {
-                    di_alive = false;
-                }
-            }
-
-            if (!raw_alive && !di_alive) break;
+        // Compute exact target winners ONCE for this trial (shared across all 3 methods).
+        std::vector<uint32_t> target_winners(gamma + 1u, 0u);
+        for (uint32_t d = 0; d < gamma; ++d) {
+            target_winners[d] = sample_cpu_reference(target_logits_by_depth[d].data(), V, target_params, pos0 + d);
         }
+        // Bonus token at depth gamma (if all gamma draft steps are accepted).
+        target_winners[gamma] = sample_cpu_reference(target_logits_by_depth[0].data(), V, target_params, pos0 + gamma);
+
+        auto eval_tree = [&](const FixedBudgetSpecTree& tr, uint64_t& hit0, uint64_t& acc_sum, uint64_t& node_sum) {
+            const uint32_t n = tr.n_nodes();
+            std::vector<uint32_t> w(n, 0u);
+            for (uint32_t i = 0; i < n; ++i) w[i] = target_winners[tr.depth[i]];
+            const auto res = spec_accept_gumbel_tree(tr.parent.data(), tr.token.data(), n, w.data());
+            const uint32_t accepted = static_cast<uint32_t>(res.nodes.size());
+            if (accepted >= 1u) ++hit0;
+            acc_sum += accepted;
+            node_sum += n;
+        };
+
+        const auto ch = build_fixed_budget_chain(draft_logits_by_depth, draft_params, pos0, node_budget, true);
+        const auto di = build_fixed_budget_tree(
+            draft_logits_by_depth, draft_params, pos0, node_budget, max_branch_per_node, /*draw_informed=*/true);
+
+        eval_tree(ch, chain_hit0, chain_acc, chain_nodes);
+        eval_tree(raw_tree_proto, raw_hit0, raw_acc, raw_nodes);
+        eval_tree(di, di_hit0, di_acc, di_nodes);
     }
 
-    const double inv_n = 1.0 / static_cast<double>(n_trials);
-    TreeSimComparison cmp{};
-    cmp.raw_topk.hit_rate_step0 = static_cast<double>(raw_hit0) * inv_n;
-    cmp.raw_topk.mean_accepted_draft_toks = static_cast<double>(raw_acc_sum) * inv_n;
-    cmp.raw_topk.mean_total_emitted_toks = 1.0 + cmp.raw_topk.mean_accepted_draft_toks;
-    cmp.raw_topk.mean_accepted_rank = raw_rank_cnt ? static_cast<double>(raw_rank_sum) / static_cast<double>(raw_rank_cnt) : 0.0;
+    auto finish = [&](uint64_t hit0, uint64_t acc_sum, uint64_t node_sum) {
+        FixedBudgetSimStats st{};
+        st.node_budget = node_budget;
+        st.mean_nodes_used = static_cast<double>(node_sum) / static_cast<double>(n_trials);
+        st.hit_rate_step0 = static_cast<double>(hit0) / static_cast<double>(n_trials);
+        st.mean_accepted_draft_toks = static_cast<double>(acc_sum) / static_cast<double>(n_trials);
+        st.mean_total_emitted_toks = 1.0 + st.mean_accepted_draft_toks;
+        st.emitted_per_verify_row = st.mean_total_emitted_toks / std::max(st.mean_nodes_used, 1.0);
+        return st;
+    };
 
-    cmp.draw_informed_topk.hit_rate_step0 = static_cast<double>(di_hit0) * inv_n;
-    cmp.draw_informed_topk.mean_accepted_draft_toks = static_cast<double>(di_acc_sum) * inv_n;
-    cmp.draw_informed_topk.mean_total_emitted_toks = 1.0 + cmp.draw_informed_topk.mean_accepted_draft_toks;
-    cmp.draw_informed_topk.mean_accepted_rank = di_rank_cnt ? static_cast<double>(di_rank_sum) / static_cast<double>(di_rank_cnt) : 0.0;
-
-    cmp.step0_hit_delta = cmp.draw_informed_topk.hit_rate_step0 - cmp.raw_topk.hit_rate_step0;
-    cmp.accepted_toks_lift_ratio = cmp.draw_informed_topk.mean_total_emitted_toks / cmp.raw_topk.mean_total_emitted_toks;
-    return cmp;
+    FixedBudgetSimComparison out{};
+    out.node_budget = node_budget;
+    out.chain_gumbel = finish(chain_hit0, chain_acc, chain_nodes);
+    out.raw_tree = finish(raw_hit0, raw_acc, raw_nodes);
+    out.draw_informed_tree = finish(di_hit0, di_acc, di_nodes);
+    out.lift_vs_raw_tree = out.draw_informed_tree.mean_total_emitted_toks / out.raw_tree.mean_total_emitted_toks;
+    out.lift_vs_chain = out.draw_informed_tree.mean_total_emitted_toks / out.chain_gumbel.mean_total_emitted_toks;
+    return out;
 }
 
 } // namespace b70::spec
