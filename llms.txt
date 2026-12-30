@@ -28,7 +28,7 @@ Newest first, on real B70 cards. Card counts are the setups that were run, not l
 
 - MiniMax-H3 (video with sound) — pruned BF16 with an INT8 text encoder, 2 or 6 cards
 - LTX 2.5 22B (video with sound) — BF16 distilled, 4 or 6 cards
-- MiniCPM-o 5.5 — Q4_K_M on 1 card. Text chat only so far. Tested on a build newer than v2.9
+- MiniCPM-o 5.5 — Q4_K_M on 1 card. Chat, images, sound in and speech out. Needs a build newer than v2.9 and the `bin/arcane` engine, not `b70`. Speech isn't tuned for speed yet
 - NemoChonk Nano 95B-A7B Preview — UD-Q4_K_XL, 1 card with about 45 GiB of system RAM. Needs v2.8 or newer and the bin/arcane engine, not b70
 - Muse Glimmer 1.5 30B (images) — INT4 Q4_K on 1, 2 or 4 cards. UD-Q4_K_XL, UD-Q5_K_XL and GSQ-RCO-IQ3_XXS on 1 card
 - DeepSeek V4.1 Flash 1214 748B — UD-IQ2_XXS on 1 to 6 cards, UD-Q3_K_XL on 4 or 6, GSQ-RCO-IQ2_XXS on 6. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](https://neural.download/results/2026-12-19-glimmer-deepseek.md#checks). Use `--no-drafter` there
@@ -59,7 +59,7 @@ One chat, tokens per second. Where prefill has two numbers, they are Lossless / 
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
 | LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md) |
-| MiniCPM-o 5.5 | Q4_K_M, no draft | 1 | 1,871.9 / 2,515.9 (8K) | 131.8 | 134.5 | [Three short prompts, Dec 30](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md) |
+| MiniCPM-o 5.5 | Q4_K_M, no draft | 1 | 2,893.7 / 3,815.9 (8K) | 135.2 | 137.6 | [Three short prompts, Dec 30](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md) |
 | LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-1x-wave2.md) |
 | LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | [One prompt, Dec 17](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |
 | LFM2-VL 1.6B | Q8_0, table picture | 1 | — | 218.5 | — | [One picture, Dec 20](https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-20-multi-model-vision-benchmark.md) |
