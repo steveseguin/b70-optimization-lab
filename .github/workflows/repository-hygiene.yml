@@ -1539,6 +1539,18 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
             arcane/tests/test_muse_682_m1_fast_decouple_cpu.cpp -o "$RUNNER_TEMP/test_muse_682_m1_fast_decouple_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_682_m1_fast_decouple_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_moe_exclusive_tier_cache_584_cpu.cpp -o "$RUNNER_TEMP/test_moe_exclusive_tier_cache_584_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_moe_exclusive_tier_cache_584_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_coalesced_snapshot_restore_588_cpu.cpp -o "$RUNNER_TEMP/test_coalesced_snapshot_restore_588_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_coalesced_snapshot_restore_588_cpu"
+          g++ -std=c++20 -O2 -fno-fast-math -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/kernels/quant \
+            arcane/tests/test_q4_f_conformance_592_cpu.cpp -o "$RUNNER_TEMP/test_q4_f_conformance_592_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_q4_f_conformance_592_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
