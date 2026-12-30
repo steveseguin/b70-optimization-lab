@@ -40,6 +40,7 @@ import binascii
 import http.client
 import json
 import math
+import os
 import queue
 import socket
 import threading
@@ -70,12 +71,13 @@ _VAD_FRAME_MS = 32
 # Use a shorter silence hold for conversations. Send every setting on reset: STT retains omitted values.
 _VAD_DEFAULTS = {"type": "server_vad", "create_response": True, "interrupt_response": True,
                  "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 352}
+_STT_SESSION_KEYS = ("turn_detection", "input_audio_transcription")
 _SPEED_RANGE = (0.25, 4.0)
 _SESSION_KEYS = frozenset({
     "type", "model", "instructions", "voice", "modalities", "output_modalities",
     "input_audio_format", "output_audio_format", "input_audio_sample_rate",
     "temperature", "max_response_output_tokens", "max_output_tokens",
-    "turn_detection", "audio",
+    "turn_detection", "audio", "input_audio_transcription",
 })
 _RESPONSE_KEYS = frozenset({
     "instructions", "voice", "modalities", "output_modalities",
@@ -476,6 +478,10 @@ class _Item:
     played_clauses: list[Clause] = field(default_factory=list)
     clauses: list[Clause] = field(default_factory=list)  # as synthesized, so that every cut has the real timing
     heard_ms: float = float("inf")
+    t_commit: float | None = None       # set only on accepted audio-transcript items
+    t_stt_done: float | None = None
+    vad_hold_ms: float | None = None
+    detected_language: str = ""
 
     def cut(self, end_ms: float) -> None:
         """Keep what was heard by end_ms. What an earlier cut removed does not come back."""
@@ -506,6 +512,11 @@ class _Utterance:
     respond: bool = False  # a response.create waits for this transcript
     respond_spec: _ResponseSpec | None = None
     expired: bool = False  # reported as failed; stays in the queue to absorb the answer that STT still owes
+    t_commit: float = 0.0            # time.monotonic() at manual commit or VAD speech_end
+    t_stt_done: float | None = None  # time.monotonic() when its final transcript was produced
+    vad_hold_ms: float | None = None
+    configured_language: str = ""    # session language at commit time (not a later session's)
+    detected_language: str = ""      # language reported for this utterance's own final(s)
 
 
 @dataclass(eq=False)
@@ -527,6 +538,15 @@ class _Turn:
     llm_running: bool = False
     samples: int = 0    # synthesized
     delivered: int = 0  # taken by the socket writer
+    t_commit: float = 0.0
+    t_stt_done: float | None = None
+    t_llm_first_tok: float | None = None
+    t_first_clause: float | None = None
+    t_tts_first_done: float | None = None
+    t_first_audio_delta: float | None = None
+    vad_hold_ms: float | None = None
+    language: str = ""
+    status: str = "in_progress"
 
     @property
     def clauses(self) -> list[Clause]:
@@ -578,6 +598,7 @@ class RealtimeSession:
         self._start_ms: int | None = None    # and its start in STT stream time
         self._awaiting: deque[_Utterance] = deque()
         self._parts: list[str] = []          # finals of an utterance that is longer than one STT window
+        self._parts_language = ""            # detected language of those partial-window finals
         self._parts_ms: int | None = None    # t1_ms of the latest of them
         # _respond: the transcript a response.create waited for is there, but later commits are still transcribed.
         self._respond = self._unanswered = False
@@ -591,6 +612,13 @@ class RealtimeSession:
         self._reset_pending: int | None = None  # STT results are stale until this reset is acknowledged
         self._timers: list[threading.Timer] = []
         self._reset_timers: list[threading.Timer] = []
+        self._stt_language_sent = False
+        self._stt_multilingual: bool | None = None
+        # Pending STT config transactions awaiting reset ack or rollback, FIFO by reset seq:
+        # (seq, prev_stt_keys, new_stt_keys, prev_lang_sent, new_lang_sent)
+        self._pending_stt_configs: deque[tuple[int, dict[str, Any], dict[str, Any], bool, bool]] = deque()
+        self._pending_audio_items: list[_Item] = []
+        self.last_turn_latency: dict[str, Any] | None = None
         self._llm_q: queue.SimpleQueue = queue.SimpleQueue()
         self._tts_q: queue.SimpleQueue = queue.SimpleQueue()
         self._threads = [threading.Thread(target=loop, name=f"realtime-{name}", daemon=True)
@@ -658,7 +686,11 @@ class RealtimeSession:
                 if stt is not None:
                     stt.close()
                     return
-                self._stt.configure(**self._stt_config(self.config))
+                initial_stt_config = self._stt_config(self.config)
+                self._stt.configure(**initial_stt_config)
+                if initial_stt_config.get("language"):
+                    with self._section():
+                        self._stt_language_sent = True
             except Exception as exc:
                 self._error(f"speech recognition is unavailable: {exc}", "stt_unavailable", kind="server_error")
                 code, reason = 1011, "speech recognition unavailable"
@@ -738,8 +770,18 @@ class RealtimeSession:
             self._error(f"{type(exc).__name__}: {exc}", "server_error", None, event_id, "server_error")
 
     def _session_payload(self) -> dict[str, Any]:
+        lang = (self.config.get("input_audio_transcription") or {}).get("language") or ""
         if not self._ga:
-            return dict(self.config)
+            payload = dict(self.config)
+            if not lang:
+                payload.pop("input_audio_transcription", None)
+            return payload
+        input_payload: dict[str, Any] = {
+            "format": {"type": "audio/pcm", "rate": self.config["input_audio_sample_rate"]},
+            "turn_detection": self.config["turn_detection"],
+        }
+        if lang:
+            input_payload["transcription"] = {"language": lang}
         return {
             "id": self.config["id"],
             "object": "realtime.session",
@@ -750,10 +792,7 @@ class RealtimeSession:
             "temperature": self.config["temperature"],
             "max_output_tokens": self.config["max_response_output_tokens"],
             "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": self.config["input_audio_sample_rate"]},
-                    "turn_detection": self.config["turn_detection"],
-                },
+                "input": input_payload,
                 "output": {
                     "format": {"type": "audio/pcm", "rate": TTS_RATE},
                     "voice": self.config["voice"],
@@ -761,6 +800,11 @@ class RealtimeSession:
                 },
             },
         }
+
+    def stats(self) -> dict[str, Any]:
+        with self._section():
+            return {"state": self.state, "turn_epoch": self.turn_epoch,
+                    "last_turn_latency": self.last_turn_latency}
 
     @staticmethod
     def _is_number(value: Any, low: float, high: float) -> bool:
@@ -825,6 +869,36 @@ class RealtimeSession:
         if "format" in value:
             cls._validate_audio_format(value["format"], f"{param}.format", allowed_rates=(TTS_RATE,))
         return voice, speed
+
+    @staticmethod
+    def _validate_language(value: Any, param: str) -> str:
+        """'' or None clears; otherwise ISO-639-1, 'haw'/'yue', 'english' or 'auto' (case-insensitive)."""
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise RealtimeError(f"{param} must be a string or null", param=param)
+        if (not value.isascii() or value != value.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            raise RealtimeError(f"{param} must be an ISO-639-1 code or 'auto' without whitespace or control characters",
+                                param=param)
+        lang = value.lower()
+        if lang in ("", "auto", "english", "haw", "yue") or (len(lang) == 2 and lang.isalpha()):
+            return lang
+        raise RealtimeError(
+            f"{param} must be a two-letter ISO-639-1 code (e.g. 'en', 'fr'), 'haw', 'yue' or 'auto'", param=param)
+
+    @classmethod
+    def _validate_transcription(cls, value: Any, param: str) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise RealtimeError(f"{param} must be an object or null", param=param)
+        extra = set(value) - {"language"}
+        if extra:
+            bad = sorted(extra)[0]
+            raise RealtimeError(f"Unsupported {param} option {bad!r}", "unsupported_value", f"{param}.{bad}")
+        lang = cls._validate_language(value["language"], f"{param}.language") if "language" in value else ""
+        return {"language": lang} if lang else {}
 
     @classmethod
     def _validate_turn_detection(cls, current: dict | None, vad: Any, param: str) -> dict | None:
@@ -946,6 +1020,11 @@ class RealtimeSession:
         if "turn_detection" in update:
             new["turn_detection"] = self._validate_turn_detection(
                 self.config["turn_detection"], update["turn_detection"], "session.turn_detection")
+        new_tr: dict[str, str] | None = None
+        tr_lang_param = "session.input_audio_transcription.language"
+        if "input_audio_transcription" in update:
+            new_tr = self._validate_transcription(update["input_audio_transcription"],
+                                                 "session.input_audio_transcription")
         new_speed: float | None = None
         if "audio" in update:
             ga_hint = True
@@ -961,7 +1040,7 @@ class RealtimeSession:
                 ain = audio["input"]
                 if not isinstance(ain, dict):
                     raise RealtimeError("session.audio.input must be an object", param="session.audio.input")
-                ain_extra = set(ain) - {"format", "turn_detection"}
+                ain_extra = set(ain) - {"format", "turn_detection", "transcription"}
                 if ain_extra:
                     bad = sorted(ain_extra)[0]
                     raise RealtimeError(f"Unsupported session.audio.input option {bad!r}",
@@ -983,6 +1062,15 @@ class RealtimeSession:
                             "session.audio.input.turn_detection conflicts with session.turn_detection",
                             param="session.audio.input.turn_detection")
                     new["turn_detection"] = vad
+                if "transcription" in ain:
+                    ga_tr = self._validate_transcription(ain["transcription"],
+                                                        "session.audio.input.transcription")
+                    if new_tr is not None and new_tr != ga_tr:
+                        raise RealtimeError(
+                            "session.audio.input.transcription conflicts with session.input_audio_transcription",
+                            param="session.audio.input.transcription")
+                    new_tr = ga_tr
+                    tr_lang_param = "session.audio.input.transcription.language"
             if "output" in audio:
                 voice, speed = self._validate_audio_output(audio["output"], "session.audio.output")
                 if voice is not None:
@@ -992,28 +1080,74 @@ class RealtimeSession:
                     new["voice"] = voice
                 if speed is not None:
                     new_speed = speed
-        seq = None
+        if new_tr is not None:
+            new["input_audio_transcription"] = new_tr
+        req_lang = (new_tr or {}).get("language", "")
+        if req_lang and self._stt_multilingual is False and req_lang not in ("en", "english"):
+            raise RealtimeError(
+                f"speech recognition model is English-only and does not support language {req_lang!r}",
+                param=tr_lang_param)
+        seq, prev_stt_keys = None, None
         with self._section():
-            old, self.config = self._stt_config(self.config), {**self.config, **new}
+            prev_config = self.config
+            prev_lang_sent = self._stt_language_sent
+            next_config = {**prev_config, **new}
+            old_stt = self._stt_config(prev_config)
+            stt_config = self._stt_config(next_config)
+            new_lang_sent = prev_lang_sent or bool(stt_config.get("language"))
+            old_lang = (prev_config.get("input_audio_transcription") or {}).get("language") or ""
+            new_lang = (next_config.get("input_audio_transcription") or {}).get("language") or ""
+            self.config = next_config
             if ga_hint:
                 self._ga = True
             if new_speed is not None:
                 self._speed = new_speed
-            stt_config = self._stt_config(self.config)
-            if stt_config != old:
+            if old_lang != new_lang:
+                self._pending_audio_items.clear()
+            if stt_config != old_stt:
+                prev_stt_keys = self._snapshot_stt_keys(prev_config)
+                new_stt_keys = self._snapshot_stt_keys(next_config)
                 seq = self._reset_input()  # a new config drops the audio STT has buffered
+                self._pending_stt_configs.append(
+                    (seq, prev_stt_keys, new_stt_keys, prev_lang_sent, new_lang_sent))
         if seq is not None:
             try:
                 self._stt.configure(**stt_config)
+                with self._section():
+                    still_pending = any(entry[0] == seq for entry in self._pending_stt_configs)
+                    if still_pending and stt_config.get("language"):
+                        self._stt_language_sent = True
                 self._stt.reset(seq)
+                if not still_pending:
+                    # Rejected inline during configure(): error and rollback are already emitted.
+                    return
             except Exception as exc:  # its state is unknown now, so the update is not acknowledged
+                with self._section():
+                    self._pending_stt_configs = deque(
+                        entry for entry in self._pending_stt_configs if entry[0] != seq)
+                    if prev_stt_keys is not None and not any(
+                            entry[0] > seq for entry in self._pending_stt_configs):
+                        self._restore_stt_keys(prev_stt_keys)
+                        self._stt_language_sent = prev_lang_sent
                 self._lose_stt(str(exc))
                 return
         with self._section():
             self._emit("session.updated", session=self._session_payload())
 
     @staticmethod
-    def _stt_config(config: dict) -> dict:
+    def _snapshot_stt_keys(config: dict[str, Any]) -> dict[str, Any]:
+        return {k: (dict(config[k]) if isinstance(config[k], dict) else config[k])
+                for k in _STT_SESSION_KEYS if k in config}
+
+    def _restore_stt_keys(self, snapshot: dict[str, Any]) -> None:
+        for k in _STT_SESSION_KEYS:
+            if k in snapshot:
+                v = snapshot[k]
+                self.config[k] = dict(v) if isinstance(v, dict) else v
+            else:
+                self.config.pop(k, None)
+
+    def _stt_config(self, config: dict, send_empty_language: bool = False) -> dict:
         vad, tuning = config["turn_detection"], {}
         if vad is not None:
             overhang_ms = int(vad["silence_duration_ms"])
@@ -1025,8 +1159,15 @@ class RealtimeSession:
                       "pre_roll_ms": int(vad["prefix_padding_ms"]), "overhang_ms": overhang_ms,
                       "onset_prob": vad["threshold"],
                       "offset_prob": max(_MIN_OFFSET_PROB, round(vad["threshold"] - _MIN_THRESHOLD, 4))}
-        return {"vad": "off" if vad is None else "silero", "encoding": "pcm_s16le",
-                "sample_rate": config["input_audio_sample_rate"], **tuning}
+        out = {"vad": "off" if vad is None else "silero", "encoding": "pcm_s16le",
+               "sample_rate": config["input_audio_sample_rate"], **tuning}
+        tr = config.get("input_audio_transcription")
+        lang = tr.get("language") if isinstance(tr, dict) else None
+        if lang:
+            out["language"] = lang
+        elif send_empty_language or self._stt_language_sent:
+            out["language"] = ""
+        return out
 
     def _reset_input(self) -> int:
         """Forget all input without a transcript. Returns the seq to reset STT with."""
@@ -1041,6 +1182,8 @@ class RealtimeSession:
         self._respond_spec = self._item_id = self._start_ms = self._parts_ms = None
         self._manual_samples = 0
         self._parts.clear()
+        self._parts_language = ""
+        self._pending_audio_items.clear()
         for timer in self._reset_timers:
             timer.cancel()
         self._stt_base_ms = int(self._input_ms)
@@ -1074,7 +1217,7 @@ class RealtimeSession:
             # With VAD on, only speech is buffered: outside of it STT has nothing to commit and would send no final.
             if not self._listening:
                 raise RealtimeError("The input audio buffer is empty", "input_audio_buffer_commit_empty")
-            self._commit_input(None)
+            self._commit_input(None, via_vad=False)
         self._stt.commit()
 
     def _on_clear(self, event: dict) -> None:
@@ -1207,6 +1350,7 @@ class RealtimeSession:
         with self._section():
             item = _Item(item_id or _id("item"), role, text)
             self._add_item(item)
+            self._pending_audio_items.clear()
             content_type = "output_text" if role == "assistant" else "input_text"
             payload = {"id": item.id, "object": "realtime.item", "type": "message", "role": role,
                        "status": "completed", "content": [{"type": content_type, "text": text}]}
@@ -1250,14 +1394,22 @@ class RealtimeSession:
 
     def _on_stt_event(self, event: dict) -> None:
         kind = event.get("type")
-        if kind == "reset_ack":
+        if kind == "ready":
             with self._section():
-                if type(event.get("seq")) is int and event["seq"] == self._reset_pending:
-                    self._reset_pending = None
-                    for timer in self._reset_timers:
-                        timer.cancel()
-                    for utterance in self._awaiting:  # committed since the reset
-                        self._expect_final(utterance)
+                multilingual = event.get("multilingual")
+                self._stt_multilingual = multilingual if isinstance(multilingual, bool) else None
+        elif kind == "reset_ack":
+            with self._section():
+                if type(event.get("seq")) is int:
+                    seq = event["seq"]
+                    while self._pending_stt_configs and self._pending_stt_configs[0][0] <= seq:
+                        self._pending_stt_configs.popleft()
+                    if seq == self._reset_pending:
+                        self._reset_pending = None
+                        for timer in self._reset_timers:
+                            timer.cancel()
+                        for utterance in self._awaiting:  # committed since the reset
+                            self._expect_final(utterance)
         elif kind in ("vad", "final"):  # partial and stable are not used
             with self._section():
                 if self._reset_pending is not None:
@@ -1265,16 +1417,39 @@ class RealtimeSession:
                 if kind == "vad":
                     self._on_vad(event)
                 else:
-                    self._on_final(str(event.get("text") or "").strip(), self._ms(event, "t1_ms"))
+                    lang = event.get("language")
+                    detected = lang if isinstance(lang, str) and lang else ""
+                    self._on_final(str(event.get("text") or "").strip(), self._ms(event, "t1_ms"), detected)
         elif kind == "error":
             raw_msg = str(event.get("message") or event.get("error") or "")
             code, message = event.get("code"), f"speech recognition: {raw_msg}"
             is_commit_err = code in ("commit_failed", "transcribe_failed") or raw_msg.startswith(
                 ("commit failed", "transcribe failed")
             )
+            is_config_err = (
+                not is_commit_err
+                and code not in ("audio_limit_exceeded", "stream_backpressure")
+                and (
+                    code in ("invalid_config", "config_rejected", "invalid_language")
+                    or raw_msg.startswith((
+                        "config rejected:", "language must be", "unknown language:", "task must be", "task '",
+                        "sample_rate must be", "encoding must be", "vad must be",
+                        "invalid vad/streaming config values",
+                    ))
+                )
+            )
             with self._section():
+                if is_config_err and self._pending_stt_configs:
+                    # Native handle_config is atomic: a rejected config left STT on the prior config.
+                    # Pop the oldest transaction; revert STT keys only if no newer pending update superseded it.
+                    popped = self._pending_stt_configs.popleft()
+                    if not any(entry[0] > popped[0] for entry in self._pending_stt_configs):
+                        self._restore_stt_keys(popped[1])
+                        self._stt_language_sent = popped[3]
+                    self._pending_audio_items.clear()
+                    self._error(message, code if isinstance(code, str) and code else "stt_error", kind="server_error")
                 # Consume the oldest awaiting commit only on commit/transcribe errors (not append/audio errors).
-                if is_commit_err and self._awaiting and self._reset_pending is None:
+                elif is_commit_err and self._awaiting and self._reset_pending is None:
                     utterance = self._take_awaiting()
                     if utterance.expired:
                         return  # late error for an already timed-out manual commit tombstone
@@ -1321,14 +1496,20 @@ class RealtimeSession:
                 self._emit("input_audio_buffer.speech_stopped", audio_end_ms=shown, item_id=self._item_id)
                 # It ended with this much silence. After a final from within that there is nothing left to transcribe.
                 silence = (int(vad["silence_duration_ms"]) + _VAD_FRAME_MS // 2) // _VAD_FRAME_MS * _VAD_FRAME_MS
-                self._commit_input(None if at is None else at - silence)
+                self._commit_input(None if at is None else at - silence, via_vad=True)
                 self._close_if_transcribed()
             elif event.get("state") == "speech_end" and self._awaiting and self._awaiting[-1].last_ms is None:
                 self._awaiting[-1].last_ms = at  # the end of speech that the client committed
                 self._close_if_transcribed()
 
-    def _commit_input(self, last_ms: int | None) -> None:
-        utterance = _Utterance(self._item_id or _id("item"), self._start_ms, last_ms)
+    def _commit_input(self, last_ms: int | None, *, via_vad: bool = False) -> None:
+        now = time.monotonic()
+        vad = self.config["turn_detection"]
+        vad_hold_ms = float(vad["silence_duration_ms"]) if via_vad and vad is not None else None
+        tr = self.config.get("input_audio_transcription") or {}
+        utterance = _Utterance(self._item_id or _id("item"), self._start_ms, last_ms,
+                              t_commit=now, vad_hold_ms=vad_hold_ms,
+                              configured_language=tr.get("language", "") or "")
         # An answer that is not audible yet has not been announced to the client.
         live = self._live
         previous = (live[-1].id if live else
@@ -1369,7 +1550,7 @@ class RealtimeSession:
             self._complete("")
             self._maybe_respond()
 
-    def _on_final(self, text: str, t1_ms: int | None) -> None:
+    def _on_final(self, text: str, t1_ms: int | None, language: str = "") -> None:
         with self._section():
             if self._closed:
                 return
@@ -1401,7 +1582,7 @@ class RealtimeSession:
                 last_ms = self._awaiting[0].last_ms
                 part = vad and t1_ms is not None and (last_ms is None or t1_ms < last_ms)
                 if not part:
-                    self._complete(text)
+                    self._complete(text, language)
             elif self._listening and vad:
                 # One STT window is full, and the user still speaks. If it ends before that, it is late.
                 part = t1_ms is None or self._start_ms is None or t1_ms >= self._start_ms
@@ -1409,31 +1590,49 @@ class RealtimeSession:
             if part:
                 self._parts.append(text)
                 self._parts_ms = t1_ms
+                if language:
+                    self._parts_language = language
             self._maybe_respond()
 
     def _take_awaiting(self) -> _Utterance:
         utterance = self._awaiting.popleft()
         self._parts.clear()
+        self._parts_language = ""
         self._parts_ms = None
         if utterance.timer is not None:
             utterance.timer.cancel()
         return utterance
 
-    def _complete(self, text: str) -> _Utterance:
+    def _complete(self, text: str, language: str = "") -> _Utterance:
         """Finish the oldest utterance without a transcript, with its last final."""
         text = " ".join(part for part in (*self._parts, text) if part)
+        parts_language = self._parts_language
         utterance = self._take_awaiting()
+        if text:
+            utterance.t_stt_done = time.monotonic()
+            utterance.detected_language = (language or parts_language or utterance.detected_language
+                                          or utterance.configured_language)
         self._emit("conversation.item.input_audio_transcription.completed", item_id=utterance.id, content_index=0,
                    transcript=text)
         if text:
-            self._add_item(_Item(utterance.id, "user", text))
+            item = _Item(utterance.id, "user", text, t_commit=utterance.t_commit,
+                         t_stt_done=utterance.t_stt_done, vad_hold_ms=utterance.vad_hold_ms,
+                         detected_language=utterance.detected_language)
+            self._add_item(item)
+            self._pending_audio_items.append(item)
+            if len(self._pending_audio_items) > _MAX_ITEMS:
+                del self._pending_audio_items[:len(self._pending_audio_items) - _MAX_ITEMS]
             self._unanswered = True
+        else:
+            # An empty/suppressed final never lends its timing or language to a later response.
+            self._pending_audio_items.clear()
         if utterance.respond:
             self._respond, self._respond_spec = True, utterance.respond_spec
         return utterance
 
     def _fail(self, utterance: _Utterance, message: str, code: str, kind: str) -> None:
         """Report that there will be no transcript, and so no answer to a response.create that waits for it."""
+        self._pending_audio_items.clear()
         self._emit("conversation.item.input_audio_transcription.failed", item_id=utterance.id,
                    content_index=0, error={"type": kind, "code": code, "param": None, "message": message})
         if utterance.respond:
@@ -1444,6 +1643,8 @@ class RealtimeSession:
         self.items.append(item)
         if len(self.items) > _MAX_ITEMS:  # half at once: every cut costs the engine its cached prefix
             del self.items[:_MAX_ITEMS // 2]
+            live_ids = {i.id for i in self.items}
+            self._pending_audio_items[:] = [i for i in self._pending_audio_items if i.id in live_ids]
 
     # Responses
 
@@ -1471,6 +1672,16 @@ class RealtimeSession:
         self._respond_spec = None
         item = _Item(_id("item"), "assistant")
         store = spec.conversation != "none"
+        now = time.monotonic()
+        src = (self._pending_audio_items[-1]
+               if self._pending_audio_items and spec.input_messages is None and store else None)
+        self._pending_audio_items.clear()
+        if src is not None and src.t_commit is not None:
+            t_commit, t_stt_done = src.t_commit, src.t_stt_done
+            vad_hold_ms, language = src.vad_hold_ms, src.detected_language
+        else:
+            t_commit, t_stt_done = now, None
+            vad_hold_ms, language = None, ""
         turn = self._turn = _Turn(
             self.turn_epoch, _id("resp"), item,
             self._messages(spec.instructions, spec.input_messages, spec.conversation),
@@ -1480,6 +1691,7 @@ class RealtimeSession:
             temperature=spec.temperature if spec.has_temperature else self.config["temperature"],
             max_tokens=spec.max_tokens if spec.max_tokens is not None else self.config["max_response_output_tokens"],
             store_in_conversation=store,
+            t_commit=t_commit, t_stt_done=t_stt_done, vad_hold_ms=vad_hold_ms, language=language,
         )
         if store:
             self._add_item(item)  # now, so that what the user says during the turn comes after it
@@ -1518,6 +1730,7 @@ class RealtimeSession:
         if status != "completed":
             self._halt(turn)
         self._turn = None
+        turn.status = status
         heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
         turn.item.cut(heard_ms if truncate_ms is None else min(heard_ms, truncate_ms))
         if not turn.clauses and turn.store_in_conversation:  # the client has never heard of this item
@@ -1538,10 +1751,36 @@ class RealtimeSession:
         elif error is not None:
             details = {"type": "failed", "error": {"type": "server_error", "message": f"{error}"}}
             self._error(f"The response failed: {error}", "response_failed", kind="server_error")
+        self.last_turn_latency = self._turn_latency(turn)
+        if os.environ.get("B70_REALTIME_LATENCY_EVENTS") == "1":
+            self._emit("arcane.latency", response_id=turn.response_id, latency=self.last_turn_latency)
         self._emit("response.done", response=self._response(turn, status, output, details))
         if truncate_ms is not None:
             self._emit("conversation.item.truncated", item_id=turn.item.id, content_index=0, audio_end_ms=truncate_ms)
         self._maybe_respond()
+
+    @staticmethod
+    def _turn_latency(turn: _Turn) -> dict[str, Any]:
+        def span_ms(end: float | None, start: float | None) -> float | None:
+            if end is None or start is None:
+                return None
+            return round(max(0.0, end - start) * 1000, 3)
+
+        t0, t1, t2 = turn.t_commit or None, turn.t_stt_done, turn.t_llm_first_tok
+        t3, t4, t5 = turn.t_first_clause, turn.t_tts_first_done, turn.t_first_audio_delta
+        out: dict[str, Any] = {
+            "status": turn.status,
+            "commit_to_stt_ms": span_ms(t1, t0),
+            "stt_to_llm_first_tok_ms": span_ms(t2, t1),
+            "llm_first_tok_to_clause_ms": span_ms(t3, t2),
+            "clause_to_tts_ms": span_ms(t4, t3),
+            "tts_to_wire_ms": span_ms(t5, t4),
+            "total_first_audio_ms": span_ms(t5, t0),
+            "language": turn.language,
+        }
+        if turn.vad_hold_ms is not None:
+            out["vad_hold_ms"] = round(float(turn.vad_hold_ms), 3)
+        return out
 
     def _messages(self, instructions: str | None,
                   inline_messages: tuple[dict[str, str], ...] | None = None,
@@ -1582,8 +1821,18 @@ class RealtimeSession:
 
             def on_text(text: str, turn: _Turn = turn, think: ThinkStripper = think,
                         split: ClauseSplitter = split) -> None:
-                if not turn.halted:
-                    for clause in split.push(think.push(text)):
+                clauses = split.push(think.push(text))
+                if not (text.strip() or clauses):
+                    return
+                with self._section():
+                    if turn.halted or self._turn is not turn:
+                        return
+                    now = time.monotonic()
+                    if text.strip() and turn.t_llm_first_tok is None:
+                        turn.t_llm_first_tok = now
+                    if clauses and turn.t_first_clause is None:
+                        turn.t_first_clause = now
+                    for clause in clauses:
                         self._tts_q.put((turn, clause))
             error = None
             try:
@@ -1601,9 +1850,19 @@ class RealtimeSession:
                 if error is not None:
                     self._end_turn(turn, "failed", error)  # does nothing if the error is our own cancellation
                     continue
-            for clause in (*split.push(think.flush()), *split.flush()):
-                self._tts_q.put((turn, clause))
-            self._tts_q.put((turn, None))
+            tail = [*split.push(think.flush()), *split.flush()]
+            with self._section():
+                if turn.halted or self._turn is not turn:
+                    continue
+                if tail:
+                    now = time.monotonic()
+                    if turn.t_llm_first_tok is None:
+                        turn.t_llm_first_tok = now
+                    if turn.t_first_clause is None:
+                        turn.t_first_clause = now
+                    for clause in tail:
+                        self._tts_q.put((turn, clause))
+                self._tts_q.put((turn, None))
 
     def _tts_loop(self) -> None:
         for turn, text in iter(self._tts_q.get, None):
@@ -1633,6 +1892,11 @@ class RealtimeSession:
                             continue  # not spoken, so not part of the history either
                         if len(pcm) % 2:
                             raise RuntimeError("speech is not whole 16-bit samples")
+                        with self._section():
+                            if turn.halted or self._turn is not turn:
+                                break
+                            if turn.t_tts_first_done is None:
+                                turn.t_tts_first_done = time.monotonic()
                         if not self._speak(turn, text, pcm, first=first):
                             break
                         first = False
@@ -1648,7 +1912,7 @@ class RealtimeSession:
         transcript_delta = "response.output_audio_transcript.delta" if turn.ga else "response.audio_transcript.delta"
         audio_delta = "response.output_audio.delta" if turn.ga else "response.audio.delta"
         with self._section():
-            if self._turn is not turn:
+            if turn.halted or self._turn is not turn:
                 return False
             n_samples = len(pcm) // 2
             start, turn.samples = turn.samples, turn.samples + n_samples
@@ -1662,12 +1926,23 @@ class RealtimeSession:
         for pos in range(0, len(pcm), AUDIO_CHUNK_BYTES):
             chunk = pcm[pos:pos + AUDIO_CHUNK_BYTES]
 
-            def count(n: int = len(chunk) // 2) -> None:
+            def on_dequeue(n: int = len(chunk) // 2) -> None:
                 turn.delivered += n
+                # Runs on the writer thread when the message is taken off _out; cancelled/dropped
+                # queue entries never run it, so they never report a first-audio latency.
+                with self._section():
+                    if not turn.halted and turn.t_first_audio_delta is None:
+                        turn.t_first_audio_delta = time.monotonic()
             message = json.dumps({"type": audio_delta, "event_id": _id("event"), **ref,
                                   "delta": base64.b64encode(chunk).decode("ascii")})
             # Blocks while the client is behind. A cancel empties the queue, and the guard then stops this turn.
-            if not self.ws.send(message, tag=turn.tag, guard=lambda: self.turn_epoch == turn.epoch, on_dequeue=count):
+            if not self.ws.send(message, tag=turn.tag,
+                                guard=lambda: self.turn_epoch == turn.epoch and not turn.halted,
+                                on_dequeue=on_dequeue):
+                return False
+            with self._section():
+                halted = turn.halted
+            if halted:
                 return False
         return True
 

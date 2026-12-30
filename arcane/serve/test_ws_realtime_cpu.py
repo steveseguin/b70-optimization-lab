@@ -12,6 +12,7 @@ import contextlib
 import http.server
 import io
 import json
+import os
 import socket
 import struct
 import sys
@@ -684,6 +685,29 @@ class TextTests(unittest.TestCase):
         self.assertEqual(stream.push("Yes. "), ["Yes. "])
         self.assertEqual(stream.push("This is the longer follow up, and here is more. "), [])
         self.assertEqual(stream.flush(), ["This is the longer follow up, and here is more. "])
+
+    def test_cjk_opening_punctuation_and_unpunctuated(self):
+        for mark in "。！？；，、":
+            text = f"你好世界{mark}后面继续。"
+            for size in range(1, len(text) + 1):
+                parts = self.split(text, size)
+                self.assertEqual(parts[0], f"你好世界{mark}", (mark, size, parts))
+                self.assertEqual("".join(parts), text, (mark, size))
+
+        text = "第一句短一些，第二句跟着来。真的吗？当然！好；那就这么办、我们出发吧。最后一句收尾。"
+        baseline = self.split(text, 1)
+        self.assertEqual(baseline[0], "第一句短一些，")
+        self.assertEqual("".join(baseline), text)
+        for size in (2, 3, 5, 17, len(text)):
+            self.assertEqual(self.split(text, size), baseline)
+
+        unpunctuated = "今" * 140
+        for size in (1, 7, 140):
+            parts = self.split(unpunctuated, size)
+            self.assertEqual(parts[0], "今" * 60)
+            self.assertTrue(all(p for p in parts))
+            self.assertEqual("".join(parts), unpunctuated)
+        self.assertEqual(self.split("今日は良い天気ですね", 3), ["今日は良い天気ですね"])
 
     def test_truncate_clauses(self):
         clauses = [rt.Clause("Hello there. ", 0, 1000, 24000), rt.Clause("How are you today? ", 1000, 3000, 48000)]
@@ -2066,6 +2090,536 @@ class GaWireContractTests(SessionCase):
         self.assertIn("response.output_audio.delta", turn2_types)
         self.assertIn("response.output_audio.done", turn2_types)
         self.assertNotIn("response.audio.delta", turn2_types)
+
+
+class RealtimeLanguageLatencyTests(SessionCase):
+    STAGE_KEYS = ("commit_to_stt_ms", "stt_to_llm_first_tok_ms", "llm_first_tok_to_clause_ms",
+                  "clause_to_tts_ms", "tts_to_wire_ms", "total_first_audio_ms")
+
+    def assert_latency(self, lat, *, vad=False, status="completed"):
+        self.assertIsInstance(lat, dict)
+        for key in self.STAGE_KEYS:
+            self.assertIn(key, lat)
+            self.assertIsInstance(lat[key], (int, float), (key, lat))
+            self.assertGreaterEqual(lat[key], 0.0, key)
+        self.assertAlmostEqual(sum(lat[k] for k in self.STAGE_KEYS[:-1]), lat["total_first_audio_ms"], delta=0.05)
+        self.assertEqual(lat["status"], status)
+        self.assertIsInstance(lat["language"], str)
+        if vad:
+            self.assertIn("vad_hold_ms", lat)
+            self.assertGreaterEqual(lat["vad_hold_ms"], 0.0)
+        else:
+            self.assertNotIn("vad_hold_ms", lat)
+
+    def test_language_p3a_forwarding_and_omission(self):
+        self.session(FakeLlm([FIRST]))
+        self.assertNotIn("language", self.stt.calls[0][1])
+
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated.get("input_audio_transcription"), {"language": "fr"})
+        self.assertEqual(self.stt.calls[-2], ("config", {**self.s._stt_config(self.s.config)}))
+        self.assertEqual(self.stt.calls[-2][1]["language"], "fr")
+        self.assertEqual(self.stt.calls[-1], ("reset", 1))
+
+        self.send("session.update", session={"input_audio_transcription": {"language": "auto"}})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "auto")
+
+        expected_cleared_cfg = {
+            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000,
+            "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 96,
+            "pre_roll_ms": 224, "overhang_ms": 352, "onset_prob": 0.5, "offset_prob": 0.35,
+            "language": "",
+        }
+        # A session that once named a language explicitly resets STT to default with "language": "".
+        for clear in ("", None):
+            if clear is None:
+                self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+                self.until("session.updated")
+            before_configs = sum(1 for c in self.stt.calls if isinstance(c, tuple) and c[0] == "config")
+            self.send("session.update", session={"input_audio_transcription": {"language": clear}})
+            updated = self.until("session.updated")["session"]
+            after_configs = sum(1 for c in self.stt.calls if isinstance(c, tuple) and c[0] == "config")
+            self.assertEqual(after_configs, before_configs + 1)
+            self.assertEqual(self.stt.calls[-2], ("config", expected_cleared_cfg))
+            self.assertEqual(self.stt.calls[-2][1]["language"], "")
+            self.assertNotIn("input_audio_transcription", updated)
+        # Subsequent non-language STT reconfigurations still send the explicit reset (no stale retention).
+        self.send("session.update", session={"input_audio_sample_rate": 16000})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "")
+
+    def test_language_ga_nested_forwarding_and_conflict(self):
+        self.session(FakeLlm([FIRST]), wire_protocol="ga")
+        self.assertNotIn("transcription", self.s._session_payload()["audio"]["input"])
+        self.assertNotIn("language", self.s._stt_config(self.s.config))
+
+        self.send("session.update", session={
+            "audio": {"input": {"transcription": {"language": "de"}}},
+        })
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["audio"]["input"]["transcription"], {"language": "de"})
+        self.assertEqual(self.stt.calls[-2][1]["language"], "de")
+
+        before = dict(self.s.config)
+        self.send("session.update", session={
+            "input_audio_transcription": {"language": "fr"},
+            "audio": {"input": {"transcription": {"language": "es"}}},
+        }, event_id="conflict")
+        err = self.until("error")["error"]
+        self.assertEqual(err["type"], "invalid_request_error")
+        self.assertEqual(err["param"], "session.audio.input.transcription")
+        self.assertEqual(err["event_id"], "conflict")
+        self.assertEqual(self.s.config, before)
+
+    def test_language_invalid_rejected_cleanly(self):
+        self.session(FakeLlm([FIRST]))
+        before_config, before_calls = dict(self.s.config), list(self.stt.calls)
+        bad_values = [123, True, ["fr"], {"code": "fr"}, "fr\x00", "en\n", " fr", "french", "x" * 64, "auto1"]
+        idx = 0
+        for value in bad_values:
+            shapes = [
+                ({"input_audio_transcription": {"language": value}}, "session.input_audio_transcription.language"),
+                ({"audio": {"input": {"transcription": {"language": value}}}},
+                 "session.audio.input.transcription.language"),
+            ]
+            for payload, param in shapes:
+                eid = f"bad_lang_{idx}"
+                idx += 1
+                self.send("session.update", session=payload, event_id=eid)
+                err = self.until("error")["error"]
+                self.assertEqual(err["type"], "invalid_request_error", value)
+                self.assertEqual(err["code"], "invalid_value", value)
+                self.assertEqual(err["param"], param)
+                self.assertEqual(err["event_id"], eid)
+
+        for payload in ({"input_audio_transcription": "fr"},
+                        {"audio": {"input": {"transcription": ["fr"]}}}):
+            self.send("session.update", session=payload, event_id=f"bad_shape_{idx}")
+            err = self.until("error")["error"]
+            self.assertEqual(err["type"], "invalid_request_error")
+            self.assertEqual(err["event_id"], f"bad_shape_{idx}")
+            idx += 1
+        self.assertEqual(self.s.config, before_config)
+        self.assertEqual(self.stt.calls, before_calls)
+
+    def test_turn_latency_default_off_and_opt_in(self):
+        self.session(FakeLlm([FIRST], [FIRST]))
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("B70_REALTIME_LATENCY_EVENTS", None)
+            self.manual()
+            self.stt.on_commit = "What is up?"
+            self.commit()
+            self.send("response.create")
+            self.until("response.done")
+        self.assertNotIn("arcane.latency", [e["type"] for e in self.log])
+        self.assert_latency(self.s.last_turn_latency, vad=False)
+        self.assertEqual(self.s.stats()["last_turn_latency"], self.s.last_turn_latency)
+
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+            self.until("session.updated")
+            self.stt.on_commit = "Bonjour le monde"
+            self.commit()
+            self.send("response.create")
+            self.until("response.done")
+
+        lat_events = [i for i, e in enumerate(self.log) if e["type"] == "arcane.latency"]
+        self.assertEqual(len(lat_events), 1)
+        done_indices = [i for i, e in enumerate(self.log) if e["type"] == "response.done"]
+        self.assertEqual(len(done_indices), 2)
+        self.assertGreater(lat_events[0], done_indices[0])
+        self.assertLess(lat_events[0], done_indices[1])
+        self.assertEqual(self.log[lat_events[0]]["latency"], self.s.last_turn_latency)
+        self.assert_latency(self.s.last_turn_latency, vad=False)
+        self.assertEqual(self.s.last_turn_latency["language"], "fr")
+
+    def test_turn_latency_vad_includes_vad_hold_ms(self):
+        self.session(FakeLlm(["こんにちは、元気です。"]))
+        self.send("session.update", session={"input_audio_transcription": {"language": "ja"}})
+        self.until("session.updated")
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.stt.say("こんにちは", 320, 1280)
+            self.until("response.done")
+        self.assert_latency(self.s.last_turn_latency, vad=True)
+        self.assertEqual(self.s.last_turn_latency["language"], "ja")
+        self.assertIn("arcane.latency", [e["type"] for e in self.log])
+
+    def test_language_haw_and_yue_accepted(self):
+        for value, expected in (("haw", "haw"), ("yue", "yue"), ("HAW", "haw"), ("YUE", "yue"), ("", ""), (None, "")):
+            self.assertEqual(rt.RealtimeSession._validate_language(value, "p"), expected)
+        self.session(FakeLlm([FIRST]))
+        self.assertNotIn("language", self.s._stt_config(self.s.config))  # untouched session omits it
+        self.send("session.update", session={"input_audio_transcription": {"language": "haw"}})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "haw")
+        self.send("session.update", session={"audio": {"input": {"transcription": {"language": "yue"}}}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["audio"]["input"]["transcription"], {"language": "yue"})
+        self.assertEqual(self.stt.calls[-2][1]["language"], "yue")
+
+    def test_monolingual_ready_rejects_non_english_synchronously(self):
+        self.session(FakeLlm([FIRST]))
+        self.stt.on_event({"type": "ready", "multilingual": False})
+        self.assertIs(self.s._stt_multilingual, False)
+        cases = [
+            ({"input_audio_transcription": {"language": "fr"}}, "session.input_audio_transcription.language"),
+            ({"audio": {"input": {"transcription": {"language": "yue"}}}},
+             "session.audio.input.transcription.language"),
+            ({"input_audio_transcription": {"language": "auto"}}, "session.input_audio_transcription.language"),
+        ]
+        for i, (payload, param) in enumerate(cases):
+            before_config = dict(self.s.config)
+            before_calls = list(self.stt.calls)
+            mark = len(self.log)
+            self.send("session.update", session=payload, event_id=f"mono_{i}")
+            err = self.until("error")["error"]
+            self.assertEqual((err["type"], err["code"], err["param"], err["event_id"]),
+                             ("invalid_request_error", "invalid_value", param, f"mono_{i}"))
+            self.assertEqual(self.s.config, before_config)
+            self.assertEqual(self.stt.calls, before_calls)
+            self.assertNotIn("session.updated", [e["type"] for e in self.log[mark:]])
+
+        for ok_lang in ("en", "english"):
+            self.send("session.update", session={"input_audio_transcription": {"language": ok_lang}})
+            self.until("session.updated")
+            self.assertEqual(self.stt.calls[-2][1]["language"], ok_lang)
+
+        # Unknown multilingual capability (ready without the field) keeps the permissive path.
+        self.stt.on_event({"type": "ready", "sample_rate": 16000})
+        self.assertIsNone(self.s._stt_multilingual)
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        self.until("session.updated")
+
+    def test_async_stt_config_error_rolls_back_config(self):
+        self.session(FakeLlm([FIRST]))
+        before = dict(self.s.config)
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "haw"}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated.get("input_audio_transcription"), {"language": "haw"})
+        self.assertTrue(self.s._stt_language_sent)
+
+        self.stt.on_event({"type": "error",
+                           "message": "unknown language: use 'auto', a supported ISO 639 code or an English language name"})
+        err = self.until("error")["error"]
+        self.assertIn("unknown language", err["message"])
+        self.assertEqual(self.s.config, before)
+        self.assertFalse(self.s._stt_language_sent)
+        with self.s._lock:
+            seq = self.s._reset_pending
+        self.assertIsNotNone(seq)
+        self.stt.ack(seq)
+        self.sync()
+        self.assertIsNone(self.s._reset_pending)
+
+        # A transcribe error is not a config error and leaves config alone.
+        self.stt.on_event({"type": "error", "message": "transcribe failed: unrelated"})
+        self.until("error")
+        self.assertEqual(self.s.config, before)
+
+    def test_overlapping_stt_config_reject_first_keeps_fr(self):
+        self.session(FakeLlm([FIRST]))
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        self.until("session.updated")
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        self.until("session.updated")
+        resets = [c[1] for c in self.stt.calls if isinstance(c, tuple) and c[0] == "reset"]
+        self.assertEqual(len(resets), 2)
+        seq1, seq2 = resets
+        with self.s._lock:
+            self.assertEqual(len(self.s._pending_stt_configs), 2)
+
+        self.stt.on_event({"type": "error", "code": "invalid_language", "message": "unknown language: yue"})
+        self.until("error")
+        self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "fr"})
+        self.assertTrue(self.s._stt_language_sent)
+
+        self.stt.ack(seq1)
+        self.sync()
+        self.stt.ack(seq2)
+        self.sync()
+        with self.s._lock:
+            self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "fr"})
+            self.assertTrue(self.s._stt_language_sent)
+            self.assertEqual(len(self.s._pending_stt_configs), 0)
+            self.assertIsNone(self.s._reset_pending)
+
+    def test_stt_configure_sync_raise_rolls_back_stt_keys_only(self):
+        self.session(FakeLlm([FIRST]), instructions="orig")
+        self.send("session.update", session={"input_audio_transcription": {"language": "en"}})
+        self.until("session.updated")
+        self.assertTrue(self.s._stt_language_sent)
+        before = dict(self.s.config)
+        self.stt.auto_ack = False
+
+        def fail_configure(**config):
+            raise RuntimeError("sync config reject")
+
+        self.stt.configure = fail_configure
+        mark = len(self.log)
+        self.send("session.update", session={
+            "instructions": "new instructions",
+            "input_audio_transcription": {"language": "yue"},
+        })
+        err = self.until("error")["error"]
+        self.assertEqual(err["code"], "stt_unavailable")
+        with self.assertRaises(ws.WsClosed):
+            self.until("never")
+
+        self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "en"})
+        self.assertEqual(self.s.config["turn_detection"], before["turn_detection"])
+        self.assertTrue(self.s._stt_language_sent)
+        self.assertEqual(self.s.config["instructions"], "new instructions")  # only STT keys revert
+        self.assertEqual(len(self.s._pending_stt_configs), 0)
+        self.assertNotIn("session.updated", [e["type"] for e in self.log[mark:]])
+
+    def test_stt_configure_inline_reject_no_session_updated(self):
+        self.session(FakeLlm([FIRST]))
+        before = dict(self.s.config)
+        self.assertFalse(self.s._stt_language_sent)
+        orig_configure = self.stt.configure
+
+        def reject_inline(**config):
+            orig_configure(**config)
+            self.stt.on_event({"type": "error", "code": "invalid_language",
+                               "message": "unknown language: yue"})
+
+        self.stt.configure = reject_inline
+        mark = len(self.log)
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        err = self.until("error")["error"]
+        self.assertIn("unknown language", err["message"])
+        self.sync()
+
+        new_types = [e["type"] for e in self.log[mark:]]
+        self.assertIn("error", new_types)
+        self.assertNotIn("session.updated", new_types)
+        self.assertEqual(self.s.config, before)
+        self.assertFalse(self.s._stt_language_sent)
+        self.assertEqual(len(self.s._pending_stt_configs), 0)
+        self.assertIsNone(self.s._reset_pending)  # reset still ran and was auto-acked
+        self.assertNotEqual(self.s.state, "CLOSED")
+
+    def test_stt_config_reject_preserves_newer_instructions(self):
+        self.session(FakeLlm([FIRST]), instructions="orig")
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        self.until("session.updated")
+        resets = [c[1] for c in self.stt.calls if isinstance(c, tuple) and c[0] == "reset"]
+        self.assertEqual(len(resets), 1)
+        seq = resets[0]
+
+        self.send("session.update", session={"instructions": "keep me", "voice": "af_bella"})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["instructions"], "keep me")
+
+        self.stt.on_event({"type": "error", "code": "config_rejected", "message": "config rejected: language"})
+        self.until("error")
+        with self.s._lock:
+            self.assertEqual(self.s.config["instructions"], "keep me")
+            self.assertEqual(self.s.config["voice"], "af_bella")
+            self.assertNotIn("input_audio_transcription", self.s.config)
+            self.assertFalse(self.s._stt_language_sent)
+            self.assertEqual(len(self.s._pending_stt_configs), 0)
+
+        self.stt.ack(seq)
+        self.sync()
+        self.assertIsNone(self.s._reset_pending)
+        self.assertEqual(self.s.config["instructions"], "keep me")
+
+    def test_cancelled_queued_audio_never_sets_first_audio_latency(self):
+        self.session(FakeLlm(["word " * 40]), client=False)
+        parser = server_parser()
+        while json.loads(self.read_exactly(parser)[1])["type"] != "session.created":
+            pass
+        blocker_taken = threading.Event()
+        release_writer = threading.Event()
+        def hold_writer():
+            blocker_taken.set()
+            release_writer.wait(WAIT)
+        # Hold the writer thread deterministically so audio deltas stay queued on _out.
+        self.s.ws.send("hold", on_dequeue=hold_writer)
+        wait_for(blocker_taken)
+
+        try:
+            self.stt.say("Go")
+            with self.s.ws._cond:
+                ready = self.s.ws._cond.wait_for(
+                    lambda: sum(1 for item in self.s.ws._out if item.tag and item.tag.startswith("audio:")) >= 1,
+                    timeout=WAIT)
+                self.assertTrue(ready, "audio deltas never reached the socket queue")
+
+            with self.s._section():
+                turn = self.s._turn
+                self.assertIsNotNone(turn)
+                self.assertIsNone(turn.t_first_audio_delta)
+                self.s._end_turn(turn, "cancelled")
+
+            self.assertIsNone(turn.t_first_audio_delta)
+            self.assertEqual(turn.delivered, 0)
+            self.assertEqual(self.s.last_turn_latency["status"], "cancelled")
+            self.assertIsNone(self.s.last_turn_latency["total_first_audio_ms"])
+            self.assertIsNone(self.s.last_turn_latency["tts_to_wire_ms"])
+            self.assertFalse([i for i in self.s.ws._out if i.tag == turn.tag])
+        finally:
+            release_writer.set()
+
+        self.raw.close()
+        self.s.close()
+        self.runner.join(WAIT)
+        self.s.ws._writer.join(WAIT)
+
+    def test_pending_audio_metadata_bounded_over_600_manual_transcripts(self):
+        self.session(FakeLlm([FIRST]))
+        self.manual()
+        for i in range(600):
+            self.commit()
+            self.stt.on_event({"type": "final", "text": f"utterance {i}", "t1_ms": i * 1000})
+            self.until("conversation.item.input_audio_transcription.completed")
+
+        with self.s._lock:
+            self.assertLessEqual(len(self.s.items), rt._MAX_ITEMS)
+            self.assertLessEqual(len(self.s._pending_audio_items), rt._MAX_ITEMS)
+            live_ids = {item.id for item in self.s.items}
+            self.assertTrue(all(item.id in live_ids for item in self.s._pending_audio_items))
+            self.assertEqual(self.s._pending_audio_items[-1].text, "utterance 599")
+            self.assertIsNone(self.s._reset_pending)
+
+    def test_timing_invalidated_by_discard_empty_change_and_text_only(self):
+        self.session(FakeLlm([FIRST], [FIRST], [FIRST], [FIRST], [FIRST]))
+        self.manual()
+        self.commit()
+        self.send("response.create")
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "Bonjour", "t1_ms": 200, "language": "fr"})
+        self.until("response.done")
+        self.assert_latency(self.s.last_turn_latency)
+        self.assertEqual(self.s.last_turn_latency["language"], "fr")
+
+        # 1. Text-only turn never inherits audio timing or the sticky "fr".
+        self.send("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Text only"}]})
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+        self.assertNotIn("vad_hold_ms", self.s.last_turn_latency)
+
+        # 2. Discarded audio invalidates pending timing.
+        self.commit()
+        self.send("input_audio_buffer.clear")
+        self.until("input_audio_buffer.cleared")
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+
+        # 3. Empty/suppressed transcript invalidates pending timing.
+        self.commit()
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "", "t1_ms": 400, "language": "fr"})
+        self.until("conversation.item.input_audio_transcription.completed")
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+
+        # 4. Language change clears an already-transcribed but not-yet-answered audio item's timing/language.
+        self.commit()
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "Salut", "t1_ms": 500, "language": "fr"})
+        self.until("conversation.item.input_audio_transcription.completed")
+        self.sync()
+        with self.s._lock:
+            self.assertEqual(len(self.s._pending_audio_items), 1)
+        self.send("session.update", session={"input_audio_transcription": {"language": "de"}})
+        self.until("session.updated")
+        with self.s._lock:
+            self.assertEqual(self.s._pending_audio_items, [])
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+        self.assertEqual(len(self.llm.calls), 5)
+
+    def test_back_to_back_utterances_interrupt_false_keep_independent_timing(self):
+        self.session(FakeLlm(["First reply here. "], ["Second reply here. "]))
+        self.send("session.update", session={"turn_detection": {"interrupt_response": False}})
+        self.until("session.updated")
+        entered, gate = threading.Event(), threading.Event()
+
+        def before_tx(_cancel):
+            before_tx.count += 1
+            if before_tx.count == 1:
+                entered.set()
+                gate.wait(WAIT)
+        before_tx.count = 0
+        self.llm.before_tx = before_tx
+
+        turns = []
+        orig_start = self.s._start_turn
+
+        def record_start(spec=None):
+            orig_start(spec)
+            if self.s._turn is not None:
+                turns.append(self.s._turn)
+
+        try:
+            with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}), \
+                    unittest.mock.patch.object(self.s, "_start_turn", side_effect=record_start):
+                self.stt.vad("speech_start", 0)
+                self.stt.vad("speech_end", 500)
+                self.stt.on_event({"type": "final", "text": "Un", "t1_ms": 500, "language": "fr"})
+                self.assertTrue(entered.wait(WAIT))
+                self.until("response.created")
+                self.stt.vad("speech_start", 900)
+                self.stt.vad("speech_end", 1500)
+                self.stt.on_event({"type": "final", "text": "Zwei", "t1_ms": 1500, "language": "de"})
+                self.sync()
+                self.assertEqual(len(turns), 1)  # turn 2 waits for turn 1
+                gate.set()
+                self.assertEqual(self.until("response.done")["response"]["status"], "completed")
+                self.assertEqual(self.until("response.done")["response"]["status"], "completed")
+        finally:
+            gate.set()
+
+        self.assertEqual(len(turns), 2)
+        self.assertLess(turns[0].t_commit, turns[1].t_commit)
+        self.assertLessEqual(turns[0].t_stt_done, turns[1].t_stt_done)
+        self.assertEqual((turns[0].language, turns[1].language), ("fr", "de"))
+        self.assertEqual(turns[0].vad_hold_ms, 352.0)
+        self.assertEqual(turns[1].vad_hold_ms, 352.0)
+        lats = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+        self.assertEqual([l["language"] for l in lats], ["fr", "de"])
+        for lat in lats:
+            self.assert_latency(lat, vad=True)
+
+    def test_cancelled_or_failed_turn_without_audio_reports_none_and_status(self):
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.session(FakeLlm([HOLD], [RuntimeError("tts llm boom")]))
+            self.stt.say("Go")
+            self.assertTrue(self.llm.holding.wait(WAIT))
+            self.send("response.cancel")
+            self.assertEqual(self.until("response.done")["response"]["status"], "cancelled")
+            lat = self.s.last_turn_latency
+            self.assertEqual(lat["status"], "cancelled")
+            self.assertIsNone(lat["total_first_audio_ms"])
+            self.assertIsNone(lat["tts_to_wire_ms"])
+            self.assertIsNone(lat["clause_to_tts_ms"])
+            lat_events = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+            self.assertEqual(lat_events[-1], lat)
+
+            self.stt.say("Again", 2000, 3000)
+            self.assertEqual(self.until("response.done")["response"]["status"], "failed")
+            lat2 = self.s.last_turn_latency
+            self.assertEqual(lat2["status"], "failed")
+            self.assertIsNone(lat2["total_first_audio_ms"])
+            lat_events = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+            self.assertEqual(len(lat_events), 2)
+            self.assertEqual(lat_events[-1], lat2)
 
 
 class ShutdownTests(SessionCase):

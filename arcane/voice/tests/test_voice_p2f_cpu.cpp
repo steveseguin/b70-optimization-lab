@@ -2758,6 +2758,386 @@ TEST_CASE(ws_speculative_silence_ms_and_streaming_first_sentence) {
     w->close();
 }
 
+// A full-size-window multilingual checkpoint small enough to run in milliseconds, with weights set by
+// hand. Embeddings are one-hot, the encoder is zero, and self-attention averages what was fed so far.
+// Language and task tokens also carry one text token each, so the output spells out the prompt:
+// "langfr transcribed". A script instead forces the given tokens through the position embeddings.
+struct ScriptedWhisper {
+    static constexpr int kEot = 24, kSot = 25, kEn = 26, kFr = 27, kDe = 28, kHaw = 29, kTranslate = 30,
+                         kTranscribe = 31, kNoSpeech = 32, kNoTimestamps = 33;
+    static constexpr size_t kDim = 36, kPositions = 60, kVocabSize = 34 + 1501;
+
+    int detected = kFr;        // most likely token after <|startoftranscript|>
+    float no_speech = 0.0f;    // strength of <|nospeech|> there; `detected` has 10
+    bool confident = true;     // false: the scripted tokens barely beat every other text token
+    std::vector<int> script;   // tokens to emit; empty = echo the prompt
+    size_t n_mels = 80;
+
+    void write(const std::string& dir) const {
+        std::map<std::string, std::pair<std::vector<size_t>, std::vector<float>>> t;
+        const auto zeros = [&](const std::string& name, std::vector<size_t> shape) -> std::vector<float>& {
+            size_t n = 1;
+            for (size_t d : shape) n *= d;
+            auto& e = t[name];
+            e = {std::move(shape), std::vector<float>(n, 0.0f)};
+            return e.second;
+        };
+        const auto norm = [&](const std::string& p, float scale) {
+            for (float& v : zeros(p + ".weight", {kDim})) v = scale;
+            zeros(p + ".bias", {kDim});
+        };
+        const auto identity = [&](const std::string& name) {
+            for (size_t i = 0; i < kDim; ++i) t.at(name).second[i * kDim + i] = 1.0f;
+        };
+        zeros("model.encoder.conv1.weight", {kDim, n_mels, 3});
+        zeros("model.encoder.conv1.bias", {kDim});
+        zeros("model.encoder.conv2.weight", {kDim, kDim, 3});
+        zeros("model.encoder.conv2.bias", {kDim});
+        zeros("model.encoder.embed_positions.weight", {1500, kDim});
+        norm("model.encoder.layer_norm", 1.0f);
+        norm("model.decoder.layer_norm", 12.0f);
+        for (const std::string side : {"encoder", "decoder"}) {
+            const std::string p = "model." + side + ".layers.0.";
+            for (const std::string attn : {"self_attn", "encoder_attn"}) {
+                if (side == "encoder" && attn == "encoder_attn") continue;
+                for (const std::string proj : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
+                    zeros(p + attn + "." + proj + ".weight", {kDim, kDim});
+                    if (proj != "k_proj") zeros(p + attn + "." + proj + ".bias", {kDim});
+                }
+                norm(p + attn + "_layer_norm", 1.0f);
+            }
+            zeros(p + "fc1.weight", {8, kDim});
+            zeros(p + "fc1.bias", {8});
+            zeros(p + "fc2.weight", {kDim, 8});
+            zeros(p + "fc2.bias", {kDim});
+            norm(p + "final_layer_norm", 1.0f);
+        }
+        identity("model.decoder.layers.0.self_attn.v_proj.weight");
+        identity("model.decoder.layers.0.self_attn.out_proj.weight");
+
+        auto& embed = zeros("model.decoder.embed_tokens.weight", {kVocabSize, kDim});
+        for (size_t i = 0; i < 34; ++i) embed[i * kDim + i] = 1.0f;
+        for (int l = 0; l < 4; ++l) embed[static_cast<size_t>(kEn + l) * kDim + static_cast<size_t>(l)] = 1.5f;
+        embed[static_cast<size_t>(kTranslate) * kDim + 4] = embed[static_cast<size_t>(kTranscribe) * kDim + 5] = 1.0f;
+
+        auto& pos = zeros("model.decoder.embed_positions.weight", {kPositions, kDim});
+        const auto at = [&](size_t p, int c) -> float& { return pos[p * kDim + static_cast<size_t>(c)]; };
+        at(0, detected) = 10.0f;
+        at(0, kNoSpeech) = no_speech;
+        // The first generated token is scored at position 3, after the four prompt tokens.
+        if (script.empty()) {
+            for (int l = 0; l < 4; ++l) at(4, l) = -40.0f; // the language was said, now the task
+            at(5, kEot) = 40.0f;
+        }
+        for (size_t i = 0; i < script.size(); ++i) {
+            if (!confident) for (int c = 0; c < kEot; ++c) at(3 + i, c) = 37.0f;
+            at(3 + i, script[i]) = 40.0f;
+        }
+        if (!script.empty()) at(3 + script.size(), kEot) = 40.0f;
+
+        std::string head = "{";
+        size_t off = 0;
+        for (const auto& [name, e] : t) {
+            std::string shape;
+            for (size_t d : e.first) shape += (shape.empty() ? "" : ",") + std::to_string(d);
+            const size_t bytes = e.second.size() * 4;
+            head += (off ? ",\"" : "\"") + name + "\":{\"dtype\":\"F32\",\"shape\":[" + shape + "],\"data_offsets\":[" +
+                    std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+        }
+        head += "}";
+        std::ofstream f(dir + "/model.safetensors", std::ios::binary);
+        const uint64_t n = head.size();
+        f.write(reinterpret_cast<const char*>(&n), 8);
+        f.write(head.data(), static_cast<std::streamsize>(head.size()));
+        for (const auto& [name, e] : t) {
+            f.write(reinterpret_cast<const char*>(e.second.data()), static_cast<std::streamsize>(e.second.size() * 4));
+        }
+        if (!f) throw std::runtime_error("cannot write " + dir);
+
+        const auto text = [&](const std::string& name, const std::string& body) {
+            std::ofstream o(dir + "/" + name, std::ios::binary);
+            o << body;
+            if (!o) throw std::runtime_error("cannot write " + name);
+        };
+        text("config.json",
+             R"({"d_model":36,"encoder_attention_heads":2,"decoder_attention_heads":2,"encoder_ffn_dim":8,"decoder_ffn_dim":8,)"
+             R"("encoder_layers":1,"decoder_layers":1,"num_mel_bins":)" + std::to_string(n_mels) +
+             R"(,"max_source_positions":1500,"max_target_positions":60,"vocab_size":1535,"activation_function":"gelu",)"
+             R"("decoder_start_token_id":25,"eos_token_id":24,"suppress_tokens":[25,26,27,28,29,30,31,32,33]})");
+        text("generation_config.json",
+             R"({"is_multilingual":true,"no_timestamps_token_id":33,"task_to_id":{"transcribe":31,"translate":30},)"
+             R"("lang_to_id":{"<|en|>":26,"<|fr|>":27,"<|de|>":28,"<|haw|>":29}})");
+        text("added_tokens.json", R"({"<|nospeech|>":32,"<|0.00|>":34})");
+        std::string vocab = R"({"":23,"<|endoftext|>":24)";
+        const std::vector<std::string> words = {"langen", "langfr", "langde", "langhaw", "translated", "transcribed",
+                                                "thank", "you", "good", "night"};
+        for (size_t i = 0; i < 23; ++i) {
+            vocab += ",\"\\u0120" + (i < words.size() ? words[i] : "w" + std::to_string(i)) + "\":" + std::to_string(i);
+        }
+        text("vocab.json", vocab + "}");
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Language and task: HTTP, WebSocket and CLI
+// ---------------------------------------------------------------------------
+struct ScriptedServer {
+#ifdef _WIN32
+    static constexpr const char* kName = "multi x"; // no quotes in Windows file names
+#else
+    static constexpr const char* kName = "multi \"x\""; // needs JSON escaping
+#endif
+    TempDir tmp;
+    std::unique_ptr<stt::WhisperSTT> whisper;
+    std::unique_ptr<srv_ns::VoiceServer> srv;
+    ScriptedServer(const ScriptedWhisper& model, srv_ns::ServerConfig cfg, const std::string& name = kName) {
+        const std::string dir = tmp.path + "/" + name;
+        fs::create_directories(dir);
+        model.write(dir);
+        whisper = std::make_unique<stt::WhisperSTT>(dir, stt::WhisperOptions{2});
+        auto& silero = SharedModels::instance().silero;
+        if (!silero.ready()) silero.load(need_file("silero-vad-v5/silero_vad_16k.safetensors"));
+        srv = std::make_unique<srv_ns::VoiceServer>(std::move(cfg), nullptr, nullptr, whisper.get(), &silero);
+        srv->start();
+    }
+    ~ScriptedServer() { srv->stop(); }
+    uint16_t port() const { return srv->port(); }
+};
+
+std::vector<float> noise_pcm(size_t n, float amp) {
+    std::vector<float> x(n);
+    uint32_t s = 12345;
+    for (float& v : x) {
+        s = s * 1664525u + 1013904223u;
+        v = amp * (static_cast<float>(s >> 16) / 32768.0f - 1.0f);
+    }
+    return x;
+}
+
+TEST_CASE(http_language_and_task_multilingual) {
+    ScriptedServer rs(ScriptedWhisper{}, base_cfg());
+    const uint16_t p = rs.port();
+    const std::string pcm = s16_bytes_string(noise_pcm(8000, 0.1f)), url = "/v1/audio/transcriptions";
+    const auto post = [&](const std::string& query) { return http_req(p, "POST", url + query, {{"Content-Type", "audio/pcm"}}, pcm); };
+    struct Want { const char *query, *text, *language; };
+    for (const Want& w : {Want{"", "langfr transcribed", "fr"}, Want{"?language=", "langfr transcribed", "fr"},
+                          Want{"?language=auto", "langfr transcribed", "fr"}, Want{"?language=de", "langde transcribed", "de"},
+                          Want{"?language=German", "langde transcribed", "de"}, Want{"?language=en&task=translate", "langen translated", "en"},
+                          Want{"?task=translate", "langfr translated", "fr"}, Want{"?task=transcribe", "langfr transcribed", "fr"}}) {
+        const HttpResp r = post(w.query);
+        CHECK_MSG(r.status == 200, w.query << ": " << r.status << " " << r.body);
+        const auto j = parse_json(r.body);
+        CHECK_MSG(j.at("text").text == w.text && j.at("language").text == w.language, w.query << ": " << r.body);
+    }
+    for (const char* bad : {"?language=es", "?language=klingon", "?language=%22%ff", "?task=", "?task=summarize", "?language=de&task=Translate"}) {
+        const HttpResp r = post(bad);
+        CHECK_MSG(r.status == 400 && !parse_json(r.body).at("error").text.empty(), bad << ": " << r.status << " " << r.body);
+        CHECK(srv_ns::is_valid_utf8(r.body));
+    }
+    const auto v = parse_json(post("?response_format=verbose_json&task=translate&language=de").body);
+    CHECK(v.at("task").text == "translate" && v.at("language").text == "de");
+    CHECK(v.at("language_probability").text == "1" && std::stod(v.at("no_speech_prob").text) < 0.1);
+    CHECK(std::stod(v.at("avg_logprob").text) <= 0.0 && v.at("x_arcane").at("model").text == ScriptedServer::kName);
+    CHECK(post("?response_format=text&language=de").body == "langde transcribed");
+
+    // Multipart fields, which win over the query.
+    const std::string bnd = "ArcaneLang1", ct = "multipart/form-data; boundary=" + bnd;
+    const std::vector<uint8_t> wav_v = encode_wav_pcm16(noise_pcm(8000, 0.1f), 16000);
+    const std::string wav(wav_v.begin(), wav_v.end());
+    const HttpResp mp = http_req(p, "POST", url + "?language=en", {{"Content-Type", ct}},
+        build_multipart(bnd, {{"file", "audio/wav", wav}, {"language", "", " haw "}, {"task", "", "translate"}}));
+    CHECK(mp.status == 200 && parse_json(mp.body).at("text").text == "langhaw translated");
+    CHECK(http_req(p, "POST", url, {{"Content-Type", ct}},
+        build_multipart(bnd, {{"file", "audio/wav", wav}, {"task", "", "dance"}})).status == 400);
+
+    // Digital silence: no text and no language claimed.
+    const auto quiet = parse_json(http_req(p, "POST", url, {{"Content-Type", "audio/pcm"}}, std::string(3200, '\0')).body);
+    CHECK(quiet.at("text").text.empty() && quiet.at("language").text.empty());
+
+    const auto h = parse_json(http_req(p, "GET", "/health").body);
+    CHECK(h.at("stt_model").text == ScriptedServer::kName && h.at("multilingual").b);
+    const auto m = parse_json(http_req(p, "GET", "/v1/models").body);
+    CHECK(m.at("object").text == "list" && m.at("stt_model").text == ScriptedServer::kName && m.at("multilingual").b);
+    CHECK(m.at("data").arr.size() == 1 && m.at("data").arr[0].at("languages").arr.size() == 4);
+    CHECK(http_req(p, "POST", "/v1/models", {}, "x").status == 405);
+}
+
+#ifndef _WIN32 // POSIX file names are arbitrary bytes
+TEST_CASE(model_name_with_invalid_utf8_is_advertised_as_valid_json) {
+    ScriptedServer rs(ScriptedWhisper{}, base_cfg(), "bad\xFF\"\xC3(\xC3\xA9");
+    const std::string R = "\xEF\xBF\xBD", want = "bad" + R + "\"" + R + "(\xC3\xA9";
+    CHECK(rs.whisper->name() == want);
+    const uint16_t p = rs.port();
+    const HttpResp h = http_req(p, "GET", "/health"), m = http_req(p, "GET", "/v1/models");
+    const HttpResp v = http_req(p, "POST", "/v1/audio/transcriptions?response_format=verbose_json", {{"Content-Type", "audio/pcm"}},
+                                s16_bytes_string(noise_pcm(8000, 0.1f)));
+    for (const HttpResp* r : {&h, &m, &v}) CHECK_MSG(srv_ns::is_valid_utf8(r->body), r->body);
+    CHECK(parse_json(h.body).at("stt_model").text == want);
+    CHECK(parse_json(m.body).at("stt_model").text == want && parse_json(m.body).at("data").arr.at(0).at("id").text == want);
+    CHECK(v.status == 200 && parse_json(v.body).at("x_arcane").at("model").text == want);
+}
+#endif
+
+TEST_CASE(http_hallucination_gate_returns_empty_text) {
+    ScriptedWhisper w;
+    w.no_speech = 14.0f;
+    w.confident = false;
+    w.script = {6, 7};
+    ScriptedServer rs(w, base_cfg());
+    const std::string pcm = s16_bytes_string(noise_pcm(8000, 0.1f));
+    const HttpResp r = http_req(rs.port(), "POST", "/v1/audio/transcriptions?response_format=verbose_json", {{"Content-Type", "audio/pcm"}}, pcm);
+    const auto j = parse_json(r.body);
+    CHECK(r.status == 200 && j.at("text").text.empty() && j.at("segments").arr.empty());
+    CHECK(std::stod(j.at("no_speech_prob").text) > 0.6);
+}
+
+TEST_CASE(server_default_language_and_min_rms) {
+    srv_ns::ServerConfig cfg = base_cfg();
+    cfg.stt_language = "german";
+    cfg.stt_min_rms = 0.001f;
+    ScriptedServer rs(ScriptedWhisper{}, cfg);
+    const uint16_t p = rs.port();
+    const std::string hiss = s16_bytes_string(noise_pcm(8000, 0.0005f)), speech = s16_bytes_string(noise_pcm(8000, 0.1f));
+    const auto text = [&](const std::string& query, const std::string& body) {
+        return parse_json(http_req(p, "POST", "/v1/audio/transcriptions" + query, {{"Content-Type", "audio/pcm"}}, body).body).at("text").text;
+    };
+    CHECK(text("", speech) == "langde transcribed" && text("?language=auto", speech) == "langfr transcribed");
+    CHECK(text("", hiss) == "langde transcribed"); // uploads are not level-gated
+
+    auto ws = WsClient::connect_to(p);
+    (void)ws->recv_next_json("ready");
+    const auto commit = [&](const std::string& body) {
+        ws->send_binary(body);
+        ws->send_text(R"({"type":"commit"})");
+        return ws->recv_next_json("final");
+    };
+    ws->send_text(R"({"type":"config","vad":"off"})");
+    CHECK(commit(hiss).at("text").text.empty());
+    CHECK(commit(speech).at("text").text == "langde transcribed");
+    ws->send_text(R"({"type":"config","language":"auto"})");
+    CHECK(commit(speech).at("language").text == "fr");
+    ws->send_text(R"({"type":"config","language":""})"); // back to the server default
+    CHECK(commit(speech).at("language").text == "de");
+
+    cfg.stt_language = "es";
+    CHECK(throws_any([&] { srv_ns::VoiceServer bad(cfg, nullptr, nullptr, rs.whisper.get(), nullptr); }));
+    for (float bad : {-0.1f, 1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        srv_ns::ServerConfig c = base_cfg();
+        c.stt_min_rms = bad;
+        CHECK(throws_any([&] { srv_ns::validate_config(c); }));
+    }
+}
+
+TEST_CASE(ws_language_and_task_multilingual) {
+    ScriptedServer rs(ScriptedWhisper{}, base_cfg());
+    auto ws = WsClient::connect_to(rs.port());
+    CHECK(ws->recv_next_json("ready").at("multilingual").b);
+    const std::string pcm = s16_bytes_string(noise_pcm(8000, 0.1f));
+    const auto commit = [&] {
+        ws->send_binary(pcm);
+        ws->send_text(R"({"type":"commit"})");
+        return ws->recv_next_json("final");
+    };
+    ws->send_text(R"({"type":"config","vad":"off"})");
+    auto f = commit();
+    CHECK(f.at("text").text == "langfr transcribed" && f.at("language").text == "fr" && f.at("reason").text == "commit");
+    ws->send_text(R"({"type":"config","language":"de","task":"translate"})");
+    f = commit();
+    CHECK(f.at("text").text == "langde translated" && f.at("language").text == "de");
+    // A rejected frame changes nothing, including its valid members and buffered audio.
+    ws->send_binary(pcm);
+    for (const char* bad : {R"("language":"klingon")", R"("language":null)", R"("language":7)", R"("language":"en","task":"sing")",
+                            R"("language":"en","task":null)", R"("task":"")", R"("language":"en","overhang_ms":1)"}) {
+        ws->send_text(std::string(R"({"type":"config",)") + bad + "}");
+        CHECK(!ws->recv_next_json("error").at("message").text.empty());
+    }
+    ws->send_text(R"({"type":"commit"})");
+    CHECK(ws->recv_next_json("final").at("text").text == "langde translated");
+    ws->send_text(R"({"type":"config","vad":"off"})"); // absent members keep their values
+    CHECK(commit().at("text").text == "langde translated");
+    // An empty commit decodes nothing, so it names no language.
+    ws->send_text(R"({"type":"commit"})");
+    CHECK(ws->recv_next_json("final").obj.count("language") == 0);
+
+    // The same through the VAD path.
+    ws->send_text(R"({"type":"config","vad":"silero","onset_prob":0,"offset_prob":0,"partial_interval_ms":0,"language":"auto","task":"transcribe"})");
+    ws->send_binary(pcm);
+    CHECK(ws->recv_next_json("vad").at("state").text == "speech_start");
+    ws->send_text(R"({"type":"commit"})");
+    CHECK(ws->recv_next_json("vad").at("state").text == "speech_end");
+    f = ws->recv_next_json("final");
+    CHECK(f.at("text").text == "langfr transcribed" && f.at("language").text == "fr");
+}
+
+TEST_CASE(english_only_language_and_task_contract) {
+    RunningServer rs(base_cfg(), true);
+    const uint16_t p = rs.port();
+    const std::string pcm = s16_bytes_string(noise_pcm(16000, 0.1f)), url = "/v1/audio/transcriptions";
+    const auto post = [&](const std::string& query) { return http_req(p, "POST", url + query, {{"Content-Type", "audio/pcm"}}, pcm); };
+    // Without a language the body is exactly the original {"text":...}.
+    for (const char* plain : {"", "?language=", "?task=transcribe", "?response_format=json"}) {
+        const HttpResp r = post(plain);
+        CHECK_MSG(r.status == 200, plain << ": " << r.body);
+        const auto j = parse_json(r.body);
+        CHECK_MSG(j.obj.size() == 1 && r.body == "{\"text\":\"" + srv_ns::detail::json_escape(j.at("text").text) + "\"}", plain << ": " << r.body);
+    }
+    for (const char* named : {"?language=en", "?language=English", "?language=auto"}) {
+        const HttpResp r = post(named);
+        const auto j = parse_json(r.body);
+        CHECK_MSG(r.status == 200 && j.obj.size() == 2 && j.at("language").text == "en" && j.obj.count("text"), named << ": " << r.body);
+    }
+    CHECK(parse_json(post("?response_format=verbose_json").body).at("language").text == "en");
+    for (const char* bad : {"?language=fr", "?language=xx", "?task=translate", "?task=sing"}) CHECK(post(bad).status == 400);
+    const auto h = parse_json(http_req(p, "GET", "/health").body);
+    CHECK(h.at("stt_model").text == "whisper-tiny-en" && !h.at("multilingual").b);
+    const auto m = parse_json(http_req(p, "GET", "/v1/models").body);
+    CHECK(m.at("data").arr.size() == 2 && m.at("data").arr[1].at("id").text == "whisper-tiny-en" && !m.at("multilingual").b);
+
+    auto ws = WsClient::connect_to(p);
+    const auto ready = ws->recv_next_json("ready");
+    CHECK(ready.at("multilingual").kind == weights::json_detail::JsonValue::Kind::Bool && !ready.at("multilingual").b);
+    const auto commit = [&] {
+        ws->send_binary(pcm);
+        ws->send_text(R"({"type":"commit"})");
+        return ws->recv_next_json("final");
+    };
+    ws->send_text(R"({"type":"config","vad":"off"})");
+    CHECK(commit().obj.count("language") == 0); // events are unchanged unless a language was named
+    for (const char* bad : {R"("language":"fr")", R"("task":"translate")"}) {
+        ws->send_text(std::string(R"({"type":"config",)") + bad + "}");
+        (void)ws->recv_next_json("error");
+    }
+    ws->send_text(R"({"type":"config","language":"en"})");
+    CHECK(commit().at("language").text == "en");
+}
+
+TEST_CASE(cli_stt_model_language_and_min_rms_flags) {
+    const std::string bin = cli_binary_path();
+    if (bin.empty() || !fs::exists(bin)) throw Skip("arcane-voice CLI binary path not set");
+    TempDir tmp;
+    fs::create_directories(tmp.path + "/multi");
+    ScriptedWhisper{}.write(tmp.path + "/multi");
+    const std::string wav = tmp.path + "/in.wav";
+    const std::vector<uint8_t> bytes = encode_wav_pcm16(noise_pcm(8000, 0.1f), 16000);
+    write_bytes_file(wav, bytes.data(), bytes.size());
+    const auto stt = [&](std::vector<std::string> extra) {
+        std::vector<std::string> a = {"--stt", "--in", wav, "--weights-dir", tmp.path, "--threads", "2"};
+        a.insert(a.end(), extra.begin(), extra.end());
+        return run_cli_blocking(a);
+    };
+    CHECK(stt({"--stt-model", "multi"}) == 0); // by name
+    CHECK(stt({"--stt-model", tmp.path + "/multi", "--language", "french"}) == 0); // by path
+    CHECK(stt({"--stt-model=multi", "--language=auto"}) == 0);
+    CHECK(stt({"--stt-model", "multi", "--language", "es"}) == 2);
+    CHECK(stt({"--stt-model="}) == 2);
+    CHECK(stt({"--stt-model", "missing"}) == 1);
+    CHECK(stt({}) == 1); // the default model is not in this directory
+    // --serve rejects bad values before loading any weights.
+    CHECK(run_cli_blocking({"--serve", "--weights-dir", tmp.path, "--stt-model", "multi", "--language", "es"}) == 2);
+    for (const char* bad : {"-1", "1", "nan", "x", ""}) CHECK(run_cli_blocking({"--serve", std::string("--stt-min-rms=") + bad}) == 2);
+}
+
 } // namespace
 
 int main() {

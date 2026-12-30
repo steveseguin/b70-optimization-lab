@@ -1,8 +1,9 @@
 #pragma once
 // arcane/voice/voice_server.hpp
 // Zero-third-party-dependency C++20 HTTP/1.1 + RFC 6455 WebSocket server
-// exposing the six Arcane Voice interface hooks:
+// exposing the Arcane Voice interface hooks:
 //   GET  /health
+//   GET  /v1/models
 //   GET  /v1/audio/voices            (alias /audio/voices)
 //   POST /v1/audio/speech            (alias /audio/speech)
 //   POST /v1/audio/transcriptions    (alias /audio/transcriptions)
@@ -63,6 +64,8 @@ struct ServerConfig {
     size_t max_http_conns = 16;
     size_t stt_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
     size_t tts_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
+    std::string stt_language;  // for requests that name none; "" = detect, or English on an English-only model
+    float stt_min_rms = 0.0f;  // quieter manual (vad:"off") WebSocket commits return no text; 0 = off
 };
 
 inline constexpr size_t kMaxHttpHeaderBytes = 16 * 1024;
@@ -449,6 +452,7 @@ inline void validate_config(const ServerConfig& cfg) {
     if (cfg.max_ws_sessions == 0) throw std::invalid_argument("--max-ws-sessions must be at least 1");
     if (cfg.max_http_conns == 0) throw std::invalid_argument("max_http_conns must be at least 1");
     if (cfg.stt_threads == 0 || cfg.tts_threads == 0) throw std::invalid_argument("stt/tts threads must be positive");
+    if (!(cfg.stt_min_rms >= 0.0f && cfg.stt_min_rms < 1.0f)) throw std::invalid_argument("--stt-min-rms must be in [0, 1)");
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +640,7 @@ public:
                 stt::WhisperSTT* stt = nullptr, const vad::SileroV5Runner* vad = nullptr)
         : cfg_(std::move(cfg)), g2p_(g2p), tts_(tts), stt_(stt), vad_(vad) {
         validate_config(cfg_);
+        if (stt_ != nullptr) (void)stt_->config().resolve_language(cfg_.stt_language); // fail at startup, not per request
         for (size_t pos = 0; pos <= cfg_.cors_origins.size();) {
             const size_t comma = cfg_.cors_origins.find(',', pos);
             const auto part = detail::trim_view(std::string_view(cfg_.cors_origins).substr(
@@ -1262,8 +1267,37 @@ private:
             "{\"status\":\"" + std::string(ready ? "ready" : "unready") + "\",\"backend\":\"arcane-voice\","
             "\"model\":\"kokoro-82m\",\"sample_rate\":24000,\"channels\":1,\"sample_format\":\"s16le\",\"voices\":" +
             voice_list_json_array() + ",\"formats\":[\"wav\",\"pcm\"],\"streaming\":true,\"loaded\":" +
-            (ready ? "true" : "false") + ",\"stt_enabled\":" + (stt_ != nullptr ? "true" : "false") +
-            ",\"stt_stream_ws\":\"/v1/audio/transcriptions/stream\"}");
+            (ready ? "true" : "false") + ",\"stt_enabled\":" + (stt_ != nullptr ? "true" : "false") + "," +
+            stt_model_json() + ",\"stt_stream_ws\":\"/v1/audio/transcriptions/stream\"}");
+        return resp;
+    }
+
+    // "stt_model":...,"multilingual":... as advertised by /health and /v1/models.
+    std::string stt_model_json() const {
+        if (stt_ == nullptr) return "\"stt_model\":null,\"multilingual\":false";
+        return "\"stt_model\":\"" + detail::json_escape(stt_->name()) + "\",\"multilingual\":" +
+               (stt_->config().multilingual ? "true" : "false");
+    }
+
+    // OpenAI-style list of the loaded models.
+    detail::HttpResponse handle_models() const {
+        std::string data;
+        if (tts_ != nullptr) data += "{\"id\":\"kokoro-82m\",\"object\":\"model\",\"owned_by\":\"arcane-voice\",\"type\":\"tts\"}";
+        if (stt_ != nullptr) {
+            std::string languages;
+            if (stt_->config().multilingual) {
+                for (const auto& [code, id] : stt_->config().languages) {
+                    languages += (languages.empty() ? "\"" : ",\"") + detail::json_escape(code) + "\"";
+                }
+            } else {
+                languages = "\"en\"";
+            }
+            data += std::string(data.empty() ? "" : ",") + "{\"id\":\"" + detail::json_escape(stt_->name()) +
+                    "\",\"object\":\"model\",\"owned_by\":\"arcane-voice\",\"type\":\"stt\",\"multilingual\":" +
+                    (stt_->config().multilingual ? "true" : "false") + ",\"languages\":[" + languages + "]}";
+        }
+        detail::HttpResponse resp;
+        resp.set_json(200, "{\"object\":\"list\",\"data\":[" + data + "]," + stt_model_json() + "}");
         return resp;
     }
 
@@ -1790,7 +1824,9 @@ private:
         }
         std::string language = "";
         std::string format = "json";
+        stt::TranscribeOptions topt;
         if (const auto it = req.query_params.find("language"); it != req.query_params.end()) language = it->second;
+        if (const auto it = req.query_params.find("task"); it != req.query_params.end()) topt.task = it->second;
         if (const auto it = req.query_params.find("response_format"); it != req.query_params.end()) format = it->second;
         else if (!req.header("x-response-format").empty()) format = req.header("x-response-format");
 
@@ -1815,6 +1851,7 @@ private:
                 for (const auto& p : parts) {
                     if (p.name == "file" && file_part == nullptr) file_part = &p;
                     else if (p.name == "language") language = std::string(detail::trim_view(p.data));
+                    else if (p.name == "task") topt.task = std::string(detail::trim_view(p.data));
                     else if (p.name == "response_format") format = std::string(detail::trim_view(p.data));
                 }
                 if (file_part == nullptr) { resp.set_error(400, "multipart field 'file' is required"); return resp; }
@@ -1824,11 +1861,11 @@ private:
                 eff_ct = ct_full;
             }
 
-            const std::string lang_lc = detail::lower_ascii(language);
-            if (!(language.empty() || lang_lc == "en" || lang_lc == "english")) {
-                resp.set_error(400, "language must be '', 'en' or 'english'");
-                return resp;
-            }
+            // Both throw std::invalid_argument, reported as 400 below. An empty language means the
+            // server default; "auto" asks for detection even if the default is a fixed language.
+            topt.language = language.empty() ? cfg_.stt_language : language;
+            (void)stt_->config().resolve_language(topt.language);
+            (void)stt_->config().resolve_task(topt.task);
             if (!(format == "json" || format == "text" || format == "verbose_json")) {
                 resp.set_error(400, "response_format must be json, text or verbose_json");
                 return resp;
@@ -1925,7 +1962,6 @@ private:
 
         stt::Transcript t;
         try {
-            stt::TranscribeOptions topt;
             topt.return_timestamps = (format == "verbose_json");
             t = stt_->transcribe(pcm16k, topt);
         } catch (const std::invalid_argument& e) {
@@ -1941,7 +1977,10 @@ private:
             resp.set("Content-Type", "text/plain; charset=utf-8");
             resp.body = t.text;
         } else if (format == "json") {
-            resp.set_json(200, "{\"text\":\"" + detail::json_escape(t.text) + "\"}");
+            // English-only models keep the original {"text":...} unless the request named a language.
+            std::string body = "{\"text\":\"" + detail::json_escape(t.text) + "\"";
+            if (stt_->multilingual() || !language.empty()) body += ",\"language\":\"" + detail::json_escape(t.language) + "\"";
+            resp.set_json(200, body + "}");
         } else {
             const size_t windows = stt::WhisperSTT::split_windows(pcm16k).size();
             std::string segs = "[";
@@ -1953,9 +1992,15 @@ private:
             }
             segs += "]";
             resp.set_json(200,
-                "{\"task\":\"transcribe\",\"language\":\"en\",\"text\":\"" + detail::json_escape(t.text) +
+                "{\"task\":\"" + detail::json_escape(topt.task) + "\",\"language\":\"" + detail::json_escape(t.language) +
+                "\",\"text\":\"" + detail::json_escape(t.text) +
                 "\",\"duration\":" + detail::json_num(t.audio_s) + ",\"segments\":" + segs +
-                ",\"x_arcane\":{\"model\":\"whisper-tiny.en\",\"device\":\"cpu\",\"windows\":" + std::to_string(windows) +
+                ",\"language_probability\":" + detail::json_num(static_cast<double>(t.language_prob)) +
+                ",\"no_speech_prob\":" + detail::json_num(static_cast<double>(t.no_speech_prob)) +
+                ",\"avg_logprob\":" + detail::json_num(static_cast<double>(t.avg_logprob)) +
+                ",\"x_arcane\":{\"model\":\"" +
+                // The published name of the default model predates configurable directories.
+                (stt_->name() == "whisper-tiny-en" ? "whisper-tiny.en" : detail::json_escape(stt_->name())) + "\",\"device\":\"cpu\",\"windows\":" + std::to_string(windows) +
                 ",\"transcribe_s\":" + detail::json_num(t.timings.total_ms / 1000.0) + "}}");
         }
         return resp;
@@ -1964,15 +2009,19 @@ private:
     // ---------------- WebSocket session ----------------
     class WsSession {
     public:
-        WsSession(net::Socket fd, stt::WhisperSTT* stt, const vad::SileroV5Runner* vad_tmpl)
-            : fd_(fd), stt_(stt), vad_tmpl_(vad_tmpl) {
+        WsSession(net::Socket fd, stt::WhisperSTT* stt, const vad::SileroV5Runner* vad_tmpl, const ServerConfig& cfg)
+            : fd_(fd), stt_(stt), vad_tmpl_(vad_tmpl), default_language_(cfg.stt_language) {
+            topt_.language = default_language_;
+            topt_.min_rms = cfg.stt_min_rms; // only manual commits use it
             rebuild_vad_or_throw();
         }
 
         void run() {
-            // Emit the required ready event on connect.
+            // Emit the required ready event on connect. "multilingual" tells the client up front
+            // whether a config with a non-English language can succeed.
             send_text("{\"type\":\"ready\",\"sample_rate\":16000,\"encoding\":\"pcm_s16le\",\"vad\":\"" +
-                      detail::json_escape(vad_mode_) + "\"}");
+                      detail::json_escape(vad_mode_) + "\",\"multilingual\":" +
+                      (stt_->multilingual() ? "true" : "false") + "}");
             for (;;) {
                 if (write_failed_.load(std::memory_order_acquire)) return;
                 uint8_t hdr[2];
@@ -2163,8 +2212,8 @@ private:
             ::shutdown(fd_, net::write_side);
         }
 
-        std::unique_ptr<stt::StreamingVadStt> make_vad(const stt::StreamingConfig& cfg) {
-            auto nv = std::make_unique<stt::StreamingVadStt>(*stt_, *vad_tmpl_, cfg);
+        std::unique_ptr<stt::StreamingVadStt> make_vad(const stt::StreamingConfig& cfg, const stt::TranscribeOptions& topt) {
+            auto nv = std::make_unique<stt::StreamingVadStt>(*stt_, *vad_tmpl_, cfg, topt);
             nv->set_on_vad_transition([this](bool in_speech, uint64_t t_ms, float prob) {
                 if (write_failed_.load(std::memory_order_acquire)) return;
                 send_text("{\"type\":\"vad\",\"state\":\"" + std::string(in_speech ? "speech_start" : "speech_end") +
@@ -2175,7 +2224,14 @@ private:
         }
 
         void rebuild_vad_or_throw() {
-            vad_ = make_vad(scfg_);
+            vad_ = make_vad(scfg_, topt_);
+        }
+
+        // Extra member of "final" events. English-only sessions that never named a language keep
+        // the events they always had; nothing is claimed when no language was determined.
+        std::string language_member(const std::string& language) const {
+            if (language.empty() || (!stt_->config().multilingual && !language_requested_)) return {};
+            return ",\"language\":\"" + detail::json_escape(language) + "\"";
         }
 
         void send_stt_events(const std::vector<stt::SttEvent>& events, const char* final_reason) {
@@ -2190,7 +2246,7 @@ private:
                 std::string s = "{\"type\":\"" + detail::json_escape(e.type) + "\",\"text\":\"" +
                                 detail::json_escape(e.text) + "\",\"rev\":" + std::to_string(rev) +
                                 ",\"t0_ms\":" + std::to_string(t0) + ",\"t1_ms\":" + std::to_string(std::max(t0, t1));
-                if (e.type == "final") s += ",\"reason\":\"" + std::string(final_reason) + "\"";
+                if (e.type == "final") s += ",\"reason\":\"" + std::string(final_reason) + "\"" + language_member(e.language);
                 s += "}";
                 send_text(s);
             }
@@ -2221,6 +2277,8 @@ private:
             uint32_t sr = sample_rate_;
             std::string vad_mode = vad_mode_;
             stt::StreamingConfig scfg = scfg_;
+            stt::TranscribeOptions topt = topt_;
+            bool language_requested = language_requested_;
             bool ok = true;
 
             sr = get_u32_field(root, "sample_rate", sample_rate_, ok);
@@ -2237,6 +2295,22 @@ private:
                     return;
                 }
                 vad_mode = it->second.text;
+            }
+            if (auto it = root.obj.find("language"); it != root.obj.end()) {
+                if (it->second.kind != J::Kind::String) { send_error("language must be a string"); return; }
+                topt.language = it->second.text.empty() ? default_language_ : it->second.text;
+                language_requested = !it->second.text.empty();
+            }
+            if (auto it = root.obj.find("task"); it != root.obj.end()) {
+                if (it->second.kind != J::Kind::String) { send_error("task must be a string"); return; }
+                topt.task = it->second.text;
+            }
+            try {
+                (void)stt_->config().resolve_language(topt.language);
+                (void)stt_->config().resolve_task(topt.task);
+            } catch (const std::invalid_argument& e) {
+                send_error(e.what());
+                return;
             }
             if (auto it = root.obj.find("emit_empty_final"); it != root.obj.end()) {
                 if (it->second.kind != J::Kind::Bool) { send_error("emit_empty_final must be a boolean"); return; }
@@ -2270,13 +2344,15 @@ private:
 
             try {
                 // Build all replacement state in locals first; commit atomically only on full success.
-                auto new_vad = make_vad(scfg);
+                auto new_vad = make_vad(scfg, topt);
                 std::unique_ptr<KaiserResampler> new_resampler;
                 if (sr != 16000) new_resampler = std::make_unique<KaiserResampler>(sr, 16000);
 
                 sample_rate_ = sr;
                 vad_mode_ = std::move(vad_mode);
                 scfg_ = scfg;
+                topt_ = std::move(topt);
+                language_requested_ = language_requested;
                 vad_ = std::move(new_vad);
                 resampler_ = std::move(new_resampler);
                 off_buf_.clear();
@@ -2342,11 +2418,12 @@ private:
                     if (t0 > t1) t0 = t1;
                     last_commit_t1_ms_ = rel_t1_ms;
                     last_t1_ms_ = std::max(last_t1_ms_, t1);
-                    std::string out_text;
+                    std::string out_text, out_language;
                     if (!audio.empty() && !write_failed_.load(std::memory_order_acquire)) {
                         try {
-                            stt::Transcript tr = stt_->transcribe(audio);
+                            stt::Transcript tr = stt_->transcribe(audio, topt_);
                             out_text = std::move(tr.text);
+                            out_language = std::move(tr.language);
                         } catch (const std::invalid_argument& e) {
                             send_error(std::string("transcribe failed: ") + e.what());
                             return;
@@ -2357,7 +2434,7 @@ private:
                     }
                     send_text("{\"type\":\"final\",\"text\":\"" + detail::json_escape(out_text) + "\",\"rev\":" +
                               std::to_string(rev) + ",\"t0_ms\":" + std::to_string(t0) + ",\"t1_ms\":" +
-                              std::to_string(t1) + ",\"reason\":\"commit\"}");
+                              std::to_string(t1) + ",\"reason\":\"commit\"" + language_member(out_language) + "}");
                 } else {
                     struct ResamplerResetGuard {
                         KaiserResampler* rs;
@@ -2476,6 +2553,9 @@ private:
         net::Socket fd_;
         stt::WhisperSTT* stt_;
         const vad::SileroV5Runner* vad_tmpl_;
+        std::string default_language_;
+        stt::TranscribeOptions topt_;
+        bool language_requested_ = false; // the client's config named a language
         std::mutex send_mu_;
         std::atomic<bool> write_failed_{false};
         bool close_sent_ = false;
@@ -2790,7 +2870,7 @@ private:
                     }
                     const std::string hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                                            accept + "\r\n\r\n";
-                    if (detail::send_all(fd, hs.data(), hs.size())) WsSession(fd, stt_, vad_).run();
+                    if (detail::send_all(fd, hs.data(), hs.size())) WsSession(fd, stt_, vad_, cfg_).run();
                     break;
                 }
 
@@ -2813,6 +2893,7 @@ private:
                 const bool is_transcribe = req.path == "/v1/audio/transcriptions" || req.path == "/audio/transcriptions";
                 const bool is_voices = req.path == "/v1/audio/voices" || req.path == "/audio/voices";
                 const bool is_health = req.path == "/health";
+                const bool is_models = req.path == "/v1/models";
 
                 size_t body_cap = 1024 * 1024;
                 if (is_speech) body_cap = kMaxSpeechJsonBytes;
@@ -2841,6 +2922,9 @@ private:
                 bool raw_streamed = false;
                 if (is_health) {
                     if (req.method == "GET" || req.method == "HEAD") resp = handle_health();
+                    else { resp.set_error(405, "method not allowed"); resp.set("Allow", "GET, HEAD"); }
+                } else if (is_models) {
+                    if (req.method == "GET" || req.method == "HEAD") resp = handle_models();
                     else { resp.set_error(405, "method not allowed"); resp.set("Allow", "GET, HEAD"); }
                 } else if (is_voices) {
                     if (req.method == "GET" || req.method == "HEAD") resp = handle_voices();

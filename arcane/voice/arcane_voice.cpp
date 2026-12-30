@@ -1,5 +1,5 @@
 // arcane/voice/arcane_voice.cpp
-// Standalone Arcane Voice CLI: G2P, Silero VAD v6.3, Kokoro-82M TTS and Whisper-tiny.en STT on the CPU.
+// Standalone Arcane Voice CLI: G2P, Silero VAD v6.3, Kokoro-82M TTS and Whisper STT on the CPU.
 // Build: g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/voice/arcane_voice.cpp -o arcane_voice -pthread
 // (AVX2 kernels use per-function target attributes + runtime CPUID dispatch; or use CMakeLists.txt).
 
@@ -90,6 +90,8 @@ struct Args {
 #else
     std::string weights_dir = "/mnt/raid-models/models/voice";
 #endif
+    std::string stt_model = "whisper-tiny-en", language;
+    double stt_min_rms = 0.0;
     std::string host = "127.0.0.1", cors_origins, auth_token_file;
     int port = 0;
     size_t max_ws_sessions = 4, max_tts_queue = 8;
@@ -108,7 +110,7 @@ void print_usage(std::FILE* f) {
         "  --vad                 Silero VAD v6.3 over --in FILE.wav (without --in: built-in test signal)\n"
         "  --g2p                 print normalized text, IPA and Kokoro token ids for --text\n"
         "  --tts                 synthesize --text to --out as 24 kHz PCM16 WAV\n"
-        "  --stt                 transcribe --in FILE.wav (English); with --text, also report the word error rate\n"
+        "  --stt                 transcribe --in FILE.wav; with --text, also report the word error rate\n"
         "  --verify              check the staged weights end to end; exit status 1 on failure\n"
 #ifdef _WIN32
         "  --serve               run HTTP/1.1 + WebSocket server until Ctrl+C or Ctrl+Break\n\n"
@@ -129,7 +131,9 @@ void print_usage(std::FILE* f) {
         "  --max-ws-sessions N   max concurrent WebSocket sessions, default 4\n"
         "  --max-tts-queue N     max queued TTS requests, default 8\n"
         "  --stt-threads N       Whisper worker threads in --serve, default: physical cores (4..16)\n"
-        "  --tts-threads N       Kokoro worker threads in --serve, default: physical cores (4..16)\n\n"
+        "  --tts-threads N       Kokoro worker threads in --serve, default: physical cores (4..16)\n"
+        "  --stt-min-rms X       return no text for manual (vad off) commits quieter than this RMS,\n"
+        "                        in [0, 1), default 0 = off; 0.001 (-60 dBFS) skips an idle microphone\n\n"
         "Options:\n"
         "  --text STRING         input text\n"
         "  --in FILE.wav         input audio for --vad and --stt (any rate; resampled to 16 kHz)\n"
@@ -141,6 +145,10 @@ void print_usage(std::FILE* f) {
 #else
         "  --weights-dir DIR     default /mnt/raid-models/models/voice\n"
 #endif
+        "  --stt-model NAME      Whisper directory: a name under --weights-dir, or a path with a separator;\n"
+        "                        default whisper-tiny-en\n"
+        "  --language CODE       spoken language for --stt and the --serve default: a code (fr), an English\n"
+        "                        name (french) or auto; default auto, or en with an English-only model\n"
         "  --dict FILE.tsv       custom pronunciations (word<TAB>ARPAbet or IPA)\n"
         "  --threads N           default: half the logical CPUs, up to 16\n"
         "  --seed N              excitation noise seed, default 0\n"
@@ -199,6 +207,15 @@ Args parse_args(int argc, char** argv) {
         else if (name == "--out") a.out = value();
         else if (name == "--voice") a.voice = value();
         else if (name == "--weights-dir") a.weights_dir = value();
+        else if (name == "--stt-model") {
+            a.stt_model = value();
+            if (a.stt_model.empty()) throw UsageError("--stt-model must not be empty");
+        }
+        else if (name == "--language") a.language = value();
+        else if (name == "--stt-min-rms") {
+            a.stt_min_rms = parse_number<double>(name, value());
+            if (!(a.stt_min_rms >= 0.0 && a.stt_min_rms < 1.0)) throw UsageError("--stt-min-rms must be in [0, 1)");
+        }
         else if (name == "--dict") a.dict = value();
         else if (name == "--speed") a.speed = parse_number<double>(name, value());
         else if (name == "--seed") a.seed = parse_number<uint64_t>(name, value());
@@ -327,9 +344,31 @@ std::unique_ptr<tts::KokoroTTS> load_kokoro(const Args& a) {
     return m;
 }
 
+// A bare name is looked up in the weights directory; anything with a separator is a path.
+std::string whisper_dir(const Args& a) {
+    const std::filesystem::path p(a.stt_model);
+    if (p.has_parent_path() || a.stt_model == "." || a.stt_model == "..") return a.stt_model;
+    return a.weights_dir + "/" + a.stt_model;
+}
+
+// Rejects a language the checkpoint does not know. Reads only its configuration files, so this
+// runs before any weights are loaded.
+void check_language(const Args& a) {
+    if (a.language.empty()) return;
+    const stt::WhisperConfig c = stt::WhisperConfig::load(whisper_dir(a));
+    try {
+        (void)c.resolve_language(a.language);
+    } catch (const std::invalid_argument& e) {
+        throw UsageError(std::string("--language: ") + e.what());
+    }
+}
+
 std::unique_ptr<stt::WhisperSTT> load_whisper(const Args& a) {
     const auto t0 = Clock::now();
-    auto m = std::make_unique<stt::WhisperSTT>(a.weights_dir + "/whisper-tiny-en", stt::WhisperOptions{a.threads});
+    auto m = std::make_unique<stt::WhisperSTT>(whisper_dir(a), stt::WhisperOptions{a.threads});
+    std::printf("whisper: %s (%s), %zu languages, %zu mel bins\n", m->name().c_str(),
+                m->config().multilingual ? "multilingual" : "English-only",
+                m->config().multilingual ? m->config().languages.size() : size_t{1}, m->config().n_mels);
     std::printf("whisper: %zu tensors bound, %zu parameters, %zu threads, loaded in %.0f ms\n", m->tensors(),
                 m->parameters(), m->threads(), ms_since(t0));
     return m;
@@ -471,14 +510,22 @@ void run_stt(const Args& a, stt::WhisperSTT& model) {
     std::printf("stt: %s: %zu samples @ %u Hz, resampled to 16 kHz in %.1f ms\n", a.in.c_str(), wav.samples.size(),
                 wav.sample_rate, ms_since(t0));
     stt::Transcript r;
+    stt::TranscribeOptions opt;
+    opt.language = a.language;
     for (size_t i = 0; i < a.repeat; ++i) {
-        r = model.transcribe(pcm);
+        r = model.transcribe(pcm, opt);
         if (!(r.audio_s > 0.0) || !std::isfinite(r.audio_s)) {
             throw std::runtime_error("non-positive STT audio duration");
         }
         print_stt_timing(("stt: run " + std::to_string(i + 1)).c_str(), r);
     }
     for (const auto& s : r.segments) std::printf("stt: [%7.2f s - %7.2f s] %s\n", s.start_s, s.end_s, s.text.c_str());
+    if (model.config().multilingual) {
+        std::printf("stt: language %s (%.3f), no-speech %.3f, mean log-probability %.3f%s\n",
+                    r.language.empty() ? "unknown" : r.language.c_str(), static_cast<double>(r.language_prob),
+                    static_cast<double>(r.no_speech_prob), static_cast<double>(r.avg_logprob),
+                    r.suppressed ? ", no words" : "");
+    }
     if (!a.text.empty()) {
         std::printf("stt: word error rate %.4f strict, %.4f ignoring compound spelling\n",
                     stt::word_error_rate(a.text, r.text),
@@ -519,14 +566,22 @@ bool run_verify(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model, stt::Wh
     check(speech.max > 0.9f && speech.mean > 0.5f, "silero: synthesized speech detected, mean", static_cast<double>(speech.mean));
     std::printf("kokoro: %.1f ms, RTF %.4f\n", again.timings.total_ms, again.timings.total_ms / 1000.0 / again.seconds());
 
-    check(whisper.tensors() == 167 && whisper.parameters() == 37760256,
-          "whisper: all 167 tensors bound, 37760256 parameters", static_cast<double>(whisper.tensors()));
+    if (whisper.name() == "whisper-tiny-en") {
+        check(whisper.tensors() == 167 && whisper.parameters() == 37760256,
+              "whisper: all 167 tensors bound, 37760256 parameters", static_cast<double>(whisper.tensors()));
+    } else {
+        const auto& c = whisper.config();
+        check(whisper.tensors() == 11 + 15 * c.encoder_layers + 24 * c.decoder_layers, "whisper: all tensors bound",
+              static_cast<double>(whisper.tensors()));
+    }
+    stt::TranscribeOptions english; // the reference sentences are English
+    english.language = "en";
     for (const auto& [text, limit] : {std::pair{kDefaultText, 0.25}, std::pair{kPangram, 0.15}}) {
         const bool reuse_default = std::string_view(text) == kDefaultText;
         const tts::SynthResult extra = reuse_default ? tts::SynthResult{} : model.synthesize_text(g, text, a.voice);
         const auto& spoken = reuse_default ? r : extra;
         const std::vector<float> pcm = resample_kaiser(spoken.samples, spoken.sample_rate, 16000);
-        const stt::Transcript heard = whisper.transcribe(pcm);
+        const stt::Transcript heard = whisper.transcribe(pcm, english);
         // Whisper writes "riverbank" where the pangram has "river bank"; that is not a hearing error.
         const double wer = stt::word_error_rate(text, heard.text, stt::Compounds::joined_or_split);
         std::printf("round trip: said  \"%s\"\nround trip: heard \"%s\"\n", text, heard.text.c_str());
@@ -535,7 +590,7 @@ bool run_verify(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model, stt::Wh
         print_stt_timing("whisper", heard);
         check(wer <= limit, limit > 0.2 ? "round trip: WER ignoring compound spelling at most 0.25"
                                         : "round trip: WER ignoring compound spelling at most 0.15", wer);
-        check(whisper.transcribe(pcm).tokens == heard.tokens, "whisper: repeat run gives identical tokens, count",
+        check(whisper.transcribe(pcm, english).tokens == heard.tokens, "whisper: repeat run gives identical tokens, count",
               static_cast<double>(heard.tokens.size()));
     }
     std::printf("verify: %s\n", all_ok ? "PASS" : "FAIL");
@@ -563,6 +618,8 @@ int main(int argc, char** argv) {
             scfg.max_tts_queue = a.max_tts_queue;
             scfg.stt_threads = a.stt_threads;
             scfg.tts_threads = a.tts_threads;
+            scfg.stt_language = a.language;
+            scfg.stt_min_rms = static_cast<float>(a.stt_min_rms);
 
             // Validate token file and server config before loading model weights.
             try {
@@ -571,6 +628,7 @@ int main(int argc, char** argv) {
             } catch (const std::exception& e) {
                 throw UsageError(e.what());
             }
+            check_language(a);
 
 #ifdef _WIN32
             ConsoleStop stop;
@@ -627,6 +685,7 @@ int main(int argc, char** argv) {
 #endif
             return 0;
         }
+        if (a.stt) check_language(a);
         g2p::G2P g;
         std::unique_ptr<tts::KokoroTTS> model;
         if (a.g2p || a.tts || a.verify) g = load_g2p(a);
