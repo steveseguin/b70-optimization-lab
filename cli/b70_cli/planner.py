@@ -1169,14 +1169,48 @@ def _server_supports_tool_dialect(server_py: Path, dialect: str) -> tuple[bool, 
     )
 
 
-def _server_supports_flag(server_py: Path, flag: str) -> bool:
+_SERVER_FLAG_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
+def _server_declared_flags(server_py: Path) -> frozenset[str]:
     if not server_py.is_file():
-        return False
+        return frozenset()
     try:
-        tree = ast.parse(server_py.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeError):
-        return False
-    return _server_supports_flag_ast(tree, flag)
+        text = server_py.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return frozenset()
+    key = (str(server_py), len(text), hash(text))
+    cached = _SERVER_FLAG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return frozenset()
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            options = {arg.value for arg in node.args
+                       if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+            flags.update(options)
+            if any(
+                kw.arg == "action" and (
+                    isinstance(kw.value, ast.Attribute) and kw.value.attr == "BooleanOptionalAction"
+                    or isinstance(kw.value, ast.Name) and kw.value.id == "BooleanOptionalAction"
+                ) for kw in node.keywords
+            ):
+                for opt in list(options):
+                    if opt.startswith("--") and not opt.startswith("--no-"):
+                        flags.add("--no-" + opt[2:])
+    result = frozenset(flags)
+    if len(_SERVER_FLAG_CACHE) > 64:
+        _SERVER_FLAG_CACHE.clear()
+    _SERVER_FLAG_CACHE[key] = result
+    return result
+
+
+def _server_supports_flag(server_py: Path, flag: str) -> bool:
+    return flag in _server_declared_flags(server_py)
 
 
 def _preflight_universal_bundle(
@@ -3035,6 +3069,16 @@ class B70UniversalAdapter:
                     f"--omni runs one sequence per replica (--slots 1); got {eff_slots} slots. "
                     "Use --profile single/long-ctx, or --slots 1."
                 )
+            omni_widths = [len(g.split(",")) for g in replica_groups] if replica_groups else [len(cards)]
+            if any(w > 1 for w in omni_widths):
+                raise ValueError(
+                    "--omni runs on one card per replica (--card N); multi-card TP is not supported with --tts/--token2wav"
+                )
+            if (draft_path is not None or eff_dflash is not None or opts.dflash_spec is not None
+                    or (eff_mtp is not None and eff_mtp > 0) or (opts.lookup is not None and opts.lookup > 0)):
+                raise ValueError(
+                    "--omni cannot be combined with --draft, --dflash, --dflash-spec, --mtp > 0 or --lookup > 0"
+                )
         native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
         eff_vision_opts = replace(opts, use_vision=True) if opts.use_omni else opts
         if eff_vision_opts.use_vision is True and not native_vision:
@@ -3076,7 +3120,11 @@ class B70UniversalAdapter:
                 )
             for flag, key in (("--audio", "audio"), ("--tts", "tts"), ("--token2wav", "token2wav")):
                 tower_path = sidecars[key]
-                if tower_path is not None and _server_supports_flag(server_py, flag):
+                if tower_path is not None:
+                    if not _server_supports_flag(server_py, flag):
+                        raise ValueError(
+                            f"Installed universal_server.py does not support {flag} for --omni. {BUNDLE_UPGRADE}"
+                        )
                     cmd.extend([flag, str(tower_path)])
             omni_attached = True
         _preflight_universal_bundle(

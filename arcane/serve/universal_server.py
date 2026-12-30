@@ -5355,6 +5355,40 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
         raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
 
 
+def validate_minicpmo_omni_args(
+    audio: str,
+    tts: str,
+    token2wav: str,
+    *,
+    arch: str = "",
+    card_groups: list[str] | None = None,
+    slots: int = 1,
+    draft: str = "",
+    dflash: str = "",
+    dflash_spec: int | None = None,
+    mtp: int = -1,
+    lookup: int | None = None,
+) -> None:
+    """Validate MiniCPM-o 5.5 native omni tower flags (--audio, --tts, --token2wav) matching b70_engine.cpp."""
+    if not (audio or tts or token2wav):
+        return
+    for flag, val in (("--audio", audio), ("--tts", tts), ("--token2wav", token2wav)):
+        if val and val.startswith("-"):
+            raise ValueError(f"{flag} needs a path that does not start with '-'")
+    flag = "--audio" if audio else ("--tts" if tts else "--token2wav")
+    if arch and arch not in ("qwen35", "qwen35moe"):
+        raise ValueError(f"{flag} requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got arch={arch})")
+    if slots != 1:
+        raise ValueError(f"{flag} requires --slots 1 (got {slots})")
+    if (tts or token2wav) and card_groups and any(len(g.split(",")) > 1 for g in card_groups):
+        tflag = "--tts" if tts else "--token2wav"
+        raise ValueError(f"{tflag} runs on one card per replica (--card N)")
+    if draft or dflash or dflash_spec is not None or mtp > 0 or (lookup is not None and lookup > 0):
+        raise ValueError(
+            f"{flag} cannot be combined with --draft, --dflash, --spec, --mtp > 0 or --lookup > 0"
+        )
+
+
 class _PictureMarker(str):
     """An internal image position, distinguishable from text supplied by the client."""
 
@@ -7490,6 +7524,9 @@ class EngineWorker:
         p2p: str | None = None,
         draft: str = "",
         vision: str = "",
+        audio: str = "",
+        tts: str = "",
+        token2wav: str = "",
         mtp_weights: str | None = None,
         lookup: int | None = None,
         startup_cancel: threading.Event | None = None,
@@ -7525,8 +7562,19 @@ class EngineWorker:
         spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
         validate_lookup_args(lookup, slots, dflash, draft, mtp)
-
         card_spec = cards.strip() if cards.strip() else str(card)
+        validate_minicpmo_omni_args(
+            audio, tts, token2wav,
+            arch=gguf_architecture(gguf),
+            card_groups=[card_spec],
+            slots=slots,
+            draft=draft,
+            dflash=dflash,
+            dflash_spec=dflash_spec,
+            mtp=mtp,
+            lookup=lookup,
+        )
+
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
         extra: list[str] = []
@@ -7569,6 +7617,12 @@ class EngineWorker:
                 extra.extend(["--spec", str(dflash_spec)])
         if vision:
             extra.extend(["--vision", vision])
+        if audio:
+            extra.extend(["--audio", audio])
+        if tts:
+            extra.extend(["--tts", tts])
+        if token2wav:
+            extra.extend(["--token2wav", token2wav])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -7653,6 +7707,9 @@ class EngineWorker:
         self.dflash = dflash
         self.draft = draft
         self.vision = vision
+        self.audio = audio
+        self.tts = tts
+        self.token2wav = token2wav
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.lookup = lookup
         self.spec_kind = ("dflash2" if (dflash or draft)
@@ -11361,6 +11418,9 @@ def _spawn_replicas(
     p2p: str | None = None,
     draft: str = "",
     vision: str = "",
+    audio: str = "",
+    tts: str = "",
+    token2wav: str = "",
     mtp_weights: str | None = None,
     lookup: int | None = None,
     startup_cancel: threading.Event | None = None,
@@ -11419,6 +11479,9 @@ def _spawn_replicas(
             prefill_borrow=prefill_borrow,
             draft=draft,
             vision=vision,
+            audio=audio,
+            tts=tts,
+            token2wav=token2wav,
             lookup=lookup,
             startup_cancel=startup_cancel,
             prefix_cache_dir=prefix_cache_dir,
@@ -12636,6 +12699,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
+    ap.add_argument("--audio", default="", metavar="PATH",
+                    help="MiniCPM-o 5.5 native audio encoder GGUF (--slots 1, no drafter).")
+    ap.add_argument("--tts", default="", metavar="PATH",
+                    help="MiniCPM-o 5.5 native TTS talker GGUF (--slots 1, one card, no drafter).")
+    ap.add_argument("--token2wav", default="", metavar="DIR",
+                    help="MiniCPM-o 5.5 native token2wav GGUF directory (--slots 1, one card, no drafter).")
     ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
                     metavar="1..9",
                     help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
@@ -14972,6 +15041,9 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    **({"audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
+                    **({"tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
+                    **({"token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
                     "vision_framing": (
                         "minicpmo5" if is_minicpmo55_vision_worker(primary_eng)
                         else (getattr(primary_eng, "vision_framing", "") or None)
@@ -17219,6 +17291,17 @@ def main(argv: list[str] | None = None) -> int:
         card_groups = parse_replica_card_groups(
             card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
         )
+        validate_minicpmo_omni_args(
+            args.audio, args.tts, args.token2wav,
+            arch=model_arch,
+            card_groups=card_groups,
+            slots=args.slots,
+            draft=args.draft,
+            dflash=args.dflash,
+            dflash_spec=args.dflash_spec,
+            mtp=args.mtp,
+            lookup=args.lookup,
+        )
     except ValueError as exc:
         ap.error(str(exc))
     if args.audio_helper:
@@ -17326,6 +17409,9 @@ def main(argv: list[str] | None = None) -> int:
             prefill_borrow=args.prefill_borrow,
             draft=args.draft,
             vision=args.vision,
+            audio=args.audio,
+            tts=args.tts,
+            token2wav=args.token2wav,
             lookup=args.lookup,
             startup_cancel=stop,
             prefix_cache_dir=args.prefix_cache_dir,
