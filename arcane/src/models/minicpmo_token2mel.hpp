@@ -1,5 +1,5 @@
 #pragma once
-// models/minicpmo_token2mel.hpp — Wave-75M4B1: MiniCPM-o 5.5 speech tokens -> 80-bin mel (streaming, FP32).
+// models/minicpmo_token2mel.hpp — Wave-75M5B2: MiniCPM-o 5.5 speech tokens -> 80-bin mel (streaming, FP32).
 //
 // Clean-room. The math follows the O5 path of llama.cpp-omni tools/omni/token2wav (commit 0f7114f0). One window:
 //   tokens -> input_embedding -> upsample Conformer (6 layers at token rate, 2x upsample, 4 layers at mel rate)
@@ -19,7 +19,8 @@
 //     history is full (r = P + 100) every window reads the same columns.
 //
 // The part before B70_MINICPMO_CPU_ONLY needs the C++ standard library only. This header reads no process environment.
-// Every kernel requests 128 GRFs and SIMD16, and uses neither SLM nor barriers.
+// Every kernel requests 128 GRFs and SIMD16. No kernel uses SLM or an explicit barrier; the 512-wide norms use work-group
+// reductions (sycl::reduce_over_group).
 
 #include <algorithm>
 #include <array>
@@ -229,74 +230,145 @@ template <int N, class F>
 inline sycl::nd_range<1> flat_range(size_t count) { return sycl::nd_range<1>((count + 255) / 256 * 256, 256); }
 inline size_t tiles(int count, int tile) { return size_t((count + tile - 1) / tile); }
 
-// y[r][o] = dot(x[r], w[o]) + b[o]. A sub-group owns 4 rows x 4 outputs. Every width in this model is a multiple of 64.
+// y[r][o] = dot(x[r], w[o]) + b[o]. A sub-group owns GEMM_RM rows x GEMM_RN outputs and keeps every sum in registers, so
+// the column loop needs neither SLM nor barriers. The GEMM_SGS sub-groups of a work-group share their rows and take
+// neighbouring outputs; they never synchronize. Every width in this model is a multiple of 64.
+inline constexpr int GEMM_RM = 8, GEMM_RN = 4, GEMM_SGS = 4;
+inline constexpr int GEMM_WG = GEMM_SGS * SG, GEMM_WG_OUTPUTS = GEMM_SGS * GEMM_RN;
+inline constexpr int GEMM_PER_LANE = GEMM_RM * GEMM_RN / SG;  // results that one lane finishes and stores
+static_assert(GEMM_RM > 0 && GEMM_RN > 0 && GEMM_RM * GEMM_RN % SG == 0);
+
+inline sycl::nd_range<2> gemm_range(int rows, int outputs, int matrices = 1) {
+    return {{tiles(rows, GEMM_RM), size_t(matrices) * tiles(outputs, GEMM_WG_OUTPUTS) * GEMM_WG}, {1, size_t(GEMM_WG)}};
+}
+
+// value[i] = dot(x[r0 + n / GEMM_RN], w[o0 + n % GEMM_RN]), n = i * SG + lane.
+[[clang::always_inline]] inline void gemm_tile(const sycl::sub_group& sg, int lane, const float* x, const float* w,
+                                               int rows, int columns, int outputs, int r0, int o0,
+                                               float (&value)[GEMM_PER_LANE]) {
+    // Rows and outputs past the end repeat the last one; the caller does not store their results.
+    const float *xr[GEMM_RM], *wr[GEMM_RN];
+    unroll<GEMM_RM>([&](auto i) { xr[i] = x + size_t(sycl::min(r0 + int(i), rows - 1)) * size_t(columns); });
+    unroll<GEMM_RN>([&](auto j) { wr[j] = w + size_t(sycl::min(o0 + int(j), outputs - 1)) * size_t(columns); });
+    float acc[GEMM_RM * GEMM_RN];
+    unroll<GEMM_RM * GEMM_RN>([&](auto n) { acc[n] = 0.0f; });
+    for (int k = 0; k < columns; k += 64) {
+        sycl::vec<float, 4> xv[GEMM_RM], wv[GEMM_RN];
+        unroll<GEMM_RM>([&](auto i) { xv[i] = load64(sg, xr[i] + k); });
+        unroll<GEMM_RN>([&](auto j) { wv[j] = load64(sg, wr[j] + k); });
+        unroll<GEMM_RM>([&](auto i) {
+            unroll<GEMM_RN>([&](auto j) {
+                unroll<4>([&](auto c) {
+                    acc[int(i) * GEMM_RN + int(j)] =
+                        sycl::fma(xv[i][int(c)], wv[j][int(c)], acc[int(i) * GEMM_RN + int(j)]);
+                });
+            });
+        });
+    }
+    unroll<GEMM_PER_LANE>([&](auto i) {
+        value[i] = 0.0f;
+        unroll<SG>([&](auto l) {
+            const float total = sg_sum(sg, acc[int(i) * SG + int(l)]);
+            if (lane == int(l)) value[i] = total;
+        });
+    });
+}
+
+// What happens to v = x w^T + b: y = f(v), y += v, or y += v * gate with one gate per output. y never aliases x.
+enum class GemmEpi { None, Silu, GeluTanh, LeakyRelu, Add, AddGated };
+
+[[clang::always_inline]] inline float leaky_relu(float v) { return sycl::fmax(v, 0.0f) + 0.01f * sycl::fmin(v, 0.0f); }
+
+template <GemmEpi Epi>
 struct Gemm : KernelProps {
-    const float *x, *w, *b;
+    const float *x, *w, *b, *gate;
     float* y;
     int rows, columns, outputs;
     void operator()(sycl::nd_item<2> it) const {
         const auto sg = it.get_sub_group();
-        const int lane = int(it.get_local_id(1));
-        const int r0 = int(it.get_group(0)) * 4, o0 = int(it.get_group(1)) * 4;
-        // Rows past the end repeat the last one; their results are not stored.
-        const float *xr[4], *wr[4];
-        unroll<4>([&](auto i) {
-            xr[i] = x + size_t(sycl::min(r0 + int(i), rows - 1)) * size_t(columns);
-            wr[i] = w + size_t(sycl::min(o0 + int(i), outputs - 1)) * size_t(columns);
+        const int lane = int(sg.get_local_linear_id());
+        const int r0 = int(it.get_group(0)) * GEMM_RM;
+        const int o0 = int(it.get_group(1)) * GEMM_WG_OUTPUTS + int(sg.get_group_linear_id()) * GEMM_RN;
+        float value[GEMM_PER_LANE];
+        gemm_tile(sg, lane, x, w, rows, columns, outputs, r0, o0, value);
+        unroll<GEMM_PER_LANE>([&](auto i) {
+            const int n = int(i) * SG + lane;
+            store(r0 + n / GEMM_RN, o0 + n % GEMM_RN, value[i]);
         });
-        float acc[16];
-        unroll<16>([&](auto n) { acc[n] = 0.0f; });
-        for (int k = 0; k < columns; k += 64) {
-            sycl::vec<float, 4> xv[4], wv[4];
-            unroll<4>([&](auto i) {
-                xv[i] = load64(sg, xr[i] + k);
-                wv[i] = load64(sg, wr[i] + k);
-            });
-            unroll<4>([&](auto i) {
-                unroll<4>([&](auto j) {
-                    unroll<4>([&](auto c) {
-                        acc[int(i) * 4 + int(j)] =
-                            sycl::fma(xv[i][int(c)], wv[j][int(c)], acc[int(i) * 4 + int(j)]);
-                    });
-                });
-            });
-        }
-        float value = 0.0f;
-        unroll<16>([&](auto n) {
-            const float total = sg_sum(sg, acc[n]);
-            if (lane == int(n)) value = total;
-        });
-        const int row = r0 + lane / 4, output = o0 + lane % 4;
-        if (row < rows && output < outputs)
-            y[size_t(row) * size_t(outputs) + size_t(output)] = b ? value + b[output] : value;
+    }
+    [[clang::always_inline]] void store(int row, int output, float v) const {
+        if (row >= rows || output >= outputs) return;
+        if (b) v += b[output];
+        float& out = y[size_t(row) * size_t(outputs) + size_t(output)];
+        if constexpr (Epi == GemmEpi::None) out = v;
+        else if constexpr (Epi == GemmEpi::Silu) out = v / (1.0f + sycl::exp(-v));
+        else if constexpr (Epi == GemmEpi::GeluTanh)
+            out = 0.5f * v * (1.0f + sycl::tanh(0.79788456080286535588f * v * (1.0f + 0.044715f * v * v)));
+        else if constexpr (Epi == GemmEpi::LeakyRelu) out = leaky_relu(v);
+        else if constexpr (Epi == GemmEpi::Add) out += v;
+        else out += v * gate[output];
     }
 };
 
-struct RowStats { float mean, scale; };
-[[clang::always_inline]] inline RowStats row_stats(const sycl::sub_group& sg, int lane, const float* x, int columns,
-                                                   float eps) {
-    float sum = 0.0f;
-    for (int c = lane; c < columns; c += SG) sum += x[c];
-    const float mean = sg_sum(sg, sum) / float(columns);
-    float squares = 0.0f;
-    for (int c = lane; c < columns; c += SG) {
-        const float centered = x[c] - mean;
-        squares = sycl::fma(centered, centered, squares);
+// The Q, K and V projections of one input, DIM x DIM each, in one launch. A work-group belongs to one of the three.
+struct FusedQkvGemm : KernelProps {
+    const float *x, *wq, *wk, *wv, *bq, *bk, *bv;
+    float *yq, *yk, *yv;
+    int rows;
+    void operator()(sycl::nd_item<2> it) const {
+        static_assert(DIM % GEMM_WG_OUTPUTS == 0);
+        constexpr int per_matrix = DIM / GEMM_WG_OUTPUTS;
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int group = int(it.get_group(1)), which = group / per_matrix;
+        const int r0 = int(it.get_group(0)) * GEMM_RM;
+        const int o0 = group % per_matrix * GEMM_WG_OUTPUTS + int(sg.get_group_linear_id()) * GEMM_RN;
+        const float* w = which == 0 ? wq : which == 1 ? wk : wv;
+        const float* b = which == 0 ? bq : which == 1 ? bk : bv;
+        float* y = which == 0 ? yq : which == 1 ? yk : yv;
+        float value[GEMM_PER_LANE];
+        gemm_tile(sg, lane, x, w, rows, DIM, DIM, r0, o0, value);
+        unroll<GEMM_PER_LANE>([&](auto i) {
+            const int n = int(i) * SG + lane, row = r0 + n / GEMM_RN, output = o0 + n % GEMM_RN;
+            if (row < rows) y[size_t(row) * DIM + size_t(output)] = b ? value[i] + b[output] : value[i];
+        });
     }
-    return {mean, 1.0f / sycl::sqrt(sg_sum(sg, squares) / float(columns) + eps)};
+};
+
+// The norms over DIM columns: a work-group owns one row, a work-item four neighbouring columns of it.
+inline constexpr int NORM_WG = 128;
+static_assert(DIM == NORM_WG * 4);
+
+[[clang::always_inline]] inline sycl::vec<float, 4> load_float4(const float* p) {
+    sycl::vec<float, 4> v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p));
+    return v;
+}
+[[clang::always_inline]] inline void store_float4(const sycl::vec<float, 4>& v, float* p) {
+    v.store(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p));
+}
+// (v - mean) / sqrt(variance + eps) over the work-group's row.
+[[clang::always_inline]] inline sycl::vec<float, 4> normalize_row(const sycl::nd_item<1>& it, const sycl::vec<float, 4>& v,
+                                                                 float eps) {
+    const auto group = it.get_group();
+    const float mean =
+        sycl::reduce_over_group(group, v[0] + v[1] + v[2] + v[3], sycl::plus<float>()) / float(DIM);
+    const sycl::vec<float, 4> d = v - mean;
+    const float squares = sycl::reduce_over_group(group, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3],
+                                                  sycl::plus<float>());
+    const float inv_std = 1.0f / sycl::sqrt(squares / float(DIM) + eps);
+    return d * inv_std;
 }
 
-// y = (norm(x) * weight + bias) * scale over DIM columns.
+// y = (norm(x) * weight + bias) * scale.
 struct LayerNorm : KernelProps {
     const float *x, *weight, *bias;
     float* y;
     float eps, scale;
     void operator()(sycl::nd_item<1> it) const {
-        const int lane = int(it.get_local_id(0));
-        const size_t row = it.get_group(0) * size_t(DIM);
-        const RowStats s = row_stats(it.get_sub_group(), lane, x + row, DIM, eps);
-        for (int c = lane; c < DIM; c += SG)
-            y[row + size_t(c)] = ((x[row + size_t(c)] - s.mean) * s.scale * weight[c] + bias[c]) * scale;
+        const size_t c = it.get_local_id(0) * 4, i = it.get_group(0) * size_t(DIM) + c;
+        const sycl::vec<float, 4> n = normalize_row(it, load_float4(x + i), eps);
+        store_float4((n * load_float4(weight + c) + load_float4(bias + c)) * scale, y + i);
     }
 };
 
@@ -306,13 +378,9 @@ struct AdaNorm : KernelProps {
     float* y;
     float eps;
     void operator()(sycl::nd_item<1> it) const {
-        const int lane = int(it.get_local_id(0));
-        const size_t row = it.get_group(0) * size_t(DIM);
-        const RowStats s = row_stats(it.get_sub_group(), lane, x + row, DIM, eps);
-        for (int c = lane; c < DIM; c += SG) {
-            const float n = (x[row + size_t(c)] - s.mean) * s.scale;
-            y[row + size_t(c)] = n + n * scale[c] + shift[c];
-        }
+        const size_t c = it.get_local_id(0) * 4, i = it.get_group(0) * size_t(DIM) + c;
+        const sycl::vec<float, 4> n = normalize_row(it, load_float4(x + i), eps);
+        store_float4(n + n * load_float4(scale + c) + load_float4(shift + c), y + i);
     }
 };
 
@@ -326,7 +394,7 @@ struct SplitHeads : KernelProps {
     int T;
     void operator()(sycl::nd_item<3> it) const {
         const auto sg = it.get_sub_group();
-        const int lane = int(it.get_local_id(2));
+        const int lane = int(sg.get_local_linear_id());
         const size_t b = it.get_group(0), t = it.get_group(1), h = it.get_group(2);
         const sycl::vec<float, 4> v = load64(sg, x + (b * size_t(T) + t) * DIM + h * HEAD_DIM);
         float mean = 0.0f, scale = 1.0f;
@@ -452,79 +520,56 @@ struct Context : KernelProps {
     }
 };
 
-// x += y, or x += y * gate with one gate per column.
-template <bool Gated>
-struct Residual : KernelProps {
-    float* x;
-    const float *y, *gate;
-    size_t count;
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t i = it.get_global_linear_id();
-        if (i >= count) return;
-        if constexpr (Gated) x[i] += y[i] * gate[i % DIM];
-        else x[i] += y[i];
-    }
-};
-
-enum class Activation { silu, gelu_tanh, mish, leaky_relu };
+enum class Activation { mish };  // the others are GemmEpi; a norm sits between conv1 and this one
 template <Activation A>
 struct Activate : KernelProps {
     float* x;
     size_t count;
     void operator()(sycl::nd_item<1> it) const {
+        static_assert(A == Activation::mish);
         const size_t i = it.get_global_linear_id();
         if (i >= count) return;
         const float v = x[i];
-        if constexpr (A == Activation::silu) {
-            x[i] = v / (1.0f + sycl::exp(-v));
-        } else if constexpr (A == Activation::gelu_tanh) {
-            x[i] = 0.5f * v * (1.0f + sycl::tanh(0.79788456080286535588f * v * (1.0f + 0.044715f * v * v)));
-        } else if constexpr (A == Activation::mish) {
-            const float softplus = sycl::fmax(v, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(v)));
-            x[i] = v * sycl::tanh(softplus);
-        } else {
-            x[i] = sycl::fmax(v, 0.0f) + 0.01f * sycl::fmin(v, 0.0f);
-        }
+        const float softplus = sycl::fmax(v, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(v)));
+        x[i] = v * sycl::tanh(softplus);
     }
 };
 
 // Row (b, t) of the convolution input, [channel * K + tap], in the layout of a GGUF [out][in][K] weight row. The signal is
 // [cache rows | x], with each x row taken `repeat` times. With pad = 0 there is no cache.
-template <int K>
-struct ConvGather : KernelProps {
-    const float *x, *cache;
-    float* out;
+// SaveTail also replaces the cache by the last `pad` rows of the same signal, which x alone covers (T >= pad). Only output
+// rows 0..pad-1 read the old cache, so group 0 owns all of them and writes the new cache after its last read; group g > 0
+// owns row pad - 1 + g. Hence no work-item reads a cache element that another one writes.
+template <int K, bool SaveTail>
+struct ConvGatherTail : KernelProps {
+    const float* x;
+    float *cache, *out;
     size_t x_batch, cache_batch, cache_row;
     int T, pad, repeat;
-    size_t count;
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t index = it.get_global_linear_id();
-        if (index >= count) return;
-        constexpr uint32_t columns = uint32_t(DIM * K);
-        const uint32_t i = uint32_t(index), row = i / columns, rest = i % columns;
-        const int channel = int(rest / uint32_t(K)), tap = int(rest % uint32_t(K));
-        const size_t b = row / uint32_t(T);
-        const int source = int(row % uint32_t(T)) + tap - pad;
-        out[index] = source < 0
-            ? cache[b * cache_batch + size_t(pad + source) * cache_row + size_t(channel)]
-            : x[b * x_batch + size_t(source / repeat) * DIM + size_t(channel)];
-    }
-};
-
-// The new cache: the last `pad` rows of the same signal. The caller guarantees that x alone covers them.
-struct ConvTail : KernelProps {
-    const float* x;
-    float* cache;
-    size_t x_batch, cache_batch, cache_row;
-    int signal_rows, pad, repeat;
-    size_t count;
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t index = it.get_global_linear_id();
-        if (index >= count) return;
-        const uint32_t i = uint32_t(index), channel = i % uint32_t(DIM), row = i / uint32_t(DIM);
-        const size_t b = row / uint32_t(pad), tail = row % uint32_t(pad);
-        const int source = (signal_rows - pad + int(tail)) / repeat;
-        cache[b * cache_batch + tail * cache_row + channel] = x[b * x_batch + size_t(source) * DIM + channel];
+    static size_t groups(int T, int pad) { return size_t(SaveTail ? T - pad + 1 : T); }
+    void operator()(sycl::nd_item<3> it) const {
+        const size_t b = it.get_group(0), channel = it.get_global_id(2);
+        const int group = int(it.get_group(1));
+        const float* signal = x + b * x_batch + channel;
+        int first = group, last = group + 1;
+        if constexpr (SaveTail) {
+            first = group ? pad - 1 + group : 0;
+            last = pad + group;
+        }
+        for (int t = first; t < last; ++t) {
+            float* row = out + ((b * size_t(T) + size_t(t)) * DIM + channel) * K;
+            unroll<K>([&](auto tap) {
+                const int source = t + int(tap) - pad;
+                row[int(tap)] = source < 0 ? cache[b * cache_batch + size_t(pad + source) * cache_row + channel]
+                                           : signal[size_t(source / repeat) * DIM];
+            });
+        }
+        if constexpr (SaveTail) {
+            if (group == 0)
+                for (int r = 0; r < pad; ++r)
+                    cache[b * cache_batch + size_t(r) * cache_row + channel] =
+                        signal[size_t((T - pad + r) / repeat) * DIM];
+        }
     }
 };
 
@@ -825,19 +870,12 @@ public:
         try {
             q.memcpy(ids_, tokens, size_t(n_tokens) * sizeof(int32_t));
             q.memcpy(x_, noise.data(), noise.size() * sizeof(float));
-            q.wait_and_throw();
             encode(n_tokens, is_final);
-            q.wait_and_throw();
-            for (int step = 0; step < steps_; ++step) {
-                euler_step(step, T);
-                q.wait_and_throw();
-            }
+            for (int step = 0; step < steps_; ++step) euler_step(step, T);
             q.memcpy(mel.data(), x_, mel.size() * sizeof(float));
+            if (!is_final) crop_caches(T1);  // nothing reads the caches after the final window
+            // The only wait: the queue is in-order, and tokens, noise and mel outlive it (and drain() below).
             q.wait_and_throw();
-            if (!is_final) {  // nothing reads the caches after the final window
-                crop_caches(T1);
-                q.wait_and_throw();
-            }
             for (float v : mel)
                 if (!std::isfinite(v)) throw std::runtime_error("MiniCPM-o token2mel: non-finite mel output");
             out_mel_bct.resize(mel.size());
@@ -878,6 +916,7 @@ private:
 
     using ConformerLayer = detail::ConformerLayer;
     using DitBlock = detail::DitBlock;
+    using Epi = detail::GemmEpi;
 
     std::optional<sycl::queue> q_;
     Token2MelConfig cfg_;
@@ -901,7 +940,8 @@ private:
     // Scratch.
     float *ids_ = nullptr, *x_ = nullptr, *mu_ = nullptr, *dit_in_ = nullptr, *dphi_ = nullptr;
     float *h_ = nullptr, *n_ = nullptr, *a_ = nullptr, *qb_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
-    float *ff_ = nullptr, *columns_ = nullptr, *scores_ = nullptr;
+    float *ff_ = nullptr, *columns_ = nullptr;
+    float* scores_ = nullptr;
 
     std::vector<float> t_span_, noise_;
     uint32_t noise_seed_ = 0;
@@ -1088,10 +1128,8 @@ private:
             }
 
             upload(time_in, timestep_embedding(t_span_, steps_, TIME_DIM));
-            gemm(time1, time_in, time_mid, steps_);
-            activate<detail::Activation::silu>(time_mid, size_t(steps_) * DIM);
-            gemm(time2, time_mid, time_out, steps_);
-            activate<detail::Activation::silu>(time_out, size_t(steps_) * DIM);
+            gemm<Epi::Silu>(time1, time_in, time_mid, steps_);
+            gemm<Epi::Silu>(time2, time_mid, time_out, steps_);
             for (int i = 0; i < kDitDepth; ++i)
                 gemm(modulation[size_t(i)], time_out, dit_[size_t(i)].modulation, steps_);
             gemm(final_modulation, time_out, final_modulation_, steps_);
@@ -1109,33 +1147,32 @@ private:
 
     // ---- launches ---------------------------------------------------------------------------------------------------
 
-    static size_t score_pitch(int columns) { return detail::tiles(columns, detail::SG) * detail::SG; }
-
-    void gemm(const detail::Linear& m, const float* x, float* y, int rows) {
-        if (rows < 1 || m.columns % 64) detail::fail("invalid matrix launch");
-        q_->parallel_for(sycl::nd_range<2>({detail::tiles(rows, 4), detail::tiles(m.outputs, 4) * detail::SG},
-                                           {1, size_t(detail::SG)}),
-                         detail::Gemm{{}, x, m.w, m.b, y, rows, m.columns, m.outputs});
+    template <Epi E = Epi::None>
+    void gemm(const detail::Linear& m, const float* x, float* y, int rows, const float* gate = nullptr) {
+        if (rows < 1 || m.columns < 64 || m.columns % 64 || (E == Epi::AddGated) != (gate != nullptr))
+            detail::fail("invalid matrix launch");
+        q_->parallel_for(detail::gemm_range(rows, m.outputs),
+                         detail::Gemm<E>{{}, x, m.w, m.b, gate, y, rows, m.columns, m.outputs});
+    }
+    // x -> qb_, kb_, vb_.
+    void gemm_qkv(const detail::Linear& q, const detail::Linear& k, const detail::Linear& v, const float* x, int rows) {
+        if (rows < 1) detail::fail("invalid matrix launch");
+        for (const detail::Linear* m : {&q, &k, &v})
+            if (m->columns != detail::DIM || m->outputs != detail::DIM) detail::fail("invalid matrix launch");
+        q_->parallel_for(detail::gemm_range(rows, detail::DIM, 3),
+                         detail::FusedQkvGemm{{}, x, q.w, k.w, v.w, q.b, k.b, v.b, qb_, kb_, vb_, rows});
     }
     void layer_norm(const detail::Norm& m, const float* x, float* y, int rows, float eps, float scale = 1.0f) {
-        q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::SG, detail::SG),
+        q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::NORM_WG, detail::NORM_WG),
                          detail::LayerNorm{{}, x, m.w, m.b, y, eps, scale});
     }
     void ada_norm(const float* x, const float* shift, const float* scale, float* y, int rows) {
-        q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::SG, detail::SG),
+        q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::NORM_WG, detail::NORM_WG),
                          detail::AdaNorm{{}, x, shift, scale, y, 1.0e-6f});
     }
     template <detail::Activation A>
     void activate(float* x, size_t count) {
         q_->parallel_for(detail::flat_range(count), detail::Activate<A>{{}, x, count});
-    }
-    void add(float* x, const float* y, int rows) {
-        const size_t count = size_t(rows) * detail::DIM;
-        q_->parallel_for(detail::flat_range(count), detail::Residual<false>{{}, x, y, nullptr, count});
-    }
-    void add_gated(float* x, const float* y, const float* gate, int rows) {
-        const size_t count = size_t(rows) * detail::DIM;
-        q_->parallel_for(detail::flat_range(count), detail::Residual<true>{{}, x, y, gate, count});
     }
     // norm == nullptr copies.
     void split_heads(const float* x, const detail::Norm* norm, float* out, size_t batch, size_t head, size_t row,
@@ -1145,6 +1182,7 @@ private:
         if (norm) q_->parallel_for(range, detail::SplitHeads<true>{{}, x, norm->w, norm->b, out, batch, head, row, T});
         else q_->parallel_for(range, detail::SplitHeads<false>{{}, x, nullptr, nullptr, out, batch, head, row, T});
     }
+    static size_t score_pitch(int columns) { return detail::tiles(columns, detail::SG) * detail::SG; }
     // scores_ holds the scores; the merged heads go to y. A layer pointer selects relative positions.
     void attention(const float* query, const detail::KvView& kv, const ConformerLayer* relative, int reach,
                    int first_query, float* y, int batches, int T) {
@@ -1162,21 +1200,22 @@ private:
                                            {1, 1, size_t(detail::SG)}),
                          detail::Context{{}, scores_, kv, y, pitch, T});
     }
-    // T output rows per batch from a signal with `pad` cached rows in front.
+    // T output rows per batch from a signal with `pad` cached rows in front. save_tail moves the cache on by T rows.
     template <int K>
-    void conv_gather(const float* x, size_t x_batch, const float* cache, size_t cache_batch, size_t cache_row, int batches,
-                     int T, int pad, int repeat) {
-        const size_t count = size_t(batches) * size_t(T) * detail::DIM * K;
-        q_->parallel_for(detail::flat_range(count),
-                         detail::ConvGather<K>{{}, x, cache, columns_, x_batch, cache_batch, cache_row, T, pad, repeat,
-                                               count});
-    }
-    void conv_tail(const float* x, size_t x_batch, float* cache, size_t cache_batch, size_t cache_row, int batches, int T,
-                   int pad, int repeat) {
-        if (T < pad) detail::fail("window too short for a convolution cache");
-        const size_t count = size_t(batches) * size_t(pad) * detail::DIM;
-        q_->parallel_for(detail::flat_range(count),
-                         detail::ConvTail{{}, x, cache, x_batch, cache_batch, cache_row, T, pad, repeat, count});
+    void conv_gather(const float* x, size_t x_batch, float* cache, size_t cache_batch, size_t cache_row, int batches, int T,
+                     int pad, int repeat, bool save_tail) {
+        if (save_tail && (pad < 1 || T < pad)) detail::fail("window too short for a convolution cache");
+        const auto launch = [&](const auto& kernel) {
+            q_->parallel_for(sycl::nd_range<3>({size_t(batches), kernel.groups(T, pad), size_t(detail::DIM)},
+                                               {1, 1, size_t(8 * detail::SG)}),
+                             kernel);
+        };
+        if (save_tail)
+            launch(detail::ConvGatherTail<K, true>{{}, x, cache, columns_, x_batch, cache_batch, cache_row, T, pad,
+                                                   repeat});
+        else
+            launch(detail::ConvGatherTail<K, false>{{}, x, cache, columns_, x_batch, cache_batch, cache_row, T, pad,
+                                                   repeat});
     }
     void move_rows(float* base, size_t plane, size_t planes, int source, int target, int rows) {
         if (rows < 1 || source == target) return;
@@ -1208,13 +1247,10 @@ private:
         // Pre-lookahead: a valid (uncached) 4-tap convolution that looks 3 rows ahead, then a causal 3-tap one.
         const int T1 = rows - kPreLookahead, T2 = 2 * T1;
         const bool save_tails = T1 >= 2;
-        conv_gather<4>(h_, 0, nullptr, 0, 0, 1, T1, 0, 1);
-        gemm(pre_conv1_, columns_, n_, T1);
-        activate<detail::Activation::leaky_relu>(n_, size_t(T1) * DIM);
-        conv_gather<3>(n_, 0, conf_cnn_, 0, DIM, 1, T1, 2, 1);
-        if (save_tails) conv_tail(n_, 0, conf_cnn_, 0, DIM, 1, T1, 2, 1);
-        gemm(pre_conv2_, columns_, a_, T1);
-        add(h_, a_, T1);
+        conv_gather<4>(h_, 0, nullptr, 0, 0, 1, T1, 0, 1, false);
+        gemm<Epi::LeakyRelu>(pre_conv1_, columns_, n_, T1);
+        conv_gather<3>(n_, 0, conf_cnn_, 0, DIM, 1, T1, 2, 1, save_tails);
+        gemm<Epi::Add>(pre_conv2_, columns_, h_, T1);
 
         for (int i = 0; i < TOKEN_LAYERS; ++i)
             conformer_layer(conformer_[size_t(i)], token_kv_ + size_t(i) * kHeads * size_t(token_capacity_) * detail::KV,
@@ -1222,8 +1258,7 @@ private:
 
         // Each row twice, then a causal 5-tap convolution whose cache is at the upsampled rate.
         float* up_cache = conf_cnn_ + size_t(2) * DIM;
-        conv_gather<5>(h_, 0, up_cache, 0, DIM, 1, T2, 4, 2);
-        if (save_tails) conv_tail(h_, 0, up_cache, 0, DIM, 1, T2, 4, 2);
+        conv_gather<5>(h_, 0, up_cache, 0, DIM, 1, T2, 4, 2, save_tails);
         gemm(up_conv_, columns_, n_, T2);
         gemm(up_embed_, n_, a_, T2);
         layer_norm(up_embed_norm_, a_, h_, T2, 1.0e-5f, width_scale);
@@ -1239,21 +1274,16 @@ private:
     void conformer_layer(const ConformerLayer& l, float* kv, int capacity, int held, int T) {
         const size_t head = size_t(capacity) * detail::KV;
         layer_norm(l.norm_mha, h_, n_, T, 1.0e-12f);
-        gemm(l.q, n_, qb_, T);
-        gemm(l.k, n_, kb_, T);
-        gemm(l.v, n_, vb_, T);
+        gemm_qkv(l.q, l.k, l.v, n_, T);
         float* fresh = kv + size_t(held) * detail::KV;
         split_heads(kb_, nullptr, fresh, 0, head, detail::KV, 1, T);
         split_heads(vb_, nullptr, fresh + detail::HEAD_DIM, 0, head, detail::KV, 1, T);
         // The position table reaches capacity - 1 rows either way, as the K/V planes do.
         attention(qb_, detail::KvView{kv, 0, head, held + T}, &l, capacity, held, a_, 1, T);
-        gemm(l.out, a_, n_, T);
-        add(h_, n_, T);
+        gemm<Epi::Add>(l.out, a_, h_, T);
         layer_norm(l.norm_ff, h_, n_, T, 1.0e-12f);
-        gemm(l.up, n_, ff_, T);
-        activate<detail::Activation::silu>(ff_, size_t(T) * detail::FF);
-        gemm(l.down, ff_, n_, T);
-        add(h_, n_, T);
+        gemm<Epi::Silu>(l.up, n_, ff_, T);
+        gemm<Epi::Add>(l.down, ff_, h_, T);
     }
 
     // ---- flow matching ----------------------------------------------------------------------------------------------
@@ -1283,9 +1313,7 @@ private:
         const float *attn = m, *mlp = m + 3 * DIM, *conv = m + 6 * DIM;
 
         ada_norm(h_, attn, attn + DIM, n_, rows);
-        gemm(d.q, n_, qb_, rows);
-        gemm(d.k, n_, kb_, rows);
-        gemm(d.v, n_, vb_, rows);
+        gemm_qkv(d.q, d.k, d.v, n_, rows);
         const size_t head = size_t(mel_capacity_) * KV, batch = est_batch_planes() * head;
         const int total = est_rows_ + T;
         float* kv = est_kv_ + slot * kHeads * head + size_t(mel_capacity_ - total) * KV;  // the new rows come first
@@ -1293,27 +1321,21 @@ private:
         split_heads(kb_, &d.k_norm, kv, batch, head, KV, 2, T);
         split_heads(vb_, nullptr, kv + detail::HEAD_DIM, batch, head, KV, 2, T);
         attention(qb_, detail::KvView{kv, batch, head, total}, nullptr, 0, 0, a_, 2, T);
-        gemm(d.out, a_, n_, rows);
-        add_gated(h_, n_, attn + 2 * DIM, rows);
+        gemm<Epi::AddGated>(d.out, a_, h_, rows, attn + 2 * DIM);
 
         float* tail = est_cnn_ + slot * 4 * DIM;  // [2 rows][conv1 input | conv2 input]
         const size_t tail_batch = size_t(steps_) * kDitDepth * 4 * DIM, x_batch = size_t(T) * DIM, tail_row = 2 * DIM;
         ada_norm(h_, conv, conv + DIM, n_, rows);
-        conv_gather<3>(n_, x_batch, tail, tail_batch, tail_row, 2, T, 2, 1);
-        conv_tail(n_, x_batch, tail, tail_batch, tail_row, 2, T, 2, 1);
+        conv_gather<3>(n_, x_batch, tail, tail_batch, tail_row, 2, T, 2, 1, true);
         gemm(d.conv1, columns_, a_, rows);
         layer_norm(d.conv_norm, a_, n_, rows, 1.0e-5f);
         activate<detail::Activation::mish>(n_, size_t(rows) * DIM);
-        conv_gather<3>(n_, x_batch, tail + DIM, tail_batch, tail_row, 2, T, 2, 1);
-        conv_tail(n_, x_batch, tail + DIM, tail_batch, tail_row, 2, T, 2, 1);
-        gemm(d.conv2, columns_, a_, rows);
-        add_gated(h_, a_, conv + 2 * DIM, rows);
+        conv_gather<3>(n_, x_batch, tail + DIM, tail_batch, tail_row, 2, T, 2, 1, true);
+        gemm<Epi::AddGated>(d.conv2, columns_, h_, rows, conv + 2 * DIM);
 
         ada_norm(h_, mlp, mlp + DIM, n_, rows);
-        gemm(d.up, n_, ff_, rows);
-        activate<detail::Activation::gelu_tanh>(ff_, size_t(rows) * detail::FF);
-        gemm(d.down, ff_, n_, rows);
-        add_gated(h_, n_, mlp + 2 * DIM, rows);
+        gemm<Epi::GeluTanh>(d.up, n_, ff_, rows);
+        gemm<Epi::AddGated>(d.down, ff_, h_, rows, mlp + 2 * DIM);
     }
 
     // Accounts for a window of T1 token rows / 2 * T1 mel rows and drops what no longer fits.
