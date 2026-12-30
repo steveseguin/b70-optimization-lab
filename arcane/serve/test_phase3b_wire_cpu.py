@@ -66,9 +66,11 @@ class ByteTok:
 class MockVoice:
     """What arcane-voice --serve does, as far as the server sees it."""
 
-    def __init__(self, case, token=TOKEN):
+    def __init__(self, case, token=TOKEN, *, wait_first_chunk=False):
         self.token, self.requests, self.audio = token, [], bytearray()
         self.first_chunk_seen, self.dropped = threading.Event(), threading.Event()
+        if not wait_first_chunk:
+            self.first_chunk_seen.set()
         self.busy, self.answer = threading.Event(), threading.Event()
         self.url = "http://" + case.http_server(self.get, self.post)
 
@@ -1420,7 +1422,7 @@ class ProxyTests(WireCase):
                 self.assertNotIn(name, request.headers)
 
     def test_chunks_are_relayed_as_they_come(self):
-        voice = MockVoice(self)
+        voice = MockVoice(self, wait_first_chunk=True)
         host = self.serve(voice=voice, token=TOKEN, origins=ORIGIN)
         response = self.speak(host, {"Origin": ORIGIN}, stream=True, response_format="pcm")
         self.assertEqual(response.headers["Transfer-Encoding"], "chunked")

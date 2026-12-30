@@ -60,6 +60,12 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70_local_engine
+      - name: Test release tarball dynamic-pack, arcane-voice, and residency bundling on CPU
+        timeout-minutes: 2
+        run: |
+          bash -n arcane/scripts/make-release.sh
+          bash -n scripts/make-b70-runtime-release.sh
+          python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
       - name: Test b70 native lookup, topology planning, Muse multi-slot, and DeepSeek-V4.1
         working-directory: cli
         timeout-minutes: 2
