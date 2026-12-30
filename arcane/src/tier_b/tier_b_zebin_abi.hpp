@@ -681,7 +681,8 @@ inline void load_ops(ModuleCore& m, const arcane_tb_l0_ops_t* given) {
     }
     // The caller already has a context, so this is normally one more reference to the loader in use.
 #ifdef _WIN32
-    m.loader = static_cast<void*>(::LoadLibraryA("ze_loader.dll"));
+    m.loader = static_cast<void*>(
+        ::LoadLibraryExA("ze_loader.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
 #else
     m.loader = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
 #endif

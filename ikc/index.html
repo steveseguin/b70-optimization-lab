@@ -103,8 +103,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 109,520 bytes (107.0 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>b66a8e391de7cbabd4d9cec75613639a3ba4beaf677a0b3aa20949c91784dd33</code></p>
+          <strong>ikc.pyz · 109,569 bytes (107.0 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>f3059d4e167691971b8fb9bab4da60c746aa94b220ff7702c2f60b7cfbc97546</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -168,9 +168,9 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
         <h3>Hardware &amp; Checks</h3>
         <p>Swappable per-GPU calibration sheets (bandwidth, caches, launch cost, toolchain ceilings) paired with offline spill scanning and honest A/B timing plans.</p>
         <ul>
-          <li><a href="../playbook/hardware/intel-bmg-g31.md">Intel Arc Pro B70 sheet (live)</a></li>
+          <li><a href="../playbook/hardware/intel-bmg-g31.md">Intel Arc Pro B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets (live)</li>
           <li><a href="../playbook/hardware/nvidia-titan-rtx.md">NVIDIA TITAN RTX</a> &amp; <a href="../playbook/hardware/amd-rx-9060-xt.md">AMD RX 9060 XT</a> sheets (live)</li>
-          <li><a href="../results/ikc-windows-nvidia-amd.md">Windows NVIDIA + AMD cross-vendor proof</a></li>
+          <li><a href="../results/ikc-windows-3vendor-vulkan.md">3-vendor Intel/NVIDIA/AMD &amp; Windows Vulkan proof</a></li>
         </ul>
       </article>
     </div>
@@ -194,14 +194,14 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
           <tr>
             <td><code>intel-xe</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryA("ze_loader.dll")</code> verified), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70 sheet</a>.</td>
-            <td>B50/B60/Xe-LPG live calibrated sheets.</td>
+            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryExA("ze_loader.dll")</code> verified), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets.</td>
+            <td>B50/B60 live calibrated sheets.</td>
           </tr>
           <tr>
             <td><code>vulkan</code></td>
             <td><strong>Live verified</strong></td>
-            <td><code>L</code> bijection, <code>N</code> FP64 bounds, <code>P-method</code> ABBA timing, and <code>VK_KHR_pipeline_executable_properties</code> stats on Mesa ANV (<code>spill_count=0</code>; <code>spill_bytes=null/unsupported</code>). Extension presence confirmed on Windows NVIDIA 1.4.341 &amp; AMD 1.4.329 LLPC.</td>
-            <td>Live Windows AMD/NVIDIA Vulkan shader statistics capture (requires <code>glslc</code>).</td>
+            <td><code>L</code> bijection, <code>N</code> FP64 bounds, <code>P-method</code> ABBA timing, and <code>VK_KHR_pipeline_executable_properties</code> stats on Mesa ANV (<code>spill_count=0</code>; <code>spill_bytes=null/unsupported</code>). Live Windows probe across Intel 1.4.364, AMD 1.4.329 LLPC, and NVIDIA 1.4.341 confirmed all three omit spill stats and fail closed (<code>UNSUPPORTED</code>) — see <a href="../results/ikc-windows-3vendor-vulkan.md">3-vendor Vulkan receipt</a>.</td>
+            <td>Track future driver additions of Vulkan spill-count / spill-byte statistics on Windows ICDs.</td>
           </tr>
           <tr>
             <td><code>amd-rocm</code></td>
