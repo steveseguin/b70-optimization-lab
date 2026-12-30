@@ -1072,6 +1072,21 @@ def _load_vision_fixtures_module() -> Any:
     return mod
 
 
+def _load_vision_shm_ring_module() -> Any:
+    """Load `arcane/serve/vision_shm_ring.py` deterministically (works for both script and importlib execution)."""
+    for existing in ("arcane.serve.vision_shm_ring", "vision_shm_ring", "arcane_vision_shm_ring"):
+        if existing in sys.modules:
+            return sys.modules[existing]
+    mod_path = REPO_ROOT / "arcane" / "serve" / "vision_shm_ring.py"
+    spec = importlib.util.spec_from_file_location("arcane_vision_shm_ring", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load vision_shm_ring module from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["arcane_vision_shm_ring"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 _CASE_TO_CANONICAL_RES: dict[str, str] = {
     "minicpmo_1080p": "1920x1080",
     "browser_1080p": "1920x1080",
@@ -1947,6 +1962,8 @@ class EnginePipeClient:
         self._shm_attached = False
         self._shm_slots = 0
         self._shm_slot_bytes = 0
+        self._shm_ring: Any = None
+        self._shm_vshm: Any = None
         self.proc: Any = None
         self._stderr_thread: threading.Thread | None = None
 
@@ -2104,6 +2121,113 @@ class EnginePipeClient:
                 f"(fail-closed before sending any I/IS command)"
             )
         return ms
+
+    def require_shm_ring_support(self) -> None:
+        if not self.supports_shm_ring:
+            raise RuntimeError(
+                "Requested --shm transport requires worker @@CAP shm_ring=1 "
+                "(fail-closed before creating/attaching SHM or sending SR/IS)"
+            )
+
+    def open_shm_ring(
+        self,
+        *,
+        slot_payload_bytes: int,
+        slot_count: int = 3,
+        ring_factory: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Allocate a `VisionShmRing`, negotiate `SR` -> `@@SHM_OK`, and keep it attached until `close_shm_ring()`."""
+        self.require_shm_ring_support()
+        if self._shm_ring is not None:
+            return self._shm_ring
+        vshm = _load_vision_shm_ring_module()
+        neg = vshm.parse_shm_ring_caps(self, default_slots=slot_count, default_payload_bytes=slot_payload_bytes)
+        if slot_payload_bytes > neg.slot_payload_bytes and "shm_ring_max_bytes" in self.capabilities:
+            raise RuntimeError(
+                f"Requested SHM payload {slot_payload_bytes} bytes exceeds worker shm_ring_max_bytes={neg.slot_payload_bytes}"
+            )
+        use_slots = min(slot_count, neg.slot_count) if "shm_ring_slots" in self.capabilities else slot_count
+        use_slots = max(vshm.MIN_SLOT_COUNT, use_slots)
+        create_fn = vshm.VisionShmRing.create if ring_factory is None else ring_factory
+        ring = create_fn(slot_count=use_slots, slot_payload_bytes=slot_payload_bytes)
+        try:
+            self._write_all(vshm.format_shm_attach_command(ring).encode("ascii"))
+            reply = self._readline_str()
+            if not vshm.parse_shm_attach_reply(reply, ring):
+                raise RuntimeError(f"Worker rejected SHM ring attach (SR): {reply!r}")
+        except BaseException:
+            try:
+                ring.close()
+            except Exception:
+                pass
+            raise
+        self._shm_ring = ring
+        self._shm_vshm = vshm
+        self._shm_attached = True
+        self._shm_slots = ring.slot_count
+        self._shm_slot_bytes = ring.slot_payload_bytes
+        return ring
+
+    def close_shm_ring(self) -> None:
+        """Send fire-and-forget `SR_CLOSE <name>` and close/unlink the owned `VisionShmRing` (idempotent)."""
+        ring = getattr(self, "_shm_ring", None)
+        vshm = getattr(self, "_shm_vshm", None)
+        self._shm_ring = None
+        self._shm_vshm = None
+        self._shm_attached = False
+        self._shm_slots = 0
+        self._shm_slot_bytes = 0
+        if ring is None:
+            return
+        try:
+            if vshm is not None:
+                try:
+                    self._write_all(vshm.format_shm_close_command(ring).encode("ascii"))
+                except Exception:
+                    pass
+        finally:
+            try:
+                ring.close()
+            except Exception:
+                pass
+
+    def register_shm_rgb(
+        self,
+        key: int,
+        width: int,
+        height: int,
+        rgb_bytes: bytes | bytearray | memoryview,
+        *,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ) -> dict[str, Any]:
+        """Publish raw RGB24 bytes into the attached `VisionShmRing`, send native `IS`, and ACK after `@@IMG`."""
+        ring = getattr(self, "_shm_ring", None)
+        vshm = getattr(self, "_shm_vshm", None)
+        if ring is None or vshm is None or not getattr(self, "_shm_attached", False):
+            raise RuntimeError("register_shm_rgb requires an attached SHM ring (call open_shm_ring first)")
+        ms = self.require_max_slice_nums_support(max_slice_nums)
+        t_pub0 = time.perf_counter()
+        lease = ring.publish(rgb_bytes, width, height, frame_key=key, max_slice_nums=ms)
+        shm_publish_ms = (time.perf_counter() - t_pub0) * 1000.0
+        wire = vshm.format_shm_image_command(lease)
+        t0 = time.perf_counter()
+        try:
+            self._write_all(wire.encode("ascii"))
+            line = self._readline_str()
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            parsed = self._parse_img_reply(line, key, ms, wall_ms, "IS")
+        except BaseException:
+            try:
+                ring.abort_in_flight(lease.seq)
+            except Exception:
+                pass
+            raise
+        ring.host_ack_after_wire_reply(lease.seq)
+        parsed["transport"] = "shm"
+        parsed["shm_slot_index"] = lease.slot_index
+        parsed["shm_seq"] = lease.seq
+        parsed["shm_publish_ms"] = round(shm_publish_ms, 4)
+        return parsed
 
     def attach_shm_ring(self, name: str, slots: int, slot_bytes: int) -> None:
         """Attach a POSIX SHM vision ring via `SR <name> <slots> <slot_bytes>` -> `@@SHM_OK`."""
@@ -2453,6 +2577,10 @@ class EnginePipeClient:
         if self._closed:
             return
         self._closed = True
+        try:
+            self.close_shm_ring()
+        except Exception:
+            pass
         if getattr(self, "_transport", None) is not None:
             try:
                 self._write_all(b"Q\n")
@@ -2560,17 +2688,19 @@ def _eval_case_quality(case: TestCaseImage, text: str) -> dict[str, Any]:
 
 def run_video_case(client: "EnginePipeClient", model_label: str, video: TestVideo,
                    max_tokens: int = 128, variant: str = "xmx",
-                   max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> dict[str, Any]:
-    """Frame-by-frame I burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
+                   max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+                   use_shm: bool = False) -> dict[str, Any]:
+    """Frame-by-frame I/IS burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
     ms = client.require_max_slice_nums_support(max_slice_nums)
     burst_rows = burst_tokens = 0
     burst_ms = 0.0
     for i, path in enumerate(video.frame_rgb_paths):
-        reg = client.register_image(
-            _make_key(f"video-frame-{video.width}x{video.height}", 5000 + i,
-                      width=video.width, height=video.height, max_slice_nums=ms),
-            video.width, video.height, path, max_slice_nums=ms,
-        )
+        vkey = _make_key(f"video-frame-{video.width}x{video.height}", 5000 + i,
+                         width=video.width, height=video.height, max_slice_nums=ms)
+        if use_shm:
+            reg = client.register_shm_rgb(vkey, video.width, video.height, path.read_bytes(), max_slice_nums=ms)
+        else:
+            reg = client.register_image(vkey, video.width, video.height, path, max_slice_nums=ms)
         burst_rows += reg["rows"]
         burst_tokens += len(client.wrap_vision_ids(reg["ids"], chunk_counts=reg.get("chunk_counts")))
         burst_ms += reg["engine_encode_ms"]
@@ -2634,10 +2764,14 @@ def run_pipe_suite(
     vision_framing: str = "",
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
+    use_shm: bool = False,
+    shm_slot_count: int = 3,
+    shm_ring_factory: Callable[..., Any] | None = None,
     client_factory: Callable[..., EnginePipeClient] | None = None,
 ) -> dict[str, Any]:
     """Run cold/warm encode, 12-stage E2E timing, prefill/decode, and seq4 burst via `b70_engine --serve`."""
     ms = _validate_max_slice_nums(max_slice_nums)
+    transport_label = "shm" if use_shm else "legacy_file"
     results: list[dict[str, Any]] = []
     video_runs: list[dict[str, Any]] = []
     if client_factory is not None:
@@ -2645,8 +2779,18 @@ def run_pipe_suite(
     else:
         client = EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing=vision_framing)
     try:
-        # Fail closed BEFORE sending ANY I/IS command if max_slice_nums < 9 is unsupported by worker @@CAP!
+        # Fail closed BEFORE allocating SHM or sending ANY SR/I/IS command!
         client.require_max_slice_nums_support(ms)
+        if use_shm:
+            client.require_shm_ring_support()
+            max_payload = max((c.width * c.height * 3 for c in cases), default=1920 * 1080 * 3)
+            if video_frames > 0:
+                max_payload = max(max_payload, video_size * video_size * 3)
+            client.open_shm_ring(
+                slot_payload_bytes=max_payload,
+                slot_count=shm_slot_count,
+                ring_factory=shm_ring_factory,
+            )
 
         for idx, case in enumerate(cases):
             key = _make_key(case.case_id, 1000 + idx, width=case.width, height=case.height, max_slice_nums=ms)
@@ -2666,21 +2810,25 @@ def run_pipe_suite(
             _ = hashlib.sha256(rgb_bytes).hexdigest()
             sha256_rgb_ms = (time.perf_counter() - t_hr0) * 1000.0
 
-            stage_dir = resolve_image_workdir(workdir) if workdir is not None else case.rgb_path.parent
-            t_ipc0 = time.perf_counter()
-            fd, tmp_rgb_name = tempfile.mkstemp(suffix=".rgb", prefix=f"bench-{case.case_id}-", dir=str(stage_dir))
-            tmp_rgb_path = Path(tmp_rgb_name)
             stderr_off = client.stderr_offset()
-            try:
-                with os.fdopen(fd, "wb") as f_rgb:
-                    f_rgb.write(rgb_bytes)
-                ipc_tempfile_ms = (time.perf_counter() - t_ipc0) * 1000.0
-                cold = client.register_image(key, case.width, case.height, tmp_rgb_path, max_slice_nums=ms)
-            finally:
+            if use_shm:
+                cold = client.register_shm_rgb(key, case.width, case.height, rgb_bytes, max_slice_nums=ms)
+                ipc_tempfile_ms = cold["shm_publish_ms"]
+            else:
+                stage_dir = resolve_image_workdir(workdir) if workdir is not None else case.rgb_path.parent
+                t_ipc0 = time.perf_counter()
+                fd, tmp_rgb_name = tempfile.mkstemp(suffix=".rgb", prefix=f"bench-{case.case_id}-", dir=str(stage_dir))
+                tmp_rgb_path = Path(tmp_rgb_name)
                 try:
-                    tmp_rgb_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    with os.fdopen(fd, "wb") as f_rgb:
+                        f_rgb.write(rgb_bytes)
+                    ipc_tempfile_ms = (time.perf_counter() - t_ipc0) * 1000.0
+                    cold = client.register_image(key, case.width, case.height, tmp_rgb_path, max_slice_nums=ms)
+                finally:
+                    try:
+                        tmp_rgb_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             prompt_ids = client.build_chat_prompt_ids(
                 cold["ids"], case.prompt, chunk_counts=cold.get("chunk_counts") or None
@@ -2690,7 +2838,10 @@ def run_pipe_suite(
             prof_st = case_prof["stage_timers"]
 
             # Probe cache reuse separately with the SAME key & max_slice_nums so it cannot contaminate cold timing.
-            warm = client.register_image(key, case.width, case.height, case.rgb_path, max_slice_nums=ms)
+            if use_shm:
+                warm = client.register_shm_rgb(key, case.width, case.height, rgb_bytes, max_slice_nums=ms)
+            else:
+                warm = client.register_image(key, case.width, case.height, case.rgb_path, max_slice_nums=ms)
             text = client.decode_tokens(turn["generated_ids"])
             qual = _eval_case_quality(case, text)
 
@@ -2702,14 +2853,23 @@ def run_pipe_suite(
             t_burst_enc0 = time.perf_counter()
             try:
                 for b_idx in range(seq_burst):
-                    b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
-                    if b_idx > 0:
-                        burst_frames.append(b_case)
                     b_key = _make_key(
                         case.case_id, 2000 + idx * 32 + b_idx,
-                        width=b_case.width, height=b_case.height, max_slice_nums=ms,
+                        width=case.width, height=case.height, max_slice_nums=ms,
                     )
-                    b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path, max_slice_nums=ms)
+                    if use_shm:
+                        if b_idx == 0:
+                            b_rgb = rgb_bytes
+                        else:
+                            mut = bytearray(rgb_bytes)
+                            _apply_nonce_pixel(mut, case.width, case.height, b_idx + 1)
+                            b_rgb = bytes(mut)
+                        b_reg = client.register_shm_rgb(b_key, case.width, case.height, b_rgb, max_slice_nums=ms)
+                    else:
+                        b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
+                        if b_idx > 0:
+                            burst_frames.append(b_case)
+                        b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path, max_slice_nums=ms)
                     burst_cold_ms.append(b_reg["engine_encode_ms"])
                     burst_effective_slices.append(b_reg["effective_slice_count"])
                     burst_ids.extend(client.wrap_vision_ids(b_reg["ids"], chunk_counts=b_reg.get("chunk_counts") or None))
@@ -2786,6 +2946,7 @@ def run_pipe_suite(
                 "model_label": model_label,
                 "arch": client.arch,
                 "vision_framing": client.vision_framing or None,
+                "transport": transport_label,
                 "variant": variant,
                 "resolution_id": case.case_id,
                 "width": case.width,
@@ -2830,7 +2991,7 @@ def run_pipe_suite(
             video = generate_test_video(video_frames, video_size, video_size, workdir=workdir)
             try:
                 video_runs.append(run_video_case(client, model_label, video, max_tokens=max_tokens, variant=variant,
-                                                 max_slice_nums=ms))
+                                                 max_slice_nums=ms, use_shm=use_shm))
             finally:
                 for path in (*video.frame_rgb_paths, video.concat_rgb_path):
                     try:
@@ -2845,6 +3006,7 @@ def run_pipe_suite(
         "model_label": model_label,
         "arch": client.arch,
         "vision_framing": client.vision_framing or None,
+        "transport": transport_label,
         "variant": variant,
         "requested_max_slice_nums": ms,
         "capabilities": client.capabilities,
@@ -3409,11 +3571,14 @@ class _InMemoryMiniCpmOPipeTransport:
         self._seen: set[int] = set()
         self._last_visual = "I"
         self._shm_attached = False
+        self._shm_name = ""
         self._shm_slots = 0
         self._shm_slot_bytes = 0
         self.fed_prompts: list[list[int]] = []
         self.all_commands: list[str] = []
         self.img_commands: list[list[str]] = []
+        self.sr_commands: list[list[str]] = []
+        self.sr_close_commands: list[list[str]] = []
         self.closed = False
 
     def _chunk_counts_for(self, w: int, h: int, effective_max_slices: int) -> list[int]:
@@ -3474,13 +3639,20 @@ class _InMemoryMiniCpmOPipeTransport:
             if cmd == "Q":
                 self._out.append(b"@@BYE\n")
             elif cmd == "SR":
+                self.sr_commands.append(parts)
                 if not self.advertise_shm_ring or len(parts) != 4:
                     self._out.append(b"@@ERR bad_sr\n")
                     continue
+                self._shm_name = parts[1]
                 self._shm_slots = int(parts[2])
                 self._shm_slot_bytes = int(parts[3])
                 self._shm_attached = True
-                self._out.append(b"@@SHM_OK\n")
+                self._out.append(
+                    f"@@SHM_OK {self._shm_name} {self._shm_slots} {self._shm_slot_bytes}\n".encode("ascii")
+                )
+            elif cmd == "SR_CLOSE":
+                self.sr_close_commands.append(parts)
+                self._shm_attached = False
             elif cmd == "I":
                 self.img_commands.append(parts)
                 key, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
@@ -3568,6 +3740,54 @@ class _InMemoryMiniCpmOPipeTransport:
 
     def stderr_text(self) -> str:
         return "\n".join(self.stderr_lines)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _InMemoryShmRing:
+    """Zero-OS-SHM, zero-subprocess in-memory stand-in for `VisionShmRing` inside `--self-test`."""
+
+    def __init__(self, *, slot_count: int = 3, slot_payload_bytes: int = 1920 * 1080 * 3,
+                 name: str = "arcane_inmem_ring_0") -> None:
+        self.name = name
+        self.slot_count = slot_count
+        self.slot_payload_bytes = slot_payload_bytes
+        self._vshm = _load_vision_shm_ring_module()
+        self._seq = 0
+        self.acked_seqs: list[int] = []
+        self.aborted_seqs: list[int] = []
+        self.published_payloads: list[bytes] = []
+        self.closed = False
+
+    def publish(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int, *,
+                frame_key: int, max_slice_nums: int = 9, timestamp_us: int = 0) -> Any:
+        raw = bytes(rgb_bytes)
+        if len(raw) != width * height * 3 or len(raw) > self.slot_payload_bytes:
+            raise ValueError(f"bad SHM payload size {len(raw)}")
+        self._seq += 1
+        slot_idx = (self._seq - 1) % self.slot_count
+        self.published_payloads.append(raw)
+        return self._vshm.ShmRingSlotLease(
+            ring_name=self.name,
+            slot_index=slot_idx,
+            seq=self._seq,
+            owner=self._vshm.SLOT_READY,
+            pixel_format=self._vshm.PIXEL_FMT_RGB24,
+            width=width,
+            height=height,
+            byte_len=len(raw),
+            frame_key=frame_key,
+            timestamp_us=timestamp_us,
+            max_slice_nums=max_slice_nums,
+            payload=memoryview(raw),
+        )
+
+    def host_ack_after_wire_reply(self, seq: int) -> None:
+        self.acked_seqs.append(seq)
+
+    def abort_in_flight(self, seq: int) -> None:
+        self.aborted_seqs.append(seq)
 
     def close(self) -> None:
         self.closed = True
@@ -3816,7 +4036,93 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check(len(set(pipe_keys_by_ms.values())) == 3,
                    f"cache keys for max_slice_nums in {{1,4,9}} must be distinct: {pipe_keys_by_ms}")
 
-            # 4b-bis. Wave CS: verify real SHM `SR` -> `@@SHM_OK` + `IS <key> <slot> <seq> <w> <h> <bytes>` (never file-path IS!)
+            # 4b-bis. Wave CS/CV: verify real SHM `SR` -> `@@SHM_OK` + `IS <key> <slot> <seq> <w> <h> <bytes> [max_slices=N]` + `SR_CLOSE`
+            _check(parse_args([]).shm is False, "default --shm must be False")
+            _check(parse_args(["--shm"]).shm is True, "--shm flag failed to parse")
+            _check(pipe_res["transport"] == "legacy_file" and all(r["transport"] == "legacy_file" for r in pipe_res["runs"]),
+                   "default pipe suite must record transport='legacy_file'")
+
+            # --shm on worker WITHOUT @@CAP shm_ring=1 -> fail closed BEFORE creating SHM or sending SR/IS!
+            noshm_trs: list[_InMemoryMiniCpmOPipeTransport] = []
+            noshm_rings_created: list[Any] = []
+
+            def _noshm_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                               vision_framing: str = "") -> EnginePipeClient:
+                tr = _InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, advertise_shm_ring=False)
+                noshm_trs.append(tr)
+                return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                        vision_framing="minicpmo5", transport=tr)
+
+            def _record_ring_factory(**kw: Any) -> _InMemoryShmRing:
+                r = _InMemoryShmRing(**kw)
+                noshm_rings_created.append(r)
+                return r
+
+            noshm_failed = False
+            try:
+                run_pipe_suite(
+                    ["in-memory-noshm"], "NoShm-Worker", vis896_case,
+                    workdir=tmp_dir, seq_burst=1, vision_framing="minicpmo5",
+                    max_slice_nums=9, use_shm=True, shm_ring_factory=_record_ring_factory,
+                    client_factory=_noshm_factory,
+                )
+            except RuntimeError as exc:
+                noshm_failed = "shm_ring=1" in str(exc)
+            _check(noshm_failed, "--shm on worker lacking shm_ring=1 must fail closed")
+            _check(len(noshm_rings_created) == 0, "must allocate 0 SHM rings when worker lacks shm_ring=1")
+            _check(len(noshm_trs[0].sr_commands) == 0 and len(noshm_trs[0].img_commands) == 0,
+                   "must send 0 SR/IS commands when worker lacks shm_ring=1")
+
+            # --shm full wire grammar capture across max_slice_nums in {1, 4, 9} with ZERO tempfiles created!
+            for shm_ms in (1, 4, 9):
+                shm_trs: list[_InMemoryMiniCpmOPipeTransport] = []
+                shm_rings: list[_InMemoryShmRing] = []
+
+                def _shm_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                                 vision_framing: str = "") -> EnginePipeClient:
+                    tr = _InMemoryMiniCpmOPipeTransport(
+                        max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True
+                    )
+                    shm_trs.append(tr)
+                    return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                            vision_framing="minicpmo5", transport=tr)
+
+                def _mk_inmem_ring(**kw: Any) -> _InMemoryShmRing:
+                    r = _InMemoryShmRing(**kw)
+                    shm_rings.append(r)
+                    return r
+
+                with mock.patch.object(tempfile, "mkstemp", side_effect=AssertionError("0 tempfiles allowed in --shm mode")):
+                    shm_res = run_pipe_suite(
+                        ["in-memory-shm"], f"MiniCPM-o SHM ms={shm_ms}", vis896_case,
+                        workdir=tmp_dir, seq_burst=2, vision_framing="minicpmo5",
+                        max_slice_nums=shm_ms, use_shm=True, shm_slot_count=3,
+                        shm_ring_factory=_mk_inmem_ring, client_factory=_shm_factory,
+                    )
+                tr_s = shm_trs[0]
+                rg_s = shm_rings[0]
+                _check(shm_res["transport"] == "shm" and shm_res["runs"][0]["transport"] == "shm",
+                       f"--shm must record transport='shm' (ms={shm_ms})")
+                _check(len(tr_s.sr_commands) == 1 and tr_s.sr_commands[0][0] == "SR" and tr_s.sr_commands[0][1] == rg_s.name,
+                       f"expected 1 SR attach command: {tr_s.sr_commands}")
+                # 1 cold + 1 warm + 2 seq_burst = 4 IS commands (and ZERO I commands!)
+                _check(len(tr_s.img_commands) == 4 and all(c[0] == "IS" for c in tr_s.img_commands),
+                       f"expected 4 IS commands (0 I): {tr_s.img_commands}")
+                byte_str = str(vis896_case[0].width * vis896_case[0].height * 3)
+                for seq_i, icmd in enumerate(tr_s.img_commands, start=1):
+                    _check(icmd[2] == str((seq_i - 1) % 3) and icmd[3] == str(seq_i)
+                           and icmd[4] == "896" and icmd[5] == "672" and icmd[6] == byte_str,
+                           f"IS wire grammar mismatch at seq {seq_i}: {icmd}")
+                    if shm_ms == 9:
+                        _check(len(icmd) == 7, f"IS at ms=9 must have 7 fields: {icmd}")
+                    else:
+                        _check(len(icmd) == 8 and icmd[7] == f"max_slices={shm_ms}",
+                               f"IS at ms={shm_ms} must have trailing max_slices={shm_ms}: {icmd}")
+                _check(rg_s.acked_seqs == [1, 2, 3, 4], f"expected monotonic host ACKs [1,2,3,4], got {rg_s.acked_seqs}")
+                _check(len(tr_s.sr_close_commands) == 1 and tr_s.sr_close_commands[0] == ["SR_CLOSE", rg_s.name],
+                       f"expected clean SR_CLOSE teardown: {tr_s.sr_close_commands}")
+                _check(rg_s.closed is True, "SHM ring must be closed on teardown")
+
             tr_shm = _InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, advertise_shm_ring=True)
             cli_shm = EnginePipeClient(["in-memory-shm"], vision_framing="minicpmo5", transport=tr_shm)
             try:
@@ -4092,11 +4398,13 @@ def run_dry_run(
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
     fixture_preset: str | None = None,
+    use_shm: bool = False,
 ) -> int:
     if fixture_preset is not None:
         cases = generate_fixture_test_suite(fixture_preset, cases=selected_cases, workdir=workdir)
     else:
         cases = generate_test_suite(workdir=workdir, cases=selected_cases)
+    transport_label = "shm" if use_shm else "legacy_file"
     frame_scope = (
         "adaptive" if adaptive
         else ("reduced_slice" if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS else "fresh_full_detail")
@@ -4117,6 +4425,7 @@ def run_dry_run(
             "label": cfg["label"],
             "arch": cfg["arch"],
             "vision_framing": cfg.get("vision_framing"),
+            "transport": transport_label,
             "kv": cfg.get("kv"),
             "mode": cfg.get("mode") or "lossless",
             "max_slice_nums": int(max_slice_nums),
@@ -4131,6 +4440,7 @@ def run_dry_run(
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": "dry-run",
+        "transport": transport_label,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "engine_bin": str(engine_bin),
         "engine_exists": engine_bin.exists(),
@@ -4207,6 +4517,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.set_defaults(max_slice_nums_explicit=False)
     ap.add_argument("--adaptive", action="store_true",
                     help="mark run as #790 adaptive scope (never mixed into fresh_full_detail summary)")
+    ap.add_argument("--shm", action="store_true", default=False,
+                    help="opt-in zero-tempfile SHM raw-RGB24 ring transport (SR/IS/SR_CLOSE; requires @@CAP shm_ring=1; default off = legacy file-staged I)")
     ap.add_argument("--label", default="", help="display label for custom model")
     ap.add_argument("--suite", choices=("default", "legacy", "minicpmo", "all"), default=None,
                     help="named resolution suite alias (e.g. --suite minicpmo for all 5 MiniCPM-o 5.5 resolutions)")
@@ -4248,6 +4560,7 @@ def main(argv: list[str] | None = None) -> int:
             max_slice_nums=args.max_slice_nums,
             adaptive=args.adaptive,
             fixture_preset=args.fixture_preset,
+            use_shm=args.shm,
         )
 
     if args.fixture_preset is not None:
@@ -4306,14 +4619,16 @@ def main(argv: list[str] | None = None) -> int:
                     variant="simt", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 xmx_res = run_pipe_suite(
                     cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "1"},
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 comps = compare_xmx_vs_simt(simt_res, xmx_res)
                 suites.extend([simt_res, xmx_res])
@@ -4325,7 +4640,8 @@ def main(argv: list[str] | None = None) -> int:
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 suites.append(res)
                 all_runs.extend(res["runs"])
@@ -4341,9 +4657,11 @@ def main(argv: list[str] | None = None) -> int:
         suites.append(res)
         all_runs.extend(res["runs"])
 
+    transport_label = ("shm" if args.shm else "legacy_file") if args.mode == "pipe" else "http"
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
+        "transport": transport_label,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "host": socket.gethostname(),
         "max_slice_nums": int(args.max_slice_nums),
