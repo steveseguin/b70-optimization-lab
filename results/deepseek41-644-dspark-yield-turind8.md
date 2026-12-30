@@ -11,8 +11,8 @@
 ## 1. Runtime Dispatch Proof (`B70_DSV41_Q8P_INT8_XMX` Startup Banner)
 
 All **15/15** runs passed strict startup banner verification:
-- **Arm A** (Balanced default, `B70_DSV41_Q8P_INT8_XMX=1`): `q8p_int8_xmx=1 moe_int8_xmx=1` (5/5)
-- **Arm B** (Balanced rollback, `B70_DSV41_Q8P_INT8_XMX=0`): `q8p_int8_xmx=0 moe_int8_xmx=1` (5/5)
+- **Arm A** (Balanced default, `B70_DSV41_Q8P_INT8_XMX=1`): `q8p_int8_xmx=1 moe_int8_xmx=1` (6/6)
+- **Arm B** (Balanced rollback, `B70_DSV41_Q8P_INT8_XMX=0`): `q8p_int8_xmx=0 moe_int8_xmx=1` (6/6)
 - **Arm C** (Lossless oracle): `q8p_int8_xmx=0 moe_int8_xmx=0` (3/3)
 
 Sample captured startup banner excerpts (`P8192`):
