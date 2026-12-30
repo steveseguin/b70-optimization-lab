@@ -573,6 +573,50 @@ def _omni_vision_module() -> Any:
     return importlib.import_module("omni_vision_policy")
 
 
+def _resolve_video_callbacks(
+    ov: Any,
+    session_id: str,
+    *,
+    video_pipeline_factory: Callable[[str], Any] | None = None,
+    video_encoder_fn: Callable[..., Any] | None = None,
+    video_prefill_fn: Callable[..., Any] | None = None,
+) -> Any:
+    """Resolve and validate session-bound native encoder + prefill callbacks (#796).
+
+    Returns an ``OmniVideoCallbacks`` instance only when BOTH real encoder and prefill callbacks are
+    explicitly wired for ``session_id``; returns ``None`` (fail-closed) otherwise.
+    """
+    if callable(video_pipeline_factory):
+        bound = video_pipeline_factory(session_id)
+        if bound is None:
+            return None
+        if isinstance(bound, ov.OmniVideoCallbacks):
+            return bound if bound.is_valid(session_id) else None
+        if isinstance(bound, dict):
+            enc = bound.get("encode_slices") or bound.get("encoder_fn")
+            pre = bound.get("prefill_chunk") or bound.get("prefill_fn")
+            sid = bound.get("session_id", session_id)
+            if callable(enc) and callable(pre) and (not sid or sid == session_id):
+                return ov.OmniVideoCallbacks(
+                    encode_slices=enc,
+                    prefill_chunk=pre,
+                    session_id=session_id,
+                    on_reset=bound.get("on_reset") if callable(bound.get("on_reset")) else None,
+                    on_close=bound.get("on_close") if callable(bound.get("on_close")) else None,
+                )
+            return None
+        if isinstance(bound, (tuple, list)) and len(bound) == 2 and callable(bound[0]) and callable(bound[1]):
+            return ov.OmniVideoCallbacks(encode_slices=bound[0], prefill_chunk=bound[1], session_id=session_id)
+        return None
+    if callable(video_encoder_fn) and callable(video_prefill_fn):
+        return ov.OmniVideoCallbacks(
+            encode_slices=video_encoder_fn,
+            prefill_chunk=video_prefill_fn,
+            session_id=session_id,
+        )
+    return None
+
+
 class RealtimeSession:
     """One voice conversation. run() blocks until the client leaves or the socket's stop event is set."""
 
@@ -582,7 +626,10 @@ class RealtimeSession:
                  join_timeout_s: float = 10.0, reset_timeout_s: float = 10.0,
                  wire_protocol: str = "p3a", supports_video: bool = False, video_policy: str = "full",
                  video_session_config: dict[str, Any] | None = None,
-                 video_frame_handler: Callable[[Any, Any], Any] | None = None) -> None:
+                 video_frame_handler: Callable[[Any, Any], Any] | None = None,
+                 video_pipeline_factory: Callable[[str], Any] | None = None,
+                 video_encoder_fn: Callable[..., Any] | None = None,
+                 video_prefill_fn: Callable[..., Any] | None = None) -> None:
         proto = wire_protocol.strip().lower() if isinstance(wire_protocol, str) else ""
         if proto not in ("p3a", "beta", "ga"):
             raise ValueError(f"wire_protocol must be 'p3a', 'beta', or 'ga', got {wire_protocol!r}")
@@ -597,15 +644,25 @@ class RealtimeSession:
             "output_audio_format": "pcm16", "input_audio_sample_rate": TTS_RATE, "temperature": None,
             "max_response_output_tokens": max_tokens,
             "turn_detection": dict(_VAD_DEFAULTS)}
-        self._supports_video = bool(supports_video)
+        # Issue #796: fail closed unless BOTH real session-bound encoder + prefill callbacks are wired.
+        self._supports_video = False
         self._video_session: Any = None
         self._video_frame_handler = video_frame_handler
-        if self._supports_video:
+        if bool(supports_video):
             ov = _omni_vision_module()
-            raw_video_cfg = dict(video_session_config) if video_session_config is not None else {}
-            raw_video_cfg.setdefault("policy", video_policy)
-            vcfg = ov.OmniVideoPolicyConfig.from_dict(raw_video_cfg, param_prefix="video_session_config")
-            self._video_session = ov.OmniVideoStreamSession(self.config["id"], vcfg)
+            callbacks = _resolve_video_callbacks(
+                ov,
+                self.config["id"],
+                video_pipeline_factory=video_pipeline_factory,
+                video_encoder_fn=video_encoder_fn,
+                video_prefill_fn=video_prefill_fn,
+            )
+            if callbacks is not None:
+                raw_video_cfg = dict(video_session_config) if video_session_config is not None else {}
+                raw_video_cfg.setdefault("policy", video_policy)
+                vcfg = ov.OmniVideoPolicyConfig.from_dict(raw_video_cfg, param_prefix="video_session_config")
+                self._video_session = ov.OmniVideoStreamSession(self.config["id"], vcfg, callbacks=callbacks)
+                self._supports_video = True
         self._lock = threading.RLock()  # guards all state below; held only for non-blocking work
         self._depth, self._post = 0, []
         self.turn_epoch = 0
@@ -1469,6 +1526,8 @@ class RealtimeSession:
                 "input_video_buffer.appended",
                 frame_seq=receipt.frame_seq,
                 timestamp_ms=receipt.timestamp_ms,
+                status=receipt.status,
+                pipeline_stages=list(receipt.pipeline_stages),
                 policy=receipt.decision.policy,
                 scope_label=receipt.decision.scope_label,
                 max_slice_nums=receipt.decision.max_slice_nums,
@@ -1498,6 +1557,13 @@ class RealtimeSession:
             epoch = self._video_session.cancel(reason="client_cleared")
             self._emit("input_video_buffer.cleared", cancel_epoch=epoch)
 
+    def _on_video_reset(self, event: dict) -> None:
+        if not self._supports_video or self._video_session is None:
+            raise RealtimeError("Video input is not enabled for this session", "unsupported_value", "type")
+        with self._section():
+            epoch = self._video_session.reset(reason="client_reset")
+            self._emit("input_video_buffer.reset", cancel_epoch=epoch)
+
     _HANDLERS: dict[str, Callable[[RealtimeSession, dict], None]] = {
         "session.update": _on_session_update,
         "input_audio_buffer.append": _on_append,
@@ -1506,6 +1572,7 @@ class RealtimeSession:
         "input_video_buffer.append": _on_video_append,
         "input_video_buffer.request_hd": _on_video_request_hd,
         "input_video_buffer.clear": _on_video_clear,
+        "input_video_buffer.reset": _on_video_reset,
         "response.create": _on_response_create,
         "response.cancel": _on_response_cancel,
         "conversation.item.create": _on_item_create,
@@ -1913,6 +1980,15 @@ class RealtimeSession:
                   conversation: str = "auto") -> list[dict]:
         instructions = self.config["instructions"] if instructions is None else instructions
         messages = [{"role": "system", "content": instructions}] if instructions else []
+        if self._supports_video and self._video_session is not None and conversation != "none":
+            video_ctx = self._video_session.format_turn_context()
+            if video_ctx is not None:
+                ctx_text, ctx_frames = video_ctx
+                if messages and messages[0]["role"] == "system":
+                    messages[0]["content"] = (messages[0]["content"] + "\n" + ctx_text).strip()
+                    messages[0]["video_frames"] = ctx_frames
+                else:
+                    messages.insert(0, {"role": "system", "content": ctx_text, "video_frames": ctx_frames})
         if inline_messages is not None:
             source = inline_messages
         elif conversation == "none":
@@ -2090,33 +2166,46 @@ class RealtimeSession:
                 continue
             try:
                 processed = session.process_frame(frame)
-                if self._video_frame_handler is not None and not processed.cancelled:
+                if not processed.committed or processed.cancelled or processed.commit_receipt is None:
+                    continue
+                if self._video_frame_handler is not None:
                     override = self._video_frame_handler(frame, processed)
-                    if override is not None and hasattr(override, "decision") and hasattr(override, "cancelled"):
+                    if (override is not None and hasattr(override, "decision")
+                            and hasattr(override, "committed") and hasattr(override, "commit_receipt")):
                         processed = override
-                if not processed.cancelled:
+                if processed.committed and not processed.cancelled and processed.commit_receipt is not None:
+                    receipt_dict = processed.commit_receipt.to_dict()
+                    payload = {
+                        "frame_seq": processed.frame_seq,
+                        "frame_id": processed.commit_receipt.frame_id,
+                        "image_id": processed.commit_receipt.image_id,
+                        "session_id": processed.commit_receipt.session_id,
+                        "timestamp_ms": processed.timestamp_ms,
+                        "status": processed.status,
+                        "pipeline_stages": list(processed.pipeline_stages),
+                        "committed": True,
+                        "committed_tokens": processed.committed_tokens,
+                        "commit_receipt": receipt_dict,
+                        "policy": processed.decision.policy,
+                        "scope_label": processed.decision.scope_label,
+                        "max_slice_nums": processed.decision.max_slice_nums,
+                        "is_fresh_full_detail": processed.decision.is_fresh_full_detail,
+                        "is_hd_frame": processed.decision.is_hd_frame,
+                        "hd_reason": processed.decision.hd_reason,
+                        "cached_slices": processed.cached_slices,
+                        "total_slices": processed.total_slices,
+                        "vit_batch_yields": processed.vit_batch_yields,
+                        "prefill_chunk_yields": processed.prefill_chunk_yields,
+                    }
                     with self._section():
                         if not self._closed:
-                            self._emit(
-                                "input_video_buffer.processed",
-                                frame_seq=processed.frame_seq,
-                                timestamp_ms=processed.timestamp_ms,
-                                policy=processed.decision.policy,
-                                scope_label=processed.decision.scope_label,
-                                max_slice_nums=processed.decision.max_slice_nums,
-                                is_fresh_full_detail=processed.decision.is_fresh_full_detail,
-                                is_hd_frame=processed.decision.is_hd_frame,
-                                hd_reason=processed.decision.hd_reason,
-                                cached_slices=processed.cached_slices,
-                                total_slices=processed.total_slices,
-                                vit_batch_yields=processed.vit_batch_yields,
-                                prefill_chunk_yields=processed.prefill_chunk_yields,
-                            )
+                            self._emit("input_video_buffer.committed", **payload)
+                            self._emit("input_video_buffer.processed", **payload)
             except Exception as exc:
+                err_code = exc.code if isinstance(getattr(exc, "code", None), str) else "video_processing_failed"
                 with self._section():
                     if not self._closed:
-                        self._error(f"video frame processing failed: {exc}", "video_processing_failed",
-                                    kind="server_error")
+                        self._error(f"video frame processing failed: {exc}", err_code, kind="server_error")
 
 
 def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str | None = None,

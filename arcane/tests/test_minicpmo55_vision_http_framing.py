@@ -995,19 +995,35 @@ class TestBenchVisionIssue795(unittest.TestCase):
 
             self.assertEqual(len(set(keys_by_ms.values())), 3, f"Distinct cache keys required: {keys_by_ms}")
 
-            # Verify IS command also wires max_slices= and records requested/effective metadata
-            tr_is = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, emit_chunks=True)
-            cli_is = bench.EnginePipeClient(["in-memory-is"], vision_framing="minicpmo5", transport=tr_is)
+            # Verify ordinary pipe NEVER emits fake file-path IS (register_image rejects bogus command="IS"),
+            # and real SHM IS requires SR -> @@SHM_OK attach and emits 7/8-field integer slot grammar (never a file path).
+            tr_shm = bench._InMemoryMiniCpmOPipeTransport(
+                advertise_max_slice_nums=True, advertise_shm_ring=True, emit_chunks=True
+            )
+            cli_shm = bench.EnginePipeClient(["in-memory-shm"], vision_framing="minicpmo5", transport=tr_shm)
             try:
-                reg = cli_is.register_image(12345, cases[0].width, cases[0].height, cases[0].rgb_path,
-                                            max_slice_nums=2, command="IS")
-                self.assertEqual(tr_is.img_commands[0][0], "IS")
-                self.assertEqual(tr_is.img_commands[0][5], "max_slices=2")
+                with self.assertRaises(TypeError):
+                    cli_shm.register_image(12345, cases[0].width, cases[0].height, cases[0].rgb_path,
+                                           max_slice_nums=2, command="IS")  # type: ignore[call-arg]
+                # IS before SR attach fails closed with 0 commands written
+                with self.assertRaisesRegex(RuntimeError, "SR"):
+                    cli_shm.register_shm_image(12345, 0, 1, cases[0].width, cases[0].height,
+                                               cases[0].width * cases[0].height * 3, max_slice_nums=2)
+                self.assertEqual(tr_shm.img_commands, [])
+                # Real SR -> @@SHM_OK then IS <key> <slot_idx> <seq> <w> <h> <byte_len> max_slices=2
+                byte_len = cases[0].width * cases[0].height * 3
+                cli_shm.attach_shm_ring("arcane-ring-test", 4, byte_len)
+                reg = cli_shm.register_shm_image(12345, 0, 1, cases[0].width, cases[0].height, byte_len,
+                                                 max_slice_nums=2)
+                self.assertEqual(
+                    tr_shm.img_commands[0],
+                    ["IS", "12345", "0", "1", str(cases[0].width), str(cases[0].height), str(byte_len), "max_slices=2"],
+                )
                 self.assertEqual(reg["requested_max_slice_nums"], 2)
                 self.assertEqual(reg["effective_chunks"], [63, 63, 63])
                 self.assertEqual(reg["effective_slice_count"], 2)
             finally:
-                cli_is.close()
+                cli_shm.close()
 
     def test_pipe_incapable_worker_fails_closed_with_zero_I_or_IS_commands(self):
         bench = self.bench
@@ -1015,24 +1031,32 @@ class TestBenchVisionIssue795(unittest.TestCase):
             tmp_dir = Path(tmp)
             cases = bench.generate_test_suite(workdir=tmp_dir, cases=("vis_896",))
 
-            # 1) Direct register_image(I and IS) fail-closed with 0 commands sent
-            for cmd_kind in ("I", "IS"):
-                tr = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
-                cli = bench.EnginePipeClient(["in-memory-incap"], vision_framing="minicpmo5", transport=tr)
-                with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
-                    cli.register_image(99, cases[0].width, cases[0].height, cases[0].rgb_path,
-                                       max_slice_nums=4, command=cmd_kind)
-                self.assertEqual(tr.img_commands, [])
-                self.assertEqual(tr.all_commands, [])
-                cli.close()
+            # 1) Direct register_image(I) fail-closed with 0 commands sent
+            tr = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
+            cli = bench.EnginePipeClient(["in-memory-incap"], vision_framing="minicpmo5", transport=tr)
+            with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
+                cli.register_image(99, cases[0].width, cases[0].height, cases[0].rgb_path, max_slice_nums=4)
+            self.assertEqual(tr.img_commands, [])
+            self.assertEqual(tr.all_commands, [])
+            cli.close()
+
+            # 1b) Direct register_shm_image(IS) after SR attach also fails closed with 0 IS commands sent
+            byte_len = cases[0].width * cases[0].height * 3
+            tr_shm = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False, advertise_shm_ring=True)
+            cli_shm = bench.EnginePipeClient(["in-memory-incap-shm"], vision_framing="minicpmo5", transport=tr_shm)
+            cli_shm.attach_shm_ring("arcane-ring-incap", 2, byte_len)
+            with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
+                cli_shm.register_shm_image(99, 0, 1, cases[0].width, cases[0].height, byte_len, max_slice_nums=4)
+            self.assertEqual(tr_shm.img_commands, [])
+            cli_shm.close()
 
             # 2) run_pipe_suite fail-closed BEFORE staging or sending any I/IS commands
             seen_tr: list[Any] = []
 
             def _incap_factory(cmd, *, env=None, timeout_s=180.0, vision_framing=""):
-                tr = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
-                seen_tr.append(tr)
-                return bench.EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing="minicpmo5", transport=tr)
+                tr_i = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
+                seen_tr.append(tr_i)
+                return bench.EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing="minicpmo5", transport=tr_i)
 
             with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
                 bench.run_pipe_suite(
@@ -1042,6 +1066,87 @@ class TestBenchVisionIssue795(unittest.TestCase):
                 )
             self.assertEqual(seen_tr[0].img_commands, [])
             self.assertEqual([c for c in seen_tr[0].all_commands if c != "Q"], [])
+
+    def test_contradictory_and_missing_effective_slices_when_cap_lt_9_fail_or_unqualify(self):
+        bench = self.bench
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("vis_896",))
+
+            # 1) Wire-level contradictory reply: cap=1 returning 5 chunks (4 refined slices > 1) MUST fail closed!
+            tr_contra = bench._InMemoryMiniCpmOPipeTransport(
+                max_slice_nums=9, advertise_max_slice_nums=True, emit_chunks=True, ignore_wire_max_slices=True
+            )
+            cli_contra = bench.EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Contradictory @@IMG reply"):
+                    cli_contra.register_image(55, cases[0].width, cases[0].height, cases[0].rgb_path, max_slice_nums=1)
+            finally:
+                cli_contra.close()
+
+            # 2) Scope classifier: contradictory reply (cap=1, 5 chunks) -> 'unqualified' (NEVER 'reduced_slice' or 'fresh_full_detail')
+            self.assertEqual(
+                bench.classify_frame_scope(
+                    cached=False, max_slice_nums=1, adaptive=False,
+                    effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4,
+                ),
+                "unqualified",
+            )
+            self.assertIn(
+                "contradictory_effective_slices",
+                bench._scope_qualification_reason(
+                    cached=False, max_slice_nums=1, adaptive=False,
+                    effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4,
+                ),
+            )
+
+            # 3) Missing/unknown effective chunks/slices when cap < 9 -> 'unqualified' (NEVER 'reduced_slice' or 'fresh_full_detail')
+            self.assertEqual(
+                bench.classify_frame_scope(
+                    cached=False, max_slice_nums=4, adaptive=False,
+                    effective_chunks=None, effective_slice_count=None,
+                ),
+                "unqualified",
+            )
+            # Pipe worker emitting @@IMG without chunks= under cap=4 -> effective_chunks=None -> frame_scope='unqualified'
+            def _no_chunks_factory(cmd, *, env=None, timeout_s=180.0, vision_framing=""):
+                tr_nc = bench._InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, emit_chunks=False
+                )
+                return bench.EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing="minicpmo5", transport=tr_nc)
+
+            res_nc = bench.run_pipe_suite(
+                ["in-memory-nochunks"], "NoChunks-Cap4", cases,
+                workdir=tmp_dir, seq_burst=1, vision_framing="minicpmo5",
+                max_slice_nums=4, client_factory=_no_chunks_factory,
+            )
+            r_nc = res_nc["runs"][0]
+            self.assertIsNone(r_nc["effective_chunks"])
+            self.assertIsNone(r_nc["effective_slice_count"])
+            self.assertEqual(r_nc["frame_scope"], "unqualified")
+
+            # 4) validate_no_scope_mixing rejects both contradictory and missing-evidence cap<9 records for reduced_slice & fresh_full_detail
+            for bad_rec in (
+                {
+                    "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                    "adaptive": False, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4,
+                    "frame_scope": "reduced_slice",
+                },
+                {
+                    "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                    "adaptive": False, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4,
+                    "frame_scope": "unqualified",
+                },
+                {
+                    "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 4, "max_slice_nums": 4,
+                    "adaptive": False, "effective_chunks": None, "effective_slice_count": None,
+                    "frame_scope": "reduced_slice",
+                },
+                r_nc,
+            ):
+                for target_scope in ("reduced_slice", "fresh_full_detail"):
+                    with self.subTest(bad_rec=bad_rec, target_scope=target_scope), self.assertRaises(ValueError):
+                        bench.validate_no_scope_mixing([bad_rec], required_scope=target_scope)
 
     def test_http_max_slice_nums_payload_capture_and_400_fail_closed(self):
         bench = self.bench

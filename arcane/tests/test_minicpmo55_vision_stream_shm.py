@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import base64
+import http.client
+import http.server
 import io
 import json
 import os
@@ -46,6 +48,105 @@ def _ws_pair() -> tuple[ws.WebSocket, ws.WebSocket]:
     a.settimeout(5.0)
     b.settimeout(5.0)
     return ws.WebSocket(a, client=False), ws.WebSocket(b, client=True)
+
+
+class _FakeSessionVideoPipeline:
+    """Inert offline session-bound fake encoder + prefill pipeline returning exact receipts (#796)."""
+
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        frame_id_prefix: str = "mco_frame",
+        fail_encode: bool = False,
+        fail_prefill: bool = False,
+        encode_started: threading.Event | None = None,
+        encode_release: threading.Event | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self.frame_id_prefix = frame_id_prefix
+        self.fail_encode = fail_encode
+        self.fail_prefill = fail_prefill
+        self.encode_started = encode_started
+        self.encode_release = encode_release
+        self.encode_calls: list[dict] = []
+        self.prefill_calls: list[dict] = []
+        self.reset_calls: list[str] = []
+        self.close_calls: list[str] = []
+        self._lock = threading.Lock()
+
+    def encode_slices(self, batch_slices: list[ovp.VideoSlice], decision: ovp.FrameScheduleDecision) -> list[dict]:
+        if self.encode_started is not None:
+            self.encode_started.set()
+        if self.encode_release is not None:
+            self.encode_release.wait(timeout=3.0)
+        with self._lock:
+            self.encode_calls.append({
+                "session_id": self.session_id,
+                "frame_seq": decision.frame_seq,
+                "slice_indices": [s.slice_index for s in batch_slices],
+                "max_slice_nums": decision.max_slice_nums,
+            })
+        if self.fail_encode:
+            raise RuntimeError("simulated native ViT encode failure")
+        return [
+            {
+                "session_id": self.session_id,
+                "slice_id": f"{self.session_id}:f{decision.frame_seq}:s{sl.slice_index}",
+                "pixel_sha256": sl.pixel_sha256,
+                "width": sl.width,
+                "height": sl.height,
+            }
+            for sl in batch_slices
+        ]
+
+    def prefill_chunk(
+        self,
+        chunk_idx: int,
+        chunk_tokens: int,
+        embeddings: list,
+        decision: ovp.FrameScheduleDecision,
+    ) -> dict:
+        with self._lock:
+            self.prefill_calls.append({
+                "session_id": self.session_id,
+                "frame_seq": decision.frame_seq,
+                "chunk_idx": chunk_idx,
+                "chunk_tokens": chunk_tokens,
+                "embedding_count": len(embeddings),
+            })
+        if self.fail_prefill:
+            raise RuntimeError("simulated native prefill failure")
+        frame_id = f"{self.frame_id_prefix}_{self.session_id}_{decision.frame_seq}"
+        image_id = f"img_{self.session_id}_{decision.frame_seq}"
+        slice_ids = [
+            e["slice_id"] for e in embeddings if isinstance(e, dict) and isinstance(e.get("slice_id"), str)
+        ]
+        return {
+            "session_id": self.session_id,
+            "frame_id": frame_id,
+            "image_id": image_id,
+            "committed_tokens": chunk_tokens,
+            "slice_ids": slice_ids,
+            "metadata": {"chunk_idx": chunk_idx},
+        }
+
+    def on_reset(self, sid: str) -> None:
+        with self._lock:
+            self.reset_calls.append(sid)
+
+    def on_close(self, sid: str) -> None:
+        with self._lock:
+            self.close_calls.append(sid)
+
+    def as_callbacks(self) -> ovp.OmniVideoCallbacks:
+        return ovp.OmniVideoCallbacks(
+            encode_slices=self.encode_slices,
+            prefill_chunk=self.prefill_chunk,
+            session_id=self.session_id,
+            on_reset=self.on_reset,
+            on_close=self.on_close,
+        )
 
 
 class _DummyStt:
@@ -431,9 +532,24 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
         self.assertEqual(cfg.default_max_slice_nums, 9)
         self.assertEqual(cfg.default_scope_label, ovp.SCOPE_FRESH_FULL_DETAIL)
 
-        sess = ovp.OmniVideoStreamSession("ws_sess_default")
+        # Unwired session fails closed on process_frame() — no synthetic SHA-256 placeholder fallback (#796).
+        unwired = ovp.OmniVideoStreamSession("ws_sess_unwired")
+        try:
+            unwired.append_frame(12, 12, _make_rgb(12, 12, 1), timestamp_ms=50)
+            frame_u = unwired.drain_next_frame(timeout_s=0.1)
+            with self.assertRaises(ovp.OmniVideoError) as ctx:
+                unwired.process_frame(frame_u)
+            self.assertEqual(ctx.exception.code, "video_pipeline_unwired")
+            self.assertEqual(unwired.committed_frames, ())
+        finally:
+            unwired.close()
+
+        pipe = _FakeSessionVideoPipeline("ws_sess_default")
+        sess = ovp.OmniVideoStreamSession("ws_sess_default", callbacks=pipe.as_callbacks())
         try:
             receipt = sess.append_frame(12, 12, _make_rgb(12, 12, 1), timestamp_ms=100)
+            self.assertEqual(receipt.status, ovp.STAGE_QUEUED)
+            self.assertEqual(receipt.pipeline_stages, (ovp.STAGE_POLICY_DECISION, ovp.STAGE_QUEUED))
             self.assertEqual(receipt.decision.policy, ovp.POLICY_FULL)
             self.assertEqual(receipt.decision.max_slice_nums, 9)
             self.assertEqual(receipt.decision.estimated_visual_tokens, 578)
@@ -442,8 +558,22 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
             frame = sess.drain_next_frame(timeout_s=0.1)
             processed = sess.process_frame(frame)
             ovp.validate_no_scope_conflation([processed])
+            self.assertTrue(processed.committed)
+            self.assertEqual(processed.status, ovp.STAGE_COMMITTED)
+            self.assertEqual(
+                processed.pipeline_stages,
+                (
+                    ovp.STAGE_POLICY_DECISION,
+                    ovp.STAGE_QUEUED,
+                    ovp.STAGE_ENCODED,
+                    ovp.STAGE_PREFILLED,
+                    ovp.STAGE_COMMITTED,
+                ),
+            )
             self.assertTrue(processed.decision.is_fresh_full_detail)
             self.assertEqual(processed.cached_slices, 0)
+            self.assertEqual(processed.committed_tokens, 578)
+            self.assertIsNotNone(processed.commit_receipt)
         finally:
             sess.close()
 
@@ -594,22 +724,28 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
             cache_max_bytes=512 * 1024,
             cache_max_entries=128,
         )
-        sess = ovp.OmniVideoStreamSession("ws_screen_share", cfg)
+        pipe = _FakeSessionVideoPipeline("ws_screen_share")
+        sess = ovp.OmniVideoStreamSession("ws_screen_share", cfg, callbacks=pipe.as_callbacks())
         try:
             # Frame 1: cold miss on all slices -> exact_slice_cache_lossless_cold
             rgb1 = _make_rgb(12, 12, seed=42)
             sess.append_frame(12, 12, rgb1, timestamp_ms=100)
             p1 = sess.process_frame(sess.drain_next_frame(timeout_s=0.1))
+            self.assertTrue(p1.committed)
             self.assertEqual(p1.cached_slices, 0)
             self.assertEqual(p1.encoded_slices, p1.total_slices)
             self.assertEqual(p1.decision.scope_label, ovp.SCOPE_EXACT_SLICE_CACHE_COLD)
             self.assertFalse(p1.decision.is_fresh_full_detail)
+            encode_calls_after_f1 = len(pipe.encode_calls)
+            self.assertGreater(encode_calls_after_f1, 0)
 
-            # Frame 2: identical screen frame -> 100% cache hit -> exact_slice_cache_lossless
+            # Frame 2: identical screen frame -> 100% cache hit (0 new encoder calls, prefill still commits!)
             sess.append_frame(12, 12, rgb1, timestamp_ms=200)
             p2 = sess.process_frame(sess.drain_next_frame(timeout_s=0.1))
+            self.assertTrue(p2.committed)
             self.assertEqual(p2.cached_slices, p2.total_slices)
             self.assertEqual(p2.encoded_slices, 0)
+            self.assertEqual(len(pipe.encode_calls), encode_calls_after_f1)
             self.assertEqual(p2.decision.scope_label, ovp.SCOPE_EXACT_SLICE_CACHE_LOSSLESS)
             self.assertFalse(p2.decision.is_fresh_full_detail)
 
@@ -619,12 +755,14 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
 
     def test_adaptive_keyframes_ondemand_hd_overview_and_790_scope_guard(self) -> None:
         # Overview policy: always ms=1 (66 tok), overview_ms1, never fresh_full_detail.
+        pipe_ov = _FakeSessionVideoPipeline("ws_ov")
         sess_ov = ovp.OmniVideoStreamSession(
-            "ws_ov", ovp.OmniVideoPolicyConfig(policy=ovp.POLICY_OVERVIEW)
+            "ws_ov", ovp.OmniVideoPolicyConfig(policy=ovp.POLICY_OVERVIEW), callbacks=pipe_ov.as_callbacks()
         )
         try:
             sess_ov.append_frame(12, 12, _make_rgb(12, 12, 1), timestamp_ms=10)
             p_ov = sess_ov.process_frame(sess_ov.drain_next_frame(timeout_s=0.1))
+            self.assertTrue(p_ov.committed)
             self.assertEqual(p_ov.decision.max_slice_nums, 1)
             self.assertEqual(p_ov.decision.estimated_visual_tokens, 66)
             self.assertEqual(p_ov.decision.scope_label, ovp.SCOPE_OVERVIEW_MS1)
@@ -634,6 +772,7 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
             sess_ov.close()
 
         # Adaptive policy: overview frames + periodic keyframes (every 3 frames) + on-demand HD.
+        pipe_ad = _FakeSessionVideoPipeline("ws_ad")
         sess_ad = ovp.OmniVideoStreamSession(
             "ws_ad",
             ovp.OmniVideoPolicyConfig(
@@ -641,6 +780,7 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
                 keyframe_interval_frames=3,
                 max_pending_frames=8,
             ),
+            callbacks=pipe_ad.as_callbacks(),
         )
         try:
             decisions = []
@@ -705,20 +845,37 @@ class OmniVisionPolicyAndCacheTests(unittest.TestCase):
 
 class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
     def test_supports_omni_video_helper_for_minicpmo55_vs_audio_only(self) -> None:
+        # #796: MiniCPM-o 5.5 worker WITHOUT wired native callbacks MUST fail closed (False).
         mco_eng = _FakeShmWorkerEngine(shm_ring=False, vision_framing="minicpmo5")
-        self.assertTrue(us.supports_omni_video(mco_eng))
+        mco_eng.capabilities["omni_video"] = "1"
+        self.assertFalse(us.supports_omni_video(mco_eng))
 
-        # MiniCPM-o without vision projector enabled -> False
+        # Only when real session-bound encoder + prefill callbacks are wired may it report True.
+        factory = lambda sid: _FakeSessionVideoPipeline(sid).as_callbacks()
+        self.assertTrue(us.supports_omni_video(mco_eng, video_pipeline_factory=factory))
+
+        # Attaching ONLY one callback (encoder without prefill) still fails closed.
+        mco_partial = _FakeShmWorkerEngine(shm_ring=False, vision_framing="minicpmo5")
+        mco_partial.omni_video_encode_slices = lambda slices, dec: [{"slice_id": "s0"}] * len(slices)
+        self.assertFalse(us.supports_omni_video(mco_partial))
+
+        # Attaching BOTH encoder and prefill callbacks on the worker enables it honestly.
+        mco_partial.omni_video_prefill_chunk = lambda idx, tok, emb, dec: {
+            "frame_id": "f1", "committed_tokens": tok
+        }
+        self.assertTrue(us.supports_omni_video(mco_partial))
+
+        # MiniCPM-o without vision projector enabled -> False even if a factory is passed.
         mco_novis = _FakeShmWorkerEngine(shm_ring=False, vision_framing="minicpmo5")
         mco_novis.capabilities["vision"] = "0"
         mco_novis.vision = ""
-        self.assertFalse(us.supports_omni_video(mco_novis))
+        self.assertFalse(us.supports_omni_video(mco_novis, video_pipeline_factory=factory))
 
-        # Standard text/audio Qwen3 worker without vision -> False
+        # Standard text/audio Qwen3 worker without vision -> False even if a factory is passed.
         qwen_audio = types.SimpleNamespace(
             arch="qwen3", model_path="Qwen3-4B-Q8_0.gguf", vision="", vision_framing="", capabilities={"vision": "0"}
         )
-        self.assertFalse(us.supports_omni_video(qwen_audio))
+        self.assertFalse(us.supports_omni_video(qwen_audio, video_pipeline_factory=factory))
 
     def test_ordered_append_backpressure_hd_propagation_and_audio_yield(self) -> None:
         gate = ovp.AudioPriorityGate()
@@ -730,7 +887,8 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             prefill_chunk_tokens=128,
             audio_yield_timeout_s=0.02,
         )
-        sess = ovp.OmniVideoStreamSession("ws_bp", cfg, audio_gate=gate)
+        pipe = _FakeSessionVideoPipeline("ws_bp")
+        sess = ovp.OmniVideoStreamSession("ws_bp", cfg, audio_gate=gate, callbacks=pipe.as_callbacks())
         try:
             # Non-monotonic timestamp fails closed
             sess.append_frame(12, 12, _make_rgb(12, 12, 1), timestamp_ms=100, force_hd=True, hd_reason="pin_hd")
@@ -811,11 +969,13 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             t_off.join(timeout=3.0)
             self.assertFalse(t_off.is_alive())
 
-        # 2) supports_video=True -> ordered WS frame append, policy switch, HD trigger, backpressure & TTS yield!
+        # 2) supports_video=True with wired session-bound callbacks -> ordered WS append, policy switch,
+        #    HD trigger, backpressure, TTS yield & explicit committed receipt!
         srv_on, cli_on = _ws_pair()
         tts_started = threading.Event()
         tts_release = threading.Event()
         processed_events: list[dict] = []
+        committed_events: list[dict] = []
 
         class _ScriptedLlm:
             def run_turn(self, messages, *, on_text, on_tx_id, cancel_event, sampling, max_tokens):
@@ -833,6 +993,7 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             llm=_ScriptedLlm(),
             tts=_ScriptedTts(),
             supports_video=True,
+            video_pipeline_factory=lambda sid: _FakeSessionVideoPipeline(sid).as_callbacks(),
             video_session_config={
                 "policy": "full",
                 "max_pending_frames": 2,
@@ -845,9 +1006,11 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
         t_on = threading.Thread(target=sess_on.run, daemon=True)
         t_on.start()
 
-        def recv_until(target_types: set[str], max_msgs: int = 30) -> dict:
+        def recv_until(target_types: set[str], max_msgs: int = 40) -> dict:
             for _ in range(max_msgs):
                 ev = json.loads(cli_on.recv(3.0))
+                if ev["type"] == "input_video_buffer.committed":
+                    committed_events.append(ev)
                 if ev["type"] == "input_video_buffer.processed":
                     processed_events.append(ev)
                 if ev["type"] in target_types:
@@ -858,6 +1021,7 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             created = recv_until({"session.created"})
             self.assertEqual(created["session"]["video"]["policy"], "full")
             self.assertEqual(created["session"]["video"]["max_slice_nums"], 9)
+            self.assertTrue(created["session"]["video"]["native_callbacks_wired"])
 
             # Switch to adaptive policy via session.update
             cli_on.send(json.dumps({
@@ -890,6 +1054,8 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             }))
             app_ev = recv_until({"input_video_buffer.appended"})
             self.assertEqual(app_ev["frame_seq"], 1)
+            self.assertEqual(app_ev["status"], ovp.STAGE_QUEUED)
+            self.assertEqual(app_ev["pipeline_stages"], [ovp.STAGE_POLICY_DECISION, ovp.STAGE_QUEUED])
             self.assertEqual(app_ev["scope_label"], ovp.SCOPE_ADAPTIVE_ONDEMAND_HD_MS9)
 
             # Non-monotonic timestamp on WS fails closed with error event (session stays alive)
@@ -909,8 +1075,20 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             tts_release.set()
             recv_until({"response.done"})
 
+            self.assertTrue(committed_events)
             self.assertTrue(processed_events)
             last_proc = processed_events[-1]
+            self.assertEqual(last_proc["status"], ovp.STAGE_COMMITTED)
+            self.assertEqual(
+                last_proc["pipeline_stages"],
+                [
+                    ovp.STAGE_POLICY_DECISION,
+                    ovp.STAGE_QUEUED,
+                    ovp.STAGE_ENCODED,
+                    ovp.STAGE_PREFILLED,
+                    ovp.STAGE_COMMITTED,
+                ],
+            )
             self.assertEqual(last_proc["scope_label"], ovp.SCOPE_ADAPTIVE_ONDEMAND_HD_MS9)
             self.assertGreater(last_proc["vit_batch_yields"] + last_proc["prefill_chunk_yields"], 0)
 
@@ -923,6 +1101,550 @@ class OmniVideoWebSocketAndYieldTests(unittest.TestCase):
             cli_on.close()
             t_on.join(timeout=3.0)
             self.assertFalse(t_on.is_alive())
+
+
+# ---------------------------------------------------------------------------
+# 3b. Issue #796: Capability Honesty, No-Op Removal, Commit Receipts & Isolation
+# ---------------------------------------------------------------------------
+
+class Issue796HonestRealtimeVideoContractTests(unittest.TestCase):
+    """Inert offline fixtures proving all 4 Issue #796 invariants."""
+
+    def _make_fake_minicpmo_pool(self) -> tuple[Any, Any]:
+        eng = _FakeShmWorkerEngine(shm_ring=False, vision_framing="minicpmo5")
+        eng.capabilities["omni_video"] = "1"
+        eng.mode = "balanced"
+        eng.kv = "f16"
+        eng.tp = 1
+        eng.mtp = 0
+        eng.slots = 1
+        eng.mtp_adaptive = False
+        eng.mtp_tau = 0.0
+        eng.mtp_tau_cum = 0.0
+        eng.spec_kind = None
+        eng.dflash_spec = False
+        eng.draft = ""
+        eng.observed_spec_kind = None
+        eng.observed_spec_depth = 0
+        eng.native_text_chat = ""
+        eng.supports_json_schema = False
+        eng.supports_prefix_ckpt = False
+        eng.recovery_resets = 0
+        eng.health = lambda: {"ready": True, "capabilities": dict(eng.capabilities)}
+
+        replica = types.SimpleNamespace(engine=eng, scheduler=None, card=0)
+        pool = types.SimpleNamespace(
+            primary=replica,
+            replicas=(replica,),
+            health_summary=lambda: {
+                "ready_replicas": 1,
+                "replicas": 1,
+                "capabilities": dict(eng.capabilities),
+                "replica_status": [{"ready": True}],
+            },
+        )
+        return pool, eng
+
+    def _start_health_server(self, pool: Any, *, omni_video_pipeline_factory: Any = None) -> tuple[Any, threading.Thread, str]:
+        handler_cls = us.make_http_handler(
+            pool=pool,
+            tok=None,
+            tok_mode="hf",
+            model_name="MiniCPM-o-5.5",
+            card_groups=["0"],
+            default_card=0,
+            omni_video_pipeline_factory=omni_video_pipeline_factory,
+        )
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        httpd.daemon_threads = False
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        return httpd, thread, f"127.0.0.1:{httpd.server_address[1]}"
+
+    def _get_json(self, hostport: str, path: str) -> tuple[int, dict]:
+        host, port_s = hostport.split(":")
+        conn = http.client.HTTPConnection(host, int(port_s), timeout=5.0)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body
+        finally:
+            conn.close()
+
+    def test_a_no_callbacks_wired_fails_closed_across_health_bridge_and_policy(self) -> None:
+        pool, eng = self._make_fake_minicpmo_pool()
+
+        # 1) /health WITHOUT wired native video callbacks: omni_video_streaming=False, HTTP vision=True!
+        httpd, th, addr = self._start_health_server(pool, omni_video_pipeline_factory=None)
+        try:
+            st, body = self._get_json(addr, "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(body["omni_video_streaming"])
+            self.assertTrue(body["client_capabilities"]["vision"])
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+
+        # 2) /health WITH explicit native video callbacks wired: omni_video_streaming=True!
+        factory = lambda sid: _FakeSessionVideoPipeline(sid).as_callbacks()
+        httpd2, th2, addr2 = self._start_health_server(pool, omni_video_pipeline_factory=factory)
+        try:
+            st2, body2 = self._get_json(addr2, "/health")
+            self.assertEqual(st2, 200)
+            self.assertTrue(body2["omni_video_streaming"])
+            self.assertTrue(body2["client_capabilities"]["vision"])
+        finally:
+            httpd2.shutdown()
+            th2.join(timeout=3.0)
+            httpd2.server_close()
+
+        # 3) RealtimeSession(supports_video=True) WITHOUT real callbacks MUST fail closed:
+        #    supports_video() == False, zero video thread, zero processed/committed events!
+        srv_ws, cli_ws = _ws_pair()
+        sess = rt.RealtimeSession(srv_ws, stt_factory=_DummyStt, llm=None, tts=None, supports_video=True)
+        self.assertFalse(sess.supports_video())
+        self.assertIsNone(sess.video_session)
+        t = threading.Thread(target=sess.run, daemon=True)
+        t.start()
+        seen_types: list[str] = []
+        try:
+            created = json.loads(cli_ws.recv(2.0))
+            seen_types.append(created["type"])
+            self.assertNotIn("video", created["session"])
+            cli_ws.send(json.dumps({
+                "type": "input_video_buffer.append",
+                "width": 6, "height": 6, "timestamp_ms": 100,
+                "rgb_base64": base64.b64encode(_make_rgb(6, 6, 1)).decode("ascii"),
+            }))
+            err = json.loads(cli_ws.recv(2.0))
+            seen_types.append(err["type"])
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["error"]["code"], "unsupported_value")
+            self.assertNotIn("input_video_buffer.processed", seen_types)
+            self.assertNotIn("input_video_buffer.committed", seen_types)
+        finally:
+            cli_ws.close()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+
+        # 4) No-op prefill callback returning None MUST fail closed (never treated as committed).
+        noop_sess = ovp.OmniVideoStreamSession(
+            "ws_noop_check",
+            ovp.OmniVideoPolicyConfig(policy=ovp.POLICY_EXACT_SLICE_CACHE),
+            encoder_fn=lambda slices, dec: [{"slice_id": f"s{s.slice_index}"} for s in slices],
+            prefill_fn=lambda idx, tok, emb, dec: None,
+        )
+        try:
+            noop_sess.append_frame(6, 6, _make_rgb(6, 6, 2), timestamp_ms=100)
+            with self.assertRaises(ovp.OmniVideoError) as ctx:
+                noop_sess.process_frame(noop_sess.drain_next_frame(timeout_s=0.1))
+            self.assertEqual(ctx.exception.code, "video_prefill_noop")
+            self.assertEqual(noop_sess.committed_frames, ())
+            self.assertEqual(noop_sess.slice_cache.entry_count, 0)
+        finally:
+            noop_sess.close()
+
+    def test_b_valid_wired_callbacks_exact_receipt_stages_and_turn_context_injection(self) -> None:
+        srv_ws, cli_ws = _ws_pair()
+        pipelines: dict[str, _FakeSessionVideoPipeline] = {}
+        llm_seen_messages: list[list[dict]] = []
+
+        def factory(sid: str) -> ovp.OmniVideoCallbacks:
+            p = _FakeSessionVideoPipeline(sid, frame_id_prefix="exact_frame")
+            pipelines[sid] = p
+            return p.as_callbacks()
+
+        class _CaptureLlm:
+            def run_turn(self, messages, *, on_text, on_tx_id, cancel_event, sampling, max_tokens):
+                llm_seen_messages.append([dict(m) for m in messages])
+                on_tx_id(1, lambda _tid: cancel_event.set())
+                on_text("Saw the exact frame.")
+                return "stop"
+
+        class _FastTts:
+            def open(self, text, voice, *, speed=None):
+                class _Call:
+                    def read(self):
+                        return b"\x02\x00" * 240
+                    def abort(self):
+                        pass
+                return _Call()
+
+        # Single encoder batch (vit_batch_size=9) and single prefill chunk (prefill_chunk_tokens=578)
+        # so both callbacks are called ONCE with exact committed_tokens=578!
+        sess = rt.RealtimeSession(
+            srv_ws,
+            stt_factory=_DummyStt,
+            llm=_CaptureLlm(),
+            tts=_FastTts(),
+            supports_video=True,
+            video_pipeline_factory=factory,
+            video_session_config={
+                "policy": "full",
+                "vit_batch_size": 9,
+                "prefill_chunk_tokens": 578,
+            },
+        )
+        self.assertTrue(sess.supports_video())
+        t = threading.Thread(target=sess.run, daemon=True)
+        t.start()
+        try:
+            created = json.loads(cli_ws.recv(3.0))
+            sid = created["session"]["id"]
+            self.assertIn(sid, pipelines)
+            pipe = pipelines[sid]
+
+            cli_ws.send(json.dumps({
+                "type": "input_video_buffer.append",
+                "width": 6,
+                "height": 6,
+                "timestamp_ms": 250,
+                "rgb_base64": base64.b64encode(_make_rgb(6, 6, 9)).decode("ascii"),
+            }))
+
+            app_ev = json.loads(cli_ws.recv(3.0))
+            self.assertEqual(app_ev["type"], "input_video_buffer.appended")
+            self.assertEqual(app_ev["status"], ovp.STAGE_QUEUED)
+            self.assertEqual(app_ev["pipeline_stages"], [ovp.STAGE_POLICY_DECISION, ovp.STAGE_QUEUED])
+
+            comm_ev = json.loads(cli_ws.recv(3.0))
+            self.assertEqual(comm_ev["type"], "input_video_buffer.committed")
+            expected_fid = f"exact_frame_{sid}_1"
+            self.assertEqual(comm_ev["frame_id"], expected_fid)
+            self.assertEqual(comm_ev["committed_tokens"], 578)
+            self.assertEqual(comm_ev["status"], ovp.STAGE_COMMITTED)
+            self.assertEqual(
+                comm_ev["pipeline_stages"],
+                [
+                    ovp.STAGE_POLICY_DECISION,
+                    ovp.STAGE_QUEUED,
+                    ovp.STAGE_ENCODED,
+                    ovp.STAGE_PREFILLED,
+                    ovp.STAGE_COMMITTED,
+                ],
+            )
+            proc_ev = json.loads(cli_ws.recv(3.0))
+            self.assertEqual(proc_ev["type"], "input_video_buffer.processed")
+            self.assertEqual(proc_ev["frame_id"], expected_fid)
+            self.assertEqual(proc_ev["committed_tokens"], 578)
+
+            # Callbacks called ONCE each with exact committed tokens!
+            self.assertEqual(len(pipe.encode_calls), 1)
+            self.assertEqual(len(pipe.prefill_calls), 1)
+            self.assertEqual(pipe.prefill_calls[0]["chunk_tokens"], 578)
+
+            # Trigger next LLM turn -> exact frame ID is injected into turn context!
+            cli_ws.send(json.dumps({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is on screen?"}]},
+            }))
+            json.loads(cli_ws.recv(3.0))
+            cli_ws.send(json.dumps({"type": "response.create"}))
+            while True:
+                ev = json.loads(cli_ws.recv(3.0))
+                if ev["type"] == "response.done":
+                    self.assertEqual(ev["response"]["status"], "completed")
+                    break
+
+            self.assertEqual(len(llm_seen_messages), 1)
+            sys_msg = llm_seen_messages[0][0]
+            self.assertEqual(sys_msg["role"], "system")
+            self.assertIn(expected_fid, sys_msg["content"])
+            self.assertEqual(sys_msg["video_frames"][0]["frame_id"], expected_fid)
+            self.assertEqual(sys_msg["video_frames"][0]["committed_tokens"], 578)
+            self.assertEqual(sys_msg["video_frames"][0]["session_id"], sid)
+        finally:
+            cli_ws.close()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+
+    def test_c_failure_cancel_and_reset_emit_zero_commit_and_no_stale_frame_in_turn(self) -> None:
+        # Subcase 1 & 2: encoder failure and prefill failure -> ZERO commit/processed events, ZERO stale context!
+        for fail_mode in ("encode", "prefill"):
+            srv_ws, cli_ws = _ws_pair()
+            llm_msgs: list[list[dict]] = []
+
+            def make_fail_factory(mode: str):
+                def _factory(sid: str) -> ovp.OmniVideoCallbacks:
+                    return _FakeSessionVideoPipeline(
+                        sid,
+                        frame_id_prefix=f"bad_{mode}",
+                        fail_encode=(mode == "encode"),
+                        fail_prefill=(mode == "prefill"),
+                    ).as_callbacks()
+                return _factory
+
+            class _Llm:
+                def run_turn(self, messages, *, on_text, on_tx_id, cancel_event, sampling, max_tokens):
+                    llm_msgs.append([dict(m) for m in messages])
+                    on_tx_id(1, lambda _tid: cancel_event.set())
+                    on_text("No stale frame.")
+                    return "stop"
+
+            class _Tts:
+                def open(self, text, voice, *, speed=None):
+                    class _C:
+                        def read(self):
+                            return b"\x02\x00" * 240
+                        def abort(self):
+                            pass
+                    return _C()
+
+            sess = rt.RealtimeSession(
+                srv_ws, stt_factory=_DummyStt, llm=_Llm(), tts=_Tts(),
+                supports_video=True,
+                video_pipeline_factory=make_fail_factory(fail_mode),
+                video_session_config={"policy": "exact_slice_cache"},
+            )
+            t = threading.Thread(target=sess.run, daemon=True)
+            t.start()
+            seen_types: list[str] = []
+            try:
+                json.loads(cli_ws.recv(3.0))  # session.created
+                cli_ws.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 3)).decode("ascii"),
+                }))
+                while True:
+                    ev = json.loads(cli_ws.recv(3.0))
+                    seen_types.append(ev["type"])
+                    if ev["type"] == "error":
+                        break
+                self.assertNotIn("input_video_buffer.committed", seen_types)
+                self.assertNotIn("input_video_buffer.processed", seen_types)
+                self.assertEqual(sess.video_session.committed_frames, ())
+                self.assertEqual(sess.video_session.slice_cache.entry_count, 0)
+
+                cli_ws.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+                }))
+                json.loads(cli_ws.recv(3.0))
+                cli_ws.send(json.dumps({"type": "response.create"}))
+                while True:
+                    ev = json.loads(cli_ws.recv(3.0))
+                    seen_types.append(ev["type"])
+                    if ev["type"] == "response.done":
+                        break
+                self.assertNotIn("input_video_buffer.committed", seen_types)
+                self.assertNotIn("input_video_buffer.processed", seen_types)
+                self.assertEqual(len(llm_msgs), 1)
+                self.assertTrue(all("video_frames" not in m and f"bad_{fail_mode}" not in m["content"] for m in llm_msgs[0]))
+            finally:
+                cli_ws.close()
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+
+        # Subcase 3 & 4: mid-flight cancel + explicit session reset -> zero commit and zero stale frame ID!
+        srv_ws, cli_ws = _ws_pair()
+        encode_started = threading.Event()
+        encode_release = threading.Event()
+        llm_msgs_cancel: list[list[dict]] = []
+        created_pipe: dict[str, _FakeSessionVideoPipeline] = {}
+
+        def cancel_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            p = _FakeSessionVideoPipeline(
+                sid, frame_id_prefix="cancel_frame", encode_started=encode_started, encode_release=encode_release
+            )
+            created_pipe[sid] = p
+            return p.as_callbacks()
+
+        class _Llm2:
+            def run_turn(self, messages, *, on_text, on_tx_id, cancel_event, sampling, max_tokens):
+                llm_msgs_cancel.append([dict(m) for m in messages])
+                on_tx_id(1, lambda _tid: cancel_event.set())
+                on_text("Clean turn.")
+                return "stop"
+
+        class _Tts2:
+            def open(self, text, voice, *, speed=None):
+                class _C:
+                    def read(self):
+                        return b"\x02\x00" * 240
+                    def abort(self):
+                        pass
+                return _C()
+
+        sess_c = rt.RealtimeSession(
+            srv_ws, stt_factory=_DummyStt, llm=_Llm2(), tts=_Tts2(),
+            supports_video=True, video_pipeline_factory=cancel_factory,
+            video_session_config={"policy": "overview"},
+        )
+        t_c = threading.Thread(target=sess_c.run, daemon=True)
+        t_c.start()
+        try:
+            created = json.loads(cli_ws.recv(3.0))
+            sid = created["session"]["id"]
+
+            # Frame 1 starts encoding, then client cancels via input_video_buffer.clear before encode finishes.
+            cli_ws.send(json.dumps({
+                "type": "input_video_buffer.append",
+                "width": 6, "height": 6, "timestamp_ms": 100,
+                "rgb_base64": base64.b64encode(_make_rgb(6, 6, 4)).decode("ascii"),
+            }))
+            self.assertEqual(json.loads(cli_ws.recv(3.0))["type"], "input_video_buffer.appended")
+            self.assertTrue(encode_started.wait(timeout=3.0))
+
+            cli_ws.send(json.dumps({"type": "input_video_buffer.clear"}))
+            clr = json.loads(cli_ws.recv(3.0))
+            self.assertEqual(clr["type"], "input_video_buffer.cleared")
+            encode_release.set()
+
+            # Now append Frame 2 (commits), then reset via input_video_buffer.reset -> wipes committed context!
+            cli_ws.send(json.dumps({
+                "type": "input_video_buffer.append",
+                "width": 6, "height": 6, "timestamp_ms": 200,
+                "rgb_base64": base64.b64encode(_make_rgb(6, 6, 5)).decode("ascii"),
+            }))
+            seen_f2: list[dict] = []
+            while True:
+                ev = json.loads(cli_ws.recv(3.0))
+                seen_f2.append(ev)
+                if ev["type"] == "input_video_buffer.processed":
+                    break
+            # Frame 1 MUST NEVER have emitted committed/processed; only Frame 2 committed!
+            committed_seqs = [e["frame_seq"] for e in seen_f2 if e["type"] == "input_video_buffer.committed"]
+            self.assertEqual(committed_seqs, [2])
+
+            cli_ws.send(json.dumps({"type": "input_video_buffer.reset"}))
+            rst = json.loads(cli_ws.recv(3.0))
+            self.assertEqual(rst["type"], "input_video_buffer.reset")
+            self.assertEqual(sess_c.video_session.committed_frames, ())
+            self.assertGreaterEqual(len(created_pipe[sid].reset_calls), 2)
+
+            # Subsequent LLM turn MUST see ZERO stale frame IDs!
+            cli_ws.send(json.dumps({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "After reset"}]},
+            }))
+            json.loads(cli_ws.recv(3.0))
+            cli_ws.send(json.dumps({"type": "response.create"}))
+            while True:
+                ev = json.loads(cli_ws.recv(3.0))
+                if ev["type"] == "response.done":
+                    break
+            self.assertEqual(len(llm_msgs_cancel), 1)
+            self.assertTrue(all("video_frames" not in m and "cancel_frame" not in m["content"] for m in llm_msgs_cancel[0]))
+        finally:
+            encode_release.set()
+            cli_ws.close()
+            t_c.join(timeout=3.0)
+            self.assertFalse(t_c.is_alive())
+
+    def test_d_two_sessions_strict_context_receipt_and_cache_isolation(self) -> None:
+        srv_a, cli_a = _ws_pair()
+        srv_b, cli_b = _ws_pair()
+        seen_a: list[list[dict]] = []
+        seen_b: list[list[dict]] = []
+
+        def make_llm(bucket: list[list[dict]]):
+            class _CapLlm:
+                def run_turn(self, messages, *, on_text, on_tx_id, cancel_event, sampling, max_tokens):
+                    bucket.append([dict(m) for m in messages])
+                    on_tx_id(1, lambda _tid: cancel_event.set())
+                    on_text("Isolated reply.")
+                    return "stop"
+            return _CapLlm()
+
+        class _FastTts:
+            def open(self, text, voice, *, speed=None):
+                class _C:
+                    def read(self):
+                        return b"\x02\x00" * 240
+                    def abort(self):
+                        pass
+                return _C()
+
+        sess_a = rt.RealtimeSession(
+            srv_a, stt_factory=_DummyStt, llm=make_llm(seen_a), tts=_FastTts(),
+            supports_video=True,
+            video_pipeline_factory=lambda sid: _FakeSessionVideoPipeline(sid, frame_id_prefix="sessA_only").as_callbacks(),
+            video_session_config={"policy": "exact_slice_cache", "vit_batch_size": 9, "prefill_chunk_tokens": 578},
+        )
+        sess_b = rt.RealtimeSession(
+            srv_b, stt_factory=_DummyStt, llm=make_llm(seen_b), tts=_FastTts(),
+            supports_video=True,
+            video_pipeline_factory=lambda sid: _FakeSessionVideoPipeline(sid, frame_id_prefix="sessB_only").as_callbacks(),
+            video_session_config={"policy": "exact_slice_cache", "vit_batch_size": 9, "prefill_chunk_tokens": 578},
+        )
+        ta = threading.Thread(target=sess_a.run, daemon=True)
+        tb = threading.Thread(target=sess_b.run, daemon=True)
+        ta.start()
+        tb.start()
+        try:
+            sid_a = json.loads(cli_a.recv(3.0))["session"]["id"]
+            sid_b = json.loads(cli_b.recv(3.0))["session"]["id"]
+            self.assertNotEqual(sid_a, sid_b)
+
+            # Send identical RGB pixels to BOTH sessions; each session must keep strictly isolated receipts & caches!
+            same_rgb = base64.b64encode(_make_rgb(6, 6, 77)).decode("ascii")
+            for cli in (cli_a, cli_b):
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 100, "rgb_base64": same_rgb,
+                }))
+
+            def wait_processed(cli: ws.WebSocket) -> dict:
+                while True:
+                    ev = json.loads(cli.recv(3.0))
+                    if ev["type"] == "input_video_buffer.processed":
+                        return ev
+
+            proc_a = wait_processed(cli_a)
+            proc_b = wait_processed(cli_b)
+            # Both must have been cold misses (no cross-session cache bleed!).
+            self.assertEqual(proc_a["cached_slices"], 0)
+            self.assertEqual(proc_b["cached_slices"], 0)
+            self.assertEqual(proc_a["frame_id"], f"sessA_only_{sid_a}_1")
+            self.assertEqual(proc_b["frame_id"], f"sessB_only_{sid_b}_1")
+
+            # Cross-session lookup against Session A's cache with Session B's session_id MUST fail closed!
+            foreign_key = ovp.SliceCacheKey.from_slice_rgb(
+                session_id=sid_b, rgb_bytes=_make_rgb(2, 2, 1), width=2, height=2,
+                slice_index=0, grid_cols=3, grid_rows=3, model_weights_sha256="",
+                vision_weights_sha256="", precision_mode=ovp.DEFAULT_PRECISION_MODE, max_slice_nums=9,
+            )
+            with self.assertRaises(ovp.StatelessHttpCacheIsolationError):
+                sess_a.video_session.slice_cache.lookup(foreign_key)
+
+            # Run turns on BOTH sessions and prove strict context isolation!
+            for cli, text in ((cli_a, "Check A"), (cli_b, "Check B")):
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+                }))
+                json.loads(cli.recv(3.0))
+                cli.send(json.dumps({"type": "response.create"}))
+                while True:
+                    if json.loads(cli.recv(3.0))["type"] == "response.done":
+                        break
+
+            self.assertEqual(len(seen_a), 1)
+            self.assertEqual(len(seen_b), 1)
+            joined_a = json.dumps(seen_a[0])
+            joined_b = json.dumps(seen_b[0])
+            self.assertIn(f"sessA_only_{sid_a}_1", joined_a)
+            self.assertNotIn("sessB_only", joined_a)
+            self.assertNotIn(sid_b, joined_a)
+            self.assertIn(f"sessB_only_{sid_b}_1", joined_b)
+            self.assertNotIn("sessA_only", joined_b)
+            self.assertNotIn(sid_a, joined_b)
+
+            # Resetting Session A MUST NOT clear Session B's committed frame context!
+            cli_a.send(json.dumps({"type": "input_video_buffer.reset"}))
+            self.assertEqual(json.loads(cli_a.recv(3.0))["type"], "input_video_buffer.reset")
+            self.assertEqual(sess_a.video_session.committed_frames, ())
+            self.assertEqual(len(sess_b.video_session.committed_frames), 1)
+        finally:
+            cli_a.close()
+            cli_b.close()
+            ta.join(timeout=3.0)
+            tb.join(timeout=3.0)
+            self.assertFalse(ta.is_alive())
+            self.assertFalse(tb.is_alive())
 
 
 # ---------------------------------------------------------------------------

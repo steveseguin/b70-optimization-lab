@@ -2,7 +2,7 @@
 
 Pure Python stdlib only, zero ``time.sleep`` calls.
 
-Policies (strictly and honestly labeled per #790):
+Policies (strictly and honestly labeled per #790 and #796):
   - ``full`` (STRICT DEFAULT): ``max_slice_nums = 9`` (up to 578 visual tokens), uncached full-detail
     lossless fidelity (``scope_label="fresh_full_detail"``, ``is_fresh_full_detail=True``).
   - ``exact_slice_cache`` (opt-in, lossless): ``max_slice_nums = 9`` using a strictly bounded LRU
@@ -14,6 +14,17 @@ Policies (strictly and honestly labeled per #790):
   - ``adaptive`` (opt-in): ``max_slice_nums = 1`` overview every frame + periodic full-detail keyframes
     (``keyframe_interval_frames`` and/or ``keyframe_interval_ms``) at ``max_slice_nums = 9`` + on-demand
     HD triggers (``request_hd(reason=...)``) at ``max_slice_nums = 9``.
+
+Issue #796 Pipeline Honesty Contract:
+  - ``process_frame()`` NEVER synthesizes SHA-256 or placeholder embeddings, NEVER counts no-op prefill
+    chunks, and NEVER caches placeholder bytes under a real model identity.
+  - Both a real session-bound encoder callback (``encode_slices`` / ``vit_batch_fn``) and a real
+    session-bound prefill callback (``prefill_chunk`` / ``prefill_chunk_fn``) returning an explicit
+    commit receipt (frame/image identity + positive ``committed_tokens``) are REQUIRED; otherwise
+    ``process_frame()`` fails closed with ``OmniVideoError(code="video_pipeline_unwired")``.
+  - Frame pipeline statuses are explicitly separated:
+    ``policy_decision`` -> ``queued`` -> ``encoded`` -> ``prefilled`` -> ``committed``
+    (plus ``rejected``, ``cancelled``, ``failed``).
 """
 from __future__ import annotations
 
@@ -67,6 +78,15 @@ SCOPE_ADAPTIVE_OVERVIEW_MS1 = "adaptive_overview_ms1"
 SCOPE_ADAPTIVE_KEYFRAME_MS9 = "adaptive_keyframe_ms9"
 SCOPE_ADAPTIVE_ONDEMAND_HD_MS9 = "adaptive_ondemand_hd_ms9"
 
+STAGE_POLICY_DECISION = "policy_decision"
+STAGE_QUEUED = "queued"
+STAGE_ENCODED = "encoded"
+STAGE_PREFILLED = "prefilled"
+STAGE_COMMITTED = "committed"
+STAGE_REJECTED = "rejected"
+STAGE_CANCELLED = "cancelled"
+STAGE_FAILED = "failed"
+
 _CONFIG_KEYS = frozenset({
     "policy",
     "full_max_slice_nums",
@@ -95,6 +115,19 @@ class VideoPolicy(str, Enum):
     ADAPTIVE = POLICY_ADAPTIVE
 
 
+class VideoFrameStatus(str, Enum):
+    """Explicitly separated video frame pipeline states (#796)."""
+
+    POLICY_DECISION = STAGE_POLICY_DECISION
+    QUEUED = STAGE_QUEUED
+    ENCODED = STAGE_ENCODED
+    PREFILLED = STAGE_PREFILLED
+    COMMITTED = STAGE_COMMITTED
+    REJECTED = STAGE_REJECTED
+    CANCELLED = STAGE_CANCELLED
+    FAILED = STAGE_FAILED
+
+
 class OmniVideoError(ValueError):
     """Structured fail-closed validation or runtime error for omni video streaming."""
 
@@ -105,7 +138,7 @@ class OmniVideoError(ValueError):
 
 
 class StatelessHttpCacheIsolationError(RuntimeError):
-    """Raised when a stateless single-image HTTP caller attempts to touch temporal slice cache state."""
+    """Raised when a stateless single-image HTTP caller or foreign session attempts to touch slice cache state."""
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -145,14 +178,13 @@ def estimate_visual_tokens(max_slice_nums: int) -> int:
         return OVERVIEW_ESTIMATED_VISUAL_TOKENS
     if max_slice_nums >= FULL_MAX_SLICE_NUMS:
         return FULL_ESTIMATED_VISUAL_TOKENS
-    # 66 overview tokens + ~56.88 tokens per high-detail slice up to 578 at 9 slices.
     return OVERVIEW_ESTIMATED_VISUAL_TOKENS + (
         (FULL_ESTIMATED_VISUAL_TOKENS - OVERVIEW_ESTIMATED_VISUAL_TOKENS) * max_slice_nums
     ) // FULL_MAX_SLICE_NUMS
 
 
 def hash_slice_rgb_bytes(rgb_bytes: bytes | bytearray | memoryview) -> str:
-    """Compute exact SHA-256 hex digest of post-resize raw RGB bytes for a single slice."""
+    """Compute exact SHA-256 hex digest of post-resize raw RGB bytes for a single slice (cache keying only)."""
     return hashlib.sha256(bytes(rgb_bytes)).hexdigest()
 
 
@@ -562,6 +594,8 @@ class ExactTemporalSliceCache:
     ) -> bool:
         with self._lock:
             self._assert_isolated_locked(key, is_stateless_http=is_stateless_http)
+            if value is None:
+                raise OmniVideoError("Cannot cache None slice embedding", "invalid_cache_entry", "value")
             size = _estimate_value_bytes(value) if byte_size is None else byte_size
             if not _is_strict_int(size) or size < 0:
                 raise OmniVideoError("byte_size must be a nonnegative integer", "invalid_cache_entry", "byte_size")
@@ -899,7 +933,7 @@ class AudioPriorityGate:
             }
 
 
-# Frame slicing & session state machine -----------------------------------------------------------------------
+# Frame slicing, native callback bundle & commit receipts -----------------------------------------------------
 
 @dataclass(frozen=True)
 class VideoSlice:
@@ -912,6 +946,62 @@ class VideoSlice:
     grid_rows: int
     rgb_bytes: bytes
     pixel_sha256: str
+
+
+@dataclass(frozen=True)
+class OmniVideoCallbacks:
+    """Session-bound native video encoder + prefill callback bundle (#796)."""
+
+    encode_slices: Callable[[list[VideoSlice], FrameScheduleDecision], list[Any]]
+    prefill_chunk: Callable[[int, int, list[Any], FrameScheduleDecision], Any]
+    session_id: str = ""
+    on_reset: Callable[[str], None] | None = None
+    on_close: Callable[[str], None] | None = None
+
+    def is_valid(self, expected_session_id: str | None = None) -> bool:
+        if not (callable(self.encode_slices) and callable(self.prefill_chunk)):
+            return False
+        if expected_session_id is not None and self.session_id and self.session_id != expected_session_id:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class VideoCommitReceipt:
+    """Exact session-scoped commit receipt returned by native encoder + prefill callbacks (#796)."""
+
+    session_id: str
+    frame_seq: int
+    frame_id: str
+    image_id: str
+    timestamp_ms: int | float
+    committed_tokens: int
+    slice_ids: tuple[str, ...] = ()
+    scope_label: str = ""
+    policy: str = ""
+    max_slice_nums: int = 0
+    cached_slices: int = 0
+    total_slices: int = 0
+    cancel_epoch: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "frame_seq": self.frame_seq,
+            "frame_id": self.frame_id,
+            "image_id": self.image_id,
+            "timestamp_ms": self.timestamp_ms,
+            "committed_tokens": self.committed_tokens,
+            "slice_ids": list(self.slice_ids),
+            "scope_label": self.scope_label,
+            "policy": self.policy,
+            "max_slice_nums": self.max_slice_nums,
+            "cached_slices": self.cached_slices,
+            "total_slices": self.total_slices,
+            "cancel_epoch": self.cancel_epoch,
+            "metadata": dict(self.metadata),
+        }
 
 
 def choose_slice_grid(width: int, height: int, max_slice_nums: int) -> tuple[int, int]:
@@ -1009,7 +1099,7 @@ class VideoFrame:
 
 @dataclass(frozen=True)
 class AppendFrameReceipt:
-    """Receipt returned synchronously by ``OmniVideoStreamSession.append_frame``."""
+    """Receipt returned synchronously by ``OmniVideoStreamSession.append_frame`` (queued, NOT yet committed)."""
 
     frame_seq: int
     timestamp_ms: int | float
@@ -1017,11 +1107,15 @@ class AppendFrameReceipt:
     dropped_stale: int
     pending_frames: int
     propagated_hd: bool = False
+    status: str = STAGE_QUEUED
+    pipeline_stages: tuple[str, ...] = (STAGE_POLICY_DECISION, STAGE_QUEUED)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "frame_seq": self.frame_seq,
             "timestamp_ms": self.timestamp_ms,
+            "status": self.status,
+            "pipeline_stages": list(self.pipeline_stages),
             "policy": self.decision.policy,
             "scope_label": self.decision.scope_label,
             "max_slice_nums": self.decision.max_slice_nums,
@@ -1036,7 +1130,7 @@ class AppendFrameReceipt:
 
 @dataclass(frozen=True)
 class ProcessedVideoFrame:
-    """Outcome of processing a single streaming video frame with full #790 scope & yield accounting."""
+    """Outcome of processing a single streaming video frame with full #790 scope, #796 status & commit receipt."""
 
     frame_seq: int
     timestamp_ms: int | float
@@ -1054,13 +1148,23 @@ class ProcessedVideoFrame:
     cancel_epoch: int
     elapsed_ms: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    status: str = STAGE_COMMITTED
+    pipeline_stages: tuple[str, ...] = ()
+    committed: bool = False
+    committed_tokens: int = 0
+    commit_receipt: VideoCommitReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "frame_seq": self.frame_seq,
             "timestamp_ms": self.timestamp_ms,
             "width": self.width,
             "height": self.height,
+            "status": self.status,
+            "pipeline_stages": list(self.pipeline_stages),
+            "committed": self.committed,
+            "committed_tokens": self.committed_tokens,
+            "commit_receipt": self.commit_receipt.to_dict() if self.commit_receipt is not None else None,
             "decision": self.decision.to_dict(),
             "policy": self.decision.policy,
             "scope_label": self.decision.scope_label,
@@ -1079,12 +1183,100 @@ class ProcessedVideoFrame:
             "cancel_epoch": self.cancel_epoch,
             "elapsed_ms": round(self.elapsed_ms, 3),
         }
+        if self.commit_receipt is not None:
+            out["frame_id"] = self.commit_receipt.frame_id
+            out["image_id"] = self.commit_receipt.image_id
+        return out
+
+
+def _validate_encoded_slice(item: Any) -> None:
+    if item is None:
+        raise OmniVideoError("Encoder callback returned None for a video slice", "video_encode_empty")
+    if isinstance(item, (bytes, bytearray, memoryview)) and len(item) == 0:
+        raise OmniVideoError("Encoder callback returned empty bytes for a video slice", "video_encode_empty")
+    if isinstance(item, str) and not item:
+        raise OmniVideoError("Encoder callback returned empty string for a video slice", "video_encode_empty")
+
+
+def _extract_slice_ids(embeddings: list[Any]) -> tuple[str, ...]:
+    ids: list[str] = []
+    for item in embeddings:
+        if isinstance(item, dict):
+            sid = item.get("slice_id")
+            if isinstance(sid, str) and sid:
+                ids.append(sid)
+        else:
+            sid = getattr(item, "slice_id", None)
+            if isinstance(sid, str) and sid:
+                ids.append(sid)
+    return tuple(ids)
+
+
+def _parse_prefill_chunk_result(
+    result: Any,
+    *,
+    session_id: str,
+) -> tuple[int, str, str, tuple[str, ...], dict[str, Any]]:
+    """Validate and normalize a real prefill callback response; rejects no-op ``None`` or foreign sessions."""
+    if result is None:
+        raise OmniVideoError(
+            "Prefill callback returned None (no-op prefill is forbidden under #796)",
+            "video_prefill_noop",
+        )
+    if isinstance(result, VideoCommitReceipt):
+        if result.session_id and result.session_id != session_id:
+            raise StatelessHttpCacheIsolationError(
+                f"Cross-session prefill receipt rejected: expected {session_id!r}, got {result.session_id!r}"
+            )
+        if not _is_strict_int(result.committed_tokens) or result.committed_tokens <= 0:
+            raise OmniVideoError(
+                "Prefill receipt committed_tokens must be a positive integer",
+                "video_prefill_incomplete",
+            )
+        fid = result.frame_id or result.image_id
+        iid = result.image_id or fid
+        if not fid:
+            raise OmniVideoError(
+                "Prefill receipt must include non-empty frame_id or image_id",
+                "video_prefill_incomplete",
+            )
+        return result.committed_tokens, fid, iid, tuple(result.slice_ids), dict(result.metadata)
+
+    if isinstance(result, dict):
+        res_sid = result.get("session_id")
+        if res_sid is not None and res_sid != "" and res_sid != session_id:
+            raise StatelessHttpCacheIsolationError(
+                f"Cross-session prefill receipt rejected: expected {session_id!r}, got {res_sid!r}"
+            )
+        tok = result.get("committed_tokens")
+        if not _is_strict_int(tok) or tok <= 0:
+            raise OmniVideoError(
+                "Prefill callback dict must include positive integer committed_tokens",
+                "video_prefill_incomplete",
+            )
+        raw_fid = result.get("frame_id")
+        raw_iid = result.get("image_id")
+        fid = raw_fid.strip() if isinstance(raw_fid, str) else ""
+        iid = raw_iid.strip() if isinstance(raw_iid, str) else ""
+        fid = fid or iid
+        iid = iid or fid
+        raw_sids = result.get("slice_ids") or ()
+        sids = tuple(str(s) for s in raw_sids if isinstance(s, str) and s) if isinstance(raw_sids, (list, tuple)) else ()
+        raw_meta = result.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        return tok, fid, iid, sids, meta
+
+    raise OmniVideoError(
+        f"Prefill callback must return VideoCommitReceipt or dict, got {type(result).__name__}",
+        "video_prefill_invalid",
+    )
 
 
 class OmniVideoStreamSession:
     """Persistent stateful omni video streaming session with policy scheduling, backpressure, cache & yielding."""
 
     _MAX_DECISION_HISTORY = 256
+    _MAX_COMMITTED_FRAMES = 64
 
     def __init__(
         self,
@@ -1093,6 +1285,11 @@ class OmniVideoStreamSession:
         *,
         audio_gate: AudioPriorityGate | None = None,
         slice_cache: ExactTemporalSliceCache | None = None,
+        encoder_fn: Callable[[list[VideoSlice], FrameScheduleDecision], list[Any]] | None = None,
+        prefill_fn: Callable[[int, int, list[Any], FrameScheduleDecision], Any] | None = None,
+        callbacks: OmniVideoCallbacks | None = None,
+        on_reset: Callable[[str], None] | None = None,
+        on_close: Callable[[str], None] | None = None,
     ) -> None:
         if not _is_valid_streaming_session_id(session_id):
             raise StatelessHttpCacheIsolationError(
@@ -1101,6 +1298,24 @@ class OmniVideoStreamSession:
         self._session_id = session_id
         self._config = config if config is not None else OmniVideoPolicyConfig()
         self._audio_gate = audio_gate if audio_gate is not None else AudioPriorityGate()
+
+        if callbacks is not None:
+            if not isinstance(callbacks, OmniVideoCallbacks):
+                raise TypeError(f"Expected OmniVideoCallbacks, got {type(callbacks).__name__}")
+            if callbacks.session_id and callbacks.session_id != session_id:
+                raise StatelessHttpCacheIsolationError(
+                    f"OmniVideoCallbacks bound to {callbacks.session_id!r}, not {session_id!r}"
+                )
+            encoder_fn = encoder_fn if encoder_fn is not None else callbacks.encode_slices
+            prefill_fn = prefill_fn if prefill_fn is not None else callbacks.prefill_chunk
+            on_reset = on_reset if on_reset is not None else callbacks.on_reset
+            on_close = on_close if on_close is not None else callbacks.on_close
+
+        self._encoder_fn = encoder_fn
+        self._prefill_fn = prefill_fn
+        self._on_reset = on_reset
+        self._on_close = on_close
+
         if slice_cache is not None:
             if slice_cache.bound_session_id not in (None, session_id):
                 raise StatelessHttpCacheIsolationError(
@@ -1118,6 +1333,7 @@ class OmniVideoStreamSession:
 
         self._cond = threading.Condition(threading.RLock())
         self._pending: deque[VideoFrame] = deque()
+        self._committed_frames: deque[VideoCommitReceipt] = deque(maxlen=self._MAX_COMMITTED_FRAMES)
         self._frame_seq = 0
         self._last_timestamp_ms: int | float | None = None
         self._dropped_stale_frames = 0
@@ -1136,6 +1352,10 @@ class OmniVideoStreamSession:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def has_native_callbacks(self) -> bool:
+        return callable(self._encoder_fn) and callable(self._prefill_fn)
 
     @property
     def config(self) -> OmniVideoPolicyConfig:
@@ -1201,6 +1421,33 @@ class OmniVideoStreamSession:
         with self._cond:
             return list(self._recent_decisions)
 
+    @property
+    def committed_frames(self) -> tuple[VideoCommitReceipt, ...]:
+        with self._cond:
+            epoch = self._cancel_epoch
+            return tuple(
+                r for r in self._committed_frames
+                if r.session_id == self._session_id and r.cancel_epoch == epoch
+            )
+
+    @property
+    def latest_commit_receipt(self) -> VideoCommitReceipt | None:
+        committed = self.committed_frames
+        return committed[-1] if committed else None
+
+    def format_turn_context(self) -> tuple[str, list[dict[str, Any]]] | None:
+        """Build session-scoped committed video context for injection into the next LLM turn."""
+        receipts = self.committed_frames
+        if not receipts:
+            return None
+        parts = [
+            f"frame_id={r.frame_id} image_id={r.image_id} seq={r.frame_seq} "
+            f"tokens={r.committed_tokens} scope={r.scope_label}"
+            for r in receipts
+        ]
+        summary = f"[omni_video_context session_id={self._session_id} frames=[{'; '.join(parts)}]]"
+        return summary, [r.to_dict() for r in receipts]
+
     def update_config(self, updates: dict[str, Any] | OmniVideoPolicyConfig) -> OmniVideoPolicyConfig:
         with self._cond:
             if self._closed:
@@ -1222,7 +1469,6 @@ class OmniVideoStreamSession:
                         max_entries=next_cfg.cache_max_entries,
                         bound_session_id=self._session_id,
                     )
-            # Enforce reduced max_pending_frames immediately while preserving any HD trigger on dropped frames.
             while len(self._pending) > next_cfg.max_pending_frames:
                 dropped = self._pending.popleft()
                 self._dropped_stale_frames += 1
@@ -1495,6 +1741,8 @@ class OmniVideoStreamSession:
                 dropped_stale=dropped_stale,
                 pending_frames=len(self._pending),
                 propagated_hd=propagated_hd,
+                status=STAGE_QUEUED,
+                pipeline_stages=(STAGE_POLICY_DECISION, STAGE_QUEUED),
             )
 
     def drain_next_frame(self, *, timeout_s: float | None = None) -> VideoFrame | None:
@@ -1526,12 +1774,27 @@ class OmniVideoStreamSession:
         self,
         frame: VideoFrame,
         *,
-        vit_batch_fn: Callable[[list[VideoSlice], FrameScheduleDecision], list[bytes]] | None = None,
+        vit_batch_fn: Callable[[list[VideoSlice], FrameScheduleDecision], list[Any]] | None = None,
         prefill_chunk_fn: Callable[[int, int, list[Any], FrameScheduleDecision], Any] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> ProcessedVideoFrame:
-        """Process one frame with policy scheduling, optional exact slice cache, and cooperative audio yielding."""
+        """Process one frame strictly through real session-bound encoder + prefill callbacks (#796).
+
+        Fails closed with ``OmniVideoError(code="video_pipeline_unwired")`` when either real callback
+        is missing — NEVER generates placeholder embeddings, NEVER runs no-op prefills, and NEVER
+        commits or caches partial/failed/cancelled frames.
+        """
         t0 = time.monotonic()
+        enc_fn = vit_batch_fn if vit_batch_fn is not None else self._encoder_fn
+        pre_fn = prefill_chunk_fn if prefill_chunk_fn is not None else self._prefill_fn
+        if not callable(enc_fn) or not callable(pre_fn):
+            raise OmniVideoError(
+                "Real session-bound encoder and prefill callbacks are required to process video frames "
+                "(placeholder embeddings and no-op prefills are disabled)",
+                "video_pipeline_unwired",
+            )
+
+        stages: list[str] = [STAGE_POLICY_DECISION, STAGE_QUEUED]
         with self._cond:
             cfg = self._config
             session_cancel_ev = self._cancel_event
@@ -1562,6 +1825,11 @@ class OmniVideoStreamSession:
                     cancel_epoch=self._cancel_epoch,
                     elapsed_ms=(time.monotonic() - t0) * 1000.0,
                     metadata=dict(frame.metadata),
+                    status=STAGE_CANCELLED,
+                    pipeline_stages=(*stages, STAGE_CANCELLED),
+                    committed=False,
+                    committed_tokens=0,
+                    commit_receipt=None,
                 )
             decision = self._build_decision_locked(
                 frame_seq=frame.frame_seq,
@@ -1582,6 +1850,7 @@ class OmniVideoStreamSession:
 
         embeddings: list[Any] = [None] * total_slices
         uncached: list[tuple[int, VideoSlice, SliceCacheKey | None]] = []
+        pending_cache_puts: list[tuple[SliceCacheKey, Any]] = []
         cached_slices = 0
 
         if decision.policy == POLICY_EXACT_SLICE_CACHE:
@@ -1626,7 +1895,7 @@ class OmniVideoStreamSession:
         prefill_chunk_yields = 0
         cancelled = False
 
-        # Stage 1: ViT batches with cooperative audio/TTS yielding between batches.
+        # Stage 1: Real ViT batch encoding with cooperative audio/TTS yielding between batches.
         for start in range(0, len(uncached), cfg.vit_batch_size):
             if self._is_cancelled(frame.cancel_epoch, effective_cancel):
                 cancelled = True
@@ -1642,23 +1911,31 @@ class OmniVideoStreamSession:
                 break
             batch_items = uncached[start:start + cfg.vit_batch_size]
             batch_slices = [item[1] for item in batch_items]
-            if vit_batch_fn is not None:
-                batch_out = vit_batch_fn(batch_slices, decision)
-                if len(batch_out) != len(batch_slices):
-                    raise OmniVideoError(
-                        f"vit_batch_fn returned {len(batch_out)} embeddings for {len(batch_slices)} slices",
-                        "vit_batch_mismatch",
-                    )
-            else:
-                batch_out = [hashlib.sha256(sl.rgb_bytes).digest() * 4 for sl in batch_slices]
+            batch_out = enc_fn(batch_slices, decision)
+            if not isinstance(batch_out, (list, tuple)) or len(batch_out) != len(batch_slices):
+                got_len = len(batch_out) if isinstance(batch_out, (list, tuple)) else type(batch_out).__name__
+                raise OmniVideoError(
+                    f"Encoder callback returned {got_len} embeddings for {len(batch_slices)} slices",
+                    "vit_batch_mismatch",
+                )
             for (idx, _sl, key), emb in zip(batch_items, batch_out):
+                _validate_encoded_slice(emb)
                 embeddings[idx] = emb
                 encoded_slices += 1
                 if key is not None:
-                    cache_ctx.put(key, emb)
+                    pending_cache_puts.append((key, emb))
             vit_batches_run += 1
 
-        # Stage 2: Prefill chunks with cooperative audio/TTS yielding between chunks.
+        if not cancelled:
+            stages.append(STAGE_ENCODED)
+
+        # Stage 2: Real prefill chunks with cooperative audio/TTS yielding between chunks.
+        committed_tokens_total = 0
+        receipt_frame_id = ""
+        receipt_image_id = ""
+        receipt_slice_ids: list[str] = []
+        receipt_meta: dict[str, Any] = {}
+
         if not cancelled:
             total_tokens = max(1, decision.estimated_visual_tokens)
             chunk_idx = 0
@@ -1676,17 +1953,73 @@ class OmniVideoStreamSession:
                     cancelled = True
                     break
                 chunk_tokens = min(cfg.prefill_chunk_tokens, total_tokens - tok_start)
-                if prefill_chunk_fn is not None:
-                    prefill_chunk_fn(chunk_idx, chunk_tokens, embeddings, decision)
+                chunk_res = pre_fn(chunk_idx, chunk_tokens, embeddings, decision)
+                c_tok, c_fid, c_iid, c_sids, c_meta = _parse_prefill_chunk_result(
+                    chunk_res, session_id=self._session_id
+                )
+                committed_tokens_total += c_tok
+                if c_fid:
+                    receipt_frame_id = c_fid
+                if c_iid:
+                    receipt_image_id = c_iid
+                for sid in c_sids:
+                    if sid not in receipt_slice_ids:
+                        receipt_slice_ids.append(sid)
+                if c_meta:
+                    receipt_meta.update(c_meta)
                 prefill_chunks_run += 1
                 chunk_idx += 1
 
+        if not cancelled:
+            if prefill_chunks_run <= 0 or committed_tokens_total <= 0 or not (receipt_frame_id or receipt_image_id):
+                raise OmniVideoError(
+                    "Prefill callback did not produce a valid commit receipt with frame_id/image_id "
+                    "and positive committed_tokens",
+                    "video_prefill_incomplete",
+                )
+            stages.append(STAGE_PREFILLED)
+
         validate_no_scope_conflation((decision,))
+
+        # Stage 3: Atomic session commit (only if not cancelled/closed during encode or prefill).
+        commit_receipt: VideoCommitReceipt | None = None
         with self._cond:
-            if not cancelled:
+            if cancelled or self._closed or frame.cancel_epoch != self._cancel_epoch or (
+                effective_cancel is not None and effective_cancel.is_set()
+            ):
+                cancelled = True
+                final_stages = (*stages, STAGE_CANCELLED)
+                final_status = STAGE_CANCELLED
+                cur_epoch = self._cancel_epoch
+            else:
+                final_sids = tuple(receipt_slice_ids) if receipt_slice_ids else _extract_slice_ids(embeddings)
+                final_fid = receipt_frame_id or receipt_image_id
+                final_iid = receipt_image_id or final_fid
+                commit_receipt = VideoCommitReceipt(
+                    session_id=self._session_id,
+                    frame_seq=frame.frame_seq,
+                    frame_id=final_fid,
+                    image_id=final_iid,
+                    timestamp_ms=frame.timestamp_ms,
+                    committed_tokens=committed_tokens_total,
+                    slice_ids=final_sids,
+                    scope_label=decision.scope_label,
+                    policy=decision.policy,
+                    max_slice_nums=decision.max_slice_nums,
+                    cached_slices=cached_slices,
+                    total_slices=total_slices,
+                    cancel_epoch=self._cancel_epoch,
+                    metadata=receipt_meta,
+                )
+                # Only cache real encoder outputs once the frame actually commits cleanly.
+                for key, emb in pending_cache_puts:
+                    cache_ctx.put(key, emb)
+                self._committed_frames.append(commit_receipt)
                 self._processed_frames += 1
                 self._recent_decisions.append(decision)
-            cur_epoch = self._cancel_epoch
+                final_stages = (*stages, STAGE_COMMITTED)
+                final_status = STAGE_COMMITTED
+                cur_epoch = self._cancel_epoch
 
         return ProcessedVideoFrame(
             frame_seq=frame.frame_seq,
@@ -1705,25 +2038,57 @@ class OmniVideoStreamSession:
             cancel_epoch=cur_epoch,
             elapsed_ms=(time.monotonic() - t0) * 1000.0,
             metadata=dict(frame.metadata),
+            status=final_status,
+            pipeline_stages=final_stages,
+            committed=commit_receipt is not None,
+            committed_tokens=commit_receipt.committed_tokens if commit_receipt is not None else 0,
+            commit_receipt=commit_receipt,
         )
 
     def cancel(self, reason: str = "client_cancelled") -> int:
-        """Increment cancel epoch, drop pending frames, signal in-flight cancel_event, and wake waiters."""
+        """Increment cancel epoch, drop pending & committed frame context, signal cancel_event, wake waiters."""
         _ = reason
         with self._cond:
             self._cancel_epoch += 1
             self._cancel_event.set()
             self._cancel_event = threading.Event()
             self._pending.clear()
+            self._committed_frames.clear()
             self._pending_hd = False
             self._pending_hd_reason = ""
             epoch = self._cancel_epoch
+            on_reset = self._on_reset
             self._cond.notify_all()
         self._audio_gate.wake_waiters()
+        if callable(on_reset):
+            on_reset(self._session_id)
+        return epoch
+
+    def reset(self, reason: str = "session_reset") -> int:
+        """Full session video reset: cancel in-flight work, clear committed context, cache & adaptive counters."""
+        _ = reason
+        with self._cond:
+            self._cancel_epoch += 1
+            self._cancel_event.set()
+            self._cancel_event = threading.Event()
+            self._pending.clear()
+            self._committed_frames.clear()
+            self._pending_hd = False
+            self._pending_hd_reason = ""
+            self._frames_since_keyframe = 0
+            self._last_keyframe_ts_ms = None
+            if self._slice_cache is not None:
+                self._slice_cache.clear()
+            epoch = self._cancel_epoch
+            on_reset = self._on_reset
+            self._cond.notify_all()
+        self._audio_gate.wake_waiters()
+        if callable(on_reset):
+            on_reset(self._session_id)
         return epoch
 
     def close(self) -> None:
-        """Cancel in-flight work, clear pending frames and slice cache, mark closed, and wake waiters."""
+        """Cancel in-flight work, clear pending frames, committed context & slice cache, mark closed, wake waiters."""
         with self._cond:
             if self._closed:
                 return
@@ -1731,16 +2096,22 @@ class OmniVideoStreamSession:
             self._cancel_epoch += 1
             self._cancel_event.set()
             self._pending.clear()
+            self._committed_frames.clear()
             self._pending_hd = False
             self._pending_hd_reason = ""
             if self._slice_cache is not None:
                 self._slice_cache.clear()
+            on_close = self._on_close
             self._cond.notify_all()
         self._audio_gate.wake_waiters()
+        if callable(on_close):
+            on_close(self._session_id)
 
     def public_config(self) -> dict[str, Any]:
         with self._cond:
-            return self._config.to_public_dict()
+            cfg = self._config.to_public_dict()
+            cfg["native_callbacks_wired"] = self.has_native_callbacks
+            return cfg
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
@@ -1748,9 +2119,11 @@ class OmniVideoStreamSession:
                 "session_id": self._session_id,
                 "policy": self._config.policy,
                 "closed": self._closed,
+                "native_callbacks_wired": self.has_native_callbacks,
                 "frame_seq": self._frame_seq,
                 "last_timestamp_ms": self._last_timestamp_ms,
                 "pending_frames": len(self._pending),
+                "committed_frames": len(self._committed_frames),
                 "processed_frames": self._processed_frames,
                 "dropped_stale_frames": self._dropped_stale_frames,
                 "cancel_epoch": self._cancel_epoch,
@@ -1788,7 +2161,16 @@ __all__ = [
     "SCOPE_ADAPTIVE_OVERVIEW_MS1",
     "SCOPE_ADAPTIVE_KEYFRAME_MS9",
     "SCOPE_ADAPTIVE_ONDEMAND_HD_MS9",
+    "STAGE_POLICY_DECISION",
+    "STAGE_QUEUED",
+    "STAGE_ENCODED",
+    "STAGE_PREFILLED",
+    "STAGE_COMMITTED",
+    "STAGE_REJECTED",
+    "STAGE_CANCELLED",
+    "STAGE_FAILED",
     "VideoPolicy",
+    "VideoFrameStatus",
     "OmniVideoError",
     "StatelessHttpCacheIsolationError",
     "OmniVideoPolicyConfig",
@@ -1798,6 +2180,8 @@ __all__ = [
     "FrameScheduleDecision",
     "AudioPriorityGate",
     "VideoSlice",
+    "OmniVideoCallbacks",
+    "VideoCommitReceipt",
     "VideoFrame",
     "AppendFrameReceipt",
     "ProcessedVideoFrame",

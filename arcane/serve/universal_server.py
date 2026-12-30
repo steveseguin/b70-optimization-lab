@@ -4213,16 +4213,78 @@ def _worker_supports_shm_ring(engine: Any) -> bool:
     return bool(getattr(engine, "supports_shm_ring", False))
 
 
-def supports_omni_video(engine: Any) -> bool:
-    """True when a vision worker supports persistent WebSocket omni video streaming (e.g. MiniCPM-o 5.5)."""
+def _has_wired_omni_video_callbacks(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
+    """True only when real session-bound native encoder + prefill callbacks are explicitly wired (#796)."""
+    if callable(video_pipeline_factory):
+        return True
+    if engine is None:
+        return False
+    if callable(getattr(engine, "omni_video_pipeline_factory", None)):
+        return True
+    return (
+        callable(getattr(engine, "omni_video_encode_slices", None))
+        and callable(getattr(engine, "omni_video_prefill_chunk", None))
+    )
+
+
+def _resolve_omni_video_pipeline_factory(engine: Any, *, video_pipeline_factory: Any = None) -> Any:
+    """Return a session-bound ``(session_id) -> OmniVideoCallbacks`` factory if wired, else ``None``."""
+    if callable(video_pipeline_factory):
+        import inspect
+
+        try:
+            n_pos = sum(
+                1
+                for p in inspect.signature(video_pipeline_factory).parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                and p.default is inspect.Parameter.empty
+            )
+            has_varargs = any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL
+                for p in inspect.signature(video_pipeline_factory).parameters.values()
+            )
+        except (TypeError, ValueError):
+            n_pos, has_varargs = 1, False
+        if n_pos >= 2 or has_varargs:
+            return lambda session_id, _f=video_pipeline_factory, _e=engine: _f(session_id, _e)
+        return video_pipeline_factory
+    if engine is None:
+        return None
+    eng_factory = getattr(engine, "omni_video_pipeline_factory", None)
+    if callable(eng_factory):
+        return eng_factory
+    enc = getattr(engine, "omni_video_encode_slices", None)
+    pre = getattr(engine, "omni_video_prefill_chunk", None)
+    if callable(enc) and callable(pre):
+        on_reset = getattr(engine, "omni_video_reset_session", None)
+        on_close = getattr(engine, "omni_video_close_session", None)
+        return lambda session_id, _enc=enc, _pre=pre, _rst=on_reset, _cls=on_close: {
+            "session_id": session_id,
+            "encode_slices": _enc,
+            "prefill_chunk": _pre,
+            "on_reset": _rst if callable(_rst) else None,
+            "on_close": _cls if callable(_cls) else None,
+        }
+    return None
+
+
+def supports_omni_video(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
+    """True only when a vision worker has omni video support AND real native encoder+prefill callbacks wired (#796).
+
+    Fails closed (returns ``False``) until real session-bound encoder and prefill callbacks are
+    explicitly wired, while leaving HTTP single-image ``client_capabilities.vision`` untouched.
+    """
     if not _vision_enabled(engine):
         return False
     caps = getattr(engine, "capabilities", None) or {}
-    if caps.get("omni_video") == "1":
-        return True
-    if is_minicpmo55_vision_worker(engine):
-        return True
-    return _native_video_enabled(engine)
+    worker_capable = (
+        caps.get("omni_video") == "1"
+        or is_minicpmo55_vision_worker(engine)
+        or _native_video_enabled(engine)
+    )
+    if not worker_capable:
+        return False
+    return _has_wired_omni_video_callbacks(engine, video_pipeline_factory=video_pipeline_factory)
 
 
 def _deepseek41_slot_cap() -> tuple[int, str]:
@@ -12841,6 +12903,7 @@ def make_http_handler(
     voice_server: str = "",
     voice_token: str | None = None,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    omni_video_pipeline_factory: Any = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry).
 
@@ -13339,26 +13402,27 @@ def make_http_handler(
                                    _RealtimeTurn.generate)
             if entry is not None:
                 entry_pool = getattr(entry, "pool", None)
-                entry_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
-                omni_video_ok = (
-                    supports_omni_video(entry_eng)
-                    if entry_eng is not None
-                    else (
-                        bool(getattr(entry.spec, "vision_path", None))
-                        and is_minicpmo55_model(
-                            getattr(entry.spec, "model_path", None),
-                            getattr(entry.spec, "vision_path", None),
-                            entry.spec.id,
-                        )
-                    )
-                )
+                target_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
             else:
-                omni_video_ok = supports_omni_video(pool.primary.engine)
+                target_eng = pool.primary.engine
+            target_video_factory = (
+                _resolve_omni_video_pipeline_factory(
+                    target_eng, video_pipeline_factory=omni_video_pipeline_factory
+                )
+                if target_eng is not None
+                else None
+            )
+            omni_video_ok = (
+                supports_omni_video(target_eng, video_pipeline_factory=target_video_factory)
+                if target_eng is not None
+                else False
+            )
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
                 bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
                                       allow_origin=ws_origin_allowed, stop_event=stop, model=model,
-                                      supports_video=omni_video_ok)
+                                      supports_video=omni_video_ok,
+                                      video_pipeline_factory=target_video_factory if omni_video_ok else None)
 
         def _transcription_stream(self) -> None:
             """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
@@ -13555,7 +13619,9 @@ def make_http_handler(
                     },
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
-                    "omni_video_streaming": supports_omni_video(primary_eng),
+                    "omni_video_streaming": supports_omni_video(
+                        primary_eng, video_pipeline_factory=omni_video_pipeline_factory
+                    ),
                     "vision_shm_ring": bool(getattr(primary_eng, "supports_shm_ring", False)),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
