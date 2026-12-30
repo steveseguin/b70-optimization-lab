@@ -10,11 +10,15 @@
 #include "runtime/lazy_image_row_cache.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -927,6 +931,372 @@ void test_wave_at_zero_alloc_foreign_handle_and_row_slice_leases() {
     }
 }
 
+// Wave AW concurrency hardening regressions:
+//   (a) Deterministic time-bounded join tests for shutdown() AND configure() during:
+//       - an active RequestSession (verifying old-generation end_request() drains cleanly without deadlock), and
+//       - a blocked in-flight encoder (verifying wait on BOTH active_encodes == 0 && active_requests == 0).
+//   (b) Deterministic blocked-encoder + concurrent drop / replace / session-close tests proving deduplicated
+//       RAII SourceRefLease accounting keeps physical source bytes strictly <= cap across all races!
+void test_wave_aw_shutdown_configure_drain_and_inflight_source_leases() {
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kDim = 32;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 2048 B
+    constexpr auto kJoinTimeout = std::chrono::seconds(5);
+
+    auto make_cfg = [&](size_t src_cap) {
+        LazyImageRowCacheConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_resident_row_bytes = kImgRowBytes * 4u;
+        cfg.max_request_source_bytes = src_cap;
+        cfg.max_total_source_bytes = src_cap;
+        return cfg;
+    };
+
+    // Helper: deterministic gate (signal + wait) for zero-sleep synchronization.
+    struct Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open = false;
+        void signal() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                open = true;
+            }
+            cv.notify_all();
+        }
+        bool wait_for(std::chrono::seconds dur) {
+            std::unique_lock<std::mutex> lk(mu);
+            return cv.wait_for(lk, dur, [&] { return open; });
+        }
+    };
+
+    // ---- (a1) shutdown() AND configure() during an active RequestSession (time-bounded join) ----
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_configure = (mode == 1);
+        LazyImageRowCache cache(make_cfg(2048u));
+
+        Gate session_opened;
+        Gate allow_close;
+        const auto id1 = make_identity(9301 + mode, 1, 1280, 720, kRows, kDim);
+        const auto src1 = make_source_bytes(41 + mode, 512);
+
+        std::thread worker([&]() {
+            auto sess = cache.begin_request(100 + static_cast<uint64_t>(mode));
+            CHECK(sess.valid());
+            CHECK(cache.register_span(sess, id1, 0, src1).status == LazyImageStatus::Ok);
+            session_opened.signal();
+            CHECK(allow_close.wait_for(kJoinTimeout));
+            // While draining, new ops on the active session fail closed with Disabled,
+            // yet closing the old-generation session STILL decrements active_requests & notifies drain_cv!
+            CHECK(cache.register_span(sess, make_identity(9399, 1, 1280, 720, kRows, kDim), 64, src1).status ==
+                  LazyImageStatus::Disabled);
+            sess.close();
+        });
+
+        CHECK(session_opened.wait_for(kJoinTimeout));
+        CHECK(cache.stats().active_requests == 1);
+
+        std::promise<void> drain_started;
+        std::promise<void> drain_done;
+        auto drain_done_fut = drain_done.get_future();
+        std::thread drainer([&]() {
+            drain_started.set_value();
+            if (is_configure) {
+                CHECK(cache.configure(make_cfg(4096u)));
+            } else {
+                cache.shutdown();
+            }
+            drain_done.set_value();
+        });
+
+        drain_started.get_future().wait();
+        // Wait deterministically until shutdown()/configure() has disabled new ops (enabled() == false).
+        const auto deadline = std::chrono::steady_clock::now() + kJoinTimeout;
+        while (cache.enabled() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(!cache.enabled());
+        // New begin_request() must be rejected while draining!
+        CHECK(!cache.begin_request(999).valid());
+        // Drain must NOT have returned early while active_requests == 1.
+        CHECK(drain_done_fut.wait_for(std::chrono::milliseconds(10)) == std::future_status::timeout);
+
+        // Allow active session to close -> shutdown()/configure() MUST finish promptly (no deadlock!).
+        allow_close.signal();
+        const bool finished_in_time = (drain_done_fut.wait_for(kJoinTimeout) == std::future_status::ready);
+        CHECK(finished_in_time);
+        worker.join();
+        drainer.join();
+
+        const auto st = cache.stats();
+        CHECK(st.active_requests == 0);
+        CHECK(st.active_encodes == 0);
+        CHECK(st.active_source_leases == 0);
+        CHECK(st.active_request_source_bytes == 0);
+        if (is_configure) {
+            CHECK(cache.enabled());
+            auto fresh = cache.begin_request(200);
+            CHECK(fresh.valid());
+            fresh.close();
+            cache.shutdown();
+        } else {
+            CHECK(!cache.enabled());
+        }
+    }
+
+    // ---- (a2) shutdown() AND configure() during a blocked in-flight encode (time-bounded join) ----
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_configure = (mode == 1);
+        LazyImageRowCache cache(make_cfg(2048u));
+        const auto id1 = make_identity(9401 + mode, 1, 1280, 720, kRows, kDim);
+        const auto src1 = make_source_bytes(51 + mode, 600);
+
+        Gate enc_entered;
+        Gate allow_enc_finish;
+        Gate allow_sess_close;
+
+        auto blocking_enc = [&](const LazyImageIdentity& id,
+                                std::span<const uint8_t> s,
+                                std::vector<float>& out) -> bool {
+            enc_entered.signal();
+            CHECK(allow_enc_finish.wait_for(kJoinTimeout));
+            out.assign(static_cast<size_t>(id.row_count) * static_cast<size_t>(id.embed_dim),
+                       static_cast<float>(s.size()));
+            return true;
+        };
+
+        std::thread worker([&]() {
+            auto sess = cache.begin_request(300 + static_cast<uint64_t>(mode));
+            CHECK(sess.valid());
+            CHECK(cache.register_span(sess, id1, 0, src1).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+            const auto acq = cache.acquire_rows_for_chunk(sess, 0, 16, blocking_enc);
+            // Cancelled or Disabled because shutdown()/configure() set stop=true & cancel_all=true!
+            CHECK(acq.status == LazyImageStatus::Cancelled || acq.status == LazyImageStatus::Disabled);
+            CHECK(allow_sess_close.wait_for(kJoinTimeout));
+            sess.close();
+        });
+
+        CHECK(enc_entered.wait_for(kJoinTimeout));
+        CHECK(cache.stats().active_encodes == 1);
+        CHECK(cache.stats().active_requests == 1);
+        CHECK(cache.stats().active_source_leases == 2); // span + encoder (deduplicated!)
+        CHECK(cache.stats().active_request_source_bytes == 600u);
+
+        std::promise<void> drain_done;
+        auto drain_done_fut = drain_done.get_future();
+        std::thread drainer([&]() {
+            if (is_configure) {
+                CHECK(cache.configure(make_cfg(4096u)));
+            } else {
+                cache.shutdown();
+            }
+            drain_done.set_value();
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + kJoinTimeout;
+        while (cache.enabled() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(!cache.enabled());
+        CHECK(drain_done_fut.wait_for(std::chrono::milliseconds(10)) == std::future_status::timeout);
+
+        // Unblock encoder first; drain must STILL wait until active_requests == 0!
+        allow_enc_finish.signal();
+        const auto enc_deadline = std::chrono::steady_clock::now() + kJoinTimeout;
+        while (cache.stats().active_encodes != 0 && std::chrono::steady_clock::now() < enc_deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(cache.stats().active_encodes == 0);
+        CHECK(drain_done_fut.wait_for(std::chrono::milliseconds(10)) == std::future_status::timeout);
+
+        // Now release session -> drain finishes cleanly within timeout!
+        allow_sess_close.signal();
+        CHECK(drain_done_fut.wait_for(kJoinTimeout) == std::future_status::ready);
+        worker.join();
+        drainer.join();
+
+        const auto st = cache.stats();
+        CHECK(st.active_encodes == 0);
+        CHECK(st.active_requests == 0);
+        CHECK(st.active_source_leases == 0);
+        CHECK(st.active_request_source_bytes == 0);
+        CHECK(st.reserved_row_bytes == 0);
+        if (is_configure) {
+            CHECK(cache.enabled());
+            cache.shutdown();
+        }
+    }
+
+    // ---- (b) Blocked-encoder + concurrent drop / replace / session-close physical source cap proof ----
+    {
+        constexpr size_t kCap = 1000u;
+        LazyImageRowCache cache(make_cfg(kCap));
+
+        const auto id0 = make_identity(9501, 1, 1280, 720, kRows, kDim);
+        const auto id1 = make_identity(9502, 1, 1280, 720, kRows, kDim);
+        const auto id2 = make_identity(9503, 1, 1280, 720, kRows, kDim);
+        const auto src600 = make_source_bytes(61, 600);
+        const auto src500 = make_source_bytes(62, 500);
+        const auto src400 = make_source_bytes(63, 400);
+        const auto src100 = make_source_bytes(64, 100);
+
+        // Case 1: release_consumed_before(..., drop_sources=true) during blocked encode!
+        {
+            Gate enc_entered;
+            Gate allow_enc_finish;
+            auto sess = cache.begin_request(401);
+            CHECK(cache.register_span(sess, id0, 0, src600).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+            CHECK(cache.stats().active_source_leases == 1);
+
+            std::thread enc_thr([&]() {
+                auto enc = [&](const LazyImageIdentity& id,
+                               std::span<const uint8_t> s,
+                               std::vector<float>& out) -> bool {
+                    CHECK(s.size() == 600u);
+                    enc_entered.signal();
+                    CHECK(allow_enc_finish.wait_for(kJoinTimeout));
+                    out.assign(static_cast<size_t>(id.row_count) * static_cast<size_t>(id.embed_dim), 1.0f);
+                    return true;
+                };
+                const auto r = cache.acquire_rows_for_chunk(sess, 0, 16, enc);
+                CHECK(r.status == LazyImageStatus::Ok);
+            });
+
+            CHECK(enc_entered.wait_for(kJoinTimeout));
+            // Span + in-flight encoder share the SAME physical AccountedSource (2 leases, STILL 600 B!).
+            CHECK(cache.stats().active_source_leases == 2);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // Drop span's source while encoder is STILL blocked: lease drops 2 -> 1, bytes MUST stay 600 B!
+            CHECK(cache.release_consumed_before(sess, 16, /*drop_sources=*/true) == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_source_leases == 1);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // 600 (in-flight) + 500 > 1000 cap -> MUST fail SourceBudgetExceeded!
+            CHECK(cache.register_span(sess, id1, 32, src500).status == LazyImageStatus::SourceBudgetExceeded);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // 600 (in-flight) + 400 == 1000 cap -> succeeds; physical bytes stay strictly <= 1000!
+            CHECK(cache.register_span(sess, id1, 32, src400).status == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_request_source_bytes == 1000u);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+
+            // Unblock encoder -> old 600 B lease hits 0 -> bytes drop cleanly 1000 -> 400!
+            allow_enc_finish.signal();
+            enc_thr.join();
+            CHECK(cache.stats().active_request_source_bytes == 400u);
+            CHECK(cache.stats().active_source_leases == 1);
+            sess.close();
+            CHECK(cache.stats().active_request_source_bytes == 0);
+            CHECK(cache.stats().active_source_leases == 0);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+        }
+
+        // Case 2: attach_span_source() replacement during blocked encode!
+        {
+            Gate enc_entered;
+            Gate allow_enc_finish;
+            auto sess = cache.begin_request(402);
+            const auto reg = cache.register_span(sess, id1, 0, src600);
+            CHECK(reg.status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+
+            std::thread enc_thr([&]() {
+                auto enc = [&](const LazyImageIdentity& id,
+                               std::span<const uint8_t> s,
+                               std::vector<float>& out) -> bool {
+                    CHECK(s.size() == 600u);
+                    enc_entered.signal();
+                    CHECK(allow_enc_finish.wait_for(kJoinTimeout));
+                    out.assign(static_cast<size_t>(id.row_count) * static_cast<size_t>(id.embed_dim), 2.0f);
+                    return true;
+                };
+                const auto r = cache.acquire_rows_for_chunk(sess, 0, 16, enc);
+                CHECK(r.status == LazyImageStatus::Ok);
+            });
+
+            CHECK(enc_entered.wait_for(kJoinTimeout));
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // Replacing 600 B with 500 B while old 600 B is pinned by encoder would hit 1100 > 1000 -> rejected!
+            CHECK(cache.attach_span_source(sess, reg.span_index, src500) == LazyImageStatus::SourceBudgetExceeded);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // Replacing 600 B with 400 B fits exactly (600 old in encoder + 400 new in span == 1000)!
+            CHECK(cache.attach_span_source(sess, reg.span_index, src400) == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_request_source_bytes == 1000u);
+            CHECK(cache.stats().active_source_leases == 2); // 1 encoder on old + 1 span on new
+
+            // Any further addition while encoder still holds old 600 B MUST fail!
+            CHECK(cache.register_span(sess, id2, 64, src100).status == LazyImageStatus::SourceBudgetExceeded);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+
+            // Unblock encoder -> old 600 B released -> drops 1000 -> 400 -> now 600 B fits cleanly!
+            allow_enc_finish.signal();
+            enc_thr.join();
+            CHECK(cache.stats().active_request_source_bytes == 400u);
+            CHECK(cache.register_span(sess, id2, 64, src600).status == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_request_source_bytes == 1000u);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+            sess.close();
+            CHECK(cache.stats().active_request_source_bytes == 0);
+        }
+
+        // Case 3: end_request() / session.close() during blocked encode -> global cap STILL holds old bytes!
+        {
+            Gate enc_entered;
+            Gate allow_enc_finish;
+            auto s1 = cache.begin_request(403);
+            CHECK(cache.register_span(s1, id2, 0, src600).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(s1, 0).status == LazyImageStatus::Ok);
+
+            std::thread enc_thr([&]() {
+                auto enc = [&](const LazyImageIdentity& id,
+                               std::span<const uint8_t> s,
+                               std::vector<float>& out) -> bool {
+                    CHECK(s.size() == 600u);
+                    enc_entered.signal();
+                    CHECK(allow_enc_finish.wait_for(kJoinTimeout));
+                    out.assign(static_cast<size_t>(id.row_count) * static_cast<size_t>(id.embed_dim), 3.0f);
+                    return true;
+                };
+                const auto r = cache.acquire_rows_for_chunk(s1, 0, 16, enc);
+                // Session s1 closed while encode was in flight -> Phase 3 fails closed with RequestClosed!
+                CHECK(r.status == LazyImageStatus::RequestClosed);
+            });
+
+            CHECK(enc_entered.wait_for(kJoinTimeout));
+            // Close s1 while encoder STILL holds the 600 B SourceRefLease!
+            s1.close();
+            CHECK(cache.stats().active_requests == 0);
+            CHECK(cache.stats().active_encodes == 1);
+            CHECK(cache.stats().active_source_leases == 1);
+            CHECK(cache.stats().active_request_source_bytes == 600u);
+
+            // Concurrent session s2 MUST NOT overrun the 1000 B physical cap!
+            auto s2 = cache.begin_request(404);
+            CHECK(cache.register_span(s2, id0, 0, src500).status == LazyImageStatus::SourceBudgetExceeded);
+            CHECK(cache.register_span(s2, id0, 0, src400).status == LazyImageStatus::Ok);
+            CHECK(cache.stats().active_request_source_bytes == 1000u);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+
+            allow_enc_finish.signal();
+            enc_thr.join();
+            CHECK(cache.stats().active_request_source_bytes == 400u);
+            CHECK(cache.stats().active_source_leases == 1);
+            s2.close();
+            CHECK(cache.stats().active_request_source_bytes == 0);
+            CHECK(cache.stats().active_source_leases == 0);
+            CHECK(cache.stats().peak_request_source_bytes <= kCap);
+        }
+
+        cache.shutdown();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -937,6 +1307,7 @@ int main() {
     test_partial_image_straddle_forced_prefix_miss_and_rollback_replay();
     test_fault_injection_oversize_failed_encode_cancel_and_exceptions();
     test_wave_at_zero_alloc_foreign_handle_and_row_slice_leases();
+    test_wave_aw_shutdown_configure_drain_and_inflight_source_leases();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);

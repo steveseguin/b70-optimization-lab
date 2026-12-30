@@ -16,9 +16,10 @@
 //   4. Strictly REQUEST-LOCAL bounded source retention:
 //        - Caps (per-request max_request_source_bytes AND global max_total_source_bytes) are checked
 //          BEFORE allocating or copying any source bytes (0 allocations on rejected/oversized spans!).
-//        - Sources are held as immutable shared_ptr<const vector<uint8_t>> so in-flight encoders take
-//          a zero-copy reference (0 unbudgeted transient source copies!) whose bytes stay accounted
-//          until both the request and any in-flight encoder release them.
+//        - Sources are owned by deduplicated AccountedSource nodes guarded by RAII SourceRefLeases:
+//          in-flight encoders take a zero-copy SourceRefLease on the same physical buffer (0 unbudgeted
+//          copies, no double-counting) and physical bytes remain strictly accounted against BOTH per-request
+//          and global caps until BOTH the span/session drops AND the last in-flight encoder releases!
 //        - Releasing/resetting source buffers frees container memory (not cryptographic byte zeroization),
 //          never touches a global cross-request screenshot cache, and never writes to disk.
 //   5. Foreign-session rejection: every RequestSession is bound to its owning cache instance_id,
@@ -290,6 +291,7 @@ struct LazyImageCacheStats {
     size_t active_encodes = 0;
     size_t active_request_source_bytes = 0;
     size_t peak_request_source_bytes = 0;
+    size_t active_source_leases = 0;
 };
 
 // Encoder callback invoked ONLY lazily (outside mu_) when a missing image is actually needed at/after
@@ -328,6 +330,63 @@ struct ResidentRowEntry {
     bool detached = false; // true if shutdown() detached while a consumer still holds a RowSlice lease
 };
 
+struct CacheCore;
+
+struct AccountedSource {
+    std::vector<uint8_t> bytes;
+    size_t size = 0;
+    uint64_t owner_req_id = 0;
+    size_t lease_count = 0; // deduplicated holder count (span slot + any in-flight encoders)
+};
+
+// Move-only RAII lease on an AccountedSource node inside CacheCore::live_sources.
+// Physical bytes stay charged to CacheCore (and owner request while alive) until lease_count hits 0.
+struct SourceRefLease {
+    std::weak_ptr<CacheCore> core;
+    std::list<AccountedSource>::iterator it{};
+    bool active = false;
+
+    SourceRefLease() noexcept = default;
+    SourceRefLease(std::shared_ptr<CacheCore> c, std::list<AccountedSource>::iterator node) noexcept
+        : core(std::move(c)), it(node), active(true) {}
+
+    ~SourceRefLease() { reset(); }
+
+    SourceRefLease(const SourceRefLease&) = delete;
+    SourceRefLease& operator=(const SourceRefLease&) = delete;
+
+    SourceRefLease(SourceRefLease&& other) noexcept
+        : core(std::move(other.core)),
+          it(other.it),
+          active(std::exchange(other.active, false)) {}
+
+    SourceRefLease& operator=(SourceRefLease&& other) noexcept {
+        if (this != &other) {
+            reset();
+            core = std::move(other.core);
+            it = other.it;
+            active = std::exchange(other.active, false);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return active; }
+
+    size_t size() const noexcept { return active ? it->size : 0; }
+
+    std::span<const uint8_t> span() const noexcept {
+        if (!active) return {};
+        return std::span<const uint8_t>(it->bytes.data(), it->bytes.size());
+    }
+
+    void detach_locked() noexcept {
+        active = false;
+        core.reset();
+    }
+
+    void reset() noexcept;
+};
+
 struct CacheCore {
     mutable std::mutex mu;
     std::condition_variable drain_cv;
@@ -345,11 +404,7 @@ struct CacheCore {
     size_t active_requests = 0;
     size_t active_encodes = 0;
     size_t active_slice_leases = 0;
-
-    struct SourceHolder {
-        std::shared_ptr<const std::vector<uint8_t>> bytes;
-        size_t size = 0;
-    };
+    size_t active_source_leases = 0;
 
     struct PromptSpan {
         LazyImageIdentity identity{};
@@ -361,7 +416,7 @@ struct CacheCore {
         bool straddles_boundary = false;
         bool required = false;
         bool pinned = false;
-        SourceHolder source{}; // STRICTLY REQUEST-LOCAL immutable buffer; reset() frees container memory (not crypto zeroization)
+        SourceRefLease source_lease{}; // STRICTLY REQUEST-LOCAL deduplicated lease; freed only when lease_count==0
     };
 
     struct RequestState {
@@ -380,12 +435,31 @@ struct CacheCore {
 
     std::unordered_map<uint64_t, ConversationState> conversations;
     std::unordered_map<uint64_t, std::shared_ptr<RequestState>> requests;
+    std::list<AccountedSource> live_sources;
     std::list<ResidentRowEntry> lru_rows;
     std::list<ResidentRowEntry> detached_rows; // entries held by outstanding RowSlice leases across shutdown()
     std::unordered_map<RowKey, std::list<ResidentRowEntry>::iterator, RowKeyHash> row_index;
 
     LazyImageCacheStats stats{};
     LazyImageAllocFaultFn alloc_fault_fn;
+
+    // Must be called WITH mu held! Moves any zero-refcount node into `to_free` so memory frees outside mu.
+    void release_source_lease_locked(SourceRefLease& lease,
+                                     std::list<AccountedSource>& to_free) noexcept {
+        if (!lease.active) return;
+        auto node = lease.it;
+        lease.detach_locked();
+        if (active_source_leases > 0) --active_source_leases;
+        if (node->lease_count > 0) --node->lease_count;
+        if (node->lease_count == 0) {
+            stats.active_request_source_bytes -= node->size;
+            auto rit = requests.find(node->owner_req_id);
+            if (rit != requests.end()) {
+                rit->second->source_bytes -= node->size;
+            }
+            to_free.splice(to_free.end(), live_sources, node);
+        }
+    }
 
     void release_slice_lease(std::list<ResidentRowEntry>::iterator entry_it) noexcept {
         {
@@ -400,6 +474,22 @@ struct CacheCore {
         drain_cv.notify_all();
     }
 };
+
+inline void SourceRefLease::reset() noexcept {
+    if (!active) return;
+    auto c = core.lock();
+    if (!c) {
+        detach_locked();
+        return;
+    }
+    std::list<AccountedSource> to_free;
+    {
+        std::lock_guard<std::mutex> lk(c->mu);
+        c->release_source_lease_locked(*this, to_free);
+    }
+    to_free.clear();
+    c->drain_cv.notify_all();
+}
 
 // RAII lease owned by LazyImageRowSlice: pins the entry's resident bytes until the last consumer
 // drops its slice, even across release_consumed_before, RequestSession close, async threads, or shutdown().
@@ -525,20 +615,22 @@ public:
     uint64_t instance_id() const noexcept { return core_->instance_id; }
 
     bool configure(const LazyImageRowCacheConfig& cfg) {
-        shutdown();
-        std::lock_guard<std::mutex> lk(core_->mu);
+        std::unique_lock<std::mutex> lk(core_->mu);
+        shutdown_locked(lk);
         // Preserve detached resident bytes if any consumer still holds an outstanding RowSlice lease!
         const size_t detached_bytes = compute_detached_bytes_locked();
+        const size_t live_src_bytes = compute_live_source_bytes_locked();
         core_->stats = LazyImageCacheStats{};
         core_->stats.resident_row_bytes = detached_bytes;
         core_->stats.peak_resident_row_bytes = detached_bytes;
+        core_->stats.active_request_source_bytes = live_src_bytes;
+        core_->stats.peak_request_source_bytes = live_src_bytes;
         core_->conversations.clear();
         core_->requests.clear();
         core_->lru_rows.clear();
         core_->row_index.clear();
         core_->alloc_fault_fn = {};
         core_->next_req_id = 0;
-        ++core_->generation;
 
         core_->config = cfg;
         core_->config.max_identities_per_conversation = std::max<size_t>(1, core_->config.max_identities_per_conversation);
@@ -553,41 +645,14 @@ public:
         return core_->enabled;
     }
 
-    // Drains all active encodes and active RequestSessions, invalidates cache generation, and clears
-    // unleased resident rows. Any entry still held by an outstanding LazyImageRowSlice is detached
-    // (never freed prematurely and NEVER subtracted from resident_row_bytes until the consumer drops
-    // its slice!), preventing both use-after-free and deadlock when a consumer retains a slice across shutdown().
+    // Disables new ops first, permits active old-generation RequestSessions and in-flight encoders to
+    // close and drain cleanly until active_encodes == 0 && active_requests == 0, THEN advances
+    // generation_ and clears unleased resident rows. Any entry still held by an outstanding
+    // LazyImageRowSlice is detached (never freed prematurely and NEVER subtracted from
+    // resident_row_bytes until the consumer drops its slice!).
     void shutdown() noexcept {
-        {
-            std::lock_guard<std::mutex> lk(core_->mu);
-            core_->stop = true;
-            core_->enabled = false;
-            ++core_->generation;
-            core_->cancel_all.store(true, std::memory_order_release);
-        }
         std::unique_lock<std::mutex> lk(core_->mu);
-        core_->drain_cv.wait(lk, [&] {
-            return core_->active_encodes == 0 && core_->active_requests == 0;
-        });
-
-        core_->row_index.clear();
-        for (auto it = core_->lru_rows.begin(); it != core_->lru_rows.end(); ) {
-            auto next = std::next(it);
-            if (it->slice_leases > 0) {
-                it->detached = true;
-                // Noexcept splice moves the live node to detached_rows; its row_bytes stays accounted!
-                core_->detached_rows.splice(core_->detached_rows.end(), core_->lru_rows, it);
-            } else {
-                core_->stats.resident_row_bytes -= it->row_bytes;
-                core_->lru_rows.erase(it);
-            }
-            it = next;
-        }
-        core_->requests.clear();
-        core_->conversations.clear();
-        core_->stats.reserved_row_bytes = 0;
-        core_->stats.active_request_source_bytes = 0;
-        core_->stats.resident_row_bytes = compute_detached_bytes_locked();
+        shutdown_locked(lk);
     }
 
     bool enabled() const noexcept {
@@ -725,11 +790,15 @@ public:
 
         if (core_->alloc_fault_fn) core_->alloc_fault_fn("register_span_prealloc");
 
-        // Allocate immutable source buffer ONLY AFTER all cap & validity checks pass!
-        std::shared_ptr<const std::vector<uint8_t>> src_shared;
+        // Allocate deduplicated AccountedSource node ONLY AFTER all cap & validity checks pass!
+        std::list<lazy_image_detail::AccountedSource> pending_src;
         if (src_len > 0) {
             if (core_->alloc_fault_fn) core_->alloc_fault_fn("register_span_source_alloc");
-            src_shared = std::make_shared<std::vector<uint8_t>>(source_bytes.begin(), source_bytes.end());
+            pending_src.emplace_back();
+            pending_src.front().bytes.assign(source_bytes.begin(), source_bytes.end());
+            pending_src.front().size = src_len;
+            pending_src.front().owner_req_id = req.req_id;
+            pending_src.front().lease_count = 1;
         }
 
         // Pre-reserve vector capacity BEFORE mutating conversation identity table for strong exception safety.
@@ -756,24 +825,29 @@ public:
             conv.next_token_id += id.row_count;
         }
 
+        // Purely noexcept publication from here!
         lazy_image_detail::CacheCore::PromptSpan span{};
         span.identity = id;
         span.row_bytes = row_bytes;
         span.prompt_start = prompt_start;
         span.prompt_end = span_end;
         span.first_token_id = first_id;
-        span.source.bytes = std::move(src_shared);
-        span.source.size = src_len;
+        if (src_len > 0) {
+            auto src_it = pending_src.begin();
+            core_->live_sources.splice(core_->live_sources.end(), pending_src, src_it);
+            span.source_lease = lazy_image_detail::SourceRefLease(core_, src_it);
+            ++core_->active_source_leases;
+            req.source_bytes += src_len;
+            core_->stats.active_request_source_bytes += src_len;
+            core_->stats.peak_request_source_bytes =
+                std::max(core_->stats.peak_request_source_bytes, core_->stats.active_request_source_bytes);
+        }
 
         const size_t idx = req.spans.size();
         req.spans.push_back(std::move(span));
 
         if (reused) ++core_->stats.identity_reuses;
         else ++core_->stats.identities_registered;
-        req.source_bytes += src_len;
-        core_->stats.active_request_source_bytes += src_len;
-        core_->stats.peak_request_source_bytes =
-            std::max(core_->stats.peak_request_source_bytes, core_->stats.active_request_source_bytes);
 
         out.status = LazyImageStatus::Ok;
         out.span_index = idx;
@@ -784,56 +858,62 @@ public:
     }
 
     // Attaches (or replaces) request-local source bytes for a previously registered span.
-    // Checks foreign-session AND BOTH per-request & global caps (including replacement peak) BEFORE allocating!
+    // Checks foreign-session AND BOTH per-request & global physical caps (including live in-flight
+    // encoder SourceRefLeases and transient replacement peak) BEFORE allocating!
     LazyImageStatus attach_span_source(const RequestSession& session,
                                        size_t span_index,
                                        std::span<const uint8_t> source_bytes) {
         if (!session.valid()) return LazyImageStatus::RequestClosed;
         if (source_bytes.empty()) return LazyImageStatus::InvalidInput;
 
-        std::lock_guard<std::mutex> lk(core_->mu);
-        if (!owns_session_locked(session)) {
-            ++core_->stats.foreign_session_rejections;
-            return LazyImageStatus::ForeignSession;
-        }
-        if (!core_->enabled || core_->stop) return LazyImageStatus::Disabled;
-        auto req_it = core_->requests.find(session.request_id());
-        if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
-            return LazyImageStatus::RequestClosed;
-        }
-        auto& req = *req_it->second;
-        if (span_index >= req.spans.size()) return LazyImageStatus::InvalidInput;
+        std::list<lazy_image_detail::AccountedSource> to_free;
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            if (!owns_session_locked(session)) {
+                ++core_->stats.foreign_session_rejections;
+                return LazyImageStatus::ForeignSession;
+            }
+            if (!core_->enabled || core_->stop) return LazyImageStatus::Disabled;
+            auto req_it = core_->requests.find(session.request_id());
+            if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
+                return LazyImageStatus::RequestClosed;
+            }
+            auto& req = *req_it->second;
+            if (span_index >= req.spans.size()) return LazyImageStatus::InvalidInput;
 
-        const size_t old_sz = req.spans[span_index].source.size;
-        const size_t new_sz = source_bytes.size();
-        const size_t req_base = req.source_bytes - old_sz;
-        const size_t global_base = core_->stats.active_request_source_bytes - old_sz;
-        // Budget steady-state AND ensure transient peak during replacement stays bounded (old + new <= cap
-        // when replacing a live buffer, or if old_sz == 0 simply new_sz <= remaining).
-        if (new_sz > core_->config.max_request_source_bytes ||
-            new_sz > core_->config.max_request_source_bytes - req_base ||
-            new_sz > core_->effective_total_source_cap ||
-            new_sz > core_->effective_total_source_cap - global_base) {
-            ++core_->stats.source_budget_rejections;
-            return LazyImageStatus::SourceBudgetExceeded;
-        }
-        // Check transient replacement peak (if old_sz > 0 and we keep strong exception safety while allocating new).
-        if (old_sz > 0 &&
-            (new_sz > core_->config.max_request_source_bytes - req.source_bytes ||
-             new_sz > core_->effective_total_source_cap - core_->stats.active_request_source_bytes)) {
-            ++core_->stats.source_budget_rejections;
-            return LazyImageStatus::SourceBudgetExceeded;
-        }
+            // Physical bytes of any old buffer (and any in-flight encoder leases) coexist with new_sz
+            // during strong-exception-safe allocation (and remain charged after replacement if an
+            // in-flight encoder still holds a SourceRefLease on the old buffer!).
+            const size_t new_sz = source_bytes.size();
+            if (new_sz > core_->config.max_request_source_bytes ||
+                new_sz > core_->config.max_request_source_bytes - req.source_bytes ||
+                new_sz > core_->effective_total_source_cap ||
+                new_sz > core_->effective_total_source_cap - core_->stats.active_request_source_bytes) {
+                ++core_->stats.source_budget_rejections;
+                return LazyImageStatus::SourceBudgetExceeded;
+            }
 
-        if (core_->alloc_fault_fn) core_->alloc_fault_fn("attach_source_alloc");
-        auto new_shared = std::make_shared<std::vector<uint8_t>>(source_bytes.begin(), source_bytes.end());
-        const size_t transient_peak = core_->stats.active_request_source_bytes + new_sz;
-        core_->stats.peak_request_source_bytes = std::max(core_->stats.peak_request_source_bytes, transient_peak);
+            if (core_->alloc_fault_fn) core_->alloc_fault_fn("attach_source_alloc");
+            std::list<lazy_image_detail::AccountedSource> pending_src;
+            pending_src.emplace_back();
+            pending_src.front().bytes.assign(source_bytes.begin(), source_bytes.end());
+            pending_src.front().size = new_sz;
+            pending_src.front().owner_req_id = req.req_id;
+            pending_src.front().lease_count = 1;
 
-        req.spans[span_index].source.bytes = std::move(new_shared);
-        req.spans[span_index].source.size = new_sz;
-        req.source_bytes = req_base + new_sz;
-        core_->stats.active_request_source_bytes = global_base + new_sz;
+            // Purely noexcept swap from here: splice new node, charge peak, release old span lease.
+            auto new_it = pending_src.begin();
+            core_->live_sources.splice(core_->live_sources.end(), pending_src, new_it);
+            ++core_->active_source_leases;
+            req.source_bytes += new_sz;
+            core_->stats.active_request_source_bytes += new_sz;
+            core_->stats.peak_request_source_bytes =
+                std::max(core_->stats.peak_request_source_bytes, core_->stats.active_request_source_bytes);
+
+            core_->release_source_lease_locked(req.spans[span_index].source_lease, to_free);
+            req.spans[span_index].source_lease = lazy_image_detail::SourceRefLease(core_, new_it);
+        }
+        to_free.clear();
         return LazyImageStatus::Ok;
     }
 
@@ -908,6 +988,17 @@ public:
             return res;
         }
 
+        struct SessionSnapshot {
+            const LazyImageRowCache* cache = nullptr;
+            uint64_t instance_id = 0;
+            uint64_t generation = 0;
+            RequestId req_id = 0;
+            ConversationId conv_id = 0;
+        };
+        const SessionSnapshot snap{
+            session.cache_, session.instance_id_, session.generation_,
+            session.req_id_, session.conv_id_};
+
         struct NeedItem {
             size_t span_index = 0;
             LazyImageIdentity id{};
@@ -920,7 +1011,7 @@ public:
         ConversationId conv_id = 0;
         {
             std::lock_guard<std::mutex> lk(core_->mu);
-            if (!owns_session_locked(session)) {
+            if (!owns_snapshot_locked(snap.cache, snap.instance_id, snap.generation, snap.req_id)) {
                 ++core_->stats.foreign_session_rejections;
                 res.status = LazyImageStatus::ForeignSession;
                 return res;
@@ -938,8 +1029,8 @@ public:
                 res.status = LazyImageStatus::Cancelled;
                 return res;
             }
-            auto req_it = core_->requests.find(session.request_id());
-            if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
+            auto req_it = core_->requests.find(snap.req_id);
+            if (req_it == core_->requests.end() || req_it->second->conv_id != snap.conv_id) {
                 res.status = LazyImageStatus::RequestClosed;
                 return res;
             }
@@ -973,7 +1064,8 @@ public:
             std::shared_ptr<lazy_image_detail::RowLease> lease;
             bool encoded_now = false;
             const LazyImageStatus st = acquire_or_encode_one(
-                session, conv_id, item.span_index, item.id, item.row_bytes,
+                snap.cache, snap.instance_id, snap.generation, snap.req_id, conv_id,
+                item.span_index, item.id, item.row_bytes,
                 encoder_fn, lease, encoded_now);
             if (st != LazyImageStatus::Ok) {
                 res.slices.clear();
@@ -995,39 +1087,39 @@ public:
         return res;
     }
 
-    // Releases request-level pins (and optionally drops request-local source container references via
-    // noexcept shared_ptr::reset() — frees container memory, not cryptographic byte zeroization) for
-    // spans whose prompt_end <= consumed_pos. Outstanding LazyImageRowSlice leases STILL keep their
-    // backing resident rows pinned until the consumer drops the slice!
+    // Releases request-level pins (and optionally drops request-local span SourceRefLeases — frees
+    // container memory once lease_count hits 0; if an in-flight encoder still holds a lease on the same
+    // buffer, its physical bytes stay strictly accounted until the last encoder drops its lease!).
+    // Outstanding LazyImageRowSlice leases STILL keep their backing resident rows pinned until dropped.
     LazyImageStatus release_consumed_before(const RequestSession& session,
                                             size_t consumed_pos,
                                             bool drop_sources = false) noexcept {
         if (!session.valid()) return LazyImageStatus::RequestClosed;
-        std::lock_guard<std::mutex> lk(core_->mu);
-        if (!owns_session_locked(session)) {
-            ++core_->stats.foreign_session_rejections;
-            return LazyImageStatus::ForeignSession;
-        }
-        auto req_it = core_->requests.find(session.request_id());
-        if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
-            return LazyImageStatus::RequestClosed;
-        }
-        auto& req = *req_it->second;
+        std::list<lazy_image_detail::AccountedSource> to_free;
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            if (!owns_session_locked(session)) {
+                ++core_->stats.foreign_session_rejections;
+                return LazyImageStatus::ForeignSession;
+            }
+            auto req_it = core_->requests.find(session.request_id());
+            if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
+                return LazyImageStatus::RequestClosed;
+            }
+            auto& req = *req_it->second;
 
-        for (auto& sp : req.spans) {
-            if (sp.prompt_end > consumed_pos) continue;
-            if (sp.pinned) {
-                unpin_row_locked(lazy_image_detail::RowKey{req.conv_id, sp.identity});
-                sp.pinned = false;
-            }
-            if (drop_sources && sp.source.size > 0) {
-                const size_t freed = sp.source.size;
-                sp.source.bytes.reset(); // noexcept: releases container reference without shrink_to_fit()
-                sp.source.size = 0;
-                req.source_bytes -= freed;
-                core_->stats.active_request_source_bytes -= freed;
+            for (auto& sp : req.spans) {
+                if (sp.prompt_end > consumed_pos) continue;
+                if (sp.pinned) {
+                    unpin_row_locked(lazy_image_detail::RowKey{req.conv_id, sp.identity});
+                    sp.pinned = false;
+                }
+                if (drop_sources && sp.source_lease) {
+                    core_->release_source_lease_locked(sp.source_lease, to_free);
+                }
             }
         }
+        to_free.clear();
         return LazyImageStatus::Ok;
     }
 
@@ -1061,21 +1153,67 @@ public:
         s.active_slice_leases = core_->active_slice_leases;
         s.active_requests = core_->active_requests;
         s.active_encodes = core_->active_encodes;
+        s.active_source_leases = core_->active_source_leases;
         return s;
     }
 
 private:
+    void shutdown_locked(std::unique_lock<std::mutex>& lk) noexcept {
+        core_->stop = true;
+        core_->enabled = false;
+        core_->cancel_all.store(true, std::memory_order_release);
+        // Drain active encodes & active old-generation RequestSessions BEFORE advancing generation_,
+        // so RequestSession::end_request() matches generation_ and decrements/notifies cleanly!
+        core_->drain_cv.wait(lk, [&] {
+            return core_->active_encodes == 0 && core_->active_requests == 0;
+        });
+        ++core_->generation;
+
+        core_->row_index.clear();
+        for (auto it = core_->lru_rows.begin(); it != core_->lru_rows.end(); ) {
+            auto next = std::next(it);
+            if (it->slice_leases > 0) {
+                it->detached = true;
+                // Noexcept splice moves the live node to detached_rows; its row_bytes stays accounted!
+                core_->detached_rows.splice(core_->detached_rows.end(), core_->lru_rows, it);
+            } else {
+                core_->stats.resident_row_bytes -= it->row_bytes;
+                core_->lru_rows.erase(it);
+            }
+            it = next;
+        }
+        core_->requests.clear();
+        core_->conversations.clear();
+        core_->stats.reserved_row_bytes = 0;
+        core_->stats.resident_row_bytes = compute_detached_bytes_locked();
+        core_->stats.active_request_source_bytes = compute_live_source_bytes_locked();
+    }
+
+    bool owns_snapshot_locked(const LazyImageRowCache* cache,
+                              uint64_t inst_id,
+                              uint64_t gen,
+                              RequestId req_id) const noexcept {
+        return cache == this &&
+               inst_id != 0 &&
+               inst_id == core_->instance_id &&
+               gen == core_->generation &&
+               req_id != 0;
+    }
+
     bool owns_session_locked(const RequestSession& s) const noexcept {
         return s.valid() &&
-               s.cache_ == this &&
-               s.instance_id_ == core_->instance_id &&
-               s.generation_ == core_->generation &&
-               s.req_id_ != 0;
+               owns_snapshot_locked(s.cache_, s.instance_id_, s.generation_, s.req_id_);
     }
 
     size_t compute_detached_bytes_locked() const noexcept {
         size_t bytes = 0;
         for (const auto& e : core_->detached_rows) bytes += e.row_bytes;
+        return bytes;
+    }
+
+    size_t compute_live_source_bytes_locked() const noexcept {
+        size_t bytes = 0;
+        for (const auto& s : core_->live_sources) bytes += s.size;
         return bytes;
     }
 
@@ -1087,6 +1225,7 @@ private:
     }
 
     void end_request(uint64_t inst_id, uint64_t gen, RequestId req_id) noexcept {
+        std::list<lazy_image_detail::AccountedSource> to_free;
         {
             std::lock_guard<std::mutex> lk(core_->mu);
             if (inst_id != core_->instance_id || gen != core_->generation) return;
@@ -1098,16 +1237,16 @@ private:
                     unpin_row_locked(lazy_image_detail::RowKey{req.conv_id, sp.identity});
                     sp.pinned = false;
                 }
-                // Release request-local container memory (not cryptographic zeroization).
-                sp.source.bytes.reset();
-                sp.source.size = 0;
+                // Release span's SourceRefLease; if any in-flight encoder still holds a lease on the
+                // same AccountedSource, its bytes stay accounted in active_request_source_bytes until
+                // the last encoder finishes!
+                core_->release_source_lease_locked(sp.source_lease, to_free);
             }
-            core_->stats.active_request_source_bytes -= req.source_bytes;
-            req.source_bytes = 0;
             core_->requests.erase(it);
             if (core_->active_requests > 0) --core_->active_requests;
             core_->stats.active_requests = core_->active_requests;
         }
+        to_free.clear();
         core_->drain_cv.notify_all();
     }
 
@@ -1149,7 +1288,10 @@ private:
         return true;
     }
 
-    LazyImageStatus acquire_or_encode_one(const RequestSession& session,
+    LazyImageStatus acquire_or_encode_one(const LazyImageRowCache* snap_cache,
+                                          uint64_t snap_inst,
+                                          uint64_t snap_gen,
+                                          RequestId snap_req_id,
                                           ConversationId conv_id,
                                           size_t span_index,
                                           const LazyImageIdentity& id,
@@ -1158,7 +1300,6 @@ private:
                                           std::shared_ptr<lazy_image_detail::RowLease>& out_lease,
                                           bool& encoded_now) {
         const lazy_image_detail::RowKey rk{conv_id, id};
-        std::shared_ptr<const std::vector<uint8_t>> source_ref; // ZERO-COPY immutable reference!
         LazyImageAllocFaultFn alloc_fn;
 
         std::list<lazy_image_detail::ResidentRowEntry> pending_node;
@@ -1195,10 +1336,14 @@ private:
             }
         } guard{core_.get(), 0, &committed_reservation, &threw_exc, false};
 
+        // Declared AFTER `guard` so `~SourceRefLease()` ALWAYS releases accounted source bytes
+        // BEFORE `guard` decrements `active_encodes` and wakes `shutdown()` / `configure()`!
+        lazy_image_detail::SourceRefLease source_lease;
+
         // ---- Phase 1: Check resident cache hit; on miss, preconstruct & reserve budget ----
         {
             std::lock_guard<std::mutex> lk(core_->mu);
-            if (!owns_session_locked(session)) {
+            if (!owns_snapshot_locked(snap_cache, snap_inst, snap_gen, snap_req_id)) {
                 ++core_->stats.foreign_session_rejections;
                 return LazyImageStatus::ForeignSession;
             }
@@ -1207,8 +1352,8 @@ private:
                 ++core_->stats.lazy_encodes_cancelled;
                 return LazyImageStatus::Cancelled;
             }
-            auto req_it = core_->requests.find(session.request_id());
-            if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
+            auto req_it = core_->requests.find(snap_req_id);
+            if (req_it == core_->requests.end() || req_it->second->conv_id != conv_id) {
                 return LazyImageStatus::RequestClosed;
             }
             auto& req = *req_it->second;
@@ -1243,7 +1388,7 @@ private:
                 ++core_->stats.lazy_encodes_failed;
                 return LazyImageStatus::EncodeFailed;
             }
-            if (!req.spans[span_index].source.bytes || req.spans[span_index].source.size == 0) {
+            if (!req.spans[span_index].source_lease || req.spans[span_index].source_lease.size() == 0) {
                 ++core_->stats.missing_source_rejections;
                 return LazyImageStatus::MissingSource;
             }
@@ -1251,7 +1396,6 @@ private:
             // Preconstruct ALL potentially allocating objects BEFORE mutating counters or evicting!
             alloc_fn = core_->alloc_fault_fn;
             if (alloc_fn) alloc_fn("encode_prealloc");
-            source_ref = req.spans[span_index].source.bytes; // ZERO-COPY reference!
             pending_node.emplace_back();
             pending_node.front().key = rk;
             pending_node.front().row_bytes = row_bytes;
@@ -1261,6 +1405,12 @@ private:
                 ++core_->stats.row_budget_rejections;
                 return LazyImageStatus::RowBudgetExceeded;
             }
+
+            // Purely noexcept deduplicated SourceRefLease acquisition (0 extra copies, 0 double-counting).
+            auto src_it = req.spans[span_index].source_lease.it;
+            ++src_it->lease_count;
+            ++core_->active_source_leases;
+            source_lease = lazy_image_detail::SourceRefLease(core_, src_it);
 
             ++core_->active_encodes;
             core_->stats.active_encodes = core_->active_encodes;
@@ -1279,13 +1429,12 @@ private:
                 ++core_->stats.lazy_encodes_cancelled;
                 return LazyImageStatus::Cancelled;
             }
-            enc_ok = encoder_fn(
-                id, std::span<const uint8_t>(source_ref->data(), source_ref->size()), *encoded_vec);
+            enc_ok = encoder_fn(id, source_lease.span(), *encoded_vec);
         } catch (...) {
             threw_exc = true;
             throw;
         }
-        source_ref.reset();
+        source_lease.reset();
 
         if (core_->cancel_all.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(core_->mu);
@@ -1309,14 +1458,14 @@ private:
         // ---- Phase 3: Atomic publication + RowLease binding ----
         {
             std::lock_guard<std::mutex> lk(core_->mu);
-            if (!owns_session_locked(session)) return LazyImageStatus::ForeignSession;
+            if (!owns_snapshot_locked(snap_cache, snap_inst, snap_gen, snap_req_id)) return LazyImageStatus::ForeignSession;
             if (!core_->enabled || core_->stop) return LazyImageStatus::Disabled;
             if (core_->cancel_all.load(std::memory_order_acquire)) {
                 ++core_->stats.lazy_encodes_cancelled;
                 return LazyImageStatus::Cancelled;
             }
-            auto req_it = core_->requests.find(session.request_id());
-            if (req_it == core_->requests.end() || req_it->second->conv_id != session.conversation_id()) {
+            auto req_it = core_->requests.find(snap_req_id);
+            if (req_it == core_->requests.end() || req_it->second->conv_id != conv_id) {
                 return LazyImageStatus::RequestClosed;
             }
             auto& req = *req_it->second;
