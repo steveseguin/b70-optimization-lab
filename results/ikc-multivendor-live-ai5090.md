@@ -1,8 +1,8 @@
-# Live Multi-Vendor IKC Qualification on AI-5090 (Post-#775)
+# Live Multi-Vendor IKC Qualification on AI-5090 (Post-#775 / Post-#789)
 
-- **Date (UTC):** `2026-12-30T10:11:53Z` – `2026-12-30T10:11:59Z`
+- **Date (UTC):** `2026-12-30T11:06:48Z` – `2026-12-30T11:06:55Z`
 - **Machine-readable receipt:** [ikc-multivendor-live-ai5090.json](ikc-multivendor-live-ai5090.json)
-- **Standalone scanner tested:** `ikc/ikc.pyz` (`110,481` bytes, SHA-256 `8042b705556f1807bfe83daf322894b6ba29c7a6619caa1d152251136d154612`, post-`#775` commit `1a67f2b49d`)
+- **Standalone scanner tested:** `ikc/ikc.pyz` (`110,875` bytes, SHA-256 `c6de5ebbd1032bc2555ecd86b685c8112e3bc8acadba94e90fed48a1eb9419e3`, post-`#775` / post-`#789`)
 - **Profiles covered:** [nvidia-cuda](../tools/ikc/profiles/nvidia-cuda/__init__.py) · [amd-rocm](../tools/ikc/profiles/amd-rocm/__init__.py) · [vulkan](../tools/ikc/profiles/vulkan/__init__.py) · [intel-xe](../tools/ikc/profiles/intel-xe/__init__.py)
 - **Verdict:** **PASS** (`passed: true` across all 4 IKC profiles on real compiled kernels from 3 GPU vendors in one Windows 11 host)
 
@@ -45,15 +45,17 @@ Fresh `.cubin` images were compiled with `nvcc -arch=sm_75 -O3 --ptxas-options=-
 | `nv_clean.ptxas` (`0`) vs `nv_spill.ptxas` (`2,088`) | **`1`** | **`fail`** | Real spill regression caught (`0` → `2,088` bytes) |
 | `nv_clean.ptxas` (`0`) vs `nv_clean.ptxas` (`0`) | **`0`** | **`pass`** | Known-zero vs known-zero passes |
 
-## 3. AMD RDNA 4 (`--profile amd-rocm`, `gfx1200`, Live OpenCL → HSACO ELF64)
+## 3. AMD RDNA 4 (`--profile amd-rocm`, `gfx1200`, Live OpenCL → HSACO ELF64, Post-#789)
 
-Real `CL_PROGRAM_BINARIES` ELF64 AMDGPU code objects compiled live on RX 9060 XT (`gfx1200`, `OpenCL 2.0 AMD-APP 3661.0 (PAL,LC)` / `amd_comgr_3.dll`; standalone `hipcc`/`amdclang++` absent on host):
+Real `CL_PROGRAM_BINARIES` ELF64 AMDGPU code objects compiled live on RX 9060 XT (`gfx1200`, `OpenCL 2.0 AMD-APP 3661.0 (PAL,LC)` / `amd_comgr_3.dll`; standalone `hipcc`/`amdclang++` absent on host). Raw ELF `.note` (`AMDGPU`, type `32`, MessagePack) inspection confirms that live `amd_comgr_3.dll` explicitly emits **both** `.sgpr_spill_count` and `.vgpr_spill_count` (plus `.private_segment_fixed_size`; no explicit `.spill_bytes` key), satisfying the `#789` complete-coverage requirement for certifying `spill_bytes=0 / pass`:
 
-| Artifact (HSACO ELF64 SHA-256) | Size | Exit | Status | `spill_bytes` | `spill_registers` | `scratch_bytes` |
-|---|---:|---:|---|---|---:|---:|
-| `amd_clean.hsaco` (`2187aec0b6f3…`) | `4,928` B | `0` | **PASS** | `0` (`pass`) | `0` | `0` |
-| `amd_spill.hsaco` (`005ac7bc3500…`) | `60,864` B | `1` | **FAIL** | **`null` (`fail`)** | **`133`** | `316` |
-| `amd_scratch.hsaco` (`a0f3d068712c…`) | `15,568` B | `0` | **WARN** | `0` (`pass`) | `0` | `260` |
+| Artifact (HSACO ELF64 SHA-256) | Size | Raw `.note` Metadata Fields Present (`.sgpr` / `.vgpr` / `.private`) | Exit | Status | `spill_bytes` | `spill_registers` (`sgpr` / `vgpr`) | `scratch_bytes` |
+|---|---:|---|---:|---|---|---:|---:|
+| `amd_clean.hsaco` (`2187aec0b6f3…`) | `4,928` B | `.sgpr_spill_count=0`, `.vgpr_spill_count=0`, `.private_segment_fixed_size=0` | `0` | **PASS** | `0` (`pass`) | `0` (`0` / `0`) | `0` |
+| `amd_spill.hsaco` (`005ac7bc3500…`) | `60,864` B | `.sgpr_spill_count=0`, `.vgpr_spill_count=133`, `.private_segment_fixed_size=316` | `1` | **FAIL** | **`null` (`fail`)** | **`133`** (`0` / `133`) | `316` |
+| `amd_scratch.hsaco` (`a0f3d068712c…`) | `15,568` B | `.sgpr_spill_count=0`, `.vgpr_spill_count=0`, `.private_segment_fixed_size=260` | `0` | **WARN** | `0` (`pass`) | `0` (`0` / `0`) | `260` |
+
+Live `ikc.pyz compare` across the RX 9060 XT artifacts: `clean vs clean → rc=0 (pass)`, `clean vs spill → rc=1 (fail)`, `clean vs scratch → rc=0 (warn)`. Synthetic partial-coverage cases (single-counter zero, scratch-only, mixed complete+partial) are regression-gated to `spill_bytes=null/unsupported` and `ikc compare → rc=5` in [test_ikc_offline_profiles.py](../arcane/tests/test_ikc_offline_profiles.py).
 
 ## 4. Live 3-Vendor Windows Vulkan (`--profile vulkan`, `VK_KHR_pipeline_executable_properties`)
 

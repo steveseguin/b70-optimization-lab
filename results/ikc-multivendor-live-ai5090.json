@@ -1,8 +1,8 @@
 {
-  "wave": "AQ",
-  "track": "live-multivendor-ikc-ai5090",
-  "start_utc": "2026-12-30T10:11:53.150379+00:00",
-  "end_utc": "2026-12-30T10:11:59.864950+00:00",
+  "wave": "AY",
+  "track": "live-multivendor-ikc-ai5090-post-789",
+  "start_utc": "2026-12-30T11:06:48.321866+00:00",
+  "end_utc": "2026-12-30T11:06:55.520169+00:00",
   "environment": {
     "tools": {
       "nvcc": {
@@ -100,8 +100,8 @@
     },
     "ikc_pyz": {
       "path": "ikc/ikc.pyz",
-      "bytes": 110481,
-      "sha256": "8042b705556f1807bfe83daf322894b6ba29c7a6619caa1d152251136d154612"
+      "bytes": 110875,
+      "sha256": "c6de5ebbd1032bc2555ecd86b685c8112e3bc8acadba94e90fed48a1eb9419e3"
     }
   },
   "profiles": {
@@ -480,6 +480,24 @@
           "hsaco_bytes": 4928,
           "hsaco_sha256": "2187aec0b6f32cf2f552c42ec2a1b140d5e52f5f0d30058d7db06e77352351ee",
           "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_clean",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 0,
+                ".private_segment_fixed_size": 0
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
           "scan": {
             "command": "python -I -S ikc/ikc.pyz scan amd_clean.hsaco --profile amd-rocm --json",
             "exit_code": 0,
@@ -490,6 +508,8 @@
                 "status": "pass"
               },
               "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
               "scratch_bytes": 0,
               "spills": 0,
               "scratch_warnings": 0,
@@ -499,7 +519,9 @@
                 {
                   "name": "amd_q8p_clean",
                   "spill_bytes": 0,
+                  "spill_status": "pass",
                   "scratch_bytes": 0,
+                  "scratch_reported": true,
                   "spill_registers": 0,
                   "sgpr_spill_count": 0,
                   "vgpr_spill_count": 0,
@@ -518,6 +540,24 @@
           "hsaco_bytes": 60864,
           "hsaco_sha256": "005ac7bc3500b6dfa376e5a437292fffb06c6dd20c457a4a43afdd44fa63f672",
           "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_spill",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 133,
+                ".private_segment_fixed_size": 316
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
           "scan": {
             "command": "python -I -S ikc/ikc.pyz scan amd_spill.hsaco --profile amd-rocm --json",
             "exit_code": 1,
@@ -528,6 +568,8 @@
                 "status": "fail"
               },
               "spill_registers": 133,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 133,
               "scratch_bytes": 316,
               "spills": 1,
               "scratch_warnings": 0,
@@ -535,7 +577,9 @@
                 {
                   "name": "amd_q8p_spill",
                   "spill_bytes": null,
+                  "spill_status": "fail",
                   "scratch_bytes": 316,
+                  "scratch_reported": true,
                   "spill_registers": 133,
                   "sgpr_spill_count": 0,
                   "vgpr_spill_count": 133,
@@ -547,7 +591,9 @@
                 {
                   "name": "amd_q8p_spill",
                   "spill_bytes": null,
+                  "spill_status": "fail",
                   "scratch_bytes": 316,
+                  "scratch_reported": true,
                   "spill_registers": 133,
                   "sgpr_spill_count": 0,
                   "vgpr_spill_count": 133,
@@ -567,6 +613,24 @@
           "hsaco_bytes": 15568,
           "hsaco_sha256": "a0f3d068712c0348ed2ebe588eecba1e42353a09803db70ccd8d56bcc422fa9f",
           "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_scratch",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 0,
+                ".private_segment_fixed_size": 260
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
           "scan": {
             "command": "python -I -S ikc/ikc.pyz scan amd_scratch.hsaco --profile amd-rocm --json",
             "exit_code": 0,
@@ -577,6 +641,8 @@
                 "status": "pass"
               },
               "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
               "scratch_bytes": 260,
               "spills": 0,
               "scratch_warnings": 1,
@@ -585,7 +651,9 @@
                 {
                   "name": "amd_q8p_scratch",
                   "spill_bytes": 0,
+                  "spill_status": "pass",
                   "scratch_bytes": 260,
+                  "scratch_reported": true,
                   "spill_registers": 0,
                   "sgpr_spill_count": 0,
                   "vgpr_spill_count": 0,
@@ -596,7 +664,9 @@
                 {
                   "name": "amd_q8p_scratch",
                   "spill_bytes": 0,
+                  "spill_status": "pass",
                   "scratch_bytes": 260,
+                  "scratch_reported": true,
                   "spill_registers": 0,
                   "sgpr_spill_count": 0,
                   "vgpr_spill_count": 0,
@@ -608,6 +678,77 @@
               "profile_id": "amd-rocm",
               "sha256": "a0f3d068712c0348ed2ebe588eecba1e42353a09803db70ccd8d56bcc422fa9f"
             }
+          }
+        }
+      },
+      "compares": {
+        "amd_clean_vs_amd_clean": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_clean.scan.json --json",
+          "exit_code": 0,
+          "report": {
+            "kind": "scan",
+            "ok": true,
+            "status": "pass",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "pass",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": []
+          }
+        },
+        "amd_clean_vs_amd_spill": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_spill.scan.json --json",
+          "exit_code": 1,
+          "report": {
+            "kind": "scan",
+            "ok": false,
+            "status": "fail",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "fail",
+            "baseline_spills": 0,
+            "candidate_spills": 1,
+            "new_spills": [
+              {
+                "kernel": "amd_q8p_spill",
+                "changes": {
+                  "spill_registers": {
+                    "baseline": 0,
+                    "candidate": 133
+                  },
+                  "vgpr_spill_count": {
+                    "baseline": 0,
+                    "candidate": 133
+                  }
+                }
+              }
+            ],
+            "new_scratch_warnings": []
+          }
+        },
+        "amd_clean_vs_amd_scratch": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_scratch.scan.json --json",
+          "exit_code": 0,
+          "report": {
+            "kind": "scan",
+            "ok": true,
+            "status": "warn",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "warn",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": [
+              {
+                "kernel": "amd_q8p_scratch",
+                "metrics": {
+                  "scratch_bytes": 260
+                }
+              }
+            ]
           }
         }
       }
