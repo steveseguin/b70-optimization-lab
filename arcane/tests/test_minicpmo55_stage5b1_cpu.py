@@ -21,9 +21,11 @@ Run non-static tests only (while Track A edits are still landing):
       Stage5B1CPUTests.test_oracle_vocoder_fixture_byte_sizes \
       Stage5B1CPUTests.test_repo_cleanliness_no_leftover_artifacts
 """
+import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 import unittest
@@ -406,6 +408,39 @@ class Stage5B1CPUTests(unittest.TestCase):
             p for p in proc.stdout.splitlines() if "stage5b1" in Path(p).name and p not in allowed
         )
         self.assertEqual(stage5b1_extra, [], f"unexpected stage5b1 untracked files: {stage5b1_extra}")
+
+
+    # ---- 4. Receipt arithmetic & scope distinction check (#790) ---------------
+    def test_stage5b1_receipt_arithmetic_and_distinctions(self):
+        receipt_path = REPO / "results/minicpmo55-stage5b1-vocoder.json"
+        self.assertTrue(receipt_path.is_file(), f"missing receipt: {receipt_path}")
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        # Compute arm-pair median averages directly from retained ABBA arm observations.
+        abba = doc["standalone_card4_abba"]
+        arms = abba["arms"]
+        arm_med_means = abba["arm_pair_median_means"]
+        base_arm_vals = [arms["base1"]["median_turn_ms"], arms["base2"]["median_turn_ms"]]
+        opt_arm_vals = [arms["opt1"]["median_turn_ms"], arms["opt2"]["median_turn_ms"]]
+        self.assertAlmostEqual(arm_med_means["base_turn_ms"], statistics.median(base_arm_vals), places=6)
+        self.assertAlmostEqual(arm_med_means["opt_turn_ms"], statistics.median(opt_arm_vals), places=6)
+
+        # Window sums match pooled turn_ms within rounding tolerance.
+        bm = abba["base_mean"]
+        om = abba["opt_mean"]
+        self.assertAlmostEqual(bm["win0_ms"] + bm["win1_ms"] + bm["win2_ms"], bm["turn_ms"], delta=0.001)
+        self.assertAlmostEqual(om["win0_ms"] + om["win1_ms"] + om["win2_ms"], om["turn_ms"], delta=0.001)
+
+        # Verify explicit non-bit-exact parity, resource, and latency scope distinctions.
+        parity = doc["parity_card4"]
+        self.assertEqual(parity["parity_scope"], "close_fp32_numerical_agreement_not_bit_exact")
+        self.assertGreater(parity["full_75840_rmse"], 0.0)
+        self.assertGreater(parity["full_75840_max_abs"], 0.0)
+        self.assertEqual(doc["zeinfo_standalone"]["spills"], 0)
+        self.assertEqual(doc["zeinfo_full_binary"]["spills"], 6)
+        self.assertIn("scope_distinctions", doc)
+        for key in ("parity", "resources", "latency"):
+            self.assertTrue(doc["scope_distinctions"].get(key))
 
 
 if __name__ == "__main__":

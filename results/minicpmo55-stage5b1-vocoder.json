@@ -73,6 +73,11 @@
       "win2": 1.498
     },
     "vram_delta_mib": -12.788,
+    "estimator_notes": "base_mean and opt_mean report pooled iteration means across ABBA runs (122.1108 ms / 66.7603 ms); arm_pair_median_means reports the equal-weight average of per-arm median_turn_ms values (base1/base2 = 122.09445 ms, opt1/opt2 = 66.75945 ms).",
+    "arm_pair_median_means": {
+      "base_turn_ms": 122.09445,
+      "opt_turn_ms": 66.75945
+    },
     "arms": {
       "base1": {"median_turn_ms": 122.0697, "win0_mean_ms": 33.6104, "win1_mean_ms": 40.5942, "win2_mean_ms": 47.8813},
       "opt1": {"median_turn_ms": 66.7660, "win0_mean_ms": 15.5169, "win1_mean_ms": 19.2713, "win2_mean_ms": 31.9739},
@@ -81,6 +86,7 @@
     }
   },
   "parity_card4": {
+    "parity_scope": "close_fp32_numerical_agreement_not_bit_exact",
     "full_75840_cos": 0.999999999,
     "full_75840_rmse": 3.236862e-6,
     "full_75840_max_abs": 4.430860e-5,
@@ -100,12 +106,17 @@
     "samples": 75840,
     "total_new_gpu_faults": 0
   },
+  "scope_distinctions": {
+    "parity": "75,840-sample Vocoder PCM achieves close FP32 numerical agreement (cos=0.999999999, rmse=3.236862e-6, max_abs=4.43086e-5), NOT bit-exact; only begin_turn(42) reset repeatability is bit-exact (0.0).",
+    "resources": "Standalone CausalVocoder .ze_info is 17 kernels with 0/0/0 spills/private/thread_buffer; combined full binary remains unchanged at 73 images / 6,500 kernels / 6/19/31 (+0/+0/+0) with mco_resource_kernels=[].",
+    "latency": "Standalone Vocoder 3.16 s turn latency (66.76 ms pooled, 1.83x vs 122.11 ms baseline) is distinct from integrated live unit latency and full end-to-end omni request latency. Do not multiply standalone component speedups (Talker 12.88x * Vocoder 1.83x is NOT an end-to-end speedup)."
+  },
   "audits": {
     "carbon_pro": "PASS (0 P0 / 0 P1 / 4 P2; 2 clean P2s fixed: staging_busy_=false inside try + alias case 1 to launch_conv<false,0>)",
     "codex_astra_6_3": "0 P0 / 2 P1 / 1 P2 (phase cadence matched HEAD across 24,400 cases; P2 harness final-only T*kHop fixed; PCM oracle cos=0.999999999)"
   },
   "cpu_tests": {
-    "test_minicpmo55_stage5b1_cpu": "5/5 OK",
+    "test_minicpmo55_stage5b1_cpu": "6/6 OK (5/5 offline + 1 fixture-gated; includes #790 receipt arithmetic check)",
     "test_minicpmo55_stage4b_cpu": "13/13 OK"
   }
 }

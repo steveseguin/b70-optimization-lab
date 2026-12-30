@@ -73,6 +73,13 @@
       "eff_gbps_gain": 12.941
     },
     "vram_delta_mib": -3.28,
+    "estimator_notes": "base_mean and opt_mean report pooled means across all ABBA iterations; arm_pair_means reports the equal-weight mean of the two per-arm summaries (base1/base2 and opt1/opt2).",
+    "arm_pair_means": {
+      "base_ms_per_unit": 534.31045,
+      "opt_ms_per_unit": 41.47305,
+      "base_step_code_ms": 19.81525,
+      "opt_step_code_ms": 1.53025
+    },
     "arms": {
       "base1": {"prefill_ms": 38.9273, "step_code_ms": 19.8059, "ms_per_unit": 534.0745, "eff_gbps": 19.575},
       "opt1": {"prefill_ms": 3.2168, "step_code_ms": 1.5331, "ms_per_unit": 41.5445, "eff_gbps": 252.881},
@@ -97,18 +104,26 @@
     "tts_vram_mib": 987,
     "total_vram_gib": 23.84,
     "tts_unit_live_matched_codes": "24/25",
-    "tts_unit_live_ms_median": 98.93,
+    "tts_unit_live_parity_scope": "scoped_pass_not_exact_full_path_match",
+    "tts_unit_live_ms_median": 109.59,
+    "tts_unit_live_ms_lower_middle_prior": 98.93,
+    "tts_unit_live_ms_median_note": "Conventional even-N median (98.93 + 120.25) / 2 = 109.59 ms computed from tts_unit_live_ms_runs; prior receipt reported lower-middle order statistic 98.93 ms (corrected in #790).",
     "tts_unit_live_ms_runs": [138.34, 93.86, 98.93, 120.25],
     "token2wav_ref_wav_cos": 0.9999999004525493,
     "snap_rewind_top1_match": true,
     "total_new_gpu_faults": 0
+  },
+  "scope_distinctions": {
+    "parity": "Standalone Talker matches 25/25 reference codes; integrated live full-omni E2E matches 24/25 live codes (scoped pass, not exact full-path match).",
+    "resources": "Standalone Talker .ze_info is 16 kernels with 0/0/0 spills/private/thread_buffer; combined full binary remains unchanged at 73 images / 6,500 kernels / 6/19/31 (+0/+0/+0) with mco_resource_kernels=[].",
+    "latency": "Standalone Talker unit latency (41.47 ms/unit pooled, 12.88x vs 534.03 ms baseline) is distinct from integrated live TTS_UNIT latency (109.59 ms conventional median across 4 runs including Thinker condition build) and from full end-to-end omni request latency. Do not multiply standalone component speedups."
   },
   "audits": {
     "carbon_pro": "PASS (0 P0 / 0 P1 / 2 P2; both P2s fixed: address_space_cast vec load/store + neg_inf softmax guards)",
     "codex_astra_6_3": "0 P0 / 2 P1 / 1 P2 (expected FP32 reduction reassociation vs HEAD scalar loop; P2 leading-NaN score==neg_inf guard applied; live oracle 25/25 exact)"
   },
   "cpu_tests": {
-    "test_minicpmo55_stage5a_cpu": "5/5 OK",
+    "test_minicpmo55_stage5a_cpu": "6/6 OK (5/5 offline + 1 fixture-gated; includes #790 receipt arithmetic check)",
     "test_minicpmo55_stage4b_cpu": "13/13 OK"
   }
 }

@@ -15,9 +15,11 @@ Does not depend on /tmp/test_w75m5a_tts_gpu.cpp and never touches GPUs or writes
 Run:
   python3 -B arcane/tests/test_minicpmo55_stage5a_cpu.py
 """
+import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 import unittest
@@ -655,6 +657,45 @@ class Stage5ACPUTests(unittest.TestCase):
             p for p in proc.stdout.splitlines() if "stage5a" in Path(p).name and p not in allowed
         )
         self.assertEqual(stage5a_extra, [], f"unexpected stage5a untracked files: {stage5a_extra}")
+
+
+    # ---- 4. Receipt arithmetic & scope distinction check (#790) ---------------
+    def test_stage5a_receipt_arithmetic_and_distinctions(self):
+        receipt_path = REPO / "results/minicpmo55-stage5a-tts-talker.json"
+        self.assertTrue(receipt_path.is_file(), f"missing receipt: {receipt_path}")
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+        # Compute conventional statistics.median directly from retained runs (never a hardcoded constant).
+        live = doc["live_card4_full_omni_e2e"]
+        runs = live["tts_unit_live_ms_runs"]
+        self.assertGreaterEqual(len(runs), 2)
+        expected_median = statistics.median(runs)
+        self.assertAlmostEqual(live["tts_unit_live_ms_median"], expected_median, places=6)
+
+        # Verify equal-arm means computed directly from retained ABBA arm summaries.
+        abba = doc["standalone_card4_abba"]
+        arms = abba["arms"]
+        arm_means = abba["arm_pair_means"]
+        self.assertAlmostEqual(
+            arm_means["base_ms_per_unit"],
+            statistics.fmean([arms["base1"]["ms_per_unit"], arms["base2"]["ms_per_unit"]]),
+            places=6,
+        )
+        self.assertAlmostEqual(
+            arm_means["opt_ms_per_unit"],
+            statistics.fmean([arms["opt1"]["ms_per_unit"], arms["opt2"]["ms_per_unit"]]),
+            places=6,
+        )
+
+        # Verify explicit parity, resource, and latency scope distinctions exist.
+        self.assertEqual(doc["parity_card4"]["unit0_exact_codes"], "25/25")
+        self.assertEqual(live["tts_unit_live_matched_codes"], "24/25")
+        self.assertEqual(live["tts_unit_live_parity_scope"], "scoped_pass_not_exact_full_path_match")
+        self.assertEqual(doc["zeinfo_standalone"]["spills"], 0)
+        self.assertEqual(doc["zeinfo_full_binary"]["spills"], 6)
+        self.assertIn("scope_distinctions", doc)
+        for key in ("parity", "resources", "latency"):
+            self.assertTrue(doc["scope_distinctions"].get(key))
 
 
 if __name__ == "__main__":
