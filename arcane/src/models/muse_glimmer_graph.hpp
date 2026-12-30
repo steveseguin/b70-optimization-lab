@@ -3055,7 +3055,8 @@ public:
             std::array<std::unique_ptr<muse::FastLoader>, 4> fast_loaders;
             for (int r = 0; r < tp_; ++r) {
                 auto fl = std::make_unique<muse::FastLoader>(devs_[r].q, muse::parse_fast_load_env(true),
-                                                             &devs_[r].dma_completion_unknown);
+                                                             &devs_[r].dma_completion_unknown,
+                                                             devs_[r].quarantine_ctx_id);
                 if (fl->active()) {
                     fast_arr[size_t(r)] = fl.get();
                     fast_load_active = true;

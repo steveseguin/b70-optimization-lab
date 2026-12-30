@@ -26,6 +26,7 @@
 #include <system_error>
 #include <vector>
 #include "prof_timeline.hpp"
+#include "dma_quarantine.hpp"
 
 namespace b70 {
 
@@ -160,6 +161,7 @@ uint32_t apply_vram_cap_from_env(Device& d, size_t rank, size_t n_ranks, const c
 #include <utility>
 #include <vector>
 #include "prof_timeline.hpp"
+#include "dma_quarantine.hpp"
 
 namespace b70 {
 
@@ -485,60 +487,35 @@ struct DeviceContext {
     size_t total_vram_bytes = 0;
     size_t vram_cap_bytes = 0;   // B70_VRAM_CAP_MIB for this rank, 0 = none (set_vram_cap_mib)
     bool dma_completion_unknown = false; // Set if async DMA sync failed; teardown quarantines allocs instead of freeing.
+    uint64_t quarantine_ctx_id = b70::dma::kAnyHostContextId;
     std::vector<void*> allocs;
+    std::list<b70::dma::QuarantineEntry> quarantine_spare_nodes;
 
-    static std::vector<void*>& quarantined_device_allocs() {
-        static std::vector<void*> leaked;
-        return leaked;
-    }
-    static std::mutex& quarantine_mutex() {
-        static std::mutex mu;
-        return mu;
-    }
-    static void quarantine_allocs(const std::vector<void*>& ptrs) noexcept {
-        if (ptrs.empty()) return;
-        try {
-            std::lock_guard<std::mutex> lk(quarantine_mutex());
-            auto& qv = quarantined_device_allocs();
-            qv.insert(qv.end(), ptrs.begin(), ptrs.end());
-        } catch (...) {}
-    }
-    void release_allocs_safe(bool sleep_drain) noexcept {
-        if (allocs.empty()) return;
-        bool synced = false;
-        try {
-            q.wait();
-            synced = true;
-        } catch (...) {
-            synced = false;
-        }
-        if (!synced) {
-            dma_completion_unknown = true;
-            quarantine_allocs(allocs);
-            std::fprintf(stderr,
-                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s) to prevent DMA UAF\n",
-                         card_idx, allocs.size());
-            allocs.clear();
-            return;
-        }
-        dma_completion_unknown = false;
-        std::vector<void*> failed;
-        for (void* p : allocs) {
-            try {
+    void release_allocs_safe(bool sleep_drain, bool retire_on_fail = false) noexcept {
+        if (allocs.empty() && quarantine_ctx_id == b70::dma::kAnyHostContextId) return;
+        const auto res = b70::dma::release_device_allocs_safe(
+            allocs, quarantine_spare_nodes, quarantine_ctx_id, dma_completion_unknown,
+            [&] { q.wait(); },
+            [&](void* p) {
                 sycl::free(p, ctx);
                 XeBit4MetaRegistry::instance().erase(p);
-            } catch (...) {
-                failed.push_back(p);
-            }
-        }
-        allocs.clear();
-        if (!failed.empty()) {
-            quarantine_allocs(failed);
+            },
+            b70::dma::DmaQuarantine::global(),
+            retire_on_fail);
+        if (!res.synced && (res.quarantined_now > 0 || res.retired_now > 0)) {
             std::fprintf(stderr,
-                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in quarantine\n",
-                         card_idx, failed.size());
+                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s)%s to prevent DMA UAF\n",
+                         card_idx, res.quarantined_now, retire_on_fail ? " (process-retired)" : "");
+            return;
         }
-        if (sleep_drain) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (res.quarantined_now > 0) {
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in context-bound quarantine%s\n",
+                         card_idx, res.quarantined_now, retire_on_fail ? " (process-retired)" : "");
+        }
+        if (res.synced && sleep_drain && (res.freed_live > 0 || res.freed_quarantined_retry > 0)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
@@ -568,7 +545,8 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)),
+          quarantine_ctx_id(b70::dma::next_context_id()) {
         record_created_rank_pci_bdf(pci_bdf);
         log_geometry();
     }
@@ -576,7 +554,8 @@ struct DeviceContext {
     DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(c),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)),
+          quarantine_ctx_id(b70::dma::next_context_id()) {
         record_created_rank_pci_bdf(pci_bdf);
         log_geometry();
     }
@@ -587,15 +566,20 @@ struct DeviceContext {
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
           total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes),
-          dma_completion_unknown(o.dma_completion_unknown), allocs(std::move(o.allocs)) {
+          dma_completion_unknown(o.dma_completion_unknown),
+          quarantine_ctx_id(o.quarantine_ctx_id),
+          allocs(std::move(o.allocs)),
+          quarantine_spare_nodes(std::move(o.quarantine_spare_nodes)) {
         o.allocs.clear();
+        o.quarantine_spare_nodes.clear();
+        o.quarantine_ctx_id = b70::dma::kAnyHostContextId;
         o.total_vram_bytes = 0;
         o.vram_cap_bytes = 0;
         o.dma_completion_unknown = false;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
-            release_allocs_safe(/*sleep_drain=*/false);
+            release_allocs_safe(/*sleep_drain=*/false, /*retire_on_fail=*/true);
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
             discard_events = o.discard_events;
@@ -606,8 +590,12 @@ struct DeviceContext {
             total_vram_bytes = o.total_vram_bytes;
             vram_cap_bytes = o.vram_cap_bytes;
             dma_completion_unknown = o.dma_completion_unknown;
+            quarantine_ctx_id = o.quarantine_ctx_id;
             allocs = std::move(o.allocs);
+            quarantine_spare_nodes = std::move(o.quarantine_spare_nodes);
             o.allocs.clear();
+            o.quarantine_spare_nodes.clear();
+            o.quarantine_ctx_id = b70::dma::kAnyHostContextId;
             o.total_vram_bytes = 0;
             o.vram_cap_bytes = 0;
             o.dma_completion_unknown = false;
@@ -616,7 +604,7 @@ struct DeviceContext {
     }
 
     ~DeviceContext() {
-        release_allocs_safe(/*sleep_drain=*/true);
+        release_allocs_safe(/*sleep_drain=*/true, /*retire_on_fail=*/true);
     }
 
     size_t hw_total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
@@ -698,6 +686,10 @@ struct DeviceContext {
                 std::to_string(total_vram_bytes >> 20) + " MiB, limit=" + std::to_string(lim >> 20) + " MiB)"
             );
         }
+        // Pre-reserve tracking vector & quarantine std::list node BEFORE device allocation so
+        // teardown/failure quarantine splice is strictly noexcept with 0 heap allocations.
+        b70::dma::reserve_quarantine_nodes(quarantine_spare_nodes, allocs.size() + 1);
+        allocs.reserve(allocs.size() + 1);
         T* p = static_cast<T*>(sycl::malloc_device(bytes ? bytes : 1, dev, ctx));
         if (!p) {
             throw std::runtime_error(
