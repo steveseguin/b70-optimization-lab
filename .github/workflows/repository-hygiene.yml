@@ -1325,6 +1325,9 @@ jobs:
         timeout-minutes: 2
         run: |
           python3 -B arcane/tests/test_ikc_phase2d_tooling.py
+      - name: Test IKC Issue #662 Stage 2A offline X-Forge bridge adapter on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_ikc_xforge_bridge_662.py
       - name: Test IKC multi-profile default, offline profiles, Vulkan offline, C99 layouts, and OpenCL fixtures (#769)
         timeout-minutes: 5
         run: |
