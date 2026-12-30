@@ -66,7 +66,8 @@
       "host_ram_est_mib": 1024,
       "default_lane": "interactive",
       "env": {
-        "B70_HOST_CACHE_MB": "512"
+        "B70_HOST_CACHE_MB": "512",
+        "B70_PREFILL_CHUNK": "64"
       }
     },
     {
