@@ -621,6 +621,12 @@ b70 ui</pre>
             <td><strong>56.0</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">Three short prompts, Dec 28</a></td>
           </tr>
+          <tr>
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>1×</td><td>217.9<br><small>1.1K prompt</small></td>
+            <td><strong>55.2</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">One 1.1K prompt, Dec 30</a></td>
+          </tr>
           <tr data-speed="inkling-1">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
             <td>1×</td><td>—</td>
@@ -641,9 +647,9 @@ b70 ui</pre>
           </tr>
           <tr data-speed="minicpmo-1">
             <th scope="row">MiniCPM-o 5.5<br><small>Q4_K_M, no draft</small></th>
-            <td>1×</td><td>1,871.9 / 2,515.9<br><small>8K prompt</small></td>
-            <td><strong>131.8</strong></td><td>134.5</td><td>—</td>
-            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">Three short prompts, Dec 30</a></td>
+            <td>1×</td><td>2,893.7 / 3,815.9<br><small>8K prompt</small></td>
+            <td><strong>135.2</strong></td><td>137.6</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Three short prompts, Dec 30</a></td>
           </tr>
           <tr data-speed="lfm26-1">
             <th scope="row">LFM2.5 2.6B<br><small>Q8_0, no draft</small></th>
@@ -708,7 +714,7 @@ b70 ui</pre>
         </tbody>
       </table>
     </div>
-    <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 test. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
+    <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 and 1.1K-prompt NemoChonk tests. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
     </details>
     <details class="result-drawer" id="lab-results">
       <summary>Many chats at once</summary>
@@ -811,8 +817,8 @@ b70 ui</pre>
         <p><a href="windows/">Windows Desktop · 0.13.0 preview →</a></p>
       </div>
       <div class="axis-card">
-        <h3>IKC — Inference Kernel Contract</h3>
-        <p>Vendor-neutral specs, C99 layout packers, binary test vectors, zero-SYCL Level Zero C ABI, and the standalone <code>ikc.pyz</code> spill/timing tool for Intel, AMD, NVIDIA, and Vulkan.</p>
+        <h3>IKC, for GPU kernel developers</h3>
+        <p>Open specs for weight layouts, C headers, test data, and <code>ikc.pyz</code>, a tool that checks kernels for memory spills and timing on Intel, AMD, NVIDIA and Vulkan.</p>
         <p><a href="ikc/">Open blueprint →</a> · <a href="ikc/ikc.pyz" download>ikc.pyz (107 KiB)</a></p>
       </div>
       <div class="axis-card">

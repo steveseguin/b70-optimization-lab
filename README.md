@@ -25,7 +25,7 @@ Newest first. We ran every setup in this table on real B70 cards.
 | --- | --- | --- | --- | --- | --- |
 | **MiniMax-H3** | Video + stereo sound | BF16 (pruned) with an INT8 text encoder: **2 or 6 cards** | Two clips at a time per pair of cards | Deep | [Results](results/minimax-h3-duet-wave62.md) |
 | **LTX 2.5 22B** | Video + stereo sound | BF16 distilled: **4 or 6 cards** | Sound and picture in one run | Deep | [Results](results/ltx25-speed-wave58c.md) |
-| **MiniCPM-o 5.5** | Chat | Q4_K_M: **1 card** | Text chat only so far. Tested on a build newer than v2.9 | Runs | [Results](results/minicpmo55-stage2-thinker-baseline.md) |
+| **MiniCPM-o 5.5** | Chat, images, sound in, speech out | Q4_K_M: **1 card** | Needs a build newer than v2.9 and the `bin/arcane` engine, not `b70`. Speech isn't tuned for speed yet | Tuned | [Results](results/minicpmo55-stage4b-full-omni-parity.md) |
 | **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Needs v2.8 or newer, about 45 GiB of system RAM and the `bin/arcane` engine, not `b70` | Tuned | [Results](results/nemochonk-1x-wave7.md) |
 | **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft | Deep | [Results](results/muse-glimmer-1x-3quant-scorecard.md) |
 | **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--no-drafter` unless you are testing the draft | Deep | [Results](results/deepseek41-wave33.md) |
@@ -362,7 +362,7 @@ tokens. It found the answer, but one of 29 CPU checks differed. The
 <summary>Show the table: one chat, tokens per second</summary>
 
 Where prefill has two numbers, they are Lossless / Balanced. Every row has its own prompts, so the rows do not rank the models.
-Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 test. A dash means not measured.
+Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 and 1.1K-prompt NemoChonk tests. A dash means not measured.
 
 | Model | Weights and draft | B70 cards | Prefill | Lossless decode | Balanced decode (lossy) | Test |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -380,10 +380,11 @@ Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 t
 | Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 4 | — | 129.3 | 200.0 (254.5 Speed) | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
 | DeepSeek V4.1 Flash 1214 | UD-IQ2_XXS + DSpark | 6 | 645.8 / 3,485.0 (8K) | 69.0 | 103.4 | [Four prompts, Dec 26](results/deepseek41-wave33.md) |
 | NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 22 to 31 (short) | 56.0 | — | [Three short prompts, Dec 28](results/nemochonk-1x-wave7.md) |
+| NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 217.9 (1.1K) | 55.2 | — | [One 1.1K prompt, Dec 30](results/nemochonk-1x-wave10.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
 | LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](results/lfm25-dspark-wave67.md) |
-| MiniCPM-o 5.5 | Q4_K_M, no draft | 1 | 1,871.9 / 2,515.9 (8K) | 131.8 | 134.5 | [Three short prompts, Dec 30](results/minicpmo55-stage2-thinker-baseline.md) |
+| MiniCPM-o 5.5 | Q4_K_M, no draft | 1 | 2,893.7 / 3,815.9 (8K) | 135.2 | 137.6 | [Three short prompts, Dec 30](results/minicpmo55-stage3c-abba.md) |
 | LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](results/lfm25-1x-wave2.md) |
 | LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | One prompt, Dec 17 · [data (JSON)](docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |
 | LFM2-VL 1.6B | Q8_0, table picture | 1 | — | 218.5 | — | [One picture, Dec 20](notes/2026-12-20-multi-model-vision-benchmark.md) |
