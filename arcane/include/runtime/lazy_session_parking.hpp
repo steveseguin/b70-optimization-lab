@@ -143,6 +143,7 @@ struct SwaRingState {
     uint64_t upper_mirror_half_fingerprint = 0; // rows [swa_cap, 2*swa_cap) — MUST equal lower_half_fingerprint
     uint64_t host_buf_id = 0;                   // nonzero when spilled to host
     uint64_t spilled_bytes = 0;
+    uint32_t h2d_source_pins = 0;               // active failed/undrained H2D fences still reading host_buf_id
     bool dual_half_mirror_verified() const noexcept {
         return lower_half_fingerprint != 0u && lower_half_fingerprint == upper_mirror_half_fingerprint;
     }
@@ -155,6 +156,7 @@ struct GlobalPageMeta {
     uint64_t content_fingerprint = 0;
     uint64_t host_buf_id = 0;
     uint64_t bytes = 0;
+    uint32_t h2d_source_pins = 0; // active failed/undrained H2D fences still reading host_buf_id
 };
 
 // DMA/BCS transfer result returned by injected copy callbacks (0 = clean completion; nonzero = partial/failed fence).
@@ -175,14 +177,23 @@ struct ParkingCallbacks {
 };
 
 struct QuarantineRecord {
-    uint64_t fence_id = 0;
-    uint64_t host_buf_id = 0;
+    uint64_t fence_id = 0;             // 0 when completion_unknown == true (never fabricated!)
+    uint64_t host_buf_id = 0;          // nonzero when quarantine owns host free directly
     uint64_t host_bytes = 0;
-    int32_t vram_id = -1;     // physical global page id or SWA slot id
+    int32_t vram_id = -1;              // physical global page id or SWA slot id
     uint64_t vram_bytes = 0;
     bool is_swa = false;
-    bool dma_unknown = false; // true if DMA/BCS fence status was nonzero
-    bool free_failed = false; // true if free_host failed after DMA drained
+    bool dma_unknown = false;          // true if DMA/BCS fence has not yet drained
+    bool completion_unknown = false;   // true if post-throw/null fence_id -> requires explicit full drain (wait(0))
+    bool free_failed = false;          // true if free_host failed after DMA drained
+    // Failed-resume H2D source read-pin ref: keeps session-owned host source pinned against close/re-resume/free
+    // until this H2D fence drains, then unpins so the session releases the source strictly ONCE!
+    bool is_h2d_source_pin = false;
+    uint64_t source_session_id = 0;
+    uint64_t source_incarnation = 0;
+    uint32_t source_logical_page_idx = 0;
+    uint64_t pinned_source_host_buf_id = 0;
+    uint64_t pinned_source_bytes = 0;
 };
 
 struct ParkingConfig {
@@ -205,6 +216,7 @@ struct ParkingStats {
     uint64_t global_pages_spilled = 0;
     uint64_t swa_rings_spilled = 0;
     uint64_t live_host_spill_bytes = 0;
+    uint64_t pinned_h2d_source_host_bytes = 0;
     uint64_t pending_failed_free_host_bytes = 0;
     uint64_t pending_failed_free_vram_bytes = 0;
     uint64_t quarantined_entries = 0;
@@ -508,13 +520,14 @@ public:
                 sit->second.global_pages[target_logical_page].residency = PageResidency::Quarantined;
             }
             QuarantineRecord qrec{};
-            qrec.fence_id = dma.partial_fence_id ? dma.partial_fence_id : ++next_fence_id_;
+            qrec.fence_id = dma.partial_fence_id;
             qrec.host_buf_id = host_buf;
             qrec.host_bytes = page_bytes;
             qrec.vram_id = phys_id;
             qrec.vram_bytes = page_bytes;
             qrec.is_swa = false;
             qrec.dma_unknown = true;
+            qrec.completion_unknown = (dma.partial_fence_id == 0u);
             splice_quarantine_noexcept_locked(qrec);
             stats_.pending_failed_free_host_bytes += page_bytes;
             stats_.pending_failed_free_vram_bytes += page_bytes;
@@ -629,13 +642,14 @@ public:
                 sit->second.swa.residency = PageResidency::Quarantined;
             }
             QuarantineRecord qrec{};
-            qrec.fence_id = dma.partial_fence_id ? dma.partial_fence_id : ++next_fence_id_;
+            qrec.fence_id = dma.partial_fence_id;
             qrec.host_buf_id = host_buf;
             qrec.host_bytes = swa_bytes;
             qrec.vram_id = swa_id;
             qrec.vram_bytes = swa_bytes;
             qrec.is_swa = true;
             qrec.dma_unknown = true;
+            qrec.completion_unknown = (dma.partial_fence_id == 0u);
             splice_quarantine_noexcept_locked(qrec);
             stats_.pending_failed_free_host_bytes += swa_bytes;
             stats_.pending_failed_free_vram_bytes += swa_bytes;
@@ -690,14 +704,15 @@ public:
             auto* rec = validate_handle_locked(handle, SessionState::Parked);
             if (!rec) return rep;
             if (!rec->swa.dual_half_mirror_verified()) return rep;
-            // Fail closed if any page or SWA slot is currently quarantined or has an in-flight D2H DMA.
-            if (rec->swa.residency == PageResidency::Quarantined) return rep;
+            // Fail closed if any page or SWA slot is currently quarantined, has an in-flight D2H DMA,
+            // or has an undrained failed-H2D source read-pin (cannot re-resume until old H2D fence drains!).
+            if (rec->swa.residency == PageResidency::Quarantined || rec->swa.h2d_source_pins > 0u) return rep;
             if (rec->swa.vram_swa_slot >= 0 &&
                 vram_swa_slots_[static_cast<size_t>(rec->swa.vram_swa_slot)].state == PhysSlotState::DmaInFlight) {
                 return rep;
             }
             for (const auto& pm : rec->global_pages) {
-                if (pm.residency == PageResidency::Quarantined) return rep;
+                if (pm.residency == PageResidency::Quarantined || pm.h2d_source_pins > 0u) return rep;
                 if (pm.vram_page_id >= 0 &&
                     vram_pages_[static_cast<size_t>(pm.vram_page_id)].state == PhysSlotState::DmaInFlight) {
                     return rep;
@@ -823,14 +838,37 @@ public:
                 if (i == failed_at) {
                     if (item.is_swa) vram_swa_slots_[static_cast<size_t>(item.dst_vram_id)].state = PhysSlotState::Quarantined;
                     else vram_pages_[static_cast<size_t>(item.dst_vram_id)].state = PhysSlotState::Quarantined;
+                    // Bind an explicit per-source H2D read-pin ref so close_session(), re-resume, and
+                    // free_host() are blocked until the failed/unknown H2D fence drains!
+                    bool pinned_source = false;
+                    if (sit != sessions_.end() && sit->second.incarnation == target_inc) {
+                        auto& rec = sit->second;
+                        if (item.is_swa) {
+                            ++rec.swa.h2d_source_pins;
+                            pinned_source = true;
+                        } else if (item.logical_page_idx < rec.global_pages.size()) {
+                            ++rec.global_pages[item.logical_page_idx].h2d_source_pins;
+                            pinned_source = true;
+                        }
+                    }
                     QuarantineRecord qrec{};
-                    qrec.fence_id = fail_dma.partial_fence_id ? fail_dma.partial_fence_id : ++next_fence_id_;
-                    qrec.host_buf_id = 0; // host spill remains owned by Parked session until drained!
+                    qrec.fence_id = fail_dma.partial_fence_id; // 0 if unknown -> never fabricate!
+                    qrec.host_buf_id = 0;                      // owned by Parked session; live_host_spill_bytes stays charged
                     qrec.host_bytes = 0;
                     qrec.vram_id = item.dst_vram_id;
                     qrec.vram_bytes = item.bytes;
                     qrec.is_swa = item.is_swa;
                     qrec.dma_unknown = true;
+                    qrec.completion_unknown = (fail_dma.partial_fence_id == 0u);
+                    if (pinned_source) {
+                        qrec.is_h2d_source_pin = true;
+                        qrec.source_session_id = handle.session_id;
+                        qrec.source_incarnation = target_inc;
+                        qrec.source_logical_page_idx = item.logical_page_idx;
+                        qrec.pinned_source_host_buf_id = item.host_buf_id;
+                        qrec.pinned_source_bytes = item.bytes;
+                        stats_.pinned_h2d_source_host_bytes += item.bytes;
+                    }
                     splice_quarantine_noexcept_locked(qrec);
                     stats_.pending_failed_free_vram_bytes += item.bytes;
                 } else {
@@ -958,12 +996,15 @@ public:
             }
             auto& rec = it->second;
             if (rec.active_read_leases > 0u) return false; // cannot close while active readers hold lease!
-            // Fail closed if any page/SWA slot of this session currently has an in-flight DMA.
+            // Fail closed if any page/SWA slot of this session currently has an in-flight DMA
+            // or an undrained failed-H2D source read-pin (never free host source before old H2D fence drains!).
+            if (rec.swa.h2d_source_pins > 0u) return false;
             if (rec.swa.vram_swa_slot >= 0 &&
                 vram_swa_slots_[static_cast<size_t>(rec.swa.vram_swa_slot)].state == PhysSlotState::DmaInFlight) {
                 return false;
             }
             for (const auto& pm : rec.global_pages) {
+                if (pm.h2d_source_pins > 0u) return false;
                 if (pm.vram_page_id >= 0 &&
                     vram_pages_[static_cast<size_t>(pm.vram_page_id)].state == PhysSlotState::DmaInFlight) {
                     return false;
@@ -1054,7 +1095,10 @@ public:
                     has_wait = static_cast<bool>(wait_fence_fn);
                 }
                 if (has_wait) {
-                    try { fence_done = wait_fence_fn(it->fence_id); }
+                    // When completion_unknown == true, fence_id is explicitly 0 (never fabricated),
+                    // requiring the caller's wait callback to confirm a full queue/device drain!
+                    const uint64_t query_fence = it->completion_unknown ? 0u : it->fence_id;
+                    try { fence_done = wait_fence_fn(query_fence); }
                     catch (...) { fence_done = false; }
                 }
             }
@@ -1063,24 +1107,43 @@ public:
                 it = next;
                 continue;
             }
-            // Fence is confirmed complete -> release VRAM page/slot if held, then try freeing host buffer.
-            if (it->vram_id >= 0) {
+            // Fence is confirmed complete -> release VRAM page/slot if held and unpin any H2D host source!
+            if (it->vram_id >= 0 || it->is_h2d_source_pin) {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (it->is_swa) {
-                    auto& sv = vram_swa_slots_[static_cast<size_t>(it->vram_id)];
-                    sv.state = PhysSlotState::Free;
-                    sv.owner_session_id = 0;
-                    sv.owner_incarnation = 0;
-                } else {
-                    auto& vp = vram_pages_[static_cast<size_t>(it->vram_id)];
-                    vp.state = PhysSlotState::Free;
-                    vp.owner_session_id = 0;
-                    vp.owner_incarnation = 0;
+                if (it->vram_id >= 0) {
+                    if (it->is_swa) {
+                        auto& sv = vram_swa_slots_[static_cast<size_t>(it->vram_id)];
+                        sv.state = PhysSlotState::Free;
+                        sv.owner_session_id = 0;
+                        sv.owner_incarnation = 0;
+                    } else {
+                        auto& vp = vram_pages_[static_cast<size_t>(it->vram_id)];
+                        vp.state = PhysSlotState::Free;
+                        vp.owner_session_id = 0;
+                        vp.owner_incarnation = 0;
+                    }
+                    stats_.pending_failed_free_vram_bytes -= it->vram_bytes;
+                    it->vram_id = -1;
+                    it->vram_bytes = 0;
                 }
-                stats_.pending_failed_free_vram_bytes -= it->vram_bytes;
-                it->vram_id = -1;
-                it->vram_bytes = 0;
+                if (it->is_h2d_source_pin) {
+                    auto sit = sessions_.find(it->source_session_id);
+                    if (sit != sessions_.end() && sit->second.incarnation == it->source_incarnation) {
+                        auto& rec = sit->second;
+                        if (it->is_swa) {
+                            if (rec.swa.h2d_source_pins > 0u) --rec.swa.h2d_source_pins;
+                        } else if (it->source_logical_page_idx < rec.global_pages.size()) {
+                            auto& pm = rec.global_pages[it->source_logical_page_idx];
+                            if (pm.h2d_source_pins > 0u) --pm.h2d_source_pins;
+                        }
+                    }
+                    stats_.pinned_h2d_source_host_bytes -= it->pinned_source_bytes;
+                    it->is_h2d_source_pin = false;
+                    it->pinned_source_host_buf_id = 0;
+                    it->pinned_source_bytes = 0;
+                }
                 it->dma_unknown = false;
+                it->completion_unknown = false;
             }
             if (it->host_buf_id != 0u) {
                 bool freed = false;
@@ -1253,7 +1316,6 @@ private:
     uint64_t next_incarnation_ = 0;
     uint64_t next_lease_seq_ = 0;
     uint64_t next_park_order_ = 0;
-    uint64_t next_fence_id_ = 1000;
 };
 
 } // namespace b70::parking

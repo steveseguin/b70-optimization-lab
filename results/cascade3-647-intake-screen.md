@@ -68,15 +68,14 @@
 - **Mamba-2 Recurrent State (`23` layers, constant w.r.t. context length):**
   - SSM FP32 state: `23 × 64 × 64 × 128 × 4 B = 46.0 MiB`; Conv1d FP32 state (`k-1=3`, `6144` ch): `1.62 MiB` → **`47.6 MiB` (`0.046 GiB`) / slot** (+ `47.6 MiB` rollback copy if DFlash2 enabled).
 
-| Quantization | Est. Weight Size | `32K` Total (no DFlash2 / +BF16 DFlash2) | `128K` Total (no DFlash2 / +BF16 DFlash2) | Free Headroom on `1× 32 GiB B70` (`128K + DFlash2`) | Fits `1× B70`? |
+| Quantization | Weight Size | `32K` Total (no DFlash2 / +BF16 DFlash2) | `128K` Total (no DFlash2 / +BF16 DFlash2) | Nominal Free Headroom on `1× 32 GiB B70` (`128K + DFlash2`) | Fits `1× B70`? |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`Q4_K_M` (`~4.5 bpw`)** | `~17.8 GiB` | `19.0 / 20.1 GiB` | `19.6 / 20.7 GiB` | **`~10.7 GiB` free** | **YES (multi-slot ready)** |
-| **`Q4_K_XL` (`~4.8 bpw`)** | `~18.9 GiB` | `20.1 / 21.2 GiB` | `20.7 / 21.8 GiB` | **`~9.6 GiB` free** | **YES (multi-slot ready)** |
-| **`Q6_K` (`~6.56 bpw`)** | `~25.9 GiB` | `27.1 / 28.2 GiB` | `27.7 / 28.8 GiB` | **`~2.6 GiB` free** | **YES (single-slot)** |
-| **`Q8_0` (`~8.5 bpw`)** | `~33.5 GiB` | `> 34.7 GiB` | `> 35.3 GiB` | OOM (`-3.9 GiB`) | **NO** (fits `2× B70`) |
+| **`Q4_K_M` (exact `#647` GGUF: `24.73 GB`)** | **`~23.03 GiB`** *(32-elem quant fallbacks on non-divisible rows)* | `24.26 / 25.32 GiB` | `24.83 / 25.88 GiB` (`~25.9 GiB`) | **`~5.5 GiB` nominal** (`31.39 - 25.88`) | **YES (single-slot plausible; NOT multi-slot contract)** |
+| **`Q6_K` (`~6.56 bpw`, est. lower bound)** | `~25.9+ GiB` | `27.1 / 28.2+ GiB` | `27.7 / 28.8+ GiB` | `≤ 2.6 GiB` (tight / risky with quant fallbacks) | **MARGINAL (single-slot only)** |
+| **`Q8_0` (`~8.5 bpw`)** | `~33.5+ GiB` | `> 34.7 GiB` | `> 35.3 GiB` | OOM (`-3.9+ GiB`) | **NO** (fits `2× B70`) |
 | **`BF16` (`16 bpw`)** | `58.82 GiB` | `> 60.0 GiB` | `> 60.6 GiB` | OOM | **NO** (fits `2× B70`) |
 
-*(Totals include `~1.0 GiB` activations/workspaces and `1.01 GiB` BF16 DFlash2 + `48 MiB` rollback copy.)*
+*(Exact `128K + DFlash2` sum for the known `#647` `Q4_K_M` artifact: `23.03 GiB` weights + `1.00 GiB` workspace + `0.75 GiB` 128K FP16 KV + `0.0465 GiB` Mamba-2 recurrent state + `~1.01 GiB` BF16 DFlash2 + `0.0465 GiB` rollback copy ≈ **`25.88 GiB` (`~25.9 GiB`)** → **`~5.5 GiB` nominal headroom** on `31.39 GiB` usable `1× B70` VRAM — plausibly fits single-slot `1× B70`, not a multi-slot contract!)*
 
 ---
 
@@ -84,7 +83,7 @@
 
 - **Verdict: `STAGE 1 GO` (High Strategic Value; Medium Implementation Effort — Dedicated `nemotron_h` / Mamba-2 TU Required).**
 - **Why GO:**
-  1. Exceptional `1× 32 GiB B70` fit: `31.58B` total / `~3.2B` active params, **`6.0 KiB/tok` FP16 KV**, and **`47.6 MiB`** constant Mamba-2 state leave **`~9.6–10.7 GiB` free at `128K`** even WITH BF16 DFlash2 loaded!
+  1. Solid single-slot `1× 32 GiB B70` fit even with the real **`24.73 GB` (`~23.03 GiB`)** `Q4_K_M` artifact (`31.58B` total / `~3.2B` active params, **`6.0 KiB/tok` FP16 KV**, and **`47.6 MiB`** constant Mamba-2 state → `~25.9 GiB` total / **`~5.5 GiB` nominal headroom at `128K`** even WITH BF16 DFlash2 + rollback state loaded; single-slot plausible, not multi-slot guaranteed).
   2. Clean, verified `OpenMDW-1.1` matched DFlash2 drafter (`target_layer_ids = [20, 27, 34, 43, 49]` map directly to physical layers `0..51`) with `4.02 tok/round` published acceptance.
   3. Building one clean `nemotron_h_tu` (Mamba-2 SSD + `relu2` MoE + `M/E/*` pattern dispatch) simultaneously unlocks the entire NVIDIA Nemotron-H family (**Cascade-3**, **Cascade-2**, and **Nemotron-3-Nano-30B-A3B**).
 - **Honest engineering gate before Stage 2:** Arcane has no existing Mamba-2 SSD kernel (`nemotron_h` is NOT a variant of `qwen35`/`nemochonk`). Stage 2 must start with a standalone `0-ULP` FP32-reference CPU/GPU Mamba-2 SSD + conv1d + gated-RMSNorm kernel test (`grf=128, spill=0`) before wiring the full 52-layer graph and DFlash2 rollback.

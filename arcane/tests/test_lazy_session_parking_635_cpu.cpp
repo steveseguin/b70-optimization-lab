@@ -50,6 +50,8 @@ struct FakeParkingBackend {
     bool fail_free_host = false;
     int32_t next_d2h_status = 0;
     int32_t next_h2d_status = 0;
+    bool throw_next_h2d = false;
+    bool zero_fence_next_h2d = false;
 
     b70::parking::ParkingCallbacks make_callbacks() {
         using namespace b70::parking;
@@ -86,10 +88,16 @@ struct FakeParkingBackend {
         cb.copy_h2d = [this](int32_t, uint64_t, uint64_t, bool) -> DmaResult {
             std::lock_guard<std::mutex> lk(mu);
             ++h2d_calls;
+            if (throw_next_h2d) {
+                throw_next_h2d = false;
+                throw std::runtime_error("injected H2D throw with unknown fence");
+            }
             if (next_h2d_status != 0) {
                 const int32_t st = next_h2d_status;
                 next_h2d_status = 0;
-                return DmaResult{st, 9000u + h2d_calls};
+                const uint64_t fid = zero_fence_next_h2d ? 0u : (9000u + h2d_calls);
+                zero_fence_next_h2d = false;
+                return DmaResult{st, fid};
             }
             return DmaResult{0, 0};
         };
@@ -319,23 +327,91 @@ void test_h2d_resume_failure_rollback_and_incarnation_aba() {
     check(coord.park_session(h1, &hp), "#635 h2d-fail: park ok");
     check(coord.reclaim_one_parked_global_page().ok, "#635 h2d-fail: spill 1 page ok");
 
-    // Inject H2D failure on resume -> must quarantine failed VRAM dst, keep host spill intact, and leave session Parked!
+    // Inject H2D failure on resume -> must quarantine failed VRAM dst, pin host source, and leave session Parked!
+    const uint64_t pbytes = cfg.geom.global_page_bytes_agg();
     be.next_h2d_status = -9;
     const auto fail_res = coord.resume_session(hp);
     check(!fail_res.ok && coord.stats().quarantined_entries == 1u &&
-              coord.stats().live_host_spill_bytes == cfg.geom.global_page_bytes_agg() &&
-              be.live_host_bufs.size() == 1u,
-          "#635 h2d-fail: failed H2D quarantines dst VRAM page and preserves parked host spill");
+              coord.stats().live_host_spill_bytes == pbytes &&
+              coord.stats().pinned_h2d_source_host_bytes == pbytes &&
+              coord.stats().pending_failed_free_vram_bytes == pbytes &&
+              be.live_host_bufs.size() == 1u && be.free_calls == 0u,
+          "#635 h2d-fail: failed H2D quarantines dst VRAM page and pins parked host source");
 
-    // Drain failed H2D fence, then retry resume -> succeeds cleanly!
-    check(coord.drain_quarantine([](uint64_t) { return true; }) == 1u, "#635 h2d-fail: drain failed H2D fence ok");
+    // Wave BX (#635): re-resume BEFORE old H2D fence drains MUST fail closed (0 premature frees, intact budget/handle)!
+    const uint64_t h2d_before_blocked_retry = be.h2d_calls;
+    const auto blocked_retry = coord.resume_session(hp);
+    check(!blocked_retry.ok && be.h2d_calls == h2d_before_blocked_retry && be.free_calls == 0u &&
+              be.live_host_bufs.size() == 1u && coord.stats().pinned_h2d_source_host_bytes == pbytes &&
+              coord.stats().live_host_spill_bytes == pbytes,
+          "#635 h2d-fail: re-resume BEFORE H2D drain fails closed with 0 premature frees or new H2D");
+
+    // Wave BX (#635): close_session BEFORE old H2D fence drains MUST ALSO fail closed (0 premature frees)!
+    check(!coord.close_session(hp) && be.free_calls == 0u && be.live_host_bufs.size() == 1u &&
+              coord.stats().live_host_spill_bytes == pbytes &&
+              coord.stats().pinned_h2d_source_host_bytes == pbytes &&
+              coord.stats().parked_sessions == 1u,
+          "#635 h2d-fail: close_session BEFORE H2D drain fails closed with 0 premature frees");
+
+    // Drain failed H2D fence -> unpins host source (still 0 frees yet!), releases VRAM dst, then retry resume -> frees strictly ONCE!
+    check(coord.drain_quarantine([](uint64_t fid) { return fid != 0u; }) == 1u &&
+              coord.stats().pinned_h2d_source_host_bytes == 0u &&
+              coord.stats().pending_failed_free_vram_bytes == 0u &&
+              be.free_calls == 0u && be.live_host_bufs.size() == 1u,
+          "#635 h2d-fail: drain unpins host source & frees VRAM dst without prematurely freeing session host spill");
     const auto ok_res = coord.resume_session(hp);
     check(ok_res.ok && ok_res.pages_restored_h2d == 1u && ok_res.pages_already_in_vram == 3u &&
-              be.live_host_bufs.empty(),
-          "#635 h2d-fail: retry resume after drain succeeds cleanly");
+              be.live_host_bufs.empty() && be.free_calls == 1u && be.double_free_violations == 0u &&
+              coord.stats().live_host_spill_bytes == 0u &&
+              ok_res.new_handle.lease_seq > hp.lease_seq,
+          "#635 h2d-fail: retry resume after drain succeeds and releases host source strictly ONCE");
 
-    // Close session 42, then REUSE session_id=42 -> gets NEW monotonic incarnation (ABA guard)!
-    check(coord.close_session(ok_res.new_handle), "#635 aba-reuse: close session 42");
+    // Wave BX (#635): post-throw unknown H2D fence (completion_unknown=true, fence_id=0, NEVER fabricated)
+    // followed by close_session BEFORE full drain -> blocked, fence-specific drain rejected, full drain (fid==0)
+    // unpins, then close_session releases host source strictly ONCE!
+    {
+        SessionHandle hp2{};
+        check(coord.park_session(ok_res.new_handle, &hp2), "#635 h2d-unknown: park ok");
+        check(coord.reclaim_one_parked_swa_slot().ok, "#635 h2d-unknown: spill SWA slot ok");
+        const uint64_t sbytes = cfg.geom.swa_ring_bytes_agg();
+        const uint64_t frees_before = be.free_calls;
+
+        be.throw_next_h2d = true;
+        const auto unk_fail = coord.resume_session(hp2);
+        check(!unk_fail.ok && coord.stats().quarantined_entries == 1u &&
+                  coord.stats().pinned_h2d_source_host_bytes == sbytes &&
+                  coord.stats().pending_failed_free_vram_bytes == sbytes &&
+                  be.free_calls == frees_before,
+              "#635 h2d-unknown: post-throw H2D pins SWA host source with completion_unknown");
+
+        // Fence-specific waiter (only accepts fid != 0) MUST see fid == 0 (never fabricated) and refuse to drain!
+        uint64_t observed_fid = 0xDEADBEEFULL;
+        const size_t d_specific = coord.drain_quarantine([&](uint64_t fid) {
+            observed_fid = fid;
+            return fid != 0u;
+        });
+        check(d_specific == 0u && observed_fid == 0u && coord.stats().quarantined_entries == 1u &&
+                  coord.stats().pinned_h2d_source_host_bytes == sbytes,
+              "#635 h2d-unknown: unknown fence passes fence_id=0 (no fabricated ID) and stays quarantined until full drain");
+
+        // close_session AND re-resume both STILL fail closed while completion_unknown is undrained!
+        check(!coord.close_session(hp2) && !coord.resume_session(hp2).ok &&
+                  be.free_calls == frees_before && be.live_host_bufs.size() == 1u,
+              "#635 h2d-unknown: close_session and re-resume blocked before full drain (0 premature frees)");
+
+        // Explicit full drain (fid == 0 -> true) unpins source, then close_session frees SWA source strictly ONCE!
+        check(coord.drain_quarantine([](uint64_t fid) { return fid == 0u; }) == 1u &&
+                  coord.stats().pinned_h2d_source_host_bytes == 0u &&
+                  coord.stats().pending_failed_free_vram_bytes == 0u &&
+                  be.free_calls == frees_before,
+              "#635 h2d-unknown: explicit full drain (fid==0) unpins SWA source cleanly");
+        check(coord.close_session(hp2) && be.free_calls == frees_before + 1u &&
+                  be.live_host_bufs.empty() && be.double_free_violations == 0u &&
+                  coord.stats().live_host_spill_bytes == 0u,
+              "#635 h2d-unknown: close_session after full drain releases SWA source strictly ONCE");
+    }
+
+    // Re-open & test monotonic incarnation ABA guard on reused session_id=42!
     const auto h2 = coord.create_active_session(42u, 4u, 0xDEADBEEFULL);
     check(h2.session_incarnation > h1.session_incarnation && h2.lease_seq > ok_res.new_handle.lease_seq,
           "#635 aba-reuse: reused session_id gets strictly greater incarnation & lease_seq");
