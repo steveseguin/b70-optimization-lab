@@ -14358,6 +14358,18 @@ def _windows_mem_available_mib() -> int:
     return status.avail_phys // (1024 * 1024)
 
 
+def _studio_registry_memory_kwargs() -> dict[str, Any]:
+    """Memory probe kwargs for a Studio ModelRegistry (host RAM on Windows, xpu-smi VRAM where present)."""
+    memory: dict[str, Any] = (
+        {"mem_available_mib_fn": _windows_mem_available_mib} if os.name == "nt" else {}
+    )
+    if os.name != "nt":
+        vram_probe = _residency().default_vram_free_mib_fn()
+        if vram_probe is not None:
+            memory["vram_free_mib_fn"] = vram_probe
+    return memory
+
+
 def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio: Any,
                   access: dict[str, Any]) -> int:
     """main() for --studio-config: a ModelRegistry instead of one ReplicaPool."""
@@ -14402,8 +14414,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
                 break
             resources.callback(signal.signal, sig, previous)
 
-        memory = {"mem_available_mib_fn": _windows_mem_available_mib} if os.name == "nt" else {}
-        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop), **memory)
+        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop),
+                                           **_studio_registry_memory_kwargs())
         _register_close(resources, "model registry", registry.close)
         audio_helper = tts_helper = None
         if args.audio_helper:

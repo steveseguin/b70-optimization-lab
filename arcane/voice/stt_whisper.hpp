@@ -20,11 +20,13 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1124,10 +1126,24 @@ struct SttEvent {
     uint64_t t0_ms = 0, t1_ms = 0; // stream time covered by the decoded audio
 };
 
+// Thrown by StreamingVadStt::push() when unread input cannot be queued: over kMaxBacklog, or out of
+// memory. The stream owns the first `accepted` samples of that call; resubmit only the rest.
+// If a failure caused it, that failure is attached (std::rethrow_if_nested). Nothing is attached
+// when push() refused the input because kMaxReadyEvents events are waiting to be collected.
+struct StreamBackpressure : std::runtime_error {
+    explicit StreamBackpressure(size_t n)
+        : std::runtime_error("StreamingVadStt: input backlog is full; only the first " + std::to_string(n) +
+                             " samples of this push were accepted"),
+          accepted(n) {}
+    size_t accepted;
+};
+
 // One instance per audio stream; several may share one WhisperSTT.
 class StreamingVadStt {
 public:
     static constexpr size_t kFrame = vad::SileroV5Runner::kWindow; // 512 samples = 32 ms
+    static constexpr size_t kMaxBacklog = WhisperSTT::kWindowSamples; // unread samples kept after a failure (30 s)
+    static constexpr size_t kMaxReadyEvents = 1024; // undelivered events that make push() deliver before scoring more
 
     using TranscribeFn = std::function<std::string(const std::vector<float>&)>;
     using ScoreFn = std::function<float(const float*, size_t)>;
@@ -1155,30 +1171,76 @@ public:
     }
 
     // Feeds any number of 16 kHz mono samples; returns the events they produced.
+    //
+    // If the speech scorer throws, the stream keeps the failed frame, the unread rest of the input
+    // and the events of the frames before it. Do not resubmit that input: the next push() or
+    // flush() scores it first, in order, and returns the kept events. Only StreamBackpressure
+    // hands input back.
+    //
+    // A recognizer or transition-callback error is not retried: its frame counts as consumed.
+    // What happens to the rest depends on where that frame came from:
+    //  - queued by an earlier failure: the remaining queue is kept, and this call's input is
+    //    queued behind it, in order. Do not resubmit it.
+    //  - supplied by this call (the queue was already empty): the unread rest of this call is dropped.
+    //
+    // Once kMaxReadyEvents events are undelivered, push() scores nothing: it queues the input and
+    // returns the events. If the input does not fit in the queue, it throws StreamBackpressure(0)
+    // and changes nothing. Resubmitting the same input then fails again; first collect the events
+    // with push(nullptr, 0), which scores nothing here, or with flush(), which also ends the utterance.
+    // std::bad_alloc while queueing at this limit means the input was not queued.
     std::vector<SttEvent> push(const float* pcm, size_t n) {
         if (pcm == nullptr && n > 0) throw std::invalid_argument("StreamingVadStt: null input");
         for (size_t i = 0; i < n; ++i) {
             if (!std::isfinite(pcm[i])) throw std::invalid_argument("StreamingVadStt: non-finite input sample");
         }
-        std::vector<SttEvent> events;
-        while (n > 0) {
-            const size_t take = std::min(n, kFrame - pending_.size());
-            pending_.insert(pending_.end(), pcm, pcm + take);
-            pcm += take;
-            n -= take;
-            if (pending_.size() == kFrame) process_pending(events);
+        if (ready_.size() >= kMaxReadyEvents) {
+            // Repeated failures kept these from being returned; hand them over before making more.
+            if (n > kMaxBacklog - backlog_.size()) {
+                throw StreamBackpressure(0);
+            }
+            backlog_.insert(backlog_.end(), pcm, pcm + n);
+            return std::exchange(ready_, {});
         }
-        return events;
+        const size_t total = n;
+        bool recovering = true; // until everything queued before this call is consumed
+        try {
+            drain_backlog(/*allow_partials=*/true);
+            recovering = false;
+            while (n > 0) {
+                const size_t take = std::min(n, kFrame - pending_.size());
+                pending_.insert(pending_.end(), pcm, pcm + take);
+                pcm += take;
+                n -= take;
+                if (pending_.size() == kFrame) process_pending(ready_);
+            }
+        } catch (...) {
+            // process_pending() leaves a full frame in pending_ only if it was not scored.
+            if (recovering || pending_.size() == kFrame) {
+                if (n > kMaxBacklog - backlog_.size()) std::throw_with_nested(StreamBackpressure(total - n));
+                const size_t prev_backlog = backlog_.size();
+                bool alloc_failed = false;
+                try {
+                    backlog_.insert(backlog_.end(), pcm, pcm + n);
+                } catch (const std::bad_alloc&) {
+                    backlog_.resize(prev_backlog);
+                    alloc_failed = true;
+                }
+                // Thrown outside the inner handler, so the nested cause is the original failure.
+                if (alloc_failed) std::throw_with_nested(StreamBackpressure(total - n));
+            }
+            throw;
+        }
+        return std::exchange(ready_, {});
     }
     std::vector<SttEvent> push(const std::vector<float>& pcm) { return push(pcm.data(), pcm.size()); }
 
     // End of input: closes an open utterance. Stream time and rev carry on afterwards.
     std::vector<SttEvent> flush() {
-        std::vector<SttEvent> events;
-        // Score pending_ before arming ResetGuard: a scorer error must leave the open
-        // utterance and pending tail intact so a later flush() retries them together.
+        // Score backlog_ and pending_ before arming ResetGuard: a scorer error must leave the open
+        // utterance and unread tail intact so a later flush() retries them together.
         // Skip intermediate partial decode during flush() because finalize() runs immediately below.
-        if (!pending_.empty()) process_pending(events, /*allow_partials=*/false);
+        drain_backlog(/*allow_partials=*/false);
+        if (!pending_.empty()) process_pending(ready_, /*allow_partials=*/false);
         struct ResetGuard {
             StreamingVadStt& self;
             ~ResetGuard() {
@@ -1190,15 +1252,17 @@ public:
             // ResetGuard above is already armed: callback or recognizer failure still closes
             // the utterance and resets VAD state.
             notify_vad(false, last_prob_);
-            finalize(events);
+            finalize(ready_);
         }
-        return events;
+        return std::exchange(ready_, {});
     }
 
-    // Back to a new stream: time and rev restart at zero, buffered audio is dropped.
+    // Back to a new stream: time and rev restart at zero, buffered audio and events are dropped.
     void reset() {
         end_utterance();
         pending_.clear();
+        backlog_.clear();
+        ready_.clear();
         samples_seen_ = 0;
         rev_ = 0;
         vad_.reset_state();
@@ -1231,6 +1295,17 @@ private:
             throw std::runtime_error("StreamingVadStt: VAD score is non-finite or outside [0, 1]");
         }
         return p;
+    }
+
+    // Consumes every full frame held in pending_ + backlog_; a shorter tail ends up in pending_.
+    void drain_backlog(bool allow_partials) {
+        for (;;) {
+            const auto end = backlog_.begin() + static_cast<std::ptrdiff_t>(std::min(backlog_.size(), kFrame - pending_.size()));
+            pending_.insert(pending_.end(), backlog_.begin(), end);
+            backlog_.erase(backlog_.begin(), end);
+            if (pending_.size() < kFrame) return;
+            process_pending(ready_, allow_partials);
+        }
     }
 
     // Consumes pending_ (a full frame, or the zero-padded tail on flush).
@@ -1358,7 +1433,9 @@ private:
     std::optional<detail::WhisperHypothesis> whisper_hypothesis_;
     ScoreFn score_;
     vad::SileroV5Runner vad_;
-    std::vector<float> pending_;           // samples short of a full frame
+    std::vector<float> pending_;           // samples short of a full frame, or a full frame whose score failed
+    std::deque<float> backlog_;            // unread input after pending_, kept by a failed push()
+    std::vector<SttEvent> ready_;          // events not yet returned; survives a throwing call
     std::deque<std::vector<float>> ring_;  // pre-roll and onset frames while idle
     std::vector<float> audio_;             // current utterance; always ends at samples_seen_
     uint64_t samples_seen_ = 0, rev_ = 0;

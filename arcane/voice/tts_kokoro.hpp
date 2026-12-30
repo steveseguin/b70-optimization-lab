@@ -984,6 +984,7 @@ public:
     }
 
     // Weight norm over dim 0, fused at load time: w = g * v / max(||v||, 1e-12).
+    // Throws if a derived weight is not a finite float, even though every stored value is.
     std::vector<float> get_weight_norm(const std::string& prefix, const std::vector<int64_t>& shape) {
         std::vector<float> v = get(prefix + ".weight_v", shape);
         const std::vector<float> g = get(prefix + ".weight_g", {shape[0], 1, 1});
@@ -992,8 +993,31 @@ public:
             float* row = v.data() + o * per;
             double ss = 0.0;
             for (size_t i = 0; i < per; ++i) ss += static_cast<double>(row[i]) * static_cast<double>(row[i]);
-            const float scale = static_cast<float>(static_cast<double>(g[o]) / std::max(std::sqrt(ss), 1e-12));
-            for (size_t i = 0; i < per; ++i) row[i] *= scale;
+            constexpr double kFloatMax = static_cast<double>(std::numeric_limits<float>::max());
+            const double scale_d = static_cast<double>(g[o]) / std::max(std::sqrt(ss), 1e-12);
+            bool ok = true;
+            if (std::isfinite(scale_d) && std::abs(scale_d) <= kFloatMax) {
+                const float scale = static_cast<float>(scale_d);
+                for (size_t i = 0; i < per; ++i) {
+                    const float w = row[i] * scale;
+                    ok = ok && std::isfinite(w);
+                    row[i] = w;
+                }
+            } else {
+                // A tiny or zero row: only the scale is out of float range, the product need not be.
+                for (size_t i = 0; i < per && ok; ++i) {
+                    const double wd = static_cast<double>(row[i]) * scale_d;
+                    ok = std::isfinite(wd) && std::abs(wd) <= kFloatMax; // checked before narrowing
+                    if (!ok) break;
+                    const float w = static_cast<float>(wd);
+                    ok = std::isfinite(w);
+                    row[i] = w;
+                }
+            }
+            if (!ok) {
+                throw std::invalid_argument("kokoro: weight norm gives a non-finite or unrepresentable weight: " + prefix +
+                                            " (row " + std::to_string(o) + ")");
+            }
         }
         ++weight_norm_pairs_;
         return v;

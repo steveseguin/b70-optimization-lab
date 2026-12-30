@@ -23,7 +23,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -110,6 +112,55 @@ def read_mem_available_mib(meminfo_path: str = "/proc/meminfo") -> int:
     except (OSError, ValueError, IndexError) as exc:
         raise RuntimeError(f"Cannot read MemAvailable from {meminfo_path}: {exc}") from exc
     raise RuntimeError(f"MemAvailable is missing from {meminfo_path}")
+
+
+_XPU_CARD_RE = re.compile(r"^(?:[0-9]+|[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])$")
+
+
+def read_xpu_smi_vram_free_mib(card: str) -> int | None:
+    """Free VRAM in MiB on an Intel XPU card via xpu-smi, or None when unavailable or invalid."""
+    exe = shutil.which("xpu-smi")
+    if not exe:
+        return None
+    card = str(card).strip()
+    if not _XPU_CARD_RE.fullmatch(card):
+        return None
+    try:
+        proc = subprocess.run([exe, "discovery", "-d", card, "-j"],
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=3.0, check=False)
+    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("memory_free_size_byte")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        try:
+            val = int(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if val < 0:
+        return None
+    return val // (1024 * 1024)
+
+
+def default_vram_free_mib_fn() -> Callable[[str], int | None] | None:
+    """Live xpu-smi VRAM probe on non-Windows hosts that ship xpu-smi, else None."""
+    if os.name != "nt" and shutil.which("xpu-smi"):
+        return read_xpu_smi_vram_free_mib
+    return None
 
 
 @dataclass
@@ -646,7 +697,7 @@ class ModelRegistry:
 
     def __init__(self, config: StudioConfig, spawn_fn: Callable[[ModelSpec], Any], *,
                  mem_available_mib_fn: Callable[[], int] = read_mem_available_mib,
-                 vram_free_mib_fn: Callable[[str], int] | None = None,
+                 vram_free_mib_fn: Callable[[str], int | None] | None = None,
                  clock_fn: Callable[[], float] = time.monotonic,
                  swap_used_mib_fn: Callable[[], int] | None = None,
                  ram_integrity_fn: Callable[[], Any] | None = None) -> None:
@@ -782,14 +833,25 @@ class ModelRegistry:
             )
         return math.ceil(total_bytes / (1024 * 1024))
 
-    def _shortfall(self, entry: ModelEntry) -> tuple[str, str, str] | None:
-        """(reason, card, message) for the first budget this model breaks, or None when it fits."""
+    def _read_vram_free(self, card: str) -> int | None:
+        if self._vram_free is None:
+            return None
+        raw = self._vram_free(card)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+        return None
+
+    def _shortfall_detail(self, entry: ModelEntry, *,
+                          require_measured_cards: set[str] | None = None
+                          ) -> tuple[str, str, str, bool] | None:
+        """(reason, card, message, measured) for the first budget shortfall, or None when it fits."""
         spec, budget = entry.spec, self.config.budget
         swap_growth = self._swap_growth_mib()
         if swap_growth > budget.max_swap_growth_mib:
             return ("swap_growth_exceeded", "",
                     f"{spec.id} blocked by swap growth: {swap_growth} MiB used above the "
-                    f"{self._baseline_swap_mib} MiB baseline exceeds the {budget.max_swap_growth_mib} MiB limit")
+                    f"{self._baseline_swap_mib} MiB baseline exceeds the {budget.max_swap_growth_mib} MiB limit",
+                    False)
         # Check host RAM headroom before VRAM so a host-RAM-short load unloads (never parks) victims.
         # A parked model's own slabs already sit in anonymous RAM (already deducted from MemAvailable)
         # and unparking releases its warm-budget share rather than claiming more, so only the floor applies.
@@ -803,27 +865,38 @@ class ModelRegistry:
             return ("insufficient_host_ram", "",
                     f"{spec.id} needs {host_need} MiB of host RAM above the {budget.mem_available_floor_mib} MiB "
                     f"floor plus {warm_headroom_mib} MiB remaining warm budget ({parked_ram_mib} MiB already parked "
-                    f"of {budget.warm_ram_budget_mib} MiB); {available} MiB is available")
+                    f"of {budget.warm_ram_budget_mib} MiB); {available} MiB is available", False)
         cards = _cards(spec)
         need = math.ceil(spec.vram_est_mib / len(cards))
         for card in cards:
             residents = self._residents(card, entry)
-            free = self._vram_free(card) if self._vram_free is not None else None
-            if free is None:
+            free = self._read_vram_free(card)
+            measured = free is not None
+            if not measured:
+                if require_measured_cards and card in require_measured_cards:
+                    return ("vram_probe_unavailable", card,
+                            f"{spec.id} cannot verify free VRAM on card {card}: live probe unavailable", False)
                 free = budget.card_total_mib - sum(map(self._card_share, residents))
             free -= budget.vram_reserve_mib + (budget.second_process_margin_mib if residents else 0)
             if need > free:
                 return ("insufficient_vram", card,
-                        f"{spec.id} needs {need} MiB of VRAM on card {card}; {max(0, free)} MiB is available")
+                        f"{spec.id} needs {need} MiB of VRAM on card {card}; {max(0, free)} MiB is available",
+                        measured)
         return None
 
-    def _claim_victim(self, entry: ModelEntry, card: str) -> ModelEntry | None:
+    def _shortfall(self, entry: ModelEntry) -> tuple[str, str, str] | None:
+        """(reason, card, message) for the first budget this model breaks, or None when it fits."""
+        detail = self._shortfall_detail(entry)
+        return None if detail is None else detail[:3]
+
+    def _claim_victim(self, entry: ModelEntry, card: str,
+                      *, measured: bool = False) -> ModelEntry | None:
         """Mark the least recently used idle, unpinned model as draining. An empty card means any card."""
         with self._lock:
             idle = [e for e in self.entries.values()
                     if e is not entry and e.pool is not None and e.state == "ready"
                     and e.in_flight == 0 and not e.spec.pin and (not card or card in _cards(e.spec))]
-            if card and self._vram_free is None:
+            if card and not measured:
                 # Tracked VRAM is plain arithmetic. Keep idle models when closing all of them would not help.
                 budget = self.config.budget
                 kept = [e for e in self._residents(card, entry) if e not in idle]
@@ -849,6 +922,21 @@ class ModelRegistry:
             idle = [e for e in self.entries.values()
                     if e is not entry and e.state == "parked" and e.pool is not None
                     and e.in_flight == 0 and not e.spec.pin]
+            victim = min(idle, key=lambda e: e.last_used_s, default=None)
+            if victim is not None:
+                victim.state = "draining"
+            return victim
+
+    def _claim_parked_vram_victim(self, entry: ModelEntry, card: str) -> ModelEntry | None:
+        """Oldest idle unpinned parked model on the constrained card, marked draining.
+
+        Parked worker processes can still pin residual VRAM (e.g. BO cache) that only process exit frees.
+        """
+        with self._lock:
+            idle = [e for e in self.entries.values()
+                    if e is not entry and e.state == "parked" and e.pool is not None
+                    and e.in_flight == 0 and not e.spec.pin
+                    and (not card or card in _cards(e.spec))]
             victim = min(idle, key=lambda e: e.last_used_s, default=None)
             if victim is not None:
                 victim.state = "draining"
@@ -919,23 +1007,39 @@ class ModelRegistry:
             victim.state = "parked"
 
     def _make_room(self, entry: ModelEntry, cancel_event: threading.Event | None = None) -> None:
-        while (short := self._shortfall(entry)) is not None:
-            reason, card, message = short
+        measured_reclaimed_cards: set[str] = set()
+        while (short := self._shortfall_detail(
+                entry, require_measured_cards=measured_reclaimed_cards)) is not None:
+            reason, card, message, measured = short
             self._check_wanted(cancel_event)
             if reason == "swap_growth_exceeded":
                 # Swap growth is a host-wide alarm; evicting healthy idle models cannot fix it.
                 raise BudgetExceededError(message, reason)
+            if reason == "vram_probe_unavailable":
+                # Reclaim on this card already trusted a live probe; never fall back to estimates after it went dark.
+                raise BudgetExceededError(message, "insufficient_vram")
             # A stopped engine frees its memory without costing a healthy model its place.
             if not self._drop_retired(entry):
-                if reason == "insufficient_vram":
-                    victim = self._claim_victim(entry, card)
-                else:
-                    # Host RAM is short: reclaim anonymous slabs of parked models before killing live workers.
-                    victim = self._claim_parked_victim(entry) or self._claim_victim(entry, "")
+                reclaim_parked = False
+                victim = None
+                if reason == "insufficient_vram" and measured:
+                    # Real measured shortfall: reclaim residual parked VRAM on this card before evicting
+                    # additional healthy ready models. A parked pool is closed, never re-parked.
+                    victim = self._claim_parked_vram_victim(entry, card)
+                    if victim is not None:
+                        reclaim_parked = True
+                if victim is None:
+                    if reason == "insufficient_vram":
+                        victim = self._claim_victim(entry, card, measured=measured)
+                    else:
+                        # Host RAM is short: reclaim anonymous slabs of parked models before killing live workers.
+                        victim = self._claim_parked_victim(entry) or self._claim_victim(entry, "")
                 if victim is None:
                     raise BudgetExceededError(message, reason)
+                if reason == "insufficient_vram" and measured:
+                    measured_reclaimed_cards.add(card)
                 try:
-                    if reason == "insufficient_vram":
+                    if reason == "insufficient_vram" and not reclaim_parked:
                         self._maybe_park(victim)
                     with self._lock:
                         still_draining = victim.state == "draining"
@@ -949,9 +1053,14 @@ class ModelRegistry:
                     # Its engine may still be alive and holding memory. Do not start another one beside it.
                     raise BudgetExceededError(f"{message}; {victim.spec.id} could not be unloaded", reason) from exc
             deadline = time.monotonic() + _RELEASE_WAIT_S
-            while (self._vram_free is not None or not card) and time.monotonic() < deadline:
-                if self._shortfall(entry) is None:
+            while (measured or card in measured_reclaimed_cards or not card) and time.monotonic() < deadline:
+                detail = self._shortfall_detail(entry, require_measured_cards=measured_reclaimed_cards)
+                if detail is None:
                     return
+                if detail[0] == "vram_probe_unavailable":
+                    raise BudgetExceededError(detail[2], "insufficient_vram")
+                if detail[0] == "insufficient_vram" and not detail[3]:
+                    break
                 time.sleep(0.05)
 
     # Loading and unloading -----------------------------------------------------------------------------------

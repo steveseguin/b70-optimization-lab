@@ -1473,6 +1473,308 @@ TEST_CASE(streaming_flush_and_rollover_exception_safety) {
     CHECK(consumed_frames > 0 && rev_ev[0].t1_ms > rev_ev[0].t0_ms);
 }
 
+// A stream whose scorer fails on chosen calls. It logs every accepted frame and every decode.
+struct FlakyStream {
+    static constexpr size_t F = StreamingVadStt::kFrame;
+    std::vector<size_t> fail_on;  // 1-based scorer calls that throw
+    std::vector<float> accepted;  // first sample of each frame scored successfully
+    std::vector<std::vector<float>> decodes;
+    std::vector<SttEvent> events; // everything delivered
+    size_t score_calls = 0;
+    bool fail_transcribe = false;
+    StreamingVadStt v;
+
+    static StreamingConfig config() {
+        StreamingConfig c;
+        c.onset_frames = 1;
+        c.partial_interval_frames = 1; // every accepted speech frame yields events
+        return c;
+    }
+    explicit FlakyStream(std::vector<size_t> fail, StreamingConfig cfg = config())
+        : fail_on(std::move(fail)),
+          v([this](const std::vector<float>& a) {
+                decodes.push_back(a);
+                if (fail_transcribe) throw std::runtime_error("transcribe boom");
+                return "n" + std::to_string(a.size());
+            },
+            [this](const float* p, size_t n) -> float {
+                ++score_calls;
+                if (std::find(fail_on.begin(), fail_on.end(), score_calls) != fail_on.end()) throw std::runtime_error("scorer boom");
+                accepted.push_back(p[0]);
+                return Script::score(p, n);
+            }, cfg) {}
+    FlakyStream(const FlakyStream&) = delete;
+
+    // Runs one call; returns its error text, or "" after collecting its events.
+    std::string call(const std::function<std::vector<SttEvent>()>& f) {
+        try {
+            const auto e = f();
+            events.insert(events.end(), e.begin(), e.end());
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+        return {};
+    }
+    std::string push(const std::vector<float>& pcm) { return call([&] { return v.push(pcm); }); }
+    std::string flush() { return call([&] { return v.flush(); }); }
+};
+
+bool same_events(const std::vector<SttEvent>& a, const std::vector<SttEvent>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const SttEvent& x, const SttEvent& y) {
+        return x.type == y.type && x.text == y.text && x.rev == y.rev && x.t0_ms == y.t0_ms && x.t1_ms == y.t1_ms;
+    });
+}
+std::vector<float> slice(const std::vector<float>& v, size_t begin, size_t end) {
+    return {v.begin() + static_cast<std::ptrdiff_t>(begin), v.begin() + static_cast<std::ptrdiff_t>(end)};
+}
+
+TEST_CASE(streaming_multi_frame_push_survives_scorer_failure) {
+    constexpr size_t F = Script::F;
+    Script s;
+    s.frames(4, 0.9f);
+    const std::vector<float> three = slice(s.pcm, 0, 3 * F), fourth = slice(s.pcm, 3 * F, 4 * F);
+    const std::vector<float> marks = {s.pcm[0], s.pcm[F], s.pcm[2 * F], s.pcm[3 * F]};
+
+    // Control: no failure.
+    FlakyStream ctrl({});
+    CHECK(three.size() == 1536 && ctrl.push(three).empty());
+    CHECK(ctrl.score_calls == 3 && ctrl.events.size() == 3);
+    for (size_t i = 0; i < 3; ++i) {
+        const SttEvent& e = ctrl.events[i];
+        CHECK(e.type == "partial" && e.rev == i + 1 && e.t0_ms == 0 && e.t1_ms == 32 * (i + 1));
+    }
+    CHECK(ctrl.push(fourth).empty() && ctrl.flush().empty());
+    CHECK(ctrl.events.size() == 5 && ctrl.events.back().type == "final" && ctrl.events.back().rev == 5);
+    CHECK(ctrl.events.back().t1_ms == 128 && ctrl.decodes.back() == s.pcm && ctrl.accepted == marks);
+
+    // Failure on frame 1, 2 or 3, once or twice in a row; recovery by a push with or without new
+    // input. The delivered events and decoded audio must equal the control exactly.
+    for (size_t k = 1; k <= 3; ++k) {
+        for (size_t failures : {size_t{1}, size_t{2}}) {
+            for (bool empty_retry : {false, true}) {
+                std::vector<size_t> fail;
+                for (size_t i = 0; i < failures; ++i) fail.push_back(k + i);
+                FlakyStream f(fail);
+                CHECK(f.push(three) == "scorer boom" && f.events.empty() && f.accepted.size() == k - 1);
+                if (failures == 2) CHECK(f.push({}) == "scorer boom" && f.accepted.size() == k - 1);
+                if (empty_retry) CHECK(f.push({}).empty() && f.events.size() == 3);
+                CHECK(f.push(fourth).empty() && f.events.size() == 4);
+                CHECK(f.flush().empty());
+                CHECK_MSG(same_events(f.events, ctrl.events) && f.decodes == ctrl.decodes && f.accepted == marks,
+                          "fail on frame " << k << " x" << failures << ": " << f.events.size() << " events");
+                CHECK(f.score_calls == 4 + failures && !f.v.in_speech() && f.v.flush().empty());
+            }
+        }
+    }
+
+    // Input that arrives while the scorer still fails joins the queue in order.
+    FlakyStream q({2, 3});
+    CHECK(q.push(three) == "scorer boom" && q.push(fourth) == "scorer boom" && q.push({}).empty() && q.flush().empty());
+    CHECK(same_events(q.events, ctrl.events) && q.decodes == ctrl.decodes && q.accepted == marks);
+
+    // Unaligned input: 100 samples already pending, and a tail short of a frame.
+    FlakyStream u({2});
+    CHECK(u.push(slice(s.pcm, 0, 100)).empty() && u.push(slice(s.pcm, 100, 3 * F + 7)) == "scorer boom");
+    CHECK(u.push(slice(s.pcm, 3 * F + 7, 4 * F)).empty() && u.flush().empty());
+    CHECK(same_events(u.events, ctrl.events) && u.decodes == ctrl.decodes);
+}
+
+TEST_CASE(streaming_multi_frame_recovery_by_flush) {
+    constexpr size_t F = Script::F;
+    Script s;
+    s.frames(3, 0.9f);
+    for (size_t k = 1; k <= 3; ++k) {
+        for (size_t tail : {size_t{0}, size_t{200}}) {
+            FlakyStream f({k, k + 1});
+            std::vector<float> in = s.pcm;
+            in.insert(in.end(), tail, 0.9f);
+            CHECK(f.push(in) == "scorer boom" && f.flush() == "scorer boom" && f.accepted.size() == k - 1);
+            CHECK(f.v.in_speech() == (k > 1) && f.flush().empty());
+            // Partials of the frames before the failure, then the final: flush() decodes only once.
+            CHECK_MSG(f.events.size() == k && f.decodes.size() == k, f.events.size() << " events, fail on frame " << k);
+            for (size_t i = 0; i < k; ++i) CHECK(f.events[i].rev == i + 1 && f.events[i].type == (i + 1 == k ? "final" : "partial"));
+            CHECK(f.events.back().t0_ms == 0 && f.events.back().t1_ms == in.size() / 16 && f.decodes.back() == in);
+            CHECK(!f.v.in_speech() && f.v.flush().empty());
+        }
+    }
+
+    // reset() drops queued input and undelivered events, and restarts time and rev.
+    FlakyStream r({2});
+    CHECK(r.push(s.pcm) == "scorer boom");
+    r.v.reset();
+    CHECK(r.v.flush().empty() && r.score_calls == 2);
+    CHECK(r.push(slice(s.pcm, 0, F)).empty() && r.events.size() == 1 && r.events[0].rev == 1 && r.events[0].t1_ms == 32);
+}
+
+TEST_CASE(streaming_recovery_crosses_overhang_and_rollover) {
+    constexpr size_t F = Script::F;
+    StreamingConfig cfg = FlakyStream::config();
+    cfg.pre_roll_frames = 1;
+    cfg.overhang_frames = 2;
+    cfg.max_utterance_samples = 6 * F;
+    cfg.partial_interval_frames = 2;
+    Script s;
+    s.frames(2, 0.0f);
+    s.frames(9, 0.9f); // rolls over
+    s.frames(3, 0.0f); // closes
+    s.frames(3, 0.9f);
+    FlakyStream ctrl({}, cfg);
+    CHECK(ctrl.push(s.pcm).empty() && ctrl.flush().empty());
+    CHECK(std::count_if(ctrl.events.begin(), ctrl.events.end(), [](const SttEvent& e) { return e.type == "final"; }) == 3);
+    for (size_t k = 1; k <= s.pcm.size() / F; ++k) {
+        FlakyStream f({k}, cfg);
+        CHECK(f.push(s.pcm) == "scorer boom" && f.push({}).empty() && f.flush().empty());
+        CHECK_MSG(same_events(f.events, ctrl.events) && f.decodes == ctrl.decodes && f.accepted == ctrl.accepted,
+                  "fail on frame " << k);
+    }
+}
+
+TEST_CASE(streaming_recognizer_errors_are_not_retried) {
+    constexpr size_t F = Script::F;
+    Script s;
+    s.frames(4, 0.9f);
+
+    // Without a scorer failure the failed decode is not repeated and nothing is queued.
+    FlakyStream plain({});
+    plain.fail_transcribe = true;
+    CHECK(plain.push(slice(s.pcm, 0, 3 * F)) == "transcribe boom" && plain.decodes.size() == 1);
+    plain.fail_transcribe = false;
+    CHECK(plain.push({}).empty() && plain.decodes.size() == 1 && plain.score_calls == 1 && plain.events.empty());
+
+    // While queued input is being recovered, a recognizer error consumes only its own frame.
+    // Later queued frames, the new input and the undelivered event all survive.
+    FlakyStream f({2});
+    CHECK(f.push(slice(s.pcm, 0, 3 * F)) == "scorer boom");
+    f.fail_transcribe = true;
+    CHECK(f.push(slice(s.pcm, 3 * F, 4 * F)) == "transcribe boom" && f.accepted.size() == 2); // frame 2
+    CHECK(f.push({}) == "transcribe boom" && f.accepted.size() == 3);                         // frame 3
+    f.fail_transcribe = false;
+    CHECK(f.push({}).empty() && f.accepted.size() == 4 && f.decodes.size() == 4);
+    CHECK(f.events.size() == 2 && f.events[0].rev == 1 && f.events[0].t1_ms == 32);
+    CHECK(f.events[1].rev == 2 && f.events[1].t1_ms == 128 && f.decodes.back() == s.pcm);
+
+    // The same holds when the error hits the last queued frame.
+    FlakyStream last({1});
+    CHECK(last.push(slice(s.pcm, 0, F)) == "scorer boom");
+    last.fail_transcribe = true;
+    CHECK(last.push(slice(s.pcm, F, 3 * F)) == "transcribe boom" && last.accepted.size() == 1);
+    last.fail_transcribe = false;
+    CHECK(last.push({}).empty() && last.accepted.size() == 3 && last.decodes.back() == slice(s.pcm, 0, 3 * F));
+}
+
+TEST_CASE(streaming_backlog_is_bounded) {
+    constexpr size_t F = Script::F, kCap = StreamingVadStt::kMaxBacklog;
+    StreamingConfig cfg = FlakyStream::config();
+    cfg.partial_interval_frames = 0;
+    const auto accepted_by = [](FlakyStream& f, const std::vector<float>& in) {
+        try {
+            (void)f.v.push(in);
+        } catch (const StreamBackpressure& e) {
+            bool nested = false;
+            try { std::rethrow_if_nested(e); } catch (const std::runtime_error& c) { nested = std::string(c.what()) == "scorer boom"; }
+            CHECK(nested && std::string(e.what()).find("backlog is full") != std::string::npos);
+            return e.accepted;
+        }
+        throw std::runtime_error("expected StreamBackpressure");
+    };
+    Script s;
+    s.frames(kCap / F + 4, 0.9f);
+
+    // A longer push is fine as long as nothing fails.
+    FlakyStream ctrl({}, cfg);
+    CHECK(s.pcm.size() > kCap + 2 * F && ctrl.push(s.pcm).empty() && ctrl.flush().empty());
+
+    // One sample over the cap: the rest is handed back and resubmitting it loses nothing.
+    FlakyStream over({2}, cfg);
+    const std::vector<float> in = slice(s.pcm, 0, 2 * F + kCap + 1);
+    CHECK(accepted_by(over, in) == 2 * F);
+    CHECK(over.push(slice(s.pcm, 2 * F, s.pcm.size())).empty() && over.flush().empty());
+    CHECK(same_events(over.events, ctrl.events) && over.decodes == ctrl.decodes && over.accepted == ctrl.accepted);
+
+    // Exactly the cap is queued. Further input is refused while the scorer fails, but every
+    // refused push still retries, so the stream recovers by itself.
+    FlakyStream full({2, 3}, cfg);
+    CHECK(full.push(slice(s.pcm, 0, 2 * F + kCap)) == "scorer boom");
+    const std::vector<float> rest = slice(s.pcm, 2 * F + kCap, s.pcm.size());
+    CHECK(accepted_by(full, rest) == 0);
+    CHECK(full.push(rest).empty() && full.flush().empty());
+    CHECK(same_events(full.events, ctrl.events) && full.decodes == ctrl.decodes && full.accepted == ctrl.accepted);
+
+    // A scorer that fails every other call never lets a push succeed. Undelivered events are then
+    // handed over at the limit instead of growing without end, and none is lost or repeated.
+    std::vector<size_t> odd;
+    for (size_t i = 1; i < 6000; i += 2) odd.push_back(i);
+    FlakyStream alt(odd);
+    size_t throws = 0, frames = 0;
+    for (; alt.events.empty() && frames < 2000; ++frames) throws += !alt.push(std::vector<float>(F, 0.9f)).empty();
+    CHECK_MSG(throws + 1 == frames && alt.events.size() >= StreamingVadStt::kMaxReadyEvents &&
+                  alt.events.size() < StreamingVadStt::kMaxReadyEvents + 4, alt.events.size() << " events, " << frames << " frames");
+    alt.fail_on.clear();
+    CHECK(alt.flush().empty() && alt.accepted.size() == frames && alt.events.back().t1_ms == 32 * frames);
+    for (size_t i = 0; i < alt.events.size(); ++i) CHECK(alt.events[i].rev == i + 1);
+}
+
+// Input that does not fit in the queue must not get past the kMaxReadyEvents limit.
+TEST_CASE(streaming_ready_events_are_bounded_when_input_does_not_fit) {
+    constexpr size_t F = Script::F, kCap = StreamingVadStt::kMaxBacklog, kMaxReady = StreamingVadStt::kMaxReadyEvents;
+    StreamingConfig cfg = FlakyStream::config(); // one event per speech frame
+    cfg.pre_roll_frames = 1;
+    cfg.max_utterance_samples = 8 * F; // short utterances keep the logged decodes small
+    const auto refused = [](FlakyStream& f, const std::vector<float>& in) {
+        const size_t calls = f.score_calls, decodes = f.decodes.size();
+        try {
+            (void)f.v.push(in);
+        } catch (const StreamBackpressure& e) {
+            bool nested = false;
+            try { std::rethrow_if_nested(e); } catch (...) { nested = true; }
+            // Nothing was scored or decoded, so no event was added.
+            return e.accepted == 0 && !nested && f.score_calls == calls && f.decodes.size() == decodes;
+        }
+        return false;
+    };
+    const auto in_order = [](const std::vector<SttEvent>& ev) {
+        for (size_t i = 0; i < ev.size(); ++i) if (ev[i].rev != i + 1) return false;
+        return true;
+    };
+
+    // (a) Every push is longer than the queue and fails on its last frame.
+    const size_t per_push = kCap / F + 1;
+    const std::vector<float> longer(per_push * F, 0.9f);
+    CHECK(longer.size() > kCap);
+    FlakyStream a({per_push, 2 * per_push}, cfg); // the second push retries the first one's last frame
+    size_t failed = 0;
+    while (failed < 10 && a.push(longer) == "scorer boom") {
+        ++failed;
+        a.fail_on = {a.score_calls + per_push + 1};
+    }
+    CHECK_MSG(failed == 2, failed << " pushes were scored");
+    for (int i = 0; i < 3; ++i) CHECK(refused(a, longer));
+    const size_t a_calls = a.score_calls;
+    CHECK(a.events.empty() && a.v.push(nullptr, 0).size() >= kMaxReady && a.score_calls == a_calls);
+    // The limit is lifted and the kept frame is still there.
+    a.fail_on.clear();
+    CHECK(a.push({}).empty() && a.score_calls == a_calls + 1 && a.accepted.size() == 2 * per_push);
+    CHECK(a.push(longer).empty() && a.flush().empty() && a.accepted.size() == 3 * per_push);
+
+    // (b) The queue is full and every push scores one frame, then fails on the next.
+    std::vector<size_t> odd;
+    for (size_t i = 1; i < 6000; i += 2) odd.push_back(i);
+    FlakyStream b(odd, cfg);
+    CHECK(b.push(std::vector<float>(F + kCap, 0.9f)) == "scorer boom" && b.accepted.empty());
+    const std::vector<float> frame(F, 0.9f);
+    size_t pushed = 0;
+    while (pushed < 2 * kMaxReady && b.push(frame) == "scorer boom") ++pushed;
+    CHECK_MSG(pushed >= kMaxReady / 2 && pushed <= kMaxReady && b.accepted.size() == pushed, pushed << " pushes were scored");
+    for (int i = 0; i < 3; ++i) CHECK(refused(b, frame));
+    const size_t b_calls = b.score_calls;
+    CHECK(b.push({}).empty() && b.score_calls == b_calls);
+    CHECK_MSG(b.events.size() >= kMaxReady && b.events.size() < kMaxReady + 4 && in_order(b.events), b.events.size() << " events");
+    // Refused input was not queued; everything else is delivered once, in order.
+    b.fail_on.clear();
+    CHECK(b.push({}).empty() && b.flush().empty() && in_order(b.events));
+    CHECK_MSG(b.events.back().t1_ms == (F + kCap + pushed * F) / 16, b.events.back().t1_ms << " ms");
+}
+
 // ---------------------------------------------------------------------------
 // Real weights
 // ---------------------------------------------------------------------------

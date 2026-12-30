@@ -19,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2499,6 +2500,67 @@ TEST_CASE(ws_silero_24k_commit_flushes_and_resets_resampler) {
     auto fin2 = commit_and_get_final(15000);
     CHECK_MSG(fin2.at("t1_ms").as_u64() == 1000, "second 24 kHz commit t1_ms=" << fin2.at("t1_ms").as_u64() << " expected 1000");
     w->close();
+}
+
+// The stream refuses input once 30 s are queued behind a failing VAD. The session must then end with
+// an explicit error and close code 1011 instead of going on with a gap in the audio.
+TEST_CASE(ws_stream_backpressure_ends_session_with_1011) {
+    SharedModels::instance().init();
+    auto& m = SharedModels::instance();
+    // Finite weights whose output logit overflows on every frame, so each score fails.
+    vad::SileroV5Runner failing;
+    for (const auto& spec : vad::SileroV5Runner::required_tensors()) {
+        size_t numel = 1;
+        for (int64_t d : spec.shape) numel *= static_cast<size_t>(d);
+        const std::string name = spec.name;
+        const float v = name.starts_with("final_conv.") ? std::numeric_limits<float>::max()
+                      : name.starts_with("lstm_cell.bias") ? 1.0f : 0.0f;
+        failing.set_weight(name, std::vector<float>(numel, v), spec.shape);
+    }
+    CHECK(failing.ready());
+    srv_ns::VoiceServer srv(base_cfg(), &m.g, m.tts.get(), m.whisper.get(), &failing);
+    srv.start();
+
+    // Each message is answered by exactly one error, so the exchange is in lockstep.
+    const auto send_audio = [](WsClient& w, size_t samples) {
+        w.send_binary(std::string(samples * 2, '\0'));
+        return w.recv_next_json("error");
+    };
+    const auto expect_backpressure = [](WsClient& w, const weights::json_detail::JsonValue& j, const std::string& op) {
+        CHECK(j.obj.count("code") && j.at("code").text == "stream_backpressure");
+        const std::string msg = j.at("message").text;
+        CHECK_MSG(msg.starts_with(op + ": ") && msg.find("backlog is full") != std::string::npos &&
+                      msg.find("; cause: ") != std::string::npos && msg.find("non-finite pre-sigmoid logit") != std::string::npos, msg);
+        CHECK(w.expect_close() == 1011);
+        const WsFrame end = w.recv_frame(10000);
+        CHECK(!end.got && end.eof);
+    };
+    constexpr size_t kMsg = 65536, kCap = stt::StreamingVadStt::kMaxBacklog, kFrame = stt::StreamingVadStt::kFrame;
+
+    // Binary message: one frame is held for retry and the rest is queued until it no longer fits.
+    auto w = WsClient::connect_to(srv.port());
+    (void)w->recv_json_type("ready");
+    size_t sent = 0;
+    for (; sent + kMsg <= kFrame + kCap; sent += kMsg) CHECK(!send_audio(*w, kMsg).obj.count("code"));
+    expect_backpressure(*w, send_audio(*w, kMsg), "streaming audio error");
+
+    // Commit: the 24 kHz audio fits, but the 21 samples still inside the resampler do not (room for 9).
+    auto c = WsClient::connect_to(srv.port());
+    (void)c->recv_json_type("ready");
+    c->send_text("{\"type\":\"config\",\"sample_rate\":24000}");
+    for (size_t left = (kFrame + kCap) * 3 / 2 + 18; left > 0;) {
+        const size_t n = std::min(left, kMsg);
+        CHECK(!send_audio(*c, n).obj.count("code"));
+        left -= n;
+    }
+    c->send_text("{\"type\":\"commit\"}");
+    expect_backpressure(*c, c->recv_next_json("error"), "commit failed");
+
+    // Only those sessions ended.
+    auto again = WsClient::connect_to(srv.port());
+    (void)again->recv_json_type("ready");
+    again->close();
+    srv.stop();
 }
 
 TEST_CASE(http_l16_big_endian_mime_rate_and_transcribe_dos_caps) {

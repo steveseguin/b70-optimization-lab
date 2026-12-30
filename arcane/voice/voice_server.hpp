@@ -2134,6 +2134,22 @@ private:
             ::shutdown(fd_, net::write_side);
         }
 
+        // The stream refused input the resampler has already consumed, so the audio has a gap that
+        // cannot be repaired. Report it and end the session.
+        void fail_backpressure(const char* op, const stt::StreamBackpressure& e) {
+            std::string msg = std::string(op) + ": " + e.what();
+            try {
+                std::rethrow_if_nested(e);
+            } catch (const std::exception& ne) {
+                msg += std::string("; cause: ") + ne.what();
+            } catch (...) {
+                msg += "; cause: unknown error";
+            }
+            send_error_code("stream_backpressure", msg);
+            close_with(1011);
+            write_failed_.store(true, std::memory_order_release); // run() returns; nothing else is sent
+        }
+
         void echo_close_and_finish(const uint8_t* data, size_t n) {
             {
                 std::lock_guard<std::mutex> lk(send_mu_);
@@ -2359,6 +2375,8 @@ private:
                                 send_stt_events(end_ev, "commit");
                             }
                         }
+                    } catch (const stt::StreamBackpressure& e) {
+                        fail_backpressure("commit failed", e);
                     } catch (const std::exception& e) {
                         send_error(std::string("commit failed: ") + e.what());
                     }
@@ -2443,6 +2461,8 @@ private:
                 std::vector<float> pcm = sample_rate_ == 16000 ? std::move(src_pcm) : resampler_->push(src_pcm);
                 auto ev = vad_->push(pcm);
                 send_stt_events(ev, "vad");
+            } catch (const stt::StreamBackpressure& e) {
+                fail_backpressure("streaming audio error", e);
             } catch (const std::exception& e) {
                 send_error(std::string("streaming audio error: ") + e.what());
             }

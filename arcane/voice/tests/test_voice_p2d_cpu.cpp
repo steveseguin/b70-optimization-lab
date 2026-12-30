@@ -483,6 +483,81 @@ TEST_CASE(weight_norm_fusion) {
     CHECK_THROWS(bad_bag.get_weight_norm("a", {2, 3, 4}));
 }
 
+// Fuses one weight-norm pair "a" of `g.size()` equally long rows.
+std::vector<float> fuse_rows(const std::vector<float>& g, const std::vector<float>& v) {
+    TempDir tmp;
+    const std::string path = tmp.path + "/wn.safetensors";
+    const int64_t rows = static_cast<int64_t>(g.size()), per = static_cast<int64_t>(v.size()) / rows;
+    write_raw_safetensors(path, {{"a.weight_g", "F32", {rows, 1, 1}, f32_bytes(g)},
+                                 {"a.weight_v", "F32", {rows, 1, per}, f32_bytes(v)}});
+    detail::TensorBag bag(path);
+    auto w = bag.get_weight_norm("a", {rows, 1, per});
+    CHECK(bag.used() == 2 && bag.weight_norm_pairs() == 1 && bag.unused().empty());
+    return w;
+}
+
+TEST_CASE(weight_norm_extreme_rows_stay_finite) {
+    constexpr float kMax = std::numeric_limits<float>::max();
+    const auto near = [](float got, double want) { return std::fabs(static_cast<double>(got) / want - 1.0) < 1e-6; };
+
+    // The scale of these rows overflows float although the fused weights do not.
+    auto w = fuse_rows({3e38f}, {1e-20f});
+    CHECK_MSG(near(w[0], 3e30), "clamped norm, got " << w[0]); // 1e-20 * 3e38 / 1e-12
+    w = fuse_rows({-3e38f}, {1e-20f});
+    CHECK_MSG(near(w[0], -3e30), "negative g, got " << w[0]);
+    w = fuse_rows({3e38f}, {0.0f, 0.0f, 0.0f});
+    for (float x : w) CHECK_MSG(x == 0.0f, "zero row, got " << x);
+    w = fuse_rows({-3e38f}, {3e-5f, -4e-5f}); // norm 5e-5, above the clamp
+    CHECK_MSG(near(w[0], -1.8e38) && near(w[1], 2.4e38), "got " << w[0] << " " << w[1]);
+
+    // An extreme row does not disturb its ordinary neighbours, which keep the plain float path.
+    const std::vector<float> g = {3.5f, 3e38f, -0.75f, 0.0f, 4.0f};
+    const std::vector<float> v = {0.3f, -1.7f, 2.9f, 1e-20f, 0.0f, -1e-20f, -0.8f, 0.1f, 1e-3f, 5.0f, 6.0f, 7.0f, 3.0f, 0.0f, 0.0f};
+    w = fuse_rows(g, v);
+    for (size_t r = 0; r < g.size(); ++r) {
+        double ss = 0.0;
+        for (size_t i = 0; i < 3; ++i) ss += static_cast<double>(v[r * 3 + i]) * static_cast<double>(v[r * 3 + i]);
+        const double scale_d = static_cast<double>(g[r]) / std::max(std::sqrt(ss), 1e-12);
+        for (size_t i = 0; i < 3; ++i) {
+            const float got = w[r * 3 + i];
+            if (r == 1) {
+                CHECK(std::isfinite(got) && (i == 1 ? got == 0.0f : near(got, i == 0 ? 3e30 : -3e30)));
+                continue;
+            }
+            const float want = v[r * 3 + i] * static_cast<float>(scale_d);
+            CHECK_MSG(std::memcmp(&got, &want, sizeof got) == 0, "row " << r << " col " << i << ": " << got << " vs " << want);
+        }
+    }
+    CHECK(w[12] == 4.0f);
+
+    // Representability boundary. |w| <= |g| up to rounding, so only g near FLT_MAX can cross it.
+    CHECK(fuse_rows({kMax}, {1.0f})[0] == kMax);   // float path, exactly FLT_MAX
+    CHECK(fuse_rows({kMax}, {-0.5f})[0] == -kMax); // double path, exactly -FLT_MAX
+    // Scan for rows that round past FLT_MAX in either path: they must be rejected by name.
+    size_t rejected_float = 0, rejected_double = 0;
+    for (int i = 1; i < 400 && (rejected_float == 0 || rejected_double == 0); ++i) {
+        const float big = 1.0f + static_cast<float>(i) / 128.0f, small = big / 1024.0f;
+        const float fw = big * static_cast<float>(static_cast<double>(kMax) / static_cast<double>(big));
+        if (rejected_float == 0 && !std::isfinite(fw)) {
+            ++rejected_float;
+            CHECK_THROWS_WITH(fuse_rows({kMax}, {big}), "unrepresentable weight: a (row 0)");
+        }
+        const double dw = static_cast<double>(small) * (static_cast<double>(kMax) / static_cast<double>(small));
+        if (rejected_double == 0 && dw > static_cast<double>(kMax)) {
+            ++rejected_double;
+            CHECK_THROWS_WITH(fuse_rows({1.0f, -kMax}, {1.0f, small}), "unrepresentable weight: a (row 1)");
+        }
+    }
+    CHECK_MSG(rejected_float == 1 && rejected_double == 1, rejected_float << " " << rejected_double);
+
+    // Non-finite stored values are still rejected by the tensor's own name.
+    for (float bad : {std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+        CHECK_THROWS_WITH(fuse_rows({bad}, {1.0f}), "a.weight_g");
+        CHECK_THROWS_WITH(fuse_rows({1.0f}, {bad}), "a.weight_v");
+    }
+}
+
 TEST_CASE(read_json_file_size_and_read_guards) {
     TempDir tmp;
     const std::string okp = tmp.path + "/ok.json";
