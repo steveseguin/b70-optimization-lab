@@ -1,14 +1,14 @@
 # Issue #579 — DeepSeek-V4.1 EP6 Dense Row-Lend Feasibility Gate (TurinD8)
 
-- **Stage-1.5 Verdict:** **`GO`**
+- **Stage-1.5 Verdict:** **`DEFER / NO-GO`**
 - **Lane:** `b70-579-rowlend-feasibility-turind8`
 - **Host / GPUs:** `steve-TURIND8-2L2T`, `6x Intel Arc Pro B70 32 GiB BMG-G31` (`EP6`, `0000:03:00.0..0000:e3:00.0`)
 - **Engine Binary:** `b70_engine` (`19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b`, zero edits, zero compiles)
-- **Results JSON:** `results/deepseek41-579-rowlend-feasibility-turind8.json`
+- **Results JSON:** `results/deepseek41-579-rowlend-feasibility-turind8.json` *(schema v2: corrects `shexp+wo_ab` to `4` rounds/layer and adds `1.25x w=6` latency sensitivity)*
 
-## Executive Verdict: **`GO`**
+## Executive Verdict: **`DEFER / NO-GO`**
 
-Neither `shexp`, `wo_ab`, `qkv_proj`, nor `shexp+wo_ab` dense row-lending clears the **`>= 10%` end-to-end gain bar** on Balanced EP6 (`spec0` OR `spec5` DSpark) once real measured `#589` device-local P2P communication costs are deducted from unprofiled `#579` step times — **even under optimistic `w=4` lower-bound P2P latency (`23.52 us` @ `M=1`, `6.34 GB/s` @ `M=16`)**. In addition, live `--spec 5` DSpark (`7.917 GiB`) leaves only **`2.135 GiB` free on `r5` at `ctx=8K` and `2.066 GiB` at `ctx=64K`** (`1.066 GiB` usable after `1.0 GiB` safety reserve), blocking 6-way duplication of `wo_ab` (`2.536 GiB`) and `shexp+wo_ab` (`3.686 GiB`).
+Zero Balanced EP6 dense row-lend candidates clear the **`>= 10%` end-to-end gain bar** under realistic `w=6` latency (`1.25x w=4` `#589` lower bound) with true per-projection collective rounds (`2` rounds/layer for single projections; **`4` rounds/layer** for non-adjacent `wo_ab` + `shexp`). Live `--spec 5` DSpark (`7.917 GiB`) leaves only **`2.135 GiB` free on `r5` at `ctx=8K`** (exact match to auditor flag) and **`2.066 GiB` at `ctx=64K`** (`1.066 GiB` usable after `1.0 GiB` reserve), blocking 6-way duplication of `wo_ab` (`2.536 GiB`) and `shexp+wo_ab` (`3.686 GiB`).
 
 ## 1. Exact GGUF Dense Tensor Byte Census (Direct Shard Header Parse)
 
@@ -23,7 +23,7 @@ Parsed across all 5 model shards (`00001..00005` of 6, shard 6 is engram) + `Dee
 | `all_block_dense` | all above | 6021.5 | 5.880 | 5.403 | 4.448 |
 | *(non-block refs)* | `token_embd` (`r4`, `Q8_0`): `670.7 MiB`; `output_head` (`r5`, `Q6_K`): `517.8 MiB`; **`DSpark` (`r5`): `7.917 GiB`**; `routed_moe`: `146.107 GiB` | — | — | — | — |
 
-EP6 block ownership (`dsv41_ep::block_owner`): `r0: 0–7`, `r1: 8–13`, `r2: 14–19`, `r3: 20–27`, `r4: 28–31 + embd`, `r5: 32–39 + head + DSpark`.
+EP6 ownership (`dsv41_ep::block_owner`): `r0: 0–7`, `r1: 8–13`, `r2: 14–19`, `r3: 20–27`, `r4: 28–31 + embd`, `r5: 32–39 + head + DSpark`.
 
 ## 2. Live 6x B70 Per-Rank (`r0..r5`) VRAM Headroom Audit (`--kv f16 --mode balanced`)
 
@@ -36,78 +36,56 @@ EP6 block ownership (`dsv41_ep::block_owner`): `r0: 0–7`, `r1: 8–13`, `r2: 1
 | `spec5_ctx16k` | 5 | 16384 | 167.74 | 3.759 | 4.345 | 4.217 | 4.051 | 4.252 | **2.125** | **1.125** |
 | `spec5_ctx64k` | 5 | 65536 | 168.00 | 3.730 | 4.316 | 4.187 | 3.992 | 4.194 | **2.066** | **1.066** |
 
-*(Confirms auditor's flagged `r5 ~2.135 GiB --spec 5` ceiling **to the exact thousandth of a GiB** at `ctx=8K`, narrowing further to `2.066 GiB` at `ctx=64K`!)*
-
 ### Duplication Fit vs Usable Budget (`free - 1.0 GiB` reserve)
 
-| Candidate | Total (GiB) | Max 6-way Dup (GiB) | Max 5-way excl. `r5` (GiB) | Fits 6w `spec5@64K` | Fits 5w `spec5@64K` | Fits 6w `spec0@64K` |
+| Candidate | Total (GiB) | Max 6w Dup (GiB) | Max 5w excl. `r5` (GiB) | Fits 6w `spec5@64K` | Fits 5w `spec5@64K` (min margin) | Fits 6w `spec0@64K` |
 |---|---:|---:|---:|---|---|---|
-| `shexp` | 1.240 | 1.149 | 0.968 | YES | YES | YES |
-| `wo_ab` | 2.767 | 2.536 | 2.075 | NO | YES | YES |
-| `shexp_plus_wo_ab` | 4.007 | 3.686 | 3.043 | NO | YES | YES |
-| `qkv_proj` | 1.873 | 1.717 | 1.405 | NO | YES | YES |
-| `all_block_dense` | 5.880 | 5.403 | 4.448 | NO | NO | NO |
+| `shexp` | 1.240 | 1.149 | 0.968 | YES | YES (+1.951G) | YES |
+| `wo_ab` | 2.767 | 2.536 | 2.075 | NO | YES (+1.022G) | YES |
+| `shexp_plus_wo_ab` | 4.007 | 3.686 | 3.043 | NO | YES (+0.151G) | YES |
+| `qkv_proj` | 1.873 | 1.717 | 1.405 | NO | YES (+1.574G) | YES |
+| `all_block_dense` | 5.880 | 5.403 | 4.448 | NO | NO (-1.254G) | NO |
 
 ## 3. Measured Comm Cost (`#589`) vs Unprofiled Step Savings (`#579`)
 
-Using **unprofiled** `#579` step times (`balanced_spec0`: `PF=3929.9ms`, `D64=1881.7ms`; `balanced_dspark5`: `PF=1939.4ms`, `D64=480.6ms`; `lossless_spec0`: `PF=7736.2ms`, `D64=2505.2ms`) and optimistic `#589` `w=4` P2P lower bounds (`H=5120`: `M=1: 23.52us`, `M=4: 23.44us`, `M=8: 33.05us`, `M=16: 55.06us`, eff BW `6.34 GB/s`; **2 rounds/layer = 80 rounds/step** for broadcast + gather):
+Unprofiled `#579` baselines: `balanced_spec0` (`PF=3929.9ms`, `D64=1881.7ms`), `balanced_dspark5` (`PF=1939.4ms`, `D64=480.6ms`). Measured `#589` `w=4` P2P (`H=5120`: `M=1: 23.52us`, `M=4: 23.44us`, `M=8: 33.05us`, `M=16: 55.06us`, eff BW `6.34 GB/s`). Non-adjacent `shexp+wo_ab` requires **`4` rounds/layer** (`160` rounds/step).
 
-| Config | Phase | Projection | Ways | Exposed Share (ms) | Ideal Save (ms) | Comm FP16-opt (ms) | **Net Gain (FP16-opt)** | Net Gain (FP32) | >=10%? |
+| Config | Phase | Projection | Ways/Rds | Exposed % | Ideal Gain % | Comm w4-opt | **Net (w4-opt)** | **Net (w6 1.25x)** | >=10% (w6)? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
-| `balanced_spec0` | `decode` | `shexp` | 6w | 9.18% (172.7ms) | 7.65% (143.9ms) | 120.4ms | **+1.25%** | +1.25% | NO |
-| `balanced_spec0` | `decode` | `shexp` | 5w | 9.18% (172.7ms) | 7.34% (138.2ms) | 120.4ms | **+0.94%** | +0.94% | NO |
-| `balanced_spec0` | `decode` | `wo_ab` | 6w | 18.69% (351.7ms) | 15.58% (293.1ms) | 120.4ms | **+9.18%** | +9.18% | NO |
-| `balanced_spec0` | `decode` | `wo_ab` | 5w | 18.69% (351.7ms) | 14.95% (281.4ms) | 120.4ms | **+8.55%** | +8.55% | NO |
-| `balanced_spec0` | `decode` | `shexp_plus_wo_ab` | 6w | 27.87% (524.4ms) | 23.23% (437.0ms) | 120.4ms | **+16.83%** | +16.83% | YES |
-| `balanced_spec0` | `decode` | `shexp_plus_wo_ab` | 5w | 27.87% (524.4ms) | 22.30% (419.6ms) | 120.4ms | **+15.90%** | +15.90% | YES |
-| `balanced_spec0` | `decode` | `qkv_proj` | 6w | 15.67% (294.9ms) | 13.06% (245.7ms) | 120.4ms | **+6.66%** | +6.66% | NO |
-| `balanced_spec0` | `decode` | `qkv_proj` | 5w | 15.67% (294.9ms) | 12.54% (235.9ms) | 120.4ms | **+6.14%** | +6.14% | NO |
-| `balanced_dspark5` | `decode` | `shexp` | 6w | 10.90% (52.4ms) | 9.08% (43.6ms) | 27.1ms | **+3.44%** | +3.44% | NO |
-| `balanced_dspark5` | `decode` | `shexp` | 5w | 10.90% (52.4ms) | 8.72% (41.9ms) | 27.1ms | **+3.08%** | +3.08% | NO |
-| `balanced_dspark5` | `decode` | `wo_ab` | 6w | 15.97% (76.8ms) | 13.31% (64.0ms) | 27.1ms | **+7.67%** | +7.67% | NO |
-| `balanced_dspark5` | `decode` | `wo_ab` | 5w | 15.97% (76.8ms) | 12.78% (61.4ms) | 27.1ms | **+7.13%** | +7.13% | NO |
-| `balanced_dspark5` | `decode` | `shexp_plus_wo_ab` | 6w | 26.87% (129.1ms) | 22.39% (107.6ms) | 27.1ms | **+16.75%** | +16.75% | YES |
-| `balanced_dspark5` | `decode` | `shexp_plus_wo_ab` | 5w | 26.87% (129.1ms) | 21.50% (103.3ms) | 27.1ms | **+15.85%** | +15.85% | YES |
-| `balanced_dspark5` | `decode` | `qkv_proj` | 6w | 12.68% (60.9ms) | 10.57% (50.8ms) | 27.1ms | **+4.92%** | +4.92% | NO |
-| `balanced_dspark5` | `decode` | `qkv_proj` | 5w | 12.68% (60.9ms) | 10.14% (48.8ms) | 27.1ms | **+4.50%** | +4.50% | NO |
-| `balanced_spec0` | `prefill` | `shexp` | 6w | 12.95% (508.9ms) | 10.79% (424.1ms) | 529.1ms | **-2.67%** | -16.13% | NO |
-| `balanced_spec0` | `prefill` | `shexp` | 5w | 12.95% (508.9ms) | 10.36% (407.1ms) | 529.1ms | **-3.10%** | -16.57% | NO |
-| `balanced_spec0` | `prefill` | `wo_ab` | 6w | 6.67% (262.1ms) | 5.56% (218.4ms) | 529.1ms | **-7.90%** | -21.37% | NO |
-| `balanced_spec0` | `prefill` | `wo_ab` | 5w | 6.67% (262.1ms) | 5.34% (209.7ms) | 529.1ms | **-8.13%** | -21.59% | NO |
-| `balanced_spec0` | `prefill` | `shexp_plus_wo_ab` | 6w | 19.61% (770.6ms) | 16.34% (642.2ms) | 529.1ms | **+2.88%** | -10.58% | NO |
-| `balanced_spec0` | `prefill` | `shexp_plus_wo_ab` | 5w | 19.61% (770.6ms) | 15.69% (616.5ms) | 529.1ms | **+2.22%** | -11.24% | NO |
-| `balanced_spec0` | `prefill` | `qkv_proj` | 6w | 15.52% (609.9ms) | 12.93% (508.3ms) | 529.1ms | **-0.53%** | -13.99% | NO |
-| `balanced_spec0` | `prefill` | `qkv_proj` | 5w | 15.52% (609.9ms) | 12.42% (487.9ms) | 529.1ms | **-1.05%** | -14.51% | NO |
-| `balanced_dspark5` | `prefill` | `shexp` | 6w | 12.64% (245.1ms) | 10.53% (204.3ms) | 529.1ms | **-16.75%** | -44.03% | NO |
-| `balanced_dspark5` | `prefill` | `shexp` | 5w | 12.64% (245.1ms) | 10.11% (196.1ms) | 529.1ms | **-17.17%** | -44.45% | NO |
-| `balanced_dspark5` | `prefill` | `wo_ab` | 6w | 6.99% (135.6ms) | 5.83% (113.0ms) | 529.1ms | **-21.46%** | -48.74% | NO |
-| `balanced_dspark5` | `prefill` | `wo_ab` | 5w | 6.99% (135.6ms) | 5.59% (108.5ms) | 529.1ms | **-21.69%** | -48.97% | NO |
-| `balanced_dspark5` | `prefill` | `shexp_plus_wo_ab` | 6w | 19.63% (380.7ms) | 16.36% (317.3ms) | 529.1ms | **-10.92%** | -38.20% | NO |
-| `balanced_dspark5` | `prefill` | `shexp_plus_wo_ab` | 5w | 19.63% (380.7ms) | 15.70% (304.6ms) | 529.1ms | **-11.58%** | -38.86% | NO |
-| `balanced_dspark5` | `prefill` | `qkv_proj` | 6w | 13.87% (269.0ms) | 11.56% (224.2ms) | 529.1ms | **-15.72%** | -43.00% | NO |
-| `balanced_dspark5` | `prefill` | `qkv_proj` | 5w | 13.87% (269.0ms) | 11.10% (215.2ms) | 529.1ms | **-16.18%** | -43.47% | NO |
+| `balanced_spec0` | `decode` | `shexp` | 6w/2r | 9.18% | 7.65% | 120.4ms | **+1.25%** | **-0.35%** | NO |
+| `balanced_spec0` | `decode` | `shexp` | 5w/2r | 9.18% | 7.34% | 120.4ms | **+0.94%** | **-0.66%** | NO |
+| `balanced_spec0` | `decode` | `wo_ab` | 6w/2r | 18.69% | 15.58% | 120.4ms | **+9.18%** | **+7.58%** | NO |
+| `balanced_spec0` | `decode` | `wo_ab` | 5w/2r | 18.69% | 14.95% | 120.4ms | **+8.55%** | **+6.95%** | NO |
+| `balanced_spec0` | `decode` | `shexp_plus_wo_ab` | 6w/4r | 27.87% | 23.23% | 240.8ms | **+10.43%** | **+7.23%** | NO |
+| `balanced_spec0` | `decode` | `shexp_plus_wo_ab` | 5w/4r | 27.87% | 22.30% | 240.8ms | **+9.50%** | **+6.30%** | NO |
+| `balanced_spec0` | `decode` | `qkv_proj` | 6w/2r | 15.67% | 13.06% | 120.4ms | **+6.66%** | **+5.06%** | NO |
+| `balanced_spec0` | `decode` | `qkv_proj` | 5w/2r | 15.67% | 12.54% | 120.4ms | **+6.14%** | **+4.54%** | NO |
+| `balanced_dspark5` | `decode` | `shexp` | 6w/2r | 10.90% | 9.08% | 27.1ms | **+3.44%** | **+2.03%** | NO |
+| `balanced_dspark5` | `decode` | `shexp` | 5w/2r | 10.90% | 8.72% | 27.1ms | **+3.08%** | **+1.67%** | NO |
+| `balanced_dspark5` | `decode` | `wo_ab` | 6w/2r | 15.97% | 13.31% | 27.1ms | **+7.67%** | **+6.26%** | NO |
+| `balanced_dspark5` | `decode` | `wo_ab` | 5w/2r | 15.97% | 12.78% | 27.1ms | **+7.13%** | **+5.72%** | NO |
+| `balanced_dspark5` | `decode` | `shexp_plus_wo_ab` | 6w/4r | 26.87% | 22.39% | 54.2ms | **+11.11%** | **+8.29%** | NO |
+| `balanced_dspark5` | `decode` | `shexp_plus_wo_ab` | 5w/4r | 26.87% | 21.50% | 54.2ms | **+10.21%** | **+7.39%** | NO |
+| `balanced_dspark5` | `decode` | `qkv_proj` | 6w/2r | 12.68% | 10.57% | 27.1ms | **+4.92%** | **+3.51%** | NO |
+| `balanced_dspark5` | `decode` | `qkv_proj` | 5w/2r | 12.68% | 10.14% | 27.1ms | **+4.50%** | **+3.09%** | NO |
+| `balanced_spec0` | `prefill` | `shexp` | 6w/2r | 12.95% | 10.79% | 529.1ms | **-2.67%** | **-6.04%** | NO |
+| `balanced_spec0` | `prefill` | `shexp` | 5w/2r | 12.95% | 10.36% | 529.1ms | **-3.10%** | **-6.47%** | NO |
+| `balanced_spec0` | `prefill` | `wo_ab` | 6w/2r | 6.67% | 5.56% | 529.1ms | **-7.90%** | **-11.27%** | NO |
+| `balanced_spec0` | `prefill` | `wo_ab` | 5w/2r | 6.67% | 5.34% | 529.1ms | **-8.13%** | **-11.49%** | NO |
+| `balanced_spec0` | `prefill` | `shexp_plus_wo_ab` | 6w/4r | 19.61% | 16.34% | 1058.2ms | **-10.58%** | **-17.32%** | NO |
+| `balanced_spec0` | `prefill` | `shexp_plus_wo_ab` | 5w/4r | 19.61% | 15.69% | 1058.2ms | **-11.24%** | **-17.97%** | NO |
+| `balanced_spec0` | `prefill` | `qkv_proj` | 6w/2r | 15.52% | 12.93% | 529.1ms | **-0.53%** | **-3.90%** | NO |
+| `balanced_spec0` | `prefill` | `qkv_proj` | 5w/2r | 15.52% | 12.42% | 529.1ms | **-1.05%** | **-4.41%** | NO |
+| `balanced_dspark5` | `prefill` | `shexp` | 6w/2r | 12.64% | 10.53% | 529.1ms | **-16.75%** | **-23.57%** | NO |
+| `balanced_dspark5` | `prefill` | `shexp` | 5w/2r | 12.64% | 10.11% | 529.1ms | **-17.17%** | **-23.99%** | NO |
+| `balanced_dspark5` | `prefill` | `wo_ab` | 6w/2r | 6.99% | 5.83% | 529.1ms | **-21.46%** | **-28.28%** | NO |
+| `balanced_dspark5` | `prefill` | `wo_ab` | 5w/2r | 6.99% | 5.59% | 529.1ms | **-21.69%** | **-28.51%** | NO |
+| `balanced_dspark5` | `prefill` | `shexp_plus_wo_ab` | 6w/4r | 19.63% | 16.36% | 1058.2ms | **-38.20%** | **-51.84%** | NO |
+| `balanced_dspark5` | `prefill` | `shexp_plus_wo_ab` | 5w/4r | 19.63% | 15.70% | 1058.2ms | **-38.86%** | **-52.50%** | NO |
+| `balanced_dspark5` | `prefill` | `qkv_proj` | 6w/2r | 13.87% | 11.56% | 529.1ms | **-15.72%** | **-22.54%** | NO |
+| `balanced_dspark5` | `prefill` | `qkv_proj` | 5w/2r | 13.87% | 11.10% | 529.1ms | **-16.18%** | **-23.01%** | NO |
 
-### Lossless Reference (`lossless_spec0`, 5-way excl. `r5`, informational)
-
-| Phase | Projection | Exposed Share | Ideal Save | Comm FP16-opt (ms) | **Net Gain (FP16-opt)** | >=10%? |
-|---|---|---:|---:|---:|---:|---|
-| `decode` | `shexp` | 7.29% | 5.83% | 120.4ms | **+1.03%** | NO |
-| `decode` | `wo_ab` | 17.36% | 13.89% | 120.4ms | **+9.08%** | NO |
-| `decode` | `shexp_plus_wo_ab` | 24.65% | 19.72% | 120.4ms | **+14.91%** | YES |
-| `decode` | `qkv_proj` | 14.87% | 11.90% | 120.4ms | **+7.09%** | NO |
-| `prefill` | `shexp` | 10.91% | 8.73% | 529.1ms | **+1.89%** | NO |
-| `prefill` | `wo_ab` | 22.35% | 17.88% | 529.1ms | **+11.04%** | YES |
-| `prefill` | `shexp_plus_wo_ab` | 33.26% | 26.61% | 529.1ms | **+19.77%** | YES |
-| `prefill` | `qkv_proj` | 17.20% | 13.76% | 529.1ms | **+6.92%** | NO |
-
-*(Only `lossless_spec0` decode `wo_ab` approaches `+10%`, and only if `w=6` latency matches `w=4` with FP16 wire and zero dispatch overhead. On **Balanced** — both `spec0` and `spec5` DSpark — **every** single candidate falls well below `10%`, and prefill is **net negative** at `6.34 GB/s` P2P!)*
-
-## 4. Recommended Path
-
-- **Recommendation:** **`DEFER / NO-GO`** on EP6 dense row-lending (`#579`). Do **not** spend kernel/graph budget on 6-way dense duplication unless a **single-round fused 6-rank collective** with `<= 10 us` latency and `>= 20 GB/s` aggregate BW becomes available.
-- **Better ROI targets:** Focus on single-rank/in-place kernel throughput and KV/attention efficiency (e.g., Muse `#580` DPAS, Vision Sprint) where zero cross-GPU barrier rounds are added.
-
-## 5. Hygiene
+## 4. Hygiene
 
 - **Kernel fault check (`journalctl -k --after-cursor`, broad regex):** pre=`14`, post=`14`, **`PRE/POST DIFF=0`**.
 - **`dmesg_fault_delta`:** `null` (`dmesg` restricted: Operation not permitted).
