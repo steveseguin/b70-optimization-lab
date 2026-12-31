@@ -2114,11 +2114,26 @@ class WorkerHandle:
         return f"http://127.0.0.1:{self.plan.ctxkeeper_port}"
 
 
-def _load_host_ram_module() -> Any:
-    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804)."""
-    serve_dir = Path(__file__).resolve().parents[2] / "arcane" / "serve"
-    if serve_dir.is_dir() and str(serve_dir) not in sys.path:
-        sys.path.append(str(serve_dir))
+def _load_host_ram_module(serve_dir: Path | None = None) -> Any:
+    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804).
+
+    Searches explicit `serve_dir`, a repo checkout (`<repo>/arcane/serve`), and an installed
+    zero-oneAPI release bundle (`find_installed_universal_engine() / "serve"`) so standalone
+    `install-b70.sh` installs outside a git checkout still load `host_ram.py`.
+    """
+    candidates: list[Path] = []
+    if serve_dir is not None:
+        candidates.append(Path(serve_dir))
+    candidates.append(Path(__file__).resolve().parents[2] / "arcane" / "serve")
+    try:
+        eng_dir = find_installed_universal_engine()
+        if eng_dir is not None:
+            candidates.append(Path(eng_dir) / "serve")
+    except Exception:
+        pass
+    for cand in candidates:
+        if (cand / "host_ram.py").is_file() and str(cand) not in sys.path:
+            sys.path.append(str(cand))
     try:
         import host_ram as _hr  # type: ignore
         return _hr
