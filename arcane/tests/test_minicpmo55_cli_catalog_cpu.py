@@ -439,7 +439,7 @@ class TestMiniCpmo55DiscoveryNoPhantomCompanions(unittest.TestCase):
                         self.assertEqual(main.main(["list"]), 0)
                     listed = out_text.getvalue()
                     self.assertIn("minicpm-o-5.5", listed)
-                    self.assertIn("(vision)", listed)
+                    self.assertIn("(vision, omni)", listed)
                     for phantom in (
                         "minicpm-o-5-5-vision-f16", "minicpm-o-5-5-audio-f16",
                         "minicpm-o-5-5-tts-f16", "minicpm-o-5-5-projector-f16",
