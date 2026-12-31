@@ -898,7 +898,12 @@ class DaemonController:
             if raw_dflash:
                 payload = {**payload, "dflash": raw_dflash}
         depth = payload.get("dflash_spec")
-        if lookup_raw and (raw_dflash or depth is not None or spec_raw is not None):
+        allow_deepseek_spec0_lookup = (
+            spec_raw == 0
+            and (entry.architecture or "").lower() == "deepseek41"
+            and raw_draft is None
+        )
+        if lookup_raw and (raw_dflash or depth is not None or (spec_raw is not None and not allow_deepseek_spec0_lookup)):
             raise ValueError("lookup (prompt lookup) cannot be combined with dflash, dflash_spec or spec")
         if isinstance(raw_dflash, str) and qwen4_dflash_key(raw_dflash, allow_cwd_path=False):
             if (entry.architecture or "").lower() != "qwen4exp":

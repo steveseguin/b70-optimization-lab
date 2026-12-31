@@ -2373,6 +2373,182 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave FY mutation {label} must fail closed")
 
+    def test_wave_ga_qwen4_dp_scaling_and_longctx_coding_ladders_plus_tampers(self) -> None:
+        """Wave GA: wire Qwen4 1x->2x->4x->6x DP scaling (78a3730668) & 1x long-ctx #805 ladder (b4715a2437) + tampers."""
+        rel_scale = "results/qwen4-35b-a3b-xebit4-1x-2x-4x-6x-scaling-turind8.json"
+        rel_lctx = "results/qwen4-35b-a3b-xebit4-1x-longctx-coding-ladder-turind8.json"
+        p_scale = REPO_ROOT / rel_scale
+        p_lctx = REPO_ROOT / rel_lctx
+        pairs = [(p, r) for p, r in ((p_scale, rel_scale), (p_lctx, rel_lctx)) if p.is_file()]
+        if not pairs:
+            self.skipTest("New Qwen4 scaling / long-context receipts not present in checkout")
+
+        rep = audit.run_audit(pairs, "wave-ga-qwen4")
+        self.assertTrue(rep["summary"]["all_clean"], f"New Qwen4 receipts must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertEqual(rep["summary"]["arithmetic_unverified_files"], 0)
+        md = audit.render_summary_markdown(rep)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        hl_section = md[hl_start:hl_end]
+
+        if p_scale.is_file():
+            for tok in (
+                f"`{rel_scale}`",
+                "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (DBlaze-V4)",
+                "1x=881.41 tok/s (1.00x, 100.0%, 16/16 ast_ok)",
+                "2x=1,691.06 tok/s (1.92x, 95.9%, 32/32 ast_ok)",
+                "4x=3,055.92 tok/s (3.47x, 86.7%, 64/64 ast_ok)",
+                "6x ref=5,192.71 tok/s (5.89x, 98.2%, 96/96 ast_ok)",
+                "total=208/208 ast_ok (112 new + 96 ref 6x), rsn0=208/208",
+                "usr_p50=139.35-143.07 tok/s",
+                "without raw per-reply source text or per-method execution vectors",
+                "mem_min=1,206.0 MiB",
+            ):
+                self.assertIn(tok, hl_section, f"Scaling highlight missing {tok!r}")
+            for line in hl_section.splitlines():
+                if line.startswith(f"| `{rel_scale}` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+            base_s = json.loads(p_scale.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("scale_tamper_speedup6x", lambda d: d["scaling_ladder_summary"][3].__setitem__("speedup_vs_1x", 6.0)),
+                ("scale_tamper_eff4x", lambda d: d["scaling_ladder_summary"][2].__setitem__("efficiency_pct", 95.0)),
+                ("scale_tamper_agg2x", lambda d: d["scaling_ladder_summary"][1].__setitem__("agg_tok_s", 1750.0)),
+                ("scale_tamper_ast_pass", lambda d: d["scaling_ladder_summary"][0].__setitem__("ast_pass", "15/16")),
+                ("scale_tamper_rsn0", lambda d: d["scaling_ladder_summary"][2].__setitem__("rsn0", "63/64")),
+                ("scale_dup_cards", lambda d: d["scaling_ladder_summary"][1].__setitem__("cards", 1)),
+                ("scale_tamper_fdinfo4x", lambda d: d["rung_4x_meta"].__setitem__("fdinfo_ready_total_gib", 99.0)),
+                ("scale_tamper_ref6_agg", lambda d: d["ref_6x_burst96_ast_8d462803d"].__setitem__("agg_decode_goodput_tok_s", 5500.0)),
+                ("scale_dup_req_id", lambda d: d["burst64_ast"]["requests"][1].__setitem__("request_id", d["burst64_ast"]["requests"][0]["request_id"])),
+            ):
+                with self.subTest(scaling_mutation=label):
+                    mut = json.loads(json.dumps(base_s))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Scaling mutation {label} must fail closed")
+
+        if p_lctx.is_file():
+            for tok in (
+                f"`{rel_lctx}`",
+                "1x Card-4 Long-Context #805 Coding Ladder (32K/64K/120K, HC=2048)",
+                "9/9 #805 PASS (rsn=0)",
+                "10.04x, 99.42% cached, 484.06 tok/s, AST 24/24",
+                "12.01x, 99.71% cached, 472.29 tok/s, AST 24/24",
+                "15.25x, 99.84% cached, 449.58 tok/s, AST 24/24",
+                "16.22x, report_defect CONTRACT_PASS",
+                "vram_drift=1.192 GiB, SIGTERM=1.265s, faults=0",
+                "140,790 Qwen4 tokens",
+                "decode rate withheld (null)",
+            ):
+                self.assertIn(tok, hl_section, f"Long-ctx highlight missing {tok!r}")
+            for line in hl_section.splitlines():
+                if line.startswith(f"| `{rel_lctx}` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+            base_l = json.loads(p_lctx.read_text(encoding="utf-8"))
+            bad_code = base_l["rungs"]["120k"]["t2"]["response_text"].replace(
+                "self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)",
+                "self.num_shards * self.vram_gib_per_shard - self.reserve_gib",
+            )
+            for label, mutate in (
+                ("lctx_tamper_t2_speedup", lambda d: d["rungs"]["120k"].__setitem__("t2_ttft_speedup_vs_t1", 19.0)),
+                ("lctx_tamper_t3_speedup", lambda d: d["rungs"]["120k"].__setitem__("t3_ttft_speedup_vs_t1", 20.0)),
+                ("lctx_cached_gt_prompt", lambda d: d["rungs"]["64k"]["t2"].__setitem__("cached_tokens", 99999)),
+                ("lctx_tamper_decode_rate", lambda d: d["rungs"]["32k"]["t2"].__setitem__("sustained_decode_tok_s_excl_first", 600.0)),
+                ("lctx_tamper_ast_code_formula", lambda d: (d["rungs"]["120k"]["t2"].__setitem__("response_text", bad_code), d["rungs"]["120k"]["t2"].__setitem__("response_bytes", len(bad_code.encode("utf-8"))))),
+                ("lctx_tamper_tool_args", lambda d: d["rungs"]["64k"]["t3"]["tool_args"].__setitem__("error_code", "WRONG")),
+                ("lctx_tamper_resp_bytes", lambda d: d["rungs"]["32k"]["t1"].__setitem__("response_bytes", 10)),
+                ("lctx_tamper_vram_drift", lambda d: d["server_meta"].__setitem__("vram_drift_gib", 0.0)),
+            ):
+                with self.subTest(longctx_mutation=label):
+                    mut = json.loads(json.dumps(base_l))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Long-ctx mutation {label} must fail closed")
+
+    def test_wave_ga_799_c12_strict_rsn0_cross_check_absent_telemetry_and_think_leaks(self) -> None:
+        """#799 c12: cross-check strict_rsn0_pass against raw evidence, reject absent rows/fields, preserve unknown vs 0, render real <think> leaks."""
+        muse_path = REPO_ROOT / "results/muse-6x-tp1-ast-verified-goodput-turind8.json"
+        if not muse_path.is_file():
+            self.skipTest("muse-6x-tp1-ast-verified-goodput-turind8.json not present in checkout")
+        base_m = json.loads(muse_path.read_text(encoding="utf-8"))
+
+        # 1. Exact #799 c12 false-pass: jointly flip requests[0].strict_rsn0_pass=True and strict_rsn0_pass_count=1
+        #    while reasoning_chars=121 and reasoning_empty=False -> MUST FAIL CLOSED!
+        joint_tamper = json.loads(json.dumps(base_m))
+        self.assertGreater(joint_tamper["burst48_ast"]["requests"][0]["reasoning_chars"], 0)
+        self.assertFalse(joint_tamper["burst48_ast"]["requests"][0]["reasoning_empty"])
+        joint_tamper["burst48_ast"]["requests"][0]["strict_rsn0_pass"] = True
+        joint_tamper["burst48_ast"]["strict_rsn0_pass_count"] = 1
+        _, _, fm_joint, _ = audit.check_arithmetic(joint_tamper)
+        self.assertTrue(
+            any("strict_rsn0_pass" in f.location for f in fm_joint),
+            f"Joint strict_rsn0_pass + count tamper must fail closed: {fm_joint}",
+        )
+
+        # 2. Absent requests[] and missing/bad typed fields MUST FAIL CLOSED!
+        for label, mutate in (
+            ("empty_requests", lambda d: d["burst48_ast"].__setitem__("requests", [])),
+            ("missing_reasoning_chars", lambda d: d["burst48_ast"]["requests"][0].pop("reasoning_chars")),
+            ("negative_reasoning_chars", lambda d: d["burst48_ast"]["requests"][0].__setitem__("reasoning_chars", -1)),
+            ("bool_reasoning_chars", lambda d: d["burst48_ast"]["requests"][0].__setitem__("reasoning_chars", True)),
+            ("missing_reasoning_empty", lambda d: d["burst48_ast"]["requests"][0].pop("reasoning_empty")),
+            ("missing_has_think_tag", lambda d: d["burst48_ast"]["requests"][0].pop("has_think_tag")),
+            ("missing_strict_rsn0_pass", lambda d: d["burst48_ast"]["requests"][0].pop("strict_rsn0_pass")),
+            ("non_bool_ast_ok", lambda d: d["burst48_ast"]["requests"][0].__setitem__("ast_ok", 1)),
+        ):
+            with self.subTest(c12_bad_field=label):
+                mut = json.loads(json.dumps(base_m))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"#799 c12 mutation {label} must fail closed")
+
+        # 3. One positive has_think_tag=True row: strict_rsn0_pass=True MUST fail; consistent think_tag_count=1
+        #    MUST render actual observed '1 <think> leaks' (never fixed '0 <think> leaks')!
+        dsv_path = REPO_ROOT / "results/dsv41-ep6-ast-verified-goodput-turind8.json"
+        if dsv_path.is_file():
+            base_d = json.loads(dsv_path.read_text(encoding="utf-8"))
+            bad_think_strict = json.loads(json.dumps(base_d))
+            bad_think_strict["burst32_ast"]["requests"][0]["has_think_tag"] = True
+            bad_think_strict["burst32_ast"]["think_tag_count"] = 1
+            # strict_rsn0_pass left True on row 0 despite has_think_tag=True -> MUST fail closed!
+            _, _, fm_ts, _ = audit.check_arithmetic(bad_think_strict)
+            self.assertTrue(any("strict_rsn0_pass" in f.location for f in fm_ts))
+
+        pos_think = json.loads(json.dumps(base_m))
+        pos_think.pop("thinking_off_disclosure", None)
+        pos_think["burst48_ast"]["requests"][0]["has_think_tag"] = True
+        pos_think["burst48_ast"]["think_tag_count"] = 1
+        with tempfile.TemporaryDirectory() as td:
+            pt_file = Path(td) / "muse-think-leak.json"
+            pt_file.write_text(json.dumps(pos_think), encoding="utf-8")
+            rep_t = audit.run_audit([(pt_file, "results/muse-think-leak.json")], "c12-think-leak")
+            self.assertTrue(rep_t["summary"]["all_clean"], f"Consistent 1-leak fixture should audit cleanly: {rep_t['files']}")
+            md_t = audit.render_summary_markdown(rep_t)
+            self.assertIn("think_tags=1", md_t)
+            self.assertIn("1 <think> leaks", md_t)
+            self.assertNotIn("0 <think> leaks", md_t)
+
+        # 4. Absent reasoning_empty_count / think_tag_count / journal_fault_delta -> preserve 'unknown' (never 0)!
+        absent_tel = json.loads(json.dumps(base_m))
+        absent_tel.pop("thinking_off_disclosure", None)
+        absent_tel["hygiene"].pop("journal_fault_delta", None)
+        for bk in ("burst48_ast", "burst96_ast"):
+            absent_tel[bk].pop("reasoning_empty_count", None)
+            absent_tel[bk].pop("think_tag_count", None)
+        with tempfile.TemporaryDirectory() as td:
+            ab_file = Path(td) / "muse-absent-tel.json"
+            ab_file.write_text(json.dumps(absent_tel), encoding="utf-8")
+            rep_ab = audit.run_audit([(ab_file, "results/muse-absent-tel.json")], "c12-absent-tel")
+            self.assertTrue(rep_ab["summary"]["all_clean"], f"Absent optional telemetry should preserve unknown cleanly: {rep_ab['files']}")
+            md_ab = audit.render_summary_markdown(rep_ab)
+            self.assertIn("rsn0=unknown/144", md_ab)
+            self.assertIn("think_tags=unknown", md_ab)
+            self.assertIn("faults=unknown", md_ab)
+            self.assertIn("unknown <think> leaks", md_ab)
+            self.assertNotIn("0 <think> leaks", md_ab)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

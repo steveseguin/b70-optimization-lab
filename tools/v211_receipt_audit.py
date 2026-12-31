@@ -3597,9 +3597,22 @@ def _check_burst_requests_extra(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile burst24 request uniqueness, stop/reasoning/ast/pass-only rates, aborts, replica deltas, and per-user decode."""
+    """Reconcile burst request uniqueness, stop/reasoning/ast/strict-rsn0/pass-only rates, aborts, replica deltas, and per-user decode."""
     reqs = b.get("requests")
-    if not (isinstance(reqs, list) and reqs):
+    if not isinstance(reqs, list) or not reqs:
+        if (
+            any(b.get(k) is not None for k in ("ast_ok_count", "strict_rsn0_pass_count", "reasoning_empty_count", "think_tag_count"))
+            or (_is_int(b.get("total_requests")) and int(b["total_requests"]) > 0)
+        ):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{bloc}.requests",
+                    message="Missing or empty requests[] in burst container with summary counters",
+                )
+            )
         return
     if any(not isinstance(r, dict) for r in reqs):
         stats["checks"] += 1
@@ -3677,48 +3690,161 @@ def _check_burst_requests_extra(
         else:
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.stop_count", message=f"stop_count={b['stop_count']!r} != recomputed {recomp_stop}"))
 
-    if b.get("reasoning_empty_count") is not None:
-        recomp_rsn = sum(1 for r in reqs if r.get("reasoning_empty") is True or r.get("reasoning_chars") == 0)
-        stats["checks"] += 1
-        if _is_int(b["reasoning_empty_count"]) and int(b["reasoning_empty_count"]) == recomp_rsn:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.reasoning_empty_count", message=f"reasoning_empty_count={b['reasoning_empty_count']!r} != recomputed {recomp_rsn}"))
+    is_ast_suite = (
+        "ast_ok_count" in b
+        or "strict_rsn0_pass_count" in b
+        or any("ast_ok" in r or "strict_rsn0_pass" in r for r in reqs)
+    )
+    require_think_bool = "think_tag_count" in b or any("has_think_tag" in r for r in reqs)
+    require_strict_row = "strict_rsn0_pass_count" in b or any("strict_rsn0_pass" in r for r in reqs)
+    require_rsn_fields = is_ast_suite or require_strict_row or ("reasoning_empty_count" in b)
 
-    if b.get("strict_rsn0_pass_count") is not None:
-        recomp_strict_rsn0 = sum(1 for r in reqs if r.get("strict_rsn0_pass") is True)
-        stats["checks"] += 1
-        if _is_int(b["strict_rsn0_pass_count"]) and int(b["strict_rsn0_pass_count"]) == recomp_strict_rsn0:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.strict_rsn0_pass_count", message=f"strict_rsn0_pass_count={b['strict_rsn0_pass_count']!r} != recomputed {recomp_strict_rsn0}"))
-
-    if b.get("think_tag_count") is not None:
-        recomp_think_tag = sum(1 for r in reqs if r.get("has_think_tag") is True)
-        stats["checks"] += 1
-        if _is_int(b["think_tag_count"]) and int(b["think_tag_count"]) == recomp_think_tag:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.think_tag_count", message=f"think_tag_count={b['think_tag_count']!r} != recomputed {recomp_think_tag}"))
-
-    if b.get("ast_ok_count") is not None:
-        recomp_ast = sum(1 for r in reqs if r.get("ast_ok") is True)
-        stats["checks"] += 1
-        if _is_int(b["ast_ok_count"]) and int(b["ast_ok_count"]) == recomp_ast:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.ast_ok_count", message=f"ast_ok_count={b['ast_ok_count']!r} != recomputed {recomp_ast}"))
-
-    # Per-row reasoning_empty vs reasoning_chars consistency check
+    # Per-row typed validation & cross-checks (#799 c12: never trust strict_rsn0_pass without checking raw evidence)
+    row_evidence_ok = True
     for idx, r in enumerate(reqs):
+        rloc = f"{bloc}.requests[{idx}]"
         rc = r.get("reasoning_chars")
         re_flag = r.get("reasoning_empty")
-        if _is_int(rc) and isinstance(re_flag, bool):
+        rc_valid = _is_int(rc) and int(rc) >= 0
+        re_valid = isinstance(re_flag, bool)
+
+        if require_rsn_fields or "reasoning_chars" in r or "reasoning_empty" in r:
+            if "reasoning_chars" in r or is_ast_suite or require_strict_row:
+                stats["checks"] += 1
+                if rc_valid:
+                    stats["passed"] += 1
+                else:
+                    row_evidence_ok = False
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.reasoning_chars", message=f"Invalid or missing nonnegative int reasoning_chars={rc!r}"))
+            if "reasoning_empty" in r or is_ast_suite or require_strict_row:
+                stats["checks"] += 1
+                if re_valid:
+                    stats["passed"] += 1
+                else:
+                    row_evidence_ok = False
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.reasoning_empty", message=f"Invalid or missing bool reasoning_empty={re_flag!r}"))
+            if rc_valid and re_valid:
+                stats["checks"] += 1
+                if re_flag == (int(rc) == 0):
+                    stats["passed"] += 1
+                else:
+                    row_evidence_ok = False
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.reasoning_empty", message=f"reasoning_empty={re_flag} contradicts reasoning_chars={rc}"))
+
+        if is_ast_suite or "ast_ok" in r:
             stats["checks"] += 1
-            if re_flag == (int(rc) == 0):
+            if isinstance(r.get("ast_ok"), bool):
                 stats["passed"] += 1
             else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.requests[{idx}].reasoning_empty", message=f"reasoning_empty={re_flag} contradicts reasoning_chars={rc}"))
+                row_evidence_ok = False
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.ast_ok", message=f"Invalid or missing bool ast_ok={r.get('ast_ok')!r}"))
+
+        if require_think_bool:
+            stats["checks"] += 1
+            if isinstance(r.get("has_think_tag"), bool):
+                stats["passed"] += 1
+            else:
+                row_evidence_ok = False
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.has_think_tag", message=f"Invalid or missing bool has_think_tag={r.get('has_think_tag')!r}"))
+
+        if require_strict_row:
+            s_flag = r.get("strict_rsn0_pass")
+            p_flag = r.get("pass")
+            a_flag = r.get("ast_ok")
+            fin = r.get("finish_reason")
+            ht_flag = r.get("has_think_tag")
+            stats["checks"] += 1
+            if not (
+                isinstance(s_flag, bool)
+                and isinstance(p_flag, bool)
+                and isinstance(a_flag, bool)
+                and isinstance(fin, str)
+                and rc_valid
+                and re_valid
+                and (not require_think_bool or isinstance(ht_flag, bool))
+            ):
+                row_evidence_ok = False
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.strict_rsn0_pass", message=f"Incomplete/invalid typed evidence for strict_rsn0_pass={s_flag!r}"))
+            else:
+                expected_strict = (
+                    p_flag is True
+                    and a_flag is True
+                    and fin == "stop"
+                    and int(rc) == 0
+                    and re_flag is True
+                    and (ht_flag is not True)
+                )
+                if s_flag == expected_strict:
+                    stats["passed"] += 1
+                else:
+                    row_evidence_ok = False
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{rloc}.strict_rsn0_pass",
+                            message=(
+                                f"strict_rsn0_pass={s_flag} contradicts raw evidence "
+                                f"(pass={p_flag}, ast_ok={a_flag}, finish_reason={fin!r}, "
+                                f"reasoning_chars={rc}, reasoning_empty={re_flag}, has_think_tag={ht_flag!r})"
+                            ),
+                        )
+                    )
+
+    if b.get("reasoning_empty_count") is not None:
+        stats["checks"] += 1
+        if is_ast_suite or require_strict_row:
+            all_rsn_typed = all(
+                _is_int(r.get("reasoning_chars")) and int(r["reasoning_chars"]) >= 0 and isinstance(r.get("reasoning_empty"), bool)
+                for r in reqs
+            )
+            recomp_rsn = sum(1 for r in reqs if _is_int(r.get("reasoning_chars")) and int(r["reasoning_chars"]) == 0 and r.get("reasoning_empty") is True)
+            if all_rsn_typed and _is_int(b["reasoning_empty_count"]) and int(b["reasoning_empty_count"]) == recomp_rsn:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.reasoning_empty_count", message=f"reasoning_empty_count={b['reasoning_empty_count']!r} != recomputed {recomp_rsn} (all_typed={all_rsn_typed})"))
+        else:
+            recomp_rsn = sum(1 for r in reqs if r.get("reasoning_empty") is True or (_is_int(r.get("reasoning_chars")) and int(r["reasoning_chars"]) == 0 and "reasoning_empty" not in r))
+            if _is_int(b["reasoning_empty_count"]) and int(b["reasoning_empty_count"]) == recomp_rsn:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.reasoning_empty_count", message=f"reasoning_empty_count={b['reasoning_empty_count']!r} != recomputed {recomp_rsn}"))
+
+    if b.get("strict_rsn0_pass_count") is not None:
+        recomp_strict_rsn0 = sum(
+            1
+            for r in reqs
+            if r.get("pass") is True
+            and r.get("ast_ok") is True
+            and r.get("finish_reason") == "stop"
+            and _is_int(r.get("reasoning_chars"))
+            and int(r["reasoning_chars"]) == 0
+            and r.get("reasoning_empty") is True
+            and r.get("has_think_tag") is not True
+        )
+        stats["checks"] += 1
+        if row_evidence_ok and _is_int(b["strict_rsn0_pass_count"]) and int(b["strict_rsn0_pass_count"]) == recomp_strict_rsn0:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.strict_rsn0_pass_count", message=f"strict_rsn0_pass_count={b['strict_rsn0_pass_count']!r} != evidence-recomputed {recomp_strict_rsn0} (row_evidence_ok={row_evidence_ok})"))
+
+    if b.get("think_tag_count") is not None:
+        all_ht_typed = all(isinstance(r.get("has_think_tag"), bool) for r in reqs)
+        recomp_think_tag = sum(1 for r in reqs if r.get("has_think_tag") is True)
+        stats["checks"] += 1
+        if all_ht_typed and _is_int(b["think_tag_count"]) and int(b["think_tag_count"]) == recomp_think_tag:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.think_tag_count", message=f"think_tag_count={b['think_tag_count']!r} != recomputed {recomp_think_tag} (all_typed={all_ht_typed})"))
+
+    if b.get("ast_ok_count") is not None:
+        all_ast_typed = all(isinstance(r.get("ast_ok"), bool) for r in reqs)
+        recomp_ast = sum(1 for r in reqs if r.get("ast_ok") is True)
+        stats["checks"] += 1
+        if all_ast_typed and _is_int(b["ast_ok_count"]) and int(b["ast_ok_count"]) == recomp_ast:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.ast_ok_count", message=f"ast_ok_count={b['ast_ok_count']!r} != recomputed {recomp_ast} (all_typed={all_ast_typed})"))
 
     pass_reqs = [r for r in reqs if r.get("pass") is True]
     pass_ct = sum(int(r["completion_tokens"]) for r in pass_reqs if _is_int(r.get("completion_tokens")))
@@ -3916,8 +4042,8 @@ def _check_6x_ast_verified_goodput_block(
     verified: list[dict[str, Any]],
 ) -> None:
     """Reconcile 6x B70 AST-verified goodput receipts (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)."""
-    # Avoid double-checking the LFM2.5 DSpark 6x receipt handled by _check_lfm25_dspark_6x_verified_goodput_block.
-    if isinstance(node.get("terse_burst24_suite_meta"), dict):
+    # Avoid double-checking the LFM2.5 DSpark 6x receipt or Qwen4 1x->6x DP scaling ladder.
+    if isinstance(node.get("terse_burst24_suite_meta"), dict) or isinstance(node.get("scaling_ladder_summary"), list):
         return
     ast_bursts = [
         (k, v)
@@ -4044,6 +4170,278 @@ def _check_wavefv_ep4_scaling_block(
                     _verify_close(float(sp), recomp_sp, 0.02, f"{hloc}.ep6_over_ep4_speedup", "ep6_over_ep4_speedup", f"{float(ep6_r):.2f}/{float(ep4_r):.2f}", stats, findings, verified)
 
 
+def _check_qwen4_dp_scaling_ladder_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile Qwen4+DBlaze-V4 matched 1x->2x->4x->6x DP scaling ladder, fdinfo totals, and speedup/efficiency arithmetic."""
+    ladder = node.get("scaling_ladder_summary")
+    if not (isinstance(ladder, list) and isinstance(node.get("rung_1x_meta"), dict)):
+        return
+    if not ladder:
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.scaling_ladder_summary", message="Empty scaling_ladder_summary[]"))
+        return
+
+    for meta_k in ("rung_1x_meta", "rung_2x_meta", "rung_4x_meta"):
+        mv = node.get(meta_k)
+        if isinstance(mv, dict):
+            _check_fdinfo_total(mv, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.{meta_k}", stats, findings, verified)
+
+    for bk in ("burst16_ast", "burst32_ast", "burst64_ast"):
+        bv = node.get(bk)
+        if isinstance(bv, dict):
+            _check_burst_requests_extra(bv, f"{loc}.{bk}", stats, findings, verified)
+
+    ref6 = node.get("ref_6x_burst96_ast_8d462803d")
+    if isinstance(ref6, dict):
+        rloc = f"{loc}.ref_6x_burst96_ast_8d462803d"
+        w6 = ref6.get("wall_s")
+        ct6 = ref6.get("total_completion_tokens")
+        agg6 = ref6.get("agg_decode_goodput_tok_s")
+        if _is_num(w6) and float(w6) > 0.0 and _is_int(ct6) and _is_num(agg6):
+            recomp6 = int(ct6) / float(w6)
+            _verify_close(float(agg6), recomp6, max(1.0, 0.005 * abs(recomp6)), f"{rloc}.agg_decode_goodput_tok_s", "ref_6x_agg_decode_goodput", f"{ct6}/{float(w6):.3f}s", stats, findings, verified)
+        if _is_num(w6) and float(w6) > 0.0 and _is_int(ref6.get("pass_count")) and _is_num(ref6.get("pass_only_tasks_per_s")):
+            recomp_t6 = int(ref6["pass_count"]) / float(w6)
+            _verify_close(float(ref6["pass_only_tasks_per_s"]), recomp_t6, max(0.05, 0.005 * abs(recomp_t6)), f"{rloc}.pass_only_tasks_per_s", "ref_6x_pass_only_tasks_per_s", f"{ref6['pass_count']}/{float(w6):.3f}s", stats, findings, verified)
+        rep6 = ref6.get("per_replica_requests_delta")
+        if isinstance(rep6, list) and all(_is_int(x) for x in rep6) and _is_int(ref6.get("total_requests")):
+            stats["checks"] += 1
+            if sum(int(x) for x in rep6) == int(ref6["total_requests"]):
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.per_replica_requests_delta", message=f"sum(per_replica_requests_delta)={sum(int(x) for x in rep6)} != total_requests={ref6['total_requests']}"))
+
+    src_by_cards: dict[int, tuple[str, dict[str, Any]]] = {}
+    for c_n, key_n in ((1, "burst16_ast"), (2, "burst32_ast"), (4, "burst64_ast"), (6, "ref_6x_burst96_ast_8d462803d")):
+        bv = node.get(key_n)
+        if isinstance(bv, dict):
+            src_by_cards[c_n] = (key_n, bv)
+
+    b1 = node.get("burst16_ast")
+    base_1x_agg = float(b1["agg_decode_goodput_tok_s"]) if isinstance(b1, dict) and _is_num(b1.get("agg_decode_goodput_tok_s")) and float(b1["agg_decode_goodput_tok_s"]) > 0.0 else None
+    seen_cards: set[int] = set()
+
+    for idx, row in enumerate(ladder):
+        rloc = f"{loc}.scaling_ladder_summary[{idx}]"
+        if not isinstance(row, dict) or not _is_int(row.get("cards")) or int(row["cards"]) <= 0:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Malformed scaling_ladder_summary row: {row!r}"))
+            continue
+        cards = int(row["cards"])
+        stats["checks"] += 1
+        if cards in seen_cards:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cards", message=f"Duplicate cards={cards} in scaling_ladder_summary"))
+            continue
+        seen_cards.add(cards)
+        stats["passed"] += 1
+
+        src = src_by_cards.get(cards)
+        if src is None:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"No backing burst object for cards={cards}"))
+            continue
+        src_k, src_b = src
+
+        tot_r = src_b.get("total_requests")
+        ast_r = src_b.get("ast_ok_count")
+        rsn_r = src_b.get("reasoning_empty_count")
+        if isinstance(row.get("ast_pass"), str) and _is_int(ast_r) and _is_int(tot_r):
+            exp_ast = f"{int(ast_r)}/{int(tot_r)}"
+            stats["checks"] += 1
+            if row["ast_pass"] == exp_ast:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.ast_pass", message=f"ast_pass={row['ast_pass']!r} != {src_k} {exp_ast!r}"))
+        if isinstance(row.get("rsn0"), str) and _is_int(rsn_r) and _is_int(tot_r):
+            exp_rsn = f"{int(rsn_r)}/{int(tot_r)}"
+            stats["checks"] += 1
+            if row["rsn0"] == exp_rsn:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.rsn0", message=f"rsn0={row['rsn0']!r} != {src_k} {exp_rsn!r}"))
+
+        for row_k, src_fk, tol, mname in (
+            ("agg_tok_s", "agg_decode_goodput_tok_s", 0.05, "qwen4_dp_rung_agg_tok_s"),
+            ("tasks_per_s", "pass_only_tasks_per_s", 0.005, "qwen4_dp_rung_tasks_per_s"),
+            ("usr_p50_tok_s", "per_user_decode_p50_tok_s", 0.05, "qwen4_dp_rung_usr_p50"),
+        ):
+            rv, sv = row.get(row_k), src_b.get(src_fk)
+            if rv is not None and sv is not None:
+                if not (_is_num(rv) and _is_num(sv)):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{row_k}", message=f"Non-numeric {row_k}={rv!r} vs {src_k}.{src_fk}={sv!r}"))
+                else:
+                    _verify_close(float(rv), float(sv), tol, f"{rloc}.{row_k}", mname, f"{src_k}.{src_fk}", stats, findings, verified)
+
+        if base_1x_agg is not None and _is_num(src_b.get("agg_decode_goodput_tok_s")):
+            rung_agg = float(src_b["agg_decode_goodput_tok_s"])
+            recomp_sp = rung_agg / base_1x_agg
+            recomp_eff = 100.0 * recomp_sp / float(cards)
+            sp_v = row.get("speedup_vs_1x")
+            if sp_v is not None:
+                if not _is_num(sp_v):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.speedup_vs_1x", message=f"Non-numeric speedup_vs_1x={sp_v!r}"))
+                else:
+                    _verify_close(float(sp_v), recomp_sp, 0.02, f"{rloc}.speedup_vs_1x", "qwen4_dp_scaling_speedup_vs_1x", f"{rung_agg:.2f}/{base_1x_agg:.2f}", stats, findings, verified)
+            eff_v = row.get("efficiency_pct")
+            if eff_v is not None:
+                if not _is_num(eff_v):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.efficiency_pct", message=f"Non-numeric efficiency_pct={eff_v!r}"))
+                else:
+                    _verify_close(float(eff_v), recomp_eff, 0.25, f"{rloc}.efficiency_pct", "qwen4_dp_scaling_efficiency_pct", f"100*({rung_agg:.2f}/{base_1x_agg:.2f})/{cards}", stats, findings, verified)
+
+
+def _check_qwen4_longctx_coding_ladder_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile 1x Card-4 Qwen4 long-context #805 coding ladder (32K/64K/120K T1/T2/T3, AST, tool contract, TTFT speedups)."""
+    rungs = node.get("rungs")
+    smeta = node.get("server_meta")
+    if not (
+        isinstance(rungs, dict)
+        and rungs
+        and isinstance(smeta, dict)
+        and any(
+            isinstance(rv, dict) and isinstance(rv.get("t1"), dict) and isinstance(rv.get("t2"), dict) and isinstance(rv.get("t3"), dict)
+            for rv in rungs.values()
+        )
+    ):
+        return
+
+    _check_fdinfo_total(smeta, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.server_meta", stats, findings, verified)
+    _check_fdinfo_total(smeta, "fdinfo_post_gib", "fdinfo_post_total_gib", f"{loc}.server_meta", stats, findings, verified)
+    if smeta.get("vram_drift_gib") is not None and _is_num(smeta.get("fdinfo_ready_total_gib")) and _is_num(smeta.get("fdinfo_post_total_gib")):
+        if not _is_num(smeta["vram_drift_gib"]):
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.server_meta.vram_drift_gib", message=f"Non-numeric vram_drift_gib={smeta['vram_drift_gib']!r}"))
+        else:
+            _verify_close(
+                float(smeta["vram_drift_gib"]),
+                float(smeta["fdinfo_post_total_gib"]) - float(smeta["fdinfo_ready_total_gib"]),
+                0.02,
+                f"{loc}.server_meta.vram_drift_gib",
+                "vram_drift_gib",
+                f"{float(smeta['fdinfo_post_total_gib']):.3f}-{float(smeta['fdinfo_ready_total_gib']):.3f}",
+                stats,
+                findings,
+                verified,
+            )
+
+    for rk, rv in rungs.items():
+        if not isinstance(rv, dict):
+            continue
+        rloc = f"{loc}.rungs.{rk}"
+        for tk in ("t1", "t2", "t3"):
+            tv = rv.get(tk)
+            if not isinstance(tv, dict):
+                continue
+            tloc = f"{rloc}.{tk}"
+            pt, ct = tv.get("prompt_tokens"), tv.get("completion_tokens")
+            cached = tv.get("cached_tokens")
+            if _is_int(pt) and int(pt) > 0 and _is_int(cached):
+                le_ok = 0 <= int(cached) <= int(pt)
+                stats["checks"] += 1
+                if le_ok:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.cached_tokens", message=f"cached_tokens={cached} out of [0, prompt_tokens={pt}]"))
+                if isinstance(tv.get("cached_le_prompt"), bool):
+                    stats["checks"] += 1
+                    if tv["cached_le_prompt"] == le_ok:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.cached_le_prompt", message=f"cached_le_prompt={tv['cached_le_prompt']} != {le_ok}"))
+                if tv.get("cached_pct") is not None:
+                    if not _is_num(tv["cached_pct"]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.cached_pct", message=f"Non-numeric cached_pct={tv['cached_pct']!r}"))
+                    else:
+                        _verify_close(float(tv["cached_pct"]), 100.0 * int(cached) / int(pt), 0.1, f"{tloc}.cached_pct", "cached_pct", f"100*{cached}/{pt}", stats, findings, verified)
+
+            ttft, dspan, tot_ms = tv.get("ttft_ms"), tv.get("decode_span_ms"), tv.get("total_ms")
+            if _is_num(ttft) and _is_num(dspan) and _is_num(tot_ms):
+                _verify_close(float(tot_ms), float(ttft) + float(dspan), 0.5, f"{tloc}.total_ms", "turn_total_ms", f"{float(ttft):.2f}+{float(dspan):.2f}", stats, findings, verified)
+            if _is_int(pt) and _is_num(ttft) and float(ttft) > 0.0 and tv.get("e2e_prefill_tok_s") is not None:
+                if not _is_num(tv["e2e_prefill_tok_s"]):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.e2e_prefill_tok_s", message=f"Non-numeric e2e_prefill_tok_s={tv['e2e_prefill_tok_s']!r}"))
+                else:
+                    recomp_pf = int(pt) / (float(ttft) / 1000.0)
+                    _verify_close(float(tv["e2e_prefill_tok_s"]), recomp_pf, max(1.0, 0.005 * abs(recomp_pf)), f"{tloc}.e2e_prefill_tok_s", "e2e_prefill_tok_s", f"{pt}/({float(ttft):.2f}ms)", stats, findings, verified)
+            if tv.get("sustained_decode_tok_s_excl_first") is not None:
+                if not (_is_num(tv["sustained_decode_tok_s_excl_first"]) and _is_int(ct) and int(ct) > 1 and _is_num(dspan) and float(dspan) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.sustained_decode_tok_s_excl_first", message=f"Invalid sustained_decode_tok_s_excl_first={tv['sustained_decode_tok_s_excl_first']!r}"))
+                else:
+                    recomp_dec = (int(ct) - 1) / (float(dspan) / 1000.0)
+                    _verify_close(float(tv["sustained_decode_tok_s_excl_first"]), recomp_dec, max(0.5, 0.005 * abs(recomp_dec)), f"{tloc}.sustained_decode_tok_s_excl_first", "turn_sustained_decode_tok_s", f"({ct}-1)/({float(dspan):.2f}ms)", stats, findings, verified)
+            if tv.get("e2e_output_tok_s_incl_prefill") is not None:
+                if not (_is_num(tv["e2e_output_tok_s_incl_prefill"]) and _is_int(ct) and _is_num(tot_ms) and float(tot_ms) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.e2e_output_tok_s_incl_prefill", message=f"Invalid e2e_output_tok_s_incl_prefill={tv['e2e_output_tok_s_incl_prefill']!r}"))
+                else:
+                    recomp_out = int(ct) / (float(tot_ms) / 1000.0)
+                    _verify_close(float(tv["e2e_output_tok_s_incl_prefill"]), recomp_out, max(0.5, 0.005 * abs(recomp_out)), f"{tloc}.e2e_output_tok_s_incl_prefill", "e2e_output_tok_s_incl_prefill", f"{ct}/({float(tot_ms):.2f}ms)", stats, findings, verified)
+
+            rtxt = tv.get("response_text")
+            rbytes = tv.get("response_bytes")
+            if isinstance(rtxt, str) and rbytes is not None:
+                actual_b = len(rtxt.encode("utf-8"))
+                stats["checks"] += 1
+                if _is_int(rbytes) and int(rbytes) == actual_b:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.response_bytes", message=f"response_bytes={rbytes!r} != utf8 len {actual_b}"))
+
+            ast_v = tv.get("ast_verdict")
+            if isinstance(ast_v, dict) and ast_v.get("status") == "PASS":
+                vc, vp = ast_v.get("vectors_checked"), ast_v.get("vectors_passed")
+                stats["checks"] += 1
+                if _is_int(vc) and _is_int(vp) and int(vc) > 0 and int(vp) == int(vc):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.ast_verdict", message=f"AST PASS requires vectors_passed==vectors_checked>0 (got {vp!r}/{vc!r})"))
+                if isinstance(rtxt, str) and rtxt.strip():
+                    indep = evaluate_coding_agent_python_ast(rtxt)
+                    stats["checks"] += 1
+                    if indep.get("status") == "PASS":
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.response_text", message=f"Independent AST check disagreed with reported PASS: {indep.get('status')} ({indep.get('diagnosis')})"))
+
+            exp_tool = tv.get("expected_tool")
+            if isinstance(exp_tool, dict):
+                stats["checks"] += 1
+                if tv.get("finish_reason") == "tool_calls" and tv.get("tool_name") == exp_tool.get("name") and tv.get("tool_args") == exp_tool.get("args"):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tool_args", message=f"Tool call mismatch: got ({tv.get('finish_reason')!r}, {tv.get('tool_name')!r}, {tv.get('tool_args')!r}) != expected {exp_tool!r}"))
+
+        t1, t2, t3 = rv.get("t1"), rv.get("t2"), rv.get("t3")
+        t1_ttft = t1.get("ttft_ms") if isinstance(t1, dict) else None
+        for sk, target_t in (("t2_ttft_speedup_vs_t1", t2), ("t3_ttft_speedup_vs_t1", t3)):
+            sv = rv.get(sk)
+            tgt_ttft = target_t.get("ttft_ms") if isinstance(target_t, dict) else None
+            if sv is not None:
+                if not (_is_num(sv) and _is_num(t1_ttft) and _is_num(tgt_ttft) and float(tgt_ttft) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{sk}", message=f"Invalid {sk}={sv!r} vs {t1_ttft!r}/{tgt_ttft!r}"))
+                else:
+                    recomp_sp = float(t1_ttft) / float(tgt_ttft)
+                    _verify_close(float(sv), recomp_sp, max(0.05, 0.005 * abs(recomp_sp)), f"{rloc}.{sk}", "ttft_speedup_vs_t1_cold", f"{float(t1_ttft):.2f}/{float(tgt_ttft):.2f}", stats, findings, verified)
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -4115,6 +4513,8 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_lfm25_dspark_6x_verified_goodput_block(node, loc, stats, findings, verified)
             _check_6x_ast_verified_goodput_block(node, loc, stats, findings, verified)
             _check_wavefv_ep4_scaling_block(node, loc, stats, findings, verified)
+            _check_qwen4_dp_scaling_ladder_block(node, loc, stats, findings, verified)
+            _check_qwen4_longctx_coding_ladder_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
@@ -6661,7 +7061,7 @@ def extract_wave8_highlights(
         })
 
     # 4b-iv. 6x B70 Pure-AST Verified Goodput Table (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)
-    if not isinstance(data.get("terse_burst24_suite_meta"), dict):
+    if not isinstance(data.get("terse_burst24_suite_meta"), dict) and not isinstance(data.get("scaling_ladder_summary"), list):
         ast_bursts = [
             (k, v)
             for k, v in data.items()
@@ -6694,7 +7094,9 @@ def extract_wave8_highlights(
             tot_reqs = 0
             tot_ast = 0
             tot_rsn0 = 0
+            rsn0_known = True
             tot_think_tags = 0
+            think_tags_known = True
             all_code_retained = True
             has_strict_rsn0_field = False
             tot_strict_rsn0 = 0
@@ -6721,10 +7123,17 @@ def extract_wave8_highlights(
                 n_b = qb["total"] or 0
                 tot_reqs += n_b
                 tot_ast += qb["ast_pass_n"]
-                rsn0_n = int(bv["reasoning_empty_count"]) if _is_int(bv.get("reasoning_empty_count")) else 0
-                tot_rsn0 += rsn0_n
+                if _is_int(bv.get("reasoning_empty_count")):
+                    rsn0_n = int(bv["reasoning_empty_count"])
+                    tot_rsn0 += rsn0_n
+                    rsn0_b_s = f"{rsn0_n}/{n_b}"
+                else:
+                    rsn0_known = False
+                    rsn0_b_s = f"unknown/{n_b}"
                 if _is_int(bv.get("think_tag_count")):
                     tot_think_tags += int(bv["think_tag_count"])
+                else:
+                    think_tags_known = False
                 if _is_int(bv.get("strict_rsn0_pass_count")):
                     has_strict_rsn0_field = True
                     tot_strict_rsn0 += int(bv["strict_rsn0_pass_count"])
@@ -6734,7 +7143,7 @@ def extract_wave8_highlights(
                 pt_s = f"{qb['pass_tasks_s']:.3f} tasks/s" if qb["pass_tasks_s"] is not None else "unknown"
                 s_parts.append(
                     f"{bk}={_fmt_num(bv.get('agg_decode_goodput_tok_s'))} tok/s total / {po_s} pass-only "
-                    f"({pt_s}, ast_ok={qb['ast_pass_n']}/{n_b}, rsn0={rsn0_n}/{n_b}, "
+                    f"({pt_s}, ast_ok={qb['ast_pass_n']}/{n_b}, rsn0={rsn0_b_s}, "
                     f"usr_p50={_fmt_num(bv.get('per_user_decode_p50_tok_s'))} tok/s, TTFT p95={_fmt_num(bv.get('ttft_p95_ms'))} ms)"
                 )
 
@@ -6744,10 +7153,13 @@ def extract_wave8_highlights(
                 if isinstance(mv, dict) and isinstance(mv.get("sigterm"), dict) and _is_num(mv["sigterm"].get("sigterm_to_exit_s")):
                     sig_bits.append(f"{float(mv['sigterm']['sigterm_to_exit_s']):.3f}s")
             hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+            faults_s = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
+            rsn0_tot_s = f"{tot_rsn0}/{tot_reqs}" if rsn0_known else f"unknown/{tot_reqs}"
+            think_tot_s = str(tot_think_tags) if think_tags_known else "unknown"
             s_parts.append(
-                f"total={tot_ast}/{tot_reqs} ast_ok, rsn0={tot_rsn0}/{tot_reqs}, think_tags={tot_think_tags}"
+                f"total={tot_ast}/{tot_reqs} ast_ok, rsn0={rsn0_tot_s}, think_tags={think_tot_s}"
                 + (f", SIGTERM={'/'.join(sig_bits)}" if sig_bits else "")
-                + f", faults={hyg.get('journal_fault_delta', 0)}"
+                + f", faults={faults_s}"
             )
 
             # VRAM drift across bursts sharing a single server_meta
@@ -6757,17 +7169,22 @@ def extract_wave8_highlights(
                 if _is_num(v0) and _is_num(v1):
                     s_parts.append(f"vram_drift={float(v1) - float(v0):.3f} GiB")
 
-            # #805 c10/c11 honest scope & thinking-off disclosures
+            # #805 c10/c11 & #799 c12 honest scope, unknown-vs-zero telemetry & observed think-tag disclosures
             if not all_code_retained:
                 cav_parts.append(
                     "#805 short templated Python class AST workload (ast.parse+class-name checks; "
                     "rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; "
                     "different prompt suite from prior heuristic/capped runs)"
                 )
+            think_leak_prose = f"{tot_think_tags} <think> leaks" if think_tags_known else "unknown <think> leaks"
             if isinstance(data.get("thinking_off_disclosure"), str) and data["thinking_off_disclosure"].strip():
                 cav_parts.append(_sanitize_md_text(data["thinking_off_disclosure"], 220))
+                if think_tags_known and tot_think_tags > 0:
+                    cav_parts.append(f"observed {tot_think_tags} <think> leaks across burst rows")
             elif has_strict_rsn0_field and tot_strict_rsn0 < tot_reqs:
-                cav_parts.append(f"strict_rsn0={tot_strict_rsn0}/{tot_reqs} (non-zero reasoning_content; 0 <think> leaks)")
+                cav_parts.append(f"strict_rsn0={tot_strict_rsn0}/{tot_reqs} (non-zero reasoning_content; {think_leak_prose})")
+            elif think_tags_known and tot_think_tags > 0:
+                cav_parts.append(f"observed {tot_think_tags} <think> leaks across burst rows")
             if isinstance(p1_anc, dict) and isinstance(p1_anc.get("cases"), dict):
                 any_preview_only = any(
                     isinstance(c, dict) and "response_preview" in c and not isinstance(c.get("response_text"), str)
@@ -6847,6 +7264,123 @@ def extract_wave8_highlights(
             "label": "Wave FV b70d --spec Seal & 4x EP4 vs 6x EP6 748B AST Scaling",
             "summary": "; ".join(s_parts),
             "caveat": "; ".join(cav_parts),
+        })
+
+    # 4b-vi. Qwen4+DBlaze-V4 matched 1x->2x->4x->6x TP1 DP scaling ladder
+    if isinstance(data.get("scaling_ladder_summary"), list) and data["scaling_ladder_summary"] and isinstance(data.get("rung_1x_meta"), dict):
+        ladder = [r for r in data["scaling_ladder_summary"] if isinstance(r, dict)]
+        rung_parts: list[str] = []
+        tot_reqs_l = 0
+        tot_ast_l = 0
+        tot_rsn0_l = 0
+        rsn0_known_l = True
+        usr_p50s: list[float] = []
+        for r in ladder:
+            cards_n = r.get("cards")
+            agg_s = _fmt_num(r.get("agg_tok_s"))
+            sp_s = f"{float(r['speedup_vs_1x']):.2f}x" if _is_num(r.get("speedup_vs_1x")) else "unknown"
+            eff_s = f"{float(r['efficiency_pct']):.1f}%" if _is_num(r.get("efficiency_pct")) else "unknown"
+            ast_str = str(r.get("ast_pass") or "unknown")
+            rsn_str = str(r.get("rsn0") or "unknown")
+            if "/" in ast_str:
+                a_p, t_p = ast_str.split("/", 1)
+                if a_p.isdigit() and t_p.isdigit():
+                    tot_ast_l += int(a_p)
+                    tot_reqs_l += int(t_p)
+            if "/" in rsn_str:
+                r_p = rsn_str.split("/", 1)[0]
+                if r_p.isdigit():
+                    tot_rsn0_l += int(r_p)
+                else:
+                    rsn0_known_l = False
+            else:
+                rsn0_known_l = False
+            if _is_num(r.get("usr_p50_tok_s")):
+                usr_p50s.append(float(r["usr_p50_tok_s"]))
+            tag = "6x ref" if cards_n == 6 else f"{cards_n}x"
+            rung_parts.append(f"{tag}={agg_s} tok/s ({sp_s}, {eff_s}, {ast_str} ast_ok)")
+        sig_l = [
+            f"{float(data[mk]['sigterm']['sigterm_to_exit_s']):.3f}s"
+            for mk in ("rung_1x_meta", "rung_2x_meta", "rung_4x_meta")
+            if isinstance(data.get(mk), dict) and isinstance(data[mk].get("sigterm"), dict) and _is_num(data[mk]["sigterm"].get("sigterm_to_exit_s"))
+        ]
+        hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+        faults_l = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
+        usr_range = f"{min(usr_p50s):.2f}-{max(usr_p50s):.2f} tok/s" if usr_p50s else "unknown"
+        rsn0_l_s = f"{tot_rsn0_l}/{tot_reqs_l}" if rsn0_known_l else f"unknown/{tot_reqs_l}"
+        s_parts_l = [
+            " -> ".join(rung_parts),
+            f"total={tot_ast_l}/{tot_reqs_l} ast_ok (112 new + 96 ref 6x), rsn0={rsn0_l_s}, usr_p50={usr_range}"
+            + (f", SIGTERM={'/'.join(sig_l)}" if sig_l else "")
+            + f", faults={faults_l}",
+        ]
+        r4_meta = data.get("rung_4x_meta") if isinstance(data.get("rung_4x_meta"), dict) else {}
+        r4_mem = f"{float(r4_meta['mem_avail_min_mib']):,.1f} MiB" if _is_num(r4_meta.get("mem_avail_min_mib")) else "unknown"
+        cav_parts_l = [
+            "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; different prompt suite from prior heuristic/capped runs)",
+            f"6x rung references sibling receipt qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json (ref 8d462803d); 4x rung efficiency dip coincided with transient host RAM pressure (mem_min={r4_mem})",
+        ]
+        highlights.append({
+            "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+            "rel_path": rel_path,
+            "label": "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (DBlaze-V4)",
+            "summary": "; ".join(s_parts_l),
+            "caveat": "; ".join(cav_parts_l),
+        })
+
+    # 4b-vii. 1x Card-4 Qwen4 Long-Context #805 Coding-Agent Ladder (32K/64K/120K, HC=2048)
+    if (
+        isinstance(data.get("rungs"), dict)
+        and data["rungs"]
+        and isinstance(data.get("server_meta"), dict)
+        and any(
+            isinstance(rv, dict) and isinstance(rv.get("t1"), dict) and isinstance(rv.get("t2"), dict) and isinstance(rv.get("t3"), dict)
+            for rv in data["rungs"].values()
+        )
+    ):
+        rungs_d = data["rungs"]
+        smeta = data["server_meta"]
+        hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+        rung_bits: list[str] = []
+        pass_turns = 0
+        total_turns = 0
+        for rk in ("32k", "64k", "120k"):
+            rv = rungs_d.get(rk)
+            if not isinstance(rv, dict):
+                continue
+            t1, t2, t3 = rv.get("t1") or {}, rv.get("t2") or {}, rv.get("t3") or {}
+            for tv in (t1, t2, t3):
+                if isinstance(tv, dict):
+                    total_turns += 1
+                    if tv.get("pass") is True:
+                        pass_turns += 1
+            ast_v = t2.get("ast_verdict") if isinstance(t2.get("ast_verdict"), dict) else {}
+            rung_bits.append(
+                f"{rk.upper()}: T1={_fmt_num(t1.get('ttft_ms'), 1)}ms -> T2={_fmt_num(t2.get('ttft_ms'), 1)}ms "
+                f"({_fmt_num(rv.get('t2_ttft_speedup_vs_t1'))}x, {_fmt_num(t2.get('cached_pct'))}% cached, "
+                f"{_fmt_num(t2.get('sustained_decode_tok_s_excl_first'))} tok/s, AST {ast_v.get('vectors_passed')}/{ast_v.get('vectors_checked')}) -> "
+                f"T3={_fmt_num(t3.get('ttft_ms'), 1)}ms ({_fmt_num(rv.get('t3_ttft_speedup_vs_t1'))}x, {t3.get('tool_name')} CONTRACT_PASS)"
+            )
+        sig_m = smeta.get("sigterm") if isinstance(smeta.get("sigterm"), dict) else {}
+        faults_m = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
+        s_parts_m = [
+            f"{pass_turns}/{total_turns} #805 PASS (rsn=0)",
+            "; ".join(rung_bits),
+            f"vram_drift={_fmt_num(smeta.get('vram_drift_gib'), 3)} GiB"
+            + (f", SIGTERM={float(sig_m['sigterm_to_exit_s']):.3f}s" if _is_num(sig_m.get("sigterm_to_exit_s")) else "")
+            + f", faults={faults_m}",
+        ]
+        cav_parts_m = [
+            "Prompts retargeted with Qwen4 tokenizer (neutral filler trimmed; [DEPRECATED]/[ACTIVE] blocks preserved verbatim) because raw Muse 120K prompt tokenizes to 140,790 Qwen4 tokens (>131,072 ctx)",
+            "T3 tool_calls SSE payload emitted in single buffered burst (decode_span_ms < 5 ms); decode rate withheld (null) in favor of TTFT/total_ms",
+            "B70_HOST_CACHE_MB=2048 protect-prompt skips 120K decode-end saves to preserve 119,972-tok prompt-end snapshot (99.75% T3 cache hit)",
+        ]
+        highlights.append({
+            "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+            "rel_path": rel_path,
+            "label": "1x Card-4 Long-Context #805 Coding Ladder (32K/64K/120K, HC=2048)",
+            "summary": "; ".join(s_parts_m),
+            "caveat": "; ".join(cav_parts_m),
         })
 
     # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos; #805 c8 AST vs heuristic separation)
@@ -7632,6 +8166,8 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "hotswap_max_latency_speedup_x",
         "soak_normal_pass_rate_pct",
         "prefix_cache_restore_ratio_pct",
+        "qwen4_dp_scaling_speedup_vs_1x",
+        "qwen4_dp_scaling_efficiency_pct",
     })
     headline_rows: list[tuple[str, str, str, Any, Any]] = []
     for f in report["files"]:

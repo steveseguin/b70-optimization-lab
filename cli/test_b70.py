@@ -7054,11 +7054,126 @@ class TestDaemonLfm2MoeDsparkSpec(unittest.TestCase):
                     {"model": str(main_gguf), "draft": str(draft_gguf), "spec": 0, "quality": "balanced"},
                     {"model": str(main_gguf), "draft": str(draft_gguf), "spec": 8, "quality": "balanced"},
                     {"model": str(main_gguf), "spec": 5, "quality": "balanced"},
+                    {"model": str(main_gguf), "lookup": 3, "spec": 0, "quality": "balanced"},
                 ):
                     with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
                         ctrl.load_model(bad_payload)
                 mock_stop.assert_not_called()
                 self.assertEqual(len(ctrl.slots), 1)
+
+    def test_daemon_deepseek_lookup_with_spec_zero_parity_and_guards(self):
+        """#814: b70d allows DeepSeek --lookup N --spec 0 (lookup-only parity with plan/run), rejects invalid/non-DeepSeek combos before stopping active slots."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_gguf = _make_synthetic_gguf(root / "DeepSeek-V4.1-Flash-1214-Q4_K_M-00001-of-00001.gguf", "deepseek41", "DeepSeek-V4.1-Flash", ctx_len=65536)
+            dspark_gguf = root / "DSpark-V4.1-Flash-Q8_0.gguf"
+            dspark_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+            engine_dir = root / "engine"
+            (engine_dir / "bin").mkdir(parents=True)
+            (engine_dir / "serve").mkdir(parents=True)
+            engine_bin = engine_dir / "bin" / ("b70_engine.exe" if planner.WINDOWS else "b70_engine")
+            engine_bin.write_bytes(
+                b"b70_engine deepseek41 --draft --spec --lookup --prompt-lookup 0..5 on deepseek41 --ep --kv fp4"
+            )
+            server_py = engine_dir / "serve" / "universal_server.py"
+            server_py.write_text(
+                'DEEPSEEK41_LOOKUP_MAX = 5\n'
+                'p.add_argument("--mode")\np.add_argument("--draft")\np.add_argument("--spec")\n'
+                'p.add_argument("--lookup")\np.add_argument("--replicas")\np.add_argument("--replica-cards")\n'
+                'p.add_argument("--kv")\n',
+                encoding="utf-8",
+            )
+
+            six_cards = _free_b70_report([0, 1, 2, 3, 4, 5])
+            ds_entry = catalog.resolve_model(str(main_gguf))
+            ds_entry.drafter_path = str(dspark_gguf)
+
+            def _extract_spec_flags(cmd: list[str]) -> tuple[str | None, bool, bool]:
+                lk = cmd[cmd.index("--lookup") + 1] if "--lookup" in cmd else None
+                return lk, ("--draft" in cmd), ("--spec" in cmd)
+
+            with mock.patch.dict(os.environ, {"B70_HOME": str(root / "home"), "B70_ENGINE_DIR": str(engine_dir)}), \
+                    mock.patch.object(planner, "_universal_bundle", return_value=engine_dir), \
+                    mock.patch.object(daemon, "resolve_model", return_value=ds_entry), \
+                    mock.patch.object(daemon, "run_doctor", return_value=six_cards), \
+                    mock.patch.object(daemon, "stop_worker") as mock_stop, \
+                    mock.patch.object(daemon, "start_worker") as mock_start:
+                def _fake_start(plan, **_kw):
+                    h = mock.MagicMock()
+                    h.plan = plan
+                    h.base_url.return_value = "http://127.0.0.1:18195"
+                    h.ctxkeeper_url.return_value = None
+                    h.process.pid = 7270
+                    h.log_path = root / "dsv41.log"
+                    h.started_at = 0.0
+                    h.observed_spec_kind = "lookup" if "--lookup" in plan.command else None
+                    h.observed_spec_depth = 3 if "--lookup" in plan.command else None
+                    h.confirmed_fidelity_badge = plan.fidelity_badge
+                    return h
+                mock_start.side_effect = _fake_start
+
+                # 1. Direct plan vs daemon initial load vs switch/load parity for --lookup 3 --spec 0
+                direct_plan = planner.build_launch_plan(
+                    ds_entry,
+                    planner.LaunchOptions(quality="balanced", cards=[0, 1, 2, 3, 4, 5], lookup=3, spec=0),
+                    six_cards,
+                )
+                self.assertEqual(_extract_spec_flags(direct_plan.command), ("3", False, False))
+
+                ctrl = daemon.DaemonController("127.0.0.1", 8080)
+                ctrl.load_model({"model": str(main_gguf), "quality": "balanced", "cards": [0, 1, 2, 3, 4, 5], "lookup": 3, "spec": 0})
+                init_cmd = mock_start.call_args.args[0].command
+                self.assertEqual(_extract_spec_flags(init_cmd), ("3", False, False))
+
+                # Omitted spec with --lookup 3 matches too
+                ctrl.load_model({"model": str(main_gguf), "quality": "balanced", "cards": [0, 1, 2, 3, 4, 5], "lookup": 3})
+                omitted_cmd = mock_start.call_args.args[0].command
+                self.assertEqual(_extract_spec_flags(omitted_cmd), ("3", False, False))
+
+                # --lookup 0 with --spec 0 runs plain target cleanly (#477, #494)
+                ctrl.load_model({"model": str(main_gguf), "quality": "balanced", "cards": [0, 1, 2, 3, 4, 5], "lookup": 0, "spec": 0})
+                plain_cmd = mock_start.call_args.args[0].command
+                self.assertEqual(_extract_spec_flags(plain_cmd), ("0", False, False))
+
+                # Switch back to --lookup 3 --spec 0
+                ctrl.load_model({"model": str(main_gguf), "quality": "balanced", "cards": [0, 1, 2, 3, 4, 5], "lookup": 3, "spec": 0})
+                mock_stop.reset_mock()
+
+                # 2. Invalid positive/boolean/string depths, explicit draft, and dflash conflicts fail BEFORE stopping active slot
+                for bad_payload in (
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": 2},
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": True},
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": "0"},
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": 0, "draft": str(dspark_gguf)},
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": 0, "dflash": "dblaze"},
+                    {"model": str(main_gguf), "quality": "balanced", "lookup": 3, "spec": 0, "dflash_spec": 4},
+                ):
+                    with self.subTest(bad_deepseek_payload=bad_payload), self.assertRaises(ValueError):
+                        ctrl.load_model(bad_payload)
+                mock_stop.assert_not_called()
+                self.assertEqual(len(ctrl.slots), 1)
+
+                # 3. Old bundle lacking --lookup still refuses --lookup 3 --spec 0 without stopping active slot
+                orig_bin = engine_bin.read_bytes()
+                try:
+                    engine_bin.write_bytes(b"b70_engine deepseek41 --draft --spec --ep --kv fp4")
+                    with self.assertRaisesRegex(ValueError, "lookup"):
+                        ctrl.load_model({"model": str(main_gguf), "quality": "balanced", "cards": [0, 1, 2, 3, 4, 5], "lookup": 3, "spec": 0})
+                    mock_stop.assert_not_called()
+                finally:
+                    engine_bin.write_bytes(orig_bin)
+
+            # 4. Implicit-pull path (_ensure_model_present) skips downloading unused draft when --lookup 3 --spec 0 is set
+            with mock.patch.object(main, "resolve_model", return_value=ds_entry), \
+                    mock.patch.object(main, "require_runtime"), \
+                    mock.patch.object(main, "pull_model") as mock_pull:
+                found = main._ensure_model_present(
+                    "deepseek-v4.1-flash-1214",
+                    yes=True,
+                    opts=planner.LaunchOptions(quality="balanced", lookup=3, spec=0),
+                )
+                self.assertIs(found, ds_entry)
+                mock_pull.assert_not_called()
 
 
 if __name__ == "__main__":
