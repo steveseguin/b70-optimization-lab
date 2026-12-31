@@ -575,6 +575,9 @@ inline std::array<std::array<float, 256>, 3> build_norm_lut(const float mean[3],
             const float val = (float(v) / 255.0f - mean[c]) / std_v[c];
             if (!std::isfinite(val)) throw std::invalid_argument("minicpmo vision: non-finite normalized value");
             table[size_t(c)][size_t(v)] = val;
+            // The slice cache knows a chunk by its normalized values, so two byte values must never share one.
+            if (v > 0 && !(val > table[size_t(c)][size_t(v - 1)]))
+                throw std::runtime_error("minicpmo vision: non-injective norm_lut");
         }
     return table;
 }
@@ -698,6 +701,7 @@ inline PreprocOracleResult run_preproc_patchify_oracle(const uint8_t* rgb, int w
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "minicpmo_slice_cache.hpp"
 #include "qwen35_tap.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
 #include "kernels/dpas/xe2_vit_preproc.hpp"
@@ -950,6 +954,7 @@ public:
         if (!q.is_in_order()) throw std::invalid_argument("minicpmo vision: queue must be in-order");
         const GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
         check_metadata(g);
+        vision_weights_sha256_ = ::b70::minicpmo_slice_cache::compute_slice_pixel_sha256(g.file.data, g.file.size);
         detail::Arena sizes(device, nullptr);
         load(g, sizes);
         detail::Arena upload(device, weights.reserve(device, sizes.bytes()));
@@ -1132,6 +1137,177 @@ public:
         return image;
     }
 
+    // The model file's identity, for the slice cache keys.
+    void set_model_weights_sha256(const ::b70::minicpmo_slice_cache::Digest& d) noexcept { model_weights_sha256_ = d; }
+    size_t clear_slice_cache() { return slice_cache_.clear(); }
+    size_t invalidate_slice_cache_session(uint64_t session_id) { return slice_cache_.invalidate_session(session_id); }
+    ::b70::minicpmo_slice_cache::SliceCacheStats slice_cache_stats() const { return slice_cache_.stats(); }
+
+    // Wave 7 (W75M5M), opt-in per request: encode_rgb (dst_dev null, rows in embd) or encode_rgb_to_device (dst_dev set, no
+    // embd) that encodes only the chunks this session has not encoded before. A chunk is known by the SHA-256 of its padded
+    // patches, exactly what the tower reads, so a hit has the bits a new encode would give. The patches are read back and
+    // hashed on the host. Session 0 never touches the cache. The queue is idle on return and after a throw.
+    EncodedImage encode_rgb_cached(const uint8_t* rgb, int w, int h, float* dst_dev, size_t dst_floats, bool fast_fp16,
+                                   ::b70::minicpmo_slice_cache::PrecisionMode pmode, uint64_t session_id,
+                                   int max_slice_nums, ::b70::MiniCpmOSliceCacheTelemetry* telemetry,
+                                   bool check_finite = false) {
+        namespace sc = ::b70::minicpmo_slice_cache;
+        if (telemetry) *telemetry = {};
+        if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
+        const int eff_max_slices = validate_max_slice_nums(max_slice_nums);
+        const auto require_finite = [](const std::vector<float>& rows) {
+            if (!std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("minicpmo vision: non-finite rows");
+        };
+        if (session_id == 0 || !slice_cache_.enabled()) {
+            if (dst_dev)
+                return encode_rgb_to_device(rgb, w, h, dst_dev, dst_floats, fast_fp16, check_finite, eff_max_slices);
+            EncodedImage image = encode_rgb(rgb, w, h, fast_fp16, false, eff_max_slices);
+            if (check_finite)
+                for (const EncodedChunk& c : image.chunks) require_finite(c.embd);
+            return image;
+        }
+
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, eff_max_slices);
+        EncodedImage image;
+        image.grid_x = plan.grid_x;
+        image.grid_y = plan.grid_y;
+        image.chunks.resize(1 + plan.slices.size());
+        std::vector<size_t> chunk_off(image.chunks.size());
+        size_t total_floats = 0;
+        for (size_t i = 0; i < image.chunks.size(); ++i) {
+            const SliceBox box = chunk_box(plan, i);
+            detail::checked_patches(box.w, box.h);
+            EncodedChunk& out = image.chunks[i];
+            out.nx = box.w;
+            out.ny = box.h;
+            out.grid_x = out.nx / ALIGN;
+            out.grid_y = out.ny / ALIGN;
+            out.n_tokens = out.grid_x * out.grid_y;
+            out.is_slice = i > 0;
+            chunk_off[i] = total_floats;
+            total_floats += size_t(out.n_tokens) * size_t(proj);
+        }
+        if (dst_dev && total_floats > dst_floats)
+            throw std::length_error("minicpmo vision: the picture needs " + std::to_string(total_floats) +
+                                    " floats, the device output holds " + std::to_string(dst_floats));
+
+        ::b70::MiniCpmOVisionStageTimers* host_timers = ::b70::minicpmo_vision_active_stage_timers();
+        StageTimers local_t{};
+        StageTimers* stages = host_timers ? &local_t : nullptr;
+        int hits = 0, misses = 0;
+        double cache_ms = 0.0;
+        const auto cache_work = [&cache_ms](auto&& work) {
+            const auto t0 = std::chrono::steady_clock::now();
+            work();
+            cache_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        // Every host buffer of a queued copy is declared before the drains, so it outlives the copy on an exception too.
+        std::vector<float> host_pix, host_out;
+        std::vector<sc::SliceCachePayload> hit_payloads;   // dst_dev only
+        const ::b70::vit_preproc::DrainOnThrow drain_overview(q, taps_overview), drain_refined(q, taps_refined);
+        const detail::DrainOnThrow drain(q);
+        RgbPass pass = begin_rgb(rgb, w, h, plan, stages);
+        for_each_batch(image.chunks, [&](const std::vector<size_t>& members, int nx, int ny) {
+            const int n_chunk = detail::checked_patches(nx, ny), batch = int(members.size());
+            const size_t in_floats = size_t(n_chunk) * KP_PAD;
+            const size_t out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+            reserve_scratch(batch * n_chunk);
+            write_patches(pass, members, stages);
+            host_pix.resize(members.size() * in_floats);
+            stage(stages, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                q.memcpy(host_pix.data(), d_pix, host_pix.size() * sizeof(float));
+                q.wait_and_throw();   // before the host reads them
+            });
+
+            std::vector<size_t> hit_chunks, miss_local, miss_chunks;
+            std::vector<sc::SliceCacheKey> miss_keys;
+            hit_payloads.reserve(members.size());
+            cache_work([&] {
+                for (size_t b = 0; b < members.size(); ++b) {
+                    const size_t ci = members[b];
+                    EncodedChunk& chunk = image.chunks[ci];
+                    sc::SliceCacheKey key;
+                    key.pixel_sha256 = sc::compute_slice_pixel_sha256(host_pix.data() + b * in_floats, in_floats * sizeof(float));
+                    key.width = uint32_t(chunk.nx);
+                    key.height = uint32_t(chunk.ny);
+                    key.slice_kind = ci == 0 ? sc::SliceKind::Overview : sc::SliceKind::Refined;
+                    key.model_weights_sha256 = model_weights_sha256_;
+                    key.vision_weights_sha256 = vision_weights_sha256_;
+                    key.precision_mode = pmode;
+                    key.fast_fp16 = fast_fp16;
+                    key.proj_dim = uint32_t(proj);
+                    key.session_id = session_id;
+                    sc::SliceCachePayload found;
+                    const bool hit = slice_cache_.lookup(key, found) == sc::CacheStatus::Hit &&
+                                     found.grid_x == chunk.grid_x && found.grid_y == chunk.grid_y &&
+                                     found.n_tokens == chunk.n_tokens && found.embd.size() == out_floats;
+                    if (hit && check_finite) require_finite(found.embd);
+                    if (!hit) {
+                        miss_local.push_back(b);
+                        miss_chunks.push_back(ci);
+                        miss_keys.push_back(key);
+                    } else if (dst_dev) {
+                        hit_chunks.push_back(ci);
+                        hit_payloads.push_back(std::move(found));
+                    } else {
+                        chunk.embd = std::move(found.embd);
+                    }
+                }
+            });
+            const size_t n_miss = miss_local.size();
+            hits += int(members.size() - n_miss);
+            misses += int(n_miss);
+
+            if (n_miss) {
+                // Moves the missed chunks to the front. miss_local ascends, so on the in-order queue no copy overwrites a
+                // chunk that a later one still reads.
+                for (size_t m = 0; m < n_miss; ++m)
+                    if (miss_local[m] != m)
+                        q.memcpy(d_pix + m * in_floats, d_pix + miss_local[m] * in_floats, in_floats * sizeof(float));
+                stage(stages, &StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
+                stage(stages, &StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, int(n_miss), fast_fp16); });
+            }
+            host_out.resize(n_miss * out_floats);
+            stage(stages, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                for (size_t i = 0; i < hit_payloads.size(); ++i)
+                    q.memcpy(dst_dev + chunk_off[hit_chunks[i]], hit_payloads[i].embd.data(), out_floats * sizeof(float));
+                if (dst_dev)
+                    for (size_t m = 0; m < n_miss; ++m)
+                        q.memcpy(dst_dev + chunk_off[miss_chunks[m]], d_out + m * out_floats, out_floats * sizeof(float));
+                if (n_miss) q.memcpy(host_out.data(), d_out, host_out.size() * sizeof(float));
+                // The next batch overwrites d_out and the host buffers.
+                q.wait_and_throw();
+            });
+            hit_payloads.clear();
+            if (check_finite) require_finite(host_out);
+            cache_work([&] {
+                for (size_t m = 0; m < n_miss; ++m) {
+                    EncodedChunk& chunk = image.chunks[miss_chunks[m]];
+                    sc::SliceCachePayload payload;
+                    payload.grid_x = chunk.grid_x;
+                    payload.grid_y = chunk.grid_y;
+                    payload.n_tokens = chunk.n_tokens;
+                    payload.embd.resize(out_floats);
+                    std::memcpy(payload.embd.data(), host_out.data() + m * out_floats, out_floats * sizeof(float));
+                    if (!dst_dev) chunk.embd = payload.embd;
+                    slice_cache_.put(miss_keys[m], std::move(payload));
+                }
+            });
+        });
+        if (host_timers) {
+            host_timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
+            host_timers->patchify_hwc_ms += local_t.patchify_hwc_ms;
+            host_timers->index_upload_ms += local_t.index_upload_ms;
+            host_timers->vit_gpu_ms += local_t.vit_gpu_ms;
+            host_timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
+            host_timers->chunks = int(image.chunks.size());
+            host_timers->max_slice_nums = eff_max_slices;
+        }
+        if (telemetry) *telemetry = {hits, misses, hits + misses, cache_ms, true};
+        return image;
+    }
+
     struct GpuPreprocChunk {
         int nx = 0, ny = 0, gw = 0, gh = 0, patches = 0;
         bool is_slice = false;
@@ -1213,6 +1389,11 @@ private:
     ::b70::vit_preproc::TapCache taps_overview, taps_refined;
     float mean[3] = {}, stdv[3] = {};
     int proj = 0;
+    // Host memory only. The object is enabled; a request must still ask for it (encode_rgb_cached), which is off by default.
+    mutable ::b70::minicpmo_slice_cache::MiniCpmOSliceCache slice_cache_{
+        ::b70::minicpmo_slice_cache::SliceCacheConfig{true, 64u * 1024u * 1024u, 512u}};
+    ::b70::minicpmo_slice_cache::Digest vision_weights_sha256_{};
+    ::b70::minicpmo_slice_cache::Digest model_weights_sha256_{};
 
     Linear patch;
     const float* pos_table = nullptr;

@@ -588,7 +588,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 tts_cap && tts_cap->supports_tts() ? 1 : 0, tts_cap && tts_cap->supports_token2wav() ? 1 : 0,
                 duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
                 shm_ring_cap ? 1 : 0,
-                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1" : "",
+                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 exact_slice_cache=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -682,6 +682,29 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         }
         capture.tokens.clear();
         capture.hidden.clear();
+    };
+    // The slice cache session of this worker (`O slice_cache_session <n>`), kept across R. 0 turns the cache off.
+    uint64_t vision_slice_cache_session_id = 1;
+    // The optional trailing fields of I and IS, each at most once, in any order: max_slices=1..9 and slice_cache=0|1.
+    // Returns what is wrong with them, or nullptr.
+    auto parse_vision_options = [&](const auto& fields, size_t first, int& max_slices, bool& slice_cache) -> const char* {
+        bool has_max_slices = false, has_slice_cache = false;
+        for (size_t i = first; i < fields.size(); ++i) {
+            if (b70::parse_vision_i_command_max_slices(fields[i], max_slices)) {
+                if (has_max_slices) return "duplicate max_slices";
+                has_max_slices = true;
+            } else if (b70::parse_vision_i_command_slice_cache(fields[i], slice_cache)) {
+                if (has_slice_cache) return "duplicate slice_cache";
+                has_slice_cache = true;
+            } else {
+                return "max_slices must be an integer in 1..9 (max_slices=N), slice_cache must be 0 or 1 (slice_cache=0|1)";
+            }
+        }
+        if (max_slices != 9 && !minicpmo_max_slices_cap)
+            return "max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)";
+        if (slice_cache && !minicpmo_max_slices_cap)
+            return "slice_cache=1 requires minicpmo5 vision (exact_slice_cache=1)";
+        return nullptr;
     };
     std::atomic<bool> active_cancel{false};
     struct CancelFlagGuard {
@@ -869,7 +892,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     continue;
                 }
                 const std::string key(fields[1] == "lookup" ? "prompt_lookup" : fields[1]);
-                reply(eng.set_runtime_option(key, val) ? "@@OK" : "@@ERR bad_option");
+                const bool ok = eng.set_runtime_option(key, val);
+                if (ok && key == "slice_cache_session") vision_slice_cache_session_id = static_cast<uint64_t>(val);
+                reply(ok ? "@@OK" : "@@ERR bad_option");
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -922,12 +947,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 failed(e);
             }
         } else if (cmd == "I") {
-            // I <key> <width> <height> <rgb file>: encode a picture (8-bit RGB rows, top first; a regular file of exactly
-            // width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
+            // I <key> <width> <height> <rgb file>[ max_slices=1..9][ slice_cache=0|1]:
+            // encode a picture (8-bit RGB rows, top first; a regular file of exactly width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
             // the contiguous ids first .. first + rows - 1 from the reply. Keys are in [0, 2^30 - 2].
             // Inkling also requires key + rows <= 2^30 - 1. Qwen allocates row IDs independently of the key.
             // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
             // other content under a held key: image-id-collision); nothing in the sequence changes.
+            // slice_cache=1 (MiniCPM-o 5.5, @@CAP exact_slice_cache=1) reuses the rows of slices with the same pixels, bit for
+            // bit, and adds " slice_hits= slice_misses= slice_total= slice_cache_ms=" to the reply.
             // Model-agnostic: the engine forwards to ModelGraphBase::add_picture; a graph without an encoder throws
             // NoVisionError ("@@ERR no_vision"). A UniversalEngine graph without an encoder answers no_vision before
             // the fields are parsed (as before Wave-10C); the native Inkling engine keeps its bad-request answers.
@@ -938,18 +965,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
             }
             int key = 0, w = 0, h = 0, max_slices = 9;
-            const bool has_max_slices_field = (fields.size() == 6);
-            if ((fields.size() != 5 && !has_max_slices_field) || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            bool slice_cache = false;
+            if (fields.size() < 5 || fields.size() > 7 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+                key > (1 << 30) - 2 ||
                 !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
-                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9]");
+                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9][ slice_cache=0|1]");
                 continue;
             }
-            if (has_max_slices_field && !b70::parse_vision_i_command_max_slices(fields[5], max_slices)) {
-                reply("@@ERR bad_request I: max_slices must be an integer in 1..9 (max_slices=N)");
-                continue;
-            }
-            if (max_slices != 9 && !minicpmo_max_slices_cap) {
-                reply("@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
+            if (const char* bad = parse_vision_options(fields, 5, max_slices, slice_cache)) {
+                reply(std::string("@@ERR bad_request I: ") + bad);
                 continue;
             }
             if (is_cancelled()) {
@@ -960,8 +984,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 std::string out;
                 const bool vision_prof = b70::env_flag("B70_PROF", false);
                 b70::MiniCpmOVisionStageTimers vision_timers{};
+                b70::MiniCpmOSliceCacheTelemetry slice_telem{};
                 {
-                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    b70::ScopedMiniCpmOVisionRequest req_scope(
+                        max_slices, vision_prof ? &vision_timers : nullptr, slice_cache,
+                        slice_cache ? vision_slice_cache_session_id : 0, slice_cache ? &slice_telem : nullptr);
                     eng.add_picture(key, w, h, std::string(fields[4]), out);
                 }
                 if (vision_prof && vision_timers.chunks > 0) {
@@ -1023,7 +1050,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             // Fire-and-forget detach/unmap matching universal_server._close_worker_shm_ring (no reply).
             vision_shm_ring.reset();
         } else if (cmd == "IS") {
-            // Wave CO (W75M5I-Host): IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]
+            // Wave CO (W75M5I-Host): IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9][ slice_cache=0|1]
             // Zero-tempfile raw-RGB24 ingest from attached shared-memory ring -> SHA-NI hash + vision encoder.
             if (!shm_ring_cap) {
                 reply("@@ERR no_vision");
@@ -1047,23 +1074,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             };
             int key = 0, slot_idx = 0, w = 0, h = 0, max_slices = 9;
             uint64_t seq = 0, byte_len = 0;
-            const bool has_ms = (fields.size() == 8);
-            if ((fields.size() != 7 && !has_ms) ||
-                !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            bool slice_cache = false;
+            if (fields.size() < 7 || fields.size() > 9 ||
+                !b70::cli::parse_int(fields[1], key) || key < 0 || key > (1 << 30) - 2 ||
                 !b70::cli::parse_int(fields[2], slot_idx) || slot_idx < 0 ||
                 !parse_u64(fields[3], seq) || seq == 0 ||
                 !b70::cli::parse_int(fields[4], w) || w < 1 ||
                 !b70::cli::parse_int(fields[5], h) || h < 1 ||
                 !parse_u64(fields[6], byte_len) || byte_len == 0) {
-                reply("@@ERR bad_request IS: IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]");
+                reply("@@ERR bad_request IS: IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9][ slice_cache=0|1]");
                 continue;
             }
-            if (has_ms && !b70::parse_vision_i_command_max_slices(fields[7], max_slices)) {
-                reply("@@ERR bad_request IS: max_slices must be an integer in 1..9 (max_slices=N)");
-                continue;
-            }
-            if (max_slices != 9 && !minicpmo_max_slices_cap) {
-                reply("@@ERR bad_request IS: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
+            if (const char* bad = parse_vision_options(fields, 7, max_slices, slice_cache)) {
+                reply(std::string("@@ERR bad_request IS: ") + bad);
                 continue;
             }
             if (is_cancelled()) {
@@ -1082,10 +1105,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 std::string out;
                 const bool vision_prof = b70::env_flag("B70_PROF", false);
                 b70::MiniCpmOVisionStageTimers vision_timers{};
+                b70::MiniCpmOSliceCacheTelemetry slice_telem{};
                 {
                     b70::vision_shm::ScopedShmRgbSource shm_scope(
                         slot.payload_ptr, static_cast<size_t>(slot.byte_len), shm_token);
-                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    b70::ScopedMiniCpmOVisionRequest req_scope(
+                        max_slices, vision_prof ? &vision_timers : nullptr, slice_cache,
+                        slice_cache ? vision_slice_cache_session_id : 0, slice_cache ? &slice_telem : nullptr);
                     eng.add_picture(key, w, h, shm_token, out);
                 }
                 vision_shm_ring->ack(slot.seq);

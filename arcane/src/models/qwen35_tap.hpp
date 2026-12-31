@@ -55,10 +55,30 @@ inline bool parse_vision_i_command_max_slices(std::string_view token, int& out) 
     return true;
 }
 
+// Strict parser for the optional field `slice_cache=0|1`.
+inline bool parse_vision_i_command_slice_cache(std::string_view token, bool& out) noexcept {
+    if (token == "slice_cache=1") { out = true; return true; }
+    if (token == "slice_cache=0") { out = false; return true; }
+    return false;
+}
+
+// Wave 7 (W75M5M): what the exact slice cache did for one picture. active stays false when the cache was not used.
+// cache_ms: host time spent hashing, looking up and storing, without the encoder and the copies.
+struct MiniCpmOSliceCacheTelemetry {
+    int hits = 0;
+    int misses = 0;
+    int total = 0;
+    double cache_ms = 0.0;
+    bool active = false;
+};
+
 namespace detail {
 struct MiniCpmOVisionTlsState {
     int max_slice_nums = 9;
     MiniCpmOVisionStageTimers* timers = nullptr;
+    bool slice_cache_enabled = false;
+    uint64_t slice_cache_session_id = 0;
+    MiniCpmOSliceCacheTelemetry* slice_cache_telemetry = nullptr;
 };
 inline MiniCpmOVisionTlsState& minicpmo_vision_tls() noexcept {
     thread_local MiniCpmOVisionTlsState state{};
@@ -74,15 +94,34 @@ inline MiniCpmOVisionStageTimers* minicpmo_vision_active_stage_timers() noexcept
     return detail::minicpmo_vision_tls().timers;
 }
 
-// RAII guard scoping per-request max_slice_nums (1..9) and optional stage timers to one add_picture() call.
+inline bool minicpmo_vision_active_slice_cache() noexcept {
+    return detail::minicpmo_vision_tls().slice_cache_enabled;
+}
+
+inline uint64_t minicpmo_vision_active_slice_cache_session() noexcept {
+    return detail::minicpmo_vision_tls().slice_cache_session_id;
+}
+
+inline MiniCpmOSliceCacheTelemetry* minicpmo_vision_active_slice_cache_telemetry() noexcept {
+    return detail::minicpmo_vision_tls().slice_cache_telemetry;
+}
+
+// RAII guard scoping per-request max_slice_nums (1..9), optional stage timers and the opt-in exact slice cache to one
+// add_picture() call.
 class ScopedMiniCpmOVisionRequest {
 public:
     explicit ScopedMiniCpmOVisionRequest(int max_slice_nums = 9,
-                                         MiniCpmOVisionStageTimers* timers = nullptr) noexcept
+                                         MiniCpmOVisionStageTimers* timers = nullptr,
+                                         bool slice_cache_enabled = false,
+                                         uint64_t slice_cache_session_id = 0,
+                                         MiniCpmOSliceCacheTelemetry* slice_cache_telemetry = nullptr) noexcept
         : prev_(detail::minicpmo_vision_tls()) {
         auto& st = detail::minicpmo_vision_tls();
         st.max_slice_nums = (max_slice_nums >= 1 && max_slice_nums <= 9) ? max_slice_nums : 9;
         st.timers = timers;
+        st.slice_cache_enabled = slice_cache_enabled;
+        st.slice_cache_session_id = slice_cache_session_id;
+        st.slice_cache_telemetry = slice_cache_telemetry;
     }
     ScopedMiniCpmOVisionRequest(const ScopedMiniCpmOVisionRequest&) = delete;
     ScopedMiniCpmOVisionRequest& operator=(const ScopedMiniCpmOVisionRequest&) = delete;
