@@ -68,6 +68,8 @@ _FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
 
 # Category rules in priority order for Wave 8 release-notes grouping.
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "hotswap", "coresidency", "3model", "mixed-soak")),
+    ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "autoclamp", "sigterm", "env-i", "waveel")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
     ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
     ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
@@ -115,6 +117,7 @@ class FileAuditResult:
     semantic_checks: int = 0
     semantic_findings: list[AuditFinding] = field(default_factory=list)
     semantic_reports: list[dict[str, Any]] = field(default_factory=list)
+    release_highlights: list[dict[str, Any]] = field(default_factory=list)
     json_findings: list[AuditFinding] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -168,6 +171,7 @@ class FileAuditResult:
             "semantic_error_count": sum(1 for f in self.semantic_findings if f.severity == "error"),
             "semantic_warning_count": sum(1 for f in self.semantic_findings if f.severity == "warning"),
             "semantic_reports": self.semantic_reports,
+            "release_highlights": self.release_highlights,
             "error_count": self.error_count,
             "warning_count": self.warning_count,
             "metadata": self.metadata,
@@ -1016,44 +1020,85 @@ def _check_multiturn_agent_block(
                     verified,
                 )
 
-        if "cached_pct" in t and _is_num(t["cached_pct"]):
-            rep_cp = float(t["cached_pct"])
-            pt = _extract_req_prompt_tokens(t)
-            ctok = t.get("cached_tokens")
-            if (
-                pt is None
-                or pt <= 0
-                or not _is_int(ctok)
-                or int(ctok) < 0
-                or int(ctok) > pt
-                or rep_cp < 0.0
-                or rep_cp > 100.0 + 1e-6
-            ):
+        # #799 comment #4: validate 0 <= cached_tokens <= prompt_tokens whenever cached_tokens
+        # is asserted, INDEPENDENT of whether cached_pct is numeric, null, or omitted, and reject
+        # non-numeric non-null cached_pct values (e.g. strings/booleans).
+        pt = _extract_req_prompt_tokens(t)
+        has_ctok = "cached_tokens" in t and t.get("cached_tokens") is not None
+        ctok = t.get("cached_tokens")
+        ctok_valid = False
+        if has_ctok:
+            stats["checks"] += 1
+            if not _is_int(ctok) or int(ctok) < 0 or pt is None or pt < 0 or int(ctok) > pt:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.cached_tokens",
+                        message=(
+                            f"Asserted cached_tokens={ctok!r} violates bounds against prompt_tokens ({pt!r}); "
+                            "must be an integer satisfying 0 <= cached_tokens <= prompt_tokens"
+                        ),
+                        details={"cached_tokens": ctok, "prompt_tokens": pt},
+                    )
+                )
+            else:
+                ctok_valid = True
+                stats["passed"] += 1
+                verified.append({
+                    "location": f"{tloc}.cached_tokens",
+                    "metric": "turn_cached_tokens_bounds",
+                    "reported": int(ctok),
+                    "recomputed": int(ctok),
+                })
+
+        if "cached_pct" in t and t["cached_pct"] is not None:
+            raw_cp = t["cached_pct"]
+            if not _is_num(raw_cp):
                 stats["checks"] += 1
                 findings.append(
                     AuditFinding(
                         check="arithmetic",
                         severity="error",
                         location=f"{tloc}.cached_pct",
-                        message=(
-                            f"Asserted cached_pct={rep_cp} has invalid or out-of-range "
-                            f"prompt_tokens ({pt}) / cached_tokens ({ctok}; must satisfy 0 <= cached_tokens <= prompt_tokens)"
-                        ),
+                        message=f"Asserted non-numeric cached_pct={raw_cp!r} (must be finite number or null)",
+                        details={"reported": raw_cp},
                     )
                 )
             else:
-                recomp_cp = 100.0 * int(ctok) / pt
-                _verify_close(
-                    rep_cp,
-                    recomp_cp,
-                    0.15,
-                    f"{tloc}.cached_pct",
-                    "turn_cached_pct",
-                    f"100*{ctok}/{pt}",
-                    stats,
-                    findings,
-                    verified,
-                )
+                rep_cp = float(raw_cp)
+                if (
+                    pt is None
+                    or pt <= 0
+                    or not ctok_valid
+                    or rep_cp < 0.0
+                    or rep_cp > 100.0 + 1e-6
+                ):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{tloc}.cached_pct",
+                            message=(
+                                f"Asserted cached_pct={rep_cp} has invalid or out-of-range "
+                                f"prompt_tokens ({pt}) / cached_tokens ({ctok}; must satisfy 0 <= cached_tokens <= prompt_tokens)"
+                            ),
+                        )
+                    )
+                else:
+                    recomp_cp = 100.0 * int(ctok) / pt
+                    _verify_close(
+                        rep_cp,
+                        recomp_cp,
+                        0.15,
+                        f"{tloc}.cached_pct",
+                        "turn_cached_pct",
+                        f"100*{ctok}/{pt}",
+                        stats,
+                        findings,
+                        verified,
+                    )
 
     # ttft_speedups_vs_t1_cold (e.g., Wave EC 64K/252K/EP4 & Wave EE 504K)
     sp_cold = node.get("ttft_speedups_vs_t1_cold")
@@ -1753,6 +1798,97 @@ def _check_tp2_parity_row(
                 )
 
 
+def _check_wave8_flagship_ratios(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify Wave 8 hot-swap latency speedups, mixed-soak pass rate, and shared-prefix restore ratio."""
+    # 1. Wave EY hot-swap before-vs-after ratios
+    pre_max = node.get("pre_fix_omni_ws_max_during_swap_ms")
+    new_max = node.get("wave_ey_omni_ws_max_during_swap_ms")
+    new_p50 = node.get("wave_ey_omni_ws_p50_during_swap_ms")
+    if _is_num(pre_max) and _is_num(new_max) and float(new_max) > 0.0 and float(pre_max) > 0.0:
+        if "max_latency_speedup_x" in node and _is_num(node["max_latency_speedup_x"]):
+            _verify_close(
+                float(node["max_latency_speedup_x"]),
+                float(pre_max) / float(new_max),
+                max(0.05, 0.005 * abs(float(node["max_latency_speedup_x"]))),
+                f"{loc}.max_latency_speedup_x",
+                "hotswap_max_latency_speedup_x",
+                f"{float(pre_max):.2f}/{float(new_max):.2f}",
+                stats,
+                findings,
+                verified,
+            )
+        if "max_latency_reduction_pct" in node and _is_num(node["max_latency_reduction_pct"]):
+            _verify_close(
+                float(node["max_latency_reduction_pct"]),
+                (1.0 - float(new_max) / float(pre_max)) * 100.0,
+                0.15,
+                f"{loc}.max_latency_reduction_pct",
+                "hotswap_max_latency_reduction_pct",
+                f"(1 - {float(new_max):.2f}/{float(pre_max):.2f})*100",
+                stats,
+                findings,
+                verified,
+            )
+        if "p50_vs_old_max_ratio_x" in node and _is_num(node["p50_vs_old_max_ratio_x"]) and _is_num(new_p50) and float(new_p50) > 0.0:
+            _verify_close(
+                float(node["p50_vs_old_max_ratio_x"]),
+                float(pre_max) / float(new_p50),
+                max(0.1, 0.005 * abs(float(node["p50_vs_old_max_ratio_x"]))),
+                f"{loc}.p50_vs_old_max_ratio_x",
+                "hotswap_p50_vs_old_max_ratio_x",
+                f"{float(pre_max):.2f}/{float(new_p50):.2f}",
+                stats,
+                findings,
+                verified,
+            )
+
+    # 2. Mixed-soak / chaos normal_pass_rate_pct
+    if (
+        "normal_pass_rate_pct" in node
+        and _is_num(node["normal_pass_rate_pct"])
+        and _is_int(node.get("normal_pass_count"))
+        and _is_int(node.get("normal_requests"))
+        and int(node["normal_requests"]) > 0
+    ):
+        _verify_close(
+            float(node["normal_pass_rate_pct"]),
+            100.0 * int(node["normal_pass_count"]) / int(node["normal_requests"]),
+            0.15,
+            f"{loc}.normal_pass_rate_pct",
+            "soak_normal_pass_rate_pct",
+            f"100*{node['normal_pass_count']}/{node['normal_requests']}",
+            stats,
+            findings,
+            verified,
+        )
+
+    # 3. Shared-prefix cache restore ratio
+    if (
+        "prefix_cache_restore_ratio_pct" in node
+        and _is_num(node["prefix_cache_restore_ratio_pct"])
+        and _is_int(node.get("wide_cache_restored_tokens"))
+        and _is_int(node.get("total_prompt_tokens"))
+        and int(node["total_prompt_tokens"]) > 0
+    ):
+        _verify_close(
+            float(node["prefix_cache_restore_ratio_pct"]),
+            100.0 * int(node["wide_cache_restored_tokens"]) / int(node["total_prompt_tokens"]),
+            0.15,
+            f"{loc}.prefix_cache_restore_ratio_pct",
+            "prefix_cache_restore_ratio_pct",
+            f"100*{node['wide_cache_restored_tokens']}/{node['total_prompt_tokens']}",
+            stats,
+            findings,
+            verified,
+        )
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -1815,6 +1951,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_vision_abba_block(node, loc, stats, findings, verified)
             _check_dspark_spec_pair_row(node, loc, stats, findings, verified)
             _check_tp2_parity_row(node, loc, stats, findings, verified)
+            _check_wave8_flagship_ratios(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -2175,8 +2312,39 @@ _FENCED_PY_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGN
 _FULL_CODE_KEYS = ("content", "response_text", "full_content", "code", "generated_code")
 
 
+_MAX_AST_NODES = 2000
+_MAX_AST_EVAL_STEPS = 5000
+_MAX_AST_ABS_NUM = 10**18
+
+
 class _UnsafeAstError(Exception):
-    """Raised when generated code contains disallowed/unsafe AST constructs."""
+    """Raised when generated code contains disallowed/unsafe AST constructs or exceeds safety budgets."""
+
+
+class _AstRuntimeError(Exception):
+    """Raised on bounded runtime/contract failures inside safe AST (signature mismatch, ValueError, etc.)."""
+
+
+@dataclass
+class _EvalBudget:
+    max_steps: int = _MAX_AST_EVAL_STEPS
+    max_abs_num: float = float(_MAX_AST_ABS_NUM)
+    steps: int = 0
+
+    def tick(self) -> None:
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise _UnsafeAstError(f"AST evaluation step budget exceeded (>{self.max_steps} steps)")
+
+    def check_num(self, val: Any) -> Any:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            try:
+                fval = float(val)
+            except OverflowError as exc:
+                raise _UnsafeAstError(f"numeric overflow: {exc}") from exc
+            if not math.isfinite(fval) or abs(fval) > self.max_abs_num:
+                raise _UnsafeAstError(f"numeric magnitude limit exceeded ({val!r})")
+        return val
 
 
 def extract_python_code_blocks(text: str) -> list[str]:
@@ -2229,14 +2397,18 @@ def _eval_safe_expr(
     cls_attrs: dict[str, Any],
     methods: dict[str, ast.FunctionDef],
     depth: int = 0,
+    budget: _EvalBudget | None = None,
 ) -> Any:
-    """Pure-AST arithmetic evaluator. Zero exec/eval; strictly whitelisted nodes & depth cap."""
+    """Pure-AST arithmetic evaluator. Zero exec/eval; strictly whitelisted nodes, depth & step budgets."""
+    if budget is None:
+        budget = _EvalBudget()
+    budget.tick()
     if depth > 24:
         raise _UnsafeAstError("expression/call recursion depth limit exceeded")
 
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float, bool, str)) or node.value is None:
-            return node.value
+            return budget.check_num(node.value)
         raise _UnsafeAstError(f"unsupported constant type {type(node.value).__name__}")
 
     if isinstance(node, ast.Name):
@@ -2244,7 +2416,7 @@ def _eval_safe_expr(
             return env[node.id]
         if node.id in cls_attrs:
             return cls_attrs[node.id]
-        raise _UnsafeAstError(f"unresolved identifier {node.id!r}")
+        raise _AstRuntimeError(f"unresolved identifier {node.id!r}")
 
     if isinstance(node, ast.Attribute):
         if node.attr.startswith("__"):
@@ -2255,135 +2427,155 @@ def _eval_safe_expr(
                     return self_attrs[node.attr]
                 if node.attr in cls_attrs:
                     return cls_attrs[node.attr]
-                raise _UnsafeAstError(f"unresolved self.{node.attr}")
-            if node.value.id in ("cls", *_ALLOCATOR_CLASS_NAMES):
+                raise _AstRuntimeError(f"unresolved self.{node.attr}")
+            if node.value.id in ("cls", *_ALLOCATOR_CLASS_NAMES) or node.value.id == cls_attrs.get("__class_name__"):
                 if node.attr in cls_attrs:
                     return cls_attrs[node.attr]
-                raise _UnsafeAstError(f"unresolved class attribute {node.value.id}.{node.attr}")
+                raise _AstRuntimeError(f"unresolved class attribute {node.value.id}.{node.attr}")
         raise _UnsafeAstError("attribute access outside self/cls is disallowed")
 
     if isinstance(node, ast.UnaryOp):
-        val = _eval_safe_expr(node.operand, env, self_attrs, cls_attrs, methods, depth + 1)
-        if isinstance(node.op, ast.UAdd):
-            return +val
-        if isinstance(node.op, ast.USub):
-            return -val
-        if isinstance(node.op, ast.Not):
-            return not val
+        val = _eval_safe_expr(node.operand, env, self_attrs, cls_attrs, methods, depth + 1, budget)
+        try:
+            if isinstance(node.op, ast.UAdd):
+                return budget.check_num(+val)
+            if isinstance(node.op, ast.USub):
+                return budget.check_num(-val)
+            if isinstance(node.op, ast.Not):
+                return not val
+        except (ValueError, TypeError, OverflowError, ArithmeticError) as exc:
+            raise _AstRuntimeError(f"{type(exc).__name__}: {exc}") from exc
         raise _UnsafeAstError(f"unsupported unary op {type(node.op).__name__}")
 
     if isinstance(node, ast.BinOp):
-        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1)
-        right = _eval_safe_expr(node.right, env, self_attrs, cls_attrs, methods, depth + 1)
+        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1, budget)
+        right = _eval_safe_expr(node.right, env, self_attrs, cls_attrs, methods, depth + 1, budget)
         if not isinstance(left, (int, float)) or isinstance(left, bool):
-            raise _UnsafeAstError("non-numeric binary left operand")
+            raise _AstRuntimeError(f"TypeError: non-numeric binary left operand ({type(left).__name__})")
         if not isinstance(right, (int, float)) or isinstance(right, bool):
-            raise _UnsafeAstError("non-numeric binary right operand")
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        if isinstance(node.op, ast.Div):
-            if right == 0:
-                raise _UnsafeAstError("division by zero")
-            return left / right
-        if isinstance(node.op, ast.FloorDiv):
-            if right == 0:
-                raise _UnsafeAstError("floor division by zero")
-            return left // right
-        if isinstance(node.op, ast.Mod):
-            if right == 0:
-                raise _UnsafeAstError("modulo by zero")
-            return left % right
-        if isinstance(node.op, ast.Pow):
-            if abs(float(right)) > 16 or abs(float(left)) > 10000:
-                raise _UnsafeAstError("exponent out of bounded safe range")
-            return left ** right
+            raise _AstRuntimeError(f"TypeError: non-numeric binary right operand ({type(right).__name__})")
+        try:
+            if isinstance(node.op, ast.Add):
+                return budget.check_num(left + right)
+            if isinstance(node.op, ast.Sub):
+                return budget.check_num(left - right)
+            if isinstance(node.op, ast.Mult):
+                return budget.check_num(left * right)
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    raise _AstRuntimeError("ZeroDivisionError: division by zero")
+                return budget.check_num(left / right)
+            if isinstance(node.op, ast.FloorDiv):
+                if right == 0:
+                    raise _AstRuntimeError("ZeroDivisionError: floor division by zero")
+                return budget.check_num(left // right)
+            if isinstance(node.op, ast.Mod):
+                if right == 0:
+                    raise _AstRuntimeError("ZeroDivisionError: modulo by zero")
+                return budget.check_num(left % right)
+            if isinstance(node.op, ast.Pow):
+                if abs(float(right)) > 16 or abs(float(left)) > 10000:
+                    raise _UnsafeAstError("exponent out of bounded safe range")
+                return budget.check_num(left ** right)
+        except (ValueError, TypeError, ZeroDivisionError, OverflowError, ArithmeticError) as exc:
+            raise _AstRuntimeError(f"{type(exc).__name__}: {exc}") from exc
         raise _UnsafeAstError(f"unsupported binary op {type(node.op).__name__}")
 
     if isinstance(node, ast.BoolOp):
         if isinstance(node.op, ast.And):
             res: Any = True
             for val_node in node.values:
-                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1)
+                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1, budget)
                 if not res:
                     return res
             return res
         if isinstance(node.op, ast.Or):
             res = False
             for val_node in node.values:
-                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1)
+                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1, budget)
                 if res:
                     return res
             return res
         raise _UnsafeAstError(f"unsupported bool op {type(node.op).__name__}")
 
     if isinstance(node, ast.Compare):
-        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1)
+        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1, budget)
         for op, comp in zip(node.ops, node.comparators):
-            right = _eval_safe_expr(comp, env, self_attrs, cls_attrs, methods, depth + 1)
-            if isinstance(op, ast.Eq):
-                ok = left == right
-            elif isinstance(op, ast.NotEq):
-                ok = left != right
-            elif isinstance(op, ast.Lt):
-                ok = left < right
-            elif isinstance(op, ast.LtE):
-                ok = left <= right
-            elif isinstance(op, ast.Gt):
-                ok = left > right
-            elif isinstance(op, ast.GtE):
-                ok = left >= right
-            else:
-                raise _UnsafeAstError(f"unsupported comparison {type(op).__name__}")
+            right = _eval_safe_expr(comp, env, self_attrs, cls_attrs, methods, depth + 1, budget)
+            try:
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise _UnsafeAstError(f"unsupported comparison {type(op).__name__}")
+            except TypeError as exc:
+                raise _AstRuntimeError(f"TypeError: {exc}") from exc
             if not ok:
                 return False
             left = right
         return True
 
     if isinstance(node, ast.IfExp):
-        cond = _eval_safe_expr(node.test, env, self_attrs, cls_attrs, methods, depth + 1)
+        cond = _eval_safe_expr(node.test, env, self_attrs, cls_attrs, methods, depth + 1, budget)
         branch = node.body if cond else node.orelse
-        return _eval_safe_expr(branch, env, self_attrs, cls_attrs, methods, depth + 1)
+        return _eval_safe_expr(branch, env, self_attrs, cls_attrs, methods, depth + 1, budget)
 
     if isinstance(node, (ast.Tuple, ast.List)):
-        return tuple(_eval_safe_expr(el, env, self_attrs, cls_attrs, methods, depth + 1) for el in node.elts)
+        return tuple(_eval_safe_expr(el, env, self_attrs, cls_attrs, methods, depth + 1, budget) for el in node.elts)
 
     if isinstance(node, ast.Call):
         if node.keywords and not (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"):
             raise _UnsafeAstError("keyword args on builtin calls disallowed")
-        args = [_eval_safe_expr(a, env, self_attrs, cls_attrs, methods, depth + 1) for a in node.args]
+        args = [_eval_safe_expr(a, env, self_attrs, cls_attrs, methods, depth + 1, budget) for a in node.args]
         if isinstance(node.func, ast.Name):
             fname = node.func.id
             if fname not in _SAFE_PURE_BUILTINS:
                 raise _UnsafeAstError(f"disallowed call {fname!r}")
-            if fname == "max":
-                return max(*args) if len(args) > 1 else max(args[0])
-            if fname == "min":
-                return min(*args) if len(args) > 1 else min(args[0])
-            if fname == "abs" and len(args) == 1:
-                return abs(args[0])
-            if fname == "int" and len(args) == 1:
-                return int(args[0])
-            if fname == "float" and len(args) == 1:
-                return float(args[0])
-            if fname == "round" and 1 <= len(args) <= 2:
-                return round(*args)
-            if fname == "sum" and len(args) == 1:
-                return sum(args[0])
-            raise _UnsafeAstError(f"unsupported arity for {fname!r}")
+            try:
+                if fname == "max":
+                    if not args:
+                        raise _AstRuntimeError("TypeError: max() expected at least 1 argument")
+                    return budget.check_num(max(*args) if len(args) > 1 else max(args[0]))
+                if fname == "min":
+                    if not args:
+                        raise _AstRuntimeError("TypeError: min() expected at least 1 argument")
+                    return budget.check_num(min(*args) if len(args) > 1 else min(args[0]))
+                if fname == "abs" and len(args) == 1:
+                    return budget.check_num(abs(args[0]))
+                if fname == "int" and len(args) == 1:
+                    if isinstance(args[0], str) and len(args[0]) > 64:
+                        raise _UnsafeAstError("int() string operand exceeds bounded length")
+                    return budget.check_num(int(args[0]))
+                if fname == "float" and len(args) == 1:
+                    if isinstance(args[0], str) and len(args[0]) > 64:
+                        raise _UnsafeAstError("float() string operand exceeds bounded length")
+                    return budget.check_num(float(args[0]))
+                if fname == "round" and 1 <= len(args) <= 2:
+                    return budget.check_num(round(*args))
+                if fname == "sum" and len(args) == 1:
+                    return budget.check_num(sum(args[0]))
+            except (ValueError, TypeError, ZeroDivisionError, OverflowError, ArithmeticError) as exc:
+                raise _AstRuntimeError(f"{type(exc).__name__}: {exc}") from exc
+            raise _AstRuntimeError(f"TypeError: unsupported arity for {fname!r}")
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self":
             mname = node.func.attr
             if mname not in methods:
-                raise _UnsafeAstError(f"unknown self method {mname!r}")
+                raise _AstRuntimeError(f"AttributeError: unknown self method {mname!r}")
             kwargs = {
-                kw.arg: _eval_safe_expr(kw.value, env, self_attrs, cls_attrs, methods, depth + 1)
+                kw.arg: _eval_safe_expr(kw.value, env, self_attrs, cls_attrs, methods, depth + 1, budget)
                 for kw in node.keywords
                 if kw.arg is not None
             }
-            return _eval_safe_method(methods[mname], args, kwargs, self_attrs, cls_attrs, methods, depth + 1)
+            return _eval_safe_method(methods[mname], args, kwargs, self_attrs, cls_attrs, methods, depth + 1, budget=budget)
         raise _UnsafeAstError("disallowed call target")
 
     raise _UnsafeAstError(f"disallowed AST expression {type(node).__name__}")
@@ -2396,29 +2588,44 @@ def _bind_func_params(
     cls_attrs: dict[str, Any],
     methods: dict[str, ast.FunctionDef],
     depth: int,
+    budget: _EvalBudget | None = None,
 ) -> dict[str, Any]:
+    """Strict Python signature binding: rejects unexpected positional or keyword arguments (#805 comment #2)."""
     arg_defs = list(func.args.args)
     if arg_defs and arg_defs[0].arg in ("self", "cls"):
         arg_defs = arg_defs[1:]
     defaults = list(func.args.defaults)
     n_req = len(arg_defs) - len(defaults)
+    if len(pos_args) > len(arg_defs) and func.args.vararg is None:
+        raise _AstRuntimeError(
+            f"TypeError: {func.name}() takes at most {len(arg_defs)} positional argument(s) but {len(pos_args)} were given"
+        )
+    allowed_kw_names = {a.arg for a in arg_defs} | {a.arg for a in func.args.kwonlyargs}
+    if func.args.kwarg is None:
+        for k in kw_args:
+            if k not in allowed_kw_names:
+                raise _AstRuntimeError(f"TypeError: {func.name}() got an unexpected keyword argument {k!r}")
     local_env: dict[str, Any] = {}
     for i, a in enumerate(arg_defs):
         if i < len(pos_args):
+            if a.arg in kw_args:
+                raise _AstRuntimeError(f"TypeError: {func.name}() got multiple values for argument {a.arg!r}")
             local_env[a.arg] = pos_args[i]
         elif a.arg in kw_args:
             local_env[a.arg] = kw_args[a.arg]
         elif i >= n_req:
             d_node = defaults[i - n_req]
-            local_env[a.arg] = _eval_safe_expr(d_node, local_env, {}, cls_attrs, methods, depth + 1)
+            local_env[a.arg] = _eval_safe_expr(d_node, local_env, {}, cls_attrs, methods, depth + 1, budget)
         else:
-            raise _UnsafeAstError(f"missing required argument {a.arg!r} for {func.name}")
-    # Also support keyword-only args with defaults
+            raise _AstRuntimeError(f"TypeError: {func.name}() missing required argument {a.arg!r}")
+    # Keyword-only arguments (required or defaulted)
     for kw_a, kw_d in zip(func.args.kwonlyargs, func.args.kw_defaults):
         if kw_a.arg in kw_args:
             local_env[kw_a.arg] = kw_args[kw_a.arg]
         elif kw_d is not None:
-            local_env[kw_a.arg] = _eval_safe_expr(kw_d, local_env, {}, cls_attrs, methods, depth + 1)
+            local_env[kw_a.arg] = _eval_safe_expr(kw_d, local_env, {}, cls_attrs, methods, depth + 1, budget)
+        else:
+            raise _AstRuntimeError(f"TypeError: {func.name}() missing required keyword-only argument {kw_a.arg!r}")
     return local_env
 
 
@@ -2431,8 +2638,12 @@ def _eval_safe_stmts(
     depth: int,
     *,
     allow_self_assign: bool = False,
+    budget: _EvalBudget | None = None,
 ) -> tuple[bool, Any]:
+    if budget is None:
+        budget = _EvalBudget()
     for stmt in stmts:
+        budget.tick()
         if isinstance(stmt, ast.Pass):
             continue
         if isinstance(stmt, ast.Expr):
@@ -2449,20 +2660,30 @@ def _eval_safe_stmts(
                 and stmt.value.func.value.func.id == "super"
                 and "__super_init__" in methods
             ):
-                s_args = [_eval_safe_expr(a, local_env, self_attrs, cls_attrs, methods, depth + 1) for a in stmt.value.args]
+                s_args = [_eval_safe_expr(a, local_env, self_attrs, cls_attrs, methods, depth + 1, budget) for a in stmt.value.args]
                 s_kw = {
-                    kw.arg: _eval_safe_expr(kw.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+                    kw.arg: _eval_safe_expr(kw.value, local_env, self_attrs, cls_attrs, methods, depth + 1, budget)
                     for kw in stmt.value.keywords
                     if kw.arg is not None
                 }
-                _eval_safe_method(methods["__super_init__"], s_args, s_kw, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=True)
+                _eval_safe_method(
+                    methods["__super_init__"],
+                    s_args,
+                    s_kw,
+                    self_attrs,
+                    cls_attrs,
+                    methods,
+                    depth + 1,
+                    allow_self_assign=True,
+                    budget=budget,
+                )
                 continue
             raise _UnsafeAstError("disallowed bare expression statement")
         if isinstance(stmt, ast.Return):
-            val = None if stmt.value is None else _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            val = None if stmt.value is None else _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1, budget)
             return True, val
         if isinstance(stmt, ast.Assign):
-            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1, budget)
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Name):
                     local_env[tgt.id] = val
@@ -2476,7 +2697,7 @@ def _eval_safe_stmts(
         if isinstance(stmt, ast.AnnAssign):
             if stmt.value is None:
                 continue
-            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1, budget)
             tgt = stmt.target
             if isinstance(tgt, ast.Name):
                 local_env[tgt.id] = val
@@ -2488,9 +2709,11 @@ def _eval_safe_stmts(
                 raise _UnsafeAstError("disallowed annotated assignment target")
             continue
         if isinstance(stmt, ast.If):
-            cond = _eval_safe_expr(stmt.test, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            cond = _eval_safe_expr(stmt.test, local_env, self_attrs, cls_attrs, methods, depth + 1, budget)
             branch = stmt.body if cond else stmt.orelse
-            returned, val = _eval_safe_stmts(branch, local_env, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=allow_self_assign)
+            returned, val = _eval_safe_stmts(
+                branch, local_env, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=allow_self_assign, budget=budget
+            )
             if returned:
                 return True, val
             continue
@@ -2508,21 +2731,47 @@ def _eval_safe_method(
     depth: int = 0,
     *,
     allow_self_assign: bool = False,
+    budget: _EvalBudget | None = None,
 ) -> Any:
+    if budget is None:
+        budget = _EvalBudget()
+    budget.tick()
     if depth > 24:
         raise _UnsafeAstError("method recursion depth limit exceeded")
-    local_env = _bind_func_params(func, pos_args, kw_args, cls_attrs, methods, depth)
+    local_env = _bind_func_params(func, pos_args, kw_args, cls_attrs, methods, depth, budget)
     returned, val = _eval_safe_stmts(
-        func.body, local_env, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=allow_self_assign
+        func.body,
+        local_env,
+        self_attrs,
+        cls_attrs,
+        methods,
+        depth + 1,
+        allow_self_assign=allow_self_assign,
+        budget=budget,
     )
     return val if returned else None
+
+
+def _func_declared_param_names(func: ast.FunctionDef) -> set[str]:
+    arg_defs = list(func.args.args)
+    if arg_defs and arg_defs[0].arg in ("self", "cls"):
+        arg_defs = arg_defs[1:]
+    return {a.arg for a in arg_defs} | {a.arg for a in func.args.kwonlyargs}
 
 
 def evaluate_coding_agent_python_ast(
     source_text: str,
     target_classes: tuple[str, ...] = _ALLOCATOR_CLASS_NAMES,
+    required_methods: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Safely evaluate ShardAllocator / ShardPlanner arithmetic via pure AST (zero exec/eval).
+
+    #805 comment #2 guarantees:
+      - Zero pre-seeding of `self_attrs` before `__init__` (must initialize state via constructor!).
+      - Strict constructor & method signature binding (unexpected/missing kwargs fail cleanly).
+      - Bounded AST node count (`<= 2000`), evaluation steps (`<= 5000`), and numeric magnitude.
+      - Runtime conversion/math errors (`ValueError`, `TypeError`, `ZeroDivisionError`, etc.)
+        return structured `FAIL` rather than unhandled exceptions.
 
     Returns a structured verdict dict:
       - status: "PASS" | "FAIL" | "UNSAFE_AST" | "SYNTAX_ERROR" | "MISSING_TARGET"
@@ -2540,15 +2789,27 @@ def evaluate_coding_agent_python_ast(
             "diagnosis": "no Python code block found",
         }
 
-    # Combine candidate blocks in order; parse each strictly via ast.parse.
+    # Combine candidate blocks in order; parse each strictly via ast.parse with node-count cap.
     classes_by_name: dict[str, ast.ClassDef] = {}
     parse_errors: list[str] = []
+    total_nodes = 0
     for blk in blocks:
         try:
             tree = ast.parse(blk)
         except SyntaxError as exc:
             parse_errors.append(f"SyntaxError line {exc.lineno}: {exc.msg}")
             continue
+        total_nodes += sum(1 for _ in ast.walk(tree))
+        if total_nodes > _MAX_AST_NODES:
+            return {
+                "status": "UNSAFE_AST",
+                "class_name": None,
+                "method_name": None,
+                "vectors_checked": 0,
+                "vectors_passed": 0,
+                "failures": [],
+                "diagnosis": f"AST node budget exceeded ({total_nodes} > {_MAX_AST_NODES})",
+            }
         unsafe_reason = _scan_module_for_unsafe_nodes(tree)
         if unsafe_reason is not None:
             return {
@@ -2598,7 +2859,8 @@ def evaluate_coding_agent_python_ast(
             chain.append(classes_by_name[base.id])
     chain.append(target_cls)
 
-    cls_attrs: dict[str, Any] = {}
+    budget = _EvalBudget()
+    cls_attrs: dict[str, Any] = {"__class_name__": target_cls.name}
     methods: dict[str, ast.FunctionDef] = {}
     try:
         for cdef in chain:
@@ -2608,12 +2870,12 @@ def evaluate_coding_agent_python_ast(
                         methods["__super_init__"] = methods["__init__"]
                     methods[stmt.name] = stmt
                 elif isinstance(stmt, ast.Assign):
-                    val = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods)
+                    val = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods, budget=budget)
                     for tgt in stmt.targets:
                         if isinstance(tgt, ast.Name):
                             cls_attrs[tgt.id] = val
                 elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
-                    cls_attrs[stmt.target.id] = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods)
+                    cls_attrs[stmt.target.id] = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods, budget=budget)
     except _UnsafeAstError as exc:
         return {
             "status": "UNSAFE_AST",
@@ -2624,6 +2886,29 @@ def evaluate_coding_agent_python_ast(
             "failures": [],
             "diagnosis": str(exc),
         }
+    except _AstRuntimeError as exc:
+        return {
+            "status": "FAIL",
+            "class_name": target_cls.name,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [{"method": "<class_body>", "error": str(exc)}],
+            "diagnosis": str(exc),
+        }
+
+    if required_methods:
+        missing_req = [m for m in required_methods if m not in methods]
+        if missing_req:
+            return {
+                "status": "MISSING_TARGET",
+                "class_name": target_cls.name,
+                "method_name": None,
+                "vectors_checked": 0,
+                "vectors_passed": 0,
+                "failures": [],
+                "diagnosis": f"{target_cls.name} missing required method(s): {missing_req} (found: {sorted(methods)})",
+            }
 
     usable_name = next((m for m in _USABLE_METHOD_NAMES if m in methods), None)
     if usable_name is None:
@@ -2649,27 +2934,63 @@ def evaluate_coding_agent_python_ast(
     for num_shards, vram_per_shard, reserve_gib, max_slots in SHARD_ALLOCATOR_REFERENCE_VECTORS:
         expected_usable = num_shards * (vram_per_shard - reserve_gib)
         wrong_prec = num_shards * vram_per_shard - reserve_gib
-        self_attrs: dict[str, Any] = {
+        all_inputs = {
             "num_shards": num_shards,
             "vram_gib_per_shard": vram_per_shard,
             "reserve_gib": reserve_gib,
             "max_slots_per_shard": max_slots,
         }
-        init_kw = {
-            "num_shards": num_shards,
-            "vram_gib_per_shard": vram_per_shard,
-            "reserve_gib": reserve_gib,
-            "max_slots_per_shard": max_slots,
-        }
+        # NEVER pre-seed self_attrs before __init__ (#805 comment #2)!
+        self_attrs: dict[str, Any] = {}
         try:
             if "__init__" in methods:
+                init_fn = methods["__init__"]
+                init_params = _func_declared_param_names(init_fn)
+                init_kw = {
+                    "num_shards": num_shards,
+                    "vram_gib_per_shard": vram_per_shard,
+                    "reserve_gib": reserve_gib,
+                }
+                if slots_name is not None or "max_slots_per_shard" in init_params:
+                    init_kw["max_slots_per_shard"] = max_slots
                 _eval_safe_method(
-                    methods["__init__"], [], init_kw, self_attrs, cls_attrs, methods, allow_self_assign=True
+                    init_fn, [], init_kw, self_attrs, cls_attrs, methods, allow_self_assign=True, budget=budget
                 )
-            actual = _eval_safe_method(methods[usable_name], [], init_kw, self_attrs, cls_attrs, methods)
+
+            def _call_target_method(mname: str) -> Any:
+                mfn = methods[mname]
+                if "__init__" in methods:
+                    # Instance already initialized: pass no args unless method declares explicit params.
+                    mparams = _func_declared_param_names(mfn)
+                    m_kw = {k: v for k, v in all_inputs.items() if k in mparams} if mparams else {}
+                else:
+                    # Stateless class without __init__: method must accept required inputs or rely on class attrs.
+                    mparams = _func_declared_param_names(mfn)
+                    m_kw = {k: v for k, v in all_inputs.items() if k in mparams} if mparams else {}
+                return _eval_safe_method(mfn, [], m_kw, self_attrs, cls_attrs, methods, budget=budget)
+
+            actual = _call_target_method(usable_name)
         except _UnsafeAstError as exc:
             return {
                 "status": "UNSAFE_AST",
+                "class_name": target_cls.name,
+                "method_name": usable_name,
+                "vectors_checked": vectors_checked,
+                "vectors_passed": vectors_passed,
+                "failures": failures,
+                "diagnosis": str(exc),
+            }
+        except _AstRuntimeError as exc:
+            vectors_checked += 1
+            failures.append({
+                "method": usable_name,
+                "inputs": all_inputs,
+                "expected": expected_usable,
+                "actual": None,
+                "error": str(exc),
+            })
+            return {
+                "status": "FAIL",
                 "class_name": target_cls.name,
                 "method_name": usable_name,
                 "vectors_checked": vectors_checked,
@@ -2688,12 +3009,7 @@ def evaluate_coding_agent_python_ast(
                 hardcoded_168_hits += 1
             failures.append({
                 "method": usable_name,
-                "inputs": {
-                    "num_shards": num_shards,
-                    "vram_gib_per_shard": vram_per_shard,
-                    "reserve_gib": reserve_gib,
-                    "max_slots_per_shard": max_slots,
-                },
+                "inputs": all_inputs,
                 "expected": expected_usable,
                 "actual": actual,
             })
@@ -2701,10 +3017,28 @@ def evaluate_coding_agent_python_ast(
         if slots_name is not None:
             expected_slots = num_shards * max_slots
             try:
-                actual_slots = _eval_safe_method(methods[slots_name], [], init_kw, self_attrs, cls_attrs, methods)
+                actual_slots = _call_target_method(slots_name)
             except _UnsafeAstError as exc:
                 return {
                     "status": "UNSAFE_AST",
+                    "class_name": target_cls.name,
+                    "method_name": slots_name,
+                    "vectors_checked": vectors_checked,
+                    "vectors_passed": vectors_passed,
+                    "failures": failures,
+                    "diagnosis": str(exc),
+                }
+            except _AstRuntimeError as exc:
+                vectors_checked += 1
+                failures.append({
+                    "method": slots_name,
+                    "inputs": all_inputs,
+                    "expected": expected_slots,
+                    "actual": None,
+                    "error": str(exc),
+                })
+                return {
+                    "status": "FAIL",
                     "class_name": target_cls.name,
                     "method_name": slots_name,
                     "vectors_checked": vectors_checked,
@@ -2718,7 +3052,7 @@ def evaluate_coding_agent_python_ast(
             else:
                 failures.append({
                     "method": slots_name,
-                    "inputs": init_kw,
+                    "inputs": all_inputs,
                     "expected": expected_slots,
                     "actual": actual_slots,
                 })
@@ -2726,10 +3060,28 @@ def evaluate_coding_agent_python_ast(
         if per_shard_name is not None:
             expected_ps = vram_per_shard - reserve_gib
             try:
-                actual_ps = _eval_safe_method(methods[per_shard_name], [], init_kw, self_attrs, cls_attrs, methods)
+                actual_ps = _call_target_method(per_shard_name)
             except _UnsafeAstError as exc:
                 return {
                     "status": "UNSAFE_AST",
+                    "class_name": target_cls.name,
+                    "method_name": per_shard_name,
+                    "vectors_checked": vectors_checked,
+                    "vectors_passed": vectors_passed,
+                    "failures": failures,
+                    "diagnosis": str(exc),
+                }
+            except _AstRuntimeError as exc:
+                vectors_checked += 1
+                failures.append({
+                    "method": per_shard_name,
+                    "inputs": all_inputs,
+                    "expected": expected_ps,
+                    "actual": None,
+                    "error": str(exc),
+                })
+                return {
+                    "status": "FAIL",
                     "class_name": target_cls.name,
                     "method_name": per_shard_name,
                     "vectors_checked": vectors_checked,
@@ -2743,7 +3095,7 @@ def evaluate_coding_agent_python_ast(
             else:
                 failures.append({
                     "method": per_shard_name,
-                    "inputs": init_kw,
+                    "inputs": all_inputs,
                     "expected": expected_ps,
                     "actual": actual_ps,
                 })
@@ -2806,7 +3158,7 @@ def _verify_dsml_tool_turn(
     tloc: str,
     findings: list[AuditFinding],
 ) -> tuple[int, str, dict[str, Any]]:
-    """Independent DSML tool-call verification gate (name + exact args; zero live tool execution)."""
+    """Independent DSML tool-call verification gate separating CONTRACT_PASS vs SHAPE_PASS_UNVERIFIED_CONTRACT (#805 comment #2)."""
     checks = 1
     finish_reason = turn.get("finish_reason")
     tool_name = turn.get("tool_name")
@@ -2829,6 +3181,7 @@ def _verify_dsml_tool_turn(
             exp_name = exp_tool["name"]
         if exp_args is None and isinstance(exp_tool.get("args"), dict):
             exp_args = exp_tool["args"]
+    has_explicit_contract = isinstance(exp_name, str) and bool(exp_name) and isinstance(exp_args, dict)
     if isinstance(exp_name, str) and exp_name:
         checks += 1
         if tool_name != exp_name:
@@ -2844,7 +3197,13 @@ def _verify_dsml_tool_turn(
             if not isinstance(val, str) or not val.strip():
                 issues.append(f"create_ticket missing non-empty string arg {req_k!r}")
 
-    status = "PASS" if not issues else "FAIL"
+    if issues:
+        status = "FAIL"
+    elif has_explicit_contract:
+        status = "CONTRACT_PASS"
+    else:
+        status = "SHAPE_PASS_UNVERIFIED_CONTRACT"
+
     asserted_pass = turn.get("tool_pass") is True or turn.get("pass") is True
     if issues and asserted_pass:
         findings.append(
@@ -2856,7 +3215,13 @@ def _verify_dsml_tool_turn(
                 details={"tool_name": tool_name, "tool_args": tool_args, "finish_reason": finish_reason, "issues": issues},
             )
         )
-    return checks, status, {"tool_name": tool_name, "finish_reason": finish_reason, "status": status, "issues": issues}
+    return checks, status, {
+        "tool_name": tool_name,
+        "finish_reason": finish_reason,
+        "status": status,
+        "contract_verified": has_explicit_contract and not issues,
+        "issues": issues,
+    }
 
 
 def check_coding_agent_semantics(rel_path: str, data: Any) -> tuple[bool, int, list[AuditFinding], list[dict[str, Any]]]:
@@ -2947,7 +3312,22 @@ def check_coding_agent_semantics(rel_path: str, data: Any) -> tuple[bool, int, l
                     checks += 1
 
                     if full_code_key is not None:
-                        ast_res = evaluate_coding_agent_python_ast(t[full_code_key])
+                        exp_cls_raw = t.get("expected_class")
+                        if isinstance(exp_cls_raw, str) and exp_cls_raw.strip():
+                            t_classes: tuple[str, ...] = (exp_cls_raw.strip(),)
+                        elif isinstance(exp_cls_raw, list) and all(isinstance(x, str) and x.strip() for x in exp_cls_raw) and exp_cls_raw:
+                            t_classes = tuple(x.strip() for x in exp_cls_raw)
+                        else:
+                            t_classes = _ALLOCATOR_CLASS_NAMES
+                        req_m_raw = t.get("required_methods")
+                        req_methods: tuple[str, ...] | None = (
+                            tuple(x.strip() for x in req_m_raw)
+                            if isinstance(req_m_raw, list) and req_m_raw and all(isinstance(x, str) and x.strip() for x in req_m_raw)
+                            else None
+                        )
+                        ast_res = evaluate_coding_agent_python_ast(
+                            t[full_code_key], target_classes=t_classes, required_methods=req_methods
+                        )
                         sem_status = ast_res["status"]
                         if fr == "length" and sem_status in ("SYNTAX_ERROR", "MISSING_TARGET"):
                             sem_status = "CAPPED"
@@ -3052,14 +3432,17 @@ def check_coding_agent_semantics(rel_path: str, data: Any) -> tuple[bool, int, l
                 else:
                     block_sem_status = "NO_CODE_TURNS"
 
-                tool_gate_status = (
-                    "FAIL"
-                    if any(s != "PASS" for s in tool_statuses)
-                    else ("PASS" if tool_statuses else "N/A")
-                )
+                if any(s == "FAIL" for s in tool_statuses):
+                    tool_gate_status = "FAIL"
+                elif tool_statuses and all(s == "CONTRACT_PASS" for s in tool_statuses):
+                    tool_gate_status = "CONTRACT_PASS"
+                elif tool_statuses:
+                    tool_gate_status = "SHAPE_PASS_UNVERIFIED_CONTRACT"
+                else:
+                    tool_gate_status = "N/A"
                 clean_quality_pass = (
                     block_sem_status == "PASS"
-                    and tool_gate_status in ("PASS", "N/A")
+                    and tool_gate_status in ("CONTRACT_PASS", "N/A")
                     and all(fr != "length" for fr in finish_reasons)
                     and protocol_passes == len(turns)
                 )
@@ -3112,6 +3495,414 @@ def check_coding_agent_semantics(rel_path: str, data: Any) -> tuple[bool, int, l
     return checked, checks, findings, reports
 
 
+def _sanitize_md_text(text: str, max_len: int = 160) -> str:
+    """Keep Markdown highlight strings single-line and free of local path leaks."""
+    clean = _redact_snippet(str(text), max_len=max_len).replace("|", "/")
+    for _, pat in _PATH_LEAK_PATTERNS:
+        clean = pat.sub("<redacted-path>", clean)
+    return clean
+
+
+def _fmt_num(val: Any, digits: int = 2) -> str:
+    if isinstance(val, bool) or not _is_num(val):
+        return "n/a"
+    fval = float(val)
+    if digits == 0 or (isinstance(val, int) and abs(fval) >= 1000):
+        return f"{int(round(fval)):,}"
+    return f"{fval:,.{digits}f}"
+
+
+def extract_wave8_highlights(
+    rel_path: str,
+    data: Any,
+    semantic_reports: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract Wave 8 (`arcane-v2.11-universal`) flagship highlights live from parsed JSON (zero hardcoded math)."""
+    if not isinstance(data, dict):
+        return []
+    highlights: list[dict[str, Any]] = []
+    name_low = Path(rel_path).name.lower()
+
+    # Map semantic report caveats by location for automatic #805 carry-forward.
+    sem_by_loc = {str(sr.get("location", "")): sr for sr in semantic_reports}
+
+    # 1. MiniCPM-o 5.5 Speech (Stage 5A-5F)
+    if any(tok in name_low for tok in ("stage5a", "stage5b", "stage5c", "stage5d", "stage5e", "stage5f")) or (
+        _is_num(data.get("rtf")) and ("turn_ms" in data or "audio_ms_per_unit_25" in data or "speedup" in data)
+    ):
+        parts: list[str] = []
+        if _is_num(data.get("rtf")):
+            parts.append(f"RTF={float(data['rtf']):.5f}")
+        if _is_num(data.get("base_rtf")):
+            parts.append(f"base_RTF={float(data['base_rtf']):.5f}")
+        tms = data.get("turn_ms")
+        if isinstance(tms, dict) and _is_num(tms.get("median")):
+            parts.append(f"turn_median={float(tms['median']):.2f} ms")
+        sp = data.get("speedup")
+        if isinstance(sp, dict):
+            if _is_num(sp.get("pooled_median")):
+                parts.append(f"ABBA_speedup={float(sp['pooled_median']):.2f}x")
+            if _is_num(sp.get("vs_stage4b_122_11ms_median")):
+                parts.append(f"vs_stage4b={float(sp['vs_stage4b_122_11ms_median']):.2f}x")
+        par = data.get("parity")
+        if isinstance(par, dict) and _is_num(par.get("cos")):
+            parts.append(f"cos={float(par['cos']):.9f}")
+        if _is_int(data.get("gpu_faults_diff")):
+            parts.append(f"gpu_faults_diff={int(data['gpu_faults_diff'])}")
+        if parts:
+            label = str(data.get("component") or data.get("wave") or Path(rel_path).stem)
+            highlights.append({
+                "group": "MiniCPM-o 5.5 Speech (Stage 5A-5F)",
+                "rel_path": rel_path,
+                "label": _sanitize_md_text(label, 64),
+                "summary": "; ".join(parts),
+                "caveat": "",
+            })
+
+    # 2. MiniCPM-o 5.5 Vision (Waves 1..7, strictly preserving #790 non-mixed scopes)
+    abba = data.get("gate2_unprofiled_5res_abba")
+    if isinstance(abba, dict):
+        for prof_name, prof_obj in abba.items():
+            if not isinstance(prof_obj, dict) or not isinstance(prof_obj.get("summary"), dict):
+                continue
+            row_bits: list[str] = []
+            for res_key, row in prof_obj["summary"].items():
+                if not isinstance(row, dict):
+                    continue
+                if res_key not in ("minicpmo_1080p", "minicpmo_448x448", "minicpmo_720p"):
+                    continue
+                r_parts: list[str] = []
+                if _is_num(row.get("new_seq_avg_ms")):
+                    r_parts.append(f"seq={float(row['new_seq_avg_ms']):.2f} ms")
+                if _is_num(row.get("seq_speedup_x")):
+                    r_parts.append(f"{float(row['seq_speedup_x']):.2f}x seq")
+                if _is_num(row.get("new_encode_cold_ms")):
+                    r_parts.append(f"cold={float(row['new_encode_cold_ms']):.2f} ms")
+                if _is_num(row.get("cold_speedup_x")):
+                    r_parts.append(f"{float(row['cold_speedup_x']):.2f}x cold")
+                if r_parts:
+                    row_bits.append(f"{res_key}: {', '.join(r_parts)}")
+            if row_bits:
+                highlights.append({
+                    "group": "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+                    "rel_path": rel_path,
+                    "label": _sanitize_md_text(f"{data.get('wave') or Path(rel_path).stem} ({prof_name})", 64),
+                    "summary": "; ".join(row_bits),
+                    "caveat": "ABBA encode-stage legs only (never mixed with full E2E or adaptive slices)",
+                })
+    if isinstance(data.get("cohorts"), list) and _is_vision_receipt(rel_path, data):
+        for cobj in data["cohorts"]:
+            if not isinstance(cobj, dict):
+                continue
+            cid = str(cobj.get("cohort_id") or "cohort")
+            scope = str(cobj.get("scope") or cobj.get("frame_scope") or "unspecified")
+            policy = str(cobj.get("policy") or "unspecified")
+            c_parts = [f"scope={scope}", f"policy={policy}"]
+            for fk in ("vit_only_fps", "raw_frame_e2e_fed_fps", "committed_turn_done_fps"):
+                val = cobj.get(fk)
+                if val is None and isinstance(cobj.get("summary"), dict):
+                    val = cobj["summary"].get(fk)
+                if _is_num(val):
+                    c_parts.append(f"{fk}={float(val):.2f}")
+            highlights.append({
+                "group": "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+                "rel_path": rel_path,
+                "label": _sanitize_md_text(cid, 64),
+                "summary": "; ".join(c_parts),
+                "caveat": "separated #790 scope/policy cohort",
+            })
+
+    # 3. DeepSeek-V4.1 (6x EP6 & 4x EP4) — DSpark, 64-slot/16-slot bursts, EP4 shared-prefix, & #805 multi-turn agents
+    top_sum = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    if isinstance(top_sum.get("part1_ep6_504k_1m"), list):
+        row_bits = []
+        for row in top_sum["part1_ep6_504k_1m"]:
+            if not isinstance(row, dict):
+                continue
+            lbl = str(row.get("label") or "arm")
+            if _is_num(row.get("s5_decode_tok_s")) and _is_num(row.get("s0_decode_tok_s")):
+                sp_s = f" ({float(row['decode_speedup']):.2f}x)" if _is_num(row.get("decode_speedup")) else ""
+                be_s = ", bit-exact" if row.get("bit_exact_s5_eq_s0") is True else ""
+                row_bits.append(
+                    f"{lbl}: s0={float(row['s0_decode_tok_s']):.2f} -> s5={float(row['s5_decode_tok_s']):.2f} tok/s{sp_s}{be_s}"
+                )
+        if row_bits:
+            highlights.append({
+                "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+                "rel_path": rel_path,
+                "label": "EP6 504K/1M FP4 + DSpark",
+                "summary": "; ".join(row_bits),
+                "caveat": "",
+            })
+
+    if "deepseek41-64burst" in name_low and _is_num(top_sum.get("goodput_tok_s")):
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": "6x EP6 64-slot burst",
+            "summary": (
+                f"pass={top_sum.get('pass_count', top_sum.get('pass', 'n/a'))}, "
+                f"goodput={_fmt_num(top_sum.get('goodput_tok_s'))} tok/s"
+            ),
+            "caveat": "",
+        })
+
+    if "deepseek41-ep4-longctx-16burst" in name_low and _is_num(top_sum.get("part2_16burst_goodput_tok_s")):
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": "4x EP4 long-ctx 16-slot burst",
+            "summary": (
+                f"pass={top_sum.get('part2_16burst_pass', 'n/a')}, "
+                f"goodput={_fmt_num(top_sum.get('part2_16burst_goodput_tok_s'))} tok/s, "
+                f"conn_resets={top_sum.get('part2_16burst_conn_resets', 0)}"
+            ),
+            "caveat": "",
+        })
+
+    if isinstance(data.get("swarm_16_shared_prefix"), dict):
+        sw = data["swarm_16_shared_prefix"]
+        sig = data.get("sigterm") if isinstance(data.get("sigterm"), dict) else {}
+        s_parts = [
+            f"HTTP200={sw.get('http_200_count')}/{sw.get('total_requests')}",
+            f"pass={sw.get('pass_count')}/{sw.get('total_requests')}",
+            f"e2e_input={_fmt_num(sw.get('e2e_input_goodput_tok_s'))} tok/s",
+        ]
+        if _is_num(sw.get("e2e_input_speedup_vs_cold_1x")):
+            s_parts.append(f"{float(sw['e2e_input_speedup_vs_cold_1x']):.2f}x vs cold")
+        if _is_num(sw.get("prefix_cache_restore_ratio_pct")):
+            s_parts.append(f"prefix_restored={float(sw['prefix_cache_restore_ratio_pct']):.2f}%")
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta_after_sigterm', 'n/a')})")
+        cav_bits = []
+        if _is_int(sw.get("pass_count")) and _is_int(sw.get("total_requests")) and int(sw["pass_count"]) < int(sw["total_requests"]):
+            cav_bits.append(f"{int(sw['total_requests']) - int(sw['pass_count'])} request(s) length-clipped at harness max_tokens")
+        if _is_num(sw.get("ttft_p50_ms")):
+            cav_bits.append(f"16-user batched TTFT p50={float(sw['ttft_p50_ms']):.1f} ms")
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": "4x EP4 16-slot shared-prefix swarm",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_bits),
+        })
+
+    # Multi-turn DeepSeek agent sessions (automatically carry forward #805 caveats!)
+    for bk, bval in data.items():
+        if not isinstance(bval, dict) or not isinstance(bval.get("turns"), list):
+            continue
+        sp_cold = bval.get("ttft_speedups_vs_t1_cold")
+        if not isinstance(sp_cold, dict):
+            continue
+        sp_bits = [f"{sk}={float(sv):.2f}x" for sk, sv in sp_cold.items() if _is_num(sv)]
+        if not sp_bits:
+            continue
+        t1_pt = _extract_req_prompt_tokens(bval["turns"][0]) if bval["turns"] and isinstance(bval["turns"][0], dict) else None
+        pt_s = f"T1={t1_pt:,} tok; " if t1_pt is not None else ""
+        sr = sem_by_loc.get(f"$.{bk}")
+        cav = ""
+        if sr is not None:
+            cav = (
+                f"#805 protocol={sr['protocol_pass']}, semantic={sr['semantic_status']}, "
+                f"DSML={sr['dsml_tool_gate']}, clean_quality={'YES' if sr['clean_quality_pass'] else 'NO'}"
+            )
+            if isinstance(bval.get("quality_caveat"), str) and bval["quality_caveat"].strip():
+                cav += f" ({_sanitize_md_text(bval['quality_caveat'], 110)})"
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": _sanitize_md_text(bk, 48),
+            "summary": f"{pt_s}{', '.join(sp_bits)}",
+            "caveat": cav,
+        })
+
+    # 4. Muse-Glimmer-1.5 Multi-GPU & Chaos
+    if isinstance(data.get("part2_48slot_barrier49_saturation"), dict):
+        p2 = data["part2_48slot_barrier49_saturation"]
+        delta_bits = [
+            f"{k}={float(v):+.2f}%" for k, v in p2.items()
+            if k.startswith("agg_tok_s_delta_pct_vs_") and _is_num(v)
+        ]
+        highlights.append({
+            "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "rel_path": rel_path,
+            "label": "6x TP1 48-slot Barrier(49)",
+            "summary": (
+                f"pass={p2.get('pass_count')}/{p2.get('total_requests', p2.get('http_200_count'))}, "
+                f"goodput={_fmt_num(p2.get('agg_decode_goodput_tok_s'))} tok/s"
+                + (f" ({', '.join(delta_bits)})" if delta_bits else "")
+            ),
+            "caveat": "",
+        })
+
+    if "part2_dp6_agg_completion_tok_s" in top_sum and _is_num(top_sum.get("part2_dp6_agg_completion_tok_s")):
+        highlights.append({
+            "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "rel_path": rel_path,
+            "label": "6x DP6 128K lossless",
+            "summary": (
+                f"pass={top_sum.get('part2_dp6_pass')}, "
+                f"e2e_input={_fmt_num(top_sum.get('part2_dp6_agg_prompt_tok_s'))} tok/s, "
+                f"decode={_fmt_num(top_sum.get('part2_dp6_agg_completion_tok_s'))} tok/s"
+            ),
+            "caveat": "",
+        })
+
+    if "muse-6x-144req-48slot-chaos-soak" in name_low or (
+        isinstance(data.get("waves"), list) and "normal_pass_rate_pct" in top_sum and "resets_final" in top_sum
+    ):
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        wave_gp = [
+            f"W{w.get('wave')}={float(w['goodput_tok_s']):.2f}"
+            for w in (data.get("waves") or [])
+            if isinstance(w, dict) and _is_num(w.get("goodput_tok_s"))
+        ]
+        highlights.append({
+            "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "rel_path": rel_path,
+            "label": "6x 144-req 48-slot chaos soak",
+            "summary": (
+                f"normal_pass={top_sum.get('normal_pass_count')}/{top_sum.get('normal_requests')} "
+                f"({_fmt_num(top_sum.get('normal_pass_rate_pct'))}%), "
+                f"goodput_tok_s=[{', '.join(wave_gp)}], "
+                f"resets={top_sum.get('resets_final')}, "
+                f"vram_drift={top_sum.get('fdinfo_drift_w3_minus_w1_gib')} GiB, "
+                f"zero_faults={verd.get('zero_kernel_faults')}"
+            ),
+            "caveat": "",
+        })
+
+    if isinstance(data.get("part1_muse_tp2_128k"), dict):
+        tp2 = data["part1_muse_tp2_128k"].get("tp2_vs_tp1_parity")
+        if isinstance(tp2, dict):
+            n8 = (tp2.get("balanced") or {}).get("n8k") if isinstance(tp2.get("balanced"), dict) else None
+            if isinstance(n8, dict) and _is_num(n8.get("tp2_vs_tp1_pf_speedup")) and _is_num(n8.get("tp2_vs_tp1_dec_speedup")):
+                highlights.append({
+                    "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+                    "rel_path": rel_path,
+                    "label": "TP2 128K parity vs TP1",
+                    "summary": (
+                        f"n8k prefill={float(n8['tp2_vs_tp1_pf_speedup']):.3f}x "
+                        f"({_fmt_num(n8.get('tp2_pf_tok_s'))} tok/s), "
+                        f"decode={float(n8['tp2_vs_tp1_dec_speedup']):.3f}x "
+                        f"({_fmt_num(n8.get('tp2_dec_tok_s'))} tok/s)"
+                    ),
+                    "caveat": "",
+                })
+
+    if isinstance(data.get("part2_muse_3xtp2_dp"), dict):
+        p3 = data["part2_muse_3xtp2_dp"]
+        dm = p3.get("deployment_matrix_vs_6x_tp1_dp") if isinstance(p3.get("deployment_matrix_vs_6x_tp1_dp"), dict) else {}
+        if _is_num(dm.get("tp2_3x_slots1_3slot_goodput_tok_s")):
+            highlights.append({
+                "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+                "rel_path": rel_path,
+                "label": "3x TP2 DP (6x B70)",
+                "summary": (
+                    f"3-slot goodput={_fmt_num(dm.get('tp2_3x_slots1_3slot_goodput_tok_s'))} tok/s, "
+                    f"resets={p3.get('resets_post')}, orphans={len(p3.get('orphans_after_exit') or [])}"
+                ),
+                "caveat": "TP2 is single-slot per replica (slots=1) vs 6x TP1 48-slot DP",
+            })
+
+    # 5. 3-Model Co-Residency, #810 Hot-Swap & Mixed Soak
+    bva_key = next((k for k in data if k.startswith("before_vs_after") and isinstance(data[k], dict)), None)
+    if bva_key is not None:
+        bva = data[bva_key]
+        sig = data.get("daemon_sigterm_teardown") if isinstance(data.get("daemon_sigterm_teardown"), dict) else {}
+        post_m = data.get("post_swap_muse_4req") if isinstance(data.get("post_swap_muse_4req"), dict) else {}
+        parts = []
+        if _is_num(bva.get("pre_fix_omni_ws_max_during_swap_ms")) and _is_num(bva.get("wave_ey_omni_ws_p50_during_swap_ms")):
+            parts.append(
+                f"Omni WS during Muse swap: pre_fix max={_fmt_num(bva['pre_fix_omni_ws_max_during_swap_ms'])} ms -> "
+                f"p50={_fmt_num(bva['wave_ey_omni_ws_p50_during_swap_ms'])} ms / "
+                f"p95={_fmt_num(bva.get('wave_ey_omni_ws_p95_during_swap_ms'))} ms / "
+                f"max={_fmt_num(bva.get('wave_ey_omni_ws_max_during_swap_ms'))} ms "
+                f"({_fmt_num(bva.get('max_latency_speedup_x'))}x lower max)"
+            )
+        if _is_num(post_m.get("goodput_tok_s")):
+            parts.append(f"post_swap_muse={_fmt_num(post_m['goodput_tok_s'])} tok/s")
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            parts.append(
+                f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (rc={sig.get('returncode')}, "
+                f"faults={sig.get('journal_fault_delta_after_sigterm')})"
+            )
+        if parts:
+            highlights.append({
+                "group": "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+                "rel_path": rel_path,
+                "label": "#810 Zero-Jitter Hot-Swap (6x B70)",
+                "summary": "; ".join(parts),
+                "caveat": "",
+            })
+
+    if isinstance(data.get("totals"), dict) and "normal_pass_count" in data["totals"] and "tcp_rst_aborts_sent" in data["totals"]:
+        tot = data["totals"]
+        sig = data.get("daemon_sigterm_teardown") if isinstance(data.get("daemon_sigterm_teardown"), dict) else {}
+        parts = [
+            f"normal={tot.get('normal_pass_count')}/{tot.get('normal_requests')} ({_fmt_num(tot.get('normal_pass_rate_pct'))}%)",
+            f"RSTs_isolated={tot.get('tcp_rst_aborts_sent')}/{tot.get('tcp_rst_aborts_planned')}",
+            f"cross_model_errors={tot.get('cross_model_errors')}",
+        ]
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            parts.append(
+                f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (rc={sig.get('returncode')}, "
+                f"faults={sig.get('journal_fault_delta_after_sigterm')})"
+            )
+        highlights.append({
+            "group": "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            "rel_path": rel_path,
+            "label": "3-Model Concurrent Mixed Soak",
+            "summary": "; ".join(parts),
+            "caveat": "",
+        })
+
+    # 6. Zero-oneAPI (env -i), Graceful SIGTERM, & #804 Host-Cache Budget
+    if isinstance(data.get("fix1_env_i_no_on_card"), dict) and isinstance(data.get("fix3_graceful_sigterm_card4"), dict):
+        f1 = data["fix1_env_i_no_on_card"]
+        f3 = data["fix3_graceful_sigterm_card4"]
+        tb = data.get("tarball") if isinstance(data.get("tarball"), dict) else {}
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        leaks = f1.get("oneapi_leaks") if isinstance(f1.get("oneapi_leaks"), dict) else {}
+        omni_s = f3.get("omni_sigterm") if isinstance(f3.get("omni_sigterm"), dict) else {}
+        muse_s = f3.get("muse_sigterm") if isinstance(f3.get("muse_sigterm"), dict) else {}
+        parts = [
+            f"tarball={tb.get('size_mib', 'n/a')} MiB",
+            f"oneAPI_leaks={len(leaks.get('oneapi_env_leaks') or [])} env/{len(leaks.get('oneapi_maps_leaks') or [])} maps",
+            f"SIGTERM_drain=Omni {omni_s.get('sigterm_to_exit_s')}s / Muse {muse_s.get('sigterm_to_exit_s')}s",
+            f"zero_faults={verd.get('zero_kernel_faults')}",
+        ]
+        highlights.append({
+            "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            "rel_path": rel_path,
+            "label": "Wave EV env -i Tarball & Graceful SIGTERM",
+            "summary": "; ".join(parts),
+            "caveat": "",
+        })
+
+    if isinstance(data.get("test1_6x_tp1_muse_unset"), dict):
+        t1 = data["test1_6x_tp1_muse_unset"]
+        hcb = t1.get("host_cache_budget") if isinstance(t1.get("host_cache_budget"), dict) else {}
+        sig = t1.get("sigterm") if isinstance(t1.get("sigterm"), dict) else {}
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        parts = [
+            f"cap_source={hcb.get('cap_source')}",
+            f"per_replica_cap={hcb.get('per_replica_cap_mib')} MiB (agg={hcb.get('aggregate_cap_mib')} MiB)",
+            f"headroom={hcb.get('headroom_after_cap_mib')} MiB",
+            f"SIGTERM={sig.get('sigterm_to_exit_s')}s",
+            f"zero_faults={verd.get('zero_kernel_faults')}",
+        ]
+        highlights.append({
+            "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            "rel_path": rel_path,
+            "label": "#804 6x B70 Host-Cache Auto-Clamp",
+            "summary": "; ".join(parts),
+            "caveat": "",
+        })
+
+    return highlights
+
+
 def _extract_receipt_metadata(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
@@ -3157,6 +3948,7 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
     arith_checks, arith_passed, arith_findings, verified_metrics = check_arithmetic(data)
     vision_checked, vision_checks, vision_findings = check_vision_cohorts(rel, data)
     semantic_checked, semantic_checks, semantic_findings, semantic_reports = check_coding_agent_semantics(rel, data)
+    release_highlights = extract_wave8_highlights(rel, data, semantic_reports)
 
     return FileAuditResult(
         rel_path=rel,
@@ -3174,6 +3966,7 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
         semantic_checks=semantic_checks,
         semantic_findings=semantic_findings,
         semantic_reports=semantic_reports,
+        release_highlights=release_highlights,
         metadata=_extract_receipt_metadata(data),
     )
 
@@ -3394,6 +4187,42 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
             f"{c['arith_checks']} | {c['arith_discrepancies']} | {c['vision_files']} | {c['vision_violations']} |"
         )
 
+    # Wave 8 (arcane-v2.11-universal) release-notes flagship highlights extracted live from audited JSON receipts
+    _WAVE8_GROUP_ORDER = (
+        "MiniCPM-o 5.5 Speech (Stage 5A-5F)",
+        "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+        "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+        "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+        "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+        "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+    )
+    grouped_hl: dict[str, list[dict[str, Any]]] = {}
+    for f in report["files"]:
+        for hl in f.get("release_highlights") or []:
+            grouped_hl.setdefault(str(hl["group"]), []).append(hl)
+    if grouped_hl:
+        lines.extend([
+            "",
+            "## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights (Extracted Live From JSON)",
+            "",
+        ])
+        ordered_groups = [g for g in _WAVE8_GROUP_ORDER if g in grouped_hl] + [
+            g for g in grouped_hl if g not in _WAVE8_GROUP_ORDER
+        ]
+        for grp in ordered_groups:
+            lines.extend([
+                f"### {grp}",
+                "",
+                "| Receipt | Cohort / Milestone | Verified Numbers (Live JSON) | Disclosed Caveats / Scope |",
+                "|---|---|---|---|",
+            ])
+            for hl in grouped_hl[grp]:
+                cav_s = hl.get("caveat") or "-"
+                lines.append(
+                    f"| `{hl['rel_path']}` | `{hl['label']}` | {hl['summary']} | {cav_s} |"
+                )
+            lines.append("")
+
     # Verified release-facing headline rates, pass counts, ABBA speedups, DSpark decode, & multi-turn TTFT speedups
     _HEADLINE_METRICS = frozenset({
         "aggregate_completion_tok_s",
@@ -3410,6 +4239,9 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "dspark_decode_speedup",
         "tp2_vs_tp1_pf_speedup",
         "tp2_vs_tp1_dec_speedup",
+        "hotswap_max_latency_speedup_x",
+        "soak_normal_pass_rate_pct",
+        "prefix_cache_restore_ratio_pct",
     })
     headline_rows: list[tuple[str, str, str, Any, Any]] = []
     for f in report["files"]:

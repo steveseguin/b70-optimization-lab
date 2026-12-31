@@ -7598,7 +7598,7 @@ def default_prefill_stall_timeout(
 ) -> float | None:
     """Context-aware single-slot prefill stall budget without relaxing decode/write stall protection.
 
-    Standard contexts (ctx <= 131072) keep the caller's stall_timeout (300s default) so hangs fail promptly.
+    Standard contexts (ctx <= 128K) keep the caller's stall_timeout (300s default) so hangs fail promptly.
     Ultra-long contexts scale cleanly when using the default stall budget (>=600s for 262K..511K,
     >=1200s for >=512K, covering ~447s 1M cold prefill) while preserving tighter explicit stall_timeouts.
     """

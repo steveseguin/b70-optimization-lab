@@ -915,7 +915,7 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertGreater(nchk, 0)
         self.assertEqual(sem_f, [])
         self.assertEqual(sem_r[0]["semantic_status"], "PASS")
-        self.assertEqual(sem_r[0]["dsml_tool_gate"], "PASS")
+        self.assertEqual(sem_r[0]["dsml_tool_gate"], "CONTRACT_PASS")
         self.assertTrue(sem_r[0]["clean_quality_pass"])
 
         # 2) Full-code FALSE-POSITIVE fixture (1M wrong precedence with pass=True, no caveat) -> FAILS CLOSED!
@@ -990,14 +990,14 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             r1m = audit.audit_receipt_file(real_1m, "results/waveec-dsv41-1m-coding-agent-turind8.json")
             self.assertEqual(r1m.error_count, 0)
             self.assertEqual(r1m.semantic_reports[0]["semantic_status"], "DISCLOSED_FAIL")
-            self.assertEqual(r1m.semantic_reports[0]["dsml_tool_gate"], "PASS")
+            self.assertEqual(r1m.semantic_reports[0]["dsml_tool_gate"], "SHAPE_PASS_UNVERIFIED_CONTRACT")
             self.assertFalse(r1m.semantic_reports[0]["clean_quality_pass"])
         real_ep4_252k = REPO_ROOT / "results" / "ep4-252k-agent-and-muse-3xtp2-dp-turind8.json"
         if real_ep4_252k.is_file():
             r252 = audit.audit_receipt_file(real_ep4_252k, "results/ep4-252k-agent-and-muse-3xtp2-dp-turind8.json")
             self.assertEqual(r252.error_count, 0)
             self.assertEqual(r252.semantic_reports[0]["semantic_status"], "UNVERIFIED_PREVIEW")
-            self.assertEqual(r252.semantic_reports[0]["dsml_tool_gate"], "PASS")
+            self.assertEqual(r252.semantic_reports[0]["dsml_tool_gate"], "SHAPE_PASS_UNVERIFIED_CONTRACT")
             self.assertFalse(r252.semantic_reports[0]["clean_quality_pass"])
         real_ep4_504k = REPO_ROOT / "results" / "ep4-504k-agent-and-waveeq-health-turind8.json"
         if real_ep4_504k.is_file():
@@ -1006,6 +1006,295 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertEqual(r504.semantic_reports[0]["semantic_status"], "CAPPED_OR_UNVERIFIED")
             self.assertEqual(r504.semantic_reports[0]["turns"][0]["status"], "CAPPED")
             self.assertFalse(r504.semantic_reports[0]["clean_quality_pass"])
+
+    def test_wave_fc_799_comment4_cached_tokens_bounds_and_non_numeric_cached_pct(self) -> None:
+        """#799 comment #4: cached_tokens <= prompt_tokens holds even when cached_pct is null/missing; reject string cached_pct."""
+        good_null_or_missing = {
+            "turns": [
+                {"turn": 1, "prompt_tokens": 2000, "cached_tokens": 0, "cached_pct": None, "ttft_ms": 100.0},
+                {"turn": 2, "prompt_tokens": 2500, "cached_tokens": 2500, "ttft_ms": 20.0},
+            ]
+        }
+        c, p, f, _ = audit.check_arithmetic(good_null_or_missing)
+        self.assertEqual(f, [])
+        self.assertEqual(c, p)
+        self.assertGreaterEqual(c, 2)
+
+        for label, bad_turn in (
+            ("cached_gt_prompt_with_null_pct", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": 1200, "cached_pct": None}),
+            ("cached_gt_prompt_missing_pct", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": 1500}),
+            ("negative_cached_tokens", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": -1, "cached_pct": None}),
+            ("string_cached_pct", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": 500, "cached_pct": "bad"}),
+            ("bool_cached_pct", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": 500, "cached_pct": True}),
+            ("bool_cached_tokens", {"turn": 1, "prompt_tokens": 1000, "cached_tokens": True, "cached_pct": None}),
+        ):
+            with self.subTest(case=label):
+                _, _, fm, _ = audit.check_arithmetic({"turns": [bad_turn]})
+                self.assertGreater(len(fm), 0, f"{label} must fail closed")
+
+    def test_wave_fc_805_comment2_strict_init_budgets_runtime_errors_and_dsml_contract(self) -> None:
+        """#805 comment #2: no pre-seeded self_attrs, strict __init__ binding, budgets, safe runtime errors, DSML contract."""
+        # 1. Exact auditor counterexample: def __init__(self): pass MUST FAIL (never false-pass via pre-seeding!)
+        empty_init = (
+            "class ShardAllocator:\n"
+            "    def __init__(self):\n"
+            "        pass\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n"
+        )
+        r_empty = audit.evaluate_coding_agent_python_ast(empty_init)
+        self.assertEqual(r_empty["status"], "FAIL")
+        self.assertIn("unexpected keyword argument", r_empty["diagnosis"])
+
+        # 2. Accepts kwargs but forgets to bind self.* -> MUST FAIL because self_attrs starts empty!
+        noop_init = (
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4):\n"
+            "        pass\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n"
+        )
+        r_noop = audit.evaluate_coding_agent_python_ast(noop_init)
+        self.assertEqual(r_noop["status"], "FAIL")
+        self.assertIn("unresolved self.", r_noop["diagnosis"])
+
+        # 3. Runtime errors inside safe AST (ValueError / ZeroDivisionError) -> structured FAIL, NEVER unhandled crash!
+        bad_int = (
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4):\n"
+            "        self.num_shards = num_shards\n"
+            "    def usable_gib(self):\n"
+            "        return int('not-a-number')\n"
+        )
+        r_int = audit.evaluate_coding_agent_python_ast(bad_int)
+        self.assertEqual(r_int["status"], "FAIL")
+        self.assertIn("ValueError", r_int["diagnosis"])
+
+        div_zero = (
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4):\n"
+            "        self.num_shards = num_shards\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards // 0\n"
+        )
+        r_dz = audit.evaluate_coding_agent_python_ast(div_zero)
+        self.assertEqual(r_dz["status"], "FAIL")
+        self.assertIn("ZeroDivisionError", r_dz["diagnosis"])
+
+        # 4. AST node budget cap -> structured UNSAFE_AST
+        bloated_expr = " + ".join(["1"] * 1200)
+        bloated = (
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4):\n"
+            "        self.num_shards = num_shards\n"
+            f"    def usable_gib(self):\n        return {bloated_expr}\n"
+        )
+        r_bloat = audit.evaluate_coding_agent_python_ast(bloated)
+        self.assertEqual(r_bloat["status"], "UNSAFE_AST")
+        self.assertIn("budget", r_bloat["diagnosis"])
+
+        # 5. Optional expected_class & required_methods enforcement
+        good_only_usable = (
+            "class CustomPlanner:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n"
+        )
+        r_custom = audit.evaluate_coding_agent_python_ast(
+            good_only_usable, target_classes=("CustomPlanner",), required_methods=("usable_gib",)
+        )
+        self.assertEqual(r_custom["status"], "PASS")
+        r_missing_m = audit.evaluate_coding_agent_python_ast(
+            good_only_usable, target_classes=("CustomPlanner",), required_methods=("usable_gib", "total_slots")
+        )
+        self.assertEqual(r_missing_m["status"], "MISSING_TARGET")
+
+        # 6. DSML separates SHAPE_PASS_UNVERIFIED_CONTRACT (clean_quality_pass=False) vs CONTRACT_PASS (True)!
+        block_shape_only = {
+            "agent_run": {
+                "model": "DeepSeek-V4.1-Flash",
+                "spec": "dspark",
+                "tool_dialect": "deepseek_dsml",
+                "turns": [
+                    {
+                        "turn": 1,
+                        "label": "t1_code",
+                        "pass": True,
+                        "finish_reason": "stop",
+                        "expected_class": "CustomPlanner",
+                        "required_methods": ["usable_gib"],
+                        "content": good_only_usable,
+                    },
+                    {
+                        "turn": 2,
+                        "label": "t2_tool",
+                        "pass": True,
+                        "finish_reason": "tool_calls",
+                        "tool_name": "create_ticket",
+                        "tool_args": {"service": "svc", "priority": "P1", "summary": "ok"},
+                    },
+                ],
+            }
+        }
+        _, _, f_sh, r_sh = audit.check_coding_agent_semantics("results/shape-only.json", block_shape_only)
+        self.assertEqual(f_sh, [])
+        self.assertEqual(r_sh[0]["dsml_tool_gate"], "SHAPE_PASS_UNVERIFIED_CONTRACT")
+        self.assertFalse(r_sh[0]["clean_quality_pass"])
+
+        block_contract = json.loads(json.dumps(block_shape_only))
+        block_contract["agent_run"]["turns"][1]["expected_tool"] = {
+            "name": "create_ticket",
+            "args": {"service": "svc", "priority": "P1", "summary": "ok"},
+        }
+        _, _, f_ct, r_ct = audit.check_coding_agent_semantics("results/contract.json", block_contract)
+        self.assertEqual(f_ct, [])
+        self.assertEqual(r_ct[0]["dsml_tool_gate"], "CONTRACT_PASS")
+        self.assertTrue(r_ct[0]["clean_quality_pass"])
+
+    def test_wave_fc_summary_md_wave8_flagship_cohorts_live_no_hardcoding_no_leaks(self) -> None:
+        """Wave FC: --summary-md extracts all 6 Wave 8 cohorts dynamically from JSON (zero hardcoded constants or leaks)."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Write synthetic receipts with distinctive mutated numbers across all 6 Wave 8 flagship groups.
+            (d / "minicpmo55-stage5f-vocoder.json").write_text(
+                json.dumps({
+                    "component": "stage5f-vocoder-synth",
+                    "rtf": 0.01234,
+                    "base_rtf": 0.02468,
+                    "turn_ms": {"median": 42.75},
+                    "speedup": {"pooled_median": 2.34, "vs_stage4b_122_11ms_median": 9.87},
+                    "parity": {"cos": 0.999999123},
+                    "gpu_faults_diff": 0,
+                }),
+                encoding="utf-8",
+            )
+            (d / "minicpmo55-w75m5m-vision-synth.json").write_text(
+                json.dumps({
+                    "cohorts": [
+                        {
+                            "cohort_id": "fresh_1080p_synth",
+                            "scope": "fresh_full_detail",
+                            "policy": "full",
+                            "vit_only_fps": 14.5,
+                            "raw_frame_e2e_fed_fps": 7.25,
+                            "committed_turn_done_fps": 5.1,
+                            "records": [{"scope": "fresh_full_detail", "policy": "full", "max_slice_nums": 9}],
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            (d / "dsv41-ep4-concurrent-prefix-synth.json").write_text(
+                json.dumps({
+                    "swarm_16_shared_prefix": {
+                        "total_requests": 16,
+                        "http_200_count": 16,
+                        "pass_count": 14,
+                        "total_prompt_tokens": 100000,
+                        "wide_cache_restored_tokens": 71250,
+                        "prefix_cache_restore_ratio_pct": 71.25,
+                        "e2e_input_goodput_tok_s": 3333.33,
+                        "e2e_input_speedup_vs_cold_1x": 2.75,
+                    },
+                    "sigterm": {"sigterm_to_exit_s": 0.912, "journal_fault_delta_after_sigterm": 0},
+                }),
+                encoding="utf-8",
+            )
+            (d / "muse-6x-144req-48slot-chaos-soak-synth.json").write_text(
+                json.dumps({
+                    "summary": {
+                        "normal_pass_count": 137,
+                        "normal_requests": 138,
+                        "normal_pass_rate_pct": 99.28,
+                        "resets_final": 0,
+                        "fdinfo_drift_w3_minus_w1_gib": 0.0,
+                    },
+                    "waves": [{"wave": 1, "goodput_tok_s": 777.77}],
+                    "verdict": {"zero_kernel_faults": True},
+                }),
+                encoding="utf-8",
+            )
+            (d / "waveey-hotswap-zero-jitter-6x-synth.json").write_text(
+                json.dumps({
+                    "before_vs_after_ref": {
+                        "pre_fix_omni_ws_max_during_swap_ms": 8000.0,
+                        "wave_ey_omni_ws_p50_during_swap_ms": 41.25,
+                        "wave_ey_omni_ws_p95_during_swap_ms": 55.5,
+                        "wave_ey_omni_ws_max_during_swap_ms": 200.0,
+                        "max_latency_speedup_x": 40.0,
+                        "max_latency_reduction_pct": 97.5,
+                        "p50_vs_old_max_ratio_x": 193.94,
+                    },
+                    "post_swap_muse_4req": {"goodput_tok_s": 88.88},
+                    "daemon_sigterm_teardown": {"sigterm_to_exit_s": 1.234, "returncode": 0, "journal_fault_delta_after_sigterm": 0},
+                }),
+                encoding="utf-8",
+            )
+            (d / "waveew-6x-autoclamp-live-synth.json").write_text(
+                json.dumps({
+                    "test1_6x_tp1_muse_unset": {
+                        "host_cache_budget": {
+                            "cap_source": "planner_auto",
+                            "per_replica_cap_mib": 777,
+                            "aggregate_cap_mib": 4662,
+                            "headroom_after_cap_mib": 912,
+                        },
+                        "sigterm": {"sigterm_to_exit_s": 1.111},
+                    },
+                    "verdict": {"zero_kernel_faults": True},
+                }),
+                encoding="utf-8",
+            )
+            pairs, src = audit.discover_post_v210_receipts(results_dir=d)
+            rep = audit.run_audit(pairs, src)
+            self.assertEqual(rep["summary"]["arithmetic_discrepancies"], 0)
+            self.assertEqual(rep["summary"]["vision_violations"], 0)
+            md = audit.render_summary_markdown(rep)
+            for must_have in (
+                "## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights",
+                "### MiniCPM-o 5.5 Speech (Stage 5A-5F)",
+                "### MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+                "### DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+                "### Muse-Glimmer-1.5 Multi-GPU & Chaos",
+                "### 3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+                "### Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+                "RTF=0.01234",
+                "fresh_1080p_synth",
+                "3,333.33 tok/s",
+                "W1=777.77",
+                "p50=41.25 ms",
+                "per_replica_cap=777 MiB",
+            ):
+                self.assertIn(must_have, md)
+            # Zero local path leaks in generated Markdown!
+            self.assertEqual(audit.scan_path_leaks({"md": md}), [])
+
+        # Also smoke-test live real repo receipts produce all 6 Wave 8 groups with zero path leaks in highlights!
+        real_pairs, real_src = audit.discover_post_v210_receipts(repo_root=REPO_ROOT)
+        real_rep = audit.run_audit(real_pairs, real_src)
+        self.assertEqual(real_rep["summary"]["strict_json_fail"], 0)
+        self.assertEqual(real_rep["summary"]["arithmetic_discrepancies"], 0)
+        self.assertEqual(real_rep["summary"]["vision_violations"], 0)
+        self.assertEqual(real_rep["summary"]["semantic_errors"], 0)
+        real_md = audit.render_summary_markdown(real_rep)
+        hl_start = real_md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = real_md.index("## Verified Release-Facing Headlines")
+        hl_section = real_md[hl_start:hl_end]
+        for grp_hdr in (
+            "### MiniCPM-o 5.5 Speech (Stage 5A-5F)",
+            "### MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+            "### DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "### Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "### 3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            "### Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+        ):
+            self.assertIn(grp_hdr, hl_section)
+        # Disclosed #805 caveat must be carried forward automatically in the Wave 8 section!
+        self.assertIn("DISCLOSED_FAIL", hl_section)
+        self.assertEqual(audit.scan_path_leaks({"hl": hl_section}), [])
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
