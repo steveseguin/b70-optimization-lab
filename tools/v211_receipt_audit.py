@@ -69,12 +69,12 @@ _FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("#580 DPAS & Attention", ("attn-580", "580-")),
     ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
-    ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m")),
+    ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
     ("4x B70 EP4", ("ep4",)),
-    ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41",)),
+    ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41", "dsv41")),
     ("Muse 1.5 48-slot & 128K Lossless", ("muse-",)),
     ("MiniCPM-o Stage 5A-5F Speech", ("stage5a", "stage5b", "stage5c", "stage5d", "stage5e", "stage5f")),
-    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "vision")),
+    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "vision", "waveeb-waveec")),
     ("Win11 & Multi-Vendor IKC", ("ikc-", "win11-", "windows-", "xelpg-")),
 )
 
@@ -332,6 +332,7 @@ _COMPLETION_RATE_KEYS = (
     "aggregate_tok_s",
     "aggregate_completion_tok_s",
     "agg_completion_tok_s",
+    "agg_decode_goodput_tok_s",
     "agg_tok_s",
     "goodput_tok_s",
     "completion_goodput_tok_s",
@@ -902,8 +903,771 @@ def _recompute_container_vs_records(
                     )
 
 
+def _verify_close(
+    reported: float,
+    recomputed: float,
+    tol: float,
+    loc: str,
+    metric: str,
+    detail_msg: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    stats["checks"] += 1
+    if abs(recomputed - reported) <= tol:
+        stats["passed"] += 1
+        verified.append({
+            "location": loc,
+            "metric": metric,
+            "reported": reported,
+            "recomputed": round(recomputed, 4),
+        })
+    else:
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=loc,
+                message=f"{metric} mismatch: {detail_msg} (reported {reported:.4f} != recomputed {recomputed:.4f})",
+                details={
+                    "reported": reported,
+                    "recomputed": round(recomputed, 6),
+                    "tolerance": round(tol, 6),
+                },
+            )
+        )
+
+
+def _check_multiturn_agent_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify multi-turn agent receipts (`turns`, `ttft_speedups_vs_t1_cold`, `ttft_speedups_vs_projected_cold`)."""
+    turns = node.get("turns")
+    if not (isinstance(turns, list) and turns and all(isinstance(t, dict) for t in turns)):
+        return
+
+    turn_by_num: dict[int, dict[str, Any]] = {}
+    for idx, t in enumerate(turns):
+        tloc = f"{loc}.turns[{idx}]"
+        tnum = t.get("turn") if _is_int(t.get("turn")) else idx + 1
+        turn_by_num[int(tnum)] = t
+
+        ttft_ms = t.get("ttft_ms")
+        dec_ms = t.get("decode_span_ms")
+        total_ms = t.get("total_ms")
+        if _is_num(ttft_ms) and _is_num(dec_ms) and _is_num(total_ms):
+            recomp_total = float(ttft_ms) + float(dec_ms)
+            _verify_close(
+                float(total_ms),
+                recomp_total,
+                max(1.0, 0.01 * abs(float(total_ms))),
+                f"{tloc}.total_ms",
+                "turn_total_ms",
+                "ttft_ms + decode_span_ms",
+                stats,
+                findings,
+                verified,
+            )
+
+        if "sustained_decode_tok_s_excl_first" in t and _is_num(t["sustained_decode_tok_s_excl_first"]):
+            rep_dec = float(t["sustained_decode_tok_s_excl_first"])
+            ct = _extract_req_completion_tokens(t)
+            if ct is None or ct <= 1 or not _is_num(dec_ms) or float(dec_ms) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.sustained_decode_tok_s_excl_first",
+                        message=(
+                            f"Asserted sustained_decode_tok_s_excl_first={rep_dec} has invalid "
+                            f"completion_tokens ({ct}) or decode_span_ms ({dec_ms})"
+                        ),
+                        details={"reported": rep_dec, "completion_tokens": ct, "decode_span_ms": dec_ms},
+                    )
+                )
+            else:
+                recomp_dec = (ct - 1) / (float(dec_ms) / 1000.0)
+                _verify_close(
+                    rep_dec,
+                    recomp_dec,
+                    max(0.1, 0.005 * abs(rep_dec)),
+                    f"{tloc}.sustained_decode_tok_s_excl_first",
+                    "turn_sustained_decode_tok_s",
+                    f"({ct}-1)/({float(dec_ms):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        if "cached_pct" in t and _is_num(t["cached_pct"]):
+            rep_cp = float(t["cached_pct"])
+            pt = _extract_req_prompt_tokens(t)
+            ctok = t.get("cached_tokens")
+            if pt is None or pt <= 0 or not _is_int(ctok) or int(ctok) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.cached_pct",
+                        message=f"Asserted cached_pct={rep_cp} has invalid prompt_tokens ({pt}) or cached_tokens ({ctok})",
+                    )
+                )
+            else:
+                recomp_cp = 100.0 * int(ctok) / pt
+                _verify_close(
+                    rep_cp,
+                    recomp_cp,
+                    0.15,
+                    f"{tloc}.cached_pct",
+                    "turn_cached_pct",
+                    f"100*{ctok}/{pt}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    # ttft_speedups_vs_t1_cold (e.g., Wave EC 64K/252K/EP4 & Wave EE 504K)
+    sp_cold = node.get("ttft_speedups_vs_t1_cold")
+    if isinstance(sp_cold, dict):
+        t1 = turn_by_num.get(1)
+        t1_ttft = float(t1["ttft_ms"]) if isinstance(t1, dict) and _is_num(t1.get("ttft_ms")) else None
+        for sk, sval in sp_cold.items():
+            m = re.fullmatch(r"t(\d+)_speedup_vs_t1_cold", str(sk))
+            if not m or not _is_num(sval):
+                continue
+            tk_num = int(m.group(1))
+            tk = turn_by_num.get(tk_num)
+            tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
+            if t1_ttft is None or t1_ttft <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.ttft_speedups_vs_t1_cold.{sk}",
+                        message=f"Asserted {sk}={sval} has invalid T1 ({t1_ttft}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                    )
+                )
+            else:
+                recomp_sp = t1_ttft / tk_ttft
+                _verify_close(
+                    float(sval),
+                    recomp_sp,
+                    max(0.05, 0.005 * abs(float(sval))),
+                    f"{loc}.ttft_speedups_vs_t1_cold.{sk}",
+                    "ttft_speedup_vs_t1_cold",
+                    f"T1({t1_ttft:.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    # ttft_speedups_vs_projected_cold (e.g., Wave EB/EC unified 4-header session cache)
+    sp_proj = node.get("ttft_speedups_vs_projected_cold")
+    if isinstance(sp_proj, dict):
+        t1 = turn_by_num.get(1)
+        if isinstance(t1, dict) and _is_num(sp_proj.get("t1_ms_per_prompt_tok")):
+            t1_ttft = t1.get("ttft_ms")
+            t1_pt = _extract_req_prompt_tokens(t1)
+            if _is_num(t1_ttft) and t1_pt and t1_pt > 0:
+                _verify_close(
+                    float(sp_proj["t1_ms_per_prompt_tok"]),
+                    float(t1_ttft) / t1_pt,
+                    0.005,
+                    f"{loc}.ttft_speedups_vs_projected_cold.t1_ms_per_prompt_tok",
+                    "t1_ms_per_prompt_tok",
+                    f"{float(t1_ttft):.2f}/{t1_pt}",
+                    stats,
+                    findings,
+                    verified,
+                )
+        for sk, sval in sp_proj.items():
+            m = re.fullmatch(r"t(\d+)_speedup_vs_projected_cold", str(sk))
+            if not m or not _is_num(sval):
+                continue
+            tk_num = int(m.group(1))
+            proj_ms = sp_proj.get(f"t{tk_num}_projected_cold_ttft_ms")
+            tk = turn_by_num.get(tk_num)
+            tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
+            if not _is_num(proj_ms) or float(proj_ms) <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
+                        message=f"Asserted {sk}={sval} has invalid projected ({proj_ms}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(sval),
+                    float(proj_ms) / tk_ttft,
+                    max(0.05, 0.005 * abs(float(sval))),
+                    f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
+                    "ttft_speedup_vs_projected_cold",
+                    f"proj({float(proj_ms):.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def _check_baseline_speedups_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify baseline-vs-current speedup/delta ratios (e.g., Wave EC 6x Muse 2.55x, Wave DX 48-slot +4.38%)."""
+    baselines: dict[str, dict[str, Any]] = {}
+    for k, v in node.items():
+        if isinstance(v, dict):
+            m = re.fullmatch(r"(?:pre_ec_baseline|baseline_ref)_([A-Za-z0-9_]+)", str(k))
+            if m:
+                baselines[m.group(1)] = v
+
+    if not baselines:
+        return
+
+    # Case A: turn_summaries + speedups vs baseline
+    ts_list = node.get("turn_summaries")
+    speedups = node.get("speedups")
+    if isinstance(ts_list, list) and isinstance(speedups, dict):
+        turn_map = {int(t["turn"]): t for t in ts_list if isinstance(t, dict) and _is_int(t.get("turn"))}
+        for sk, sval in speedups.items():
+            if not _is_num(sval):
+                continue
+            m_ttft = re.fullmatch(r"t(\d+)_vs_([A-Za-z0-9_]+)_ttft_speedup", str(sk))
+            if m_ttft and m_ttft.group(2) in baselines:
+                tnum = int(m_ttft.group(1))
+                b_turn = baselines[m_ttft.group(2)].get(f"t{tnum}")
+                c_turn = turn_map.get(tnum)
+                b_ms = b_turn.get("mean_ttft_ms") if isinstance(b_turn, dict) else None
+                c_ms = c_turn.get("mean_ttft_ms") if isinstance(c_turn, dict) else None
+                if not _is_num(b_ms) or not _is_num(c_ms) or float(c_ms) <= 0.0:
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.speedups.{sk}",
+                            message=f"Asserted {sk}={sval} has invalid baseline ({b_ms}) or current ({c_ms}) mean_ttft_ms",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(sval),
+                        float(b_ms) / float(c_ms),
+                        max(0.02, 0.005 * abs(float(sval))),
+                        f"{loc}.speedups.{sk}",
+                        "ttft_speedup_vs_baseline",
+                        f"base_t{tnum}({float(b_ms):.2f}ms)/cur_t{tnum}({float(c_ms):.2f}ms)",
+                        stats,
+                        findings,
+                        verified,
+                    )
+                continue
+
+            m_wall = re.fullmatch(r"t(\d+)_vs_([A-Za-z0-9_]+)_wall_reduction_pct", str(sk))
+            if m_wall and m_wall.group(2) in baselines:
+                tnum = int(m_wall.group(1))
+                b_turn = baselines[m_wall.group(2)].get(f"t{tnum}")
+                c_turn = turn_map.get(tnum)
+                b_w = b_turn.get("wall_s") if isinstance(b_turn, dict) else None
+                c_w = c_turn.get("wall_s") if isinstance(c_turn, dict) else None
+                if not _is_num(b_w) or float(b_w) <= 0.0 or not _is_num(c_w):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.speedups.{sk}",
+                            message=f"Asserted {sk}={sval} has invalid baseline ({b_w}) or current ({c_w}) wall_s",
+                        )
+                    )
+                else:
+                    recomp_red = (1.0 - float(c_w) / float(b_w)) * 100.0
+                    _verify_close(
+                        float(sval),
+                        recomp_red,
+                        0.15,
+                        f"{loc}.speedups.{sk}",
+                        "wall_reduction_pct_vs_baseline",
+                        f"(1 - {float(c_w):.3f}/{float(b_w):.3f})*100",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+    # Case B: agg_tok_s_delta_pct_vs_<ref> vs baseline_ref_<ref>.agg_tok_s
+    cur_rate = _first_present_num(node, _COMPLETION_RATE_KEYS)
+    for k, v in node.items():
+        m_delta = re.fullmatch(r"agg_tok_s_delta_pct_vs_([A-Za-z0-9_]+)", str(k))
+        if not m_delta or not _is_num(v) or m_delta.group(1) not in baselines:
+            continue
+        base_agg = baselines[m_delta.group(1)].get("agg_tok_s")
+        if cur_rate is None or not _is_num(base_agg) or float(base_agg) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=f"Asserted {k}={v} has invalid current rate ({cur_rate}) or baseline agg_tok_s ({base_agg})",
+                )
+            )
+        else:
+            recomp_pct = ((cur_rate[1] - float(base_agg)) / float(base_agg)) * 100.0
+            _verify_close(
+                float(v),
+                recomp_pct,
+                0.15,
+                f"{loc}.{k}",
+                "agg_tok_s_delta_pct_vs_baseline",
+                f"({cur_rate[1]:.2f}-{float(base_agg):.2f})/{float(base_agg):.2f}*100",
+                stats,
+                findings,
+                verified,
+            )
+
+
+def _check_vision_abba_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify Wave 3 / Wave 4 ABBA vision summaries against raw ABBA legs and speedup ratios."""
+    legs = node.get("legs")
+    summ = node.get("summary")
+    if isinstance(legs, list) and legs and isinstance(summ, dict):
+        if all(isinstance(lg, dict) and isinstance(lg.get("cases"), dict) for lg in legs):
+            for res, row in summ.items():
+                if not isinstance(row, dict):
+                    continue
+                rloc = f"{loc}.summary.{res}"
+                b_cold: list[float] = []
+                n_cold: list[float] = []
+                b_seq: list[float] = []
+                n_seq: list[float] = []
+                for lg in legs:
+                    lbl = str(lg.get("label") or lg.get("leg") or "").lower()
+                    case = lg["cases"].get(res)
+                    if not isinstance(case, dict):
+                        continue
+                    if lbl.startswith("base"):
+                        if _is_num(case.get("encode_cold_ms")):
+                            b_cold.append(float(case["encode_cold_ms"]))
+                        if _is_num(case.get("seq_burst_reuse_avg_ms")):
+                            b_seq.append(float(case["seq_burst_reuse_avg_ms"]))
+                    elif lbl.startswith("new"):
+                        if _is_num(case.get("encode_cold_ms")):
+                            n_cold.append(float(case["encode_cold_ms"]))
+                        if _is_num(case.get("seq_burst_reuse_avg_ms")):
+                            n_seq.append(float(case["seq_burst_reuse_avg_ms"]))
+
+                for rep_key, vals, metric_name in (
+                    ("base_encode_cold_ms", b_cold, "abba_base_encode_cold_ms"),
+                    ("new_encode_cold_ms", n_cold, "abba_new_encode_cold_ms"),
+                    ("base_seq_avg_ms", b_seq, "abba_base_seq_avg_ms"),
+                    ("new_seq_avg_ms", n_seq, "abba_new_seq_avg_ms"),
+                ):
+                    if rep_key in row and _is_num(row[rep_key]):
+                        if not vals:
+                            stats["checks"] += 1
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=f"{rloc}.{rep_key}",
+                                    message=f"Asserted {rep_key}={row[rep_key]} has no matching raw ABBA leg values",
+                                )
+                            )
+                        else:
+                            mean_v = sum(vals) / len(vals)
+                            _verify_close(
+                                float(row[rep_key]),
+                                mean_v,
+                                max(0.05, 0.005 * abs(mean_v)),
+                                f"{rloc}.{rep_key}",
+                                metric_name,
+                                f"mean({vals})",
+                                stats,
+                                findings,
+                                verified,
+                            )
+
+                # Verify cold_speedup_x and seq_speedup_x / seq_avg_speedup_x
+                if "cold_speedup_x" in row and _is_num(row["cold_speedup_x"]):
+                    b_v = row.get("base_encode_cold_ms")
+                    n_v = row.get("new_encode_cold_ms")
+                    if not _is_num(b_v) or not _is_num(n_v) or float(n_v) <= 0.0:
+                        stats["checks"] += 1
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{rloc}.cold_speedup_x",
+                                message=f"Asserted cold_speedup_x={row['cold_speedup_x']} has invalid base ({b_v}) or new ({n_v}) encode_cold_ms",
+                            )
+                        )
+                    else:
+                        _verify_close(
+                            float(row["cold_speedup_x"]),
+                            float(b_v) / float(n_v),
+                            max(0.005, 0.003 * abs(float(row["cold_speedup_x"]))),
+                            f"{rloc}.cold_speedup_x",
+                            "abba_cold_speedup_x",
+                            f"{float(b_v):.3f}/{float(n_v):.3f}",
+                            stats,
+                            findings,
+                            verified,
+                        )
+
+                for seq_sp_key in ("seq_speedup_x", "seq_avg_speedup_x"):
+                    if seq_sp_key in row and _is_num(row[seq_sp_key]):
+                        b_v = row.get("base_seq_avg_ms")
+                        n_v = row.get("new_seq_avg_ms")
+                        if not _is_num(b_v) or not _is_num(n_v) or float(n_v) <= 0.0:
+                            stats["checks"] += 1
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=f"{rloc}.{seq_sp_key}",
+                                    message=f"Asserted {seq_sp_key}={row[seq_sp_key]} has invalid base ({b_v}) or new ({n_v}) seq_avg_ms",
+                                )
+                            )
+                        else:
+                            _verify_close(
+                                float(row[seq_sp_key]),
+                                float(b_v) / float(n_v),
+                                max(0.005, 0.003 * abs(float(row[seq_sp_key]))),
+                                f"{rloc}.{seq_sp_key}",
+                                "abba_seq_speedup_x",
+                                f"{float(b_v):.3f}/{float(n_v):.3f}",
+                                stats,
+                                findings,
+                                verified,
+                            )
+
+    # Also verify lossless anchor token count & digest consistency if present
+    if (
+        isinstance(node.get("raw_token_ids"), list)
+        and _is_int(node.get("tokens_checked"))
+    ):
+        stats["checks"] += 1
+        actual_len = len(node["raw_token_ids"])
+        if actual_len == int(node["tokens_checked"]):
+            stats["passed"] += 1
+            verified.append({
+                "location": f"{loc}.tokens_checked",
+                "metric": "anchor_tokens_checked",
+                "reported": int(node["tokens_checked"]),
+                "recomputed": actual_len,
+            })
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.tokens_checked",
+                    message=f"Anchor tokens_checked mismatch: reported {node['tokens_checked']} != len(raw_token_ids) {actual_len}",
+                )
+            )
+    if (
+        isinstance(node.get("expected"), str)
+        and isinstance(node.get("actual"), str)
+        and isinstance(node.get("exact_match"), bool)
+    ):
+        stats["checks"] += 1
+        expected_bool = node["expected"] == node["actual"]
+        if expected_bool == node["exact_match"]:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.exact_match",
+                    message=f"Anchor exact_match={node['exact_match']} contradicts expected==actual ({expected_bool})",
+                )
+            )
+
+
+def _check_dspark_spec_pair_row(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify paired s0 vs s5 DSpark rows and single-arm run rows (504K / 1M 50.66 tok/s / EP4)."""
+    # Single-arm raw run check (prefill_ms -> prefill_tok_s, decode_ms -> decode_tok_s)
+    pt = node.get("prompt_tokens")
+    gc = node.get("generated_count")
+    if "prefill_tok_s" in node and _is_num(node["prefill_tok_s"]) and "prefill_ms" in node and "prompt_tokens" in node:
+        ms_v = node.get("prefill_ms")
+        if not _is_int(pt) or int(pt) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.prefill_tok_s",
+                    message=f"Asserted prefill_tok_s={node['prefill_tok_s']} has invalid prompt_tokens ({pt}) or prefill_ms ({ms_v})",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["prefill_tok_s"]),
+                int(pt) / (float(ms_v) / 1000.0),
+                max(0.5, 0.005 * abs(float(node["prefill_tok_s"]))),
+                f"{loc}.prefill_tok_s",
+                "arm_prefill_tok_s",
+                f"{pt}/({float(ms_v):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+    if "decode_tok_s" in node and _is_num(node["decode_tok_s"]) and "decode_ms" in node and "generated_count" in node:
+        ms_v = node.get("decode_ms")
+        if not _is_int(gc) or int(gc) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.decode_tok_s",
+                    message=f"Asserted decode_tok_s={node['decode_tok_s']} has invalid generated_count ({gc}) or decode_ms ({ms_v})",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["decode_tok_s"]),
+                int(gc) / (float(ms_v) / 1000.0),
+                max(0.05, 0.005 * abs(float(node["decode_tok_s"]))),
+                f"{loc}.decode_tok_s",
+                "arm_decode_tok_s",
+                f"{gc}/({float(ms_v):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+
+    has_pair = (
+        "s0_decode_tok_s" in node
+        or "s5_decode_tok_s" in node
+        or "s0_prefill_tok_s" in node
+        or "s5_prefill_tok_s" in node
+    )
+    if not has_pair:
+        return
+
+    for prefix in ("s0", "s5"):
+        pf_rate_k = f"{prefix}_prefill_tok_s"
+        pf_ms_k = f"{prefix}_prefill_ms"
+        if pf_rate_k in node and _is_num(node[pf_rate_k]) and pf_ms_k in node:
+            ms_v = node.get(pf_ms_k)
+            if not _is_int(pt) or int(pt) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{pf_rate_k}",
+                        message=f"Asserted {pf_rate_k}={node[pf_rate_k]} has invalid prompt_tokens ({pt}) or {pf_ms_k} ({ms_v})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[pf_rate_k]),
+                    int(pt) / (float(ms_v) / 1000.0),
+                    max(0.5, 0.005 * abs(float(node[pf_rate_k]))),
+                    f"{loc}.{pf_rate_k}",
+                    f"dspark_{prefix}_prefill_tok_s",
+                    f"{pt}/({float(ms_v):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        dec_rate_k = f"{prefix}_decode_tok_s"
+        dec_ms_k = f"{prefix}_decode_ms"
+        if dec_rate_k in node and _is_num(node[dec_rate_k]) and dec_ms_k in node:
+            ms_v = node.get(dec_ms_k)
+            if not _is_int(gc) or int(gc) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{dec_rate_k}",
+                        message=f"Asserted {dec_rate_k}={node[dec_rate_k]} has invalid generated_count ({gc}) or {dec_ms_k} ({ms_v})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[dec_rate_k]),
+                    int(gc) / (float(ms_v) / 1000.0),
+                    max(0.05, 0.005 * abs(float(node[dec_rate_k]))),
+                    f"{loc}.{dec_rate_k}",
+                    f"dspark_{prefix}_decode_tok_s",
+                    f"{gc}/({float(ms_v):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    if "decode_speedup" in node and _is_num(node["decode_speedup"]):
+        d0 = node.get("s0_decode_tok_s")
+        d5 = node.get("s5_decode_tok_s")
+        if not _is_num(d0) or float(d0) <= 0.0 or not _is_num(d5) or float(d5) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.decode_speedup",
+                    message=f"Asserted decode_speedup={node['decode_speedup']} has invalid s0 ({d0}) or s5 ({d5}) decode_tok_s",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["decode_speedup"]),
+                float(d5) / float(d0),
+                max(0.02, 0.008 * abs(float(node["decode_speedup"]))),
+                f"{loc}.decode_speedup",
+                "dspark_decode_speedup",
+                f"{float(d5):.2f}/{float(d0):.2f}",
+                stats,
+                findings,
+                verified,
+            )
+
+    if (
+        isinstance(node.get("sha256_s0"), str)
+        and isinstance(node.get("sha256_s5"), str)
+        and isinstance(node.get("bit_exact_s5_eq_s0"), bool)
+    ):
+        stats["checks"] += 1
+        eq = node["sha256_s0"] == node["sha256_s5"]
+        if eq == node["bit_exact_s5_eq_s0"]:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.bit_exact_s5_eq_s0",
+                    message=f"bit_exact_s5_eq_s0={node['bit_exact_s5_eq_s0']} contradicts sha256_s0==sha256_s5 ({eq})",
+                )
+            )
+
+    ds = node.get("dspark_stats")
+    if isinstance(ds, dict):
+        drafted = ds.get("drafted")
+        accepted = ds.get("accepted")
+        steps = ds.get("verify_steps")
+        if "accept_pct" in ds and _is_num(ds["accept_pct"]):
+            if not _is_int(drafted) or int(drafted) <= 0 or not _is_int(accepted) or int(accepted) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.dspark_stats.accept_pct",
+                        message=f"Asserted accept_pct={ds['accept_pct']} has invalid accepted ({accepted}) or drafted ({drafted})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(ds["accept_pct"]),
+                    100.0 * int(accepted) / int(drafted),
+                    0.15,
+                    f"{loc}.dspark_stats.accept_pct",
+                    "dspark_accept_pct",
+                    f"100*{accepted}/{drafted}",
+                    stats,
+                    findings,
+                    verified,
+                )
+        if "tok_per_step" in ds and _is_num(ds["tok_per_step"]):
+            if not _is_int(steps) or int(steps) <= 0 or not _is_int(accepted) or int(accepted) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.dspark_stats.tok_per_step",
+                        message=f"Asserted tok_per_step={ds['tok_per_step']} has invalid accepted ({accepted}) or verify_steps ({steps})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(ds["tok_per_step"]),
+                    (int(accepted) + int(steps)) / int(steps),
+                    0.05,
+                    f"{loc}.dspark_stats.tok_per_step",
+                    "dspark_tok_per_step",
+                    f"({accepted}+{steps})/{steps}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def _check_tp2_parity_row(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify TP2-vs-TP1 prefill & decode speedup rows (e.g., Muse TP2 128K anchor)."""
+    for kind, k1, k2, ksp in (
+        ("tp2_vs_tp1_pf_speedup", "tp1_pf_tok_s", "tp2_pf_tok_s", "tp2_vs_tp1_pf_speedup"),
+        ("tp2_vs_tp1_dec_speedup", "tp1_dec_tok_s", "tp2_dec_tok_s", "tp2_vs_tp1_dec_speedup"),
+    ):
+        if ksp in node and _is_num(node[ksp]):
+            v1 = node.get(k1)
+            v2 = node.get(k2)
+            if not _is_num(v1) or float(v1) <= 0.0 or not _is_num(v2) or float(v2) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{ksp}",
+                        message=f"Asserted {ksp}={node[ksp]} has invalid {k1} ({v1}) or {k2} ({v2})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[ksp]),
+                    float(v2) / float(v1),
+                    max(0.01, 0.005 * abs(float(node[ksp]))),
+                    f"{loc}.{ksp}",
+                    kind,
+                    f"{float(v2):.2f}/{float(v1):.2f}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
-    """Walk JSON and independently recompute per-request aggregates, counts, and paired headline summaries."""
+    """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
     findings: list[AuditFinding] = []
     verified: list[dict[str, Any]] = []
@@ -928,6 +1692,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
                 "items",
                 "samples",
                 "raw",
+                "turns",
             ):
                 val = node.get(list_key)
                 if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
@@ -958,6 +1723,11 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
                         summary_key_map=s_map,
                         summary_loc=s_loc,
                     )
+            _check_multiturn_agent_block(node, loc, stats, findings, verified)
+            _check_baseline_speedups_block(node, loc, stats, findings, verified)
+            _check_vision_abba_block(node, loc, stats, findings, verified)
+            _check_dspark_spec_pair_row(node, loc, stats, findings, verified)
+            _check_tp2_parity_row(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -1459,18 +2229,38 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
             f"{c['arith_checks']} | {c['arith_discrepancies']} | {c['vision_files']} | {c['vision_violations']} |"
         )
 
-    # Verified release-facing headline rates & pass counts (from $.summary)
+    # Verified release-facing headline rates, pass counts, ABBA speedups, DSpark decode, & multi-turn TTFT speedups
+    _HEADLINE_METRICS = frozenset({
+        "aggregate_completion_tok_s",
+        "ttft_speedup_vs_t1_cold",
+        "ttft_speedup_vs_projected_cold",
+        "ttft_speedup_vs_baseline",
+        "wall_reduction_pct_vs_baseline",
+        "agg_tok_s_delta_pct_vs_baseline",
+        "abba_new_seq_avg_ms",
+        "abba_cold_speedup_x",
+        "abba_seq_speedup_x",
+        "dspark_s5_decode_tok_s",
+        "dspark_decode_speedup",
+        "tp2_vs_tp1_pf_speedup",
+        "tp2_vs_tp1_dec_speedup",
+    })
     headline_rows: list[tuple[str, str, str, Any, Any]] = []
     for f in report["files"]:
         for vm in f.get("verified_metrics") or []:
-            if str(vm.get("location", "")).startswith("$.summary."):
-                headline_rows.append((f["rel_path"], vm["location"], vm["metric"], vm["reported"], vm["recomputed"]))
+            loc_s = str(vm.get("location", ""))
+            met_s = str(vm.get("metric", ""))
+            if loc_s.startswith("$.summary.") or met_s in _HEADLINE_METRICS:
+                # Keep aggregate_completion_tok_s scoped to non-summary containers that lack a $.summary copy
+                if met_s == "aggregate_completion_tok_s" and not loc_s.endswith(".agg_decode_goodput_tok_s"):
+                    continue
+                headline_rows.append((f["rel_path"], loc_s, met_s, vm["reported"], vm["recomputed"]))
     if headline_rows:
         lines.extend([
             "",
-            "## Verified Release-Facing Headlines (`$.summary` Cross-Checked Against Raw Requests)",
+            "## Verified Release-Facing Headlines (Cross-Checked Against Raw Requests, Legs, Arms & Turns)",
             "",
-            "| Receipt | Summary Field | Metric | Reported | Recomputed |",
+            "| Receipt | Field | Metric | Reported | Recomputed |",
             "|---|---|---|---:|---:|",
         ])
         for rel_p, loc_s, met_s, rep_v, rec_v in headline_rows:
