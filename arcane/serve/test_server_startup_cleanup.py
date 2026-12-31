@@ -390,12 +390,45 @@ class EngineHandshakeProcessTests(unittest.TestCase):
             """))
             helper.chmod(0o700)
 
-            # Unit check for _prepend_bundled_lib_dir deduplication and missing ../lib no-op.
+            # Unit checks for _prepend_bundled_lib_dir priority, dedup, spaces, missing ../lib, and symlinks (#806).
             env_empty: dict[str, str] = {}
             self.assertTrue(server._prepend_bundled_lib_dir(env_empty, str(helper)))
             self.assertEqual(env_empty["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
             self.assertFalse(server._prepend_bundled_lib_dir(env_empty, str(helper)))
             self.assertEqual(env_empty["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
+
+            # Pre-existing host LD_LIBRARY_PATH with bundled lib trailing MUST move bundled lib to index 0!
+            env_trailing = {"LD_LIBRARY_PATH": f"/opt/host/lib{os.pathsep}{lib_dir.resolve()}{os.pathsep}/usr/local/lib"}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_trailing, str(helper)))
+            self.assertEqual(
+                env_trailing["LD_LIBRARY_PATH"],
+                os.pathsep.join([str(lib_dir.resolve()), "/opt/host/lib", "/usr/local/lib"]),
+            )
+            self.assertFalse(server._prepend_bundled_lib_dir(env_trailing, str(helper)))
+
+            # Symlinked compat binary (bin/b70_engine -> arcane) resolves to the same <pkg>/lib.
+            sym_bin = bin_dir / "b70_engine"
+            sym_bin.symlink_to(helper.name)
+            env_sym: dict[str, str] = {}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_sym, str(sym_bin)))
+            self.assertEqual(env_sym["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
+
+            # Path with spaces works cleanly; missing ../lib is a clean no-op.
+            spaced_bin = Path(tmp) / "pkg with spaces" / "bin" / "arcane"
+            spaced_lib = Path(tmp) / "pkg with spaces" / "lib"
+            spaced_bin.parent.mkdir(parents=True)
+            spaced_lib.mkdir(parents=True)
+            spaced_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            env_spaced: dict[str, str] = {}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_spaced, str(spaced_bin)))
+            self.assertEqual(env_spaced["LD_LIBRARY_PATH"], str(spaced_lib.resolve()))
+
+            no_lib_bin = Path(tmp) / "bare" / "bin" / "arcane"
+            no_lib_bin.parent.mkdir(parents=True)
+            no_lib_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            env_nolib = {"LD_LIBRARY_PATH": "/keep/existing"}
+            self.assertFalse(server._prepend_bundled_lib_dir(env_nolib, str(no_lib_bin)))
+            self.assertEqual(env_nolib["LD_LIBRARY_PATH"], "/keep/existing")
 
             # Full universal_server.py --on-card "" launch with LD_LIBRARY_PATH stripped (env -i simulation)
             # followed by process-group SIGTERM: worker must see bundled ../lib, isolate in its own session,
@@ -416,14 +449,30 @@ class EngineHandshakeProcessTests(unittest.TestCase):
                 text=True,
             )
             try:
+                import selectors as _sel
+                assert srv_proc.stderr is not None
+                fd = srv_proc.stderr.fileno()
+                os.set_blocking(fd, False)
+                buf = ""
                 deadline = time.monotonic() + 10.0
                 ready = False
-                while time.monotonic() < deadline and srv_proc.poll() is None:
-                    line = srv_proc.stderr.readline()
-                    if "Ready:" in line:
-                        ready = True
-                        break
-                self.assertTrue(ready, f"server failed to become ready (rc={srv_proc.poll()})")
+                with _sel.DefaultSelector() as sel:
+                    sel.register(fd, _sel.EVENT_READ)
+                    while time.monotonic() < deadline and srv_proc.poll() is None:
+                        remaining = max(0.01, deadline - time.monotonic())
+                        if not sel.select(timeout=min(0.25, remaining)):
+                            continue
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        if "Ready:" in buf:
+                            ready = True
+                            break
+                self.assertTrue(ready, f"server failed to become ready (rc={srv_proc.poll()}): {buf[-300:]}")
                 # Send SIGTERM to the entire server process group; EngineWorker's own session shields it
                 # so universal_server delivers graceful Q\\n + stdin close + wait instead of abrupt SIGTERM!
                 os.killpg(srv_proc.pid, signal.SIGTERM)

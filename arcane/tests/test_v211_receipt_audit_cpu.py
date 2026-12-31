@@ -653,6 +653,57 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Combined mutation {label} must fail closed")
 
+    def test_wave_ex_projected_cold_ttft_direct_reconstruction_and_cached_pct_bounds(self) -> None:
+        # #799 comment #3: reconstruct projected_cold_ttft_ms = (T1.ttft_ms / T1.prompt_tokens) * T<k>.prompt_tokens
+        # directly so jointly scaling projected TTFT and speedup by 10x fails closed, and reject cached_tokens > prompt_tokens.
+        good = {
+            "turns": [
+                {"turn": 1, "prompt_tokens": 1000, "cached_tokens": 0, "cached_pct": 0.0, "ttft_ms": 500.0},
+                {"turn": 2, "prompt_tokens": 2000, "cached_tokens": 2000, "cached_pct": 100.0, "ttft_ms": 50.0},
+                {"turn": 3, "prompt_tokens": 2500, "cached_tokens": 2000, "cached_pct": None, "ttft_ms": 100.0},
+            ],
+            "ttft_speedups_vs_projected_cold": {
+                "t1_ms_per_prompt_tok": 0.5,
+                "t2_projected_cold_ttft_ms": 1000.0,
+                "t2_speedup_vs_projected_cold": 20.0,
+            },
+        }
+        c, p, f, ver = audit.check_arithmetic(good)
+        self.assertEqual(f, [])
+        self.assertEqual(c, p)
+        metrics = {v["metric"] for v in ver}
+        self.assertIn("projected_cold_ttft_ms_from_t1", metrics)
+        self.assertIn("ttft_speedup_vs_projected_cold_from_t1", metrics)
+        self.assertIn("t1_ms_per_prompt_tok_measured", metrics)
+
+        # Joint 10x tamper on BOTH projected TTFT and speedup MUST fail on both fields!
+        tampered = json.loads(json.dumps(good))
+        tampered["ttft_speedups_vs_projected_cold"]["t2_projected_cold_ttft_ms"] = 10000.0
+        tampered["ttft_speedups_vs_projected_cold"]["t2_speedup_vs_projected_cold"] = 200.0
+        _, _, f_tamp, _ = audit.check_arithmetic(tampered)
+        tamp_locs = {x.location for x in f_tamp}
+        self.assertIn("$.ttft_speedups_vs_projected_cold.t2_projected_cold_ttft_ms", tamp_locs)
+        self.assertIn("$.ttft_speedups_vs_projected_cold.t2_speedup_vs_projected_cold", tamp_locs)
+
+        # Missing/invalid T1 or T2 prompt_tokens must fail closed!
+        for bad_case, mutate in (
+            ("t1_zero_pt", lambda d: d["turns"][0].__setitem__("prompt_tokens", 0)),
+            ("t1_missing_ttft", lambda d: d["turns"][0].__setitem__("ttft_ms", None)),
+            ("t2_missing_pt", lambda d: d["turns"][1].__setitem__("prompt_tokens", None)),
+        ):
+            with self.subTest(bad_case=bad_case):
+                mut = json.loads(json.dumps(good))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0)
+
+        # cached_tokens > prompt_tokens (with matching >100% cached_pct) MUST fail closed!
+        over_100 = json.loads(json.dumps(good))
+        over_100["turns"][1]["cached_tokens"] = 2400
+        over_100["turns"][1]["cached_pct"] = 120.0
+        _, _, f_over, _ = audit.check_arithmetic(over_100)
+        self.assertTrue(any(x.location.endswith(".cached_pct") for x in f_over))
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

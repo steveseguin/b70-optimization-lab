@@ -14610,7 +14610,11 @@ def _kill_video_process_group(proc: subprocess.Popen) -> None:
 
 
 def _prepend_bundled_lib_dir(env: dict[str, str], binary: str) -> bool:
-    """Prepend sibling <bin>/../lib to LD_LIBRARY_PATH when present (deduplicated, POSIX only)."""
+    """Prepend sibling <bin>/../lib to LD_LIBRARY_PATH with highest priority (deduplicated, POSIX only).
+
+    Ensures bundled runtime libraries always take precedence ahead of any pre-existing host entries
+    in LD_LIBRARY_PATH while removing duplicate trailing occurrences.
+    """
     if os.name == "nt" or not binary:
         return False
     lib_dir = Path(binary).expanduser().resolve().parent.parent / "lib"
@@ -14618,9 +14622,11 @@ def _prepend_bundled_lib_dir(env: dict[str, str], binary: str) -> bool:
         return False
     lib_str = str(lib_dir)
     prev_parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-    if lib_str in prev_parts:
+    deduped = [lib_str, *(p for p in prev_parts if p != lib_str)]
+    new_val = os.pathsep.join(deduped)
+    if env.get("LD_LIBRARY_PATH") == new_val:
         return False
-    env["LD_LIBRARY_PATH"] = os.pathsep.join([lib_str, *prev_parts])
+    env["LD_LIBRARY_PATH"] = new_val
     return True
 
 

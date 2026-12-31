@@ -1009,14 +1009,25 @@ def _check_multiturn_agent_block(
             rep_cp = float(t["cached_pct"])
             pt = _extract_req_prompt_tokens(t)
             ctok = t.get("cached_tokens")
-            if pt is None or pt <= 0 or not _is_int(ctok) or int(ctok) < 0:
+            if (
+                pt is None
+                or pt <= 0
+                or not _is_int(ctok)
+                or int(ctok) < 0
+                or int(ctok) > pt
+                or rep_cp < 0.0
+                or rep_cp > 100.0 + 1e-6
+            ):
                 stats["checks"] += 1
                 findings.append(
                     AuditFinding(
                         check="arithmetic",
                         severity="error",
                         location=f"{tloc}.cached_pct",
-                        message=f"Asserted cached_pct={rep_cp} has invalid prompt_tokens ({pt}) or cached_tokens ({ctok})",
+                        message=(
+                            f"Asserted cached_pct={rep_cp} has invalid or out-of-range "
+                            f"prompt_tokens ({pt}) / cached_tokens ({ctok}; must satisfy 0 <= cached_tokens <= prompt_tokens)"
+                        ),
                     )
                 )
             else:
@@ -1070,54 +1081,119 @@ def _check_multiturn_agent_block(
                 )
 
     # ttft_speedups_vs_projected_cold (e.g., Wave EB/EC unified 4-header session cache)
+    # Reconstruct projected_cold_ttft_ms directly from (T1.ttft_ms / T1.prompt_tokens) * T<k>.prompt_tokens
+    # so jointly scaling projected TTFT and speedup fails closed (#799 comment #3).
     sp_proj = node.get("ttft_speedups_vs_projected_cold")
     if isinstance(sp_proj, dict):
         t1 = turn_by_num.get(1)
-        if isinstance(t1, dict) and _is_num(sp_proj.get("t1_ms_per_prompt_tok")):
-            t1_ttft = t1.get("ttft_ms")
-            t1_pt = _extract_req_prompt_tokens(t1)
-            if _is_num(t1_ttft) and t1_pt and t1_pt > 0:
-                _verify_close(
-                    float(sp_proj["t1_ms_per_prompt_tok"]),
-                    float(t1_ttft) / t1_pt,
-                    0.005,
-                    f"{loc}.ttft_speedups_vs_projected_cold.t1_ms_per_prompt_tok",
-                    "t1_ms_per_prompt_tok",
-                    f"{float(t1_ttft):.2f}/{t1_pt}",
-                    stats,
-                    findings,
-                    verified,
-                )
-        for sk, sval in sp_proj.items():
-            m = re.fullmatch(r"t(\d+)_speedup_vs_projected_cold", str(sk))
-            if not m or not _is_num(sval):
-                continue
-            tk_num = int(m.group(1))
-            proj_ms = sp_proj.get(f"t{tk_num}_projected_cold_ttft_ms")
-            tk = turn_by_num.get(tk_num)
-            tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
-            if not _is_num(proj_ms) or float(proj_ms) <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+        t1_ttft_raw = t1.get("ttft_ms") if isinstance(t1, dict) else None
+        t1_ttft = float(t1_ttft_raw) if _is_num(t1_ttft_raw) and float(t1_ttft_raw) > 0.0 else None
+        t1_pt = _extract_req_prompt_tokens(t1) if isinstance(t1, dict) else None
+        t1_ms_per_tok = (t1_ttft / t1_pt) if (t1_ttft is not None and t1_pt is not None and t1_pt > 0) else None
+
+        if "t1_ms_per_prompt_tok" in sp_proj and sp_proj.get("t1_ms_per_prompt_tok") is not None:
+            rep_t1_rate = sp_proj.get("t1_ms_per_prompt_tok")
+            if not _is_num(rep_t1_rate) or t1_ms_per_tok is None:
                 stats["checks"] += 1
                 findings.append(
                     AuditFinding(
                         check="arithmetic",
                         severity="error",
-                        location=f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
-                        message=f"Asserted {sk}={sval} has invalid projected ({proj_ms}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                        location=f"{loc}.ttft_speedups_vs_projected_cold.t1_ms_per_prompt_tok",
+                        message=(
+                            f"Asserted t1_ms_per_prompt_tok={rep_t1_rate!r} has invalid T1 "
+                            f"ttft_ms ({t1_ttft}) or prompt_tokens ({t1_pt})"
+                        ),
                     )
                 )
             else:
                 _verify_close(
-                    float(sval),
-                    float(proj_ms) / tk_ttft,
-                    max(0.05, 0.005 * abs(float(sval))),
-                    f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
-                    "ttft_speedup_vs_projected_cold",
-                    f"proj({float(proj_ms):.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                    float(rep_t1_rate),
+                    t1_ms_per_tok,
+                    0.005,
+                    f"{loc}.ttft_speedups_vs_projected_cold.t1_ms_per_prompt_tok",
+                    "t1_ms_per_prompt_tok_measured",
+                    f"{t1_ttft:.2f}/{t1_pt}",
                     stats,
                     findings,
                     verified,
                 )
+
+        # Collect all turn indices referenced by either projected_cold_ttft_ms or speedup_vs_projected_cold.
+        proj_turns: set[int] = set()
+        for sk in sp_proj:
+            m_p = re.fullmatch(r"t(\d+)_(?:projected_cold_ttft_ms|speedup_vs_projected_cold)", str(sk))
+            if m_p:
+                proj_turns.add(int(m_p.group(1)))
+
+        for tk_num in sorted(proj_turns):
+            proj_key = f"t{tk_num}_projected_cold_ttft_ms"
+            sp_key = f"t{tk_num}_speedup_vs_projected_cold"
+            tk = turn_by_num.get(tk_num)
+            tk_pt = _extract_req_prompt_tokens(tk) if isinstance(tk, dict) else None
+            tk_ttft_raw = tk.get("ttft_ms") if isinstance(tk, dict) else None
+            tk_ttft = float(tk_ttft_raw) if _is_num(tk_ttft_raw) and float(tk_ttft_raw) > 0.0 else None
+            recomp_proj_ms = (
+                t1_ms_per_tok * tk_pt
+                if (t1_ms_per_tok is not None and tk_pt is not None and tk_pt > 0)
+                else None
+            )
+
+            if proj_key in sp_proj and sp_proj.get(proj_key) is not None:
+                rep_proj = sp_proj.get(proj_key)
+                if not _is_num(rep_proj) or float(rep_proj) <= 0.0 or recomp_proj_ms is None:
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.ttft_speedups_vs_projected_cold.{proj_key}",
+                            message=(
+                                f"Asserted {proj_key}={rep_proj!r} cannot be reconstructed from "
+                                f"T1(ttft={t1_ttft}, pt={t1_pt}) and T{tk_num}(pt={tk_pt})"
+                            ),
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(rep_proj),
+                        recomp_proj_ms,
+                        max(1.0, 0.005 * abs(recomp_proj_ms)),
+                        f"{loc}.ttft_speedups_vs_projected_cold.{proj_key}",
+                        "projected_cold_ttft_ms_from_t1",
+                        f"projected (T1 {t1_ttft:.2f}ms/{t1_pt})*T{tk_num}({tk_pt} tok)",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+            if sp_key in sp_proj and sp_proj.get(sp_key) is not None:
+                rep_sp = sp_proj.get(sp_key)
+                if not _is_num(rep_sp) or float(rep_sp) <= 0.0 or recomp_proj_ms is None or tk_ttft is None:
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.ttft_speedups_vs_projected_cold.{sp_key}",
+                            message=(
+                                f"Asserted {sp_key}={rep_sp!r} has invalid reconstructed projected TTFT "
+                                f"({recomp_proj_ms}) or measured T{tk_num} ttft_ms ({tk_ttft})"
+                            ),
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(rep_sp),
+                        recomp_proj_ms / tk_ttft,
+                        max(0.05, 0.005 * abs(recomp_proj_ms / tk_ttft)),
+                        f"{loc}.ttft_speedups_vs_projected_cold.{sp_key}",
+                        "ttft_speedup_vs_projected_cold_from_t1",
+                        f"projected({recomp_proj_ms:.2f}ms)/measured_T{tk_num}({tk_ttft:.2f}ms)",
+                        stats,
+                        findings,
+                        verified,
+                    )
 
 
 def _check_baseline_speedups_block(
