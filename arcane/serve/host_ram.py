@@ -310,7 +310,10 @@ DEFAULT_MULTI_REPLICA_FLOOR_MIB = 1024
 DEEPSEEK41_1M_FP4_HOST_CACHE_MIB = 2048
 _DSV41_FP4_ROW_BYTES = 356
 _DSV41_F16_ROW_BYTES = 1280  # 640 halfs per compressed MLA row
-_DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off", "no"})
+# Match native arcane/include/runtime/xe2_host_cache.hpp:parse_host_cache_env() verbatim:
+# exact lowercased "0" | "false" | "off" (no whitespace stripping and no "no" alias).
+_DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off"})
+HOST_CACHE_ENV_KEYS = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
 
 
 @dataclass(frozen=True)
@@ -533,6 +536,18 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_host_cache_disabled(environ: Mapping[str, str]) -> bool:
+    """Return True iff B70_HOST_CACHE disables caching under native xe2_host_cache.hpp rules.
+
+    Matches `xe2_host_cache.hpp:parse_host_cache_env()` verbatim: only exact lowercased
+    `"0"`, `"false"`, or `"off"` (no whitespace stripping, no `"no"` alias) disable caching.
+    """
+    raw_flag = environ.get("B70_HOST_CACHE")
+    if raw_flag is None:
+        return False
+    return str(raw_flag).lower() in _DISABLE_HOST_CACHE_VALUES
+
+
 def _is_planner_auto_env(
     environ: Mapping[str, str],
     raw_mb: str,
@@ -569,17 +584,20 @@ def detect_host_cache_cap_source(
 ) -> str:
     """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'.
 
-    Setting `B70_HOST_CACHE_SOURCE="user_explicit"` explicitly marks an override even when an
-    outer environment previously carried an automatic source marker. When `B70_HOST_CACHE_PLANNER_MB`
-    is present alongside `B70_HOST_CACHE_SOURCE=planner_auto`, overriding `B70_HOST_CACHE_MB` to a
-    different value also resolves immediately to `'user_explicit'`.
+    Matches native `xe2_host_cache.hpp:parse_host_cache_env()` parsing strictly:
+      - `B70_HOST_CACHE` disables only on exact lowercased `"0"`, `"false"`, `"off"` (no strip).
+      - `B70_HOST_CACHE_MB` unset or exact `""` is `'default'`.
+      - Non-empty `B70_HOST_CACHE_MB` with trailing/embedded/only spaces or non-digits is
+        `'user_explicit'` (invalid_config; native falls back to 1024 MiB).
+      - Setting `B70_HOST_CACHE_SOURCE="user_explicit"` or changing `B70_HOST_CACHE_MB` away from
+        `B70_HOST_CACHE_PLANNER_MB` resolves immediately to `'user_explicit'`.
     """
-    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
-    if raw_flag in _DISABLE_HOST_CACHE_VALUES:
+    if is_host_cache_disabled(environ):
         return EXPLICIT_HOST_CACHE_SOURCE
-    raw_mb = str(environ.get("B70_HOST_CACHE_MB", "")).strip()
-    if raw_mb == "":
+    raw_mb_val = environ.get("B70_HOST_CACHE_MB")
+    if raw_mb_val is None or str(raw_mb_val) == "":
         return "default"
+    raw_mb = str(raw_mb_val)
     if _UINT_RE.fullmatch(raw_mb) is None:
         return EXPLICIT_HOST_CACHE_SOURCE
     return (
@@ -594,28 +612,80 @@ def parse_host_cache_env_mib(
     *,
     expected_auto_caps: tuple[int, ...] | None = None,
 ) -> tuple[int | None, bool, str | None]:
-    """Parse B70_HOST_CACHE and B70_HOST_CACHE_MB strictly.
+    """Parse B70_HOST_CACHE and B70_HOST_CACHE_MB strictly in lockstep with xe2_host_cache.hpp (#804).
 
     Returns `(per_replica_mib_or_none, explicit_override, invalid_error)`.
-    Unset returns `(None, False, None)`. Explicit disable (`B70_HOST_CACHE=0` or
-    `B70_HOST_CACHE_MB=0`) returns `(0, True, None)`. Malformed `B70_HOST_CACHE_MB`
-    returns `(None, True, error_message)` (C++ workers fall back to 1024 MiB on invalid values).
-    When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a valid
-    `B70_HOST_CACHE_MB` reports `explicit_override=False` only while it matches the recorded
-    `B70_HOST_CACHE_PLANNER_MB` (or expected automatic default when untagged).
+    - Exact `B70_HOST_CACHE` in `{"0", "false", "off"}` (case-insensitive, no strip) returns `(0, True, None)`.
+    - Absent or exact empty `B70_HOST_CACHE_MB=""` returns `(None, False, None)` (treated as unset).
+    - Whitespace-only (`"   "`), trailing-space (`"448 "`), leading-space (`" 448"`), negative, or
+      non-digit `B70_HOST_CACHE_MB` returns `(None, True, error_message)` (native falls back to 1024 MiB).
+    - When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a valid
+      `B70_HOST_CACHE_MB` reports `explicit_override=False` only while it matches the recorded
+      `B70_HOST_CACHE_PLANNER_MB` (or expected automatic default when untagged).
     """
-    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
-    if raw_flag in _DISABLE_HOST_CACHE_VALUES:
+    if is_host_cache_disabled(environ):
         return 0, True, None
     if "B70_HOST_CACHE_MB" not in environ:
         return None, False, None
-    raw_mb = str(environ.get("B70_HOST_CACHE_MB", "")).strip()
+    raw_mb = str(environ["B70_HOST_CACHE_MB"])
     if raw_mb == "":
         return None, False, None
     if _UINT_RE.fullmatch(raw_mb) is None:
         return None, True, f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected non-negative integer MiB (native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)"
     is_explicit = not _is_planner_auto_env(environ, raw_mb, expected_auto_caps=expected_auto_caps)
     return int(raw_mb), is_explicit, None
+
+
+def normalize_host_cache_env(
+    environ: Mapping[str, str],
+    *,
+    auto_cap_mib: int | None = None,
+    expected_auto_caps: tuple[int, ...] | None = None,
+) -> dict[str, str]:
+    """Atomically normalize B70_HOST_CACHE_MB, B70_HOST_CACHE_SOURCE, and B70_HOST_CACHE_PLANNER_MB (#804).
+
+    Guarantees planner/health and spawned child worker environments stay 100% in lockstep:
+      - Exact empty `B70_HOST_CACHE_MB=""` is treated identically to unset (never left as `""`
+        when planner auto-clamp applies, and never leaking stale `user_explicit` / planner tags).
+      - Auto caps are injected ONLY when `auto_cap_mib is not None`, cache is not disabled, and
+        `B70_HOST_CACHE_MB` is unset or `""`, overwriting all 3 fields atomically.
+      - When `B70_HOST_CACHE_MB` is unset or `""` and `auto_cap_mib is None`, scrubs stale
+        `B70_HOST_CACHE_MB=""`, `B70_HOST_CACHE_SOURCE`, and `B70_HOST_CACHE_PLANNER_MB`.
+      - When `B70_HOST_CACHE_MB` is explicitly set (valid or invalid), preserves it verbatim
+        and scrubs any stale `B70_HOST_CACHE_PLANNER_MB` / stale auto source tag on user overrides.
+    """
+    out = dict(environ)
+    if is_host_cache_disabled(out):
+        if out.get("B70_HOST_CACHE_MB") == "":
+            out.pop("B70_HOST_CACHE_MB", None)
+        out.pop(HOST_CACHE_PLANNER_MB_ENV, None)
+        if str(out.get("B70_HOST_CACHE_SOURCE", "")).strip().lower() in _AUTO_HOST_CACHE_SOURCES:
+            out.pop("B70_HOST_CACHE_SOURCE", None)
+        return out
+
+    raw_mb_val = out.get("B70_HOST_CACHE_MB")
+    if raw_mb_val is None or str(raw_mb_val) == "":
+        if auto_cap_mib is not None:
+            cap_str = str(int(auto_cap_mib))
+            out["B70_HOST_CACHE_MB"] = cap_str
+            out["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+            out[HOST_CACHE_PLANNER_MB_ENV] = cap_str
+        else:
+            out.pop("B70_HOST_CACHE_MB", None)
+            out.pop("B70_HOST_CACHE_SOURCE", None)
+            out.pop(HOST_CACHE_PLANNER_MB_ENV, None)
+        return out
+
+    raw_mb = str(raw_mb_val)
+    src = detect_host_cache_cap_source(out, expected_auto_caps=expected_auto_caps)
+    if src == "planner_auto":
+        out["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+        # Preserve an existing valid B70_HOST_CACHE_PLANNER_MB, never fabricate one from an untagged env.
+    else:
+        out.pop(HOST_CACHE_PLANNER_MB_ENV, None)
+        if str(out.get("B70_HOST_CACHE_SOURCE", "")).strip().lower() in _AUTO_HOST_CACHE_SOURCES:
+            out.pop("B70_HOST_CACHE_SOURCE", None)
+    return out
 
 
 def default_multi_replica_host_cache_mib(

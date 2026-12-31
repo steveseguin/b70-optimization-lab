@@ -409,6 +409,321 @@ class TestHotSwapLockDecoupling810(unittest.TestCase):
             self.assertEqual(ctrl._reserved_slots, set())
             self.assertEqual(ctrl.slots, {})
 
+    def test_810_comment2_http_and_ws_targeting_swapping_or_unloaded_model_never_fallback_to_omni(self) -> None:
+        """#810 comments #1/#2: explicit HTTP/WS targeting swapping/unloading/unloaded model never routes to sole survivor."""
+        from http.server import BaseHTTPRequestHandler
+
+        omni_http_hits: list[str] = []
+        omni_ws_hits: list[str] = []
+
+        # Minimal combined loopback upstream for `omni` handling BOTH HTTP POST and RFC 6455 WS upgrade!
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(16)
+        srv_sock.settimeout(0.2)
+        omni_port = srv_sock.getsockname()[1]
+        srv_stop = threading.Event()
+
+        def _omni_upstream() -> None:
+            while not srv_stop.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(2.0)
+                    raw = b""
+                    while b"\r\n\r\n" not in raw:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    head, _, rest = raw.partition(b"\r\n\r\n")
+                    head_txt = head.decode("latin-1", errors="replace")
+                    lines = head_txt.split("\r\n")
+                    req_line = lines[0] if lines else ""
+                    hdrs = {}
+                    for ln in lines[1:]:
+                        if ":" in ln:
+                            hk, hv = ln.split(":", 1)
+                            hdrs[hk.strip().lower()] = hv.strip()
+                    if hdrs.get("upgrade", "").lower() == "websocket":
+                        omni_ws_hits.append(req_line)
+                        key = hdrs.get("sec-websocket-key", "")
+                        accept = base64.b64encode(
+                            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                        ).decode("ascii")
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        conn.sendall(b"\x81\x02ok\x88\x00")
+                    else:
+                        cl = int(hdrs.get("content-length", "0") or "0")
+                        while len(rest) < cl:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            rest += chunk
+                        omni_http_hits.append(rest.decode("utf-8", errors="replace"))
+                        body = json.dumps({
+                            "id": "chatcmpl-omni",
+                            "model": "minicpm-o-5.5",
+                            "choices": [{"message": {"role": "assistant", "content": "omni_ok"}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                        }).encode("utf-8")
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Type: application/json\r\n"
+                                f"Content-Length: {len(body)}\r\n"
+                                "Connection: close\r\n\r\n"
+                            ).encode("ascii")
+                            + body
+                        )
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        up_th = threading.Thread(target=_omni_upstream, daemon=True)
+        up_th.start()
+        self.addCleanup(lambda: (srv_stop.set(), srv_sock.close(), up_th.join(timeout=2)))
+
+        ctrl = daemon.DaemonController("127.0.0.1", 8000, auto_switch=False)
+        omni_h = _make_fake_handle("minicpm-o-5.5", omni_port, [4], pid=4001)
+        muse_h = _make_fake_handle("muse-glimmer-1.5-30b", 18500, [5], pid=5001)
+        omni_slot = daemon.ManagedSlot(name="omni", handle=omni_h)
+        muse_slot = daemon.ManagedSlot(name="muse", handle=muse_h)
+        ctrl.slots["omni"] = omni_slot
+        ctrl.slots["muse"] = muse_slot
+        ctrl.primary_slot = "omni"
+
+        http_srv = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl))
+        daemon_port = http_srv.server_address[1]
+        http_th = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        http_th.start()
+        self.addCleanup(lambda: (http_srv.shutdown(), http_srv.server_close(), http_th.join(timeout=2)))
+
+        def _post_chat(model_name: str) -> tuple[int, dict[str, str], dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", daemon_port, timeout=2.0)
+            try:
+                payload = json.dumps({"model": model_name, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                data = json.loads(resp.read().decode("utf-8"))
+                return resp.status, hdrs, data
+            finally:
+                conn.close()
+
+        def _ws_probe(query_model: str) -> tuple[str, bytes]:
+            with socket.create_connection(("127.0.0.1", daemon_port), timeout=2.0) as sock:
+                ws_req = (
+                    f"GET /v1/realtime?model={query_model} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{daemon_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(ws_req)
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                head_txt = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+                status_line = head_txt.split("\r\n", 1)[0]
+                body_bytes = raw.split(b"\r\n\r\n", 1)[1]
+                if "101" in status_line:
+                    if b"ok" not in body_bytes:
+                        body_bytes += sock.recv(64)
+                else:
+                    sock.settimeout(0.2)
+                    try:
+                        while True:
+                            more = sock.recv(4096)
+                            if not more:
+                                break
+                            body_bytes += more
+                    except OSError:
+                        pass
+                return status_line, body_bytes
+
+        # --- Part 1: Hot-swap of `muse` (stop + slow start) ---
+        stop_entered = threading.Event()
+        allow_stop = threading.Event()
+        start_entered = threading.Event()
+        allow_start = threading.Event()
+        load_err: list[BaseException] = []
+
+        def fake_stop(handle):
+            stop_entered.set()
+            allow_stop.wait(timeout=5.0)
+
+        def fake_start(plan, wait_ready_s=300.0, check_cancelled=None):
+            start_entered.set()
+            allow_start.wait(timeout=5.0)
+            if check_cancelled:
+                check_cancelled()
+            return _make_fake_handle("muse-glimmer-1.5-30b", plan.port, plan.cards, pid=5002)
+
+        fake_doc = SimpleNamespace(
+            b70_count=6, free_b70_cards=[0, 1, 2, 3], free_supported_arc_cards=[0, 1, 2, 3],
+            gpus=[{"index": i, "busy": i in (4, 5)} for i in range(6)], sycl_runtime={"ok": True},
+        )
+        fake_plan = _make_fake_handle("muse-glimmer-1.5-30b", 18501, [5], pid=5002).plan
+
+        with (
+            mock.patch.object(daemon, "resolve_model", return_value=self._mock_entry("muse-glimmer-1.5-30b")),
+            mock.patch.object(daemon, "serving_flags", return_value=[]),
+            mock.patch.object(daemon, "run_doctor", return_value=fake_doc),
+            mock.patch.object(daemon, "report_to_dict", return_value={
+                "b70_count": 6, "free_b70_cards": [0, 1, 2, 3],
+                "gpus": [{"index": i, "busy": False} for i in range(6)], "sycl_runtime": {"ok": True},
+            }),
+            mock.patch.object(daemon, "build_launch_plan", return_value=fake_plan),
+            mock.patch.object(daemon, "stop_worker", side_effect=fake_stop),
+            mock.patch.object(daemon, "start_worker", side_effect=fake_start),
+        ):
+            swap_th = threading.Thread(
+                target=lambda: self._capture_exc(
+                    load_err,
+                    lambda: ctrl.load_model({"model": "muse-glimmer-1.5-30b", "slot": "muse", "keep_existing": True, "cards": [5]}),
+                ),
+                daemon=True,
+            )
+            swap_th.start()
+
+            # Phase A (during stop_worker): HTTP & WS targeting `muse` / `muse-glimmer-1.5-30b` MUST return 503, NEVER hit omni!
+            self.assertTrue(stop_entered.wait(timeout=3.0))
+            for target_name in ("muse", "muse-chat", "muse-glimmer-1.5-30b"):
+                st, hdrs, body = _post_chat(target_name)
+                self.assertEqual(st, 503, f"stop-phase HTTP {target_name} must return 503, got {st} {body}")
+                self.assertEqual(hdrs.get("retry-after"), "2")
+                self.assertEqual(body["error"]["code"], "model_reloading")
+            ws_st, ws_body = _ws_probe("muse")
+            self.assertIn("503", ws_st)
+            self.assertIn(b"model_reloading", ws_body)
+            self.assertEqual(omni_http_hits, [])
+            self.assertEqual(omni_ws_hits, [])
+
+            # Unaffected `omni` HTTP + WS stay fast and succeed!
+            t0 = time.perf_counter()
+            st_omni, hdrs_omni, body_omni = _post_chat("omni")
+            omni_http_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(st_omni, 200)
+            self.assertEqual(hdrs_omni.get("x-b70-slot"), "omni")
+            self.assertEqual(body_omni["choices"][0]["message"]["content"], "omni_ok")
+            self.assertLess(omni_http_ms, 100.0)
+            self.assertEqual(len(omni_http_hits), 1)
+            allow_stop.set()
+
+            # Phase B (during start_worker): HTTP & WS targeting `muse` MUST return 503 even with auto_switch=True!
+            self.assertTrue(start_entered.wait(timeout=3.0))
+            ctrl.auto_switch = True
+            st_as, hdrs_as, body_as = _post_chat("muse")
+            self.assertEqual(st_as, 503)
+            self.assertEqual(body_as["error"]["code"], "model_reloading")
+            self.assertEqual(hdrs_as.get("retry-after"), "2")
+            ctrl.auto_switch = False
+
+            ws_st2, ws_body2 = _ws_probe("muse-glimmer-1.5-30b")
+            self.assertIn("503", ws_st2)
+            self.assertIn(b"model_reloading", ws_body2)
+            self.assertEqual(len(omni_http_hits), 1)
+            self.assertEqual(len(omni_ws_hits), 0)
+
+            t_ws = time.perf_counter()
+            ws_ok, ws_payload = _ws_probe("omni")
+            omni_ws_ms = (time.perf_counter() - t_ws) * 1000.0
+            self.assertIn("101", ws_ok)
+            self.assertIn(b"ok", ws_payload)
+            self.assertLess(omni_ws_ms, 100.0)
+            self.assertEqual(len(omni_ws_hits), 1)
+
+            allow_start.set()
+            swap_th.join(timeout=5.0)
+
+        self.assertEqual(load_err, [])
+        self.assertEqual(ctrl._mutating_models, {})
+
+        # --- Part 2: Explicit unload_model("muse") — 503 during unload, 404 after unload (NEVER fallback to omni!) ---
+        un_entered = threading.Event()
+        un_allow = threading.Event()
+
+        def fake_unload_stop(handle):
+            un_entered.set()
+            un_allow.wait(timeout=5.0)
+
+        with (
+            mock.patch.object(daemon, "stop_worker", side_effect=fake_unload_stop),
+            mock.patch.object(daemon, "run_doctor", return_value=fake_doc),
+            mock.patch.object(daemon, "report_to_dict", return_value={
+                "b70_count": 6, "free_b70_cards": [0, 1, 2, 3, 5],
+                "gpus": [{"index": i, "busy": i == 4} for i in range(6)], "sycl_runtime": {"ok": True},
+            }),
+        ):
+            un_th = threading.Thread(target=lambda: ctrl.unload_model(slot="muse"), daemon=True)
+            un_th.start()
+            self.assertTrue(un_entered.wait(timeout=3.0))
+
+            # During unload: 503 model_unloading on BOTH HTTP and WS!
+            st_u, hdrs_u, body_u = _post_chat("muse")
+            self.assertEqual(st_u, 503)
+            self.assertEqual(body_u["error"]["code"], "model_unloading")
+            self.assertEqual(hdrs_u.get("retry-after"), "2")
+            ws_u, ws_u_body = _ws_probe("muse")
+            self.assertIn("503", ws_u)
+            self.assertIn(b"model_unloading", ws_u_body)
+
+            un_allow.set()
+            un_th.join(timeout=5.0)
+
+        # After unload completes (`omni` is sole remaining slot!): `muse` MUST return 404 (never fall back to omni!),
+        # while a never-unloaded generic name still preserves existing single-slot fallback compatibility!
+        st_post, _, body_post = _post_chat("muse")
+        self.assertEqual(st_post, 404)
+        self.assertEqual(body_post["error"]["code"], "model_not_found")
+        st_post_id, _, _ = _post_chat("muse-glimmer-1.5-30b")
+        self.assertEqual(st_post_id, 404)
+        ws_post, _ = _ws_probe("muse")
+        self.assertIn("404", ws_post)
+        # Zero leaked requests to omni!
+        self.assertEqual(len(omni_http_hits), 1)
+        self.assertEqual(len(omni_ws_hits), 1)
+        # Existing one-loaded compatibility outside mutation/unload remains intact.
+        self.assertIs(ctrl.route_slot("generic-default"), omni_slot)
+
+        # --- Part 3: Dead handle popped before SlotBusyError is STILL stopped via finally cleanup (#810 comment #1)! ---
+        dead_h = _make_fake_handle("dead-model", 18600, [2], pid=6666)
+        dead_h.alive = False
+        ctrl.slots["dead"] = daemon.ManagedSlot(name="dead", handle=dead_h)
+        self.assertTrue(ctrl.begin_request(omni_slot))
+        stopped_on_busy: list[object] = []
+        with (
+            mock.patch.object(daemon, "resolve_model", return_value=self._mock_entry("minicpm-o-5.5")),
+            mock.patch.object(daemon, "serving_flags", return_value=[]),
+            mock.patch.object(daemon, "stop_worker", side_effect=stopped_on_busy.append),
+        ):
+            with self.assertRaises(daemon.SlotBusyError):
+                ctrl.load_model({"model": "minicpm-o-5.5", "slot": "omni", "keep_existing": True})
+        ctrl.finish_request("omni", 1, 1, 1.0, 10.0, 0.01, False, 200, slot=omni_slot)
+        self.assertEqual(stopped_on_busy, [dead_h])
+        self.assertNotIn("dead", ctrl.slots)
+
     @staticmethod
     def _capture_exc(out: list[BaseException], fn) -> None:
         try:

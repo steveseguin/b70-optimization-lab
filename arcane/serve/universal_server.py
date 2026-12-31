@@ -7832,22 +7832,16 @@ class EngineWorker:
             else:
                 cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
 
-        proc_env = dict(os.environ)
-        if extra_env:
-            for k, v in extra_env.items():
-                proc_env.setdefault(k, v)
-        if env_override:
-            proc_env.update(env_override)
-        # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
-        if mtp_adaptive:
-            proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
-        if mtp_tau is not None:
-            proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
-        if mtp_tau_cum is not None:
-            proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
-        if p2p is not None:
-            proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
-        _prepend_bundled_lib_dir(proc_env, engine_bin)
+        proc_env = _build_worker_proc_env(
+            os.environ,
+            extra_env=extra_env,
+            env_override=env_override,
+            mtp_adaptive=mtp_adaptive,
+            mtp_tau=mtp_tau,
+            mtp_tau_cum=mtp_tau_cum,
+            p2p=p2p,
+            engine_bin=engine_bin,
+        )
 
         self.cmd = cmd
         self.model_path = gguf
@@ -11695,6 +11689,78 @@ def _wide_slot_ctx_default_env(
     return {"B70_WIDE_SLOT_CTX": str(ctx)}
 
 
+def _import_host_ram_module() -> Any:
+    try:
+        if __package__:
+            from . import host_ram as _hr
+        else:
+            import host_ram as _hr  # type: ignore
+        return _hr
+    except ImportError:
+        return None
+
+
+def _build_worker_proc_env(
+    base_env: Mapping[str, str],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    env_override: Mapping[str, str] | None = None,
+    mtp_adaptive: bool = False,
+    mtp_tau: float | None = None,
+    mtp_tau_cum: float | None = None,
+    p2p: str | None = None,
+    engine_bin: str = "",
+) -> dict[str, str]:
+    """Build a child engine process environment with atomic host-cache env normalization (#804).
+
+    Applies `env_override` onto `base_env` first to obtain the caller's effective environment,
+    fills non-host-cache defaults from `extra_env`, and atomically normalizes the three host-cache
+    keys (`B70_HOST_CACHE_MB`, `B70_HOST_CACHE_SOURCE`, `B70_HOST_CACHE_PLANNER_MB`) so stale
+    inherited markers or empty `B70_HOST_CACHE_MB=""` never leak into spawned children.
+    """
+    proc_env = dict(base_env)
+    if env_override:
+        proc_env.update(env_override)
+
+    hc_keys = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
+    auto_cap_mib: int | None = None
+    if extra_env:
+        for k, v in extra_env.items():
+            if k not in hc_keys:
+                proc_env.setdefault(k, v)
+        extra_mb = extra_env.get("B70_HOST_CACHE_MB")
+        extra_src = str(extra_env.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+        if extra_mb is not None and extra_src in ("auto", "planner_auto", "default_auto"):
+            try:
+                auto_cap_mib = int(str(extra_mb))
+            except ValueError:
+                auto_cap_mib = None
+        elif extra_mb is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+            # Direct non-planner caller supplying an explicit extra_env default when unset/empty.
+            proc_env["B70_HOST_CACHE_MB"] = str(extra_mb)
+
+    _hr = _import_host_ram_module()
+    if _hr is not None:
+        proc_env = _hr.normalize_host_cache_env(proc_env, auto_cap_mib=auto_cap_mib)
+    elif auto_cap_mib is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+        proc_env["B70_HOST_CACHE_MB"] = str(auto_cap_mib)
+        proc_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+        proc_env["B70_HOST_CACHE_PLANNER_MB"] = str(auto_cap_mib)
+
+    # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
+    if mtp_adaptive:
+        proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
+    if mtp_tau is not None:
+        proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
+    if mtp_tau_cum is not None:
+        proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
+    if p2p is not None:
+        proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
+    if engine_bin:
+        _prepend_bundled_lib_dir(proc_env, engine_bin)
+    return proc_env
+
+
 def _multi_replica_default_env(
     num_replicas: int,
     slots: int,
@@ -11706,6 +11772,10 @@ def _multi_replica_default_env(
 ) -> dict[str, str]:
     """Scale unset per-replica host-RAM caches on low-RAM / tight-headroom hosts to avoid earlyoom kills.
 
+    Matches native `xe2_host_cache.hpp:parse_host_cache_env()` verbatim:
+      - `B70_HOST_CACHE` disables only on exact lowercased `"0"`, `"false"`, `"off"` (no strip, no `"no"`).
+      - `B70_HOST_CACHE_MB` absent or exact `""` is treated as unset.
+      - Non-empty `B70_HOST_CACHE_MB` (valid or invalid such as `"448 "` / `"   "`) is never overwritten.
     When `mem_available_mib` is provided, clamps the automatic unset `B70_HOST_CACHE_MB` strictly downward
     to `min(legacy_default, floor(max(0, mem_available_mib - floor_mib) / num_replicas))` (0 allowed),
     without ever altering explicit `B70_HOST_CACHE_MB` or `B70_HOST_CACHE` disable overrides (#804).
@@ -11716,9 +11786,15 @@ def _multi_replica_default_env(
     out: dict[str, str] = {}
     if low_ram_multi and "B70_PLE_CACHE_ROWS" not in environ:
         out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // n_rep))
-    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
-    host_cache_disabled = raw_flag in ("0", "false", "off", "no")
-    if "B70_HOST_CACHE_MB" not in environ and not host_cache_disabled:
+    _hr = _import_host_ram_module()
+    if _hr is not None:
+        host_cache_disabled = _hr.is_host_cache_disabled(environ)
+    else:
+        raw_flag = environ.get("B70_HOST_CACHE")
+        host_cache_disabled = (raw_flag is not None and str(raw_flag).lower() in ("0", "false", "off"))
+    raw_mb_val = environ.get("B70_HOST_CACHE_MB")
+    host_cache_mb_unset = raw_mb_val is None or str(raw_mb_val) == ""
+    if host_cache_mb_unset and not host_cache_disabled:
         legacy = min(448, max(256, (total_mib // 5) // n_rep)) if low_ram_multi else 1024
         if mem_available_mib is not None:
             remaining = max(0, mem_available_mib - max(0, floor_mib))
@@ -11891,12 +11967,23 @@ def _spawn_replicas(
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
-    effective_cache_env = {**default_env, **environ}
-    if "B70_HOST_CACHE_MB" in default_env and "B70_HOST_CACHE_MB" not in environ:
-        effective_cache_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
-        effective_cache_env["B70_HOST_CACHE_PLANNER_MB"] = default_env["B70_HOST_CACHE_MB"]
+    auto_cap_mib: int | None = None
+    if "B70_HOST_CACHE_MB" in default_env and (environ.get("B70_HOST_CACHE_MB") in (None, "")):
+        auto_cap_mib = int(default_env["B70_HOST_CACHE_MB"])
         default_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
         default_env["B70_HOST_CACHE_PLANNER_MB"] = default_env["B70_HOST_CACHE_MB"]
+    _hr = _import_host_ram_module()
+    if _hr is not None:
+        n_rep = max(1, len(card_groups))
+        exp_caps = (
+            _hr.default_multi_replica_host_cache_mib(n_rep, total_mib),
+            _hr.default_multi_replica_host_cache_mib(n_rep, total_mib, mem_available_mib=avail_mib),
+        )
+        effective_cache_env = _hr.normalize_host_cache_env(
+            environ, auto_cap_mib=auto_cap_mib, expected_auto_caps=exp_caps,
+        )
+    else:
+        effective_cache_env = {**environ, **default_env} if auto_cap_mib is not None else dict(environ)
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
     host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),

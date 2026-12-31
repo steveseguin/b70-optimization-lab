@@ -1332,6 +1332,249 @@ class ServerAndCliWiringTests(unittest.TestCase):
             self.assertEqual(hs_4b["cap_source"], "user_explicit")
             self.assertTrue(hs_4b["explicit_override"])
 
+    def test_wave_fd_804_comment10_native_parser_parity_and_atomic_child_proc_env(self) -> None:
+        """#804 comments #9/#10: native C++ parser parity (empty/spaces/no/off/trailing) + atomic child proc_env."""
+        # 1) Native xe2_host_cache.hpp parser parity:
+        #    - B70_HOST_CACHE disables ONLY on exact lowercased 0 / false / off (NOT "no", NOT "off ").
+        for dis_val in ("0", "false", "FALSE", "off", "Off"):
+            with self.subTest(disable_flag=dis_val):
+                self.assertTrue(hr.is_host_cache_disabled({"B70_HOST_CACHE": dis_val}))
+                self.assertEqual(hr.parse_host_cache_env_mib({"B70_HOST_CACHE": dis_val}), (0, True, None))
+                p = hr.plan_multi_replica_host_cache(6, {"B70_HOST_CACHE": dis_val}, mem_available_mib=3543, mem_total_mib=15360)
+                self.assertEqual(p.status, "disabled")
+                self.assertEqual(p.per_replica_cap_mib, 0)
+        for non_dis_val in ("no", "NO", "off ", " 0", "false ", "auto", "1", ""):
+            with self.subTest(non_disable_flag=non_dis_val):
+                self.assertFalse(hr.is_host_cache_disabled({"B70_HOST_CACHE": non_dis_val}))
+                p = hr.plan_multi_replica_host_cache(6, {"B70_HOST_CACHE": non_dis_val}, mem_available_mib=3543, mem_total_mib=15360)
+                self.assertEqual(p.per_replica_cap_mib, 419)
+                self.assertEqual(p.cap_source, "planner_auto")
+
+        #    - B70_HOST_CACHE_MB exact empty "" == unset; whitespace-only "   " & trailing/leading space "448 "/" 448" == invalid (1024 fallback).
+        self.assertEqual(hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": ""}), (None, False, None))
+        self.assertEqual(hr.detect_host_cache_cap_source({"B70_HOST_CACHE_MB": ""}), "default")
+        for bad_ws in ("   ", "448 ", " 448", "\t448"):
+            with self.subTest(bad_ws=bad_ws):
+                val, is_exp, err = hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": bad_ws})
+                self.assertIsNone(val)
+                self.assertTrue(is_exp)
+                self.assertIsNotNone(err)
+                p_bad = hr.plan_multi_replica_host_cache(
+                    6, {"B70_HOST_CACHE_MB": bad_ws}, mem_available_mib=3543, mem_total_mib=15360,
+                )
+                self.assertEqual(p_bad.status, "invalid_config")
+                self.assertEqual(p_bad.per_replica_cap_mib, hr.DEFAULT_HOST_CACHE_MIB)
+                self.assertTrue(p_bad.unsafe)
+
+        # 2) Direct _build_worker_proc_env atomic normalization across stale inherited markers & env_override.
+        #    Case A: MB absent + stale inherited user_explicit/other + auto clamp 419 -> all 3 overwritten atomically!
+        pe_auto = us._build_worker_proc_env(
+            {"B70_HOST_CACHE_SOURCE": "user_explicit", "B70_HOST_CACHE_PLANNER_MB": "other"},
+            extra_env={"B70_HOST_CACHE_MB": "419", "B70_HOST_CACHE_SOURCE": "planner_auto", "B70_HOST_CACHE_PLANNER_MB": "419"},
+        )
+        self.assertEqual(pe_auto["B70_HOST_CACHE_MB"], "419")
+        self.assertEqual(pe_auto["B70_HOST_CACHE_SOURCE"], "planner_auto")
+        self.assertEqual(pe_auto["B70_HOST_CACHE_PLANNER_MB"], "419")
+
+        #    Case B: MB absent + stale inherited user_explicit/other + NO auto clamp -> all 3 scrubbed cleanly!
+        pe_clean = us._build_worker_proc_env(
+            {"B70_HOST_CACHE_SOURCE": "user_explicit", "B70_HOST_CACHE_PLANNER_MB": "other"},
+            extra_env={},
+        )
+        for k in hr.HOST_CACHE_ENV_KEYS:
+            self.assertNotIn(k, pe_clean)
+
+        #    Case C: MB="" + auto clamp 419 -> overwritten atomically (never left as "")!
+        pe_empty = us._build_worker_proc_env(
+            {"B70_HOST_CACHE_MB": "", "B70_HOST_CACHE_SOURCE": "user_explicit", "B70_HOST_CACHE_PLANNER_MB": "999"},
+            extra_env={"B70_HOST_CACHE_MB": "419", "B70_HOST_CACHE_SOURCE": "planner_auto", "B70_HOST_CACHE_PLANNER_MB": "419"},
+        )
+        self.assertEqual(pe_empty["B70_HOST_CACHE_MB"], "419")
+        self.assertEqual(pe_empty["B70_HOST_CACHE_SOURCE"], "planner_auto")
+        self.assertEqual(pe_empty["B70_HOST_CACHE_PLANNER_MB"], "419")
+
+        #    Case D: env_override explicit 512 over inherited planner_auto/419 -> explicit 512 & stale tags scrubbed!
+        pe_ov = us._build_worker_proc_env(
+            {"B70_HOST_CACHE_SOURCE": "planner_auto", "B70_HOST_CACHE_PLANNER_MB": "419"},
+            extra_env={},
+            env_override={"B70_HOST_CACHE_MB": "512"},
+        )
+        self.assertEqual(pe_ov["B70_HOST_CACHE_MB"], "512")
+        self.assertNotIn("B70_HOST_CACHE_SOURCE", pe_ov)
+        self.assertNotIn("B70_HOST_CACHE_PLANNER_MB", pe_ov)
+
+        # 3) Actual 6-worker spawn lockstep test via real EngineWorker.__init__ -> mocked subprocess.Popen!
+        #    Verifies the EXACT env dict handed to every spawned child process matches /health 100%.
+        def _spawn_and_capture_real_child_envs(
+            card_groups: list[str],
+            *,
+            os_env_patch: dict[str, str],
+            env_override: dict[str, str] | None = None,
+            mem_avail: int = 3543,
+            mem_total: int = 15360,
+        ) -> tuple[list[dict[str, str]], dict]:
+            spawned_envs: list[dict[str, str]] = []
+
+            class _FakeStream:
+                def fileno(self) -> int:
+                    return 0
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeProc:
+                def __init__(self, cmd, **kwargs):
+                    spawned_envs.append(dict(kwargs.get("env") or {}))
+                    self.pid = 7000 + len(spawned_envs)
+                    self.stdin = _FakeStream()
+                    self.stdout = _FakeStream()
+                    self.stderr = _FakeStream()
+
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_read_ready(self):
+                self.arch = "muse-glimmer"
+                self.mode = "lossless"
+                self.kv = "f16"
+                self.requested_kv = "f16"
+                self.ctx = 8192
+                self.tp = 1
+                self.p2p = None
+                self.mtp = 0
+                self.mtp_adaptive = False
+                self.mtp_tau = None
+                self.mtp_tau_cum = None
+                self.spec_kind = "none"
+                self.dflash_spec = 0
+                self.draft = ""
+                self.vision = ""
+                self.audio = ""
+                self.tts = ""
+                self.token2wav = ""
+                self.observed_spec_kind = "none"
+                self.observed_spec_depth = 0
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.observed_kv_layout = "f16"
+                self.observed_kv_scale = None
+
+            clean_base = {
+                k: v for k, v in us.os.environ.items()
+                if k not in ("B70_HOST_CACHE", "B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
+            }
+            clean_base.update(os_env_patch)
+            with (
+                mock.patch.dict(us.os.environ, clean_base, clear=True),
+                mock.patch.object(us, "gguf_architecture", return_value="muse-glimmer"),
+                mock.patch.object(us.subprocess, "Popen", side_effect=_FakeProc),
+                mock.patch.object(us.EngineWorker, "_wait_until_ready", _fake_read_ready),
+                mock.patch.object(us.EngineWorker, "_open_abort_pipe", lambda self: None),
+                mock.patch.object(us, "_PipeWriter", lambda fd: mock.Mock()),
+                mock.patch.object(us, "_read_mem_available_mib", return_value=mem_avail),
+                mock.patch.object(us, "_read_mem_total_mib", return_value=mem_total),
+                mock.patch.object(us, "_replica_load_workers", return_value=1),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                pool = us._spawn_replicas(
+                    engine_bin="b70_engine",
+                    on_card=None,
+                    card_groups=card_groups,
+                    gguf="muse.gguf",
+                    ctx=8192,
+                    kv="f16",
+                    mtp=0,
+                    slots=1,
+                    ple="",
+                    mtp_adaptive=False,
+                    mtp_tau=None,
+                    mtp_tau_cum=None,
+                    env_override=env_override,
+                )
+            return spawned_envs, pool.health_summary()["host_cache_budget"]
+
+        # 3a: 6x replicas, B70_HOST_CACHE_MB="" + stale user_explicit/other, MemAvailable=3543 -> ALL 6 children get 419/planner_auto/419!
+        envs_empty, hcb_empty = _spawn_and_capture_real_child_envs(
+            ["0", "1", "2", "3", "4", "5"],
+            os_env_patch={
+                "B70_HOST_CACHE_MB": "",
+                "B70_HOST_CACHE_SOURCE": "user_explicit",
+                "B70_HOST_CACHE_PLANNER_MB": "other",
+            },
+        )
+        self.assertEqual(len(envs_empty), 6)
+        self.assertEqual(hcb_empty["per_replica_cap_mib"], 419)
+        self.assertEqual(hcb_empty["cap_source"], "planner_auto")
+        for ce in envs_empty:
+            self.assertEqual(ce.get("B70_HOST_CACHE_MB"), "419")
+            self.assertEqual(ce.get("B70_HOST_CACHE_SOURCE"), "planner_auto")
+            self.assertEqual(ce.get("B70_HOST_CACHE_PLANNER_MB"), "419")
+
+        # 3b: 1x replica, MB absent + stale user_explicit/other, ample RAM -> child has ALL 3 keys scrubbed!
+        envs_single, hcb_single = _spawn_and_capture_real_child_envs(
+            ["0"],
+            os_env_patch={
+                "B70_HOST_CACHE_SOURCE": "user_explicit",
+                "B70_HOST_CACHE_PLANNER_MB": "other",
+            },
+            mem_avail=8192,
+            mem_total=15360,
+        )
+        self.assertEqual(len(envs_single), 1)
+        self.assertEqual(hcb_single["per_replica_cap_mib"], 1024)
+        self.assertEqual(hcb_single["cap_source"], "default")
+        for k in hr.HOST_CACHE_ENV_KEYS:
+            self.assertNotIn(k, envs_single[0])
+
+        # 3c: 6x replicas, B70_HOST_CACHE="no" (or "off ") + MB unset -> NOT disabled -> ALL 6 children get 419!
+        for flag in ("no", "off "):
+            with self.subTest(spawn_non_disable_flag=flag):
+                envs_nd, hcb_nd = _spawn_and_capture_real_child_envs(
+                    ["0", "1", "2", "3", "4", "5"],
+                    os_env_patch={"B70_HOST_CACHE": flag},
+                )
+                self.assertEqual(hcb_nd["per_replica_cap_mib"], 419)
+                self.assertTrue(all(ce.get("B70_HOST_CACHE_MB") == "419" for ce in envs_nd))
+
+        # 3d: 6x replicas, B70_HOST_CACHE="off" -> disabled -> NO auto-injection on any child!
+        envs_off, hcb_off = _spawn_and_capture_real_child_envs(
+            ["0", "1", "2", "3", "4", "5"],
+            os_env_patch={"B70_HOST_CACHE": "off", "B70_HOST_CACHE_SOURCE": "planner_auto", "B70_HOST_CACHE_PLANNER_MB": "419"},
+        )
+        self.assertEqual(hcb_off["status"], "disabled")
+        self.assertTrue(all("B70_HOST_CACHE_MB" not in ce for ce in envs_off))
+        self.assertTrue(all("B70_HOST_CACHE_PLANNER_MB" not in ce for ce in envs_off))
+
+        # 3e: 6x replicas, trailing space B70_HOST_CACHE_MB="448 " -> invalid_config, NOT auto-overwritten, /health=1024!
+        envs_trail, hcb_trail = _spawn_and_capture_real_child_envs(
+            ["0", "1", "2", "3", "4", "5"],
+            os_env_patch={"B70_HOST_CACHE_MB": "448 "},
+        )
+        self.assertEqual(hcb_trail["status"], "invalid_config")
+        self.assertEqual(hcb_trail["per_replica_cap_mib"], 1024)
+        self.assertTrue(all(ce.get("B70_HOST_CACHE_MB") == "448 " for ce in envs_trail))
+
+        # 3f: 6x replicas, env_override={"B70_HOST_CACHE_MB": ""} overrides os.environ="512" -> auto-clamped to 419!
+        envs_ov_empty, hcb_ov_empty = _spawn_and_capture_real_child_envs(
+            ["0", "1", "2", "3", "4", "5"],
+            os_env_patch={"B70_HOST_CACHE_MB": "512", "B70_HOST_CACHE_SOURCE": "user_explicit"},
+            env_override={"B70_HOST_CACHE_MB": ""},
+        )
+        self.assertEqual(hcb_ov_empty["per_replica_cap_mib"], 419)
+        self.assertEqual(hcb_ov_empty["cap_source"], "planner_auto")
+        self.assertTrue(all(ce.get("B70_HOST_CACHE_MB") == "419" and ce.get("B70_HOST_CACHE_SOURCE") == "planner_auto" for ce in envs_ov_empty))
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",
