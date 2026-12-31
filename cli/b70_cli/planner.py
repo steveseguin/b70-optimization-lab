@@ -2136,7 +2136,7 @@ def evaluate_plan_host_cache_budget(
     ep_ranks: int = 1,
     environ: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, str]]:
-    """Compute aggregate host KV cache budget, optional warning, and safe DSV4.1 1M auto-env (#804 / Wave EM)."""
+    """Compute aggregate host KV cache budget and advisory-only warnings (#804 / Wave EP)."""
     hr = _load_host_ram_module()
     if hr is None:
         return None, None, {}
@@ -3713,11 +3713,9 @@ class B70UniversalAdapter:
                     f"{extra})")
         if warnings:
             quality_warning = " ".join(warnings)
-        hc_budget, hc_warn, hc_auto_env = evaluate_plan_host_cache_budget(
+        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
             1, env, arch=DEEPSEEK41_ARCH, kv=kv_value, ctx=eff_ctx, ep_ranks=n,
         )
-        for k, v in hc_auto_env.items():
-            env.setdefault(k, v)
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(

@@ -284,6 +284,88 @@ class HostCacheAdmissionTrackerTests(unittest.TestCase):
         self.assertFalse(d_swap.admitted)
         self.assertEqual(d_swap.reason, "swap_growth_exceeded")
 
+    def test_wave_ep_commit_overrun_unknown_id_and_victim_overbooking_fail_closed(self) -> None:
+        # Auditor #804 contract: cap=100, reserve(1), commit(101) MUST fail closed and release exactly once!
+        tracker = hr.HostCacheAdmissionTracker(
+            per_replica_cap_bytes=100,
+            aggregate_cap_bytes=100,
+            floor_mib=0,
+        )
+        d1 = tracker.try_admit_save("r0", 1, mem_available_mib=4096)
+        self.assertTrue(d1.admitted)
+        self.assertEqual(tracker.snapshot()["uncommitted_bytes"], 1)
+        self.assertFalse(tracker.commit_save(d1.reservation_id, 101))
+        snap = tracker.snapshot()
+        self.assertEqual(snap["resident_bytes"], 0)
+        self.assertEqual(snap["uncommitted_bytes"], 0)
+        self.assertEqual(snap["pending_saves"], 0)
+        # Releasing or committing the same reservation a second time is a safe no-op (released exactly once).
+        self.assertFalse(tracker.release_save(d1.reservation_id))
+        self.assertFalse(tracker.commit_save(d1.reservation_id, 1))
+        self.assertFalse(tracker.commit_save("nonexistent:999", 1))
+
+        # Tracked named entries + exclusive victim ownership: prevent overbooking the same victim!
+        d_seed0 = tracker.try_admit_save("r0", 60, mem_available_mib=4096)
+        self.assertTrue(d_seed0.admitted)
+        self.assertTrue(tracker.commit_save(d_seed0.reservation_id, 60, entry_id="snap_r0_a"))
+        d_seed1 = tracker.try_admit_save("r1", 30, mem_available_mib=4096)
+        self.assertTrue(d_seed1.admitted)
+        self.assertTrue(tracker.commit_save(d_seed1.reservation_id, 30, entry_id="snap_r1_a"))
+
+        # Victim owned by another replica is rejected.
+        d_wrong_owner = tracker.try_admit_save("r0", 40, victim_ids=["snap_r1_a"], mem_available_mib=4096)
+        self.assertFalse(d_wrong_owner.admitted)
+        self.assertEqual(d_wrong_owner.reason, "victim_owner_mismatch")
+
+        # Unknown or duplicate victim IDs are rejected.
+        self.assertEqual(
+            tracker.try_admit_save("r0", 40, victim_ids=["missing_snap"], mem_available_mib=4096).reason,
+            "unknown_victim",
+        )
+        self.assertEqual(
+            tracker.try_admit_save("r0", 40, victim_ids=["snap_r0_a", "snap_r0_a"], mem_available_mib=4096).reason,
+            "invalid_victim_ids",
+        )
+
+        # Exclusive lock: first reservation locks snap_r0_a; concurrent reservation targeting snap_r0_a is rejected!
+        d_lock = tracker.try_admit_save("r0", 65, victim_ids=["snap_r0_a"], mem_available_mib=4096)
+        self.assertTrue(d_lock.admitted)
+        self.assertEqual(d_lock.victim_ids, ("snap_r0_a",))
+        self.assertEqual(d_lock.reserved_replaced_bytes, 60)
+        self.assertEqual(tracker.snapshot()["locked_victims"], {"snap_r0_a": d_lock.reservation_id})
+
+        d_double = tracker.try_admit_save("r0", 50, victim_ids=["snap_r0_a"], mem_available_mib=4096)
+        self.assertFalse(d_double.admitted)
+        self.assertEqual(d_double.reason, "victim_already_reserved")
+
+        # Mismatched commit (wrong victim_ids or actual > reserved) fails closed and releases lock exactly once!
+        self.assertFalse(tracker.commit_save(d_lock.reservation_id, 65, victim_ids=["snap_r1_a"]))
+        self.assertEqual(tracker.snapshot()["locked_victims"], {})
+        self.assertEqual(tracker.snapshot()["resident_by_replica"]["r0"], 60)
+        self.assertFalse(tracker.release_save(d_lock.reservation_id))
+
+        # After mismatch released the lock, a clean replacement commits and evicts snap_r0_a cleanly.
+        d_clean = tracker.try_admit_save("r0", 65, victim_ids=["snap_r0_a"], mem_available_mib=4096)
+        self.assertTrue(d_clean.admitted)
+        self.assertTrue(tracker.commit_save(d_clean.reservation_id, 65, entry_id="snap_r0_b"))
+        self.assertEqual(tracker.snapshot()["resident_by_replica"]["r0"], 65)
+        self.assertEqual(tracker.snapshot()["locked_victims"], {})
+
+        # Anonymous replace_existing_bytes cannot overbook the same resident bytes across concurrent saves!
+        t_anon = hr.HostCacheAdmissionTracker(per_replica_cap_bytes=100, aggregate_cap_bytes=100, floor_mib=0)
+        ds = t_anon.try_admit_save("r0", 80, mem_available_mib=4096)
+        self.assertTrue(t_anon.commit_save(ds.reservation_id, 80))
+        a1 = t_anon.try_admit_save("r0", 80, replace_existing_bytes=80, mem_available_mib=4096)
+        self.assertTrue(a1.admitted)
+        self.assertEqual(a1.reserved_replaced_bytes, 80)
+        # Second concurrent anonymous replacement sees 0 remaining replaceable bytes -> post=160 > cap 100 -> rejected!
+        a2 = t_anon.try_admit_save("r0", 80, replace_existing_bytes=80, mem_available_mib=4096)
+        self.assertFalse(a2.admitted)
+        self.assertEqual(a2.reason, "exceeds_per_replica_cap")
+        # Releasing a1 frees its anonymous reservation exactly once.
+        self.assertTrue(t_anon.release_save(a1.reservation_id))
+        self.assertFalse(t_anon.release_save(a1.reservation_id))
+
 
 class ServerAndCliWiringTests(unittest.TestCase):
     """Verify universal_server.py, cli/planner.py, and cli/daemon.py expose aggregate budget & warnings."""
@@ -433,48 +515,70 @@ class ServerAndCliWiringTests(unittest.TestCase):
             960.0,
         )
 
-    def test_wave_em_deepseek41_1m_fp4_snapshot_geometry_and_host_cache_sizing(self) -> None:
-        # Exact DeepSeek-V4.1 MLA KV snapshot bytes: EP=6 FP4 = 1,602 B/tok, F16 = 5,760 B/tok, EP=4 FP4 = 890 B/tok.
+    def test_wave_ep_deepseek41_1m_fp4_advisory_only_and_lower_bound_geometry(self) -> None:
+        # Compressed-row lower-bound estimates (including explicit dynamic mirror_ranks geometry).
         self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 503808, ep_ranks=6), 503808 * 1602)
         self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 998945, ep_ranks=6), 998945 * 1602)
         self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1048576, ep_ranks=6), 1048576 * 1602)
         self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("f16", 1048576, ep_ranks=6), 1048576 * 5760)
         self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1048576, ep_ranks=4), 1048576 * 890)
+        # Dynamic mirror_ranks override reflects placement mirror mask rather than EP count alone.
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1000, ep_ranks=6, mirror_ranks=0), 1000 * 890)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1000, ep_ranks=6, mirror_ranks=1), 1000 * 1246)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1000, ep_ranks=6, mirror_ranks=3), 1000 * 1958)
+        self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1000, ep_ranks=6, mirror_ranks=-1))
+        self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1000, ep_ranks=6, mirror_ranks=True))
         self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("q8_0", 1048576, ep_ranks=6))
         self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 0, ep_ranks=6))
 
-        # Ample MemAvailable (5,941 MiB, TurinD8 1M start): safely auto-sizes B70_HOST_CACHE_MB=2048!
-        plan_ok, auto_ok = hr.plan_deepseek41_host_cache_sizing(
-            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=5941, mem_total_mib=15360,
-        )
-        self.assertEqual(auto_ok, {"B70_HOST_CACHE_MB": "2048"})
-        self.assertEqual(plan_ok.per_replica_cap_mib, 2048)
-        self.assertEqual(plan_ok.aggregate_cap_mib, 2048)
-        self.assertEqual(plan_ok.estimated_snapshot_bytes_per_replica, 1048576 * 1602)
-        self.assertTrue(plan_ok.fits)
-        self.assertFalse(plan_ok.unsafe)
-        self.assertIsNone(plan_ok.warning)
+        # Advisory-only even when pre-launch MemAvailable looks ample (5,941 MiB or 3,072 MiB before worker startup):
+        # MUST NOT silently auto-raise B70_HOST_CACHE_MB=2048!
+        for avail in (5941, 3072, 2500, None):
+            with self.subTest(mem_available_mib=avail):
+                plan, auto_env = hr.plan_deepseek41_host_cache_sizing(
+                    {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=avail, mem_total_mib=15360,
+                )
+                self.assertEqual(auto_env, {}, "1M FP4 sizing must remain strictly advisory-only")
+                self.assertEqual(plan.per_replica_cap_mib, 1024)
+                self.assertEqual(plan.aggregate_cap_mib, 1024)
+                self.assertEqual(plan.estimated_snapshot_bytes_per_replica, 1048576 * 1602)
+                self.assertEqual(plan.estimated_snapshot_basis, "compressed_row_lower_bound")
+                self.assertTrue(plan.estimated_snapshot_is_lower_bound)
+                self.assertIsNotNone(plan.warning)
+                self.assertIn("compressed-row lower bound", plan.warning)
+                self.assertIn("B70_HOST_CACHE_MB=2048", plan.warning)
+                self.assertIn("oversize-skip", plan.warning)
+                d = plan.to_dict()
+                self.assertEqual(d["estimated_snapshot_basis"], "compressed_row_lower_bound")
+                self.assertTrue(d["estimated_snapshot_is_lower_bound"])
 
-        # Tight MemAvailable (2,500 MiB -> usable 1,476 < 2,048): NEVER risks earlyoom; stays at 1024 + advisory!
-        plan_tight, auto_tight = hr.plan_deepseek41_host_cache_sizing(
-            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=2500, mem_total_mib=15360,
+        # Worker prewarm/startup overhead consumption reduces usable headroom cleanly.
+        plan_prewarm, auto_prewarm = hr.plan_deepseek41_host_cache_sizing(
+            {"B70_HOST_CACHE_MB": "2048"},
+            ctx_tokens=1048576,
+            kv="fp4",
+            ep_ranks=6,
+            mem_available_mib=5941,
+            mem_total_mib=15360,
+            per_replica_worker_overhead_mib=3625,
         )
-        self.assertEqual(auto_tight, {})
-        self.assertEqual(plan_tight.per_replica_cap_mib, 1024)
-        self.assertIsNotNone(plan_tight.warning)
-        self.assertIn("B70_HOST_CACHE_MB=2048", plan_tight.warning)
-        self.assertIn("oversize-skip", plan_tight.warning)
+        self.assertEqual(auto_prewarm, {})
+        self.assertFalse(plan_prewarm.fits)
+        self.assertTrue(plan_prewarm.unsafe)
+        self.assertEqual(plan_prewarm.usable_mib, 5941 - 1024)
+        self.assertEqual(plan_prewarm.recommended_aggregate_cache_mib, 5941 - 1024 - 3625)
+        self.assertEqual(plan_prewarm.headroom_after_cap_mib, 5941 - 1024 - 3625 - 2048)
 
-        # Unknown MemAvailable: does NOT blindly auto-raise; emits advisory.
-        plan_unk, auto_unk = hr.plan_deepseek41_host_cache_sizing(
-            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=None,
+        # Invalid B70_HOST_CACHE_MB override stays invalid_config and never auto-raises.
+        plan_bad, auto_bad = hr.plan_deepseek41_host_cache_sizing(
+            {"B70_HOST_CACHE_MB": "bad_val"}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=8192,
         )
-        self.assertEqual(auto_unk, {})
-        self.assertEqual(plan_unk.per_replica_cap_mib, 1024)
-        self.assertIsNotNone(plan_unk.warning)
-        self.assertIn("MemAvailable is unknown", plan_unk.warning)
+        self.assertEqual(auto_bad, {})
+        self.assertEqual(plan_bad.status, "invalid_config")
+        self.assertTrue(plan_bad.unsafe)
+        self.assertIsNotNone(plan_bad.invalid_env_error)
 
-        # Explicit user override (0 or 1024) is preserved verbatim (never auto-sized).
+        # Explicit user override (0) is preserved verbatim with no advisory warning.
         plan_zero, auto_zero = hr.plan_deepseek41_host_cache_sizing(
             {"B70_HOST_CACHE_MB": "0"}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=8192,
         )
@@ -482,8 +586,9 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertEqual(plan_zero.status, "disabled")
         self.assertIsNone(plan_zero.warning)
 
-        # End-to-end _spawn_replicas wires B70_HOST_CACHE_MB=2048 for deepseek41 1M FP4 when MemAvailable is ample.
+        # End-to-end _spawn_replicas keeps B70_HOST_CACHE_MB unset (advisory-only) and logs warning to stderr.
         captured_envs: list[dict[str, str]] = []
+        stderr_buf = io.StringIO()
 
         class _FakeDsv41Engine:
             def __init__(self, *args, **kwargs):
@@ -505,7 +610,7 @@ class ServerAndCliWiringTests(unittest.TestCase):
             mock.patch.object(us, "_read_mem_available_mib", return_value=5941),
             mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
             mock.patch.dict(us.os.environ, {}, clear=False),
-            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stderr(stderr_buf),
         ):
             us.os.environ.pop("B70_HOST_CACHE_MB", None)
             us.os.environ.pop("B70_HOST_CACHE", None)
@@ -524,8 +629,13 @@ class ServerAndCliWiringTests(unittest.TestCase):
                 mtp_tau_cum=None,
                 expected_arch="deepseek41",
             )
-        self.assertEqual(captured_envs[0].get("B70_HOST_CACHE_MB"), "2048")
-        self.assertEqual(pool.health_summary()["host_cache_budget"]["per_replica_cap_mib"], 2048)
+        self.assertNotIn("B70_HOST_CACHE_MB", captured_envs[0])
+        hcb = pool.health_summary()["host_cache_budget"]
+        self.assertEqual(hcb["per_replica_cap_mib"], 1024)
+        self.assertEqual(hcb["estimated_snapshot_basis"], "compressed_row_lower_bound")
+        self.assertTrue(hcb["estimated_snapshot_is_lower_bound"])
+        self.assertIn("WARNING: Advisory:", stderr_buf.getvalue())
+        self.assertIn("B70_HOST_CACHE_MB=2048", stderr_buf.getvalue())
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

@@ -11593,7 +11593,7 @@ def _plan_server_host_cache_budget(
     expected_arch: str = "",
     ep_ranks: int = 6,
 ) -> tuple[Any, dict[str, str]]:
-    """Evaluate aggregate host KV cache budget (and safe DSV4.1 1M FP4 auto-sizing) via host_ram.py."""
+    """Evaluate aggregate host KV cache budget (and advisory-only DSV4.1 1M FP4 guidance) via host_ram.py."""
     try:
         if __package__:
             from . import host_ram as _hr
@@ -11708,7 +11708,7 @@ def _spawn_replicas(
               file=sys.stderr, flush=True)
     effective_cache_env = {**default_env, **environ}
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
-    host_cache_budget, dsv41_cache_env = _plan_server_host_cache_budget(
+    host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),
         effective_cache_env,
         kv=kv,
@@ -11716,11 +11716,6 @@ def _spawn_replicas(
         expected_arch=expected_arch,
         ep_ranks=ep_ranks,
     )
-    if dsv41_cache_env:
-        default_env.update(dsv41_cache_env)
-        summary = " ".join(f"{k}={v}" for k, v in sorted(dsv41_cache_env.items()))
-        print(f"[universal_server] DeepSeek-V4.1 ultra-long host-cache sizing: {summary} (ctx={ctx}, kv={kv})",
-              file=sys.stderr, flush=True)
     if host_cache_budget is not None and host_cache_budget.warning:
         print(f"[universal_server] WARNING: {host_cache_budget.warning}", file=sys.stderr, flush=True)
     wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)

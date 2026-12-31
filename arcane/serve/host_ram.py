@@ -366,19 +366,31 @@ def estimate_deepseek41_kv_snapshot_bytes(
     tokens: int,
     *,
     ep_ranks: int = 6,
+    mirror_ranks: int | None = None,
 ) -> int | None:
-    """Exact DeepSeek-V4.1 MLA KV snapshot bytes summed across all EP ranks (Wave EM).
+    """Compressed-row lower-bound estimate for DeepSeek-V4.1 MLA KV snapshot bytes across EP ranks.
 
-    Compressed source ratios (1, 2, 2, 2) = 2.5 rows/token plus 2 mirror ranks for EP=6 (1 for EP=5):
-      - EP=6 FP4: 4.5 * 356  = 1,602 B/token (~770 MiB @ 504K, ~1,526 MiB @ 999K, 1,602 MiB @ 1M).
-      - EP=6 F16: 4.5 * 1280 = 5,760 B/token.
-      - EP<=4 FP4: 2.5 * 356 = 890 B/token.
+    LOWER-BOUND ESTIMATE ONLY (not exact total native snapshot bytes):
+      - Models compressed MLA rows: source ratios (1, 2, 2, 2) = 2.5 rows/token plus mirror ranks.
+      - Default mirror count (2 for EP>=6, 1 for EP==5, 0 for EP<=4) assumes standard placement;
+        pass `mirror_ranks` explicitly when placement/mirror mask differs (`dsv41_ep.hpp`).
+      - Native `deepseek41_graph.hpp` additionally allocates ~5 MiB SWA window rings, pending rows,
+        and DSpark stage rings not included in this compressed-row lower bound.
+      - EP=6 FP4 lower bound: 4.5 * 356 = 1,602 B/token (~770 MiB @ 504K, ~1,526 MiB @ 999K).
+      - EP=6 F16 lower bound: 4.5 * 1280 = 5,760 B/token.
+      - EP<=4 FP4 lower bound: 2.5 * 356 = 890 B/token.
     Returns None honestly for unknown KV formats or invalid inputs.
     """
     if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0:
         return None
     if isinstance(ep_ranks, bool) or not isinstance(ep_ranks, int) or ep_ranks < 1:
         return None
+    if mirror_ranks is not None:
+        if isinstance(mirror_ranks, bool) or not isinstance(mirror_ranks, int) or mirror_ranks < 0:
+            return None
+        mirrors = mirror_ranks
+    else:
+        mirrors = 2 if ep_ranks >= 6 else (1 if ep_ranks == 5 else 0)
     kv_norm = str(kv or "").strip().lower()
     if kv_norm == "fp4":
         row_bytes = _DSV41_FP4_ROW_BYTES
@@ -386,7 +398,6 @@ def estimate_deepseek41_kv_snapshot_bytes(
         row_bytes = _DSV41_F16_ROW_BYTES
     else:
         return None
-    mirrors = 2 if ep_ranks >= 6 else (1 if ep_ranks == 5 else 0)
     # (2.5 + mirrors) * row_bytes * tokens == ((5 + 2 * mirrors) * row_bytes * tokens) // 2
     return ((5 + 2 * mirrors) * row_bytes * tokens) // 2
 
@@ -397,27 +408,50 @@ def plan_deepseek41_host_cache_sizing(
     ctx_tokens: int,
     kv: str,
     ep_ranks: int = 6,
+    mirror_ranks: int | None = None,
     mem_available_mib: int | None,
     mem_total_mib: int | None = None,
     floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    per_replica_worker_overhead_mib: int = 0,
+    existing_reserved_mib: int = 0,
     swap_used_mib: int = 0,
     baseline_swap_mib: int = 0,
     max_swap_growth_mib: int = 0,
 ) -> tuple[MultiReplicaHostCachePlan, dict[str, str]]:
-    """Size/advise B70_HOST_CACHE_MB for DeepSeek-V4.1 ultra-long FP4 contexts via #804 HostRamPlan.
+    """Advisory-only host-cache sizing check for DeepSeek-V4.1 ultra-long FP4 contexts (#804 / Wave EP).
 
-    When `kv == "fp4"` and `ctx_tokens >= 1048576` with `B70_HOST_CACHE_MB` unset:
-      - If live `MemAvailable` safely admits 2048 MiB with headroom, returns `{"B70_HOST_CACHE_MB": "2048"}`
-        so 1M warm KV restore (~1,526 MiB) works out of the box without hitting the 1024 MiB oversize-skip.
-      - If `MemAvailable` is tight or unknown, keeps the safe 1024 MiB default (never risking earlyoom)
-        and emits an explicit advisory warning.
-    Always honors explicit `B70_HOST_CACHE_MB` / `B70_HOST_CACHE` settings verbatim.
+    NEVER silently auto-raises `B70_HOST_CACHE_MB` from pre-launch `MemAvailable` alone, because
+    model launch/prewarm consumes host RAM before KV snapshots are saved and native allocation
+    pressure is not yet governed by runtime atomic admission.
+    When `kv == "fp4"` and `ctx_tokens >= 1048576` with `B70_HOST_CACHE_MB` unset, keeps the safe
+    default cap (1024 MiB) and emits a structured advisory comparing the compressed-row lower-bound
+    snapshot size against the default cap, with explicit opt-in guidance (`B70_HOST_CACHE_MB=2048`
+    after confirming post-startup headroom, or `B70_HOST_CACHE_MB=0` to serve cold).
+    Always honors explicit `B70_HOST_CACHE_MB` / `B70_HOST_CACHE` settings verbatim and returns `{}`
+    for auto-env.
     """
-    est_bytes = estimate_deepseek41_kv_snapshot_bytes(kv, ctx_tokens, ep_ranks=ep_ranks)
+    est_bytes = estimate_deepseek41_kv_snapshot_bytes(
+        kv, ctx_tokens, ep_ranks=ep_ranks, mirror_ranks=mirror_ranks,
+    )
     est_mib = (est_bytes + _MIB - 1) // _MIB if est_bytes is not None else None
+    est_basis = "compressed_row_lower_bound" if est_bytes is not None else None
     _, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
     kv_norm = str(kv or "").strip().lower()
 
+    base = plan_multi_replica_host_cache(
+        num_replicas=1,
+        environ=environ,
+        mem_available_mib=mem_available_mib,
+        mem_total_mib=mem_total_mib,
+        floor_mib=floor_mib,
+        per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+        existing_reserved_mib=existing_reserved_mib,
+        swap_used_mib=swap_used_mib,
+        baseline_swap_mib=baseline_swap_mib,
+        max_swap_growth_mib=max_swap_growth_mib,
+    )
+
+    combined_warn = base.warning
     if not explicit_override and invalid_err is None and kv_norm == "fp4" and ctx_tokens >= 1048576:
         target_mib = DEEPSEEK41_1M_FP4_HOST_CACHE_MIB
         probe = plan_multi_replica_host_cache(
@@ -426,97 +460,35 @@ def plan_deepseek41_host_cache_sizing(
             mem_available_mib=mem_available_mib,
             mem_total_mib=mem_total_mib,
             floor_mib=floor_mib,
+            per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+            existing_reserved_mib=existing_reserved_mib,
             swap_used_mib=swap_used_mib,
             baseline_swap_mib=baseline_swap_mib,
             max_swap_growth_mib=max_swap_growth_mib,
         )
-        if mem_available_mib is not None and probe.fits:
-            sized = MultiReplicaHostCachePlan(
-                num_replicas=1,
-                per_replica_cap_mib=target_mib,
-                aggregate_cap_mib=target_mib,
-                explicit_override=False,
-                mem_available_mib=probe.mem_available_mib,
-                mem_total_mib=probe.mem_total_mib,
-                floor_mib=probe.floor_mib,
-                per_replica_worker_overhead_mib=probe.per_replica_worker_overhead_mib,
-                existing_reserved_mib=probe.existing_reserved_mib,
-                resident_cache_mib=probe.resident_cache_mib,
-                uncommitted_cache_mib=probe.uncommitted_cache_mib,
-                usable_mib=probe.usable_mib,
-                headroom_after_cap_mib=probe.headroom_after_cap_mib,
-                recommended_aggregate_cache_mib=probe.recommended_aggregate_cache_mib,
-                recommended_per_replica_cap_mib=probe.recommended_per_replica_cap_mib,
-                fits=True,
-                swap_ok=probe.swap_ok,
-                unsafe=False,
-                status="ok",
-                warning=None,
-                invalid_env_error=None,
-                estimated_snapshot_bytes_per_replica=est_bytes,
-                ram_plan=probe.ram_plan,
-            )
-            return sized, {"B70_HOST_CACHE_MB": str(target_mib)}
-
-        base = plan_multi_replica_host_cache(
-            num_replicas=1,
-            environ=environ,
-            mem_available_mib=mem_available_mib,
-            mem_total_mib=mem_total_mib,
-            floor_mib=floor_mib,
-            swap_used_mib=swap_used_mib,
-            baseline_swap_mib=baseline_swap_mib,
-            max_swap_growth_mib=max_swap_growth_mib,
+        snap_desc = (
+            f">={est_mib} MiB compressed-row lower bound (excluding SWA/pending/DSpark rings and placement mirrors)"
+            if est_mib is not None
+            else ">=1,526 MiB compressed-row lower bound (excluding SWA/pending/DSpark rings and placement mirrors)"
         )
-        snap_desc = f"~{est_mib} MiB" if est_mib is not None else "~1,526 MiB"
         if mem_available_mib is None:
-            reason = "MemAvailable is unknown"
+            headroom_note = "MemAvailable is unknown"
+        elif probe.fits:
+            headroom_note = (
+                f"pre-launch MemAvailable={mem_available_mib} MiB (usable={probe.usable_mib} MiB before worker startup/prewarm)"
+            )
         else:
-            reason = f"MemAvailable={mem_available_mib} MiB (usable={probe.usable_mib} MiB < {target_mib} MiB needed)"
+            headroom_note = (
+                f"MemAvailable={mem_available_mib} MiB (usable={probe.usable_mib} MiB < {target_mib} MiB target)"
+            )
         advisory = (
-            f"DeepSeek-V4.1 1M FP4 KV snapshot requires {snap_desc} (EP={ep_ranks}), exceeding the default "
-            f"{base.per_replica_cap_mib} MiB host-cache cap (warm KV restore will oversize-skip); "
-            f"kept safe default without auto-raising to {target_mib} MiB because {reason}. "
-            f"Free host RAM and set B70_HOST_CACHE_MB={target_mib} for 1M warm restore, or B70_HOST_CACHE_MB=0 to serve cold."
+            f"Advisory: DeepSeek-V4.1 1M FP4 KV snapshot needs {snap_desc} (EP={ep_ranks}), exceeding the default "
+            f"{base.per_replica_cap_mib} MiB host-cache cap (1M warm KV restore will oversize-skip). "
+            f"Kept safe default without auto-raising B70_HOST_CACHE_MB ({headroom_note}; model launch/prewarm consumes host RAM before snapshot save). "
+            f"To opt in after confirming post-startup headroom, set B70_HOST_CACHE_MB={target_mib} explicitly, or B70_HOST_CACHE_MB=0 to serve cold."
         )
         combined_warn = f"{base.warning} {advisory}" if base.warning else advisory
-        advised = MultiReplicaHostCachePlan(
-            num_replicas=base.num_replicas,
-            per_replica_cap_mib=base.per_replica_cap_mib,
-            aggregate_cap_mib=base.aggregate_cap_mib,
-            explicit_override=base.explicit_override,
-            mem_available_mib=base.mem_available_mib,
-            mem_total_mib=base.mem_total_mib,
-            floor_mib=base.floor_mib,
-            per_replica_worker_overhead_mib=base.per_replica_worker_overhead_mib,
-            existing_reserved_mib=base.existing_reserved_mib,
-            resident_cache_mib=base.resident_cache_mib,
-            uncommitted_cache_mib=base.uncommitted_cache_mib,
-            usable_mib=base.usable_mib,
-            headroom_after_cap_mib=base.headroom_after_cap_mib,
-            recommended_aggregate_cache_mib=base.recommended_aggregate_cache_mib,
-            recommended_per_replica_cap_mib=base.recommended_per_replica_cap_mib,
-            fits=base.fits,
-            swap_ok=base.swap_ok,
-            unsafe=base.unsafe,
-            status=base.status,
-            warning=combined_warn,
-            invalid_env_error=base.invalid_env_error,
-            estimated_snapshot_bytes_per_replica=est_bytes,
-            ram_plan=base.ram_plan,
-        )
-        return advised, {}
 
-    base = plan_multi_replica_host_cache(
-        num_replicas=1,
-        environ=environ,
-        mem_available_mib=mem_available_mib,
-        mem_total_mib=mem_total_mib,
-        floor_mib=floor_mib,
-        swap_used_mib=swap_used_mib,
-        baseline_swap_mib=baseline_swap_mib,
-        max_swap_growth_mib=max_swap_growth_mib,
-    )
     enriched = MultiReplicaHostCachePlan(
         num_replicas=base.num_replicas,
         per_replica_cap_mib=base.per_replica_cap_mib,
@@ -537,9 +509,11 @@ def plan_deepseek41_host_cache_sizing(
         swap_ok=base.swap_ok,
         unsafe=base.unsafe,
         status=base.status,
-        warning=base.warning,
+        warning=combined_warn,
         invalid_env_error=base.invalid_env_error,
         estimated_snapshot_bytes_per_replica=est_bytes,
+        estimated_snapshot_basis=est_basis,
+        estimated_snapshot_is_lower_bound=est_bytes is not None,
         ram_plan=base.ram_plan,
     )
     return enriched, {}
@@ -610,6 +584,8 @@ class MultiReplicaHostCachePlan:
     warning: str | None
     invalid_env_error: str | None = None
     estimated_snapshot_bytes_per_replica: int | None = None
+    estimated_snapshot_basis: str | None = None
+    estimated_snapshot_is_lower_bound: bool = False
     ram_plan: HostRamPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -636,6 +612,8 @@ class MultiReplicaHostCachePlan:
             "warning": self.warning,
             "invalid_env_error": self.invalid_env_error,
             "estimated_snapshot_bytes_per_replica": self.estimated_snapshot_bytes_per_replica,
+            "estimated_snapshot_basis": self.estimated_snapshot_basis,
+            "estimated_snapshot_is_lower_bound": self.estimated_snapshot_is_lower_bound,
             "ram_plan": self.ram_plan.to_dict() if self.ram_plan is not None else None,
         }
 
@@ -848,16 +826,42 @@ class CacheAdmissionDecision:
     uncommitted_growth_bytes: int
     total_resident_bytes: int
     total_uncommitted_bytes: int
+    reserved_replaced_bytes: int = 0
+    victim_ids: tuple[str, ...] = ()
     ram_plan: HostRamPlan | None = None
 
 
-class HostCacheAdmissionTracker:
-    """Thread-safe shared host-cache admission guard across concurrent replicas (#804).
+@dataclass(frozen=True)
+class _PendingSaveReservation:
+    """Internal admitted save reservation storing dimensions and locked victims."""
 
-    Separates already-resident cache bytes (already deducted from `MemAvailable`) from in-flight
-    uncommitted snapshot allocations so concurrent saves and copy-on-write replacements never
-    double-count resident pages or silently drive the host into OOM. Under pressure, admission
-    returns `admitted=False` so callers skip caching and serve cold rather than OOM.
+    reservation_id: str
+    replica_id: str
+    reserved_new_bytes: int
+    reserved_replaced_bytes: int
+    transient_growth_bytes: int
+    victim_ids: tuple[str, ...]
+    uses_named_victims: bool
+    copy_on_write: bool
+
+
+class HostCacheAdmissionTracker:
+    """Standalone thread-safe Python admission model for shared host-cache accounting (#804).
+
+    Scope note: this is the CPU-side admission model and does NOT intercept native C++ `malloc`
+    or engine-internal snapshot allocations on its own; native workers remain independently capped
+    until native admission IPC is wired.
+
+    Contract guarantees:
+      - Separates already-resident cache bytes (already deducted from `MemAvailable`) from
+        in-flight uncommitted snapshot reservations.
+      - Stores full reservation dimensions (`reserved_new_bytes`, `reserved_replaced_bytes`,
+        `victim_ids`) and enforces exclusive victim ownership so concurrent reservations cannot
+        double-book the same victim or anonymous resident bytes.
+      - `commit_save()` fails closed (`False`) if the reservation ID is unknown/mismatched,
+        `actual_resident_bytes > reserved_new_bytes`, `replaced_bytes > reserved_replaced_bytes`,
+        victim IDs mismatch, or post-commit resident bytes would exceed configured caps, releasing
+        the reservation and victim locks exactly once on mismatch/abort.
     """
 
     def __init__(
@@ -879,11 +883,37 @@ class HostCacheAdmissionTracker:
         self._lock = threading.Lock()
         self._seq = 0
         self._resident_by_replica: dict[str, int] = {}
-        # reservation_id -> (replica_id, uncommitted_bytes)
-        self._pending: dict[str, tuple[str, int]] = {}
+        # Named resident entries: entry_id -> (replica_id, resident_bytes)
+        self._entries_by_id: dict[str, tuple[str, int]] = {}
+        # Exclusive victim locks: victim_id -> reservation_id
+        self._locked_victims: dict[str, str] = {}
+        # Anonymous (unidentified) replacement bytes currently reserved per replica
+        self._reserved_anon_replaced: dict[str, int] = {}
+        # reservation_id -> _PendingSaveReservation
+        self._pending: dict[str, _PendingSaveReservation] = {}
 
     def _totals_locked(self) -> tuple[int, int]:
-        return sum(self._resident_by_replica.values()), sum(b for _, b in self._pending.values())
+        return (
+            sum(self._resident_by_replica.values()),
+            sum(p.transient_growth_bytes for p in self._pending.values()),
+        )
+
+    def _release_reservation_locked(self, reservation_id: str) -> _PendingSaveReservation | None:
+        entry = self._pending.pop(reservation_id, None)
+        if entry is None:
+            return None
+        if entry.uses_named_victims:
+            for vid in entry.victim_ids:
+                if self._locked_victims.get(vid) == reservation_id:
+                    self._locked_victims.pop(vid, None)
+        elif entry.reserved_replaced_bytes > 0:
+            cur = self._reserved_anon_replaced.get(entry.replica_id, 0)
+            nxt = max(0, cur - entry.reserved_replaced_bytes)
+            if nxt > 0:
+                self._reserved_anon_replaced[entry.replica_id] = nxt
+            else:
+                self._reserved_anon_replaced.pop(entry.replica_id, None)
+        return entry
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -893,6 +923,8 @@ class HostCacheAdmissionTracker:
                 "uncommitted_bytes": uncomm_b,
                 "pending_saves": len(self._pending),
                 "resident_by_replica": dict(self._resident_by_replica),
+                "tracked_entries": len(self._entries_by_id),
+                "locked_victims": dict(self._locked_victims),
             }
 
     def try_admit_save(
@@ -901,6 +933,7 @@ class HostCacheAdmissionTracker:
         new_bytes: int,
         *,
         replace_existing_bytes: int = 0,
+        victim_ids: tuple[str, ...] | list[str] | None = None,
         copy_on_write: bool = True,
         mem_available_mib: int | None,
         other_uncommitted_mib: int = 0,
@@ -908,7 +941,7 @@ class HostCacheAdmissionTracker:
         baseline_swap_mib: int = 0,
         max_swap_growth_mib: int = 0,
     ) -> CacheAdmissionDecision:
-        """Admit or skip a snapshot save under live MemAvailable, swap, and concurrent reservations."""
+        """Admit or skip a snapshot save under live MemAvailable, swap, victim locks, and caps."""
         if not replica_id:
             raise ValueError("replica_id must be non-empty")
         if isinstance(new_bytes, bool) or not isinstance(new_bytes, int) or new_bytes < 0:
@@ -921,13 +954,70 @@ class HostCacheAdmissionTracker:
         with self._lock:
             total_res, total_uncomm = self._totals_locked()
             rep_res = self._resident_by_replica.get(replica_id, 0)
-            rep_uncomm = sum(b for rid, b in self._pending.values() if rid == replica_id)
-            effective_replaced = min(replace_existing_bytes, rep_res)
+            rep_pending_net = sum(
+                p.reserved_new_bytes - p.reserved_replaced_bytes
+                for p in self._pending.values()
+                if p.replica_id == replica_id
+            )
+            agg_pending_net = sum(
+                p.reserved_new_bytes - p.reserved_replaced_bytes
+                for p in self._pending.values()
+            )
+
+            uses_named_victims = victim_ids is not None
+            norm_victims: tuple[str, ...] = ()
+            if uses_named_victims:
+                v_list = list(victim_ids or ())
+                if len(v_list) != len(set(v_list)) or any(not isinstance(v, str) or not v for v in v_list):
+                    return CacheAdmissionDecision(
+                        admitted=False, reservation_id=None, reason="invalid_victim_ids",
+                        replica_id=replica_id, requested_bytes=new_bytes,
+                        uncommitted_growth_bytes=0,
+                        total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    )
+                victim_sum = 0
+                for vid in v_list:
+                    meta = self._entries_by_id.get(vid)
+                    if meta is None:
+                        return CacheAdmissionDecision(
+                            admitted=False, reservation_id=None, reason="unknown_victim",
+                            replica_id=replica_id, requested_bytes=new_bytes,
+                            uncommitted_growth_bytes=0,
+                            total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                        )
+                    owner, vbytes = meta
+                    if owner != replica_id:
+                        return CacheAdmissionDecision(
+                            admitted=False, reservation_id=None, reason="victim_owner_mismatch",
+                            replica_id=replica_id, requested_bytes=new_bytes,
+                            uncommitted_growth_bytes=0,
+                            total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                        )
+                    if vid in self._locked_victims:
+                        return CacheAdmissionDecision(
+                            admitted=False, reservation_id=None, reason="victim_already_reserved",
+                            replica_id=replica_id, requested_bytes=new_bytes,
+                            uncommitted_growth_bytes=0,
+                            total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                        )
+                    victim_sum += vbytes
+                norm_victims = tuple(v_list)
+                effective_replaced = victim_sum
+            else:
+                locked_named_rep_bytes = sum(
+                    self._entries_by_id[vid][1]
+                    for vid in self._locked_victims
+                    if vid in self._entries_by_id and self._entries_by_id[vid][0] == replica_id
+                )
+                anon_already_reserved = self._reserved_anon_replaced.get(replica_id, 0)
+                available_to_replace = max(0, rep_res - locked_named_rep_bytes - anon_already_reserved)
+                effective_replaced = min(replace_existing_bytes, available_to_replace)
+
             # Peak transient growth during copy-on-write allocates `new_bytes` before freeing replaced bytes;
             # steady-state net delta is `new_bytes - effective_replaced`.
             transient_growth = new_bytes if copy_on_write else max(0, new_bytes - effective_replaced)
-            post_replica_bytes = rep_res - effective_replaced + rep_uncomm + new_bytes
-            post_agg_bytes = total_res - effective_replaced + total_uncomm + new_bytes
+            post_replica_bytes = rep_res + rep_pending_net + new_bytes - effective_replaced
+            post_agg_bytes = total_res + agg_pending_net + new_bytes - effective_replaced
 
             if self._per_replica_cap_bytes is not None and post_replica_bytes > self._per_replica_cap_bytes:
                 return CacheAdmissionDecision(
@@ -935,6 +1025,7 @@ class HostCacheAdmissionTracker:
                     replica_id=replica_id, requested_bytes=new_bytes,
                     uncommitted_growth_bytes=transient_growth,
                     total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    reserved_replaced_bytes=effective_replaced,
                 )
             if self._aggregate_cap_bytes is not None and post_agg_bytes > self._aggregate_cap_bytes:
                 return CacheAdmissionDecision(
@@ -942,6 +1033,7 @@ class HostCacheAdmissionTracker:
                     replica_id=replica_id, requested_bytes=new_bytes,
                     uncommitted_growth_bytes=transient_growth,
                     total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    reserved_replaced_bytes=effective_replaced,
                 )
 
             ram_plan: HostRamPlan | None = None
@@ -951,6 +1043,7 @@ class HostCacheAdmissionTracker:
                     replica_id=replica_id, requested_bytes=new_bytes,
                     uncommitted_growth_bytes=transient_growth,
                     total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    reserved_replaced_bytes=effective_replaced,
                 )
 
             growth_mib = (transient_growth + _MIB - 1) // _MIB if transient_growth > 0 else 0
@@ -973,42 +1066,128 @@ class HostCacheAdmissionTracker:
                     replica_id=replica_id, requested_bytes=new_bytes,
                     uncommitted_growth_bytes=transient_growth,
                     total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    reserved_replaced_bytes=effective_replaced,
                     ram_plan=ram_plan,
                 )
 
             self._seq += 1
             res_id = f"{replica_id}:{self._seq}"
-            self._pending[res_id] = (replica_id, transient_growth)
+            reservation = _PendingSaveReservation(
+                reservation_id=res_id,
+                replica_id=replica_id,
+                reserved_new_bytes=new_bytes,
+                reserved_replaced_bytes=effective_replaced,
+                transient_growth_bytes=transient_growth,
+                victim_ids=norm_victims,
+                uses_named_victims=uses_named_victims,
+                copy_on_write=copy_on_write,
+            )
+            self._pending[res_id] = reservation
+            if uses_named_victims:
+                for vid in norm_victims:
+                    self._locked_victims[vid] = res_id
+            elif effective_replaced > 0:
+                self._reserved_anon_replaced[replica_id] = (
+                    self._reserved_anon_replaced.get(replica_id, 0) + effective_replaced
+                )
             total_res2, total_uncomm2 = self._totals_locked()
             return CacheAdmissionDecision(
                 admitted=True, reservation_id=res_id, reason="ok",
                 replica_id=replica_id, requested_bytes=new_bytes,
                 uncommitted_growth_bytes=transient_growth,
                 total_resident_bytes=total_res2, total_uncommitted_bytes=total_uncomm2,
+                reserved_replaced_bytes=effective_replaced,
+                victim_ids=norm_victims,
                 ram_plan=ram_plan,
             )
 
-    def commit_save(self, reservation_id: str, actual_resident_bytes: int, replaced_bytes: int = 0) -> None:
-        """Convert an uncommitted save reservation into resident tracking after commit."""
-        if actual_resident_bytes < 0 or replaced_bytes < 0:
-            raise ValueError("actual_resident_bytes and replaced_bytes must be >= 0")
-        with self._lock:
-            entry = self._pending.pop(reservation_id, None)
-            if entry is None:
-                return
-            replica_id, _ = entry
-            cur = self._resident_by_replica.get(replica_id, 0)
-            self._resident_by_replica[replica_id] = max(0, cur - replaced_bytes) + actual_resident_bytes
+    def commit_save(
+        self,
+        reservation_id: str,
+        actual_resident_bytes: int,
+        replaced_bytes: int = 0,
+        *,
+        entry_id: str | None = None,
+        victim_ids: tuple[str, ...] | list[str] | None = None,
+    ) -> bool:
+        """Convert an admitted save reservation into resident tracking, failing closed on overrun/mismatch.
 
-    def release_save(self, reservation_id: str) -> None:
-        """Release an uncommitted reservation after an aborted/failed save (idempotent)."""
+        Returns True if committed cleanly; returns False (and releases the reservation + victim locks
+        exactly once without mutating resident accounting) if the reservation is unknown/mismatched,
+        `actual_resident_bytes > reserved_new_bytes`, `replaced_bytes > reserved_replaced_bytes`,
+        victims do not match the reserved victim set, or post-commit totals would exceed caps.
+        """
+        if isinstance(actual_resident_bytes, bool) or not isinstance(actual_resident_bytes, int) or actual_resident_bytes < 0:
+            raise ValueError("actual_resident_bytes must be a non-negative integer")
+        if isinstance(replaced_bytes, bool) or not isinstance(replaced_bytes, int) or replaced_bytes < 0:
+            raise ValueError("replaced_bytes must be a non-negative integer")
         with self._lock:
-            self._pending.pop(reservation_id, None)
+            entry = self._release_reservation_locked(reservation_id)
+            if entry is None:
+                return False
+
+            if actual_resident_bytes > entry.reserved_new_bytes:
+                return False
+
+            if entry.uses_named_victims:
+                commit_victims = entry.victim_ids if victim_ids is None else tuple(victim_ids)
+                if commit_victims != entry.victim_ids:
+                    return False
+                # Re-validate every victim still exists and belongs to this replica.
+                evict_bytes = 0
+                for vid in entry.victim_ids:
+                    meta = self._entries_by_id.get(vid)
+                    if meta is None or meta[0] != entry.replica_id:
+                        return False
+                    evict_bytes += meta[1]
+                if replaced_bytes and replaced_bytes > evict_bytes:
+                    return False
+                effective_evicted = evict_bytes
+            else:
+                if victim_ids is not None:
+                    return False
+                if replaced_bytes > entry.reserved_replaced_bytes:
+                    return False
+                effective_evicted = replaced_bytes
+
+            if entry_id is not None:
+                if not isinstance(entry_id, str) or not entry_id:
+                    return False
+                # Reject overwriting an active tracked entry that is not in our evicted victims.
+                if entry_id in self._entries_by_id and entry_id not in entry.victim_ids:
+                    return False
+
+            cur_rep = self._resident_by_replica.get(entry.replica_id, 0)
+            if effective_evicted > cur_rep:
+                return False
+            new_rep = cur_rep - effective_evicted + actual_resident_bytes
+            total_res_after = sum(self._resident_by_replica.values()) - cur_rep + new_rep
+            if self._per_replica_cap_bytes is not None and new_rep > self._per_replica_cap_bytes:
+                return False
+            if self._aggregate_cap_bytes is not None and total_res_after > self._aggregate_cap_bytes:
+                return False
+
+            for vid in entry.victim_ids:
+                self._entries_by_id.pop(vid, None)
+            if entry_id is not None:
+                self._entries_by_id[entry_id] = (entry.replica_id, actual_resident_bytes)
+            self._resident_by_replica[entry.replica_id] = new_rep
+            return True
+
+    def release_save(self, reservation_id: str) -> bool:
+        """Release an uncommitted reservation & victim locks (idempotent; True iff released now)."""
+        with self._lock:
+            return self._release_reservation_locked(reservation_id) is not None
 
     def release_replica(self, replica_id: str) -> None:
-        """Drop all resident and uncommitted reservations owned by a closed/retired replica."""
+        """Drop all resident entries, victim locks, and uncommitted reservations owned by a replica."""
         with self._lock:
             self._resident_by_replica.pop(replica_id, None)
-            stale = [rid for rid, (owner, _) in self._pending.items() if owner == replica_id]
-            for rid in stale:
-                self._pending.pop(rid, None)
+            self._reserved_anon_replaced.pop(replica_id, None)
+            stale_res = [rid for rid, p in self._pending.items() if p.replica_id == replica_id]
+            for rid in stale_res:
+                self._release_reservation_locked(rid)
+            stale_entries = [eid for eid, (owner, _) in self._entries_by_id.items() if owner == replica_id]
+            for eid in stale_entries:
+                self._entries_by_id.pop(eid, None)
+                self._locked_victims.pop(eid, None)
