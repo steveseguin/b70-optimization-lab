@@ -5455,6 +5455,49 @@ def _check_release_env_i_smoke_block(
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene.{k}", message=f"Zero-fault/zero-orphan gate failed: live.{k}={lv!r}, hygiene.{k}={hv!r} (both must be 0)"))
 
 
+_LFM25_817_EXPECTED_TURNS: dict[str, tuple[tuple[str, int], ...]] = {
+    "balanced_q8_0": (
+        ("32k_off", 1),
+        ("32k_off", 2),
+        ("32k_off", 3),
+        ("64k_off", 1),
+        ("64k_off", 2),
+        ("64k_off", 3),
+        ("32k_on", 1),
+        ("32k_on", 2),
+    ),
+    "q8_0_xmx_prefill_on": (
+        ("32k_off", 1),
+        ("32k_off", 2),
+        ("64k_off", 1),
+        ("64k_off", 2),
+    ),
+    "exact_q8_0_noxmx": (
+        ("4k_off", 1),
+        ("4k_off", 2),
+        ("4k_off", 3),
+        ("4k_on", 1),
+        ("4k_on", 2),
+        ("32k_off", 1),
+        ("32k_off", 2),
+    ),
+    "lossless_f16_4k": (
+        ("4k_off", 1),
+        ("4k_off", 2),
+        ("4k_off", 3),
+        ("4k_on", 1),
+        ("4k_on", 2),
+    ),
+}
+
+
+def _is_lfm25_817_think_tail_receipt(node: dict[str, Any]) -> bool:
+    if node.get("wave") == "b70-issue817-lfm3-host-cache-think-tail" or node.get("issue") == "#817":
+        return True
+    suites = node.get("suites")
+    return isinstance(suites, dict) and any(k in suites for k in _LFM25_817_EXPECTED_TURNS)
+
+
 def _check_lfm25_817_think_tail_block(
     node: dict[str, Any],
     loc: str,
@@ -5462,21 +5505,27 @@ def _check_lfm25_817_think_tail_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile #817 LFM2.5 host-cache pre-<think> boundary cut receipt (77611b3b07 steve-b70s)."""
+    """Reconcile #817 LFM2.5 host-cache pre-<think> boundary cut receipt fail-closed (#799 c21)."""
+    if not _is_lfm25_817_think_tail_receipt(node):
+        return
     suites = node.get("suites")
-    if not (
-        isinstance(suites, dict)
-        and isinstance(suites.get("balanced_q8_0"), dict)
-        and isinstance(suites.get("exact_q8_0_noxmx"), dict)
-        and isinstance(suites.get("lossless_f16_4k"), dict)
-    ):
+    if not isinstance(suites, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites", message="Missing suites dict on #817 receipt"))
         return
 
     tok_ids = node.get("tokenizer_ids") if isinstance(node.get("tokenizer_ids"), dict) else {}
     tail_off = tok_ids.get("tail_thinking_off") if isinstance(tok_ids.get("tail_thinking_off"), list) else None
     tail_on = tok_ids.get("tail_thinking_on") if isinstance(tok_ids.get("tail_thinking_on"), list) else None
 
-    def _check_turn_row(skey: str, idx: int, row: dict[str, Any], *, is_balanced: bool) -> None:
+    def _check_turn_row(
+        skey: str,
+        idx: int,
+        row: dict[str, Any],
+        *,
+        is_balanced: bool,
+        prev_by_case: dict[str, tuple[int, int]],
+    ) -> None:
         tloc = f"{loc}.suites.{skey}.turns[{idx}]"
         pt = row.get("prompt_tokens")
         nr = row.get("new_restored")
@@ -5485,10 +5534,16 @@ def _check_lfm25_817_think_tail_block(
         np_ms = row.get("new_prefill_ms")
 
         stats["checks"] += 1
-        if _is_int(pt) and pt > 0 and _is_int(nr) and nr >= 0 and _is_int(ne) and ne >= 0 and (nr + ne == pt):
+        if _is_int(pt) and pt > 0 and _is_int(nr) and 0 <= nr <= pt and _is_int(ne) and 0 <= ne <= pt and (nr + ne == pt):
             stats["passed"] += 1
         else:
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.new_restored", message=f"new_restored({nr!r}) + new_evaluated({ne!r}) != prompt_tokens({pt!r})"))
+
+        stats["checks"] += 1
+        if _is_num(np_ms) and float(np_ms) > 0.0:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.new_prefill_ms", message=f"Missing or non-positive new_prefill_ms={np_ms!r}"))
 
         if _is_int(pt) and pt > 0 and _is_int(nr) and _is_num(nhp):
             _verify_close(float(nhp), 100.0 * nr / pt, 0.01, f"{tloc}.new_hit_pct", "lfm25_817_new_hit_pct", f"100*{nr}/{pt}", stats, findings, verified)
@@ -5500,41 +5555,65 @@ def _check_lfm25_817_think_tail_block(
             br = row.get("base_restored")
             bhp = row.get("base_hit_pct")
             bp_ms = row.get("base_prefill_ms")
+            off_ms = row.get("off_prefill_ms")
+            nrest_ms = row.get("new_restore_ms")
             sp_b = row.get("speedup_vs_base_raw")
             exp_cut = row.get("expected_restored_from_prev_cut")
-            if _is_int(pt) and pt > 0 and _is_int(br) and _is_num(bhp):
+            stats["checks"] += 1
+            if _is_num(bp_ms) and float(bp_ms) > 0.0 and _is_num(off_ms) and float(off_ms) > 0.0 and _is_num(nrest_ms) and float(nrest_ms) >= 0.0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.base_prefill_ms", message=f"Invalid balanced timings: base={bp_ms!r}, off={off_ms!r}, restore={nrest_ms!r}"))
+            if _is_int(pt) and pt > 0 and _is_int(br) and 0 <= br <= pt and _is_num(bhp):
                 _verify_close(float(bhp), 100.0 * br / pt, 0.01, f"{tloc}.base_hit_pct", "lfm25_817_base_hit_pct", f"100*{br}/{pt}", stats, findings, verified)
-            if _is_int(exp_cut) and _is_int(nr):
+            else:
                 stats["checks"] += 1
-                if exp_cut == nr:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.base_hit_pct", message=f"Missing/invalid base_restored={br!r} or base_hit_pct={bhp!r}"))
+            # #799 c21: bind expected_restored_from_prev_cut directly to prior turn's (prompt_tokens - tail_len)
+            case_name = row.get("case")
+            turn_num = row.get("turn")
+            tlen = row.get("tail_len")
+            if isinstance(case_name, str) and _is_int(turn_num):
+                expected_from_prev = 0 if turn_num == 1 else (
+                    prev_by_case[case_name][0] - prev_by_case[case_name][1]
+                    if case_name in prev_by_case
+                    else None
+                )
+                stats["checks"] += 1
+                if (
+                    expected_from_prev is not None
+                    and _is_int(exp_cut)
+                    and _is_int(nr)
+                    and exp_cut == expected_from_prev
+                    and nr == exp_cut
+                ):
                     stats["passed"] += 1
                 else:
-                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.expected_restored_from_prev_cut", message=f"expected_restored_from_prev_cut={exp_cut} != new_restored={nr}"))
-            if _is_num(bp_ms) and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_b):
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.expected_restored_from_prev_cut", message=f"expected_restored_from_prev_cut={exp_cut!r} / new_restored={nr!r} != prev_prompt-prev_tail ({expected_from_prev!r})"))
+                if _is_int(pt) and pt > 0 and _is_int(tlen) and tlen in (1, 3):
+                    prev_by_case[case_name] = (pt, tlen)
+            if _is_num(bp_ms) and float(bp_ms) > 0.0 and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_b):
                 recomp_sp = float(bp_ms) / float(np_ms)
                 _verify_close(float(sp_b), recomp_sp, max(0.01, 0.002 * abs(recomp_sp)), f"{tloc}.speedup_vs_base_raw", "lfm25_817_speedup_vs_base", f"{bp_ms}/{np_ms}", stats, findings, verified)
             else:
                 stats["checks"] += 1
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.speedup_vs_base_raw", message=f"Missing/invalid speedup_vs_base_raw={sp_b!r}"))
             tids = row.get("tail_ids")
-            tlen = row.get("tail_len")
-            if isinstance(tids, list) and _is_int(tlen) and tlen in (1, 3):
-                want_tail = tail_off if tlen == 3 else tail_on
-                if want_tail is not None:
-                    stats["checks"] += 1
-                    if tids[-tlen:] == want_tail:
-                        stats["passed"] += 1
-                    else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tail_ids", message=f"tail_ids suffix {tids[-tlen:]!r} != expected {want_tail!r}"))
+            stats["checks"] += 1
+            want_tail = tail_off if tlen == 3 else (tail_on if tlen == 1 else None)
+            if isinstance(tids, list) and _is_int(tlen) and want_tail is not None and len(tids) >= tlen and tids[-tlen:] == want_tail:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tail_ids", message=f"tail_ids={tids!r} (tail_len={tlen!r}) does not match expected {want_tail!r}"))
         else:
             op_ms = row.get("off_prefill_ms")
             sp_o = row.get("speedup_vs_off_raw")
-            if _is_num(op_ms) and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_o):
+            if _is_num(op_ms) and float(op_ms) > 0.0 and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_o):
                 recomp_sp = float(op_ms) / float(np_ms)
                 _verify_close(float(sp_o), recomp_sp, max(0.01, 0.002 * abs(recomp_sp)), f"{tloc}.speedup_vs_off_raw", "lfm25_817_speedup_vs_off", f"{op_ms}/{np_ms}", stats, findings, verified)
             else:
                 stats["checks"] += 1
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.speedup_vs_off_raw", message=f"Missing/invalid speedup_vs_off_raw={sp_o!r}"))
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.speedup_vs_off_raw", message=f"Missing/invalid speedup_vs_off_raw={sp_o!r} or off_prefill_ms={op_ms!r}"))
 
         ep = row.get("exact_parity_vs_off")
         fd = row.get("first_diff")
@@ -5544,32 +5623,43 @@ def _check_lfm25_817_think_tail_block(
         else:
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.exact_parity_vs_off", message=f"exact_parity_vs_off={ep!r} contradicts first_diff={fd!r}"))
 
-    # 1. All 4 suites' turn arrays & aggregates
-    for skey in ("balanced_q8_0", "q8_0_xmx_prefill_on", "exact_q8_0_noxmx", "lossless_f16_4k"):
+    # 1. Require ALL FOUR suites with exact unique (case, turn) tables (#799 c21)
+    for skey, expected_ct in _LFM25_817_EXPECTED_TURNS.items():
         sobj = suites.get(skey)
         if not isinstance(sobj, dict):
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}", message=f"Missing required #817 suite dict {skey!r}"))
             continue
         turns = sobj.get("turns")
         if not isinstance(turns, list) or not turns:
             stats["checks"] += 1
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns", message=f"Missing or empty turns[] in {skey}"))
             continue
+        observed_ct: list[tuple[Any, Any]] = []
+        prev_by_case: dict[str, tuple[int, int]] = {}
         for idx, row in enumerate(turns):
             if isinstance(row, dict):
-                _check_turn_row(skey, idx, row, is_balanced=(skey == "balanced_q8_0"))
+                observed_ct.append((row.get("case"), row.get("turn")))
+                _check_turn_row(skey, idx, row, is_balanced=(skey == "balanced_q8_0"), prev_by_case=prev_by_case)
             else:
                 stats["checks"] += 1
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns[{idx}]", message="Non-dict turn row"))
 
+        stats["checks"] += 1
+        if tuple(observed_ct) == expected_ct:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns", message=f"Incomplete/duplicate/out-of-order {skey} (case, turn) table: observed={observed_ct!r}, expected={list(expected_ct)!r}"))
+
         if skey == "balanced_q8_0":
             ex_cnt = sum(1 for r in turns if isinstance(r, dict) and r.get("exact_parity_vs_off") is True)
             stats["checks"] += 1
-            if sobj.get("total_turns") == len(turns) and sobj.get("exact_matches") == ex_cnt:
+            if sobj.get("total_turns") == len(turns) == len(expected_ct) and sobj.get("exact_matches") == ex_cnt:
                 stats["passed"] += 1
             else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.balanced_q8_0.exact_matches", message=f"exact_matches={sobj.get('exact_matches')!r}/total_turns={sobj.get('total_turns')!r} != recomputed {ex_cnt}/{len(turns)}"))
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.balanced_q8_0.exact_matches", message=f"exact_matches={sobj.get('exact_matches')!r}/total_turns={sobj.get('total_turns')!r} != recomputed {ex_cnt}/{len(expected_ct)}"))
 
-            # #817 c1 retries in balanced_q8_0
+            # #817 c1 retries in balanced_q8_0 (all positive typed fields + nonnegative timings required)
             retries = sobj.get("retries_817_c1")
             if not isinstance(retries, dict) or not {"64k_retry", "32k_retry"}.issubset(retries.keys()):
                 stats["checks"] += 1
@@ -5588,18 +5678,33 @@ def _check_lfm25_817_think_tail_block(
                     ):
                         pv, rsv, ev, hpv = rv.get(p_k), rv.get(r_k), rv.get(e_k), rv.get(hp_k)
                         stats["checks"] += 1
-                        if _is_int(pv) and pv > 0 and _is_int(rsv) and _is_int(ev) and (rsv + ev == pv):
+                        if _is_int(pv) and pv > 0 and _is_int(rsv) and 0 <= rsv <= pv and _is_int(ev) and 0 <= ev <= pv and (rsv + ev == pv):
                             stats["passed"] += 1
                         else:
                             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{r_k}", message=f"{r_k}({rsv!r}) + {e_k}({ev!r}) != {p_k}({pv!r})"))
                         if _is_int(pv) and pv > 0 and _is_int(rsv) and _is_num(hpv):
                             _verify_close(float(hpv), 100.0 * rsv / pv, 0.01, f"{rloc}.{hp_k}", "lfm25_817_retry_hit_pct", f"100*{rsv}/{pv}", stats, findings, verified)
+                        else:
+                            stats["checks"] += 1
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{hp_k}", message=f"Missing/invalid {hp_k}={hpv!r}"))
                     bt2, nt2, sp2 = rv.get("base_t2_prefill_ms"), rv.get("new_t2_prefill_ms"), rv.get("t2_speedup_vs_base_raw")
-                    if _is_num(bt2) and _is_num(nt2) and float(nt2) > 0.0 and _is_num(sp2):
+                    if _is_num(bt2) and float(bt2) > 0.0 and _is_num(nt2) and float(nt2) > 0.0 and _is_num(sp2):
                         recomp_sp2 = float(bt2) / float(nt2)
                         _verify_close(float(sp2), recomp_sp2, max(0.01, 0.002 * abs(recomp_sp2)), f"{rloc}.t2_speedup_vs_base_raw", "lfm25_817_retry_t2_speedup", f"{bt2}/{nt2}", stats, findings, verified)
+                    else:
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.t2_speedup_vs_base_raw", message=f"Missing/invalid retry speedup inputs: base={bt2!r}, new={nt2!r}, sp={sp2!r}"))
                     stats["checks"] += 1
-                    if rv.get("retry_next_tok_match") is True and rv.get("new_t1_next_tok") == rv.get("new_retry_next_tok"):
+                    if (
+                        _is_num(rv.get("new_retry_prefill_ms")) and float(rv["new_retry_prefill_ms"]) > 0.0
+                        and _is_num(rv.get("new_retry_restore_ms")) and float(rv["new_retry_restore_ms"]) >= 0.0
+                        and _is_num(rv.get("new_t2_restore_ms")) and float(rv["new_t2_restore_ms"]) >= 0.0
+                    ):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_prefill_ms", message="Missing/negative retry prefill or restore timings"))
+                    stats["checks"] += 1
+                    if rv.get("retry_next_tok_match") is True and _is_int(rv.get("new_t1_next_tok")) and rv.get("new_t1_next_tok") == rv.get("new_retry_next_tok"):
                         stats["passed"] += 1
                     else:
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.retry_next_tok_match", message=f"retry_next_tok_match={rv.get('retry_next_tok_match')!r}, t1={rv.get('new_t1_next_tok')!r} vs retry={rv.get('new_retry_next_tok')!r}"))
@@ -5613,22 +5718,44 @@ def _check_lfm25_817_think_tail_block(
                 rloc = f"{loc}.suites.{skey}.retry_4k"
                 p1, rr, rh = r4.get("prompt_tokens_t1"), r4.get("new_retry_restored"), r4.get("new_retry_hit_pct")
                 p2, t2r, t2h = r4.get("prompt_tokens_t2"), r4.get("new_t2_restored"), r4.get("new_t2_hit_pct")
-                if _is_int(p1) and p1 > 0 and _is_int(rr) and _is_num(rh):
-                    _verify_close(float(rh), 100.0 * rr / p1, 0.01, f"{rloc}.new_retry_hit_pct", "lfm25_817_exact_retry_hit_pct", f"100*{rr}/{p1}", stats, findings, verified)
-                if _is_int(p2) and p2 > 0 and _is_int(t2r) and _is_num(t2h):
-                    _verify_close(float(t2h), 100.0 * t2r / p2, 0.01, f"{rloc}.new_t2_hit_pct", "lfm25_817_exact_t2_hit_pct", f"100*{t2r}/{p2}", stats, findings, verified)
+                # #799 c21: positive typed prompt_tokens_t1/t2 & constrained restored required (never accept None == None!)
                 stats["checks"] += 1
-                if r4.get("exact_full_retry") is True and rr == p1:
+                if _is_int(p1) and p1 > 0 and _is_int(rr) and 0 <= rr <= p1 and _is_num(rh):
+                    stats["passed"] += 1
+                    _verify_close(float(rh), 100.0 * rr / p1, 0.01, f"{rloc}.new_retry_hit_pct", "lfm25_817_exact_retry_hit_pct", f"100*{rr}/{p1}", stats, findings, verified)
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_restored", message=f"Missing/invalid retry_4k T1 inputs: p1={p1!r}, restored={rr!r}, hit_pct={rh!r}"))
+                stats["checks"] += 1
+                if _is_int(p2) and p2 > 0 and _is_int(t2r) and 0 <= t2r <= p2 and _is_num(t2h):
+                    stats["passed"] += 1
+                    _verify_close(float(t2h), 100.0 * t2r / p2, 0.01, f"{rloc}.new_t2_hit_pct", "lfm25_817_exact_t2_hit_pct", f"100*{t2r}/{p2}", stats, findings, verified)
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_t2_restored", message=f"Missing/invalid retry_4k T2 inputs: p2={p2!r}, restored={t2r!r}, hit_pct={t2h!r}"))
+                stats["checks"] += 1
+                if (
+                    _is_num(r4.get("new_retry_prefill_ms")) and float(r4["new_retry_prefill_ms"]) > 0.0
+                    and _is_num(r4.get("new_t2_prefill_ms")) and float(r4["new_t2_prefill_ms"]) > 0.0
+                    and _is_num(r4.get("off_t2_prefill_ms")) and float(r4["off_t2_prefill_ms"]) > 0.0
+                ):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_prefill_ms", message="Missing or non-positive retry_4k prefill timings"))
+                stats["checks"] += 1
+                if r4.get("exact_full_retry") is True and _is_int(p1) and p1 > 0 and _is_int(rr) and rr == p1:
                     stats["passed"] += 1
                 else:
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.exact_full_retry", message=f"exact_full_retry={r4.get('exact_full_retry')!r} with restored={rr!r} vs p1={p1!r}"))
                 r4_ok = r4.get("exact_parity_vs_off") is True
-            all_turns_exact = all(isinstance(r, dict) and r.get("exact_parity_vs_off") is True for r in turns) and r4_ok
+            all_turns_exact = (
+                tuple(observed_ct) == expected_ct
+                and all(isinstance(r, dict) and r.get("exact_parity_vs_off") is True for r in turns)
+                and r4_ok
+            )
             stats["checks"] += 1
             if sobj.get("all_exact") is True and all_turns_exact:
                 stats["passed"] += 1
             else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.all_exact", message=f"all_exact={sobj.get('all_exact')!r} contradicts turns/retry exact parity ({all_turns_exact})"))
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.all_exact", message=f"all_exact={sobj.get('all_exact')!r} contradicts complete turns/retry exact parity ({all_turns_exact})"))
 
     # 2. v2 dmesg zero-diff/zero-new-faults + honest v1 SIGINT reset disclosure
     dm = node.get("dmesg")
@@ -9467,21 +9594,20 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_bits_e),
         })
 
-    # #817 LFM2.5 host prefix cache pre-<think> boundary cut (77611b3b07 steve-b70s)
-    suites_817 = data.get("suites")
-    if (
-        isinstance(suites_817, dict)
-        and isinstance(suites_817.get("balanced_q8_0"), dict)
-        and isinstance(suites_817.get("exact_q8_0_noxmx"), dict)
-        and isinstance(suites_817.get("lossless_f16_4k"), dict)
-    ):
+    # #817 LFM2.5 host prefix cache pre-<think> boundary cut (77611b3b07 steve-b70s; #799 c21 dynamic counts & fail-closed)
+    if _is_lfm25_817_think_tail_receipt(data):
+        suites_817 = data.get("suites") if isinstance(data.get("suites"), dict) else {}
         f_817: list[AuditFinding] = []
         _check_lfm25_817_think_tail_block(data, "$", {"checks": 0, "passed": 0}, f_817, [])
         gate_817 = "PASS" if not f_817 else "FAIL/INCOMPLETE"
-        bal_s = suites_817["balanced_q8_0"]
-        ex_q8 = suites_817["exact_q8_0_noxmx"]
-        ex_f16 = suites_817["lossless_f16_4k"]
+        bal_s = suites_817.get("balanced_q8_0") if isinstance(suites_817.get("balanced_q8_0"), dict) else {}
+        xmx_s = suites_817.get("q8_0_xmx_prefill_on") if isinstance(suites_817.get("q8_0_xmx_prefill_on"), dict) else {}
+        ex_q8 = suites_817.get("exact_q8_0_noxmx") if isinstance(suites_817.get("exact_q8_0_noxmx"), dict) else {}
+        ex_f16 = suites_817.get("lossless_f16_4k") if isinstance(suites_817.get("lossless_f16_4k"), dict) else {}
         bal_turns = [t for t in (bal_s.get("turns") or []) if isinstance(t, dict)]
+        xmx_turns = [t for t in (xmx_s.get("turns") or []) if isinstance(t, dict)]
+        q8_turns = [t for t in (ex_q8.get("turns") or []) if isinstance(t, dict)]
+        f16_turns = [t for t in (ex_f16.get("turns") or []) if isinstance(t, dict)]
         w32 = [t for t in bal_turns if str(t.get("case", "")).startswith("32k_") and _is_int(t.get("turn")) and t["turn"] >= 2]
         w64 = [t for t in bal_turns if str(t.get("case", "")).startswith("64k_") and _is_int(t.get("turn")) and t["turn"] >= 2]
         ret_s = bal_s.get("retries_817_c1") if isinstance(bal_s.get("retries_817_c1"), dict) else {}
@@ -9501,19 +9627,26 @@ def extract_wave8_highlights(
                 s_parts_817.append(f"64K warm={min(h64):.2f}%-{max(h64):.2f}% ({min(sp64):.1f}x-{max(sp64):.1f}x vs BASE)")
         if _is_num(r64.get("t2_speedup_vs_base_raw")) and _is_num(r32.get("t2_speedup_vs_base_raw")):
             s_parts_817.append(f"#817 c1 retries: 64k={float(r64['t2_speedup_vs_base_raw']):.1f}x / 32k={float(r32['t2_speedup_vs_base_raw']):.1f}x")
-        ex_q8_n = len(ex_q8.get("turns") or []) + (1 if isinstance(ex_q8.get("retry_4k"), dict) else 0)
-        ex_f16_n = len(ex_f16.get("turns") or []) + (1 if isinstance(ex_f16.get("retry_4k"), dict) else 0)
+        bal_ex = sum(1 for t in bal_turns if t.get("exact_parity_vs_off") is True)
+        xmx_ex = sum(1 for t in xmx_turns if t.get("exact_parity_vs_off") is True)
+        q8_r4 = ex_q8.get("retry_4k") if isinstance(ex_q8.get("retry_4k"), dict) else None
+        f16_r4 = ex_f16.get("retry_4k") if isinstance(ex_f16.get("retry_4k"), dict) else None
+        q8_tot = len(q8_turns) + (1 if q8_r4 is not None else 0)
+        q8_ex = sum(1 for t in q8_turns if t.get("exact_parity_vs_off") is True) + (1 if q8_r4 and q8_r4.get("exact_parity_vs_off") is True else 0)
+        f16_tot = len(f16_turns) + (1 if f16_r4 is not None else 0)
+        f16_ex = sum(1 for t in f16_turns if t.get("exact_parity_vs_off") is True) + (1 if f16_r4 and f16_r4.get("exact_parity_vs_off") is True else 0)
         s_parts_817.append(
-            f"parity: balanced={bal_s.get('exact_matches')}/{bal_s.get('total_turns')}, "
-            f"exact_q8_0_noxmx={ex_q8_n}/{ex_q8_n} ({ex_q8.get('all_exact')}), "
-            f"lossless_f16_4k={ex_f16_n}/{ex_f16_n} ({ex_f16.get('all_exact')})"
+            f"parity: balanced={bal_ex}/{len(bal_turns)}, "
+            f"xmx_on={xmx_ex}/{len(xmx_turns)}, "
+            f"exact_q8_0_noxmx={q8_ex}/{q8_tot} ({ex_q8.get('all_exact')}), "
+            f"lossless_f16_4k={f16_ex}/{f16_tot} ({ex_f16.get('all_exact')})"
         )
         s_parts_817.append(
             f"v2 dmesg DIFF={dm_s.get('v2_3suite_diff')}/{dm_s.get('q8_noxmx_diff')}, "
             f"new_faults={dm_s.get('v2_3suite_new_faults')}/{dm_s.get('q8_noxmx_new_faults')}"
         )
         cav_817: list[str] = [
-            "Balanced 64k_off T1 (restored=0) had first_diff=11 (next_tok=597 matched) from XMX M>=8 vs M=3 tail split; exact_q8_0_noxmx (8/8) & lossless_f16_4k (6/6) prove exact token-stream parity"
+            f"Direct pipe suite (not HTTP TTFT): balanced {bal_ex}/{len(bal_turns)} & xmx_on {xmx_ex}/{len(xmx_turns)} exact (XMX M>=8 vs M<8 tail split); exact_q8_0_noxmx ({q8_ex}/{q8_tot}) & lossless_f16_4k ({f16_ex}/{f16_tot}) exact token-stream parity"
         ]
         if isinstance(dm_s.get("v1_prior_disclosure"), str) and dm_s["v1_prior_disclosure"].strip():
             cav_817.append(_sanitize_md_text(dm_s["v1_prior_disclosure"], 240))

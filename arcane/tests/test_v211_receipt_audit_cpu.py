@@ -3341,7 +3341,7 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             "32K warm=99.82%-99.86% (27.2x-27.7x vs BASE)",
             "64K warm=99.91%-99.92% (61.5x-61.9x vs BASE)",
             "#817 c1 retries: 64k=62.4x / 32k=26.6x",
-            "balanced=7/8, exact_q8_0_noxmx=8/8 (True), lossless_f16_4k=6/6 (True)",
+            "parity: balanced=7/8, xmx_on=1/4, exact_q8_0_noxmx=8/8 (True), lossless_f16_4k=6/6 (True)",
             "v2 dmesg DIFF=0/0, new_faults=0/0",
             "SIGINT",
         ):
@@ -3353,11 +3353,28 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("hit_pct_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_hit_pct", 99.99)),
             ("speedup_vs_base_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("speedup_vs_base_raw", 90.0)),
             ("cut_overlap_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("expected_restored_from_prev_cut", 57000)),
+            ("cut_both_mutated_vs_prev_799c21", lambda d: (
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("expected_restored_from_prev_cut", 29000),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_restored", 29000),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_evaluated", 207),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_hit_pct", 100.0 * 29000 / 29207),
+            )),
             ("tail_ids_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][0].__setitem__("tail_ids", [207, 1, 2, 3])),
             ("exact_parity_vs_first_diff_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][3].__setitem__("exact_parity_vs_off", True)),
             ("retry_64k_speedup_lie", lambda d: d["suites"]["balanced_q8_0"]["retries_817_c1"]["64k_retry"].__setitem__("t2_speedup_vs_base_raw", 99.0)),
             ("exact_noxmx_all_exact_lie", lambda d: d["suites"]["exact_q8_0_noxmx"]["turns"][6].__setitem__("exact_parity_vs_off", False)),
             ("lossless_retry_not_full", lambda d: d["suites"]["lossless_f16_4k"]["retry_4k"].__setitem__("new_retry_restored", 1500)),
+            ("missing_xmx_on_suite_799c21", lambda d: d["suites"].pop("q8_0_xmx_prefill_on", None)),
+            ("dropped_divergent_row_799c21", lambda d: (
+                d["suites"]["balanced_q8_0"]["turns"].pop(3),
+                d["suites"]["balanced_q8_0"].__setitem__("total_turns", 7),
+                d["suites"]["balanced_q8_0"].__setitem__("exact_matches", 7),
+            )),
+            ("retry_4k_omitted_none_eq_none_799c21", lambda d: (
+                d["suites"]["exact_q8_0_noxmx"]["retry_4k"].pop("prompt_tokens_t1", None),
+                d["suites"]["exact_q8_0_noxmx"]["retry_4k"].pop("new_retry_restored", None),
+            )),
+            ("negative_prefill_timing_799c21", lambda d: d["suites"]["balanced_q8_0"]["turns"][0].__setitem__("new_prefill_ms", -1.0)),
             ("dmesg_v2_nonzero_fault", lambda d: (d["dmesg"].__setitem__("v2_3suite_faults_after", 12), d["dmesg"].__setitem__("v2_3suite_new_faults", 1))),
             ("missing_v1_sigint_disclosure", lambda d: d["dmesg"].__setitem__("v1_prior_disclosure", "")),
         ):
@@ -3367,17 +3384,26 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave #817 mutation {label} must fail closed")
 
-        # Verify renderer uses exact audit predicate (tampered #817 receipt emits gate=FAIL/INCOMPLETE, never gate=PASS).
-        bad_817 = json.loads(json.dumps(base))
-        bad_817["suites"]["balanced_q8_0"]["turns"][4]["speedup_vs_base_raw"] = 99.9
-        with tempfile.TemporaryDirectory() as td:
-            p_bad = Path(td) / "lfm817-bad.json"
-            p_bad.write_text(json.dumps(bad_817), encoding="utf-8")
-            rep_bad = audit.run_audit([(p_bad, "results/lfm817-bad.json")], "wave-gs-817-bad")
-            self.assertFalse(rep_bad["summary"]["all_clean"])
-            md_bad = audit.render_summary_markdown(rep_bad)
-            self.assertIn("gate=FAIL/INCOMPLETE", md_bad)
-            self.assertNotIn("gate=PASS", md_bad)
+        # Verify renderer uses exact audit predicate & dynamic counts on all #799 c21 negative controls.
+        for rlabel, rmutate, extra_assert in (
+            ("speedup_tamper", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("speedup_vs_base_raw", 99.9), None),
+            ("missing_xmx_on_suite", lambda d: d["suites"].pop("q8_0_xmx_prefill_on", None), "xmx_on=0/0"),
+            ("dropped_divergent_64k_t1", lambda d: (d["suites"]["balanced_q8_0"]["turns"].pop(3), d["suites"]["balanced_q8_0"].__setitem__("total_turns", 7), d["suites"]["balanced_q8_0"].__setitem__("exact_matches", 7)), "balanced=7/7"),
+            ("truncated_exact_q8", lambda d: d["suites"]["exact_q8_0_noxmx"]["turns"].pop(6), "exact_q8_0_noxmx (7/7)"),
+        ):
+            with self.subTest(lfm25_817_render_mutation=rlabel):
+                bad_817 = json.loads(json.dumps(base))
+                rmutate(bad_817)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "lfm817-bad.json"
+                    p_bad.write_text(json.dumps(bad_817), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/lfm817-bad.json")], f"wave-gt-817-{rlabel}")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    if extra_assert is not None:
+                        self.assertIn(extra_assert, md_bad, rlabel)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
