@@ -1290,6 +1290,68 @@ class TestWaveFAW75M5MPolicyAndTelemetry(unittest.TestCase):
         finally:
             cli.close()
 
+    def test_wave_gn_hex_pipe_decode_and_suite_b_fixture_aware_quality_gate(self) -> None:
+        tools_dir = str(REPO_ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import v211_receipt_audit as audit
+
+        # 1. Verify _OfflineMiniCpmOPipeTransport emits `@@HEX ` (matching tokenizer_pipe.hpp:144)
+        #    and _pipe_fed_and_gen decodes BOTH `@@HEX ` and legacy `@@TXT `.
+        tok = harness._OfflineMiniCpmOTokenizer()
+        tr_hex = harness._OfflineMiniCpmOPipeTransport(tok=tok, token_hint_by_cap={9: "ARCANE IDE OCR-1920X1080"})
+        cli_hex = bv.EnginePipeClient(["stub"], transport=tr_hex, vision_framing="minicpmo5")
+        try:
+            gen_hex = harness._pipe_fed_and_gen(cli_hex, [100, 101], max_tokens=16, reset_first=True)
+            self.assertIn("ARCANE IDE OCR-1920X1080", gen_hex["text"])
+        finally:
+            cli_hex.close()
+
+        # 2. Realistic live Suite B replies:
+        #    - cap=1/4 degraded OCR ("RIDE IOC=1320438800", ws_ci_recall=0)
+        #    - cap=9 full-detail OCR ("ARCANE IDE OCR-1920X1080 CRC-0x9254 SEED=7951", ws_ci_recall > 0)
+        #    - photo_synthetic honest no-text reply ("There are no visible strings in the provided image.", ws_ci_recall=0)
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        real_cap_hints = {
+            1: "RIDE IOC=1320438800 CRC=82634",
+            4: "ARCANE IDE - OCR=1920x1080 CRC=0x3254",
+            9: f"ARCANE IDE {ocr_fx.expected_tokens[0]} {ocr_fx.expected_tokens[1]}",
+        }
+        tr_b = harness._OfflineMiniCpmOPipeTransport(tok=tok, token_hint_by_cap=real_cap_hints)
+        cli_b = bv.EnginePipeClient(["stub"], transport=tr_b, vision_framing="minicpmo5")
+        try:
+            sb_real = harness.run_suite_b_795_per_cap(cli_b, server_url=None, caps=(1, 4, 9), max_tokens=128)
+        finally:
+            cli_b.close()
+        self.assertTrue(sb_real["ok"], sb_real)
+        ocr_cap9 = next(c for c in sb_real["cohorts"] if c["transport"] == "pipe_I" and c["fixture"] == "ocr_ui" and c["cap"] == 9)
+        ocr_cap1 = next(c for c in sb_real["cohorts"] if c["transport"] == "pipe_I" and c["fixture"] == "ocr_ui" and c["cap"] == 1)
+        photo_cap9 = next(c for c in sb_real["cohorts"] if c["transport"] == "pipe_I" and c["fixture"] == "photo_synthetic" and c["cap"] == 9)
+        self.assertGreater(ocr_cap9["summary"]["ws_ci_recall"], 0.0)
+        self.assertGreaterEqual(ocr_cap9["summary"]["ws_ci_recall"], ocr_cap1["summary"]["ws_ci_recall"])
+        self.assertEqual(photo_cap9["summary"]["ws_ci_recall"], 0.0)
+        self.assertTrue(photo_cap9["records"][0]["gates"]["quality_ok"])
+
+        # 3. ocr_ui at full detail (cap=9) with 0.0 recall MUST STILL FAIL CLOSED!
+        tr_bad9 = harness._OfflineMiniCpmOPipeTransport(
+            tok=tok, token_hint_by_cap={9: "There are no visible strings in the provided image."}
+        )
+        cli_bad9 = bv.EnginePipeClient(["stub"], transport=tr_bad9, vision_framing="minicpmo5")
+        try:
+            sb_bad9 = harness.run_suite_b_795_per_cap(cli_bad9, server_url=None, caps=(9,), max_tokens=128)
+        finally:
+            cli_bad9.close()
+        self.assertFalse(sb_bad9["ok"])
+        bad_ocr9 = next(c for c in sb_bad9["cohorts"] if c["transport"] == "pipe_I" and c["fixture"] == "ocr_ui" and c["cap"] == 9)
+        ok_photo9 = next(c for c in sb_bad9["cohorts"] if c["transport"] == "pipe_I" and c["fixture"] == "photo_synthetic" and c["cap"] == 9)
+        self.assertFalse(bad_ocr9["records"][0]["gates"]["quality_ok"])
+        self.assertTrue(ok_photo9["records"][0]["gates"]["quality_ok"])
+
+        # 4. v211_receipt_audit reconciles the realistic Suite B output with 0 discrepancies!
+        doc = {"schema": harness.SCHEMA_VERSION, "mode": "live", "ok": True, "suites": {"B": sb_real}}
+        _, _, findings, _ = audit.check_arithmetic(doc)
+        self.assertEqual(findings, [], findings)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
