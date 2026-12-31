@@ -1,0 +1,119 @@
+{
+  "schema_version": "v2.11-turind8-wavefg-live-804-810-verify-receipt",
+  "wave": "b70-wavefg-live-804-810-verify-turind8",
+  "host": "steve-TURIND8-2L2T",
+  "timestamp_utc": "2026-12-31T03:34:06.979282+00:00",
+  "head_commit": "ca5a2ca32fa8b894054174f2993db07291d09502",
+  "wave_fg_commit_included": "97d43d4aca",
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "omni_binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); protocol/correctness only, NO vision speed claims",
+  "vision_speed_claims": false,
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_pre": "s=6bd30a0fa64c403f890aac797e458158;i=7be3d1;b=b687bd06aa244071a66781c6ee32399a;m=1be99f136d;t=663e400e08046;x=b83ccc0b8be18903",
+    "journal_fault_count_pre": 16,
+    "journal_fault_count_post": 16,
+    "journal_fault_delta": 0,
+    "journal_fault_filter": "grep -icE 'xe.*fault|pagefault|catastrophic|ban|reset failed|engine reset|gpu hang|page fault'",
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_post_wave_mib": 4061.6,
+    "swap_free_post_wave_mib": 21899.5,
+    "absolute_path_substrings": 0
+  },
+  "part1_804_comment_11_strtoll_and_canonical_env": {
+    "case_1a_whitespace_plus_256": {
+      "inherited_env": {
+        "B70_HOST_CACHE_MB": "  +256"
+      },
+      "child_proc_environ_host_cache": {
+        "B70_HOST_CACHE_MB": "  +256"
+      },
+      "health_per_replica_cap_mib": 256,
+      "health_cap_source": "user_explicit",
+      "health_explicit_override": true,
+      "health_status": "ok",
+      "engine_log": "[Muse] Host prefix cache enabled (budget=256 MiB, min_tokens=16, pageable ring)",
+      "smoke_http_status": 200,
+      "pass": true
+    },
+    "case_1b_negative_one_disabled": {
+      "inherited_env": {
+        "B70_HOST_CACHE_MB": "-1"
+      },
+      "child_proc_environ_host_cache": {
+        "B70_HOST_CACHE_MB": "-1"
+      },
+      "health_per_replica_cap_mib": 0,
+      "health_cap_source": "user_explicit",
+      "health_explicit_override": true,
+      "health_status": "disabled",
+      "engine_log": null,
+      "engine_log_note": "Host prefix cache disabled (zero 'Host prefix cache enabled' line emitted; Loaded VRAM=14.37 GiB in 5.94s)",
+      "smoke_http_status": 200,
+      "pass": true
+    },
+    "case_1c_bare_source_override_no_planner_mb": {
+      "inherited_env": {
+        "B70_HOST_CACHE_SOURCE": "planner_auto",
+        "B70_HOST_CACHE_MB": "256"
+      },
+      "child_proc_environ_host_cache": {
+        "B70_HOST_CACHE_MB": "256"
+      },
+      "health_per_replica_cap_mib": 256,
+      "health_cap_source": "user_explicit",
+      "health_explicit_override": true,
+      "health_status": "ok",
+      "engine_log": "[Muse] Host prefix cache enabled (budget=256 MiB, min_tokens=16, pageable ring)",
+      "smoke_http_status": 200,
+      "pass": true
+    }
+  },
+  "part2_810_comment_3_tombstone_and_autoswitch": {
+    "case_2a_unload_all_tombstone": {
+      "auto_switch": false,
+      "unload_all_http": 200,
+      "unload_all_ms": 700.17,
+      "retired_muse_http_status": 404,
+      "retired_muse_http_error_code": "model_not_found",
+      "retired_muse_ws_status": 404,
+      "retired_muse_ws_error_code": "model_not_found",
+      "sole_omni_http_status": 200,
+      "sole_omni_http_ms": 254.55,
+      "pass": true
+    },
+    "case_2b_auto_switch_reload": {
+      "auto_switch": true,
+      "unload_muse_http": 200,
+      "unload_muse_ms": 692.88,
+      "auto_switch_muse_http_status": 200,
+      "auto_switch_muse_elapsed_ms": 10786.44,
+      "omni_pid_before": 1808758,
+      "omni_pid_after": null,
+      "omni_pid_unchanged": false,
+      "omni_post_http_status": 200,
+      "omni_post_http_ms": 13283.29,
+      "daemon_sigterm": {
+        "sigterm_to_exit_s": 0.564,
+        "returncode": 0,
+        "forced_sigkill": false,
+        "orphans_after_exit": [],
+        "journal_fault_delta": 0
+      },
+      "core_reload_no_misroute_pass": true,
+      "ux_caveat": "Under auto_switch=True, requesting retired 'muse' cleanly avoided misrouting to 'omni' and auto-reloaded 'muse' (HTTP 200, 10,786.44 ms). However, auto_switch uses single-slot replacement (default card 0, LOSSLESS, keep_existing=False), so it unloaded Card-4 'omni' (PID 1808758 -> None) and placed 'muse-glimmer-1.5-30b' on card 0 LOSSLESS; the subsequent 'omni' request auto-switched back to 'minicpm-o-5.5' on card 0 LOSSLESS (without --omni, HTTP 200, 13,283.29 ms). Worth noting as a follow-up UX refinement for multi-card auto_switch."
+    }
+  },
+  "verdict": {
+    "all_3_804_c11_seals_pass": true,
+    "seal_810_c3_unload_all_tombstone_pass": true,
+    "seal_810_c3_auto_switch_reload_no_misroute_pass": true,
+    "auto_switch_retained_omni_pid_unchanged": false,
+    "zero_kernel_faults": true,
+    "summary": "Wave FG (97d43d4aca) verified live on Cards 4..5 silicon: #804 #11 3/3 PASS ('  +256' -> 256 MiB user_explicit matching engine log; '-1' -> 0/disabled matching engine; bare planner_auto + 256 -> user_explicit with SOURCE scrubbed); #810 #3 unload_all + sole omni -> retired 'muse' returns 404 model_not_found on HTTP & WS (sole omni 200); auto_switch=True cleanly auto-reloads retired 'muse' (HTTP 200, 10,786 ms) with 0 misroutes, while disclosing real UX finding that auto_switch replaces the existing slot onto card 0 LOSSLESS (omni PID 1808758 unloaded, then re-switched on follow-up). Graceful SIGTERM 0.564 s (rc=0, orphans=0, journal_fault_delta=0). Post-wave MemAvailable=4,061.6 MiB."
+  }
+}
