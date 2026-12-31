@@ -32,9 +32,11 @@ TILE_ROWS, TILE_COLS, MAX_K = 16, 256, 1 << 20
 # scale_byte locates the scale in a native block. Only the vector generator uses it.
 TileType = namedtuple("TileType", "type_id block_elems block_bytes block_hw dword_fields scale_byte")
 TILE_TYPES = {
+    "Q4_0": TileType(2, 32, 18, 72, 32, 0),
     "Q2_K": TileType(10, 256, 84, 42, 21, 80),
     "Q3_K": TileType(11, 256, 110, 55, 27, 108),
     "Q4_K": TileType(12, 256, 144, 72, 36, 0),
+    "Q6_K": TileType(14, 256, 210, 105, 52, 208),
     "IQ2_XXS": TileType(16, 256, 66, 33, 16, 0),
     "IQ2_XS": TileType(17, 256, 74, 37, 18, 0),
     "IQ3_XXS": TileType(18, 256, 98, 49, 24, 0),
@@ -45,6 +47,7 @@ TILE_TYPES = {
     "IQ1_M": TileType(29, 256, 56, 28, 14, 48),
     "MXFP4": TileType(39, 32, 17, 68, 34, 0),
     "Q2_0": TileType(42, 64, 18, 36, 16, 0),
+    "MXFP8": TileType(44, 32, 33, 132, 66, 0),
 }
 
 
@@ -95,9 +98,9 @@ def raw_field(name, d):
         return 1 + 4 * d if d < 8 else 3 + 4 * (d - 8)
     if name == "IQ4_XS":
         return 4 + 2 * d if d < 32 else 2
-    if name in ("IQ1_M", "MXFP4"):
+    if name in ("IQ1_M", "MXFP4", "Q6_K", "MXFP8"):
         return 2 * d
-    if name == "Q2_0":
+    if name in ("Q2_0", "Q4_0"):
         return 9 * (d // 4) + 1 + 2 * (d % 4)
     return 1 + 2 * d  # IQ1_S, IQ2_XS, IQ2_S, IQ3_XXS
 
@@ -110,9 +113,9 @@ def raw_pos(name, i):
     tail = i - 32 * t.dword_fields
     if tail < 0:
         return i % 32 // 2, raw_field(name, i // 32) + i % 2
-    if name == "Q3_K":
+    if name in ("Q3_K", "Q6_K"):
         return tail % 16, t.block_hw - 1
-    return tail % 16, tail // 16 * (9 if name == "Q2_0" else 1)
+    return tail % 16, tail // 16 * (9 if name in ("Q2_0", "Q4_0") else 1)
 
 
 def bijective(name):
@@ -217,8 +220,8 @@ def generate_raw(layout, type_name, rows, cols):
         z = (z ^ (z >> 27)) * 0x94d049bb133111eb & mask
         raw.append((z ^ (z >> 31)) & 0xff)
     for block, value in zip(range(size // stride), SCALE_PATTERNS):
-        # MXFP4 has a one-byte scale. It gets the high byte of the pattern.
-        field = value.to_bytes(2, "little")[1:] if type_name == "MXFP4" else value.to_bytes(2, "little")
+        # MXFP4 and MXFP8 have a one-byte E8M0 scale. They get the high byte of the pattern.
+        field = value.to_bytes(2, "little")[1:] if type_name in ("MXFP4", "MXFP8") else value.to_bytes(2, "little")
         at = block * stride + scale
         raw[at:at + len(field)] = field
     return bytes(raw)

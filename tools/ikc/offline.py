@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import re
 import struct
+import sys
 
 from .cli import profile
 from .common import gate, number, read_json
@@ -23,27 +24,82 @@ def _backend(name, method):
     return module if hasattr(module, method) else None
 
 
+def _build_sarif_findings(code, row, sarif_uri):
+    status = row.get("status")
+    level = None
+    if status == "warn" or code == 5:
+        level = "warning"
+    elif code == 1 or status == "fail":
+        level = "error"
+    if level is None:
+        return []
+    findings = []
+    # Emit line-accurate SARIF entries for log diagnostics with spill or scratch findings.
+    for hit in row.get("diagnostics") or []:
+        if not isinstance(hit, dict):
+            continue
+        kind = hit.get("kind", "spill")
+        h_bytes = hit.get("bytes") or 0
+        h_scratch = hit.get("scratch_bytes") or 0
+        if kind == "spill" and h_bytes > 0:
+            hit_level = "error"
+            msg = f"register spill ({h_bytes} bytes): {hit.get('text', '')}".strip()
+        elif kind == "scratch" and h_scratch > 0:
+            hit_level = "warning"
+            msg = f"scratch memory usage ({h_scratch} bytes): {hit.get('text', '')}".strip()
+        else:
+            continue
+        phys = dict(artifactLocation=dict(uri=sarif_uri))
+        if isinstance(hit.get("line"), int) and hit["line"] > 0:
+            phys["region"] = dict(startLine=hit["line"])
+        findings.append(dict(
+            ruleId="resource-audit",
+            level=hit_level,
+            message=dict(text=msg),
+            locations=[dict(physicalLocation=phys)],
+        ))
+    if findings:
+        return findings
+    return [dict(
+        ruleId="resource-audit",
+        level=level,
+        message=dict(text=row.get("error") or str(status or "finding")),
+        locations=[dict(physicalLocation=dict(artifactLocation=dict(uri=sarif_uri)))],
+    )]
+
+
 @gate
 def scan(args):
-    """Inspect an artifact or build log without executing it."""
+    """Inspect an artifact or raw compiler build log without executing it."""
     backend = _backend(args.profile, "probe")
     if not backend:
         return 5, dict(status="unsupported", profile_id=args.profile)
-    blob = args.artifact.read_bytes()
-    code, row = backend.probe(blob, getattr(args, "exit_code", None))
+    artifact = getattr(args, "artifact", None)
+    log_file = getattr(args, "log_file", None)
+    if artifact is not None and log_file is not None:
+        raise ValueError("provide either a positional artifact or --log, not both")
+    if artifact is None and log_file is None:
+        raise ValueError("provide a positional artifact or --log FILE_OR_DASH")
+    if log_file is not None:
+        if log_file == "-":
+            blob = sys.stdin.buffer.read()
+            sarif_uri = "stdin"
+        else:
+            log_path = Path(log_file)
+            blob = log_path.read_bytes()
+            sarif_uri = log_path.resolve().as_uri()
+    else:
+        blob = artifact.read_bytes()
+        sarif_uri = artifact.resolve().as_uri()
+    exit_code = getattr(args, "exit_code", None)
+    if log_file is not None and hasattr(backend, "probe_log"):
+        code, row = backend.probe_log(blob, exit_code)
+    else:
+        code, row = backend.probe(blob, exit_code)
     row.update(profile_id=args.profile, sha256=hashlib.sha256(blob).hexdigest())
     sarif_path = getattr(args, "sarif", None)
     if sarif_path:
-        status = row.get("status")
-        level = None
-        if status == "warn" or code == 5:
-            level = "warning"
-        elif code == 1 or status == "fail":
-            level = "error"
-        findings = [] if level is None else [dict(
-            ruleId="resource-audit", level=level,
-            message=dict(text=row.get("error") or str(status or "finding")),
-            locations=[dict(physicalLocation=dict(artifactLocation=dict(uri=args.artifact.resolve().as_uri())))])]
+        findings = _build_sarif_findings(code, row, sarif_uri)
         sarif = dict(version="2.1.0", runs=[dict(tool=dict(driver=dict(name="IKC")), results=findings)])
         sarif_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n",
                               encoding="utf-8", newline="\n")

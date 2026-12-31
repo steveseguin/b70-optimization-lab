@@ -82,6 +82,47 @@ static float fp16_to_f32(uint16_t h) {
     return out;
 }
 
+static float e8m0_to_f32(uint8_t e) {
+    uint32_t bits;
+    float out;
+    if (e == 255u) {
+        bits = 0x7FC00000u;
+    } else if (e == 0u) {
+        bits = 0x00400000u; /* 2^-127 */
+    } else {
+        bits = ((uint32_t)e) << 23;
+    }
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static float e4m3fn_to_f32(uint8_t code) {
+    uint32_t sign = ((uint32_t)(code & 0x80u)) << 24;
+    uint32_t exp = (uint32_t)((code >> 3) & 0x0Fu);
+    uint32_t man = (uint32_t)(code & 0x07u);
+    uint32_t bits;
+    float out;
+    if (exp == 15u && man == 7u) {
+        bits = sign | 0x7FC00000u;
+    } else if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 121u; /* 127 - 6 */
+            while ((man & 0x08u) == 0u) {
+                man <<= 1;
+                e--;
+            }
+            man &= 0x07u;
+            bits = sign | (e << 23) | (man << 20);
+        }
+    } else {
+        bits = sign | ((exp + 120u) << 23) | (man << 20);
+    }
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 static int parse_positive_i32(const char *s, int32_t *out) {
     char *end = NULL;
     long v;
@@ -143,9 +184,11 @@ static int lookup_xetile16_type(const char *name, uint32_t *out_type) {
         const char *name;
         uint32_t id;
     } table[] = {
+        {"Q4_0", IKC_XETILE16_Q4_0},
         {"Q2_K", IKC_XETILE16_Q2_K},
         {"Q3_K", IKC_XETILE16_Q3_K},
         {"Q4_K", IKC_XETILE16_Q4_K},
+        {"Q6_K", IKC_XETILE16_Q6_K},
         {"IQ2_XXS", IKC_XETILE16_IQ2_XXS},
         {"IQ2_XS", IKC_XETILE16_IQ2_XS},
         {"IQ3_XXS", IKC_XETILE16_IQ3_XXS},
@@ -156,6 +199,7 @@ static int lookup_xetile16_type(const char *name, uint32_t *out_type) {
         {"IQ1_M", IKC_XETILE16_IQ1_M},
         {"MXFP4", IKC_XETILE16_MXFP4},
         {"Q2_0", IKC_XETILE16_Q2_0},
+        {"MXFP8", IKC_XETILE16_MXFP8},
     };
     size_t i;
     for (i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
@@ -389,6 +433,257 @@ static int run_oracle_xetile16_q4_k(int32_t M, int32_t N, int32_t K,
     return ok ? 0 : 2;
 }
 
+/* Mode 2c: Direct xetile16_v0 Q4_0 GEMV kernel (reads coalesced 16x256 tiles directly) */
+static int run_oracle_xetile16_q4_0(int32_t M, int32_t N, int32_t K,
+                                    const char *w_path, const char *x_path, const char *y_path) {
+    size_t band_bytes, bands, w_bytes, tiles_per_row;
+    size_t x_bytes = (size_t)M * (size_t)K * 4u;
+    size_t y_bytes = (size_t)M * (size_t)N * 4u;
+    uint8_t *w = NULL, *x_buf = NULL, *y_buf = NULL;
+    int32_t m, n;
+    int ok;
+
+    if (!ikc_xetile16_valid_shape(IKC_XETILE16_Q4_0, N, K)) {
+        fprintf(stderr, "invalid xetile16 Q4_0 oracle shape %dx%d\n", (int)N, (int)K);
+        return 2;
+    }
+    band_bytes = ikc_xetile16_required_scratch_hw(IKC_XETILE16_Q4_0, K) * 2u;
+    bands = (size_t)(N / IKC_XETILE16_ROWS);
+    w_bytes = bands * band_bytes;
+    tiles_per_row = (size_t)(K / IKC_XETILE16_COLS);
+
+    w = read_exact_file(w_path, w_bytes);
+    if (!w) return 2;
+    x_buf = read_exact_file(x_path, x_bytes);
+    if (!x_buf) {
+        free(w);
+        return 2;
+    }
+    y_buf = (uint8_t *)malloc(y_bytes);
+    if (!y_buf) {
+        free(w);
+        free(x_buf);
+        return 2;
+    }
+
+    for (m = 0; m < M; ++m) {
+        const uint8_t *x_row = x_buf + (size_t)m * (size_t)K * 4u;
+        for (n = 0; n < N; ++n) {
+            const size_t band = (size_t)(n / 16);
+            const size_t lane = (size_t)(n % 16);
+            size_t t;
+            float acc = 0.0f;
+            for (t = 0; t < tiles_per_row; ++t) {
+                /* 72 halfwords * 16 rows * 2 bytes = 2304 bytes per tile:
+                 *   dword fields 0..31 (2048 B): 8 sub-blocks * 4 dwords of qs[16]
+                 *   tail halfwords 0..7 (256 B): 8 sub-block FP16 scales */
+                const uint8_t *tile = w + (band * tiles_per_row + t) * (72u * 16u * 2u);
+                const uint8_t *tail = tile + (32u * 16u * 4u);
+                const uint8_t *xt = x_row + t * 256u * 4u;
+                size_t sb, dw, b;
+                for (sb = 0; sb < 8u; ++sb) {
+                    float d = fp16_to_f32(read_u16_le(tail + (sb * 16u + lane) * 2u));
+                    const uint8_t *xs = xt + sb * 32u * 4u;
+                    float block_dot = 0.0f;
+                    for (dw = 0; dw < 4u; ++dw) {
+                        uint32_t qw = read_u32_le(tile + ((sb * 4u + dw) * 16u + lane) * 4u);
+                        for (b = 0; b < 4u; ++b) {
+                            uint32_t bv = (qw >> (8u * b)) & 0xFFu;
+                            int32_t q_lo = (int32_t)(bv & 0x0Fu) - 8;
+                            int32_t q_hi = (int32_t)(bv >> 4) - 8;
+                            size_t idx = dw * 4u + b;
+                            block_dot += (float)q_lo * read_f32_le(xs + idx * 4u);
+                            block_dot += (float)q_hi * read_f32_le(xs + (idx + 16u) * 4u);
+                        }
+                    }
+                    acc += d * block_dot;
+                }
+            }
+            write_f32_le(y_buf + ((size_t)m * (size_t)N + (size_t)n) * 4u, acc);
+        }
+    }
+
+    ok = write_exact_file(y_path, y_buf, y_bytes);
+    free(w);
+    free(x_buf);
+    free(y_buf);
+    return ok ? 0 : 2;
+}
+
+/* Mode 2d: Direct xetile16_v0 Q6_K GEMV kernel (reads coalesced 16x256 tiles directly) */
+static int run_oracle_xetile16_q6_k(int32_t M, int32_t N, int32_t K,
+                                    const char *w_path, const char *x_path, const char *y_path) {
+    size_t band_bytes, bands, w_bytes, tiles_per_row;
+    size_t x_bytes = (size_t)M * (size_t)K * 4u;
+    size_t y_bytes = (size_t)M * (size_t)N * 4u;
+    uint8_t *w = NULL, *x_buf = NULL, *y_buf = NULL;
+    int32_t m, n;
+    int ok;
+
+    if (!ikc_xetile16_valid_shape(IKC_XETILE16_Q6_K, N, K)) {
+        fprintf(stderr, "invalid xetile16 Q6_K oracle shape %dx%d\n", (int)N, (int)K);
+        return 2;
+    }
+    band_bytes = ikc_xetile16_required_scratch_hw(IKC_XETILE16_Q6_K, K) * 2u;
+    bands = (size_t)(N / IKC_XETILE16_ROWS);
+    w_bytes = bands * band_bytes;
+    tiles_per_row = (size_t)(K / IKC_XETILE16_COLS);
+
+    w = read_exact_file(w_path, w_bytes);
+    if (!w) return 2;
+    x_buf = read_exact_file(x_path, x_bytes);
+    if (!x_buf) {
+        free(w);
+        return 2;
+    }
+    y_buf = (uint8_t *)malloc(y_bytes);
+    if (!y_buf) {
+        free(w);
+        free(x_buf);
+        return 2;
+    }
+
+    for (m = 0; m < M; ++m) {
+        const uint8_t *x_row = x_buf + (size_t)m * (size_t)K * 4u;
+        for (n = 0; n < N; ++n) {
+            const size_t band = (size_t)(n / 16);
+            const size_t lane = (size_t)(n % 16);
+            size_t t;
+            float acc = 0.0f;
+            for (t = 0; t < tiles_per_row; ++t) {
+                /* 105 halfwords * 16 rows * 2 bytes = 3360 bytes per tile:
+                 *   d=0..31: ql[128], d=32..47: qh[64], d=48..51: scales[16], tail: FP16 d */
+                const uint8_t *tile = w + (band * tiles_per_row + t) * (105u * 16u * 2u);
+                const uint8_t *xt = x_row + t * 256u * 4u;
+                uint8_t ql[128], qh[64];
+                int8_t sc[16];
+                float d = fp16_to_f32(read_u16_le(tile + (52u * 16u * 4u) + lane * 2u));
+                size_t idx, half, l;
+                for (idx = 0; idx < 32u; ++idx) {
+                    uint32_t v = read_u32_le(tile + (idx * 16u + lane) * 4u);
+                    ql[4u * idx + 0u] = (uint8_t)(v & 0xFFu);
+                    ql[4u * idx + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+                    ql[4u * idx + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+                    ql[4u * idx + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+                }
+                for (idx = 0; idx < 16u; ++idx) {
+                    uint32_t v = read_u32_le(tile + ((32u + idx) * 16u + lane) * 4u);
+                    qh[4u * idx + 0u] = (uint8_t)(v & 0xFFu);
+                    qh[4u * idx + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+                    qh[4u * idx + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+                    qh[4u * idx + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+                }
+                for (idx = 0; idx < 4u; ++idx) {
+                    uint32_t v = read_u32_le(tile + ((48u + idx) * 16u + lane) * 4u);
+                    sc[4u * idx + 0u] = (int8_t)(v & 0xFFu);
+                    sc[4u * idx + 1u] = (int8_t)((v >> 8) & 0xFFu);
+                    sc[4u * idx + 2u] = (int8_t)((v >> 16) & 0xFFu);
+                    sc[4u * idx + 3u] = (int8_t)((v >> 24) & 0xFFu);
+                }
+                for (half = 0; half < 2u; ++half) {
+                    const uint8_t *qlp = ql + half * 64u;
+                    const uint8_t *qhp = qh + half * 32u;
+                    const int8_t *scp = sc + half * 8u;
+                    const uint8_t *xh = xt + half * 128u * 4u;
+                    for (l = 0; l < 32u; ++l) {
+                        size_t is_idx = l / 16u;
+                        int32_t q1 = (int32_t)((qlp[l] & 0x0Fu) | (((qhp[l] >> 0) & 3u) << 4)) - 32;
+                        int32_t q2 = (int32_t)((qlp[l + 32u] & 0x0Fu) | (((qhp[l] >> 2) & 3u) << 4)) - 32;
+                        int32_t q3 = (int32_t)((qlp[l] >> 4) | (((qhp[l] >> 4) & 3u) << 4)) - 32;
+                        int32_t q4 = (int32_t)((qlp[l + 32u] >> 4) | (((qhp[l] >> 6) & 3u) << 4)) - 32;
+                        acc += (d * (float)scp[is_idx + 0u] * (float)q1) * read_f32_le(xh + (l + 0u) * 4u);
+                        acc += (d * (float)scp[is_idx + 2u] * (float)q2) * read_f32_le(xh + (l + 32u) * 4u);
+                        acc += (d * (float)scp[is_idx + 4u] * (float)q3) * read_f32_le(xh + (l + 64u) * 4u);
+                        acc += (d * (float)scp[is_idx + 6u] * (float)q4) * read_f32_le(xh + (l + 96u) * 4u);
+                    }
+                }
+            }
+            write_f32_le(y_buf + ((size_t)m * (size_t)N + (size_t)n) * 4u, acc);
+        }
+    }
+
+    ok = write_exact_file(y_path, y_buf, y_bytes);
+    free(w);
+    free(x_buf);
+    free(y_buf);
+    return ok ? 0 : 2;
+}
+
+/* Mode 2e: Direct xetile16_v0 OCP MXFP8 GEMV kernel (reads coalesced 16x256 tiles directly) */
+static int run_oracle_xetile16_mxfp8(int32_t M, int32_t N, int32_t K,
+                                     const char *w_path, const char *x_path, const char *y_path) {
+    size_t band_bytes, bands, w_bytes, tiles_per_row;
+    size_t x_bytes = (size_t)M * (size_t)K * 4u;
+    size_t y_bytes = (size_t)M * (size_t)N * 4u;
+    uint8_t *w = NULL, *x_buf = NULL, *y_buf = NULL;
+    int32_t m, n;
+    int ok;
+
+    if (!ikc_xetile16_valid_shape(IKC_XETILE16_MXFP8, N, K)) {
+        fprintf(stderr, "invalid xetile16 MXFP8 oracle shape %dx%d\n", (int)N, (int)K);
+        return 2;
+    }
+    band_bytes = ikc_xetile16_required_scratch_hw(IKC_XETILE16_MXFP8, K) * 2u;
+    bands = (size_t)(N / IKC_XETILE16_ROWS);
+    w_bytes = bands * band_bytes;
+    tiles_per_row = (size_t)(K / IKC_XETILE16_COLS);
+
+    w = read_exact_file(w_path, w_bytes);
+    if (!w) return 2;
+    x_buf = read_exact_file(x_path, x_bytes);
+    if (!x_buf) {
+        free(w);
+        return 2;
+    }
+    y_buf = (uint8_t *)malloc(y_bytes);
+    if (!y_buf) {
+        free(w);
+        free(x_buf);
+        return 2;
+    }
+
+    for (m = 0; m < M; ++m) {
+        const uint8_t *x_row = x_buf + (size_t)m * (size_t)K * 4u;
+        for (n = 0; n < N; ++n) {
+            const size_t band = (size_t)(n / 16);
+            const size_t lane = (size_t)(n % 16);
+            size_t t;
+            float acc = 0.0f;
+            for (t = 0; t < tiles_per_row; ++t) {
+                /* 66 dword fields * 16 rows * 4 bytes = 4224 bytes per tile (264 bytes/row) */
+                const uint8_t *tile = w + (band * tiles_per_row + t) * (66u * 16u * 4u);
+                const uint8_t *xt = x_row + t * 256u * 4u;
+                uint8_t row_raw[264];
+                size_t d, sb, i;
+                for (d = 0; d < 66u; ++d) {
+                    uint32_t v = read_u32_le(tile + (d * 16u + lane) * 4u);
+                    row_raw[4u * d + 0u] = (uint8_t)(v & 0xFFu);
+                    row_raw[4u * d + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+                    row_raw[4u * d + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+                    row_raw[4u * d + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+                }
+                for (sb = 0; sb < 8u; ++sb) {
+                    const uint8_t *blk = row_raw + sb * 33u;
+                    const uint8_t *xs = xt + sb * 32u * 4u;
+                    float scale = e8m0_to_f32(blk[0]);
+                    float block_dot = 0.0f;
+                    for (i = 0; i < 32u; ++i) {
+                        block_dot += e4m3fn_to_f32(blk[1u + i]) * read_f32_le(xs + i * 4u);
+                    }
+                    acc += scale * block_dot;
+                }
+            }
+            write_f32_le(y_buf + ((size_t)m * (size_t)N + (size_t)n) * 4u, acc);
+        }
+    }
+
+    ok = write_exact_file(y_path, y_buf, y_bytes);
+    free(w);
+    free(x_buf);
+    free(y_buf);
+    return ok ? 0 : 2;
+}
+
 int main(int argc, char **argv) {
     if (argc == 7 && (strcmp(argv[1], "pack") == 0 || strcmp(argv[1], "unpack") == 0)) {
         int32_t N = 0, K = 0;
@@ -413,6 +708,15 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[1], "xetile16_q4_k_gemv_fp32_v0") == 0) {
             return run_oracle_xetile16_q4_k(M, N, K, argv[5], argv[6], argv[7]);
+        }
+        if (strcmp(argv[1], "xetile16_q4_0_gemv_fp32_v0") == 0) {
+            return run_oracle_xetile16_q4_0(M, N, K, argv[5], argv[6], argv[7]);
+        }
+        if (strcmp(argv[1], "xetile16_q6_k_gemv_fp32_v0") == 0) {
+            return run_oracle_xetile16_q6_k(M, N, K, argv[5], argv[6], argv[7]);
+        }
+        if (strcmp(argv[1], "xetile16_mxfp8_gemv_fp32_v0") == 0) {
+            return run_oracle_xetile16_mxfp8(M, N, K, argv[5], argv[6], argv[7]);
         }
         fprintf(stderr, "unknown oracle_id: %s\n", argv[1]);
         return 2;

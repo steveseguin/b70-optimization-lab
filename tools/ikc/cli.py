@@ -56,7 +56,10 @@ def build_parser(root=None):
         return p
 
     p = command("scan", scan)
-    p.add_argument("artifact", type=Path)
+    p.add_argument("artifact", nargs="?", type=Path,
+                   help="Compiled binary, metadata, or build log file to inspect")
+    p.add_argument("--log", dest="log_file", metavar="FILE_OR_DASH",
+                   help="Raw compiler build log file to inspect, or '-' to read from stdin")
     p.add_argument("--sarif", type=Path)
     p.add_argument("--exit-code", type=int)
     p.add_argument("--json", action="store_true", help="Print full structured JSON report")
@@ -102,7 +105,11 @@ def build_parser(root=None):
 def emit_result(args, code, result):
     if getattr(args, "cmd", None) == "scan" and not getattr(args, "json", False):
         from .offline import format_scan
-        print(format_scan(code, result, args.artifact))
+        source_label = getattr(args, "artifact", None)
+        if source_label is None:
+            log_file = getattr(args, "log_file", None)
+            source_label = "stdin" if log_file == "-" else log_file
+        print(format_scan(code, result, source_label))
     elif (getattr(args, "cmd", None) == "check-oracle"
           and not getattr(args, "json", False)
           and not getattr(args, "list", False)):

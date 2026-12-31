@@ -81,6 +81,54 @@ ORACLES = {
         tol_invariance=None,
         seed=0x2026123104,
     ),
+    "xetile16_q4_0_gemv_fp32_v0": OracleSpec(
+        oracle_id="xetile16_q4_0_gemv_fp32_v0",
+        layout_id=layouts.XETILE16,
+        weight_type="Q4_0",
+        contract_class="BOUNDED",
+        description="Bounded FP32 tiled Q4_0 GEMV over 1x1 and 2x2 xetile16 bands against FP64 reference",
+        cases=(
+            OracleCase("1x16x256", 1, 16, 256),
+            OracleCase("1x32x512", 1, 32, 512),
+        ),
+        max_ulp=None,
+        tol_max_abs=5e-4,
+        tol_rel_l2=1e-4,
+        tol_invariance=None,
+        seed=0x2026123105,
+    ),
+    "xetile16_q6_k_gemv_fp32_v0": OracleSpec(
+        oracle_id="xetile16_q6_k_gemv_fp32_v0",
+        layout_id=layouts.XETILE16,
+        weight_type="Q6_K",
+        contract_class="BOUNDED",
+        description="Bounded FP32 tiled Q6_K GEMV over 1x1 and 2x2 xetile16 bands against FP64 reference",
+        cases=(
+            OracleCase("1x16x256", 1, 16, 256),
+            OracleCase("1x32x512", 1, 32, 512),
+        ),
+        max_ulp=None,
+        tol_max_abs=5e-4,
+        tol_rel_l2=1e-4,
+        tol_invariance=None,
+        seed=0x2026123106,
+    ),
+    "xetile16_mxfp8_gemv_fp32_v0": OracleSpec(
+        oracle_id="xetile16_mxfp8_gemv_fp32_v0",
+        layout_id=layouts.XETILE16,
+        weight_type="MXFP8",
+        contract_class="BOUNDED",
+        description="Bounded FP32 tiled OCP MXFP8 (E4M3FN + E8M0) GEMV over 1x1 and 2x2 xetile16 bands against FP64 reference",
+        cases=(
+            OracleCase("1x16x256", 1, 16, 256),
+            OracleCase("1x32x512", 1, 32, 512),
+        ),
+        max_ulp=None,
+        tol_max_abs=5e-4,
+        tol_rel_l2=1e-4,
+        tol_invariance=None,
+        seed=0x2026123107,
+    ),
 }
 
 _MASK64 = (1 << 64) - 1
@@ -142,6 +190,58 @@ def _generate_q4_k_raw(N, K, seed):
         for _ in range(12 + 128):
             state, b = _splitmix64(state)
             raw.append(b & 0xFF)
+    return bytes(raw)
+
+
+def _generate_q4_0_raw(N, K, seed):
+    blocks = N * (K // 32)
+    state = seed ^ (N * 1315423911 + K * 2654435761)
+    raw = bytearray()
+    for _ in range(blocks):
+        state, w = _splitmix64(state)
+        mag = 0.01 + ((w & 0xFFFF) / 65535.0) * 0.24
+        scale = -mag if ((w >> 16) & 1) else mag
+        raw.extend(_f16_bytes(scale))
+        for _ in range(16):
+            state, b = _splitmix64(state)
+            raw.append(b & 0xFF)
+    return bytes(raw)
+
+
+def _generate_q6_k_raw(N, K, seed):
+    blocks = N * (K // 256)
+    state = seed ^ (N * 1315423911 + K * 2654435761)
+    raw = bytearray()
+    for _ in range(blocks):
+        for _ in range(128 + 64):
+            state, b = _splitmix64(state)
+            raw.append(b & 0xFF)
+        for _ in range(16):
+            state, sb = _splitmix64(state)
+            sc = (sb % 127) - 63  # [-63, 63]
+            raw.append(sc & 0xFF)
+        state, wd = _splitmix64(state)
+        mag = 0.002 + ((wd & 0xFFFF) / 65535.0) * 0.018
+        d = -mag if ((wd >> 16) & 1) else mag
+        raw.extend(_f16_bytes(d))
+    return bytes(raw)
+
+
+def _generate_mxfp8_raw(N, K, seed):
+    blocks = N * (K // 32)
+    state = seed ^ (N * 1315423911 + K * 2654435761)
+    raw = bytearray()
+    for _ in range(blocks):
+        state, we = _splitmix64(state)
+        # E8M0 exponent in [117, 123] -> scale in [2^-10, 2^-4] (finite, well-conditioned).
+        e8m0 = 117 + (we % 7)
+        raw.append(e8m0)
+        for _ in range(32):
+            state, wq = _splitmix64(state)
+            # OCP FP8 E4M3FN finite codes: magnitude 0..126 (excludes 0x7F/0xFF NaN).
+            mag = wq % 127
+            sign = 0x80 if ((wq >> 8) & 1) else 0x00
+            raw.append(sign | mag)
     return bytes(raw)
 
 
@@ -229,6 +329,80 @@ def _q4_k_dequant_raw_rows_f64(raw, N, K):
     return rows
 
 
+def _q4_0_dequant_raw_rows_f64(raw, N, K):
+    blocks_per_row = K // 32
+    rows = []
+    for n in range(N):
+        row = []
+        for b in range(blocks_per_row):
+            off = (n * blocks_per_row + b) * 18
+            d = float(struct.unpack_from("<e", raw, off)[0])
+            qs = raw[off + 2:off + 18]
+            for l in range(16):
+                row.append(d * float((qs[l] & 0x0F) - 8))
+            for l in range(16):
+                row.append(d * float((qs[l] >> 4) - 8))
+        rows.append(row)
+    return rows
+
+
+def _q6_k_dequant_raw_rows_f64(raw, N, K):
+    blocks_per_row = K // 256
+    rows = []
+    for n in range(N):
+        row = []
+        for b in range(blocks_per_row):
+            off = (n * blocks_per_row + b) * 210
+            ql = raw[off:off + 128]
+            qh = raw[off + 128:off + 192]
+            sc = struct.unpack_from("<16b", raw, off + 192)
+            d = float(struct.unpack_from("<e", raw, off + 208)[0])
+            for half in range(2):
+                ql_off = half * 64
+                qh_off = half * 32
+                sc_off = half * 8
+                vals = [0.0] * 128
+                for l in range(32):
+                    is_idx = l // 16
+                    q1 = ((ql[ql_off + l] & 0x0F) | (((qh[qh_off + l] >> 0) & 3) << 4)) - 32
+                    q2 = ((ql[ql_off + l + 32] & 0x0F) | (((qh[qh_off + l] >> 2) & 3) << 4)) - 32
+                    q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) - 32
+                    q4 = ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) - 32
+                    vals[l + 0] = d * float(sc[sc_off + is_idx + 0]) * float(q1)
+                    vals[l + 32] = d * float(sc[sc_off + is_idx + 2]) * float(q2)
+                    vals[l + 64] = d * float(sc[sc_off + is_idx + 4]) * float(q3)
+                    vals[l + 96] = d * float(sc[sc_off + is_idx + 6]) * float(q4)
+                row.extend(vals)
+        rows.append(row)
+    return rows
+
+
+def _e4m3fn_to_f64(code):
+    sign = -1.0 if (code & 0x80) else 1.0
+    exp = (code >> 3) & 0x0F
+    man = code & 0x07
+    if exp == 15 and man == 7:
+        return float("nan")
+    if exp == 0:
+        return sign * math.ldexp(man / 8.0, -6)
+    return sign * math.ldexp(1.0 + man / 8.0, exp - 7)
+
+
+def _mxfp8_dequant_raw_rows_f64(raw, N, K):
+    blocks_per_row = K // 32
+    rows = []
+    for n in range(N):
+        row = []
+        for b in range(blocks_per_row):
+            off = (n * blocks_per_row + b) * 33
+            e8m0 = raw[off]
+            scale = float("nan") if e8m0 == 255 else math.ldexp(1.0, e8m0 - 127)
+            for i in range(32):
+                row.append(scale * _e4m3fn_to_f64(raw[off + 1 + i]))
+        rows.append(row)
+    return rows
+
+
 def _gemm_f64(weights_f64, acts_rows):
     out = []
     for x_row in acts_rows:
@@ -284,12 +458,19 @@ def build_case_artifacts(spec, case):
         raw = _generate_q8_raw(case.N, case.K, spec.seed, exact=exact)
         packed = layouts.pack(layouts.Q8, layouts.Q8_TYPE, raw, case.N, case.K)
         w_f64 = _q8_dequant_rows_f64(packed, case.N, case.K)
-    elif spec.layout_id == layouts.XETILE16 and spec.weight_type == "Q4_K":
-        raw = _generate_q4_k_raw(case.N, case.K, spec.seed)
-        packed = layouts.pack(layouts.XETILE16, "Q4_K", raw, case.N, case.K)
+    elif spec.layout_id == layouts.XETILE16 and spec.weight_type in ("Q4_K", "Q4_0", "Q6_K", "MXFP8"):
+        gen_and_deq = {
+            "Q4_K": (_generate_q4_k_raw, _q4_k_dequant_raw_rows_f64),
+            "Q4_0": (_generate_q4_0_raw, _q4_0_dequant_raw_rows_f64),
+            "Q6_K": (_generate_q6_k_raw, _q6_k_dequant_raw_rows_f64),
+            "MXFP8": (_generate_mxfp8_raw, _mxfp8_dequant_raw_rows_f64),
+        }
+        gen_fn, deq_fn = gen_and_deq[spec.weight_type]
+        raw = gen_fn(case.N, case.K, spec.seed)
+        packed = layouts.pack(layouts.XETILE16, spec.weight_type, raw, case.N, case.K)
         # Re-verify roundtrip unpack before FP64 reference so layout and math stay coupled.
-        unpacked = layouts.unpack(layouts.XETILE16, "Q4_K", packed, case.N, case.K)
-        w_f64 = _q4_k_dequant_raw_rows_f64(unpacked, case.N, case.K)
+        unpacked = layouts.unpack(layouts.XETILE16, spec.weight_type, packed, case.N, case.K)
+        w_f64 = deq_fn(unpacked, case.N, case.K)
     else:
         raise ValueError(f"unsupported oracle layout/type: {spec.layout_id}/{spec.weight_type}")
     acts_rows = _generate_activations(case.M, case.K, spec.seed, exact=exact)

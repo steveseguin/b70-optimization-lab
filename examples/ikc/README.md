@@ -44,8 +44,10 @@ cl /nologo /TC /W4 /WX /O2 /I spec\ikc\reference `
 Point `ikc.pyz scan` at your compiled device binary or compiler verbose build log (zero GPU required in CI):
 
 ```bash
-# Intel Xe (ocloc / zeinfo / SYCL ELF)
+# Intel Xe (ocloc / zeinfo / SYCL ELF, or raw ocloc/icpx compiler log via --log)
 python3 -I -S ikc/ikc.pyz scan build/kernel.bin --profile intel-xe --sarif ikc-scan.sarif
+python3 -I -S ikc/ikc.pyz scan --log build/ocloc.log --profile intel-xe --sarif ikc-scan.sarif
+ocloc compile ... 2>&1 | python3 -I -S ikc/ikc.pyz scan --log - --profile intel-xe --sarif ikc-scan.sarif
 
 # NVIDIA CUDA (nvcc --ptxas-options=-v log)
 python3 -I -S ikc/ikc.pyz scan build/ptxas.log --profile nvidia-cuda --sarif ikc-scan.sarif
@@ -84,10 +86,13 @@ python3 -I -S ikc/ikc.pyz check-oracle --list
 Run your engine harness against each oracle:
 
 ```bash
-python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_exact_v0 --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemm_m1_8_v0  --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_k_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_exact_v0   --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_fp32_v0    --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemm_m1_8_v0    --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_k_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_0_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q6_k_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_mxfp8_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
 ```
 
 Add `--json` for machine-readable receipts. Protocol for your own engine harness:

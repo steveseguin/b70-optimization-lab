@@ -21,13 +21,23 @@ ALL_ORACLES = (
     "q8_0_planar_gemv_fp32_v0",
     "q8_0_planar_gemm_m1_8_v0",
     "xetile16_q4_k_gemv_fp32_v0",
+    "xetile16_q4_0_gemv_fp32_v0",
+    "xetile16_q6_k_gemv_fp32_v0",
+    "xetile16_mxfp8_gemv_fp32_v0",
+)
+
+BLUEPRINTS = (
+    ROOT / "spec" / "ikc" / "blueprints" / "qwen4_gdn_moe_v0.md",
+    ROOT / "spec" / "ikc" / "blueprints" / "minicpmo_vision_bicubic_v0.md",
+    ROOT / "spec" / "ikc" / "blueprints" / "deepseek_v4_mla_v0.md",
 )
 
 
-def run_pyz(*args):
+def run_pyz(*args, input_text=None):
     return subprocess.run(
         [sys.executable, "-I", "-S", str(PYZ), *args],
         cwd=ROOT,
+        input=input_text,
         capture_output=True,
         text=True,
         check=False,
@@ -218,6 +228,10 @@ class TestIkcExamplesKit(unittest.TestCase):
                 data = json.loads(res.stdout)
                 self.assertTrue(data["ok"], layout)
                 self.assertEqual(data["source"], "command")
+                if layout == "xetile16":
+                    checked_types = {c["type"] for c in data["checks"]}
+                    for flagship_type in ("Q4_0", "Q6_K", "MXFP8", "Q4_K", "MXFP4"):
+                        self.assertIn(flagship_type, checked_types)
 
             for oracle_id in ALL_ORACLES:
                 res = run_pyz("check-oracle", oracle_id, "--cmd", cmd_str, "--json")
@@ -230,6 +244,146 @@ class TestIkcExamplesKit(unittest.TestCase):
                 if oracle_id == "q8_0_planar_gemm_m1_8_v0":
                     self.assertTrue(data["invariance"]["ok"])
                     self.assertEqual(data["invariance"]["max_abs"], 0.0)
+
+
+class TestIkcScanCompilerLog(unittest.TestCase):
+    def test_scan_log_file_and_stdin_clean_warn_spill_and_sarif(self):
+        clean_log = (
+            "Compilation from IR - skipping loading of FCL\n"
+            "Kernel gemv_q6_k_tiled: SIMD16, 128 GRFs, spill_fill_bytes=0, scratch_size=0\n"
+            "Build succeeded.\n"
+        )
+        scratch_log = (
+            "Compilation from IR - skipping loading of FCL\n"
+            "Kernel gdn_recurrence: SIMD16, 128 GRFs, spill_bytes=0, scratch_size=2048\n"
+            "Build succeeded.\n"
+        )
+        spill_log = (
+            "Compilation from IR - skipping loading of FCL\n"
+            "warning: kernel 'mla_decode_bad' spilled around 128 bytes (SIMD16, GRF=256)\n"
+            "Build succeeded.\n"
+        )
+        icpx_err_log = (
+            "icpx: compiling device kernel\n"
+            "error: invalid register bank conflict\n"
+            "llvm-foreach: ocloc failed with exit code 255\n"
+        )
+        missing_sentinel_log = (
+            "Kernel gemv_q4_0: SIMD16, 128 GRFs, spill_bytes=0\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ikc-scan-log-") as tmp:
+            tdir = Path(tmp)
+            # 1) Clean file -> PASS + empty SARIF
+            clean_p = tdir / "clean.log"
+            clean_sarif = tdir / "clean.sarif"
+            clean_p.write_text(clean_log, encoding="utf-8")
+            res = run_pyz("scan", "--log", str(clean_p), "--profile", "intel-xe", "--sarif", str(clean_sarif), "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            row = json.loads(res.stdout)
+            self.assertEqual(row["status"], "pass")
+            self.assertEqual(row["spills"], 0)
+            self.assertEqual(row["scratch_warnings"], 0)
+            self.assertEqual(row["kernels"][0]["name"], "gemv_q6_k_tiled")
+            self.assertEqual(row["kernels"][0]["grf_count"], 128)
+            self.assertEqual(row["kernels"][0]["simd_size"], 16)
+            sarif = json.loads(clean_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(sarif["runs"][0]["results"], [])
+
+            # 2) Clean piped via stdin ('--log -') -> PASS
+            res_stdin = run_pyz("scan", "--log", "-", "--profile", "intel-xe", input_text=clean_log)
+            self.assertEqual(res_stdin.returncode, 0, res_stdin.stdout + res_stdin.stderr)
+            self.assertTrue(res_stdin.stdout.startswith("PASS [intel-xe]"), res_stdin.stdout)
+            self.assertIn("(stdin)", res_stdin.stdout)
+
+            # 3) Scratch-only via stdin -> WARN (rc=0) + SARIF warning with line number
+            warn_sarif = tdir / "warn.sarif"
+            res_warn = run_pyz(
+                "scan", "--log", "-", "--profile", "intel-xe", "--sarif", str(warn_sarif), "--json",
+                input_text=scratch_log,
+            )
+            self.assertEqual(res_warn.returncode, 0, res_warn.stdout + res_warn.stderr)
+            wrow = json.loads(res_warn.stdout)
+            self.assertEqual(wrow["status"], "warn")
+            self.assertEqual(wrow["spills"], 0)
+            self.assertEqual(wrow["scratch_warnings"], 1)
+            wsarif = json.loads(warn_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(wsarif["runs"][0]["results"][0]["level"], "warning")
+            self.assertEqual(
+                wsarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"], 2
+            )
+
+            # 4) Spill via stdin -> FAIL (rc=1) + SARIF error with line number
+            spill_sarif = tdir / "spill.sarif"
+            res_spill = run_pyz(
+                "scan", "--log", "-", "--profile", "intel-xe", "--sarif", str(spill_sarif), "--json",
+                input_text=spill_log,
+            )
+            self.assertEqual(res_spill.returncode, 1, res_spill.stdout + res_spill.stderr)
+            srow = json.loads(res_spill.stdout)
+            self.assertEqual(srow["status"], "fail")
+            self.assertEqual(srow["spills"], 1)
+            self.assertEqual(srow["kernels"][0]["name"], "mla_decode_bad")
+            self.assertEqual(srow["kernels"][0]["spill_bytes"], 128)
+            ssarif = json.loads(spill_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(ssarif["runs"][0]["results"][0]["level"], "error")
+            self.assertEqual(
+                ssarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                "stdin",
+            )
+            self.assertEqual(
+                ssarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"], 2
+            )
+
+            # 5) Compiler error log -> FAIL (rc=1)
+            res_err = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=icpx_err_log)
+            self.assertEqual(res_err.returncode, 1, res_err.stdout + res_err.stderr)
+            self.assertEqual(json.loads(res_err.stdout)["status"], "fail")
+
+            # 6) Missing sentinel without --exit-code 0 -> fail closed (rc=1); with --exit-code 0 -> PASS
+            res_nosent = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=missing_sentinel_log)
+            self.assertEqual(res_nosent.returncode, 1, res_nosent.stdout + res_nosent.stderr)
+            res_ec0 = run_pyz(
+                "scan", "--log", "-", "--profile", "intel-xe", "--exit-code", "0", "--json",
+                input_text=missing_sentinel_log,
+            )
+            self.assertEqual(res_ec0.returncode, 0, res_ec0.stdout + res_ec0.stderr)
+            self.assertEqual(json.loads(res_ec0.stdout)["status"], "pass")
+
+            # 7) Non-zero --exit-code -> fail closed (rc=1)
+            res_ec2 = run_pyz(
+                "scan", "--log", "-", "--profile", "intel-xe", "--exit-code", "2", "--json",
+                input_text=clean_log,
+            )
+            self.assertEqual(res_ec2.returncode, 1, res_ec2.stdout + res_ec2.stderr)
+
+            # 8) Binary blob passed to --log -> unsupported (rc=5)
+            bin_p = tdir / "kernel.elf"
+            bin_p.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            res_bin = run_pyz("scan", "--log", str(bin_p), "--profile", "intel-xe", "--json")
+            self.assertEqual(res_bin.returncode, 5, res_bin.stdout + res_bin.stderr)
+            self.assertEqual(json.loads(res_bin.stdout)["status"], "unsupported")
+
+            # 9) CLI conflict: both positional artifact and --log -> rc=1
+            res_both = run_pyz("scan", str(clean_p), "--log", str(clean_p))
+            self.assertEqual(res_both.returncode, 1)
+
+            # 10) CLI missing both positional artifact and --log -> rc=1
+            res_none = run_pyz("scan")
+            self.assertEqual(res_none.returncode, 1)
+
+
+class TestIkcFlagshipBlueprints(unittest.TestCase):
+    def test_blueprints_present_mit0_and_vendor_neutral(self):
+        policy = json.loads((ROOT / "tools" / "ikc" / "bindings" / "lint_policy.json").read_text(encoding="utf-8"))
+        banned = [t.lower() for t in policy["tokens"]]
+        for path in BLUEPRINTS:
+            self.assertTrue(path.is_file(), f"missing blueprint: {path}")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("SPDX-License-Identifier: MIT-0", text.splitlines()[0], str(path))
+            lower = text.lower()
+            for token in banned:
+                self.assertNotIn(token, lower, f"banned vendor token {token!r} found in {path}")
 
 
 if __name__ == "__main__":
