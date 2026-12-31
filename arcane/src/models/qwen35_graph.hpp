@@ -554,6 +554,115 @@ public:
     std::unordered_set<std::string> prism_weight_names;
     std::unordered_map<int, std::vector<float>> prism_sign_host;
 
+    // The identity of the loaded model for the picture slice cache keys: every byte of every GGUF shard plus the loaded
+    // tensor table. The constructor records the shards (canonical path + file identity) and hashes the table;
+    // attach_minicpmo_vision hashes the shards after checking file identity before and after hashing, so a text-only load
+    // never reads its weights twice and a replaced or modified file is refused.
+    struct FileIdentity {
+        uint64_t size = 0, dev = 0, ino = 0;
+        int64_t mtime_sec = 0, mtime_nsec = 0, ctime_sec = 0, ctime_nsec = 0;
+        bool operator==(const FileIdentity&) const noexcept = default;
+    };
+    struct WeightShard { std::string path; FileIdentity id{}; };
+    std::vector<WeightShard> model_weight_shards_;   // the primary file, then GGUFFile::extra_files in order
+    ::b70::pckpt::Digest model_tensor_dir_sha256_{};
+    ::b70::minicpmo_slice_cache::Digest model_weights_sha256_{};
+    bool model_weights_digest_ready_ = false;
+    // The session the slice cache holds entries for (`O slice_cache_session <n>`). reset() keeps it, and the cache.
+    uint64_t active_slice_cache_session_id_ = 1;
+
+    static bool stat_mapped_file(const MappedFile& mf, FileIdentity& out) noexcept {
+        out = {};
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!mf.hFile || mf.hFile.get() == INVALID_HANDLE_VALUE || !::GetFileInformationByHandle(mf.hFile.get(), &info))
+            return false;
+        out.size = (uint64_t(info.nFileSizeHigh) << 32) | uint64_t(info.nFileSizeLow);
+        out.dev = uint64_t(info.dwVolumeSerialNumber);
+        out.ino = (uint64_t(info.nFileIndexHigh) << 32) | uint64_t(info.nFileIndexLow);
+        out.mtime_sec = (int64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | int64_t(info.ftLastWriteTime.dwLowDateTime);
+        return out.size > 0;
+#else
+        struct stat st{};
+        if (mf.fd < 0 || ::fstat(mf.fd, &st) != 0 || st.st_size <= 0) return false;
+        out.size = uint64_t(st.st_size);
+        out.dev = uint64_t(st.st_dev);
+        out.ino = uint64_t(st.st_ino);
+        out.mtime_sec = int64_t(st.st_mtim.tv_sec);
+        out.mtime_nsec = int64_t(st.st_mtim.tv_nsec);
+        out.ctime_sec = int64_t(st.st_ctim.tv_sec);
+        out.ctime_nsec = int64_t(st.st_ctim.tv_nsec);
+        return true;
+#endif
+    }
+
+    // SHA-256 of ["ARCPCKP3/weights" | u32 shard count | pckpt::hash_mapped_file(each shard) | tensor table SHA-256].
+    // with_shard(i, use) calls use(const MappedFile&) with shard i.
+    template <class WithShard>
+    static ::b70::pckpt::Digest hash_weight_shards(uint32_t count, const ::b70::pckpt::Digest& tensor_dir,
+                                                   WithShard&& with_shard) {
+        ::b70::pckpt::Sha256 sha;
+        sha.update("ARCPCKP3/weights", 16);
+        ::b70::pckpt::hash_u32(sha, count);
+        for (uint32_t i = 0; i < count; ++i)
+            with_shard(size_t(i), [&](const MappedFile& mf) {
+                std::string err;
+                if (!::b70::pckpt::hash_mapped_file(sha, mf, err))
+                    throw std::runtime_error("Qwen35Graph: cannot hash the model weights: " + err);
+            });
+        sha.update(tensor_dir.data(), tensor_dir.size());
+        return sha.finish();
+    }
+    void record_model_weights(const GGUFFile& gguf) {
+        uint64_t total_bytes = 0;
+        uint32_t shard_count = 0;
+        std::string err;
+        if (!::b70::pckpt::weights_shard_totals(gguf, total_bytes, shard_count, err))
+            throw std::runtime_error("Qwen35Graph: invalid model weight shards: " + err);
+        ::b70::pckpt::Sha256 dir;
+        ::b70::pckpt::hash_tensor_directory(dir, gguf);
+        model_tensor_dir_sha256_ = dir.finish();
+        const auto shard = [&](size_t i) -> const MappedFile& { return i == 0 ? gguf.file : *gguf.extra_files[i - 1]; };
+        bool on_disk = true;
+        model_weight_shards_.clear();
+        model_weight_shards_.reserve(shard_count);
+        for (size_t i = 0; i < shard_count; ++i) {
+            const MappedFile& mf = shard(i);
+            std::string path = mf.path;
+            if (!path.empty()) {
+                std::error_code ec;
+                const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+                if (!ec && !canon.empty()) path = canon.string();
+            }
+            FileIdentity id{};
+            const bool have_id = !mf.path.empty() && stat_mapped_file(mf, id);
+            model_weight_shards_.push_back({std::move(path), id});
+            on_disk = on_disk && have_id;
+        }
+        if (on_disk) return;
+        // A shard without a path or file identity cannot be verified again later: hash the mapped bytes now.
+        model_weights_sha256_ = hash_weight_shards(shard_count, model_tensor_dir_sha256_,
+                                                   [&](size_t i, auto&& use) { use(shard(i)); });
+        model_weights_digest_ready_ = true;
+    }
+    void ensure_model_weights_digest() {
+        if (model_weights_digest_ready_) return;
+        if (model_weight_shards_.size() > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("Qwen35Graph: too many model weight shards");
+        model_weights_sha256_ = hash_weight_shards(
+            static_cast<uint32_t>(model_weight_shards_.size()), model_tensor_dir_sha256_, [&](size_t i, auto&& use) {
+                const WeightShard& s = model_weight_shards_[i];
+                const MappedFile mf(s.path);
+                FileIdentity before{}, after{};
+                if (!stat_mapped_file(mf, before) || !(before == s.id))
+                    throw std::runtime_error("Qwen35Graph: the model file changed after it was loaded: " + s.path);
+                use(mf);
+                if (!stat_mapped_file(mf, after) || !(after == s.id))
+                    throw std::runtime_error("Qwen35Graph: the model file changed while hashing: " + s.path);
+            });
+        model_weights_digest_ready_ = true;
+    }
+
     void load_prism_metadata(const GGUFFile& gguf) {
         const auto version = gguf.meta_i.find("prism.hadamard.version");
         if (version == gguf.meta_i.end()) return;
@@ -1233,6 +1342,7 @@ public:
         v_dim_loc    = hv_local * S;
         conv_dim_loc = 2 * qk_dim + v_dim_loc;
         load_prism_metadata(gguf);
+        record_model_weights(gguf);
         planar_on  = !has_prism && env_flag("B70_QWEN35_PLANAR", true);
         fuse_gu_on = !has_prism && env_flag("B70_QWEN35_FUSE_GU", true);
         const bool shard_shexp_on = env_flag("B70_QWEN35_SHEXP_SHARD", true);
@@ -3149,6 +3259,19 @@ public:
             mtp_k_ = val;
             return true;
         }
+        // A new slice cache session drops the entries of the one before it. Session 0 is never cached.
+        if (key == "slice_cache_session" && minicpmo_vision_ && val >= 0) {
+            if (uint64_t(val) != active_slice_cache_session_id_) {
+                if (active_slice_cache_session_id_ != 0)
+                    minicpmo_vision_->invalidate_slice_cache_session(active_slice_cache_session_id_);
+                active_slice_cache_session_id_ = uint64_t(val);
+            }
+            return true;
+        }
+        if (key == "slice_cache_clear" && minicpmo_vision_ && val == 1) {
+            minicpmo_vision_->clear_slice_cache();
+            return true;
+        }
         return false;
     }
 
@@ -4068,7 +4191,8 @@ private:
             if (!minicpmo_audio_ || auds_.at(key).projector_id != minicpmo_identity(kMiniCpmOAudioId, fast))
                 throw std::invalid_argument("audio-mode-stale: re-register audio after quality mode change");
         } else if (minicpmo_vision_) {
-            if (pics_.at(key).projector_id != minicpmo_identity(kMiniCpmOVisionId, fast))
+            if (pics_.at(key).projector_id !=
+                minicpmo_identity(kMiniCpmOVisionId, fast, minicpmo_precision_mode(quality_mode)))
                 throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
         } else {
             require_picture_mode(key);
@@ -4078,8 +4202,12 @@ private:
     // ---- Wave-75M4A2: MiniCPM-o 5.5 pictures and audio.
     static constexpr uint64_t kMiniCpmOVisionId = 0x4d43504f35564953ull;   // "MCPO5VIS"
     static constexpr uint64_t kMiniCpmOAudioId = 0x4d43504f35415544ull;    // "MCPO5AUD"
-    static constexpr uint64_t minicpmo_identity(uint64_t base, bool fast) noexcept {
-        return fast ? ::b70::vit_fast_fp16_identity(base) : base;
+    // Picture rows also carry the quality mode (in the top byte, which cannot equal the fast tag). Audio rows do not
+    // depend on it and keep the default.
+    static constexpr uint64_t minicpmo_identity(
+        uint64_t base, bool fast,
+        ::b70::minicpmo_slice_cache::PrecisionMode pmode = ::b70::minicpmo_slice_cache::PrecisionMode::Lossless) noexcept {
+        return (fast ? ::b70::vit_fast_fp16_identity(base) : base) ^ (uint64_t(pmode) << 56);
     }
     static bool is_minicpmo_projector(const std::string& mmproj) {
         const GGUFFile g(mmproj, GGUFFile::SingleFileOnly{});
@@ -4097,6 +4225,8 @@ private:
             if (!d.q.is_in_order()) throw std::invalid_argument("Qwen35Graph vision requires in-order queues");
         auto encoder = std::make_unique<minicpmo_vision::MiniCpmOVisionEncoder>(devs[0], mmproj);
         require_projection_dim("image", encoder->proj_dim());
+        ensure_model_weights_digest();
+        encoder->set_model_weights_sha256(model_weights_sha256_);
         picture_handler_ = [this](int key, int w, int h, const std::string& path, std::string& reply) {
             add_minicpmo_picture(key, w, h, path, reply);
         };
@@ -4163,10 +4293,25 @@ private:
         spec.valid = ok && spec.num_tokens_rows > 0;
         return spec;
     }
+    static ::b70::minicpmo_slice_cache::PrecisionMode minicpmo_precision_mode(QualityMode qm) noexcept {
+        using ::b70::minicpmo_slice_cache::PrecisionMode;
+        switch (qm) {
+            case QualityMode::Balanced: return PrecisionMode::Balanced;
+            case QualityMode::Speed: return PrecisionMode::Speed;
+            case QualityMode::Lossless: break;
+        }
+        return PrecisionMode::Lossless;
+    }
+    // The exact slice cache is used only when the request asks for it, and it outlives reset(): its keys name the pixels,
+    // the weights and the mode.
     void add_minicpmo_picture(int key, int w, int h, const std::string& path, std::string& reply) {
         // Read the request's settings once: the lookup, the encode and the stored entry must agree on the slice cap.
         const int eff_max_slices = minicpmo_vision::validate_max_slice_nums(::b70::minicpmo_vision_active_max_slices());
         auto* host_timers = ::b70::minicpmo_vision_active_stage_timers();
+        const uint64_t sc_session = ::b70::minicpmo_vision_active_slice_cache_session();
+        const bool use_slice_cache = ::b70::minicpmo_vision_active_slice_cache() && sc_session != 0;
+        auto* sc_telem = ::b70::minicpmo_vision_active_slice_cache_telemetry();
+        if (sc_telem) *sc_telem = {};
         constexpr int max_side = minicpmo_vision::MAX_IMAGE_SIDE;
         if (key < 0 || uint64_t(key) >= picture_span)
             throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
@@ -4176,11 +4321,12 @@ private:
         if (size_t(w) > max_rgb_bytes / 3 || size_t(h) > (max_rgb_bytes / 3) / size_t(w))
             throw std::invalid_argument("picture RGB buffer exceeds 256 MiB host limit");
         const bool fast = ::b70::vit_fast_fp16_enabled();
+        const auto pmode = minicpmo_precision_mode(quality_mode);
         Pic pic;
         pic.max_slice_nums = eff_max_slices;
         const auto rgb = q35_vision::read_rgb(path, size_t(w) * size_t(h) * 3, 0, 1, w, h, pic.raw_content,
                                               host_timers ? &host_timers->sha256_rgb_ms : nullptr);
-        pic.projector_id = minicpmo_identity(kMiniCpmOVisionId, fast);
+        pic.projector_id = minicpmo_identity(kMiniCpmOVisionId, fast, pmode);
         const uint32_t ukey = uint32_t(key);
         const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/false);
         const bool cached = held != nullptr;
@@ -4199,7 +4345,10 @@ private:
             }
             if (dst_slab) demote_slab_pictures(victims);   // before the encoder overwrites their rows
             const auto t0 = std::chrono::steady_clock::now();
-            const auto enc = dst_slab
+            const auto enc = use_slice_cache
+                ? minicpmo_vision_->encode_rgb_cached(rgb.data(), w, h, dst_slab, need_elems, fast,
+                                                      pmode, sc_session, eff_max_slices, sc_telem, false)
+                : dst_slab
                 ? minicpmo_vision_->encode_rgb_to_device(rgb.data(), w, h, dst_slab, need_elems, fast, false, eff_max_slices)
                 : minicpmo_vision_->encode_rgb(rgb.data(), w, h, fast, false, eff_max_slices);
             seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -4231,6 +4380,12 @@ private:
         std::string out = b;
         for (size_t i = 0; i < held->chunk_counts.size(); ++i)
             out += (i ? "," : "") + std::to_string(held->chunk_counts[i]);
+        // A picture held whole never asked the slice cache, so it reports no slice counts.
+        if (use_slice_cache && sc_telem && sc_telem->active && sc_telem->total > 0) {
+            std::snprintf(b, sizeof(b), " slice_hits=%d slice_misses=%d slice_total=%d slice_cache_ms=%.4f", sc_telem->hits,
+                          sc_telem->misses, sc_telem->total, sc_telem->cache_ms);
+            out += b;
+        }
         reply = std::move(out);
     }
     // The rows this key holds in want's precision, or nullptr when they must be encoded. As in add_video, a key never

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,8 @@ from b70_cli import catalog, downloader, gguf, main  # noqa: E402
 
 HF_REPO = "openbmb/MiniCPM-o-5_5-gguf"
 HF_REV = "002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b"
-ASSET_SHA256 = "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"
+ASSET_SHA256 = "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7"
+V210_CAPS_KEY = ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8")
 V29_CAPS_KEY = ("arcane-v2.9-universal", "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c")
 
 # (filename, bytes, sha256, role, hf_subdir)
@@ -125,33 +127,34 @@ def _populate_omni_tree(
 
 
 class TestRuntimeReleasePin(unittest.TestCase):
-    def test_b70_runtime_release_v210_pin(self):
+    def test_b70_runtime_release_v211_pin(self):
         rel = catalog.B70_RUNTIME_RELEASE
-        self.assertEqual(rel["tag"], "arcane-v2.10-universal")
-        self.assertEqual(rel["version"], "v2.10-universal")
-        self.assertEqual(rel["asset_name"], "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz")
+        self.assertEqual(rel["tag"], "arcane-v2.11-universal")
+        self.assertEqual(rel["version"], "v2.11-universal")
+        self.assertEqual(rel["asset_name"], "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz")
         self.assertEqual(
             rel["asset_url"],
             "https://github.com/steveseguin/b70-optimization-lab/releases/download/"
-            "arcane-v2.10-universal/arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+            "arcane-v2.11-universal/arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
         )
         self.assertEqual(rel["asset_sha256"], ASSET_SHA256)
-        self.assertEqual(rel["asset_bytes"], 96690255)
+        self.assertEqual(rel["asset_bytes"], 90333151)
         self.assertEqual(
             rel["manifest_url"],
-            "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.10-universal/manifest.json",
+            "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.11-universal/manifest.json",
         )
         self.assertEqual(
             rel["checksums_url"],
-            "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.10-universal/SHA256SUMS.txt",
+            "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.11-universal/SHA256SUMS.txt",
         )
         self.assertIs(catalog.B70_UNIVERSAL_RELEASE, rel)
         self.assertIs(catalog.INKLING2_RELEASE, rel)
 
-    def test_archive_caps_v210_and_prior_entries(self):
-        key = ("arcane-v2.10-universal", ASSET_SHA256)
+    def test_archive_caps_v211_and_prior_entries(self):
+        key = ("arcane-v2.11-universal", ASSET_SHA256)
         self.assertIn(key, catalog.ARCANE_ARCHIVE_CAPS)
-        self.assertEqual(catalog.ARCANE_ARCHIVE_CAPS[key], catalog.ARCANE_ARCHIVE_CAPS[V29_CAPS_KEY])
+        self.assertEqual(catalog.ARCANE_ARCHIVE_CAPS[key], catalog.ARCANE_ARCHIVE_CAPS[V210_CAPS_KEY])
+        self.assertIn(V210_CAPS_KEY, catalog.ARCANE_ARCHIVE_CAPS)
         self.assertIn(V29_CAPS_KEY, catalog.ARCANE_ARCHIVE_CAPS)
         self.assertIn("arcane-v2.1-universal", {k[0] for k in catalog.ARCANE_ARCHIVE_CAPS})
 
@@ -394,8 +397,15 @@ class TestPullCliFlags(unittest.TestCase):
                 (d / "serve" / "universal_server.py").write_text(
                     'INKLING2_ARCHS = ()\n"--draft"\n', encoding="utf-8"
                 )
+                (d / "manifest.json").write_text(
+                    json.dumps({
+                        "inkling_native_serve": True,
+                        "binaries": {"engine": {"path": "bin/arcane", "sha256": hashlib.sha256(b.read_bytes()).hexdigest()}},
+                    }),
+                    encoding="utf-8",
+                )
             with mock.patch.object(downloader, "get_b70_home", return_value=home), \
-                 mock.patch.dict(os.environ, {}, clear=True):
+                 mock.patch.dict(os.environ, {"B70_HOME": str(home)}, clear=True):
                 self.assertEqual(
                     downloader.find_installed_universal_engine(),
                     engines / "arcane-v2.10-universal-bmg_g31",
@@ -439,7 +449,7 @@ class TestMiniCpmo55DiscoveryNoPhantomCompanions(unittest.TestCase):
                         self.assertEqual(main.main(["list"]), 0)
                     listed = out_text.getvalue()
                     self.assertIn("minicpm-o-5.5", listed)
-                    self.assertIn("(vision)", listed)
+                    self.assertIn("(vision, omni)", listed)
                     for phantom in (
                         "minicpm-o-5-5-vision-f16", "minicpm-o-5-5-audio-f16",
                         "minicpm-o-5-5-tts-f16", "minicpm-o-5-5-projector-f16",

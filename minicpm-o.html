@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech — neural.download</title>
-<meta name="description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta name="description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/minicpm-o.html">
 <meta property="og:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
-<meta property="og:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta property="og:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/minicpm-o.html">
 <meta name="twitter:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
-<meta name="twitter:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta name="twitter:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"MiniCPM-o 5.5 on One Intel Arc Pro B70","description":"Speeds, memory use, accuracy checks and commands for the full MiniCPM-o 5.5 model on one 32 GiB Intel Arc Pro B70 with Arcane v2.10.","url":"https://neural.download/minicpm-o.html","image":"https://neural.download/og-image.png","datePublished":"2026-12-30","dateModified":"2026-12-30","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["MiniCPM-o 5.5","omni model","Intel Arc Pro B70","Arcane v2.10","speech synthesis","local LLM inference"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"MiniCPM-o 5.5 on One Intel Arc Pro B70","description":"Speeds, memory use, accuracy checks and commands for the full MiniCPM-o 5.5 model on one 32 GiB Intel Arc Pro B70 with Arcane v2.11.","url":"https://neural.download/minicpm-o.html","image":"https://neural.download/og-image.png","datePublished":"2026-12-30","dateModified":"2026-12-31","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["MiniCPM-o 5.5","omni model","Intel Arc Pro B70","Arcane v2.11","speech synthesis","local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"MiniCPM-o 5.5","item":"https://neural.download/minicpm-o.html"}]}
@@ -145,7 +145,7 @@
     <g stroke="white" stroke-linecap="round" stroke-width="5"><path d="M106 62v16M128 50v40M150 38v64M172 50v40M194 62v16"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">One Intel Arc Pro B70 · Arcane v2.10</p>
+  <p class="eyebrow">One Intel Arc Pro B70 · Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --></p>
   <h1>MiniCPM-o 5.5</h1>
   <p>One model that chats, looks at pictures, listens and talks back. All of it fits on a single 32 GiB card.</p>
   <div class="run-links">
@@ -208,13 +208,13 @@
 
     <div class="callout warn">
       <span class="tag">Audio and speech need the engine for now</span>
-      <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening or speaking yet. Those work in the Arcane engine with the command below. We tested v2.10 with pictures there, but not through the server.</p>
-      <p>A server newer than v2.10 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-baseline-turind8.md">has now passed a picture test</a>: on two pictures it gave the same replies as the engine, word for word. That server can also take video frames and stop a reply midway, with <code>b70 serve minicpm-o-5.5 --omni</code>. v2.10 can’t run that command. Test: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveeb-waveec-live-realtime-and-session-cache-turind8.md">stopping and video frames</a></p>
+      <p>The <code>b70</code> server handles chat and pictures. It can’t use this model’s own listening or speaking yet. Those work in the Arcane engine with the command below.</p>
+      <p>With v2.11 the server also takes <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">live video frames</a> and can <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveeb-waveec-live-realtime-and-session-cache-turind8.md">stop a reply midway</a>. For that, start it with <code>b70 serve minicpm-o-5.5 --gpus 1 --slots 1 --omni</code>. Sound and video together are not tested yet.</p>
       <p><strong>Small text needs a big picture.</strong> In a separate test it read all six codes from a 1080p screenshot, apart from some spacing and capitals, but only one or none at 448 px. In the server test it read a third of the words we checked in a 1080p picture. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-ocr-duplex-gate-turind8.md">Text reading test</a></p>
     </div>
 
     <h3>Use every part with the engine</h3>
-    <p>This is for developers. Unpack the <a href="downloads.html#universal-release">v2.10 download</a> and run this from its folder. The paths are where <code>b70 pull</code> puts the files.</p>
+    <p>This is for developers. Unpack the <a href="downloads.html#universal-release">v2.11 download</a> and run this from its folder. The paths are where <code>b70 pull</code> puts the files.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-engine">Copy</button>
       <pre id="cmd-engine">M="${B70_HOME:-$HOME/.local/share/b70}/models/openbmb--MiniCPM-o-5_5-gguf"
@@ -296,41 +296,42 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 
     <h3 id="modal-speed">Pictures, audio and speech</h3>
     <figure class="omni-figure">
-      <h3>Making speech is much faster since v2.10</h3>
+      <h3>Making speech is much faster in v2.11</h3>
       <p class="unit">Seconds of work for each second of speech, lower is better. At 1.0 it would only just keep up</p>
-      <div class="key"><span><i class="sw sw-ref"></i>v2.10</span><span><i class="sw sw-a"></i>Newer source build</span></div>
+      <div class="key"><span><i class="sw sw-ref"></i>v2.10</span><span><i class="sw sw-a"></i>v2.11</span></div>
       <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of speech">
         <svg viewBox="0 0 720 196" role="img" aria-labelledby="rtf-title rtf-desc">
-          <title id="rtf-title">Work per second of speech, v2.10 and a newer build</title>
+          <title id="rtf-title">Work per second of speech, v2.10 and v2.11</title>
           <desc id="rtf-desc">TTS talker went from 0.534 to 0.028, vocoder from 0.0386 to 0.0047 and Token2Mel from 0.0321 to 0.0108.</desc>
           <text x="172" y="36" text-anchor="end" class="t-lbl">TTS talker</text>
           <g><title>TTS talker, v2.10: 0.534</title><rect x="184" y="14" width="375.9" height="18" class="f-ref"/><text x="568" y="28" class="t-val">0.534</text></g>
-          <g><title>TTS talker, newer build: 0.028</title><rect x="184" y="34" width="19.7" height="18" class="f-a"/><text x="212" y="48" class="t-val">0.028</text></g>
+          <g><title>TTS talker, v2.11: 0.028</title><rect x="184" y="34" width="19.7" height="18" class="f-a"/><text x="212" y="48" class="t-val">0.028</text></g>
           <text x="172" y="94" text-anchor="end" class="t-lbl">Vocoder</text>
           <g><title>Vocoder, v2.10: 0.0386</title><rect x="184" y="72" width="27.2" height="18" class="f-ref"/><text x="219" y="86" class="t-val">0.0386</text></g>
-          <g><title>Vocoder, newer build: 0.0047</title><rect x="184" y="92" width="3.3" height="18" class="f-a"/><text x="195" y="106" class="t-val">0.0047</text></g>
+          <g><title>Vocoder, v2.11: 0.0047</title><rect x="184" y="92" width="3.3" height="18" class="f-a"/><text x="195" y="106" class="t-val">0.0047</text></g>
           <text x="172" y="152" text-anchor="end" class="t-lbl">Token2Mel</text>
           <g><title>Token2Mel, v2.10: 0.0321</title><rect x="184" y="130" width="22.6" height="18" class="f-ref"/><text x="215" y="144" class="t-val">0.0321</text></g>
-          <g><title>Token2Mel, newer build: 0.0108</title><rect x="184" y="150" width="7.6" height="18" class="f-a"/><text x="200" y="164" class="t-val">0.0108</text></g>
+          <g><title>Token2Mel, v2.11: 0.0108</title><rect x="184" y="150" width="7.6" height="18" class="f-a"/><text x="200" y="164" class="t-val">0.0108</text></g>
           <line x1="184" y1="6" x2="184" y2="176" class="ax"/>
         </svg>
       </div>
-      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. The newer builds are from December 30 and are not in a download yet. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5a-tts-talker.md">talker, before</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">after</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5e-token2mel.md">Token2Mel</a></figcaption>
+      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. The v2.11 tests ran on December 30, on the builds that added each speedup. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5a-tts-talker.md">talker, before</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">after</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5e-token2mel.md">Token2Mel</a></figcaption>
     </figure>
 
     <div class="scroller wide" tabindex="0" role="region" aria-label="Time for each picture, audio and speech step"><table class="data">
       <thead><tr><th scope="col">Step</th><th scope="col">Work done</th><th scope="col">Time</th><th scope="col">Compared with real time</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced<br>11.0 ms Balanced on a newer build</td><td>—</td></tr>
-        <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced<br>95.0 / 53.5 ms on a newer build</td><td>—</td></tr>
-        <tr><th scope="row">Vision<br><small>1080p picture</small></th><td>9 chunks</td><td>279.5 ms Lossless, newer build<br><strong>157.5 ms</strong> Balanced, newer build<br><small>257.0 ms Balanced one build earlier</small></td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced<br>11.0 ms Balanced in v2.11</td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced<br>95.0 / 53.5 ms in v2.11</td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>1080p picture</small></th><td>9 chunks</td><td>279.5 ms Lossless in v2.11<br><strong>157.5 ms</strong> Balanced in v2.11<br><small>257.0 ms Balanced before</small></td><td>—</td></tr>
         <tr><th scope="row">Audio input</th><td>4 seconds of sound</td><td><strong>15.55 ms</strong> Lossless<br>7.98 ms Balanced<br><small><code>encode_mel</code> (full WAV: 15.59 / 12.69 ms)</small></td><td>over 250× faster in Lossless<br>over 500× faster in Balanced</td></tr>
-        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>27.6 ms</strong> on a newer build<br>534.0 ms in v2.10</td><td>about 36× faster<br>1.9× faster</td></tr>
-        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>34.0 ms</strong> on a newer build<br>about 101.4 ms in v2.10</td><td>about 93× faster<br>31× faster</td></tr>
-        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>15.0 ms</strong> on a newer build<br>122.1 ms in v2.10</td><td>about 211× faster<br>26× faster</td></tr>
+        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>27.6 ms</strong> in v2.11<br>534.0 ms in v2.10</td><td>about 36× faster<br>1.9× faster</td></tr>
+        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>34.0 ms</strong> in v2.11<br>about 101.4 ms in v2.10</td><td>about 93× faster<br>31× faster</td></tr>
+        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>15.0 ms</strong> in v2.11<br>122.1 ms in v2.10</td><td>about 211× faster<br>26× faster</td></tr>
       </tbody>
     </table></div>
-    <p><strong>With the whole model loaded</strong>, the newest build made the codes for about one second of speech in 34.6 ms. Turning 3.16 seconds of codes into a saved WAV took 62.8 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5j-vit-xmx-steve-b70s.md">Newest picture test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Newest speech test</a></p>
+    <p><strong>For screen sharing</strong>, v2.11 has an optional cache that skips the parts of a frame that didn’t change. In an eight-frame 1080p test it cut the picture step from 94.4 to 51.3 ms per frame in Balanced and from 177.4 to 83.7 ms in Lossless, with the same replies. That is one step only: with the reply included, each frame was about 3% faster. It is off by default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Test</a></p>
+    <p><strong>With the whole model loaded</strong>, v2.11 made the codes for about one second of speech in 34.6 ms. Turning 3.16 seconds of codes into a saved WAV took 62.8 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5j-vit-xmx-steve-b70s.md">Newest picture test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Newest speech test</a></p>
   </section>
 
   <section id="memory">
@@ -402,10 +403,10 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
-      <a href="downloads.html#universal-release"><b>Download Arcane v2.10</b><span>The engine, server and Intel libraries</span></a>
+      <a href="downloads.html#universal-release"><b>Download Arcane v2.11</b><span>The engine, server and Intel libraries</span></a>
       <a href="own-runtime.html"><b>How Arcane works</b><span>Quality modes and features</span></a>
       <a href="index.html#supported-models"><b>Other models</b><span>What else runs on a B70</span></a>
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.10-universal.md"><b>v2.10 release notes</b><span>Everything that changed, on GitHub</span></a>
+      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.11-universal.md"><b>v2.11 release notes</b><span>Everything that changed, on GitHub</span></a>
     </div>
   </div>
 
@@ -414,7 +415,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 <footer><div class="wrap">
   <span>Independent community lab. Intel and OpenBMB have no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Tested December 30, 2026 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Full test</a></span>
+  <span class="lab-stamp">Tested December 31, 2026 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Wave 7 E2E test</a></span>
 </div></footer>
 
 <script>
