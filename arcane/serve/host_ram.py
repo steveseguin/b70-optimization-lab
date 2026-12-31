@@ -519,6 +519,9 @@ def plan_deepseek41_host_cache_sizing(
     return enriched, {}
 
 
+_AUTO_HOST_CACHE_SOURCES = frozenset({"auto", "planner_auto", "default_auto"})
+
+
 def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:
     """Parse B70_HOST_CACHE and B70_HOST_CACHE_MB strictly.
 
@@ -526,6 +529,9 @@ def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bo
     Unset returns `(None, False, None)`. Explicit disable (`B70_HOST_CACHE=0` or
     `B70_HOST_CACHE_MB=0`) returns `(0, True, None)`. Malformed `B70_HOST_CACHE_MB`
     returns `(None, True, error_message)` (C++ workers fall back to 1024 MiB on invalid values).
+    When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a valid
+    `B70_HOST_CACHE_MB` is parsed as the active cap while reporting `explicit_override=False`
+    so launcher/default-injected caps are never misclassified as user overrides.
     """
     raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
     if raw_flag in _DISABLE_HOST_CACHE_VALUES:
@@ -537,7 +543,9 @@ def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bo
         return None, False, None
     if _UINT_RE.fullmatch(raw_mb) is None:
         return None, True, f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected non-negative integer MiB (native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)"
-    return int(raw_mb), True, None
+    raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+    is_explicit = raw_source not in _AUTO_HOST_CACHE_SOURCES
+    return int(raw_mb), is_explicit, None
 
 
 def default_multi_replica_host_cache_mib(

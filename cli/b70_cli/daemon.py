@@ -354,6 +354,7 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         if type(mb) is not int or mb < 0:
             raise ValueError("host_cache_mb must be a nonnegative integer")
         plan.env["B70_HOST_CACHE_MB"] = str(mb)
+        plan.env.pop("B70_HOST_CACHE_SOURCE", None)
         cmd = plan.command
         if "--replica-cards" in cmd:
             n_rep = max(1, len([g for g in cmd[cmd.index("--replica-cards") + 1].split(";") if g.strip()]))

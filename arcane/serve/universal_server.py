@@ -11371,6 +11371,8 @@ class ReplicaPool:
                 rep_status.append(st)
         common_caps = {k: v for k, v in live_caps[0].items()
                        if all(caps.get(k) == v for caps in live_caps[1:])} if live_caps else {}
+        primary_eng = self.replicas[0].engine if self.replicas else None
+        prefill_timeout_s = _worker_prefill_stall_timeout_s(primary_eng) if primary_eng is not None else None
         return {
             "capabilities": _health_capabilities(common_caps),
             "replicas": len(self.replicas),
@@ -11385,6 +11387,7 @@ class ReplicaPool:
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
+            "prefill_stall_timeout_s": prefill_timeout_s,
             **({"host_cache_budget": self.host_cache_budget.to_dict()}
                if getattr(self, "host_cache_budget", None) is not None else {}),
         }
@@ -11582,6 +11585,22 @@ def _read_mem_available_mib() -> int | None:
     return None
 
 
+def _worker_prefill_stall_timeout_s(eng: Any) -> float | None:
+    """Return the active effective prefill stall timeout (seconds) for /health telemetry."""
+    if eng is None:
+        return None
+    fn = getattr(eng, "_effective_prefill_stall_timeout", None)
+    if callable(fn):
+        return fn()
+    explicit = getattr(eng, "_prefill_stall_timeout", None)
+    if explicit is not None:
+        return float(explicit)
+    ctx = getattr(eng, "ctx", 0)
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return default_prefill_stall_timeout(ctx, getattr(eng, "_stall_timeout", _DEFAULT_STALL_TIMEOUT))
+    return None
+
+
 def _plan_server_host_cache_budget(
     num_replicas: int,
     environ: Mapping[str, str],
@@ -11707,6 +11726,8 @@ def _spawn_replicas(
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
     effective_cache_env = {**default_env, **environ}
+    if "B70_HOST_CACHE_MB" in default_env and "B70_HOST_CACHE_MB" not in environ:
+        effective_cache_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
     host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),
@@ -15385,6 +15406,7 @@ def make_http_handler(
                     "kv_scale": getattr(primary_eng, "observed_kv_scale", None),
                     "effective_kv": _worker_effective_kv(primary_eng),
                     "max_context": primary_eng.ctx,
+                    "prefill_stall_timeout_s": _worker_prefill_stall_timeout_s(primary_eng),
                     "card": default_card,
                     "cards": cards_display,
                     "tp": primary_eng.tp,

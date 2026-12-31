@@ -637,6 +637,143 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertIn("WARNING: Advisory:", stderr_buf.getvalue())
         self.assertIn("B70_HOST_CACHE_MB=2048", stderr_buf.getvalue())
 
+    def test_wave_eq_health_explicit_override_distinction_and_prefill_stall_timeout_loopback(self) -> None:
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.request
+
+        # 1) Planner/default-injected B70_HOST_CACHE_MB with B70_HOST_CACHE_SOURCE=planner_auto -> explicit_override=False.
+        for src in ("planner_auto", "default_auto", "auto"):
+            with self.subTest(source=src):
+                p_auto = hr.plan_multi_replica_host_cache(
+                    6,
+                    {"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": src},
+                    mem_available_mib=6000,
+                    mem_total_mib=15360,
+                )
+                self.assertEqual(p_auto.per_replica_cap_mib, 448)
+                self.assertFalse(p_auto.explicit_override)
+                self.assertEqual(p_auto.status, "ok")
+
+        # User-explicit B70_HOST_CACHE_MB (no source marker, or source=user) -> explicit_override=True.
+        for env in ({"B70_HOST_CACHE_MB": "448"}, {"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": "user"}):
+            p_user = hr.plan_multi_replica_host_cache(6, env, mem_available_mib=6000, mem_total_mib=15360)
+            self.assertEqual(p_user.per_replica_cap_mib, 448)
+            self.assertTrue(p_user.explicit_override)
+
+        # Dashboard explicit override clears any planner_auto source marker so explicit_override=True.
+        dash_plan = b70_planner.LaunchPlan(
+            model_id="muse-glimmer-1.5-30b", model_path="muse.gguf", backend="b70-universal",
+            tier=1, effective_quality="balanced", requested_quality="balanced", fidelity_badge="BALANCED",
+            quality_warning=None, profile="concurrent", cards=[0, 1, 2, 3, 4, 5],
+            topology_label="6xB70 DP replicas", ctx=32768, concurrency=6,
+            host="127.0.0.1", port=8001,
+            command=["python3", "universal_server.py", "--kv", "f16", "--replicas", "6", "--replica-cards", "0;1;2;3;4;5"],
+            env={"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+            cwd=".",
+        )
+        with mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 6.0)):
+            b70_daemon._configure_dashboard_launch(dash_plan, {"host_cache_mb": 512}, "muse-glimmer")
+        self.assertNotIn("B70_HOST_CACHE_SOURCE", dash_plan.env)
+        self.assertTrue(dash_plan.host_cache_budget["explicit_override"])
+
+        # 2) _spawn_replicas with UNSET B70_HOST_CACHE_MB on 6x <32 GiB host reports explicit_override=False in /health!
+        class _FakeAutoEngine:
+            def __init__(self, *args, **kwargs):
+                self.arch = "muse-glimmer"
+                self.mode = "lossless"
+                self.kv = "f16"
+                self.requested_kv = "f16"
+                self.ctx = int(args[5]) if len(args) > 5 else 8192
+                self.tp = 1
+                self.p2p = None
+                self.mtp = 0
+                self.mtp_adaptive = False
+                self.mtp_tau = None
+                self.mtp_tau_cum = None
+                self.spec_kind = "none"
+                self.dflash_spec = 0
+                self.draft = ""
+                self.vision = ""
+                self.audio = ""
+                self.tts = ""
+                self.token2wav = ""
+                self.observed_spec_kind = "none"
+                self.observed_spec_depth = 0
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.proc = None
+                self.observed_kv_layout = "f16"
+                self.observed_kv_scale = None
+                self._stall_timeout = kwargs.get("stall_timeout", us._DEFAULT_STALL_TIMEOUT)
+                self._prefill_stall_timeout = kwargs.get("prefill_stall_timeout", None)
+
+            def _effective_prefill_stall_timeout(self):
+                if self._prefill_stall_timeout is not None:
+                    return self._prefill_stall_timeout
+                return us.default_prefill_stall_timeout(self.ctx, self._stall_timeout)
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(us, "EngineWorker", _FakeAutoEngine),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=5500),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.object(us, "_replica_load_workers", return_value=1),
+            mock.patch.dict(us.os.environ, {}, clear=False),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            us.os.environ.pop("B70_HOST_CACHE_MB", None)
+            us.os.environ.pop("B70_HOST_CACHE", None)
+            us.os.environ.pop("B70_HOST_CACHE_SOURCE", None)
+            pool_auto = us._spawn_replicas(
+                engine_bin="b70_engine", on_card=None, card_groups=["0", "1", "2", "3", "4", "5"],
+                gguf="muse.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            )
+        hs_auto = pool_auto.health_summary()
+        self.assertEqual(hs_auto["host_cache_budget"]["per_replica_cap_mib"], 448)
+        self.assertFalse(hs_auto["host_cache_budget"]["explicit_override"])
+        self.assertEqual(hs_auto["prefill_stall_timeout_s"], 300.0)
+
+        # 3) Real loopback HTTP GET /health exposes top-level prefill_stall_timeout_s for 8K, 256K, 1M & explicit override!
+        for ctx_val, override_val, expected_timeout in (
+            (8192, None, 300.0),
+            (262144, None, 600.0),
+            (1048576, None, 1200.0),
+            (1048576, 1800.0, 1800.0),
+        ):
+            with self.subTest(ctx=ctx_val, override=override_val):
+                eng = _FakeAutoEngine(
+                    "b70_engine", None, 0, "0", "m.gguf", ctx_val, "f16",
+                    prefill_stall_timeout=override_val,
+                )
+                pool = us.ReplicaPool([us.ReplicaWorker(index=0, card_spec="0", engine=eng, scheduler=None)])
+                pool.host_cache_budget = hr.plan_multi_replica_host_cache(
+                    1, {"B70_HOST_CACHE_MB": "1024", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+                    mem_available_mib=8192, mem_total_mib=15360,
+                )
+                handler_cls = us.make_http_handler(
+                    pool, tok=None, tok_mode="native", model_name="test-model",
+                    card_groups=["0"], default_card=0,
+                )
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["prefill_stall_timeout_s"], expected_timeout)
+                    self.assertFalse(body["host_cache_budget"]["explicit_override"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    th.join(timeout=2)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",
