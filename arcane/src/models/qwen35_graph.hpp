@@ -23,11 +23,14 @@
 //     B70_QWEN35_STACK_GDN_PROJ (default 1): Q4_K [qkv;] gate; alpha; beta rows share one allocation, one GEMV at M = 1.
 //     B70_QWEN35_PLANAR_LM_HEAD (default 0, opt-in): Q6_K output.weight -> Q6_K_P (different FP32 sum order; not 0-ULP).
 //     B70_QWEN35_REUSE_XMX_SPLIT (default 1): projections of the same d_norm rows share one XMX activation split.
-//     B70_QWEN35_PREFILL_CHUNK (default 512, 256..512): prefill rows per chunk for Balanced/Speed MoE without a drafter (Lossless stays 256).
+//     B70_QWEN35_PREFILL_CHUNK (default 768, 256..768): prefill rows per chunk for Balanced/Speed MoE without a drafter (Lossless stays 256).
 //   - Wave-75M3B, one card, chunks of M >= 32 rows, raw Q4_K / Q6_K projections (qwen35_dense_prefill_fast.hpp):
 //     B70_QWEN35_DENSE_PF_TEAM (default 1): SLM-staged teams, up to four matrices per launch. Lossless keeps its bits.
 //     B70_QWEN35_DENSE_PF_1PLANE (default 1): Balanced/Speed teams read x as one BF16 plane (lossy; Lossless never does).
 //   - Wave-75M3C: B70_QWEN35_DENSE_PF_Q6KP (default 1): the teams also take planar Q6_K_P projections. Lossless keeps its bits.
+//   - Wave-75M5K, chunks of M >= 32 rows: raw Q4_K gate / up with Q4_K or Q6_K down experts run the expert-major teams of
+//     qwen35_dense_prefill_fast.hpp (moe_pf) in balanced and speed modes. Lossless, B70_MOE_XMX=0, B70_XMX_PREFILL=0 and a
+//     forced B70_MOE_MT keep launch_moe_ffn().
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -328,7 +331,7 @@ public:
     bool supports_json_schema() const override { return true; }
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;         // default chunk; scratch never holds fewer rows
-    static constexpr int PREFILL_CHUNK_LIMIT = 512;       // largest B70_QWEN35_PREFILL_CHUNK
+    static constexpr int PREFILL_CHUNK_LIMIT = 768;       // largest B70_QWEN35_PREFILL_CHUNK
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
     // The raw GGML type identifies the inverse permutation. Carry the layout with
@@ -788,6 +791,82 @@ public:
         float* y;
         int n;
     };
+
+    // Wave-75M5K: raw Q4_K gate / up and Q4_K or Q6_K down experts, one weight pass per 32 rows of an expert. Same FP16 DPAS
+    // sums as launch_moe_ffn_xmx(); SwiGLU rounds differently, so Lossless never comes here. False: nothing was submitted.
+    bool moe_expert_major_eligible(const LayerShard& lw, int lo, int hi) const noexcept {
+        return quality_mode != QualityMode::Lossless && !lw.fused_moe_gu && lw.w_up_exps.ptr &&
+               lw.w_gate_exps.type == GGML_Q4_K && lw.w_up_exps.type == GGML_Q4_K &&
+               (lw.w_down_exps.type == GGML_Q4_K || lw.w_down_exps.type == GGML_Q6_K) &&
+               cfg.expert_used_count > 0 && cfg.expert_ff_len > 0 && cfg.expert_ff_len % 256 == 0 &&
+               cfg.n_embd > 0 && cfg.n_embd % 256 == 0 && hi > lo && hi - lo <= 512;
+    }
+
+    bool moe_expert_major_active() const noexcept {
+#ifndef B70_XE_LPG
+        if (quality_mode == QualityMode::Lossless || !has_moe) return false;
+        const GemvPlan gemv = kernel_plan::gemv_runtime_plan();
+        if (!gemv.xmx_prefill || !gemv.moe_xmx || gemv.moe_mt != 0 || gemv.verify) return false;
+        for (int r = 0; r < tp; ++r) {
+            if (!devs[static_cast<size_t>(r)].q.is_in_order()) continue;
+            const int lo = r * exp_local, hi = lo + exp_local;
+            for (const auto& lw : ranks[static_cast<size_t>(r)].layers) {
+                if (lw.moe_layout.down == MoeReader::Raw && moe_expert_major_eligible(lw, lo, hi))
+                    return true;
+            }
+        }
+#endif
+        return false;
+    }
+
+    bool launch_moe_expert_major([[maybe_unused]] sycl::queue& q, [[maybe_unused]] const RankState& rk,
+                                 const LayerShard& lw, [[maybe_unused]] float* dst, int M, int lo, int hi,
+                                 [[maybe_unused]] bool residual) const {
+        namespace pf = qwen35::moe_pf;
+        const auto& gu = lw.w_gate_exps;
+        const auto& dn = lw.w_down_exps;
+        const int top = cfg.expert_used_count, ff = cfg.expert_ff_len, e = cfg.n_embd;
+        if (!moe_expert_major_eligible(lw, lo, hi) || M < 32 || !q.is_in_order())
+            return false;
+#ifndef B70_XE_LPG
+        const GemvPlan gemv = kernel_plan::gemv_runtime_plan();
+        if (!gemv.xmx_prefill || !gemv.moe_xmx || gemv.moe_mt != 0 || gemv.verify) return false;
+        const int64_t pairs = int64_t(M) * top;
+        if (pairs > pf::kMoeEmMaxPairs) return false;
+        const int total_pairs = int(pairs);
+
+        pf::MoeEmArgs a;
+        a.w_down_type = dn.type;
+        a.W_gate = gu.ptr, a.W_up = lw.w_up_exps.ptr, a.W_down = dn.ptr;
+        a.X = rk.d_norm, a.exp_ids = rk.d_exp_ids, a.exp_wts = rk.d_exp_wts, a.out = dst;
+        a.M = M, a.top_k = top, a.FF_exp = ff, a.E = e;
+        a.add_to_out = residual;
+        a.exp_lo = lo, a.exp_hi = hi;
+        a.max_items = pf::moe_em_max_items(total_pairs, hi - lo);
+        a.Mpad = pf::moe_em_mpad(total_pairs);
+
+        MoeGroupPlan plan;
+        gemv_moe_pool(gemv).acquire(q, a.max_items, total_pairs, size_t(total_pairs) * size_t(e), plan, a.d_work);
+        a.d_num_items = plan.d_num_tiles, a.d_item_exp = plan.d_tile_exp;
+        a.d_item_start = plan.d_tile_start, a.d_item_len = plan.d_tile_len;
+        a.d_sorted_tok = plan.d_sorted_tok, a.d_slot_to_pos = plan.d_slot_to_pos;
+
+        // The pool counts bfloat16 elements, which are as wide as the FP16 ones stored here.
+        const size_t pad = size_t(a.Mpad), p_in = pad * size_t(e), p_down = pad * size_t(ff);
+        const size_t sx_in = pad * size_t(e / 32), sx_down = dn.type == GGML_Q4_K ? pad * size_t(ff / 32) : 0;
+        sycl::ext::oneapi::bfloat16* P = nullptr;
+        float* sx = nullptr;
+        gemv_xmx_pool(gemv).acquire(q, p_in + p_down, sx_in + sx_down, P, sx);
+        a.d_p_in = reinterpret_cast<sycl::half*>(P);
+        a.d_p_down = a.d_p_in + p_in;
+        a.d_sx_in = sx;
+        a.d_sx_down = sx_down ? sx + sx_in : nullptr;
+        return pf::try_launch_moe_em_ffn(q, a, ::b70::prof_emit);
+#else
+        return false;
+#endif
+    }
+
     // One team launch for these projections of x, all of one type. False: nothing was submitted, and the caller takes the
     // launches it had before. need_sx: a later Q4_K launch under the same split follows a Q6_K one.
     bool launch_dense_pf_team(sycl::queue& q, DensePfSplit& split, std::initializer_list<DensePfOut> outs, const float* x,
@@ -2159,7 +2238,8 @@ public:
         const bool uses_splitk_esimd = !q8_kv && quality_mode != QualityMode::Lossless &&
             cfg.head_dim == 256 && (h_local % 4 == 0) && kv_local > 0 &&
             ((h_local / kv_local) % 4 == 0) && kernel_plan::gqa_splitk_esimd_enabled();
-        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() || uses_splitk_esimd
+        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() ||
+            uses_splitk_esimd || moe_expert_major_active()
             ? QualityMode::Balanced : QualityMode::Lossless);
         // One-plane teams change the bits of a Q6_K_P projection; two-plane teams do not. Bit 2 is above every QualityMode.
         if (dense_pf_1plane_active() && dense_pf_q6kp_active()) key.quality_mode |= 4;
@@ -2374,6 +2454,7 @@ public:
         ProfLeaves leaf{q, prof, {}};
         if (layout.down == MoeReader::Raw) {
             leaf.next("moe_gu_down");   // one launcher without events, and some formats run one fused kernel
+            if (launch_moe_expert_major(q, rk, lw, dst, M, lo, hi, residual)) return;
             launch_moe_ffn(q, gu.type, dn.type, false, gu.ptr, up, dn.ptr,
                            rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst,
                            M, top, ff, e, residual, lo, hi, 0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
@@ -4318,9 +4399,14 @@ private:
             qwen35_gdn::launch(q, args, M, replay, ::b70::prof_emit);
             return;
         }
-        launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
-        launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
-        launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+        // Wave-75M5K: one launch with the same FP32 operations in the same order (0-ULP), so Lossless takes it too.
+        if (!b70::try_launch_conv1d_silu_split_l2norm_128(
+                q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v,
+                M, H_k, hv_local, S, cfg.rms_eps)) {
+            launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
+            launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
+            launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
+        }
         if (pass == GdnPass::Forward && tp == 1 && !gdn_xmx_active() && gdn_slm_prefill_enabled && S == 128 && M >= 16) {
             // GdnPrefillSlm128Kernel: launch_gdn_step's recurrence in the same FP32 order, 16 rows per SLM fill. The
             // ESIMD variant reduces in another order, so never let the plan pick it here.
@@ -4367,11 +4453,18 @@ private:
         const int offset = r * hv_local;
         const float scale = 1.0f / std::sqrt(128.0f);
         auto* scratch = reinterpret_cast<uint8_t*>(rk.d_gdn_norm);
-        const int items = ((M + 15) / 16) * hv_local;   // <= 16 * 32768
-        const size_t groups = (static_cast<size_t>(items) + 15) / 16;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 16, 16),
-            GdnXmxChunkPrepKernel<prec>{rk.d_gdn_q, rk.d_gdn_k, g_rows, beta_rows, scratch, M, H_k, hv_local,
-                                        offset, 0, items, scale}));
+        if (M >= 384 && hv_local == 2 * H_k && offset % H_k == 0) {
+            // Two V heads per K/Q head: K K^T and Q K^T once for both (Wave-75M5K). The records are the same. Measured on a
+            // B70: 1.10x to 1.16x at M = 512 and 597, but 0.83x to 0.91x up to M = 256.
+            launch_gdn_xmx_chunk_prep_g2<prec>(q, rk.d_gdn_q, rk.d_gdn_k, g_rows, beta_rows, scratch, M, H_k, hv_local,
+                                               offset, scale);
+        } else {
+            const int items = ((M + 15) / 16) * hv_local;   // <= 48 * 32768
+            const size_t groups = (static_cast<size_t>(items) + 15) / 16;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 16, 16),
+                GdnXmxChunkPrepKernel<prec>{rk.d_gdn_q, rk.d_gdn_k, g_rows, beta_rows, scratch, M, H_k, hv_local,
+                                            offset, 0, items, scale}));
+        }
         auto sequence = [&]<int pairs>() {
             using Seq = GdnXmxSeqKernel<pairs, prec>;
             const size_t threads = static_cast<size_t>(hv_local) * Seq::WPH * Seq::NT;
