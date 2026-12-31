@@ -645,6 +645,7 @@ class DaemonController:
                 "free_b70_cards": [c for c in doc["free_b70_cards"] if c not in owners],
                 "gpus": gpus,
                 "sycl_ok": doc["sycl_runtime"]["ok"],
+                "sycl_runtime": doc["sycl_runtime"],
             },
         }
 

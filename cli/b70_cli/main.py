@@ -522,15 +522,21 @@ def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     ink_dir = find_installed_inkling2_engine()
+    univ_err: str | None = None
     try:
         univ_dir = find_installed_universal_engine()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         univ_dir = None
+        univ_err = str(exc)
     # Some older unified bundles still use server.py. Follow the planner's
     # capability check, including its native-only explicit worker override.
     legacy_inkling = bool(ink_dir and not os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
                           and not inkling_native_serve_supported(ink_dir))
-    rep = run_doctor(legacy_inkling=legacy_inkling, selected_engine_root=univ_dir)
+    rep = run_doctor(
+        legacy_inkling=legacy_inkling,
+        selected_engine_root=univ_dir,
+        selected_engine_error=univ_err,
+    )
     if getattr(args, "fix", False) and (WINDOWS or legacy_inkling) and not rep.server_python:
         venv_dir = get_b70_home() / "venv"
         print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
@@ -539,7 +545,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             [str(venv_dir / ("Scripts/pip.exe" if WINDOWS else "bin/pip")), "install", "-q", "aiohttp", "jinja2", "pillow"],
             check=True,
         )
-        rep = run_doctor(legacy_inkling=legacy_inkling, selected_engine_root=univ_dir)
+        rep = run_doctor(
+            legacy_inkling=legacy_inkling,
+            selected_engine_root=univ_dir,
+            selected_engine_error=univ_err,
+        )
     # Only the explicit doctor command needs the optional speech helper probes.
     # Daemon status requests also use run_doctor().
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
@@ -561,7 +571,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Host swap     : {rep.swap_free_gib:.1f} GiB free / {rep.swap_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
     missing = "not found (check oneAPI PATH)" if WINDOWS else "not found (included in the B70 runtime download)"
-    if rep.selected_bundle_sycl_path:
+    if rep.selected_engine_error:
+        host_note = f"; host SYCL at {rep.host_sycl_path}" if rep.host_sycl_path else ""
+        sycl_line = f"INVALID SELECTION ({rep.selected_engine_error}{host_note})"
+    elif rep.selected_bundle_sycl_path:
         sycl_line = f"OK ({rep.selected_bundle_sycl_path}) [selected bundle]"
     elif rep.host_sycl_path:
         if rep.selected_engine_root:
@@ -579,7 +592,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
         absent = "set B70_ENGINE_DIR to a native bundle" if WINDOWS else "auto-download on demand"
-        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else absent}")
+        univ_status = f"OK ({univ_dir.name})" if univ_dir else (f"INVALID ({rep.selected_engine_error})" if rep.selected_engine_error else absent)
+        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={univ_status}")
     if legacy_inkling:
         print(f"Server Python : {rep.server_python or 'missing aiohttp or jinja2 for legacy Inkling'}")
     else:

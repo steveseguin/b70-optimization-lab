@@ -182,6 +182,7 @@ class DoctorReport:
     selected_bundle_sycl_path: str | None = None
     host_sycl_path: str | None = None
     sycl_provenance: str = "missing"
+    selected_engine_error: str | None = None
 
 
 def get_b70_home() -> Path:
@@ -304,22 +305,40 @@ def _windows_dll(*names: str) -> str | None:
     return None
 
 
+def universal_engine_binary(root: Path) -> Path:
+    """Shared native universal-engine binary resolver used by launch, pull, doctor, and daemon (#812)."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    for folder in ("bin", "build"):
+        for name in ("b70_engine", "arcane"):
+            binary = executable(root / folder / name)
+            if binary.is_file():
+                return binary
+    return executable(root / "bin" / "b70_engine")
+
+
 def _is_complete_universal_bundle(root: Path) -> bool:
-    """Return True only when `root` has both a native engine binary and serve/universal_server.py (#812)."""
-    return executable(root / "bin" / "b70_engine").is_file() and (root / "serve" / "universal_server.py").is_file()
+    """Return True only when `root` has both a supported native engine binary layout and serve/universal_server.py (#812)."""
+    return universal_engine_binary(root).is_file() and (root / "serve" / "universal_server.py").is_file()
 
 
-def find_selected_engine_root() -> Path | None:
-    """Pure selected-engine root resolver matching downloader.find_installed_universal_engine() (#812).
+def resolve_selected_universal_engine_root(*, strict: bool = False) -> tuple[Path | None, str | None]:
+    """Single source-of-truth selected-engine root resolver shared by downloader, doctor, and daemon (#812).
 
-    Returns None rather than raising when an explicit override is absent or incomplete so passive
-    diagnostics can report missing/broken selection cleanly without circular imports.
+    When `B70_UNIVERSAL_ENGINE_BIN` is set to a missing file or lacks `serve/universal_server.py`:
+    - `strict=True` raises `FileNotFoundError` (launch path).
+    - `strict=False` returns `(None, error_message)` so passive diagnostics report an explicit invalid
+      selection instead of falling back to unrelated managed bundles.
     """
     override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
     if override:
         binary = Path(os.path.abspath(os.path.expanduser(override)))
         if not binary.is_file():
-            return None
+            err = f"Arcane --engine binary not found: {binary}"
+            if strict:
+                raise FileNotFoundError(err)
+            return None, err
         resolved = binary.resolve()
         candidate_roots: list[Path] = []
         for cand in (
@@ -333,8 +352,11 @@ def find_selected_engine_root() -> Path | None:
                 candidate_roots.append(cand)
         for root in candidate_roots:
             if (root / "serve" / "universal_server.py").is_file():
-                return root
-        return None
+                return root, None
+        err = f"No serve/universal_server.py for {binary}. Select a complete Arcane bundle."
+        if strict:
+            raise FileNotFoundError(err)
+        return None, err
 
     cands: list[Path] = []
     if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
@@ -348,12 +370,19 @@ def find_selected_engine_root() -> Path | None:
         cands.extend(sorted(engines_root.glob("b70-universal-*"), key=engine_dir_sort_key, reverse=True))
     for d in cands:
         if _is_complete_universal_bundle(d):
-            return d
+            return d, None
+    # Only discover complete PATH bundles for b70_engine (keep upstream PATH policy unchanged).
     if binary := shutil.which("b70_engine"):
         root = Path(binary).absolute().parent.parent
-        if (root / "serve" / "universal_server.py").is_file() and executable(root / "bin" / "b70_engine") == Path(binary).absolute():
-            return root
-    return None
+        if (root / "serve" / "universal_server.py").is_file() and universal_engine_binary(root) == Path(binary).absolute():
+            return root, None
+    return None, None
+
+
+def find_selected_engine_root() -> Path | None:
+    """Backward-compatible wrapper returning only the selected bundle root (or None)."""
+    root, _ = resolve_selected_universal_engine_root(strict=False)
+    return root
 
 
 def find_bundle_sycl_runtime(bundle_root: Path | None) -> str | None:
@@ -840,11 +869,19 @@ def run_doctor(
     *,
     legacy_inkling: bool = False,
     selected_engine_root: Path | None = None,
+    selected_engine_error: str | None = None,
 ) -> DoctorReport:
     warnings: list[str] = []
     if warning := gpu_filter_warning():
         warnings.append(warning)
-    sel_root = selected_engine_root if selected_engine_root is not None else find_selected_engine_root()
+    if selected_engine_root is not None:
+        sel_root, sel_err = selected_engine_root, selected_engine_error
+    elif selected_engine_error is not None:
+        sel_root, sel_err = None, selected_engine_error
+    else:
+        sel_root, sel_err = resolve_selected_universal_engine_root(strict=False)
+    if sel_err:
+        warnings.append(f"Explicit engine selection is invalid: {sel_err}")
     if WINDOWS:
         gpus = detect_intel_gpus()
         cards = [g for g in gpus if g.is_b70]
@@ -853,8 +890,12 @@ def run_doctor(
         total, available = read_mem_gib()
         bundle_sycl = find_bundle_sycl_runtime(sel_root)
         host_sycl = find_host_sycl_runtime()
-        sycl = bundle_sycl or host_sycl
-        sycl_prov = "selected_bundle" if bundle_sycl else ("host_fallback" if host_sycl else "missing")
+        if sel_err:
+            sycl = None
+            sycl_prov = "invalid_override"
+        else:
+            sycl = bundle_sycl or host_sycl
+            sycl_prov = "selected_bundle" if bundle_sycl else ("host_fallback" if host_sycl else "missing")
         loader = _windows_dll("ze_loader.dll")
         warnings.append("Verify Resizable BAR separately on Windows.")
         if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
@@ -863,7 +904,7 @@ def run_doctor(
             warnings.append("No msvcrt. Cross-process file locks are unavailable.")
         if not cards:
             warnings.append("Windows could not confirm an Intel Arc Pro B70 (PCI 8086:e223)")
-        if not sycl or not loader:
+        if not sel_err and (not sycl or not loader):
             warnings.append("Check the oneAPI command prompt PATH and Intel Arc Pro Windows driver")
         elif sel_root is not None and bundle_sycl is None and host_sycl is not None:
             warnings.append(
@@ -886,6 +927,7 @@ def run_doctor(
             selected_bundle_sycl_path=bundle_sycl,
             host_sycl_path=host_sycl,
             sycl_provenance=sycl_prov,
+            selected_engine_error=sel_err,
         )
 
     glibc_ver, glibc_ok = parse_glibc_version()
@@ -895,13 +937,21 @@ def run_doctor(
     libs = _ldconfig_libraries()
     bundle_sycl = find_bundle_sycl_runtime(sel_root)
     host_sycl = find_host_sycl_runtime(libs)
-    unselected_managed_sycl = None if (sel_root is not None or host_sycl is not None) else find_unselected_managed_sycl_runtime()
-    sycl = bundle_sycl or host_sycl or unselected_managed_sycl
-    sycl_prov = (
-        "selected_bundle"
-        if bundle_sycl
-        else ("host_fallback" if host_sycl else ("unselected_managed" if unselected_managed_sycl else "missing"))
+    unselected_managed_sycl = (
+        None
+        if (sel_err is not None or sel_root is not None or host_sycl is not None)
+        else find_unselected_managed_sycl_runtime()
     )
+    if sel_err:
+        sycl = None
+        sycl_prov = "invalid_override"
+    else:
+        sycl = bundle_sycl or host_sycl or unselected_managed_sycl
+        sycl_prov = (
+            "selected_bundle"
+            if bundle_sycl
+            else ("host_fallback" if host_sycl else ("unselected_managed" if unselected_managed_sycl else "missing"))
+        )
     meminfo = _read_meminfo_gib()
     ram_total, ram_avail = read_mem_gib(meminfo)
     disk_path = get_b70_home()
@@ -957,7 +1007,7 @@ def run_doctor(
                 f"Selected engine root ({sel_root.name}) has no bundled libsycl.so.9; host SYCL runtime found ({host_sycl}) "
                 "but loader compatibility with the selected bundle is not guaranteed"
             )
-    elif sycl is None and any(
+    elif not sel_err and sycl is None and any(
         p.is_dir()
         for pat in UNIFIED_ENGINE_DIR_PATTERNS
         for p in (disk_path / "engines").glob(pat)
@@ -1007,6 +1057,7 @@ def run_doctor(
         selected_bundle_sycl_path=bundle_sycl,
         host_sycl_path=host_sycl,
         sycl_provenance=sycl_prov,
+        selected_engine_error=sel_err,
     )
 
 
@@ -1049,6 +1100,7 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
             "path": rep.sycl_lib_path,
             "provenance": rep.sycl_provenance,
             "selected_engine_root": rep.selected_engine_root,
+            "selected_engine_error": rep.selected_engine_error,
             "selected_bundle_ok": rep.selected_bundle_sycl_path is not None,
             "selected_bundle_path": rep.selected_bundle_sycl_path,
             "host_ok": rep.host_sycl_path is not None,

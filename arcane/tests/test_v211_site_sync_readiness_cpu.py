@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -350,6 +351,74 @@ class TestV211SiteSyncReadiness(unittest.TestCase):
         # 10. Confirm real repo working tree was NEVER touched.
         real_after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in real_tracked}
         self.assertEqual(real_before, real_after)
+
+    def test_wave8_turnkey_release_cut_hooks_and_tooling_gates(self) -> None:
+        """Wave GB: verify claims validator, stage-pages dry-run, make-release.sh module coverage, and catalog v2.11 bump hook."""
+        # 1. tools/validate-claims.py and tools/stage-pages.py --dry-run must exit 0 cleanly.
+        vc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools" / "validate-claims.py")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(vc.returncode, 0, f"validate-claims.py failed:\n{vc.stdout}\n{vc.stderr}")
+        self.assertIn("OK:", vc.stdout)
+
+        sp = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", str(ROOT / "tools" / "test_stage_pages.py")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(sp.returncode, 0, f"test_stage_pages.py failed:\n{sp.stdout}\n{sp.stderr}")
+        self.assertIn("OK", sp.stderr)
+
+        # 2. arcane/scripts/make-release.sh must copy & import-check every non-test runtime module in arcane/serve/
+        #    and verify clean-env (env -i) universal_server.py --help in smoke-test.sh (#806).
+        mr_text = (ROOT / "arcane" / "scripts" / "make-release.sh").read_text(encoding="utf-8")
+        for mod in (
+            "universal_server.py",
+            "audio_helper_server.py",
+            "tts_helper_server.py",
+            "host_ram.py",
+            "residency.py",
+            "ws_stdlib.py",
+            "realtime_bridge.py",
+            "vision_shm_ring.py",
+            "omni_vision_policy.py",
+        ):
+            self.assertTrue((ROOT / "arcane" / "serve" / mod).is_file(), f"Missing runtime module arcane/serve/{mod}")
+            self.assertIn(mod, mr_text, f"make-release.sh does not bundle arcane/serve/{mod}")
+        self.assertIn('env -i PATH=/usr/bin:/bin python3 -I -B "$PKG_ROOT/serve/universal_server.py" --help', mr_text)
+
+        # 3. cli/b70_cli/catalog.py parses cleanly via check_site_freshness.managed_bundle_version,
+        #    advertises MiniCPM-o 5.5 4-tower omni support, and a temp-copy v2.11 catalog bump parses as 'v2.11'.
+        cur_ver = freshness.managed_bundle_version(ROOT)
+        self.assertTrue(cur_ver.startswith("v"), f"Unexpected managed_bundle_version: {cur_ver!r}")
+        cat_text = (ROOT / "cli" / "b70_cli" / "catalog.py").read_text(encoding="utf-8")
+        self.assertIn("MiniCPM-o 5.5 (Q4_K_M + Omni)", cat_text)
+        self.assertIn("token2wav", cat_text)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cat_dst = tmp / "cli" / "b70_cli" / "catalog.py"
+            cat_dst.parent.mkdir(parents=True)
+            bumped, n_sub = re.subn(
+                r'("version"\s*:\s*)"v\d+\.\d+(?:\.\d+)?[a-z]*(?:-universal)?"',
+                r'\1"v2.11-universal"',
+                cat_text,
+                count=1,
+            )
+            self.assertEqual(n_sub, 1)
+            cat_dst.write_text(bumped, encoding="utf-8")
+            self.assertEqual(freshness.managed_bundle_version(tmp), "v2.11")
+
+        # 4. All synced Wave 8 pages are tracked in sync_arcane_site_data.PAGES (models/index.html is a separate manual/PR #787 surface).
+        for page in ("index.html", "downloads.html", "minicpm-o.html", "own-runtime.html", "README.md", "llms.txt"):
+            self.assertIn(page, sync.PAGES)
+        self.assertTrue((ROOT / "models" / "index.html").is_file())
 
 
 if __name__ == "__main__":

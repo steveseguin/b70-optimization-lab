@@ -24,7 +24,8 @@ from .catalog import (
 from .gguf import split_shard_total_bytes
 from .hardware import (
     UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, add_runtime_path, build_sycl_env, engine_dir_sort_key,
-    exclusive_lock, executable, get_b70_home,
+    exclusive_lock, executable, get_b70_home, resolve_selected_universal_engine_root,
+    universal_engine_binary,
 )
 
 
@@ -265,19 +266,6 @@ BUNDLE_UPGRADE = (
 )
 
 
-def universal_engine_binary(root: Path) -> Path:
-    """Use the same executable for preflight and the worker command."""
-    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
-    if override:
-        return Path(os.path.abspath(os.path.expanduser(override)))
-    for folder in ("bin", "build"):
-        for name in ("b70_engine", "arcane"):
-            binary = executable(root / folder / name)
-            if binary.is_file():
-                return binary
-    return executable(root / "bin" / "b70_engine")
-
-
 def _worker_help(binary: Path) -> bytes:
     # Read the compiled --help text directly on native builds. No need to run
     # a downloaded binary during pull or copy its large AOT image into memory.
@@ -364,49 +352,9 @@ def require_runtime(entry: ModelEntry, root: Path | None, *, embedded_mtp: bool 
 
 
 def find_installed_universal_engine() -> Path | None:
-    """Find a native engine and serve/universal_server.py in a unified bundle."""
-    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
-    if override:
-        binary = Path(os.path.abspath(os.path.expanduser(override)))
-        if not binary.is_file():
-            raise FileNotFoundError(f"Arcane --engine binary not found: {binary}")
-        # A source checkout uses build/ (or build/<preset>/) instead of bin/. A separately installed
-        # binary (or symlink to a build tree) can also use the launcher shipped alongside this source CLI.
-        resolved = binary.resolve()
-        candidate_roots: list[Path] = []
-        for cand in (
-            binary.parent.parent,
-            binary.parent.parent.parent,
-            resolved.parent.parent,
-            resolved.parent.parent.parent,
-            Path(__file__).resolve().parents[2] / "arcane",
-        ):
-            if cand not in candidate_roots:
-                candidate_roots.append(cand)
-        for root in candidate_roots:
-            if (root / "serve" / "universal_server.py").is_file():
-                return root
-        raise FileNotFoundError(f"No serve/universal_server.py for {binary}. Select a complete Arcane bundle.")
-    cands: list[Path] = []
-    if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
-        cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
-    if os.environ.get("B70_ENGINE_DIR"):
-        cands.append(Path(os.environ["B70_ENGINE_DIR"]))
-    engines_root = get_b70_home() / "engines"
-    if engines_root.is_dir():
-        for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
-            cands.extend(sorted(engines_root.glob(pattern), key=_engine_dir_sort_key, reverse=True))
-        for d in sorted(engines_root.glob("b70-universal-*"), key=_engine_dir_sort_key, reverse=True):
-            cands.append(d)
-    for d in cands:
-        if universal_engine_binary(d).is_file() and (d / "serve" / "universal_server.py").is_file():
-            return d
-    # Only discover complete PATH bundles. A lone binary is not a server.
-    if binary := shutil.which("b70_engine"):
-        root = Path(binary).absolute().parent.parent
-        if (root / "serve" / "universal_server.py").is_file() and universal_engine_binary(root) == Path(binary).absolute():
-            return root
-    return None
+    """Find a native engine and serve/universal_server.py in a unified bundle (shared resolver, #812)."""
+    root, _ = resolve_selected_universal_engine_root(strict=True)
+    return root
 
 
 def _install_engine_release(

@@ -473,7 +473,7 @@ fi
 if [[ -f "$PKG_ROOT/bin/arcane-voice" ]]; then
   env -i PATH=/usr/bin:/bin "$PKG_ROOT/bin/arcane-voice" --help >/dev/null
 fi
-python3 "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
+env -i PATH=/usr/bin:/bin python3 -I -B "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
 if [[ $# -eq 0 ]]; then
   echo "==> Arcane smoke-test PASSED cleanly!"
   exit 0

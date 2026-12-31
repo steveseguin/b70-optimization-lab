@@ -299,3 +299,189 @@ class TestLocalEngineStage(unittest.TestCase):
                 self.assertEqual(rep_win_bundle["sycl_runtime"]["provenance"], "selected_bundle")
                 self.assertEqual(Path(rep_win_bundle["sycl_runtime"]["selected_bundle_path"]), win_bundle / "bin" / "sycl9.dll")
                 self.assertEqual(Path(rep_win_bundle["sycl_runtime"]["host_path"]), win_path_dir / "sycl9.dll")
+
+    def test_wave_gb_812_c1_all_binary_layouts_daemon_parity_and_invalid_bin_override(self):
+        """#812 c1: shared resolver covers bin/build x b70_engine/arcane (+ .exe) in CLI & daemon, and distinguishes invalid BIN override."""
+        import argparse
+        import io
+        from b70_cli import daemon, main as b70_main
+
+        def _make_layout_bundle(dest: Path, folder: str, bin_name: str, *, with_sycl: bool) -> Path:
+            (dest / folder).mkdir(parents=True, exist_ok=True)
+            (dest / "serve").mkdir(parents=True, exist_ok=True)
+            (dest / folder / bin_name).write_bytes(b"native-bin")
+            (dest / "serve" / "universal_server.py").write_text("# stub\n", encoding="utf-8")
+            if with_sycl:
+                (dest / "lib").mkdir(parents=True, exist_ok=True)
+                (dest / "lib" / "libsycl.so.9").write_bytes(b"bundle-sycl")
+                (dest / "bin").mkdir(parents=True, exist_ok=True)
+                (dest / "bin" / "sycl9.dll").write_bytes(b"bundle-win-sycl")
+            return dest
+
+        # 1. All 4 POSIX binary layouts (bin/b70_engine, bin/arcane, build/b70_engine, build/arcane) selected via B70_ENGINE_DIR
+        #    while a stale newer managed bundle with libsycl.so.9 exists -> BOTH CLI cmd_doctor AND DaemonController.status()
+        #    must resolve the exact selected root and its own bundled SYCL (never stealing the newer managed bundle).
+        for folder, bin_name in (
+            ("bin", "b70_engine"),
+            ("bin", "arcane"),
+            ("build", "b70_engine"),
+            ("build", "arcane"),
+        ):
+            with self.subTest(posix_layout=f"{folder}/{bin_name}"):
+                home = self.root / f"c1_{folder}_{bin_name}"
+                sel = _make_layout_bundle(home / "engines" / "local" / f"sel_{folder}_{bin_name}", folder, bin_name, with_sycl=True)
+                # Newer unrelated managed bundle with its own libsycl.so.9
+                _make_layout_bundle(
+                    home / "engines" / "arcane-v2.99-universal-bmg_g31-ubuntu2404-x86_64",
+                    "bin",
+                    "b70_engine",
+                    with_sycl=True,
+                )
+                env = {"B70_HOME": str(home), "B70_ENGINE_DIR": str(sel), "PATH": ""}
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(hardware, "WINDOWS", False),
+                    mock.patch.object(hardware, "ONEAPI_LIB_CANDIDATES", ()),
+                    mock.patch.object(hardware, "_ldconfig_libraries", return_value={}),
+                    mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+                    mock.patch.object(hardware, "_read_meminfo_gib", return_value={"MemTotal": 64.0, "MemAvailable": 32.0}),
+                    mock.patch.object(hardware, "_neo_version", return_value=None),
+                    mock.patch.object(hardware, "find_server_python", return_value=None),
+                    mock.patch.object(hardware, "find_llama_server", return_value=None),
+                    mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+                    mock.patch.object(hardware.shutil, "which", return_value=None),
+                    mock.patch.object(b70_main, "WINDOWS", False),
+                    mock.patch.object(b70_main, "check_asr_helper", return_value={"detail": "none"}),
+                    mock.patch.object(b70_main, "check_tts_helper", return_value={"detail": "none"}),
+                ):
+                    self.assertEqual(downloader.find_installed_universal_engine(), sel)
+                    # Daemon status calls run_doctor() without explicit root -> MUST match selected root!
+                    ctrl = daemon.DaemonController("127.0.0.1", 8080)
+                    st = ctrl.status()
+                    self.assertTrue(st["hardware"]["sycl_ok"])
+                    sr_d = st["hardware"]["sycl_runtime"]
+                    self.assertEqual(Path(sr_d["selected_engine_root"]), sel)
+                    self.assertEqual(Path(sr_d["selected_bundle_path"]), sel / "lib" / "libsycl.so.9")
+                    self.assertEqual(sr_d["provenance"], "selected_bundle")
+                    self.assertIsNone(sr_d["selected_engine_error"])
+
+                    # CLI cmd_doctor --json matches identically
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        rc = b70_main.cmd_doctor(argparse.Namespace(json=True, fix=False))
+                    self.assertEqual(rc, 0)
+                    sr_c = json.loads(buf.getvalue())["sycl_runtime"]
+                    self.assertEqual(sr_c, sr_d)
+
+                # Same layout WITHOUT bundled SYCL -> daemon & CLI MUST report sycl_ok=False (never steal newer managed bundle!).
+                sel_nosycl = _make_layout_bundle(home / "engines" / "local" / f"nosycl_{folder}_{bin_name}", folder, bin_name, with_sycl=False)
+                env_no = {"B70_HOME": str(home), "B70_ENGINE_DIR": str(sel_nosycl), "PATH": ""}
+                with (
+                    mock.patch.dict(os.environ, env_no, clear=True),
+                    mock.patch.object(hardware, "WINDOWS", False),
+                    mock.patch.object(hardware, "ONEAPI_LIB_CANDIDATES", ()),
+                    mock.patch.object(hardware, "_ldconfig_libraries", return_value={}),
+                    mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+                    mock.patch.object(hardware, "_read_meminfo_gib", return_value={"MemTotal": 64.0, "MemAvailable": 32.0}),
+                    mock.patch.object(hardware, "_neo_version", return_value=None),
+                    mock.patch.object(hardware, "find_server_python", return_value=None),
+                    mock.patch.object(hardware, "find_llama_server", return_value=None),
+                    mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+                    mock.patch.object(hardware.shutil, "which", return_value=None),
+                ):
+                    st_no = daemon.DaemonController("127.0.0.1", 8080).status()
+                    self.assertFalse(st_no["hardware"]["sycl_ok"])
+                    self.assertEqual(Path(st_no["hardware"]["sycl_runtime"]["selected_engine_root"]), sel_nosycl)
+                    self.assertEqual(st_no["hardware"]["sycl_runtime"]["provenance"], "missing")
+
+        # 2. Windows executable layout variant: build/arcane.exe selected cleanly over stale managed bundle.
+        whome = self.root / "c1_win_arcane"
+        wsel = _make_layout_bundle(whome / "engines" / "local" / "win_build_arcane", "build", "arcane.exe", with_sycl=True)
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(whome), "B70_ENGINE_DIR": str(wsel), "PATH": ""}, clear=True),
+            mock.patch.object(hardware, "WINDOWS", True),
+            mock.patch.object(hardware, "PATH_SEPARATOR", ";"),
+            mock.patch.object(hardware, "msvcrt", new=None, create=True),
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+            mock.patch.object(hardware, "read_mem_gib", return_value=(64.0, 32.0)),
+            mock.patch.object(hardware, "find_server_python", return_value=None),
+            mock.patch.object(hardware, "find_llama_server", return_value=None),
+            mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+            mock.patch.object(hardware.shutil, "which", return_value=None),
+        ):
+            self.assertEqual(downloader.find_installed_universal_engine(), wsel)
+            sr_w = hardware.report_to_dict(hardware.run_doctor())["sycl_runtime"]
+            self.assertEqual(Path(sr_w["selected_engine_root"]), wsel)
+            self.assertEqual(Path(sr_w["selected_bundle_path"]), wsel / "bin" / "sycl9.dll")
+            self.assertEqual(sr_w["provenance"], "selected_bundle")
+
+        # 3. Explicit invalid B70_UNIVERSAL_ENGINE_BIN (missing file OR binary without serve/universal_server.py)
+        #    while a complete managed bundle WITH libsycl.so.9 exists -> launch raises FileNotFoundError, and
+        #    BOTH CLI doctor (text & --json) AND daemon status MUST report provenance="invalid_override", ok=False,
+        #    and NEVER report unselected managed OK text!
+        ihome = self.root / "c1_invalid_bin"
+        _make_layout_bundle(
+            ihome / "engines" / "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64",
+            "bin",
+            "b70_engine",
+            with_sycl=True,
+        )
+        lone_bin = self.root / "orphan_dir" / "bin" / "b70_engine"
+        lone_bin.parent.mkdir(parents=True)
+        lone_bin.write_bytes(b"orphan-bin")
+        fake_hw_file = str(self.root / "isolated_pkg" / "cli" / "b70_cli" / "hardware.py")
+        for label, bad_bin in (
+            ("missing_file", str(self.root / "does_not_exist" / "b70_engine")),
+            ("missing_server", str(lone_bin)),
+        ):
+            with self.subTest(invalid_bin=label):
+                env = {"B70_HOME": str(ihome), "B70_UNIVERSAL_ENGINE_BIN": bad_bin, "PATH": ""}
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(hardware, "__file__", fake_hw_file),
+                    mock.patch.object(hardware, "WINDOWS", False),
+                    mock.patch.object(hardware, "ONEAPI_LIB_CANDIDATES", ()),
+                    mock.patch.object(hardware, "_ldconfig_libraries", return_value={}),
+                    mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+                    mock.patch.object(hardware, "_read_meminfo_gib", return_value={"MemTotal": 64.0, "MemAvailable": 32.0}),
+                    mock.patch.object(hardware, "_neo_version", return_value=None),
+                    mock.patch.object(hardware, "find_server_python", return_value=None),
+                    mock.patch.object(hardware, "find_llama_server", return_value=None),
+                    mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+                    mock.patch.object(hardware.shutil, "which", return_value=None),
+                    mock.patch.object(b70_main, "WINDOWS", False),
+                    mock.patch.object(b70_main, "check_asr_helper", return_value={"detail": "none"}),
+                    mock.patch.object(b70_main, "check_tts_helper", return_value={"detail": "none"}),
+                ):
+                    with self.assertRaises(FileNotFoundError):
+                        downloader.find_installed_universal_engine()
+                    ctrl = daemon.DaemonController("127.0.0.1", 8080)
+                    st = ctrl.status()
+                    self.assertFalse(st["hardware"]["sycl_ok"])
+                    sr_d = st["hardware"]["sycl_runtime"]
+                    self.assertEqual(sr_d["provenance"], "invalid_override")
+                    self.assertFalse(sr_d["ok"])
+                    self.assertIsNone(sr_d["path"])
+                    self.assertTrue(sr_d["selected_engine_error"])
+                    rep_direct = hardware.run_doctor()
+                    self.assertTrue(any("Explicit engine selection is invalid" in w for w in rep_direct.warnings))
+
+                    buf_txt = io.StringIO()
+                    with mock.patch("sys.stdout", buf_txt):
+                        rc = b70_main.cmd_doctor(argparse.Namespace(json=False, fix=False))
+                    self.assertEqual(rc, 0)
+                    out_txt = buf_txt.getvalue()
+                    self.assertIn("INVALID SELECTION", out_txt)
+                    self.assertIn("b70-universal=INVALID", out_txt)
+                    self.assertNotIn("SYCL Runtime  : OK", out_txt)
+
+        # 4. Upstream PATH policy preserved: PATH arcane-only (no b70_engine on PATH) remains unselected.
+        phome = self.root / "c1_path_arcane_only"
+        path_bundle = _make_layout_bundle(self.root / "path_arcane_bundle", "bin", "arcane", with_sycl=True)
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(phome), "PATH": str(path_bundle / "bin")}, clear=True),
+            mock.patch.object(hardware, "WINDOWS", False),
+            mock.patch.object(hardware.shutil, "which", side_effect=lambda name: None if name == "b70_engine" else str(path_bundle / "bin" / name)),
+        ):
+            self.assertIsNone(downloader.find_installed_universal_engine())
+            self.assertIsNone(hardware.find_selected_engine_root())
