@@ -1580,6 +1580,128 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                     _, _, fm, _ = audit.check_arithmetic(mut)
                     self.assertGreater(len(fm), 0, f"Muse H2H mutation {label} must fail closed")
 
+    def test_wave_fn_504k_warm_grand_slam_and_w75m5l_w75m5m_day1_readiness(self) -> None:
+        """Wave FN: 504K warm #805 Grand Slam e2e_prefill/HC=2560 + Wave 6 (W75M5L) & Wave 7 (W75M5M) Day-1 #790 readiness."""
+        gs_rel = "results/dsv41-ep6-504k-warm-805-turind8.json"
+        gs_path = REPO_ROOT / gs_rel
+        if gs_path.is_file():
+            rep_gs = audit.run_audit([(gs_path, gs_rel)], "wave-fn-504k")
+            self.assertTrue(rep_gs["summary"]["all_clean"], f"{gs_rel} must pass cleanly: {rep_gs['files']}")
+            self.assertEqual(rep_gs["summary"]["path_leak_total_hits"], 0)
+            md_gs = audit.render_summary_markdown(rep_gs)
+            self.assertIn("T2=132.36x", md_gs)
+            self.assertIn("T3=200.98x", md_gs)
+            self.assertIn("HC=2560 MiB", md_gs)
+            self.assertIn("semantic=PASS, DSML=CONTRACT_PASS, clean=YES", md_gs)
+
+            # Tampering e2e_prefill_tok_s MUST fail closed!
+            base_gs = json.loads(gs_path.read_text(encoding="utf-8"))
+            mut_epf = json.loads(json.dumps(base_gs))
+            mut_epf["rung_504k_warm"]["all_turns_trace"][1]["e2e_prefill_tok_s"] = 999999.0
+            mut_epf["rung_504k_warm"]["turns"][0]["e2e_prefill_tok_s"] = 999999.0
+            _, _, f_epf, _ = audit.check_arithmetic(mut_epf)
+            self.assertTrue(any(x.location.endswith(".e2e_prefill_tok_s") for x in f_epf))
+
+        # Day-1 Wave 6 (W75M5L: picture_slab_ + VRAM SNAP + packed multi-frame ABBA) readiness
+        w6_rel = "results/minicpmo55-w75m5l-picture-slab-vram-snap-steve-b70s.json"
+        w6_doc = {
+            "wave": "b70-w75m5l-picture-slab-vram-snap",
+            "gates": {"picture_slab_passed": True, "vram_snap_passed": True, "packed_multiframe_passed": True},
+            "zeinfo_diff": {"spill_added": []},
+            "dmesg": {"diff": 0},
+            "results": {
+                "abba": {
+                    "modes": {
+                        "balanced": {
+                            "summary": {
+                                "minicpmo_1080p": {
+                                    "new_image_encode_fps": 12.5,
+                                    "new_arrival_to_fed_ms": 200.0,
+                                    "new_raw_frame_e2e_fps": 5.0,
+                                    "new_committed_turn_fps": 2.5,
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p6 = Path(td) / "minicpmo55-w75m5l-picture-slab-vram-snap-steve-b70s.json"
+            p6.write_text(json.dumps(w6_doc), encoding="utf-8")
+            rep6 = audit.run_audit([(p6, w6_rel)], "wave-fn-w6")
+            self.assertTrue(rep6["summary"]["all_clean"])
+            self.assertEqual(rep6["summary"]["vision_files_checked"], 1)
+            md6 = audit.render_summary_markdown(rep6)
+            self.assertIn("picture_slab_passed=True", md6)
+            self.assertIn("vram_snap_passed=True", md6)
+            self.assertIn("raw_e2e=5.00 FPS", md6)
+
+            # Inverted FPS on W75M5L (committed > raw_e2e) MUST fail #790 check!
+            bad_w6 = json.loads(json.dumps(w6_doc))
+            bad_w6["results"]["abba"]["modes"]["balanced"]["summary"]["minicpmo_1080p"]["new_committed_turn_fps"] = 8.0
+            _, _, f6_bad = audit.check_vision_cohorts(w6_rel, bad_w6)
+            self.assertGreater(len(f6_bad), 0)
+
+            # Day-1 Wave 7 (W75M5M: separated fresh_full_detail / exact_slice_cache / adaptive_overview_ms1 / adaptive_ondemand_hd_ms9)
+            w7_rel = "results/minicpmo55-w75m5m-e2e-screenshare-steve-b70s.json"
+            w7_doc = {
+                "wave": "b70-w75m5m-e2e",
+                "cohorts": [
+                    {
+                        "cohort_id": "fresh_1080p_full",
+                        "scope": "fresh_full_detail",
+                        "policy": "full",
+                        "image_encode_fps": 10.0,
+                        "raw_frame_e2e_fed_fps": 5.0,
+                        "committed_turn_done_fps": 3.0,
+                        "records": [{"scope": "fresh_full_detail", "policy": "full", "max_slice_nums": 9, "is_fresh_full_detail": True, "slice_cache_hits": 0}],
+                    },
+                    {
+                        "cohort_id": "screenshare_exact_slice_cache",
+                        "scope": "exact_slice_cache",
+                        "policy": "exact_slice_cache",
+                        "image_encode_fps": 22.0,
+                        "raw_frame_e2e_fed_fps": 11.0,
+                        "committed_turn_done_fps": 6.0,
+                        "slice_cache_hit_rate_pct": 75.0,
+                        "records": [{"scope": "exact_slice_cache", "policy": "exact_slice_cache", "max_slice_nums": 9, "slice_cache_hits": 6}],
+                    },
+                    {
+                        "cohort_id": "adaptive_overview_stream",
+                        "scope": "adaptive_overview_ms1",
+                        "policy": "adaptive",
+                        "image_encode_fps": 35.0,
+                        "raw_frame_e2e_fed_fps": 18.0,
+                        "committed_turn_done_fps": 9.0,
+                        "records": [{"scope": "adaptive_overview_ms1", "policy": "adaptive", "max_slice_nums": 1, "is_fresh_full_detail": False}],
+                    },
+                    {
+                        "cohort_id": "adaptive_ondemand_hd_zoom",
+                        "scope": "adaptive_ondemand_hd_ms9",
+                        "policy": "adaptive",
+                        "image_encode_fps": 10.5,
+                        "raw_frame_e2e_fed_fps": 5.2,
+                        "committed_turn_done_fps": 3.1,
+                        "records": [{"scope": "adaptive_ondemand_hd_ms9", "policy": "adaptive", "max_slice_nums": 9, "is_fresh_full_detail": False}],
+                    },
+                ],
+            }
+            p7 = Path(td) / "minicpmo55-w75m5m-e2e-screenshare-steve-b70s.json"
+            p7.write_text(json.dumps(w7_doc), encoding="utf-8")
+            rep7 = audit.run_audit([(p7, w7_rel)], "wave-fn-w7")
+            self.assertTrue(rep7["summary"]["all_clean"], f"Wave 7 valid cohorts must pass: {rep7['files']}")
+            md7 = audit.render_summary_markdown(rep7)
+            self.assertIn("screenshare_exact_slice_cache", md7)
+            self.assertIn("slice_cache_hit=75.0%", md7)
+            self.assertIn("adaptive_ondemand_hd_ms9", md7)
+
+            # Conflating adaptive_ondemand_hd_ms9 (is_fresh_full_detail=False) into fresh_full_detail MUST fail closed!
+            bad_w7 = json.loads(json.dumps(w7_doc))
+            bad_w7["cohorts"][0]["records"].append({"scope": "fresh_full_detail", "policy": "full", "max_slice_nums": 9, "is_fresh_full_detail": False})
+            _, _, f7_bad = audit.check_vision_cohorts(w7_rel, bad_w7)
+            self.assertGreater(len(f7_bad), 0)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

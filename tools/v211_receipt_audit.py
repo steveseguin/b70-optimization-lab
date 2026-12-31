@@ -1067,6 +1067,35 @@ def _check_single_turn_arithmetic(
                 verified,
             )
 
+    if "e2e_prefill_tok_s" in t and t["e2e_prefill_tok_s"] is not None:
+        raw_epf = t["e2e_prefill_tok_s"]
+        pt_epf = _extract_req_prompt_tokens(t)
+        if not _is_num(raw_epf) or float(raw_epf) <= 0.0 or pt_epf is None or pt_epf <= 0 or not _is_num(ttft_ms) or float(ttft_ms) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{tloc}.e2e_prefill_tok_s",
+                    message=(
+                        f"Asserted e2e_prefill_tok_s={raw_epf!r} has invalid prompt_tokens ({pt_epf}) or ttft_ms ({ttft_ms})"
+                    ),
+                )
+            )
+        else:
+            recomp_epf = pt_epf / (float(ttft_ms) / 1000.0)
+            _verify_close(
+                float(raw_epf),
+                recomp_epf,
+                max(0.5, 0.005 * abs(float(raw_epf))),
+                f"{tloc}.e2e_prefill_tok_s",
+                "turn_e2e_prefill_tok_s",
+                f"{pt_epf}/({float(ttft_ms):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+
     # #799 comment #4: validate 0 <= cached_tokens <= prompt_tokens whenever cached_tokens
     # is asserted, INDEPENDENT of whether cached_pct is numeric, null, or omitted, and reject
     # non-numeric non-null cached_pct values (e.g. strings/booleans).
@@ -2867,7 +2896,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
 
 def _is_vision_receipt(rel_path: str, data: Any) -> bool:
     low = Path(rel_path).name.lower()
-    if any(tok in low for tok in ("vision", "w75m5g", "w75m5m", "w75m5gh")):
+    if any(tok in low for tok in ("vision", "w75m5g", "w75m5gh", "w75m5i", "w75m5j", "w75m5k", "w75m5l", "w75m5m")):
         return True
     if not isinstance(data, dict):
         return False
@@ -2876,6 +2905,7 @@ def _is_vision_receipt(rel_path: str, data: Any) -> bool:
         "scope_summary",
         "vit_only_fps",
         "vit_gpu_fps",
+        "image_encode_fps",
         "raw_frame_e2e_fps",
         "raw_frame_e2e_fed_fps",
         "committed_turn_fps",
@@ -2902,7 +2932,16 @@ def _is_vision_receipt(rel_path: str, data: Any) -> bool:
 
 _FRESH_FULL_SCOPES = frozenset({"fresh_full_detail", "full", "full_detail"})
 _CACHE_SCOPES = frozenset({"exact_slice_cache", "slice_cache", "warm_cache", "warm_cached"})
-_ADAPTIVE_SCOPES = frozenset({"adaptive", "reduced_slice", "reduced_slices", "adaptive_reduced"})
+_ADAPTIVE_SCOPES = frozenset({
+    "adaptive",
+    "adaptive_overview",
+    "adaptive_overview_ms1",
+    "adaptive_ondemand_hd",
+    "adaptive_ondemand_hd_ms9",
+    "reduced_slice",
+    "reduced_slices",
+    "adaptive_reduced",
+})
 
 
 def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[AuditFinding]]:
@@ -3021,13 +3060,18 @@ def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[Audi
                                 policies_seen.add(rp)
                             if c_scope in _FRESH_FULL_SCOPES:
                                 r_cap = r.get("max_slice_nums")
-                                if r.get("cached") is True or (isinstance(r.get("slice_hits"), int) and r["slice_hits"] > 0):
+                                if (
+                                    r.get("cached") is True
+                                    or r.get("is_fresh_full_detail") is False
+                                    or (isinstance(r.get("slice_hits"), int) and r["slice_hits"] > 0)
+                                    or (isinstance(r.get("slice_cache_hits"), int) and r["slice_cache_hits"] > 0)
+                                ):
                                     findings.append(
                                         AuditFinding(
                                             check="vision_cohort",
                                             severity="error",
                                             location=cloc,
-                                            message=f"#790/#795 fresh_full_detail cohort {cid!r} contains cached record",
+                                            message=f"#790/#795 fresh_full_detail cohort {cid!r} contains cached or non-fresh record",
                                         )
                                     )
                                 if _is_int(r_cap) and r_cap < 9:
@@ -3100,9 +3144,9 @@ def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[Audi
 
             # 4. Stage-FPS separation & monotonic ordering check:
             #    committed_turn_done_fps <= raw_frame_e2e_fed_fps <= vit_only_fps (or image_encode_fps)
-            vit_fps = _first_present_num(node, ("vit_only_fps", "vit_gpu_fps", "image_encode_fps"))
-            fed_fps = _first_present_num(node, ("raw_frame_e2e_fed_fps", "raw_frame_e2e_fps"))
-            done_fps = _first_present_num(node, ("committed_turn_done_fps", "committed_turn_fps"))
+            vit_fps = _first_present_num(node, ("vit_only_fps", "vit_gpu_fps", "image_encode_fps", "new_image_encode_fps"))
+            fed_fps = _first_present_num(node, ("raw_frame_e2e_fed_fps", "raw_frame_e2e_fps", "new_raw_frame_e2e_fps"))
+            done_fps = _first_present_num(node, ("committed_turn_done_fps", "committed_turn_fps", "new_committed_turn_fps"))
 
             fps_present = [x for x in (vit_fps, fed_fps, done_fps) if x is not None]
             if len(fps_present) >= 2:
@@ -4524,6 +4568,10 @@ def extract_wave8_highlights(
                     extra_bits.append(f"spill_added={len(ze['spill_added'])}")
                 if _is_int(dm.get("diff")):
                     extra_bits.append(f"dmesg_diff={int(dm['diff'])}")
+                gates = data.get("gates") if isinstance(data.get("gates"), dict) else {}
+                for gk in ("picture_slab_passed", "vram_snap_passed", "packed_multiframe_passed"):
+                    if isinstance(gates.get(gk), bool):
+                        extra_bits.append(f"{gk}={gates[gk]}")
                 if extra_bits:
                     row_bits.append(", ".join(extra_bits))
                 highlights.append({
@@ -4541,12 +4589,17 @@ def extract_wave8_highlights(
             scope = str(cobj.get("scope") or cobj.get("frame_scope") or "unspecified")
             policy = str(cobj.get("policy") or "unspecified")
             c_parts = [f"scope={scope}", f"policy={policy}"]
-            for fk in ("vit_only_fps", "raw_frame_e2e_fed_fps", "committed_turn_done_fps"):
+            for fk in ("vit_only_fps", "image_encode_fps", "raw_frame_e2e_fed_fps", "committed_turn_done_fps"):
                 val = cobj.get(fk)
                 if val is None and isinstance(cobj.get("summary"), dict):
                     val = cobj["summary"].get(fk)
                 if _is_num(val):
                     c_parts.append(f"{fk}={float(val):.2f}")
+            hit_pct = cobj.get("slice_cache_hit_rate_pct")
+            if hit_pct is None and isinstance(cobj.get("summary"), dict):
+                hit_pct = cobj["summary"].get("slice_cache_hit_rate_pct")
+            if _is_num(hit_pct):
+                c_parts.append(f"slice_cache_hit={float(hit_pct):.1f}%")
             highlights.append({
                 "group": "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
                 "rel_path": rel_path,
@@ -4655,6 +4708,9 @@ def extract_wave8_highlights(
             )
         if _is_num(sig.get("sigterm_to_exit_s")):
             s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
+        ec_blk = data.get("engine_config") if isinstance(data.get("engine_config"), dict) else {}
+        if _is_int(ec_blk.get("b70_host_cache_mb")):
+            s_parts.append(f"HC={int(ec_blk['b70_host_cache_mb'])} MiB")
         cav_parts: list[str] = []
         for sk in ("session_a", "session_b"):
             sr = sem_by_loc.get(f"$.{sk}")
@@ -4716,6 +4772,9 @@ def extract_wave8_highlights(
                 )
         if _is_num(sig.get("sigterm_to_exit_s")):
             s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
+        ec_blk = data.get("engine_config") if isinstance(data.get("engine_config"), dict) else {}
+        if _is_int(ec_blk.get("b70_host_cache_mb")):
+            s_parts.append(f"HC={int(ec_blk['b70_host_cache_mb'])} MiB")
         cav_parts: list[str] = []
         if sem_bits:
             cav_parts.append("#805 " + "; ".join(sem_bits))
