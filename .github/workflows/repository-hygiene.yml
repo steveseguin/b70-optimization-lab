@@ -1676,6 +1676,7 @@ jobs:
             arcane/tests/test_muse_dpas_hd128_580_cpu.cpp -o "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY=1 -Iarcane/include/loaders -Iarcane/include/runtime \
             arcane/tests/test_lfm_xmx_lossless_794_cpu.cpp -o "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
           python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py

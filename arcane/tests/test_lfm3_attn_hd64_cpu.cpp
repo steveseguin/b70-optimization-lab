@@ -805,10 +805,10 @@ void test_source_contract() {
         check(!body.empty(), "found the body of hc_key()");
         check(has(body, "if(attn_hd64_fast_allowed(verify_mode_on()))planar|=1u<<26;"),
               "hc_key() sets bit (1u << 26) from attn_hd64_fast_allowed(verify_mode_on())");
-        check(has(body, "if(cfg.head_dim==lfm3::attn_hd64::kHd)key.quality_mode=int(quality_mode_);"),
-              "hc_key() has the quality mode of every graph with head_dim 64");
-        check(has(body, "if(leading_dense<cfg.n_layers)key.quality_mode=int(quality_mode_);"),
-              "hc_key() still has the quality mode of MoE graphs");
+        check(has(body, "key.quality_mode=int(quality_mode_);"),
+              "hc_key() sets quality_mode for every graph (dense or MoE, any head_dim)");
+        check(has(body, "planar|=1u<<25;"),
+              "hc_key() encodes B70_XMX_PREFILL bit (1u << 25)");
     }
 
     // 2c. forward_rows() reads the verify mode of its caller before its own scope changes it, and passes it on.

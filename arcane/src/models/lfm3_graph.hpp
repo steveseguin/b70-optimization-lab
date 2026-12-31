@@ -26,6 +26,7 @@
 #include "lfm3_vmm_zero_opt.hpp"
 #include "lfm3_vmm_keep_227.hpp"
 #include "lfm3_q8p_moe.hpp"
+#include "lfm3_xmx_lossless.hpp"
 #ifndef B70_XE_LPG
 #include "lfm3_attn_hd64.hpp"   // ESIMD, as above
 #endif
@@ -1094,19 +1095,20 @@ public:
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         HostCacheKey key = hc_glue::make_key(q8_kv);
-        // lfm2moe: lossless (exact FP32) and balanced expert paths give different states; dense graphs are unaffected.
-        if (leading_dense < cfg.n_layers) key.quality_mode = int(quality_mode_);
+        // Issue #794: the mode picks the prefill kernels of every graph, dense or MoE, whatever its head_dim.
+        key.quality_mode = int(quality_mode_);
         // decode_wire_req is not used by this graph otherwise. Planar experts sum prompt chunks in another order than
         // launch_moe_ffn, DPAS rounds the activations, and a planar tied lm_head sums in another order than the raw one.
         uint32_t planar = 0;
+        if (lossless_xmx3p_env_) planar |= 1u << 24;                           // B70_LFM3_LOSSLESS_XMX3P
+        if (kernel_plan::gemv_runtime_plan().xmx_prefill) planar |= 1u << 25;   // B70_XMX_PREFILL
         if (tied_emb_q8p_) planar |= 1u << 27;
         if (repacked_experts_ > 0) planar |= 1u << 28;
         if (q8p_moe_dpas()) planar |= 1u << 29;
 #ifndef B70_XE_LPG
-        // With head_dim 64 the states of a dense graph depend on the mode too: FA2 and split-K attention round differently
-        // from the exact kernel. The bit says that they are allowed. B70_LFM3_ATTN_HD64_FA2, B70_FA_XMX, B70_GQA_SPLITK and
-        // the split override are not in the key: they are read once, and the cache does not outlive the process.
-        if (cfg.head_dim == lfm3::attn_hd64::kHd) key.quality_mode = int(quality_mode_);
+        // FA2 and split-K attention (head_dim 64) round differently from the exact kernel. The bit says that they are
+        // allowed. B70_LFM3_ATTN_HD64_FA2, B70_FA_XMX, B70_GQA_SPLITK and the split override are not in the key: they are
+        // read once, and the cache does not outlive the process.
         if (attn_hd64_fast_allowed(verify_mode_on())) planar |= 1u << 26;
 #endif
         key.decode_wire_req = static_cast<int32_t>(static_cast<uint32_t>(key.decode_wire_req) | planar);
@@ -1288,12 +1290,62 @@ public:
     }
 
 private:
-    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
-    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-                            int N, int K, int M) {
-        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt,
-                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment. Issue #794: Lossless
+    // never takes the rounding 1- and 2-plane XMX kernels. By default Lossless stays on exact SerialFp32 GEMV; opt-in
+    // B70_LFM3_LOSSLESS_XMX3P=1 enables the 3-plane BF16 split for Q8_0/Q8_0_P prefill (M >= 8, !drafter).
+    // plan.verify already combines outer_verify || verifying || M == 1 via forward_rows()' VerifyScope.
+    void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y, int N, int K, int M) {
+        namespace xl = lfm3::xmx_lossless;
+        auto plan = kernel_plan::gemv_runtime_plan();
+        const bool drafter = drafter_mode_on();
+        const auto route = xl::select_nonmoe_route(quality_mode_ == QualityMode::Lossless, plan.verify, false,
+                                                   plan.xmx_prefill, wtype, M, N, K, drafter, lossless_xmx3p_env_);
+        if (route == xl::NonMoeRoute::BalancedXmx) {
+            ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt, plan, drafter);
+            return;
+        }
+#if !defined(B70_XE_LPG)
+        if (route == xl::NonMoeRoute::LosslessXmx3p && &q == &dev->q && ensure_xmx3p_scratch(M, K) &&
+            xl::try_launch_lossless_xmx3p(q, wtype, W, X, Y, N, K, M, xmx3p_scratch_, xmx3p_scratch_bytes_))
+            return;
+#endif
+        plan.xmx_prefill = false;
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::optional<bool>(false), plan,
+                           drafter);
     }
+
+#if !defined(B70_XE_LPG)
+    // Scratch of the 3-plane kernels, allocated by their first launch: Balanced and B70_XMX_PREFILL=0 never pay for it.
+    // False (the caller runs FP32) if it does not fit; growth is then not tried again.
+    bool ensure_xmx3p_scratch(int M, int K) {
+        namespace xl = lfm3::xmx_lossless;
+        const size_t need = xl::lossless_xmx3p_scratch_bytes(M, K);
+        if (need == 0) return false;
+        if (need <= xmx3p_scratch_bytes_) return true;
+        if (xmx3p_alloc_failed_) return false;
+        const size_t bytes = xl::lossless_xmx3p_scratch_bytes(std::max(M, MAX_PREFILL_CHUNK), std::max({K, cfg.n_embd, cfg.n_ff, 2048}));
+        if (bytes < need) return false;
+        uint8_t* grown = nullptr;
+        try {
+            grown = dev->alloc_dev_aligned<uint8_t>(64, bytes);   // counted in total_vram_bytes, freed with dev
+        } catch (const std::exception& e) {
+            xmx3p_alloc_failed_ = true;
+            std::fprintf(stderr, "[LFM3] lossless XMX scratch unavailable (%s); using FP32 kernels\n", e.what());
+            return false;
+        }
+        if (xmx3p_scratch_) {
+            dev->q.wait();   // earlier launches may still read the old buffer
+            if (auto it = std::find(dev->allocs.begin(), dev->allocs.end(), static_cast<void*>(xmx3p_scratch_));
+                it != dev->allocs.end())
+                dev->allocs.erase(it);
+            sycl::free(xmx3p_scratch_, dev->ctx);
+            dev->total_vram_bytes -= xmx3p_scratch_bytes_;
+        }
+        xmx3p_scratch_ = grown;
+        xmx3p_scratch_bytes_ = bytes;
+        return true;
+    }
+#endif
 
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
@@ -1547,9 +1599,10 @@ private:
 #endif
         ensure_vmm_kv(cur_pos + M);
         if (q8p_banner_state_ < 0) print_q8p_banner();   // nobody has set a mode
-        // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
+        // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch. Verify rows run the kernels of serial decode
+        // in every mode (Issue #794: Balanced took XMX at M = 8).
         const bool outer_verify = verify_mode_on();   // of the caller; the scope turns it on for every single row as well
-        VerifyScope scope(outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
+        VerifyScope scope(outer_verify || verifying || M == 1);
         const bool inline_tokens = verifying || (inline_logits_embedding && logits_rows && M <= kVerifyChunkMax);
         run_layers(tokens, M, inline_tokens, int(verifying) | int(outer_verify) << 1);
         if (!logits_rows) return;
@@ -2284,6 +2337,7 @@ private:
     // The global switches win: B70_Q8_PLANAR=0 stops both repacks, B70_MOE_XMX=0 or B70_XMX_PREFILL=0 only the DPAS experts.
 #ifdef B70_XE_LPG
     const bool q8p_moe_env_ = false, q8p_moe_dpas_env_ = false, q8p_emb_env_ = false;   // ESIMD
+    const bool lossless_xmx3p_env_ = false;
 #else
     const bool q8p_moe_env_ = env_flag("B70_LFM3_Q8P_MOE", true) && env_flag("B70_Q8_PLANAR", true);
     // Default on: balanced and speed run prefill chunks of M >= 8 through DPAS, which rounds the activations to 16 bits. Never in
@@ -2293,11 +2347,18 @@ private:
         env_flag("B70_LFM3_Q8P_MOE_DPAS", true) && env_flag("B70_MOE_XMX", true) && env_flag("B70_XMX_PREFILL", true);
     // Default off: the planar kernels change the last bits of a tied lm_head's logits.
     const bool q8p_emb_env_ = env_flag("B70_LFM3_Q8P_EMB", false) && env_flag("B70_Q8_PLANAR", true);
+    // Default off (Issue #794 Option A): Lossless stays strictly on canonical SerialFp32 GEMV unless explicitly opted in.
+    const bool lossless_xmx3p_env_ = env_flag("B70_LFM3_LOSSLESS_XMX3P", false);
 #endif
     int repacked_experts_ = 0;   // matrices: 3 per expert and layer
     bool tied_emb_q8p_ = false;
     uint8_t* q8p_moe_scratch_ = nullptr;
     size_t q8p_moe_scratch_bytes_ = 0;
+#if !defined(B70_XE_LPG)
+    uint8_t* xmx3p_scratch_ = nullptr;   // ensure_xmx3p_scratch()
+    size_t xmx3p_scratch_bytes_ = 0;
+    bool xmx3p_alloc_failed_ = false;
+#endif
     int q8p_banner_state_ = -1;   // dpas of the last banner
     bool q8p_moe_dpas() const noexcept {
         return repacked_experts_ > 0 && q8p_moe_dpas_env_ && quality_mode_ != QualityMode::Lossless &&

@@ -1,11 +1,18 @@
 // arcane/tests/test_lfm_xmx_lossless_794_cpu.cpp
 // Wave DP (#794): Exact FP64-vs-FP16/BF16 XMX (1P vs 2P scaled-residual FTZ-safe vs 2P BF16 vs 3P BF16)
 // precision & M=1..8 verify-invariance CPU golden oracle covering LFM2 / LFM2.5 / LFM3 dense/hybrid
-// non-MoE projections across Q4_K, Q8_0, Q6_K, and F16 weight formats, plus #794 Lossless/verify/hc_key policy.
+// non-MoE projections across Q4_K, Q8_0, Q6_K, and F16 weight formats, plus the production routing, split and scratch
+// helpers of lfm3_xmx_lossless.hpp, checked against that oracle.
 //
+// Needs -Iarcane/include/loaders -Iarcane/include/runtime (gguf.hpp and its headers).
 // Builds cleanly with zero warnings under BOTH:
 //   - Win11 MSVC: cl /std:c++20 /O2 /EHsc /W4 /WX ...
 //   - WSL/Linux GCC & Clang: g++/clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined ...
+
+#ifndef B70_SHARED_HOST_ONLY
+#define B70_SHARED_HOST_ONLY 1
+#endif
+#include "../src/models/lfm3_xmx_lossless.hpp"
 
 #include <algorithm>
 #include <array>
@@ -152,8 +159,8 @@ inline void split_2p_bf16(float x, float& b0, float& b1) noexcept {
     b1 = bf16_to_f32(f32_to_bf16(x - b0));
 }
 
-inline constexpr float kBf16SafeMax = 3.38953139e38f;   // 0x7F7F0000: max finite BF16 (above 0x7F7F8000 RNE -> +Inf)
-inline constexpr float kBf16SafeMinNormal = 7.70371978e-34f;  // 2^-110: safe normal floor for 3P BF16 exact split
+inline constexpr float kBf16SafeMax = 5.19229686e33f;      // 2^112 (0x77800000): 32*128*|x| <= 2^124 << FLT_MAX
+inline constexpr float kBf16SafeMinNormal = 9.86076132e-32f; // 2^-103 (0x0C000000): all 3 planes >= 2^-126 (normal BF16)
 
 inline bool is_3p_bf16_safe(float x) noexcept {
     if (!std::isfinite(x)) return false;
@@ -670,55 +677,220 @@ void test_near_tie_argmax_1p_fp16_flips_while_2p_ftz_and_3p_preserve_exact() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: #794 Lossless / Verify / Balanced Gating & hc_key() Isolation Contract
+// Test 4: production three-plane split (lfm3_xmx_lossless.hpp) against the oracle above
 // ---------------------------------------------------------------------------
-enum class QualityMode : uint8_t { Lossless = 0, Balanced = 1 };
+namespace xl = b70::lfm3::xmx_lossless;
 
-struct Lfm794DispatchDecision {
-    bool use_xmx = false;
-    int xmx_parts = 0;       // 0 = serial GEMV, 1 = 1P FP16, 2 = 2P, 3 = 3P
-    bool allow_1p_fp16 = false;
-    int effective_md = 0;
+void check_production_split_safe(float x) {
+    CHECK(xl::is_3p_bf16_safe(x));
+    CHECK(is_3p_bf16_safe(x));
+    uint16_t b0 = 0xFFFFu, b1 = 0xFFFFu, b2 = 0xFFFFu;
+    bool unsafe = true;
+    xl::split_3p_bf16_bits(x, b0, b1, b2, unsafe);
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    split_3p_bf16(x, o0, o1, o2);
+    CHECK(!unsafe);
+    CHECK((static_cast<uint32_t>(b0) << 16) == f32_to_bits(o0));
+    CHECK((static_cast<uint32_t>(b1) << 16) == f32_to_bits(o1));
+    CHECK((static_cast<uint32_t>(b2) << 16) == f32_to_bits(o2));
+    const double sum = static_cast<double>(bf16_to_f32(b0)) + static_cast<double>(bf16_to_f32(b1)) +
+                       static_cast<double>(bf16_to_f32(b2));
+    CHECK(sum == static_cast<double>(x));
+}
+
+void test_794_production_split_matches_oracle() {
+    Rng rng;
+    for (int i = 0; i < 4096; ++i) check_production_split_safe(rng.uniform(-50.0f, 50.0f));
+    // Random mantissas and signs over every exponent of the safe range [2^-103, 2^112).
+    for (uint32_t e = 24; e <= 238; ++e) {
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t r = static_cast<uint32_t>(rng.next_u64());
+            check_production_split_safe(bits_to_f32((r & 0x807FFFFFu) | (e << 23)));
+        }
+    }
+    for (const float x : {0.0f, -0.0f, 1.0f, xl::kBf16SafeMinNormal, -xl::kBf16SafeMinNormal, xl::kBf16SafeMax, -xl::kBf16SafeMax}) {
+        check_production_split_safe(x);
+        uint16_t b0 = 0, b1 = 0, b2 = 0;
+        bool unsafe = true;
+        xl::split_3p_bf16_bits(x, b0, b1, b2, unsafe);
+        CHECK(!unsafe);
+        // Guarantee every nonzero BF16 plane is normal (exponent != 0), avoiding Xe/XMX DPAS DAZ flush.
+        for (const uint16_t b : {b0, b1, b2}) {
+            const uint16_t mag = static_cast<uint16_t>(b & 0x7FFFu);
+            CHECK(mag == 0u || (mag & 0x7F80u) != 0u);
+        }
+    }
+    CHECK(f32_to_bits(xl::kBf16SafeMinNormal) == 0x0C000000u);
+    CHECK(f32_to_bits(xl::kBf16SafeMax) == 0x77800000u);
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::array<float, 13> unsafe_values = {
+        std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), std::ldexp(1.0f, -120), inf, -inf,
+        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::denorm_min(),
+        bits_to_f32(0x08800001u), bits_to_f32(0x0BFFFFFFu),   // BF16-subnormal residual range [2^-110, 2^-103)
+        std::ldexp(1.0f, 126), -std::ldexp(1.0f, 126),        // unscaled Q8 block-sum overflow (4*2^126*2 = 2^129)
+        bits_to_f32(0x087FFFFFu), bits_to_f32(0x77800001u),   // former 2^-110 floor - 1 ULP, and 1 ULP above 2^112 ceiling (0x0BFFFFFF above is 1 ULP below 2^-103 floor)
+    };
+    for (const float x : unsafe_values) {
+        uint16_t b0 = 0xFFFFu, b1 = 0xFFFFu, b2 = 0xFFFFu;
+        bool unsafe = false;
+        xl::split_3p_bf16_bits(x, b0, b1, b2, unsafe);
+        CHECK(!xl::is_3p_bf16_safe(x));
+        CHECK(!is_3p_bf16_safe(x));
+        CHECK(unsafe);
+        CHECK(b0 == 0u && b1 == 0u && b2 == 0u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: production routing policy: Lossless / verify / Balanced / rollback / drafter
+// ---------------------------------------------------------------------------
+using Route = xl::NonMoeRoute;
+
+struct RouteArgs {
+    bool lossless = true;
+    bool verifying = false;
+    bool outer_verify = false;
+    bool xmx_prefill = true;
+    bool drafter = false;
+    bool lossless_xmx3p = false;
 };
 
-Lfm794DispatchDecision decide_lfm_nonmoe_dispatch(
-    QualityMode mode,
-    bool verifying,
-    bool outer_verify,
-    bool xmx_prefill_env,
-    int M,
-    int N,
-    bool is_iq3s_or_iq4xs) noexcept {
-    Lfm794DispatchDecision d{};
-    const bool strict_verify = verifying || outer_verify || (M == 1);
-    d.effective_md = strict_verify ? 1 : M;
-    // Target #794 contract:
-    //   - Never allow 1P FP16 in Lossless OR verify (closes IQ3_S/IQ4_XS M>=64 Lossless leak!)
-    //   - Verify (M=1..8) stays on Md=1 serial-equivalent GEMV in BOTH Lossless & Balanced!
-    //   - Lossless prefill (non-verify) blocks lossy 1P/2P XMX unless explicitly exact/qualified.
-    d.allow_1p_fp16 = (mode != QualityMode::Lossless) && !strict_verify;
-    if (!xmx_prefill_env || strict_verify || d.effective_md < 8 || N < 16) {
-        d.use_xmx = false;
-        d.xmx_parts = 0;
-        return d;
-    }
-    if (mode == QualityMode::Lossless) {
-        // Strict Lossless contract: block 1P/2P non-MoE XMX (stay exact serial/3P)
-        d.use_xmx = false;
-        d.xmx_parts = 0;
-        return d;
-    }
-    if (is_iq3s_or_iq4xs) {
-        if (d.effective_md >= 64 && d.allow_1p_fp16) {
-            d.use_xmx = true;
-            d.xmx_parts = 1;
-        }
-        return d;
-    }
-    d.use_xmx = true;
-    d.xmx_parts = 2;
-    return d;
+Route route(const RouteArgs& a, uint32_t wtype, int M, int N = 2048, int K = 2048) {
+    return xl::select_nonmoe_route(a.lossless, a.verifying, a.outer_verify, a.xmx_prefill, wtype, M, N, K, a.drafter,
+                                   a.lossless_xmx3p);
 }
+
+void test_794_production_route_policy() {
+    // Every format of Lfm3Graph::matrix() and its planar repacks, except Q8_0 / Q8_0_P.
+    const std::array<uint32_t, 24> other_types = {
+        b70::GGML_Q4_0, b70::GGML_Q5_0, b70::GGML_Q2_K, b70::GGML_Q3_K, b70::GGML_Q4_K, b70::GGML_Q5_K,
+        b70::GGML_Q6_K, b70::GGML_Q4_K_P, b70::GGML_Q5_K_P, b70::GGML_Q6_K_P, b70::GGML_IQ1_S, b70::GGML_IQ1_M,
+        b70::GGML_IQ2_XXS, b70::GGML_IQ2_XS, b70::GGML_IQ2_S, b70::GGML_IQ3_XXS, b70::GGML_IQ3_S, b70::GGML_IQ4_XS,
+        b70::GGML_IQ4_NL, b70::GGML_F16, b70::GGML_BF16, b70::GGML_F32, b70::GGML_NVFP4, b70::GGML_MXFP4,
+    };
+    const std::array<uint32_t, 2> q8_types = {b70::GGML_Q8_0, b70::GGML_Q8_0_P};
+    const RouteArgs lossless_default{};
+    RouteArgs lossless_optin{};
+    lossless_optin.lossless_xmx3p = true;
+    RouteArgs balanced{};
+    balanced.lossless = false;
+
+    for (const int M : {1, 8, 32, 33, 64, 102}) {
+        // Default Lossless stays strictly on canonical SerialFp32 for ALL formats (Option A).
+        for (const uint32_t t : other_types) {
+            CHECK(route(lossless_default, t, M) == Route::SerialFp32);
+            CHECK(route(lossless_optin, t, M) == Route::SerialFp32);
+            CHECK(route(balanced, t, M) == (M == 1 ? Route::SerialFp32 : Route::BalancedXmx));
+        }
+        for (const uint32_t t : q8_types) {
+            const bool q8p_ok = (t != b70::GGML_Q8_0_P) || ((M & 7) == 0 || (M & 7) >= 5);
+            CHECK(route(lossless_default, t, M) == Route::SerialFp32);
+            CHECK(route(lossless_optin, t, M) == ((M == 1 || !q8p_ok) ? Route::SerialFp32 : Route::LosslessXmx3p));
+            CHECK(route(balanced, t, M) == (M == 1 ? Route::SerialFp32 : Route::BalancedXmx));
+            // Small-N (N <= 512, excluding kpar) and short-K (K <= 512, N <= 2048) stay on FP32 even with opt-in.
+            CHECK(route(lossless_optin, t, M, 32, 2048) == Route::SerialFp32);
+            CHECK(route(lossless_optin, t, M, 256, 2048) == Route::SerialFp32);
+            CHECK(route(lossless_optin, t, M, 512, 2048) == Route::SerialFp32);
+            CHECK(route(lossless_optin, t, M, 2048, 512) == Route::SerialFp32);
+            if (M >= 8 && q8p_ok) {
+                CHECK(route(lossless_optin, t, M, 513, 2048) == Route::LosslessXmx3p);
+                CHECK(route(lossless_optin, t, M, 2049, 512) == Route::LosslessXmx3p);
+                CHECK(route(lossless_optin, t, M, 2048, 576) == Route::LosslessXmx3p);
+            }
+            for (const bool is_lossless : {true, false}) {
+                RouteArgs off{};
+                off.lossless = is_lossless;
+                off.lossless_xmx3p = is_lossless;
+                off.xmx_prefill = false;
+                CHECK(route(off, t, M) == Route::SerialFp32);
+                RouteArgs outer{};
+                outer.lossless = is_lossless;
+                outer.lossless_xmx3p = is_lossless;
+                outer.outer_verify = true;
+                CHECK(route(outer, t, M) == Route::SerialFp32);
+            }
+            RouteArgs drafter{};
+            drafter.lossless_xmx3p = true;
+            drafter.drafter = true;
+            CHECK(route(drafter, t, M) == Route::SerialFp32);
+        }
+    }
+    // Verify rows run the serial kernels in both modes, M = 8 included.
+    for (const bool is_lossless : {true, false}) {
+        RouteArgs verify{};
+        verify.lossless = is_lossless;
+        verify.lossless_xmx3p = is_lossless;
+        verify.verifying = true;
+        for (int M = 1; M <= 8; ++M) {
+            for (const uint32_t t : q8_types) CHECK(route(verify, t, M) == Route::SerialFp32);
+            for (const uint32_t t : other_types) CHECK(route(verify, t, M) == Route::SerialFp32);
+        }
+    }
+    // Q8_0_P excludes M % 8 in {1..4} (which would hit launch_gemv_q8p_esimd<1..4> under SerialFp32).
+    for (const int M : {8, 9, 10, 11, 12, 13, 14, 15, 16, 33, 34, 35, 36, 37}) {
+        const bool q8p_ok = (M & 7) == 0 || (M & 7) >= 5;
+        CHECK(route(lossless_optin, b70::GGML_Q8_0_P, M) == (q8p_ok ? Route::LosslessXmx3p : Route::SerialFp32));
+        CHECK(route(lossless_optin, b70::GGML_Q8_0, M) == Route::LosslessXmx3p);
+    }
+    // Shape limits with opt-in enabled: M >= 8, N > 512, K a multiple of 64 (planar) or 32 (raw).
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 7) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0_P, 7) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 64, 2048, 2080) == Route::LosslessXmx3p);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0_P, 64, 2048, 2080) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 64, 2048, 2064) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 64, 15, 8192) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 64, 512, 8192) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 0) == Route::SerialFp32);
+    CHECK(route(lossless_optin, b70::GGML_Q8_0, 64, 2048, 0) == Route::SerialFp32);
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: production scratch layout: three planes of [ceil16(M), K] BF16, then one 64-byte line for the flag
+// ---------------------------------------------------------------------------
+void test_794_production_scratch_layout() {
+    size_t prev = 0;
+    for (const int M : {1, 8, 15, 16, 17, 32, 33, 64, 102, 256}) {
+        for (const int K : {32, 64, 96, 2048, 8192}) {
+            const size_t planes = static_cast<size_t>((M + 15) / 16 * 16) * static_cast<size_t>(K) * 6u;
+            const size_t off = xl::lossless_xmx3p_flag_offset(M, K);
+            CHECK(off % 64u == 0u);
+            CHECK(off >= planes && off < planes + 64u);
+            CHECK(xl::lossless_xmx3p_scratch_bytes(M, K) == off + 64u);
+        }
+        const size_t bytes = xl::lossless_xmx3p_scratch_bytes(M, 2048);
+        CHECK(bytes >= prev);   // never shrinks with M: a buffer for the larger shape serves the smaller one
+        prev = bytes;
+    }
+    CHECK(xl::lossless_xmx3p_scratch_bytes(8, 64) == 6208u);
+    constexpr int imax = std::numeric_limits<int>::max();
+    CHECK(xl::lossless_xmx3p_flag_offset(imax, imax) == 0u);
+    CHECK(xl::lossless_xmx3p_scratch_bytes(imax, imax) == 0u);
+    for (const int bad : {0, -1, std::numeric_limits<int>::min()}) {
+        CHECK(xl::lossless_xmx3p_flag_offset(bad, 2048) == 0u);
+        CHECK(xl::lossless_xmx3p_flag_offset(64, bad) == 0u);
+        CHECK(xl::lossless_xmx3p_scratch_bytes(bad, 2048) == 0u);
+        CHECK(xl::lossless_xmx3p_scratch_bytes(64, bad) == 0u);
+    }
+}
+
+void test_794_f16_to_f32_no_fp16_exhaustive() {
+    for (uint32_t h = 0; h <= 0xFFFFu; ++h) {
+        const float got = xl::detail::f16_bits_to_f32_no_fp16(static_cast<uint16_t>(h));
+        const float ref = f16_to_f32(static_cast<uint16_t>(h));
+        if (std::isnan(ref)) {
+            CHECK(std::isnan(got));
+            CHECK((f32_to_bits(got) & 0x00400000u) != 0u); // quiet NaN
+        } else {
+            CHECK(f32_to_bits(got) == f32_to_bits(ref));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: hc_key() isolation contract (a model; the source text is checked by test_lfm3_nonmoe_xmx_dispatch_794_cpu.py)
+// ---------------------------------------------------------------------------
+enum class QualityMode : uint8_t { Lossless = 0, Balanced = 1 };
 
 struct LfmHcKey {
     QualityMode mode = QualityMode::Lossless;
@@ -727,36 +899,8 @@ struct LfmHcKey {
     bool operator==(const LfmHcKey& o) const noexcept = default;
 };
 
-void test_794_dispatch_contract_and_hc_key_isolation() {
-    // 1. Lossless prefill across M=1,8,32,33,64,102 NEVER permits 1P FP16 (even for IQ3_S/IQ4_XS!)
-    for (const int M : {1, 8, 32, 33, 64, 102}) {
-        const auto d_q8 = decide_lfm_nonmoe_dispatch(QualityMode::Lossless, false, false, true, M, 2048, false);
-        const auto d_iq = decide_lfm_nonmoe_dispatch(QualityMode::Lossless, false, false, true, M, 2048, true);
-        CHECK(!d_q8.allow_1p_fp16);
-        CHECK(!d_q8.use_xmx);
-        CHECK(!d_iq.allow_1p_fp16);
-        CHECK(!d_iq.use_xmx);
-    }
-
-    // 2. Speculative verify M=1..8 uses Md=1 serial GEMV in BOTH Lossless AND Balanced (closes M=8 asymmetry!)
-    for (const QualityMode qm : {QualityMode::Lossless, QualityMode::Balanced}) {
-        for (const int M : {1, 2, 4, 7, 8}) {
-            const auto dv = decide_lfm_nonmoe_dispatch(qm, /*verifying=*/true, false, true, M, 2048, false);
-            CHECK(dv.effective_md == 1);
-            CHECK(!dv.use_xmx);
-            CHECK(!dv.allow_1p_fp16);
-        }
-    }
-
-    // 3. Balanced non-verify prefill retains fast XMX when B70_XMX_PREFILL=1 and rolls back when =0
-    const auto bal_m33_on = decide_lfm_nonmoe_dispatch(QualityMode::Balanced, false, false, true, 33, 2048, false);
-    const auto bal_m33_off = decide_lfm_nonmoe_dispatch(QualityMode::Balanced, false, false, false, 33, 2048, false);
-    const auto bal_iq_m64 = decide_lfm_nonmoe_dispatch(QualityMode::Balanced, false, false, true, 64, 2048, true);
-    CHECK(bal_m33_on.use_xmx && bal_m33_on.xmx_parts == 2);
-    CHECK(!bal_m33_off.use_xmx && bal_m33_off.xmx_parts == 0);
-    CHECK(bal_iq_m64.use_xmx && bal_iq_m64.xmx_parts == 1);
-
-    // 4. hc_key() isolates Lossless, Balanced, and any explicit XMX override
+void test_794_hc_key_isolation() {
+    // hc_key() isolates Lossless, Balanced, and any explicit XMX override
     const LfmHcKey k_ll{QualityMode::Lossless, false, false};
     const LfmHcKey k_ll_ov{QualityMode::Lossless, false, true};
     const LfmHcKey k_bal{QualityMode::Balanced, false, false};
@@ -773,7 +917,11 @@ int main() {
     test_scaled_residual_ftz_safety();
     test_all_lfm_quant_formats_precision_and_m_invariance();
     test_near_tie_argmax_1p_fp16_flips_while_2p_ftz_and_3p_preserve_exact();
-    test_794_dispatch_contract_and_hc_key_isolation();
+    test_794_production_split_matches_oracle();
+    test_794_production_route_policy();
+    test_794_production_scratch_layout();
+    test_794_f16_to_f32_no_fp16_exhaustive();
+    test_794_hc_key_isolation();
 
     std::printf("test_lfm_xmx_lossless_794_cpu: checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
