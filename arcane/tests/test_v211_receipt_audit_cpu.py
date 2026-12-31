@@ -1296,20 +1296,115 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertIn("DISCLOSED_FAIL", hl_section)
         self.assertEqual(audit.scan_path_leaks({"hl": hl_section}), [])
 
-        # Verify all 4 Wave FF newest receipts (when present in repo) render cleanly in Wave 8 highlights!
+        # Verify all Wave FF/FH newest receipts (when present in repo) render cleanly in Wave 8 highlights!
         for newest_rel in (
             "results/minicpmo55-w75m5k-thinker-prefill-steve-b70s.json",
             "results/muse-longctx-coding-ladder-turind8.json",
             "results/dsv41-ep6-805-verified-coding-turind8.json",
+            "results/dsv41-ep6-256k-504k-805-verified-turind8.json",
             "results/wavefd-live-804-810-verify-turind8.json",
         ):
             if (REPO_ROOT / newest_rel).is_file():
                 self.assertIn(f"`{newest_rel}`", hl_section, f"{newest_rel} must render in Wave 8 highlights")
+        if (REPO_ROOT / "results/dsv41-ep6-256k-504k-805-verified-turind8.json").is_file():
+            self.assertIn("6x EP6 #805-verified 256K/504K coding", hl_section)
+            self.assertIn("T2=127.55x", hl_section)
         if (REPO_ROOT / "results/wavefd-live-804-810-verify-turind8.json").is_file():
             self.assertEqual(
                 audit.classify_receipt("results/wavefd-live-804-810-verify-turind8.json"),
                 "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
             )
+
+    def test_wave_fh_generic_dsv41_multirung_ep4_and_ep6_highlights_and_tamper(self) -> None:
+        """Wave FH: generic multi-rung #805 DSV4.1 extractor handles EP6 256K/504K & incoming EP4 64K/252K + catches speedup tamper."""
+        good_code = (
+            "```python\n"
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "        self.max_slots_per_shard = max_slots_per_shard\n"
+            "    def usable_per_shard_gib(self):\n"
+            "        return self.vram_gib_per_shard - self.reserve_gib\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n"
+            "    def total_slots(self):\n"
+            "        return self.num_shards * self.max_slots_per_shard\n"
+            "```"
+        )
+        ep4_doc = {
+            "engine_config": {"ep": 4, "ctx": 262144, "kv": "fp4", "tool_dialect": "deepseek_dsml"},
+            "rung_64k": {
+                "rung": "64k",
+                "t2_vs_t1_ttft_speedup_x": 50.0,
+                "t3_vs_t1_ttft_speedup_x": 40.0,
+                "cold_audit_turn": {"req_id": "64k_T1", "prompt_tokens": 64000, "cached_tokens": 0, "cached_pct": 0.0, "ttft_ms": 20000.0},
+                "turns": [
+                    {
+                        "req_id": "64k_T2", "http_status": 200, "pass": True, "finish_reason": "stop",
+                        "prompt_tokens": 64100, "cached_tokens": 64000, "cached_pct": 99.84,
+                        "completion_tokens": 101, "ttft_ms": 400.0, "decode_span_ms": 1000.0, "total_ms": 1400.0,
+                        "sustained_decode_tok_s_excl_first": 100.0, "response_text": good_code, "semantic_pass": True,
+                    },
+                    {
+                        "req_id": "64k_T3", "http_status": 200, "pass": True, "finish_reason": "tool_calls",
+                        "prompt_tokens": 64200, "cached_tokens": 64000, "cached_pct": 99.69,
+                        "completion_tokens": 51, "ttft_ms": 500.0, "decode_span_ms": 500.0, "total_ms": 1000.0,
+                        "sustained_decode_tok_s_excl_first": 100.0, "response_text": "",
+                        "tool_name": "create_ticket",
+                        "tool_args": {"service": "ep4-svc", "priority": "P1", "summary": "ep4 check"},
+                        "expected_tool": {"name": "create_ticket", "args": {"service": "ep4-svc", "priority": "P1", "summary": "ep4 check"}},
+                    },
+                ],
+                "semantic_pass": True,
+                "clean_quality_pass": True,
+            },
+            "rung_252k": {
+                "rung": "252k",
+                "t2_vs_t1_ttft_speedup_x": 100.0,
+                "t3_vs_t1_ttft_speedup_x": 80.0,
+                "cold_audit_turn": {"req_id": "252k_T1", "prompt_tokens": 250000, "cached_tokens": 0, "cached_pct": 0.0, "ttft_ms": 80000.0},
+                "turns": [
+                    {
+                        "req_id": "252k_T2", "http_status": 200, "pass": True, "finish_reason": "stop",
+                        "prompt_tokens": 250100, "cached_tokens": 250000, "cached_pct": 99.96,
+                        "completion_tokens": 101, "ttft_ms": 800.0, "decode_span_ms": 1250.0, "total_ms": 2050.0,
+                        "sustained_decode_tok_s_excl_first": 80.0, "response_text": good_code, "semantic_pass": True,
+                    },
+                    {
+                        "req_id": "252k_T3", "http_status": 200, "pass": True, "finish_reason": "tool_calls",
+                        "prompt_tokens": 250200, "cached_tokens": 250000, "cached_pct": 99.92,
+                        "completion_tokens": 51, "ttft_ms": 1000.0, "decode_span_ms": 500.0, "total_ms": 1500.0,
+                        "sustained_decode_tok_s_excl_first": 100.0, "response_text": "",
+                        "tool_name": "create_ticket",
+                        "tool_args": {"service": "ep4-252k", "priority": "P1", "summary": "ep4 252k check"},
+                        "expected_tool": {"name": "create_ticket", "args": {"service": "ep4-252k", "priority": "P1", "summary": "ep4 252k check"}},
+                    },
+                ],
+                "semantic_pass": True,
+                "clean_quality_pass": True,
+            },
+            "daemon_sigterm_teardown": {"sigterm_to_exit_s": 1.456, "journal_fault_delta": 0},
+            "totals": {"total_turns": 6, "passed_turns": 6, "pass_rate_pct": 100.0},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dsv41-ep4-64k-252k-805-verified-turind8.json"
+            p.write_text(json.dumps(ep4_doc), encoding="utf-8")
+            rep = audit.run_audit([(p, "results/dsv41-ep4-64k-252k-805-verified-turind8.json")], "synth")
+            self.assertEqual(rep["summary"]["total_errors"], 0)
+            md = audit.render_summary_markdown(rep)
+            self.assertIn("4x EP4 #805-verified 64K/252K coding", md)
+            self.assertIn("64K: T2=50.00x", md)
+            self.assertIn("252K: T2=100.00x", md)
+            self.assertIn("SIGTERM=1.456s", md)
+            self.assertIn("64K: semantic=PASS, DSML=CONTRACT_PASS, clean=YES", md)
+
+            # Tampered t2_vs_t1_ttft_speedup_x MUST fail arithmetic check!
+            bad = json.loads(json.dumps(ep4_doc))
+            bad["rung_252k"]["t2_vs_t1_ttft_speedup_x"] = 250.0
+            _, _, bad_f, _ = audit.check_arithmetic(bad)
+            self.assertTrue(any(f.location == "$.rung_252k.t2_vs_t1_ttft_speedup_x" for f in bad_f))
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

@@ -1136,6 +1136,47 @@ def _check_multiturn_agent_block(
                     verified,
                 )
 
+    # Flat per-rung t<k>_vs_t1_ttft_speedup_x (e.g., #805-verified EP6 256K/504K & EP4 64K/252K rungs)
+    cold_turn = node.get("cold_audit_turn") if isinstance(node.get("cold_audit_turn"), dict) else None
+    trace_turns = node.get("all_turns_trace") if isinstance(node.get("all_turns_trace"), list) else None
+    for sk, sval in node.items():
+        m_flat = re.fullmatch(r"t(\d+)_vs_t1_ttft_speedup_x", str(sk))
+        if not m_flat or not _is_num(sval):
+            continue
+        tk_num = int(m_flat.group(1))
+        t1_src = cold_turn or (trace_turns[0] if trace_turns and isinstance(trace_turns[0], dict) else turn_by_num.get(1))
+        t1_ttft = float(t1_src["ttft_ms"]) if isinstance(t1_src, dict) and _is_num(t1_src.get("ttft_ms")) else None
+        tk_src: dict[str, Any] | None = None
+        if trace_turns and tk_num - 1 < len(trace_turns) and isinstance(trace_turns[tk_num - 1], dict):
+            tk_src = trace_turns[tk_num - 1]
+        elif cold_turn is not None and isinstance(turns, list) and (tk_num - 2) >= 0 and (tk_num - 2) < len(turns) and isinstance(turns[tk_num - 2], dict):
+            tk_src = turns[tk_num - 2]
+        else:
+            tk_src = turn_by_num.get(tk_num)
+        tk_ttft = float(tk_src["ttft_ms"]) if isinstance(tk_src, dict) and _is_num(tk_src.get("ttft_ms")) else None
+        if t1_ttft is None or t1_ttft <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{sk}",
+                    message=f"Asserted {sk}={sval} has invalid T1 ({t1_ttft}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                )
+            )
+        else:
+            _verify_close(
+                float(sval),
+                t1_ttft / tk_ttft,
+                max(0.05, 0.005 * abs(float(sval))),
+                f"{loc}.{sk}",
+                "ttft_speedup_vs_t1_cold",
+                f"T1({t1_ttft:.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                stats,
+                findings,
+                verified,
+            )
+
     # ttft_speedups_vs_projected_cold (e.g., Wave EB/EC unified 4-header session cache)
     # Reconstruct projected_cold_ttft_ms directly from (T1.ttft_ms / T1.prompt_tokens) * T<k>.prompt_tokens
     # so jointly scaling projected TTFT and speedup fails closed (#799 comment #3).
@@ -3780,6 +3821,65 @@ def extract_wave8_highlights(
             "label": "6x EP6 #805-verified 64K interleaved coding",
             "summary": "; ".join(s_parts),
             "caveat": cav,
+        })
+
+    # Generic DeepSeek-V4.1 #805-verified multi-rung coding receipts (e.g., EP6 256K/504K & EP4 64K/252K)
+    rung_items = [
+        (rk, rv) for rk, rv in data.items()
+        if rk.startswith("rung_") and isinstance(rv, dict) and isinstance(rv.get("turns"), list)
+    ]
+    if rung_items:
+        ec = data.get("engine_config") if isinstance(data.get("engine_config"), dict) else {}
+        tot = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+        sig = data.get("daemon_sigterm_teardown") if isinstance(data.get("daemon_sigterm_teardown"), dict) else {}
+        ep_val = ec.get("ep")
+        ep_prefix = f"{ep_val}x EP{ep_val}" if _is_int(ep_val) else "EP"
+        rung_tags: list[str] = []
+        s_parts: list[str] = []
+        if tot.get("passed_turns") is not None and tot.get("total_turns") is not None:
+            s_parts.append(
+                f"turns={tot.get('passed_turns')}/{tot.get('total_turns')} ({_fmt_num(tot.get('pass_rate_pct'))}%)"
+            )
+        sem_bits: list[str] = []
+        for rk, rv in rung_items:
+            rname = str(rv.get("rung") or rk.removeprefix("rung_")).upper()
+            rung_tags.append(rname)
+            r_bits: list[str] = []
+            t2_sp = rv.get("t2_vs_t1_ttft_speedup_x")
+            t3_sp = rv.get("t3_vs_t1_ttft_speedup_x")
+            r_turns = rv.get("turns") or []
+            t2 = r_turns[0] if len(r_turns) >= 1 and isinstance(r_turns[0], dict) else {}
+            t3 = r_turns[1] if len(r_turns) >= 2 and isinstance(r_turns[1], dict) else {}
+            if _is_num(t2_sp):
+                t2_c = f", {_fmt_num(t2.get('cached_pct'))}% cached" if _is_num(t2.get("cached_pct")) else ""
+                t2_d = f", {_fmt_num(t2.get('sustained_decode_tok_s_excl_first'))} t/s" if _is_num(t2.get("sustained_decode_tok_s_excl_first")) else ""
+                r_bits.append(f"T2={float(t2_sp):.2f}x ({_fmt_num(t2.get('ttft_ms'))} ms{t2_c}{t2_d})")
+            if _is_num(t3_sp):
+                t3_c = f", {_fmt_num(t3.get('cached_pct'))}% cached" if _is_num(t3.get("cached_pct")) else ""
+                t3_d = f", {_fmt_num(t3.get('sustained_decode_tok_s_excl_first'))} t/s" if _is_num(t3.get("sustained_decode_tok_s_excl_first")) else ""
+                r_bits.append(f"T3={float(t3_sp):.2f}x ({_fmt_num(t3.get('ttft_ms'))} ms{t3_c}{t3_d})")
+            if r_bits:
+                s_parts.append(f"{rname}: {', '.join(r_bits)}")
+            sr = sem_by_loc.get(f"$.{rk}")
+            if sr is not None:
+                sem_bits.append(
+                    f"{rname}: semantic={sr['semantic_status']}, DSML={sr['dsml_tool_gate']}, "
+                    f"clean={'YES' if sr['clean_quality_pass'] else 'NO'}"
+                )
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
+        cav_parts: list[str] = []
+        if sem_bits:
+            cav_parts.append("#805 " + "; ".join(sem_bits))
+        for dk, dv in data.items():
+            if dk.startswith("cache_disclosure") and isinstance(dv, str) and dv.strip():
+                cav_parts.append(_sanitize_md_text(dv, 140))
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": f"{ep_prefix} #805-verified {'/'.join(rung_tags)} coding",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_parts),
         })
 
     # Multi-turn DeepSeek agent sessions (automatically carry forward #805 caveats!)
