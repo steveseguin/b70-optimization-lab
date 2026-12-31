@@ -443,14 +443,19 @@ class LeasedLlm:
 
     def __init__(self, lease: Callable[[threading.Event], Any], generate: Callable[..., Any]) -> None:
         self._lease, self._generate = lease, generate
+        self.last_prompt_video_telemetry: dict[str, Any] | None = None
 
     def run_turn(self, messages: list[dict], *, on_tx_id: Callable, cancel_event: threading.Event, **options) -> Any:
         with self._lease(cancel_event) as engine:
             # Transaction ids count per engine, so a late cancel must go to the engine that issued the id.
             def cancel(tx_id: int) -> Any:
                 return engine.send_cancel(timeout=0.25, tx_id=tx_id)
-            return self._generate(engine, messages, cancel_event=cancel_event,
-                                  on_tx_id=lambda tx_id: on_tx_id(tx_id, cancel), **options)
+            try:
+                return self._generate(engine, messages, cancel_event=cancel_event,
+                                      on_tx_id=lambda tx_id: on_tx_id(tx_id, cancel), **options)
+            finally:
+                vpt = getattr(engine, "last_prompt_video_telemetry", None)
+                self.last_prompt_video_telemetry = dict(vpt) if isinstance(vpt, dict) else None
 
 
 class HttpLlm:
@@ -573,6 +578,7 @@ class _Turn:
     committed_text: list[Clause] = field(default_factory=list)
     text_sealed: bool = False
     text_lock: threading.Lock = field(default_factory=threading.Lock)
+    video_prompt_telemetry: dict[str, Any] | None = None
 
     @property
     def clauses(self) -> list[Clause]:
@@ -2031,6 +2037,8 @@ class RealtimeSession:
         self.last_turn_latency = self._turn_latency(turn)
         if os.environ.get("B70_REALTIME_LATENCY_EVENTS") == "1":
             self._emit("arcane.latency", response_id=turn.response_id, latency=self.last_turn_latency)
+        if self._supports_video and self._video_session is not None and isinstance(turn.video_prompt_telemetry, dict):
+            self._emit("arcane.video_prompt", response_id=turn.response_id, video_prompt=turn.video_prompt_telemetry)
         self._emit("response.done", response=self._response(turn, status, output, details))
         if truncate_ms is not None:
             self._emit("conversation.item.truncated", item_id=turn.item.id, content_index=0, audio_end_ms=truncate_ms)
@@ -2133,6 +2141,9 @@ class RealtimeSession:
                 error = exc
             with self._section():
                 turn.llm_running, turn.tx = False, None
+                vpt = getattr(self._llm, "last_prompt_video_telemetry", None)
+                if isinstance(vpt, dict):
+                    turn.video_prompt_telemetry = dict(vpt)
                 if self._draining is turn:
                     self._draining = None
                 if error is not None:

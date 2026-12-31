@@ -3120,6 +3120,31 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertIn("missing raw per-record cache counters", msgs_c15)
         self.assertIn("explicit raw per-record slice/cache hit+miss counters", msgs_c15)
 
+        # 5. #799 c16: Exact auditor counterexample — raw slice_hits=0, slice_misses=1, slice_total=1,
+        #    optional exact.summary.total_cache_hits/misses OMITTED, inflated top exact_cache_measured_hits=5/misses=0!
+        #    MUST fail closed because top totals bind directly to recomputed raw counters (never optional summary)!
+        c16_omitted_summary = json.loads(json.dumps(no_raw_counters))
+        c16_exact = next(c for c in c16_omitted_summary["suites"]["C"]["cohorts"] if c["policy"] == "exact_slice_cache")
+        c16_exact["records"] = [{"frame_index": 0, "slice_hits": 0, "slice_misses": 1, "slice_total": 1, "parity_vs_full": True, "wall_ms": 12.0}]
+        c16_exact["summary"] = {"n_frames": 1, "mean_frame_ms": 12.0}
+        _, _, fm_c16, _ = audit.check_arithmetic(c16_omitted_summary)
+        msgs_c16 = " | ".join(f.message for f in fm_c16)
+        self.assertGreaterEqual(len(fm_c16), 3, f"#799 c16 counterexample must fail closed: {fm_c16}")
+        self.assertIn("!= recomputed raw hits 0", msgs_c16)
+        self.assertIn("!= recomputed raw misses 1", msgs_c16)
+        self.assertIn("raw hits>0 matching measured totals", msgs_c16)
+
+        # Also reject whole-key cached bools masquerading as per_slice_cache_verified=True!
+        c16_whole_key = json.loads(json.dumps(c16_omitted_summary))
+        c16_whole_key["suites"]["C"]["exact_cache_measured_hits"] = 1
+        c16_whole_key["suites"]["C"]["exact_cache_measured_misses"] = 0
+        c16_whole_key["suites"]["C"]["per_slice_cache_verified"] = True
+        c16_wk_ex = next(c for c in c16_whole_key["suites"]["C"]["cohorts"] if c["policy"] == "exact_slice_cache")
+        c16_wk_ex["records"] = [{"frame_index": 0, "cached": True, "parity_vs_full": True, "wall_ms": 12.0}]
+        _, _, fm_wk, _ = audit.check_arithmetic(c16_whole_key)
+        msgs_wk = " | ".join(f.message for f in fm_wk)
+        self.assertIn("whole-key cached bools cannot substitute for per-slice proof", msgs_wk)
+
     def test_wave_gh_lfm25_plain_d1f6aaec84_audit_and_tampers(self) -> None:
         """Wave GH: audit live TurinD8 d1f6aaec84 plain LFM2.5 vs DSpark comparison + tamper fixtures."""
         p_pl = REPO_ROOT / "results/lfm25-24b-card4-plain-warmcache-805-turind8.json"

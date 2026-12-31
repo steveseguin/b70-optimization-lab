@@ -4918,6 +4918,7 @@ def _check_w75m5m_e2e_block(
                 "adaptive_overview": ("adaptive", True, False),
             }
             by_policy: dict[str, dict[str, Any]] = {}
+            recomp_by_policy: dict[str, tuple[int | None, int | None, str | None]] = {}
             for ci, coh in enumerate(cohorts_c):
                 cloc = f"{cloc_root}.cohorts[{ci}]"
                 if not isinstance(coh, dict):
@@ -4989,11 +4990,13 @@ def _check_w75m5m_e2e_block(
 
                 # Reconcile total_cache_hits, total_cache_misses, steady_state_hit_rate across all 3 Suite C modes
                 any_slice_key = any(("slice_hits" in r or "slice_misses" in r) for r in recs)
+                counter_kind: str | None = None
                 if any_slice_key:
                     if all(_is_int(r.get("slice_hits")) and _is_int(r.get("slice_misses")) for r in recs):
                         recomp_hits = sum(int(r["slice_hits"]) for r in recs)
                         recomp_misses = sum(int(r["slice_misses"]) for r in recs)
                         recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                        counter_kind = "slice"
                     else:
                         stats["checks"] += 1
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.records", message="Suite C per-slice records must provide explicit integer slice_hits AND slice_misses (missing counter is not coerced to 0)"))
@@ -5006,10 +5009,12 @@ def _check_w75m5m_e2e_block(
                     st_h = sum(int(r["cache_hits"]) for r in recs[1:])
                     st_m = sum(int(r["cache_misses"]) for r in recs[1:])
                     recomp_rate = st_h / max(1, st_h + st_m) if len(recs) > 1 else recomp_hits / max(1, recomp_hits + recomp_misses)
+                    counter_kind = "cache"
                 elif all(isinstance(r.get("cached"), bool) for r in recs):
                     recomp_hits = sum(1 for r in recs if r["cached"] is True)
                     recomp_misses = len(recs) - recomp_hits
                     recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                    counter_kind = "cached_bool"
                 else:
                     recomp_hits = None
                     recomp_misses = None
@@ -5030,6 +5035,7 @@ def _check_w75m5m_e2e_block(
                                 message="Suite C cohort missing raw per-record cache counters (slice_hits/slice_misses, cache_hits/cache_misses, or cached bool); cannot verify summary from raw records",
                             )
                         )
+                recomp_by_policy[pol] = (recomp_hits, recomp_misses, counter_kind)
 
                 if recomp_hits is not None and summ.get("total_cache_hits") is not None:
                     stats["checks"] += 1
@@ -5057,25 +5063,41 @@ def _check_w75m5m_e2e_block(
                 else:
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.cohorts", message=f"Suite C requires all 3 policies {sorted(policy_contracts.keys())} (got {sorted(by_policy.keys())})"))
 
-            # Live-mode Suite C top-level reconciliation
-            if sc.get("mode") == "live_engine" and "exact_slice_cache" in by_policy:
+            # Live-mode / full-qualification Suite C top-level reconciliation (#799 c16: bind directly to recomputed raw counters)
+            if (sc.get("mode") == "live_engine" or fqc_claimed or sc.get("native_slice_cache_verified") is True) and "exact_slice_cache" in by_policy:
                 ex_c = by_policy["exact_slice_cache"]
                 ex_s = ex_c.get("summary") or {}
                 ex_r = ex_c.get("records") or []
                 full_c = by_policy.get("full") or {}
                 full_s = full_c.get("summary") or {}
-                if sc.get("exact_cache_measured_hits") is not None and _is_int(ex_s.get("total_cache_hits")):
-                    stats["checks"] += 1
-                    if _is_int(sc["exact_cache_measured_hits"]) and int(sc["exact_cache_measured_hits"]) == int(ex_s["total_cache_hits"]):
-                        stats["passed"] += 1
-                    else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_hits", message=f"exact_cache_measured_hits={sc['exact_cache_measured_hits']!r} != cohort summary {ex_s['total_cache_hits']}"))
-                if sc.get("exact_cache_measured_misses") is not None and _is_int(ex_s.get("total_cache_misses")):
-                    stats["checks"] += 1
-                    if _is_int(sc["exact_cache_measured_misses"]) and int(sc["exact_cache_measured_misses"]) == int(ex_s["total_cache_misses"]):
-                        stats["passed"] += 1
-                    else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_misses", message=f"exact_cache_measured_misses={sc['exact_cache_measured_misses']!r} != cohort summary {ex_s['total_cache_misses']}"))
+                recomp_ex_hits, recomp_ex_misses, ex_kind = recomp_by_policy.get("exact_slice_cache", (None, None, None))
+                recomp_full_hits, _, _ = recomp_by_policy.get("full", (None, None, None))
+                if sc.get("exact_cache_measured_hits") is not None:
+                    if recomp_ex_hits is not None:
+                        stats["checks"] += 1
+                        if _is_int(sc["exact_cache_measured_hits"]) and int(sc["exact_cache_measured_hits"]) == recomp_ex_hits:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_hits", message=f"exact_cache_measured_hits={sc['exact_cache_measured_hits']!r} != recomputed raw hits {recomp_ex_hits}"))
+                    if _is_int(ex_s.get("total_cache_hits")):
+                        stats["checks"] += 1
+                        if _is_int(sc["exact_cache_measured_hits"]) and int(sc["exact_cache_measured_hits"]) == int(ex_s["total_cache_hits"]):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_hits", message=f"exact_cache_measured_hits={sc['exact_cache_measured_hits']!r} != cohort summary {ex_s['total_cache_hits']}"))
+                if sc.get("exact_cache_measured_misses") is not None:
+                    if recomp_ex_misses is not None:
+                        stats["checks"] += 1
+                        if _is_int(sc["exact_cache_measured_misses"]) and int(sc["exact_cache_measured_misses"]) == recomp_ex_misses:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_misses", message=f"exact_cache_measured_misses={sc['exact_cache_measured_misses']!r} != recomputed raw misses {recomp_ex_misses}"))
+                    if _is_int(ex_s.get("total_cache_misses")):
+                        stats["checks"] += 1
+                        if _is_int(sc["exact_cache_measured_misses"]) and int(sc["exact_cache_measured_misses"]) == int(ex_s["total_cache_misses"]):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_misses", message=f"exact_cache_measured_misses={sc['exact_cache_measured_misses']!r} != cohort summary {ex_s['total_cache_misses']}"))
                 recomp_par = bool(ex_r) and all(isinstance(r, dict) and r.get("parity_vs_full") is True for r in ex_r)
                 if isinstance(sc.get("exact_cache_parity_ok"), bool):
                     stats["checks"] += 1
@@ -5083,25 +5105,46 @@ def _check_w75m5m_e2e_block(
                         stats["passed"] += 1
                     else:
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_parity_ok", message=f"exact_cache_parity_ok={sc['exact_cache_parity_ok']} != recomputed {recomp_par}"))
-                if sc.get("native_slice_cache_verified") is True:
-                    ex_raw_ok = bool(ex_r) and (
-                        all(isinstance(r, dict) and _is_int(r.get("slice_hits")) and _is_int(r.get("slice_misses")) for r in ex_r)
-                        or all(isinstance(r, dict) and _is_int(r.get("cache_hits")) and _is_int(r.get("cache_misses")) for r in ex_r)
+                if sc.get("native_slice_cache_verified") is True or fqc_claimed:
+                    ex_raw_ok = bool(ex_r) and ex_kind in ("slice", "cache")
+                    raw_pos_ok = (
+                        recomp_ex_hits is not None
+                        and recomp_ex_hits > 0
+                        and recomp_ex_misses is not None
+                        and recomp_ex_misses >= 0
+                    )
+                    full_raw_zero = (recomp_full_hits == 0) and (
+                        full_s.get("total_cache_hits") is None
+                        or (_is_int(full_s.get("total_cache_hits")) and int(full_s["total_cache_hits"]) == 0)
                     )
                     stats["checks"] += 1
                     if (
-                        sc.get("native_slice_cache_supported") is True
+                        sc.get("mode") == "live_engine"
+                        and sc.get("native_slice_cache_supported") is True
+                        and sc.get("native_slice_cache_verified") is True
                         and ex_raw_ok
+                        and raw_pos_ok
                         and _is_int(sc.get("exact_cache_measured_hits"))
-                        and int(sc["exact_cache_measured_hits"]) > 0
+                        and int(sc["exact_cache_measured_hits"]) == recomp_ex_hits
                         and _is_int(sc.get("exact_cache_measured_misses"))
+                        and int(sc["exact_cache_measured_misses"]) == recomp_ex_misses
                         and recomp_par
-                        and _is_int(full_s.get("total_cache_hits"))
-                        and int(full_s["total_cache_hits"]) == 0
+                        and full_raw_zero
                     ):
                         stats["passed"] += 1
                     else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True requires explicit raw per-record slice/cache hit+miss counters, measured hits/misses, parity, and full.total_cache_hits==0"))
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified/full qualification requires live_engine mode, explicit raw per-record slice/cache hit+miss counters with raw hits>0 matching measured totals, parity, and full.total_cache_hits==0 (raw hits==0)"))
+                if sc.get("per_slice_cache_verified") is True or fqc_claimed:
+                    stats["checks"] += 1
+                    if (
+                        ex_kind == "slice"
+                        and sc.get("cache_granularity") != "whole_image_key_repeat"
+                        and recomp_ex_hits is not None
+                        and recomp_ex_hits > 0
+                    ):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.per_slice_cache_verified", message="per_slice_cache_verified/full qualification requires explicit raw per-slice slice_hits/slice_misses counters with hits>0 (whole-key cached bools cannot substitute for per-slice proof)"))
 
     # Suite D: #796 / Wave 7 /v1/realtime WebSocket MiniCpmOEngineVideoAdapter gate
     sd = suites.get("D")

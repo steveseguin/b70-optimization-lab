@@ -294,18 +294,35 @@ class InklingToolCallReplay816Tests(unittest.TestCase):
         self.assertNotIn("<|content_model_end_sampling|>", ns_u["content"] or "")
         self.assertEqual(st_u["content"], ns_u["content"])
 
-        # 3. Embedded <|end_message|> inside a JSON string argument value MUST NOT truncate the call prematurely!
-        args_with_marker = dict(EXPECTED_5_ARGS, summary="literal <|end_message|> inside value")
+        # 3. Embedded control markers inside JSON string values (including <|end_message|>,
+        # <|message_model|>, <|content_model_end_sampling|>, nested <|content_invoke_tool_json|>,
+        # and escaped quotes \") MUST NOT truncate or reset the invoke frame in stream or non-stream (#816 c2)!
+        args_with_markers = dict(
+            EXPECTED_5_ARGS,
+            summary=(
+                'literal <|end_message|> and <|message_model|> and '
+                '<|content_model_end_sampling|> and <|content_invoke_tool_json|> '
+                'with escaped \\"quotes\\" inside value'
+            ),
+        )
         raw_emb = (
             "<|message_model|>report_defect<|content_invoke_tool_json|>"
-            + json.dumps({"name": "report_defect", "args": args_with_marker}, separators=(",", ":"))
+            + json.dumps({"name": "report_defect", "args": args_with_markers}, separators=(",", ":"))
             + "<|end_message|><|content_model_end_sampling|>"
         )
         ns_e = _replay_non_stream(raw_emb, [REPORT_DEFECT_TOOL])
-        st_e = _replay_stream(raw_emb, [REPORT_DEFECT_TOOL], chunk_size=3)
         self.assertEqual(len(ns_e["tool_calls"]), 1)
-        self.assertEqual(json.loads(ns_e["tool_calls"][0]["function"]["arguments"]), args_with_marker)
-        self.assertEqual(_strip_call_ids(st_e["tool_calls"]), _strip_call_ids(ns_e["tool_calls"]))
+        self.assertEqual(json.loads(ns_e["tool_calls"][0]["function"]["arguments"]), args_with_markers)
+        self.assertIsNone(ns_e["content"])
+        self.assertIsNone(ns_e["warning"])
+        for chunk_size in (1, 2, 3, 5, 7, 11, 17):
+            with self.subTest(quoted_markers_chunk_size=chunk_size):
+                st_e = _replay_stream(raw_emb, [REPORT_DEFECT_TOOL], chunk_size=chunk_size)
+                self.assertEqual(len(st_e["tool_calls"]), 1)
+                self.assertEqual(json.loads(st_e["tool_calls"][0]["function"]["arguments"]), args_with_markers)
+                self.assertEqual(_strip_call_ids(st_e["tool_calls"]), _strip_call_ids(ns_e["tool_calls"]))
+                self.assertEqual(st_e["content"], ns_e["content"])
+                self.assertEqual(st_e["warning"], ns_e["warning"])
 
     def test_valid_zero_arg_tool_passes_under_both_default_and_strict(self) -> None:
         for body in ('{"name":"get_status","args":{}}', '{"name":"get_status"}'):

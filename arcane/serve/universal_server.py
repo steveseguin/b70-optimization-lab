@@ -1975,12 +1975,12 @@ class InklingStreamSplitter:
             txt.append(t)
             if not marker:
                 break
-            if self.tool_calls and marker == "<|content_invoke_tool_json|>":
+            if self.kind == "invoke" and self._invoke_quoted:
+                txt.append(marker)
+            elif self.tool_calls and marker == "<|content_invoke_tool_json|>":
                 self.kind = "invoke"
                 self._invoke_quoted = False
                 self._invoke_escaped = False
-                txt.append(marker)
-            elif self.kind == "invoke" and marker == "<|end_message|>" and self._invoke_quoted:
                 txt.append(marker)
             elif (
                 self.kind == "invoke"
@@ -5009,6 +5009,17 @@ class MiniCpmOEngineVideoAdapter:
         picture_key = int(encoded_pic["picture_key"])
         first_id = int(encoded_pic["first_id"])
         total_rows = int(encoded_pic["total_rows"])
+        seen_ranges = getattr(self.engine, "_omni_video_seen_ranges", None)
+        if not isinstance(seen_ranges, set):
+            seen_ranges = set()
+            try:
+                setattr(self.engine, "_omni_video_seen_ranges", seen_ranges)
+            except Exception:
+                seen_ranges = None
+        if isinstance(seen_ranges, set) and total_rows > 0:
+            if len(seen_ranges) >= 4096:
+                seen_ranges.clear()
+            seen_ranges.add((first_id, first_id + total_rows))
         chunks = tuple(encoded_pic.get("chunks") or ())
         transport = str(encoded_pic.get("transport") or "legacy_i")
         cached = bool(encoded_pic.get("cached", False))
@@ -14333,6 +14344,7 @@ class _RealtimeTurn:
         self.tokens = 0
         self._resolved_video_pics: tuple[tuple[int, int, int], ...] = ()
         self._video_prompt_splice: tuple[list[int], list[int]] | None = None
+        self.last_prompt_video_telemetry: dict[str, Any] | None = None
 
     def send_cancel(self, timeout: float, tx_id: int) -> bool:
         # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
@@ -14673,6 +14685,26 @@ class _RealtimeTurn:
             if not matcher.matched:
                 raise
             reason = "stop"
+        finally:
+            fed_ids = final_prompt_ids[0]
+            active_pics = tuple(self._resolved_video_pics) if video_owners else ()
+            active_ranges = tuple((fid, fid + rows) for _, fid, rows in active_pics if rows > 0)
+            seen_ranges = tuple(getattr(eng, "_omni_video_seen_ranges", ()) or ())
+            reg_first_ids = sorted({
+                fid for _, fid, rows in active_pics
+                if rows > 0 and any(fid <= tid < fid + rows for tid in fed_ids)
+            })
+            active_vrows = sum(1 for tid in fed_ids if any(lo <= tid < hi for lo, hi in active_ranges))
+            seen_vrows = sum(1 for tid in fed_ids if any(lo <= tid < hi for lo, hi in seen_ranges))
+            self.last_prompt_video_telemetry = {
+                "prompt_len": len(fed_ids),
+                "registered_first_ids": reg_first_ids,
+                "expected_first_ids": sorted({fid for _, fid, _ in active_pics}),
+                "active_vision_row_count": active_vrows,
+                "seen_vision_row_count": seen_vrows,
+                "has_any_vision_row_ids": bool(active_vrows > 0 or seen_vrows > 0),
+                "video_owners_count": len(video_owners),
+            }
         if affinity and command is None:
             self.pool.remember_prompt(self.replica, final_prompt_ids[0], framing=self.framing)
         if not matcher.matched:
@@ -17134,8 +17166,15 @@ def make_http_handler(
                 registered_pics: list[Any] = []
                 if is_chat:
                     if tool_prompt.call_tools and json_cmd is None:
+                        strict_req_hdr = (self.headers.get("X-Arcane-Strict-Tool-Calls") or "").strip().lower()
+                        strict_req = (
+                            req.get("strict_tool_call_required") is True
+                            or strict_req_hdr in ("1", "true", "yes")
+                            or os.environ.get("ARCANE_STRICT_TOOL_CALL_REQUIRED") == "1"
+                        )
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
-                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False)
+                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False,
+                                                     strict_required=strict_req)
                     if muse_segments:
                         native_chat = ""
                     if images:

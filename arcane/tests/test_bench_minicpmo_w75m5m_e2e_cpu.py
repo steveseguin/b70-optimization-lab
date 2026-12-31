@@ -859,12 +859,16 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
         httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
             eng, omni_video_pipeline_factory=_adapter_factory
         )
+        from unittest import mock
         try:
-            res = harness.run_suite_d_796_realtime_ws(
-                server_url=f"http://{addr}",
-                allow_offline_stub=False,
-                engine_inspector=None,
-            )
+            # Simulate an older server that omits `arcane.video_prompt` telemetry with no local engine_inspector:
+            # harness MUST still fail closed (unknown / not proven, never fabricated!).
+            with mock.patch.object(harness, "_extract_video_prompt_telemetry", return_value=None):
+                res = harness.run_suite_d_796_realtime_ws(
+                    server_url=f"http://{addr}",
+                    allow_offline_stub=False,
+                    engine_inspector=None,
+                )
         finally:
             httpd.shutdown()
             th.join(timeout=3.0)
@@ -1149,6 +1153,116 @@ class TestWaveFAW75M5MPolicyAndTelemetry(unittest.TestCase):
         tampered["cohorts"][1]["records"][0]["policy"] = "full"  # mixed policy inside exact_slice_cache cohort!
         _, _, f_tamp = audit.check_vision_cohorts("results/minicpmo55-w75m5m-tampered.json", tampered)
         self.assertGreaterEqual(len(f_tamp), 2)
+
+    def test_wave_gk_blockers_1_to_4_key_bounds_sequential_phases_thinking_off_and_ws_prompt_telemetry(self) -> None:
+        # Blocker #4: _derive_cap_key() strictly fits locked b70_engine.cpp int key contract [1, 2^30-2]
+        max_key = (1 << 30) - 2
+        seen_keys: set[int] = set()
+        for salt in range(200):
+            for cap in (1, 4, 9):
+                k = harness._derive_cap_key("deadbeef" * 8, cap, salt=salt)
+                self.assertGreaterEqual(k, 1)
+                self.assertLessEqual(k, max_key)
+                seen_keys.add(k)
+        self.assertEqual(len(seen_keys), 600)
+        # Stub enforces locked b70_engine.cpp key bounds too
+        tr_bounds = harness._OfflineMiniCpmOPipeTransport()
+        tr_bounds.write(f"I {(1 << 31) + 5} 64 64 /dev/null\n".encode("ascii"))
+        # Drain CAP + READY first, then read error reply
+        _ = tr_bounds.readline_bytes()
+        _ = tr_bounds.readline_bytes()
+        self.assertIn(b"@@ERR bad_request I:", tr_bounds.readline_bytes())
+
+        # Blocker #3: Pipe prompt disable_thinking=True appends <think>\n\n</think>\n\n; HTTP payload sets enable_thinking=False
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        token_hints = {
+            9: " ".join(ocr_fx.expected_tokens + photo_fx.expected_tokens),
+            4: " ".join(ocr_fx.expected_tokens[: max(1, len(ocr_fx.expected_tokens) // 2)] + photo_fx.expected_tokens[:2]),
+            1: " ".join(ocr_fx.expected_tokens[:2] + photo_fx.expected_tokens[:1]),
+        }
+        tok = harness._OfflineMiniCpmOTokenizer()
+        ring_reg: dict[str, Any] = {}
+
+        def _ring_factory(*, slot_count: int, slot_payload_bytes: int) -> bv._InMemoryShmRing:
+            r = bv._InMemoryShmRing(slot_count=slot_count, slot_payload_bytes=slot_payload_bytes)
+            ring_reg[r.name] = r
+            return r
+
+        # Blocker #1: Sequential Phase 1 (pipe only) -> close -> Phase 2 (HTTP only) -> combine_suite_b_results()
+        tr_pipe = harness._OfflineMiniCpmOPipeTransport(tok=tok, ring_registry=ring_reg, token_hint_by_cap=token_hints)
+        cli = bv.EnginePipeClient(["stub"], transport=tr_pipe, vision_framing="minicpmo5")
+        try:
+            ids_nothink = harness._wrap_minicpmo_prompt_ids(
+                cli, {"first_id": 300000, "rows": 66, "chunk_counts": [66]}, "OCR", disable_thinking=True
+            )
+            self.assertIn(151667, ids_nothink)  # <think>
+            self.assertIn(151668, ids_nothink)  # </think>
+            b_pipe = harness.run_suite_b_795_per_cap(
+                cli, server_url=None, caps=(1, 4, 9), ring_factory=_ring_factory, max_tokens=64, disable_thinking=True
+            )
+            self.assertTrue(b_pipe["ok"], b_pipe)
+            self.assertEqual(b_pipe["qualification_level"], "pipe_phase_only")
+            self.assertEqual(len(b_pipe["cohorts"]), 12)  # 2 pipe transports * 3 caps * 2 fixtures
+        finally:
+            cli.close()
+
+        # Verify --manage-server command builder produces valid universal_server.py flags
+        ns = harness.argparse.Namespace(
+            engine=Path("arcane/build/arcane"),
+            model=Path("MiniCPM-o-5_5-Q4_K_M.gguf"),
+            vision=Path("MiniCPM-o-5_5-vision-F16.gguf"),
+            cards="0",
+            ctx=8192,
+            mode_quality="balanced",
+            voice_server=None,
+        )
+        srv_cmd = harness._build_managed_server_cmd(ns, 18999)
+        self.assertIn("--engine-bin", srv_cmd)
+        self.assertIn("--vision", srv_cmd)
+        self.assertIn("18999", srv_cmd)
+
+        # Phase 2: HTTP Suite B + Live Remote Suite D WITHOUT engine_inspector (Blocker #2!)
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-wavegk-srv-0", pid=9601, tok=tok, token_hint_by_cap=token_hints, max_cache_pictures=16
+        )
+
+        def _adapter_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            return us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok).as_callbacks()
+
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
+            eng, omni_video_pipeline_factory=_adapter_factory
+        )
+        try:
+            b_http = harness.run_suite_b_795_per_cap(
+                None, server_url=f"http://{addr}", caps=(1, 4, 9), max_tokens=64, disable_thinking=True
+            )
+            self.assertTrue(b_http["ok"], b_http)
+            self.assertEqual(len(b_http["cohorts"]), 6)  # 1 http transport * 3 caps * 2 fixtures
+            b_merged = harness.combine_suite_b_results(b_pipe, b_http, require_http_stage_telemetry=True)
+            self.assertTrue(b_merged["ok"], b_merged)
+            self.assertEqual(b_merged["qualification_level"], "full")
+            self.assertTrue(b_merged["sequential_vram_phases"])
+            self.assertEqual(len(b_merged["cohorts"]), 18)
+
+            # Blocker #2: pure remote WS call (engine_inspector=None!) MUST prove prompt_id_proof_verified=True
+            # via server-emitted `arcane.video_prompt` telemetry!
+            d_live = harness.run_suite_d_796_realtime_ws(
+                server_url=f"http://{addr}", allow_offline_stub=False, engine_inspector=None
+            )
+            self.assertTrue(d_live["ok"], d_live)
+            self.assertTrue(d_live["cancel_verified"], d_live)
+            self.assertTrue(d_live["reset_isolation_verified"], d_live)
+            self.assertTrue(d_live["prompt_id_proof_verified"], d_live)
+            self.assertTrue(d_live["checks"]["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"])
+            self.assertTrue(d_live["checks"]["session_reset_epoch_isolation"]["negative_leakage_ok"])
+            self.assertIsNotNone(d_live["checks"]["ordered_frames_and_real_adapter_prefill"]["video_prompt_telemetry_turn1"])
+            self.assertIsNotNone(d_live["checks"]["session_reset_epoch_isolation"]["video_prompt_telemetry_post_reset"])
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
 
 
 if __name__ == "__main__":

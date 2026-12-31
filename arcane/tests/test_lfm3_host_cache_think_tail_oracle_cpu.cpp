@@ -178,6 +178,17 @@ struct MockLfm3Graph {
         state.reset();
         last_cut_len = 0;
         const size_t n = prompt.size();
+        // #817 c1: Derive the reusable pre-think cut boundary deterministically from `prompt` on EVERY
+        // prefill (including exact-hit retries after an aborted prefill or already-saved cut hits), so
+        // `finish_request()` always protects `cut` against LRU self-eviction under tight budgets.
+        size_t derived_cut = 0;
+        if (enable_pre_think_cut) {
+            const size_t tail = detect_lfm2_transient_think_tail(prompt);
+            if (tail > 0 && n > tail && (n - tail) >= cache.min_tokens()) {
+                derived_cut = n - tail;
+                last_cut_len = derived_cut;
+            }
+        }
         const size_t lookup_n = sampling && n > 0 ? n - 1 : n;
         size_t restored = 0;
         int32_t next_tok = -1;
@@ -194,20 +205,11 @@ struct MockLfm3Graph {
         }
 
         if (restored < n) {
-            size_t cut = 0;
-            if (enable_pre_think_cut) {
-                const size_t tail = detect_lfm2_transient_think_tail(prompt);
-                if (tail > 0 && n > tail) {
-                    const size_t cand = n - tail;
-                    if (cand > restored && cand >= cache.min_tokens()) cut = cand;
-                }
-            }
+            const size_t cut = (derived_cut > restored) ? derived_cut : 0;
             for (size_t i = restored; i < n; ++i) {
                 state.advance_one(prompt[i]);
                 if (cut > 0 && i + 1 == cut) {
-                    if (save_current(/*next_tok=*/-1, /*protect_len=*/0)) {
-                        last_cut_len = cut;
-                    }
+                    (void)save_current(/*next_tok=*/-1, /*protect_len=*/0);
                 }
             }
             next_tok = state.predict_next();
@@ -472,6 +474,66 @@ void test_8_lfm25_24b_exact_snapshot_byte_budget_accounting() {
                 static_cast<double>(b32k) / double(1u << 20), static_cast<double>(b64k) / double(1u << 20));
 }
 
+void test_9_retry_after_aborted_prefill_retains_cut_protection_817_c1() {
+    // Exact #817 c1 auditor scenario:
+    //   1000-user-token P1 => n=1012, cut=1009; scaled 64 B/tok + 64 B fixed =>
+    //   cut payload = 64,640 B, full n payload = 64,832 B (sum = 129,472 B <= 130,000 B cap).
+    //   Req 1 prefills P1 (saving both cut and n) and aborts before finish_request().
+    //   Req 2 retries exact P1 -> exact full hit at n=1012 (skips capture loop!), decodes 1 token (64,896 B).
+    //   With deterministic `last_cut_len` derived from `prompt`, `finish_request()` protects `cut=1009`
+    //   so LRU evicts `n` (NOT `cut`), and conversational follow-up P2 hits `cut=1009` warm with 0-ULP parity!
+    const auto u1 = make_body(10000, 1000);
+    const auto a1 = make_body(12000, 1);
+    const auto u2 = make_body(13000, 40);
+    const auto p1 = build_lfm2_prompt({u1}, {}, /*thinking_on=*/false);
+    const auto p2 = build_lfm2_prompt({u1, u2}, {a1}, /*thinking_on=*/false);
+    assert(p1.size() == 1012);
+    const size_t cut = p1.size() - 3;
+    assert(cut == 1009);
+
+    // Control (unprotected retry): verify exact failure mode when protection is disabled.
+    MockLfm3Graph unprot(/*enabled=*/true, /*max_bytes=*/130000, /*min_tokens=*/16, /*pre_think_cut=*/true);
+    unprot.protect_cut_prefix = false;
+    const auto u_r1 = unprot.run_prefill(p1);
+    assert(u_r1.restored == 0);
+    assert(unprot.cache.entry_count() == 2); // cut (64640) + n (64832) = 129472 <= 130000
+    // Aborted before finish -> retry exact P1:
+    const auto u_retry = unprot.run_prefill(p1);
+    assert(u_retry.restored == p1.size());
+    assert(u_retry.evaluated == 0);
+    unprot.run_decode_and_finish(a1);        // 64896 B -> unprotected LRU evicts oldest (`cut`)!
+    const auto u_p2 = unprot.run_prefill(p2);
+    assert(u_p2.restored == 0);
+
+    // Fixed (deterministic last_cut_len protection on exact-hit retry):
+    MockLfm3Graph fixed(/*enabled=*/true, /*max_bytes=*/130000, /*min_tokens=*/16, /*pre_think_cut=*/true);
+    fixed.protect_cut_prefix = true;
+    const auto f_r1 = fixed.run_prefill(p1);
+    assert(f_r1.restored == 0);
+    assert(fixed.cache.entry_count() == 2);
+    // Aborted before finish -> retry exact P1 (full hit at n=1012, skips capture loop):
+    const auto f_retry = fixed.run_prefill(p1);
+    assert(f_retry.restored == p1.size());
+    assert(f_retry.evaluated == 0);
+    assert(f_retry.next_tok == f_r1.next_tok);
+    assert(fixed.last_cut_len == cut);
+    fixed.run_decode_and_finish(a1);         // protects `cut=1009`, evicts `n`, keeps `cut` + `n+1` (129536 <= 130000)!
+    const auto f_p2 = fixed.run_prefill(p2);
+    assert(f_p2.restored == cut);
+    assert(f_p2.evaluated == p2.size() - cut);
+    assert(f_p2.final_conv_hash == cold_reference_hash(p2));
+
+    // Also verify dedup: an already-saved cut hit (p2's cut2=1058 was protected, so n2 did not evict cut2)
+    // still restores `cut2` warm and retains `last_cut_len = cut2` on retry!
+    const auto f_p2_retry = fixed.run_prefill(p2);
+    assert(f_p2_retry.restored == p2.size() - 3);
+    assert(f_p2_retry.evaluated == 3);
+    assert(fixed.last_cut_len == p2.size() - 3);
+    assert(f_p2_retry.final_conv_hash == cold_reference_hash(p2));
+    std::printf("[PASS] test_9_retry_after_aborted_prefill_retains_cut_protection_817_c1 (cap=130000: unprot=0 vs fixed=%zu/%zu)\n",
+                f_p2.restored, p2.size());
+}
+
 } // namespace
 
 int main() {
@@ -483,6 +545,7 @@ int main() {
     test_6_no_false_cut_on_non_think_prompts_or_short_prompts();
     test_7_dspark_host_cache_off_guard_preserved();
     test_8_lfm25_24b_exact_snapshot_byte_budget_accounting();
-    std::printf("ALL 8 LFM3 HOST-CACHE THINK-TAIL ORACLE CHECKS PASSED\n");
+    test_9_retry_after_aborted_prefill_retains_cut_protection_817_c1();
+    std::printf("ALL 9 LFM3 HOST-CACHE THINK-TAIL ORACLE CHECKS PASSED\n");
     return 0;
 }
