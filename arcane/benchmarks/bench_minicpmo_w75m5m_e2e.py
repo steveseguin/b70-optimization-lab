@@ -1064,6 +1064,13 @@ def _pipe_fed_and_gen(
 # ---------------------------------------------------------------------------
 
 
+def _client_uses_synthetic_mock(client: bv.EnginePipeClient | None) -> bool:
+    """Return True iff `client` is backed by an offline in-memory stub transport (False for live engine)."""
+    if client is None:
+        return False
+    return getattr(client, "_transport", None) is not None
+
+
 def run_suite_a_797_protocol(
     client: bv.EnginePipeClient,
     *,
@@ -1254,6 +1261,7 @@ def run_suite_a_797_protocol(
     )
     return {
         "suite": "A_797_protocol_gate",
+        "uses_synthetic_mock": _client_uses_synthetic_mock(client),
         "ok": suite_ok,
         "qualification_level": qualification_level,
         "pipe_qualified": pipe_qualified,
@@ -1805,6 +1813,7 @@ def run_suite_b_795_per_cap(
         qual_level = "failed"
     return {
         "suite": "B_795_per_cap_and_content",
+        "uses_synthetic_mock": _client_uses_synthetic_mock(client),
         "ok": suite_ok,
         "qualification_level": qual_level,
         "require_http_stage_telemetry": require_http_stage_telemetry,
@@ -1843,6 +1852,9 @@ def combine_suite_b_results(
         qual_level = "failed"
     return {
         "suite": "B_795_per_cap_and_content",
+        "uses_synthetic_mock": bool(
+            pipe_res.get("uses_synthetic_mock", False) or http_res.get("uses_synthetic_mock", False)
+        ),
         "ok": suite_ok,
         "qualification_level": qual_level,
         "require_http_stage_telemetry": require_http_stage_telemetry,
