@@ -24,12 +24,14 @@ ALL_ORACLES = (
     "xetile16_q4_0_gemv_fp32_v0",
     "xetile16_q6_k_gemv_fp32_v0",
     "xetile16_mxfp8_gemv_fp32_v0",
+    "xetile16_iq4_xs_gemv_fp32_v0",
 )
 
 BLUEPRINTS = (
     ROOT / "spec" / "ikc" / "blueprints" / "qwen4_gdn_moe_v0.md",
     ROOT / "spec" / "ikc" / "blueprints" / "minicpmo_vision_bicubic_v0.md",
     ROOT / "spec" / "ikc" / "blueprints" / "deepseek_v4_mla_v0.md",
+    ROOT / "spec" / "ikc" / "blueprints" / "gemma4_ple_swa_v0.md",
 )
 
 
@@ -205,7 +207,9 @@ class TestIkcExamplesKit(unittest.TestCase):
         expected_files = (
             EXAMPLES / "README.md",
             EXAMPLES / "opencl" / "q8_0_planar_gemv.cl",
+            EXAMPLES / "vulkan" / "q8_0_planar_gemv.comp",
             EXAMPLES / "sycl" / "xetile16_gemv_ref.cpp",
+            EXAMPLES / "cuda" / "xetile16_q4_k_gemv.cu",
             EXAMPLES / "c99" / "ikc_consumer_example.c",
             EXAMPLES / "github-actions-ikc.yml",
         )
@@ -215,6 +219,13 @@ class TestIkcExamplesKit(unittest.TestCase):
             self.assertIn("SPDX-License-Identifier: MIT-0", head, f"missing MIT-0 SPDX in {path}")
             body = path.read_text(encoding="utf-8")
             self.assertNotIn("arcane/include/", body, f"example must not depend on Arcane headers: {path}")
+        vk_src = (EXAMPLES / "vulkan" / "q8_0_planar_gemv.comp").read_text(encoding="utf-8")
+        self.assertIn("#version 450", vk_src)
+        self.assertIn("unpackHalf2x16", vk_src)
+        self.assertNotIn("#extension", vk_src)
+        cu_src = (EXAMPLES / "cuda" / "xetile16_q4_k_gemv.cu").read_text(encoding="utf-8")
+        self.assertIn("__global__ void ikc_xetile16_q4_k_gemv_f32", cu_src)
+        self.assertIn("__HIP_PLATFORM_AMD__", cu_src)
 
     def test_c99_consumer_live_check_layout_and_check_oracle(self):
         with tempfile.TemporaryDirectory(prefix="ikc-c99-e2e-") as tmp:
@@ -244,6 +255,48 @@ class TestIkcExamplesKit(unittest.TestCase):
                 if oracle_id == "q8_0_planar_gemm_m1_8_v0":
                     self.assertTrue(data["invariance"]["ok"])
                     self.assertEqual(data["invariance"]["max_abs"], 0.0)
+
+            # One-command `ikc.pyz verify --cmd` runs all 2 layouts + all 8 oracles in a single pass.
+            res_verify_txt = run_pyz("verify", "--cmd", cmd_str)
+            self.assertEqual(res_verify_txt.returncode, 0, res_verify_txt.stdout + res_verify_txt.stderr)
+            self.assertIn("PASS [ikc verify] 10/10 gates passed (2/2 layouts, 8/8 oracles)", res_verify_txt.stdout)
+            self.assertIn("xetile16_iq4_xs_gemv_fp32_v0", res_verify_txt.stdout)
+
+            res_verify_json = run_pyz("verify", "--cmd", cmd_str, "--json")
+            self.assertEqual(res_verify_json.returncode, 0, res_verify_json.stdout + res_verify_json.stderr)
+            vdata = json.loads(res_verify_json.stdout)
+            self.assertTrue(vdata["ok"])
+            self.assertEqual(vdata["mode"], "runner")
+            self.assertEqual(vdata["summary"]["total"], 10)
+            self.assertEqual(vdata["summary"]["passed"], 10)
+            self.assertEqual(vdata["summary"]["failed"], 0)
+            self.assertEqual(vdata["summary"]["layouts_passed"], 2)
+            self.assertEqual(vdata["summary"]["oracles_passed"], 8)
+
+    def test_verify_cmd_fail_closed_and_cli_validation(self):
+        with tempfile.TemporaryDirectory(prefix="ikc-verify-neg-") as tmp:
+            bad = Path(tmp) / "fail_runner.py"
+            bad.write_text("import sys; sys.exit(3)\n", encoding="utf-8")
+            cmd_str = f'"{sys.executable}" "{bad}"'
+            res_txt = run_pyz("verify", "--cmd", cmd_str)
+            self.assertEqual(res_txt.returncode, 1, res_txt.stdout + res_txt.stderr)
+            self.assertIn("FAIL [ikc verify] 0/10 gates passed", res_txt.stdout)
+            res_json = run_pyz("verify", "--cmd", cmd_str, "--json")
+            self.assertEqual(res_json.returncode, 1)
+            data = json.loads(res_json.stdout)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["summary"]["failed"], 10)
+
+            dummy_receipt = Path(tmp) / "receipt.json"
+            dummy_receipt.write_text("{}", encoding="utf-8")
+            for bad_args in (
+                ("verify",),
+                ("verify", str(dummy_receipt), "--cmd", cmd_str),
+                ("verify", "--cmd", cmd_str, "--plan-sha256", "0" * 64),
+                ("verify", "--cmd", cmd_str, "--timeout", "0"),
+            ):
+                r = run_pyz(*bad_args)
+                self.assertEqual(r.returncode, 1, f"expected rc=1 for {bad_args}, got {r.returncode}")
 
 
 class TestIkcScanCompilerLog(unittest.TestCase):
@@ -371,6 +424,56 @@ class TestIkcScanCompilerLog(unittest.TestCase):
             # 10) CLI missing both positional artifact and --log -> rc=1
             res_none = run_pyz("scan")
             self.assertEqual(res_none.returncode, 1)
+
+    def test_scan_log_real_oneapi_2026_3_ocloc_and_icpx_formats(self):
+        # Verbatim Intel oneAPI 2026.3.0 (ocloc 32.0.101.9261 / 26.48) clean & RetryManager spill output
+        ocloc_2026_3_clean = (
+            "32.0.101.9261 (26.48)\n"
+            "Build succeeded.\n"
+        )
+        ocloc_2026_3_spill = (
+            "\n"
+            "[bmg_g31] warning: in kernel 'cl30_spill_20263': [RetryManager] Start recompilation of the kernel\n"
+            "\n"
+            "[bmg_g31] warning: in kernel 'cl30_spill_20263': compiled SIMD32 allocated 128 regs and spilled around 528\n"
+            "\n"
+            "Build succeeded.\n"
+        )
+        icpx_2026_3_clean = (
+            "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0.20261206\n"
+            "ocloc exit code: 0\n"
+        )
+        icpx_2026_3_spill = (
+            "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0.20261206\n"
+            "[bmg_g31] warning: in kernel 'xetile16_iq4_xs_gemv': compiled SIMD16 allocated 256 regs and spilled around 64\n"
+            "Build succeeded.\n"
+        )
+
+        r_clean = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=ocloc_2026_3_clean)
+        self.assertEqual(r_clean.returncode, 0, r_clean.stdout + r_clean.stderr)
+        self.assertEqual(json.loads(r_clean.stdout)["status"], "pass")
+
+        r_spill = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=ocloc_2026_3_spill)
+        self.assertEqual(r_spill.returncode, 1, r_spill.stdout + r_spill.stderr)
+        srow = json.loads(r_spill.stdout)
+        self.assertEqual(srow["status"], "fail")
+        self.assertEqual(srow["spills"], 1)
+        self.assertEqual(srow["kernels"][0]["name"], "cl30_spill_20263")
+        self.assertEqual(srow["kernels"][0]["simd_size"], 32)
+        self.assertEqual(srow["kernels"][0]["grf_count"], 128)
+        self.assertEqual(srow["kernels"][0]["spill_bytes"], 528)
+
+        r_icpx_ok = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=icpx_2026_3_clean)
+        self.assertEqual(r_icpx_ok.returncode, 0, r_icpx_ok.stdout + r_icpx_ok.stderr)
+        self.assertEqual(json.loads(r_icpx_ok.stdout)["status"], "pass")
+
+        r_icpx_spill = run_pyz("scan", "--log", "-", "--profile", "intel-xe", "--json", input_text=icpx_2026_3_spill)
+        self.assertEqual(r_icpx_spill.returncode, 1, r_icpx_spill.stdout + r_icpx_spill.stderr)
+        irow = json.loads(r_icpx_spill.stdout)
+        self.assertEqual(irow["kernels"][0]["name"], "xetile16_iq4_xs_gemv")
+        self.assertEqual(irow["kernels"][0]["simd_size"], 16)
+        self.assertEqual(irow["kernels"][0]["grf_count"], 256)
+        self.assertEqual(irow["kernels"][0]["spill_bytes"], 64)
 
 
 class TestIkcFlagshipBlueprints(unittest.TestCase):

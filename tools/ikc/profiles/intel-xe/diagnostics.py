@@ -19,7 +19,10 @@ _KERNEL_NAME_RE = re.compile(
     re.I,
 )
 _SIMD_RE = re.compile(r"\bsimd(?:_size)?\s*[:=]?\s*(8|16|32)\b", re.I)
-_GRF_RE = re.compile(r"\b(?:grf(?:_count)?\s*[:=]?\s*(\d+)|(\d+)\s*grfs?)\b", re.I)
+_GRF_RE = re.compile(
+    r"\b(?:grf(?:_count)?\s*[:=]?\s*(\d+)|(\d+)\s*grfs?|allocated\s+(\d+)\s*regs?)\b",
+    re.I,
+)
 _OCLLOC_BAD_RE = re.compile(
     r"\b(?:fatal(?:\s+error)?|error)\b\s*:|\bfatal\s+error\b|"
     r"\b[1-9]\d*\s+(?:bytes?\s+)?spills?\b|"
@@ -69,7 +72,7 @@ def parse_compiler_log(text, source):
         sm = _SIMD_RE.search(stripped)
         gm = _GRF_RE.search(stripped)
         simd_val = int(sm.group(1)) if sm else None
-        grf_val = int(gm.group(1) or gm.group(2)) if gm else None
+        grf_val = int(gm.group(1) or gm.group(2) or gm.group(3)) if gm else None
 
         line_spills = []
         for pat in OCLOC_SPILL_RES:

@@ -266,9 +266,149 @@ def _digest(data):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _verify_runner_cmd(args):
+    from . import layouts, oracles
+
+    if args.plan_sha256 is not None:
+        raise ValueError("--plan-sha256 cannot be used with --cmd")
+    if args.timeout <= 0:
+        raise ValueError("--timeout must be positive")
+
+    layout_results = []
+    for layout_id in layouts.ALIASES:
+        l_args = Namespace(
+            layout=layout_id,
+            list=False,
+            cmd_external=args.cmd_external,
+            type=None,
+            raw=None,
+            packed=None,
+            rows=None,
+            cols=None,
+            json=True,
+        )
+        l_code, l_report = layouts.cmd_check_layout(l_args)
+        checks = l_report.get("checks") or []
+        passed = sum(1 for c in checks if c.get("ok"))
+        layout_results.append(dict(
+            layout_id=layout_id,
+            ok=l_code == 0 and bool(l_report.get("ok")),
+            status="pass" if (l_code == 0 and l_report.get("ok")) else "fail",
+            passed_checks=passed,
+            total_checks=len(checks),
+            report=l_report,
+        ))
+
+    oracle_results = []
+    for oracle_id in oracles.ORACLES:
+        o_args = Namespace(
+            oracle_pos=oracle_id,
+            oracle_flag=None,
+            list=False,
+            cmd_external=args.cmd_external,
+            timeout=args.timeout,
+            json=True,
+        )
+        o_code, o_report = oracles.cmd_check_oracle(o_args)
+        checks = o_report.get("checks") or []
+        passed = sum(1 for c in checks if c.get("ok"))
+        max_abs = max(
+            (c["metrics"]["max_abs"] for c in checks if isinstance(c.get("metrics"), dict)),
+            default=None,
+        )
+        max_rel_l2 = max(
+            (c["metrics"]["rel_l2"] for c in checks if isinstance(c.get("metrics"), dict)),
+            default=None,
+        )
+        max_ulp = max(
+            (c["metrics"]["max_ulp"] for c in checks if isinstance(c.get("metrics"), dict)),
+            default=None,
+        )
+        oracle_results.append(dict(
+            oracle_id=oracle_id,
+            contract_class=o_report.get("contract_class"),
+            ok=o_code == 0 and bool(o_report.get("ok")),
+            status="pass" if (o_code == 0 and o_report.get("ok")) else "fail",
+            passed_cases=passed,
+            total_cases=len(checks),
+            max_abs=max_abs,
+            rel_l2=max_rel_l2,
+            max_ulp=max_ulp,
+            invariance=o_report.get("invariance"),
+            report=o_report,
+        ))
+
+    layouts_passed = sum(1 for r in layout_results if r["ok"])
+    oracles_passed = sum(1 for r in oracle_results if r["ok"])
+    total = len(layout_results) + len(oracle_results)
+    passed = layouts_passed + oracles_passed
+    ok = passed == total
+    return int(not ok), dict(
+        ok=ok,
+        status="pass" if ok else "fail",
+        mode="runner",
+        command=args.cmd_external,
+        summary=dict(
+            total=total,
+            passed=passed,
+            failed=total - passed,
+            layouts_passed=layouts_passed,
+            layouts_total=len(layout_results),
+            oracles_passed=oracles_passed,
+            oracles_total=len(oracle_results),
+        ),
+        layouts=layout_results,
+        oracles=oracle_results,
+    )
+
+
+def format_verify_cmd(code, report):
+    """Render a crisp pass/fail summary table for `ikc verify --cmd`."""
+    if not isinstance(report, dict) or "summary" not in report:
+        return f"FAIL {report.get('error', report) if isinstance(report, dict) else report}"
+    s = report["summary"]
+    label = "PASS" if code == 0 and report.get("ok") else "FAIL"
+    lines = [
+        f"{label} [ikc verify] {s['passed']}/{s['total']} gates passed "
+        f"({s['layouts_passed']}/{s['layouts_total']} layouts, "
+        f"{s['oracles_passed']}/{s['oracles_total']} oracles)",
+        f"{'GATE':<8} {'ID':<32} {'STATUS':<6} DETAIL",
+        f"{'-' * 8} {'-' * 32} {'-' * 6} {'-' * 32}",
+    ]
+    for item in report.get("layouts") or []:
+        st = "PASS" if item["ok"] else "FAIL"
+        detail = f"{item['passed_checks']}/{item['total_checks']} vectors"
+        if not item["ok"] and isinstance(item.get("report"), dict):
+            err = item["report"].get("error")
+            if err:
+                detail += f" ({err})"
+        lines.append(f"{'layout':<8} {item['layout_id']:<32} {st:<6} {detail}")
+    for item in report.get("oracles") or []:
+        st = "PASS" if item["ok"] else "FAIL"
+        parts = [f"{item['passed_cases']}/{item['total_cases']} cases"]
+        if item.get("contract_class") == "EXACT" and item.get("max_ulp") is not None:
+            parts.append(f"max_ulp={item['max_ulp']}")
+        elif item.get("max_abs") is not None and item.get("rel_l2") is not None:
+            parts.append(f"max_abs={item['max_abs']:.2e} rel_l2={item['rel_l2']:.2e}")
+        inv = item.get("invariance")
+        if isinstance(inv, dict):
+            parts.append(f"inv={inv['max_abs']:.2e}")
+        lines.append(f"{'oracle':<8} {item['oracle_id']:<32} {st:<6} {' '.join(parts)}")
+    return "\n".join(lines)
+
+
 @gate
 def verify(args):
-    """Recompute a timing receipt from its pinned plan and raw paired observations."""
+    """Recompute a timing receipt or run all layout and numerical oracle gates via --cmd."""
+    has_receipt = getattr(args, "receipt", None) is not None
+    has_cmd = getattr(args, "cmd_external", None) is not None
+    if has_receipt and has_cmd:
+        raise ValueError("provide either a positional receipt or --cmd, not both")
+    if not has_receipt and not has_cmd:
+        raise ValueError("provide a positional receipt JSON or --cmd CMD")
+    if has_cmd:
+        return _verify_runner_cmd(args)
+
     doc = read_json(args.receipt)
     if not isinstance(doc, dict):
         raise ValueError("invalid receipt")

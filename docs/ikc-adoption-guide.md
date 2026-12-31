@@ -12,7 +12,7 @@ Everything you need lives in three vendor-neutral paths:
 
 - `ikc/ikc.pyz` — standalone single-file CLI (`python3 -I -S ikc/ikc.pyz ...`)
 - `spec/ikc/reference/` — MIT-0 / Apache-2.0 C99 headers (`ikc_q8_0_planar.h`, `ikc_xetile16.h`)
-- `examples/ikc/` — MIT-0 copy-paste consumer kit (`c99/ikc_consumer_example.c`, `opencl/q8_0_planar_gemv.cl`, `sycl/xetile16_gemv_ref.cpp`, `github-actions-ikc.yml`)
+- `examples/ikc/` — MIT-0 copy-paste consumer kit (`c99/ikc_consumer_example.c`, `opencl/q8_0_planar_gemv.cl`, `vulkan/q8_0_planar_gemv.comp`, `sycl/xetile16_gemv_ref.cpp`, `cuda/xetile16_q4_k_gemv.cu`, `github-actions-ikc.yml`)
 
 ### Step 1 — Compile the Reference C99 Consumer (GCC, Clang, or MSVC)
 
@@ -28,7 +28,16 @@ cl /nologo /TC /W4 /WX /O2 /I spec\ikc\reference `
    examples\ikc\c99\ikc_consumer_example.c /Fe:ikc_consumer_example.exe
 ```
 
-### Step 2 — Verify Bit-Exact Weight Packing (`check-layout`, 17 Quant Types)
+### Step 2 — Run All Layout & Numerical Gates in One Command (`verify --cmd`)
+
+Verify every built-in weight layout (17 quant types) and every built-in numerical oracle (8 FP64/0-ULP oracles) in one pass:
+
+```bash
+python3 -I -S ikc/ikc.pyz verify --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz verify --cmd /tmp/ikc_consumer_example --json
+```
+
+You can also run `check-layout` and `check-oracle` individually:
 
 IKC ships deterministic golden vectors covering **`Q8_0`** (`ikc:layout/q8_0-planar@1`) and all **16 `xetile16_v0` quant types** (`Q4_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `MXFP4`, `Q2_0`, and OCP **`MXFP8`** `E4M3FN+E8M0`), including NaN/Inf/subnormal scale bit-preservation and multi-tile `32×512` band strides:
 
@@ -40,9 +49,9 @@ python3 -I -S ikc/ikc.pyz check-layout xetile16    --cmd /tmp/ikc_consumer_examp
 
 **External packer CLI contract:** `<CMD> pack|unpack <TYPE> <N> <K> <in_path> <out_path>`
 
-### Step 3 — Verify Cross-Engine Numerical Parity (`check-oracle`, 7 FP64 Oracles)
+### Step 3 — Verify Cross-Engine Numerical Parity (`check-oracle`, 8 FP64 Oracles)
 
-IKC provides 7 deterministic golden oracles covering both `EXACT` (`0 ULP`) and `BOUNDED` (FP64 reference + `M=1..8` batch row-invariance) contracts:
+IKC provides 8 deterministic golden oracles covering both `EXACT` (`0 ULP`) and `BOUNDED` (FP64 reference + `M=1..8` batch row-invariance) contracts:
 
 | Oracle ID | Layout / Weight Type | Class | Gate |
 |---|---|---|---|
@@ -53,14 +62,22 @@ IKC provides 7 deterministic golden oracles covering both `EXACT` (`0 ULP`) and 
 | `xetile16_q4_0_gemv_fp32_v0` | `xetile16_v0` (`Q4_0`) | `BOUNDED` | `max_abs <= 5e-4`, `rel_l2 <= 1e-4` |
 | `xetile16_q6_k_gemv_fp32_v0` | `xetile16_v0` (`Q6_K`) | `BOUNDED` | `max_abs <= 5e-4`, `rel_l2 <= 1e-4` |
 | `xetile16_mxfp8_gemv_fp32_v0` | `xetile16_v0` (`MXFP8`) | `BOUNDED` | `max_abs <= 5e-4`, `rel_l2 <= 1e-4` |
+| `xetile16_iq4_xs_gemv_fp32_v0` | `xetile16_v0` (`IQ4_XS`) | `BOUNDED` | `max_abs <= 5e-4`, `rel_l2 <= 1e-4` |
 
 ```bash
 python3 -I -S ikc/ikc.pyz check-oracle --list
-python3 -I -S ikc/ikc.pyz check-oracle xetile16_q6_k_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle xetile16_mxfp8_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle xetile16_q6_k_gemv_fp32_v0   --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle xetile16_mxfp8_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle xetile16_iq4_xs_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
 ```
 
 **External runner CLI contract:** `<CMD> <ORACLE_ID> <M> <N> <K> <packed_weights> <acts_f32> <out_f32>`
+
+### Cross-GPU Reference Shaders & Kernels (`examples/ikc/`)
+
+- **Vulkan (`examples/ikc/vulkan/q8_0_planar_gemv.comp`)**: Core GLSL 450 compute shader reading `ikc:layout/q8_0-planar@1` directly via `unpackHalf2x16` + `bitfieldExtract` (zero vendor extensions).
+- **CUDA / HIP (`examples/ikc/cuda/xetile16_q4_k_gemv.cu`)**: Portable CUDA/HIP kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly (zero framework dependencies; `nvcc --ptxas-options=-v` verified `0` spills under `ikc scan --profile nvidia-cuda`).
+- **OpenCL C (`examples/ikc/opencl/q8_0_planar_gemv.cl`)** & **SYCL 2020 (`examples/ikc/sycl/xetile16_gemv_ref.cpp`)**: Portable Intel Xe / cross-vendor GPU reference kernels.
 
 ---
 

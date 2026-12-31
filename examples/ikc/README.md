@@ -16,9 +16,11 @@ None of these files depend on Arcane internals. All you need is:
 
 | File | Purpose | License |
 | --- | --- | --- |
-| `c99/ikc_consumer_example.c` | Standalone C99 packer + numerical oracle runner (passes both `check-layout --cmd` and `check-oracle --cmd`) | `MIT-0` |
+| `c99/ikc_consumer_example.c` | Standalone C99 packer + numerical oracle runner (passes `verify --cmd`, `check-layout --cmd`, and `check-oracle --cmd`) | `MIT-0` |
 | `opencl/q8_0_planar_gemv.cl` | Portable OpenCL C GEMV kernel reading `ikc:layout/q8_0-planar@1` directly | `MIT-0` |
+| `vulkan/q8_0_planar_gemv.comp` | Portable Vulkan GLSL 450 compute shader reading `ikc:layout/q8_0-planar@1` directly (zero vendor extensions) | `MIT-0` |
 | `sycl/xetile16_gemv_ref.cpp` | Portable SYCL 2020 GEMV kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly | `MIT-0` |
+| `cuda/xetile16_q4_k_gemv.cu` | Portable CUDA / HIP kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly (zero framework deps) | `MIT-0` |
 | `github-actions-ikc.yml` | Copy-pasteable ~20-line GitHub Actions CI gate (SARIF spill scan + layout + oracle) | `MIT-0` |
 
 ---
@@ -74,7 +76,30 @@ ocloc compile -file examples/ikc/opencl/q8_0_planar_gemv.cl -device bmg_g31 -opt
 icpx -fsycl -std=c++20 -O2 -Ispec/ikc/reference -c examples/ikc/sycl/xetile16_gemv_ref.cpp -o /tmp/xetile16_gemv_ref.o
 ```
 
-### Step 3 — Verify Bit-Exact Weight Layout Packing (`ikc check-layout --cmd`)
+#### Cross-GPU Reference Compilation (CUDA / HIP & Vulkan)
+
+```bash
+# NVIDIA CUDA (zero framework headers; verified 0 spills via ikc.pyz scan --profile nvidia-cuda)
+nvcc -O2 --ptxas-options=-v -c examples/ikc/cuda/xetile16_q4_k_gemv.cu -o /tmp/xetile16_q4_k_gemv.o 2> /tmp/ptxas.log
+python3 -I -S ikc/ikc.pyz scan /tmp/ptxas.log --profile nvidia-cuda
+
+# AMD HIP (same portable .cu source)
+hipcc -O2 -c examples/ikc/cuda/xetile16_q4_k_gemv.cu -o /tmp/xetile16_q4_k_gemv.o
+
+# Vulkan GLSL 450 compute shader (core GLSL 450, zero vendor extensions)
+glslc -fshader-stage=compute examples/ikc/vulkan/q8_0_planar_gemv.comp -o /tmp/q8_0_planar_gemv.spv
+```
+
+### Step 3 — One-Command Full Verification (`ikc verify --cmd`)
+
+Run **every** built-in layout gate (`q8_0-planar` + `xetile16`) and **every** built-in numerical oracle (all 8 FP64/0-ULP oracles) in a single CI command:
+
+```bash
+python3 -I -S ikc/ikc.pyz verify --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz verify --cmd /tmp/ikc_consumer_example --json
+```
+
+Or run individual layout and oracle gates directly:
 
 Verify your engine's weight packer against every built-in golden vector (including NaN/Inf/subnormal scale bit-preservation and multi-tile `32x512` band strides):
 
@@ -104,8 +129,9 @@ python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_fp32_v0    --cm
 python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemm_m1_8_v0    --cmd /tmp/ikc_consumer_example
 python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_k_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
 python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_0_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q6_k_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
-python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_mxfp8_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q6_k_gemv_fp32_v0   --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_mxfp8_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_iq4_xs_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
 ```
 
 Add `--json` for machine-readable receipts. Protocol for your own engine harness:

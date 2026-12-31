@@ -684,6 +684,94 @@ static int run_oracle_xetile16_mxfp8(int32_t M, int32_t N, int32_t K,
     return ok ? 0 : 2;
 }
 
+/* Mode 2f: Direct xetile16_v0 IQ4_XS GEMV kernel (reads coalesced 16x256 tiles directly) */
+static int run_oracle_xetile16_iq4_xs(int32_t M, int32_t N, int32_t K,
+                                      const char *w_path, const char *x_path, const char *y_path) {
+    static const int8_t kvalues_iq4nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    size_t band_bytes, bands, w_bytes, tiles_per_row;
+    size_t x_bytes = (size_t)M * (size_t)K * 4u;
+    size_t y_bytes = (size_t)M * (size_t)N * 4u;
+    uint8_t *w = NULL, *x_buf = NULL, *y_buf = NULL;
+    int32_t m, n;
+    int ok;
+
+    if (!ikc_xetile16_valid_shape(IKC_XETILE16_IQ4_XS, N, K)) {
+        fprintf(stderr, "invalid xetile16 IQ4_XS oracle shape %dx%d\n", (int)N, (int)K);
+        return 2;
+    }
+    band_bytes = ikc_xetile16_required_scratch_hw(IKC_XETILE16_IQ4_XS, K) * 2u;
+    bands = (size_t)(N / IKC_XETILE16_ROWS);
+    w_bytes = bands * band_bytes;
+    tiles_per_row = (size_t)(K / IKC_XETILE16_COLS);
+
+    w = read_exact_file(w_path, w_bytes);
+    if (!w) return 2;
+    x_buf = read_exact_file(x_path, x_bytes);
+    if (!x_buf) {
+        free(w);
+        return 2;
+    }
+    y_buf = (uint8_t *)malloc(y_bytes);
+    if (!y_buf) {
+        free(w);
+        free(x_buf);
+        return 2;
+    }
+
+    for (m = 0; m < M; ++m) {
+        const uint8_t *x_row = x_buf + (size_t)m * (size_t)K * 4u;
+        for (n = 0; n < N; ++n) {
+            const size_t band = (size_t)(n / 16);
+            const size_t lane = (size_t)(n % 16);
+            size_t t;
+            float acc = 0.0f;
+            for (t = 0; t < tiles_per_row; ++t) {
+                /* 68 halfwords * 16 rows * 2 bytes = 2176 bytes per tile:
+                 *   d=0..31: qs[128], d=32: scales_l[4], tail hw 0: FP16 d, tail hw 1: scales_h */
+                const uint8_t *tile = w + (band * tiles_per_row + t) * (68u * 16u * 2u);
+                const uint8_t *tail = tile + (33u * 16u * 4u);
+                const uint8_t *xt = x_row + t * 256u * 4u;
+                float d = fp16_to_f32(read_u16_le(tail + lane * 2u));
+                uint16_t scales_h = read_u16_le(tail + (16u + lane) * 2u);
+                uint32_t scales_l_dw = read_u32_le(tile + (32u * 16u + lane) * 4u);
+                uint8_t scales_l[4];
+                size_t ib, dw, b;
+                scales_l[0] = (uint8_t)(scales_l_dw & 0xFFu);
+                scales_l[1] = (uint8_t)((scales_l_dw >> 8) & 0xFFu);
+                scales_l[2] = (uint8_t)((scales_l_dw >> 16) & 0xFFu);
+                scales_l[3] = (uint8_t)((scales_l_dw >> 24) & 0xFFu);
+                for (ib = 0; ib < 8u; ++ib) {
+                    int32_t ls = (int32_t)(((scales_l[ib / 2u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                                           (((scales_h >> (2u * ib)) & 3u) << 4));
+                    float dl = d * (float)(ls - 32);
+                    const uint8_t *xs = xt + ib * 32u * 4u;
+                    float block_dot = 0.0f;
+                    for (dw = 0; dw < 4u; ++dw) {
+                        uint32_t qw = read_u32_le(tile + ((ib * 4u + dw) * 16u + lane) * 4u);
+                        for (b = 0; b < 4u; ++b) {
+                            uint32_t bv = (qw >> (8u * b)) & 0xFFu;
+                            size_t idx = dw * 4u + b;
+                            block_dot += (float)kvalues_iq4nl[bv & 0x0Fu] * read_f32_le(xs + idx * 4u);
+                            block_dot += (float)kvalues_iq4nl[bv >> 4] * read_f32_le(xs + (idx + 16u) * 4u);
+                        }
+                    }
+                    acc += dl * block_dot;
+                }
+            }
+            write_f32_le(y_buf + ((size_t)m * (size_t)N + (size_t)n) * 4u, acc);
+        }
+    }
+
+    ok = write_exact_file(y_path, y_buf, y_bytes);
+    free(w);
+    free(x_buf);
+    free(y_buf);
+    return ok ? 0 : 2;
+}
+
 int main(int argc, char **argv) {
     if (argc == 7 && (strcmp(argv[1], "pack") == 0 || strcmp(argv[1], "unpack") == 0)) {
         int32_t N = 0, K = 0;
@@ -717,6 +805,9 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[1], "xetile16_mxfp8_gemv_fp32_v0") == 0) {
             return run_oracle_xetile16_mxfp8(M, N, K, argv[5], argv[6], argv[7]);
+        }
+        if (strcmp(argv[1], "xetile16_iq4_xs_gemv_fp32_v0") == 0) {
+            return run_oracle_xetile16_iq4_xs(M, N, K, argv[5], argv[6], argv[7]);
         }
         fprintf(stderr, "unknown oracle_id: %s\n", argv[1]);
         return 2;

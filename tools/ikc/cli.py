@@ -69,12 +69,21 @@ def build_parser(root=None):
     mode.add_argument("--static", type=Path, metavar="MANIFEST_OR_DIR")
     p.add_argument("--layouts", type=Path)
     p.add_argument("--oracles", type=Path)
-    for name, handler in (("verify", verify), ("report", report)):
-        p = command(name, handler)
-        p.add_argument("receipt", type=Path)
-        p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
-        if name == "report":
-            p.add_argument("--md", action="store_true")
+    p = command("verify", verify)
+    p.add_argument("receipt", nargs="?", type=Path,
+                   help="Timing receipt JSON to recompute (omit when using --cmd)")
+    p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
+    p.add_argument("--cmd", dest="cmd_external", metavar="CMD",
+                   help="External runner to verify against all built-in layouts and numerical oracles")
+    p.add_argument("--timeout", type=int, default=60,
+                   help="Per-vector / per-case subprocess timeout in seconds (with --cmd)")
+    p.add_argument("--json", action="store_true",
+                   help="Print full structured JSON report (with --cmd)")
+
+    p = command("report", report)
+    p.add_argument("receipt", type=Path)
+    p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
+    p.add_argument("--md", action="store_true")
 
     p = sub.add_parser("plan", help=cmd_plan.__doc__)
     p.set_defaults(func=cmd_plan)
@@ -114,6 +123,11 @@ def emit_result(args, code, result):
           and not getattr(args, "json", False)
           and not getattr(args, "list", False)):
         print(oracles.format_check_oracle(code, result))
+    elif (getattr(args, "cmd", None) == "verify"
+          and getattr(args, "cmd_external", None) is not None
+          and not getattr(args, "json", False)):
+        from .offline import format_verify_cmd
+        print(format_verify_cmd(code, result))
     else:
         print(result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
 
