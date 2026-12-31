@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.10-universal",
-    "version": "v2.10-universal",
-    "asset_name": "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.11-universal",
+    "version": "v2.11-universal",
+    "asset_name": "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.11-universal/arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8",
-    "asset_bytes": 96690255,
+    "asset_sha256": "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7",
+    "asset_bytes": 90333151,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/manifest.json"
+        "arcane-v2.11-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/SHA256SUMS.txt"
+        "arcane-v2.11-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -74,6 +74,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-75M4R (31d3740fdd), arcane-v2.10-universal (MiniCPM-o 5.5 full 4-tower omni + Canvas M-RoPE + 0-ULP duplex SNAP/REWIND, Wave-NC10, Muse O/X/AA).
     ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-8D (5111ab3080), arcane-v2.11-universal (MiniCPM-o 5.5 Stage 5A-5F speech + Waves 1-7 vision/SHM/slice-cache/WS E2E, #804/#805/#810/#812-#816).
+    ("arcane-v2.11-universal", "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 

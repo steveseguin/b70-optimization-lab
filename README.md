@@ -5,7 +5,7 @@ video with sound, on one card or several. The [b70 command](cli/README.md) downl
 terminal and serves an API that works with OpenAI, Ollama and Anthropic apps.
 
 This repository also holds the source code, the tests and the results behind each release.
-The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END -->**.
+The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END -->**.
 
 | I want to… | Start here |
 | --- | --- |
@@ -25,7 +25,7 @@ Newest first. We ran every setup in this table on real B70 cards.
 | --- | --- | --- | --- | --- | --- |
 | **MiniMax-H3** | Video + stereo sound | BF16 (pruned) with an INT8 text encoder: **2 or 6 cards** | Two clips at a time per pair of cards | Deep | [Results](results/minimax-h3-duet-wave62.md) |
 | **LTX 2.5 22B** | Video + stereo sound | BF16 distilled: **4 or 6 cards** | Sound and picture in one run | Deep | [Results](results/ltx25-speed-wave58c.md) |
-| **[MiniCPM-o 5.5](https://neural.download/minicpm-o.html)** | Chat, images, audio in, speech out | Q4_K_M: **1 card** | Needs v2.10. Audio and speech use the `bin/arcane` engine, not `b70`, for now | Tuned | [Results](results/minicpmo55-stage4b-full-omni-parity.md) |
+| **[MiniCPM-o 5.5](https://neural.download/minicpm-o.html)** | Chat, images, real-time video, audio in, speech out | Q4_K_M: **1 card** | Needs v2.10 or newer (v2.11 adds Stage 5 speech & Waves 1–7 vision) | Deep | [Results](results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md) |
 | **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Needs v2.8 or newer, about 45 GiB of system RAM and the `bin/arcane` engine, not `b70` | Tuned | [Results](results/nemochonk-1x-wave7.md) |
 | **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft | Deep | [Results](results/muse-glimmer-1x-3quant-scorecard.md) |
 | **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--no-drafter` unless you are testing the draft | Deep | [Results](results/deepseek41-wave33.md) |
@@ -85,7 +85,7 @@ Other models in this lab run on vLLM, llama.cpp or ComfyUI instead of Arcane. Br
 ## 60-second quickstart
 
 You need one B70, Ubuntu 24.04 on x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.10-universal)
+Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.10-universal)
 includes the Intel runtime libraries. The first download takes longer.
 
 **1. Install the command and check the machine.** If you already have a checkout, use
@@ -172,7 +172,7 @@ OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streame
 
 ### Video with sound
 
-The <!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
+The <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
 (four or six cards). They are for advanced users today, because they take a file of prompt
 **token numbers** instead of plain text. You also need to download the model files yourself.
 
@@ -183,7 +183,7 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
 
 Add `--dry-run` to see the full command without running it. With six cards, `--duet` makes two MiniMax-H3
 clips at a time on each pair. `--vae-bf16` speeds up the last step with a tiny loss in picture accuracy.
-[Release notes](docs/release-notes/arcane-v2.10-universal.md) · [Video speeds](#video)
+[Release notes](docs/release-notes/arcane-v2.11-universal.md) · [Video speeds](#video)
 
 ## Choose a quality mode
 
