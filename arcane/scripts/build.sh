@@ -74,6 +74,10 @@ for flag in ${B70_CFLAGS:-}; do
   esac
 done
 OUT="${1:-$DEFAULT_OUT}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
 OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/$OBJ_SUBDIR}"
 if [ "$DYNAMIC_PACKS" = 1 ]; then
   OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/${OBJ_SUBDIR}-packs}"
