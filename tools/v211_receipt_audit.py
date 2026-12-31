@@ -4435,6 +4435,8 @@ def _check_qwen4_longctx_coding_ladder_block(
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.response_text", message=f"Independent AST check disagreed with reported PASS: {indep.get('status')} ({indep.get('diagnosis')})"))
 
             exp_tool = tv.get("expected_tool")
+            if not isinstance(exp_tool, dict):
+                exp_tool = tv.get("requested_tool_contract")
             if isinstance(exp_tool, dict):
                 tool_ok = (
                     tv.get("finish_reason") == "tool_calls"
@@ -4551,6 +4553,47 @@ def _check_qwen4_longctx_coding_ladder_block(
                 else:
                     recomp_sp = float(t1_ttft) / float(tgt_ttft)
                     _verify_close(float(sv), recomp_sp, max(0.05, 0.005 * abs(recomp_sp)), f"{rloc}.{sk}", "ttft_speedup_vs_t1_cold", f"{float(t1_ttft):.2f}/{float(tgt_ttft):.2f}", stats, findings, verified)
+
+    hc_off_disc = node.get("host_cache_off_disclosure")
+    effective_hc_off = (
+        str(smeta.get("effective_host_cache") or "").strip().lower() == "off"
+        or (isinstance(hc_off_disc, dict) and str(hc_off_disc.get("effective_host_cache") or "").strip().lower() == "off")
+    )
+    if isinstance(hc_off_disc, dict):
+        dloc = f"{loc}.host_cache_off_disclosure"
+        req_disc = hc_off_disc.get("requested_b70_host_cache_mb")
+        req_meta = smeta.get("requested_host_cache_mb")
+        if _is_int(req_disc) and _is_int(req_meta):
+            stats["checks"] += 1
+            if int(req_disc) == int(req_meta):
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.requested_b70_host_cache_mb", message=f"requested_b70_host_cache_mb={req_disc} != server_meta.requested_host_cache_mb={req_meta}"))
+        if hc_off_disc.get("cached_tokens_all_warm_turns") is not None:
+            warm_cached = sum(
+                int(rv[tk]["cached_tokens"])
+                for rv in rungs.values()
+                if isinstance(rv, dict)
+                for tk in ("t2", "t3")
+                if isinstance(rv.get(tk), dict) and _is_int(rv[tk].get("cached_tokens"))
+            )
+            stats["checks"] += 1
+            if _is_int(hc_off_disc["cached_tokens_all_warm_turns"]) and int(hc_off_disc["cached_tokens_all_warm_turns"]) == warm_cached:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.cached_tokens_all_warm_turns", message=f"cached_tokens_all_warm_turns={hc_off_disc['cached_tokens_all_warm_turns']!r} != actual warm cached sum {warm_cached}"))
+    if effective_hc_off:
+        for rk, rv in rungs.items():
+            if not isinstance(rv, dict):
+                continue
+            for tk in ("t1", "t2", "t3"):
+                tv = rv.get(tk)
+                if isinstance(tv, dict) and _is_int(tv.get("cached_tokens")):
+                    stats["checks"] += 1
+                    if int(tv["cached_tokens"]) == 0:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.rungs.{rk}.{tk}.cached_tokens", message=f"effective_host_cache='off' contradicts cached_tokens={tv['cached_tokens']}"))
 
     prior_top = node.get("prior_d5f7063d7_cold_comparison")
     if isinstance(prior_top, dict) and prior_top:
@@ -4929,6 +4972,22 @@ def _check_w75m5m_e2e_block(
                     recomp_hits = None
                     recomp_misses = None
                     recomp_rate = None
+                    if (
+                        fqc_claimed
+                        or sc.get("ok") is True
+                        or sc.get("native_slice_cache_verified") is True
+                        or summ.get("total_cache_hits") is not None
+                        or summ.get("total_cache_misses") is not None
+                    ):
+                        stats["checks"] += 1
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{cloc}.records",
+                                message="Suite C cohort missing raw per-record cache counters (slice_hits/slice_misses, cache_hits/cache_misses, or cached bool); cannot verify summary from raw records",
+                            )
+                        )
 
                 if recomp_hits is not None and summ.get("total_cache_hits") is not None:
                     stats["checks"] += 1
@@ -4983,9 +5042,14 @@ def _check_w75m5m_e2e_block(
                     else:
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_parity_ok", message=f"exact_cache_parity_ok={sc['exact_cache_parity_ok']} != recomputed {recomp_par}"))
                 if sc.get("native_slice_cache_verified") is True:
+                    ex_raw_ok = bool(ex_r) and (
+                        all(isinstance(r, dict) and _is_int(r.get("slice_hits")) and _is_int(r.get("slice_misses")) for r in ex_r)
+                        or all(isinstance(r, dict) and _is_int(r.get("cache_hits")) and _is_int(r.get("cache_misses")) for r in ex_r)
+                    )
                     stats["checks"] += 1
                     if (
                         sc.get("native_slice_cache_supported") is True
+                        and ex_raw_ok
                         and _is_int(sc.get("exact_cache_measured_hits"))
                         and int(sc["exact_cache_measured_hits"]) > 0
                         and _is_int(sc.get("exact_cache_measured_misses"))
@@ -4995,7 +5059,7 @@ def _check_w75m5m_e2e_block(
                     ):
                         stats["passed"] += 1
                     else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True requires explicit measured hits/misses, parity, and full.total_cache_hits==0"))
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True requires explicit raw per-record slice/cache hit+miss counters, measured hits/misses, parity, and full.total_cache_hits==0"))
 
     # Suite D: #796 / Wave 7 /v1/realtime WebSocket MiniCpmOEngineVideoAdapter gate
     sd = suites.get("D")
@@ -8159,14 +8223,28 @@ def extract_wave8_highlights(
         hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
         model_l = str(data.get("model") or "").lower()
         is_ink_l = "inkling" in model_l or "inkling" in name_low
+        is_lfm_l = "lfm" in model_l or "lfm" in name_low
         grp_l = (
             "Inkling-2-Mini (6x B70 Burst & Chaos)"
             if is_ink_l
-            else "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
+            else (
+                "LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)"
+                if is_lfm_l
+                else "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
+            )
         )
         hc_mb = smeta.get("host_cache_mb")
+        req_hc_mb = smeta.get("requested_host_cache_mb")
+        eff_hc = str(smeta.get("effective_host_cache") or "").strip().lower()
         ink_snap_mb = smeta.get("ink_snap_max_mb")
-        hc_tag = f"HC={hc_mb}" if _is_int(hc_mb) else "HC=unknown"
+        if eff_hc == "off":
+            hc_tag = f"HC=off (req={int(req_hc_mb)})" if _is_int(req_hc_mb) else "HC=off"
+        elif _is_int(hc_mb):
+            hc_tag = f"HC={int(hc_mb)}"
+        elif _is_int(req_hc_mb):
+            hc_tag = f"HC={int(req_hc_mb)}" + (f" ({eff_hc})" if eff_hc else "")
+        else:
+            hc_tag = "HC=unknown"
         if _is_int(ink_snap_mb):
             hc_tag = f"{hc_tag}, INK_SNAP_MAX_MB={int(ink_snap_mb)}"
         rung_bits: list[str] = []
@@ -8198,17 +8276,32 @@ def extract_wave8_highlights(
                     or (isinstance(t3.get("second_tool_call_args_exact_match"), dict) and bool(t3.get("second_tool_call_args_exact_match")))
                 )
             )
+            target_tool_nm = (
+                t3.get("tool_name")
+                or (t3.get("expected_tool") or {}).get("name")
+                or (t3.get("requested_tool_contract") or {}).get("name")
+                or "tool"
+            )
             if t3.get("pass") is True:
-                t3_verdict = f"{t3.get('tool_name')} CONTRACT_PASS"
+                t3_verdict = f"{target_tool_nm} CONTRACT_PASS"
             elif has_dual_phantom:
                 n_keys = (
                     len(t3["second_tool_call_args_exact_match"])
                     if isinstance(t3.get("second_tool_call_args_exact_match"), dict)
                     else 5
                 )
-                t3_verdict = f"{t3.get('tool_name')} FAIL (dual-call: tcalls[0]={{}} phantom empty, tcalls[1] exact {n_keys}-arg match)"
+                t3_verdict = f"{target_tool_nm} FAIL (dual-call: tcalls[0]={{}} phantom empty, tcalls[1] exact {n_keys}-arg match)"
+            elif t3.get("tool_name") is None:
+                fr_t3 = t3.get("finish_reason")
+                txt_t3 = str(t3.get("response_text") or "")
+                if fr_t3 == "length" and "<|tool_call_index>" in txt_t3:
+                    t3_verdict = f"{target_tool_nm} FAIL (length={t3.get('completion_tokens')}, tool_call_index loop, tool_calls=[])"
+                elif fr_t3 == "stop" and txt_t3.strip():
+                    t3_verdict = f"{target_tool_nm} FAIL (plain-text response, finish_reason=stop, tool_calls=[])"
+                else:
+                    t3_verdict = f"{target_tool_nm} FAIL (finish_reason={fr_t3}, tool_calls=[])"
             else:
-                t3_verdict = f"{t3.get('tool_name')} FAIL (tool_args={t3.get('tool_args')})"
+                t3_verdict = f"{target_tool_nm} FAIL (tool_args={t3.get('tool_args')})"
             rung_bits.append(
                 f"{rk.upper()}: T1={_fmt_num(t1.get('ttft_ms'), 1)}ms -> T2={_fmt_num(t2.get('ttft_ms'), 1)}ms "
                 f"({_fmt_num(rv.get('t2_ttft_speedup_vs_t1'))}x, {_fmt_num(t2.get('cached_pct'))}% cached, "
@@ -8239,10 +8332,22 @@ def extract_wave8_highlights(
             cav_parts_m.append(
                 "T3 tool_calls SSE payload emitted in single buffered burst (decode_span_ms < 5 ms); decode rate withheld (null) in favor of TTFT/total_ms"
             )
-        if isinstance(data.get("host_cache_disclosure"), str) and data["host_cache_disclosure"].strip():
+        if isinstance(data.get("host_cache_off_disclosure"), dict):
+            hc_d = data["host_cache_off_disclosure"]
+            srcs = hc_d.get("source_locations") if isinstance(hc_d.get("source_locations"), list) else []
+            src_s = ", ".join(str(s) for s in srcs[:2])
+            cav_parts_m.append(
+                f"host_cache=off with DSpark ({src_s or 'lfm3_graph.hpp'}; req={hc_d.get('requested_b70_host_cache_mb')} MiB, cached=0%)"
+            )
+        elif isinstance(data.get("host_cache_disclosure"), str) and data["host_cache_disclosure"].strip():
             cav_parts_m.append(_sanitize_md_text(data["host_cache_disclosure"], 260))
         elif all_zero_cached:
-            cav_parts_m.append(f"0% warm prefix cache hits across {'/'.join(present_rungs) or '32K/64K/120K'} ({hc_tag}; kv=f16 snapshots exceeded cap)")
+            kv_s = str(smeta.get("kv") or "f16").strip().lower()
+            cav_parts_m.append(f"0% warm prefix cache hits across {'/'.join(present_rungs) or '32K/64K/120K'} ({hc_tag}; kv={kv_s})")
+        if isinstance(data.get("t3_tool_calling_diagnosis"), dict):
+            diag_bits = [f"{k}: {_sanitize_md_text(str(v), 120)}" for k, v in data["t3_tool_calling_diagnosis"].items() if str(v).strip()]
+            if diag_bits:
+                cav_parts_m.append("; ".join(diag_bits))
         if isinstance(data.get("skipped_rungs"), dict) and data["skipped_rungs"]:
             sk_str = ", ".join(f"{str(k).upper()} skipped" for k in data["skipped_rungs"].keys())
             mem_min = smeta.get("mem_avail_min_mib")

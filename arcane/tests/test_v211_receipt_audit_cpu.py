@@ -3002,6 +3002,124 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertIn("fresh_full_detail cap1 raw_e2e=80.00-80.00 FPS / committed=60.00-60.00 FPS", summ_caps)
         self.assertNotIn("cap9 raw_e2e=10.00-80.00", summ_caps)
 
+    def test_wave_gg_lfm25_805_warm_and_dspark_audit_w75m5l_live_and_799_c15(self) -> None:
+        """Wave GG: wire LFM2.5 #805 DSpark & plain warm-cache receipts, verify live W75M5L 3efac4f3f9, and seal #799 c15."""
+        # 1. Live TurinD8 52844b055d LFM2.5-24B + DSpark Card-4 32K/64K #805 receipt
+        p_lfm = REPO_ROOT / "results/lfm25-24b-card4-longctx-805-turind8.json"
+        if p_lfm.is_file():
+            rep_l = audit.run_audit([(p_lfm, "results/lfm25-24b-card4-longctx-805-turind8.json")], "wave-gg-lfm25")
+            self.assertTrue(rep_l["summary"]["all_clean"], f"Live LFM2.5 receipt must audit cleanly: {rep_l['files']}")
+            self.assertGreaterEqual(rep_l["summary"]["arithmetic_checks"], 60)
+            md_l = audit.render_summary_markdown(rep_l)
+            for tok in (
+                "### LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)",
+                "`results/lfm25-24b-card4-longctx-805-turind8.json`",
+                "1x Card-4 Long-Context #805 Coding Ladder (32K/64K, HC=off (req=2048))",
+                "4/6 #805 PASS (rsn=0)",
+                "report_defect FAIL (length=1024, tool_call_index loop, tool_calls=[])",
+                "report_defect FAIL (plain-text response, finish_reason=stop, tool_calls=[])",
+                "host_cache=off with DSpark (arcane/src/models/lfm3_graph.hpp:875-880, arcane/src/models/lfm3_graph.hpp:997-1001; req=2048 MiB, cached=0%)",
+                "SIGTERM=0.864s, faults=0",
+            ):
+                self.assertIn(tok, md_l, f"LFM2.5 summary missing {tok!r}\n{md_l}")
+            self.assertNotIn("None FAIL", md_l)
+            self.assertNotIn("kv=f16 snapshots exceeded cap", md_l)
+            hl_rows = [
+                ln for ln in md_l.splitlines()
+                if ln.startswith("| `results/lfm25-24b-card4-longctx-805-turind8.json` |")
+                and "1x Card-4 Long-Context #805 Coding Ladder" in ln
+            ]
+            self.assertEqual(len(hl_rows), 1)
+            self.assertEqual(hl_rows[0].count("|"), 5, f"Broken Markdown pipe: {hl_rows[0]}")
+
+            lfm_base = json.loads(p_lfm.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("hc_off_nonzero_cached", lambda d: d["rungs"]["32k"]["t2"].__setitem__("cached_tokens", 100)),
+                ("t3_requested_contract_pass_lie", lambda d: d["rungs"]["64k"]["t3"].__setitem__("pass", True)),
+                ("hc_off_req_mb_mismatch", lambda d: d["host_cache_off_disclosure"].__setitem__("requested_b70_host_cache_mb", 1024)),
+                ("hc_off_warm_sum_lie", lambda d: d["host_cache_off_disclosure"].__setitem__("cached_tokens_all_warm_turns", 50)),
+                ("lfm_speedup_lie", lambda d: d["rungs"]["64k"].__setitem__("t2_ttft_speedup_vs_t1", 9.99)),
+            ):
+                with self.subTest(lfm25_mutation=label):
+                    mut = json.loads(json.dumps(lfm_base))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"LFM2.5 mutation {label} must fail closed")
+
+            # 2. Pre-wire upcoming plain --no-drafter warm-cache pairing (lfm25-24b-card4-plain-warmcache-805-turind8.json)
+            plain_doc = json.loads(json.dumps(lfm_base))
+            plain_doc.pop("host_cache_off_disclosure", None)
+            plain_doc["server_meta"]["effective_host_cache"] = "on"
+            plain_doc["server_meta"]["host_cache_mb"] = 2048
+            plain_doc["rungs"]["32k"]["t2"]["cached_tokens"] = 28200
+            plain_doc["rungs"]["32k"]["t2"]["cached_pct"] = 99.21
+            plain_doc["rungs"]["32k"]["t2"]["ttft_ms"] = 850.0
+            plain_doc["rungs"]["32k"]["t2"]["total_ms"] = 3455.63
+            plain_doc["rungs"]["32k"]["t2"]["e2e_prefill_tok_s"] = round(28424 / 0.85, 2)
+            plain_doc["rungs"]["32k"]["t2_ttft_speedup_vs_t1"] = round(37094.92 / 850.0, 2)
+            with tempfile.TemporaryDirectory() as td:
+                pp = Path(td) / "lfm25-24b-card4-plain-warmcache-805-turind8.json"
+                pp.write_text(json.dumps(plain_doc), encoding="utf-8")
+                rep_p = audit.run_audit([(pp, "results/lfm25-24b-card4-plain-warmcache-805-turind8.json")], "wave-gg-lfm25-plain")
+                self.assertTrue(rep_p["summary"]["all_clean"], f"Plain warmcache LFM2.5 fixture must pass: {rep_p['files']}")
+                md_p = audit.render_summary_markdown(rep_p)
+                self.assertIn("1x Card-4 Long-Context #805 Coding Ladder (32K/64K, HC=2048)", md_p)
+                self.assertIn("43.64x, 99.21% cached", md_p)
+
+        # 3. Live steve-b70s 3efac4f3f9 W75M5L receipt reconciles cleanly!
+        p_w75l = REPO_ROOT / "results/minicpmo55-w75m5l-picture-slab-vram-snap-steve-b70s.json"
+        if p_w75l.is_file():
+            rep_5l = audit.run_audit([(p_w75l, "results/minicpmo55-w75m5l-picture-slab-vram-snap-steve-b70s.json")], "wave-gg-w75m5l")
+            self.assertTrue(rep_5l["summary"]["all_clean"], f"Live W75M5L 3efac4f3f9 receipt must audit cleanly: {rep_5l['files']}")
+            self.assertGreaterEqual(rep_5l["summary"]["arithmetic_checks"], 220)
+            self.assertGreaterEqual(rep_5l["summary"]["vision_checks"], 180)
+            self.assertEqual(rep_5l["summary"]["path_leak_total_hits"], 0)
+
+        # 4. #799 c15: Suite C exact_slice_cache omitting BOTH slice_hits and slice_misses (and cached/cache_hits)
+        #    MUST fail closed even when summary total_cache_hits agrees with top-level exact_cache_measured_hits!
+        no_raw_counters = {
+            "schema": "arcane-minicpmo-w75m5m-e2e/v1",
+            "mode": "live",
+            "ok": True,
+            "suites": {
+                "C": {
+                    "mode": "live_engine",
+                    "uses_synthetic_mock": False,
+                    "native_slice_cache_supported": True,
+                    "native_slice_cache_verified": True,
+                    "exact_cache_measured_hits": 5,
+                    "exact_cache_measured_misses": 0,
+                    "exact_cache_parity_ok": True,
+                    "ok": True,
+                    "cohorts": [
+                        {
+                            "policy": "full", "scope": "fresh_full_detail",
+                            "opt_in_non_default": False, "lossless_full_detail": True,
+                            "summary": {"n_frames": 1, "total_cache_hits": 0, "total_cache_misses": 1, "mean_frame_ms": 100.0},
+                            "records": [{"policy": "full", "scope": "fresh_full_detail", "cached": False, "wall_ms": 100.0}],
+                        },
+                        {
+                            "policy": "exact_slice_cache", "scope": "cached",
+                            "opt_in_non_default": True, "lossless_full_detail": True,
+                            "summary": {"n_frames": 1, "total_cache_hits": 5, "total_cache_misses": 0, "mean_frame_ms": 50.0},
+                            "records": [{"policy": "exact_slice_cache", "scope": "cached", "parity_vs_full": True, "wall_ms": 50.0}],  # ZERO raw cache counters!
+                        },
+                        {
+                            "policy": "adaptive_overview", "scope": "adaptive",
+                            "opt_in_non_default": True, "lossless_full_detail": False,
+                            "summary": {"n_frames": 1, "total_cache_hits": 0, "total_cache_misses": 1, "mean_frame_ms": 30.0},
+                            "records": [{"policy": "adaptive_overview", "scope": "adaptive", "cached": False, "wall_ms": 30.0}],
+                        },
+                    ],
+                },
+            },
+        }
+        _, _, fm_c15, _ = audit.check_arithmetic(no_raw_counters)
+        msgs_c15 = " | ".join(f.message for f in fm_c15)
+        self.assertGreaterEqual(len(fm_c15), 2, f"#799 c15 counterexample must fail closed: {fm_c15}")
+        self.assertIn("missing raw per-record cache counters", msgs_c15)
+        self.assertIn("explicit raw per-record slice/cache hit+miss counters", msgs_c15)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",
