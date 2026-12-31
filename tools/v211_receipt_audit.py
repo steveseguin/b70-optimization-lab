@@ -5796,6 +5796,7 @@ _HOST_CACHE_811_EXPECTED_ARMS: tuple[str, ...] = (
     "BASE_generous",
     "NEW_generous",
 )
+_HOST_CACHE_811_EXPECTED_GEN_TOKENS = 64
 _HEX64_811_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -5946,13 +5947,13 @@ def _check_host_cache_811_block(
                 else:
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid timings: prefill_ms={pf_ms!r}, restore_ms={rs_ms!r}, decode_ms={dc_ms!r}"))
 
-                # Generated count + 64-hex sha256 + OFF ground-truth cross-check
+                # Generated count (pinned 64-token #811 experiment) + 64-hex sha256 + OFF ground-truth cross-check
                 stats["checks"] += 1
                 sha_ok = isinstance(gsha, str) and bool(_HEX64_811_RE.match(gsha))
-                if _is_int(gcnt) and gcnt > 0 and sha_ok and isinstance(ex_flag, bool):
+                if _is_int(gcnt) and gcnt == _HOST_CACHE_811_EXPECTED_GEN_TOKENS and sha_ok and isinstance(ex_flag, bool):
                     stats["passed"] += 1
                 else:
-                    findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid generated_count/sha256/exact flag: cnt={gcnt!r}, sha={gsha!r}, exact={ex_flag!r}"))
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid generated_count/sha256/exact flag: cnt={gcnt!r} (expected {_HOST_CACHE_811_EXPECTED_GEN_TOKENS}), sha={gsha!r}, exact={ex_flag!r}"))
 
                 if akey == "OFF":
                     off_by_turn[tnum] = trow
@@ -6029,20 +6030,23 @@ def _check_host_cache_811_block(
                             and hits == tnum - 1
                             and misses == 1
                         )
-                        if akey == "NEW_tight":
-                            mode_ok = (
-                                entries == 1
-                                and evicts == tnum - 1
-                                and sk_pr == tnum
-                                and float(fin_ms) == 0.0
-                            )
+                        if common_ok:
+                            if akey == "NEW_tight":
+                                mode_ok = (
+                                    entries == 1
+                                    and evicts == tnum - 1
+                                    and sk_pr == tnum
+                                    and float(fin_ms) == 0.0
+                                )
+                            else:
+                                mode_ok = (
+                                    entries == 2
+                                    and evicts == 2 * (tnum - 1)
+                                    and sk_pr == 0
+                                    and float(fin_ms) > 0.0
+                                )
                         else:
-                            mode_ok = (
-                                entries == 2
-                                and evicts == 2 * (tnum - 1)
-                                and sk_pr == 0
-                                and float(fin_ms) > 0.0
-                            )
+                            mode_ok = False
                         if common_ok and mode_ok:
                             stats["passed"] += 1
                         else:
@@ -10008,14 +10012,22 @@ def extract_wave8_highlights(
         total_turns_811 = 0
         graceful_arms_811 = 0
         total_arms_811 = 0
+        def _arm_turn_map_811(arms_d: dict[str, Any], ak_name: str) -> dict[int, dict[str, Any]]:
+            arm_o = arms_d.get(ak_name)
+            if not isinstance(arm_o, dict):
+                return {}
+            t_list = arm_o.get("turns")
+            if not isinstance(t_list, list):
+                return {}
+            out_m: dict[int, dict[str, Any]] = {}
+            for tr_o in t_list:
+                if isinstance(tr_o, dict) and _is_int(tr_o.get("turn")):
+                    out_m[int(tr_o["turn"])] = tr_o
+            return out_m
+
         for sk in present_suites:
             arms_s = suites_811[sk].get("arms") if isinstance(suites_811[sk].get("arms"), dict) else {}
-            off_s = arms_s.get("OFF") if isinstance(arms_s.get("OFF"), dict) else {}
-            off_turns_s = {
-                t.get("turn"): t
-                for t in (off_s.get("turns") or [])
-                if isinstance(t, dict) and _is_int(t.get("turn"))
-            }
+            off_turns_s = _arm_turn_map_811(arms_s, "OFF")
             for ak in _HOST_CACHE_811_EXPECTED_ARMS:
                 ao = arms_s.get(ak)
                 if not isinstance(ao, dict):
@@ -10023,12 +10035,13 @@ def extract_wave8_highlights(
                 total_arms_811 += 1
                 if ao.get("graceful_exit") is True and _is_int(ao.get("exit_code")) and ao["exit_code"] == 0:
                     graceful_arms_811 += 1
-                for tr in (ao.get("turns") or []):
+                ao_turns = ao.get("turns") if isinstance(ao.get("turns"), list) else []
+                for tr in ao_turns:
                     if not isinstance(tr, dict):
                         continue
                     total_turns_811 += 1
                     tnum = tr.get("turn")
-                    off_tr = off_turns_s.get(tnum) if _is_int(tnum) else None
+                    off_tr = off_turns_s.get(int(tnum)) if _is_int(tnum) else None
                     if (
                         tr.get("exact_token_stream_vs_off") is True
                         and isinstance(off_tr, dict)
@@ -10036,10 +10049,10 @@ def extract_wave8_highlights(
                         and tr.get("generated_sha256") == off_tr.get("generated_sha256")
                     ):
                         exact_turns_811 += 1
-            bt_turns = {t.get("turn"): t for t in ((arms_s.get("BASE_tight") or {}).get("turns") or []) if isinstance(t, dict)}
-            nt_turns = {t.get("turn"): t for t in ((arms_s.get("NEW_tight") or {}).get("turns") or []) if isinstance(t, dict)}
-            bg_turns = {t.get("turn"): t for t in ((arms_s.get("BASE_generous") or {}).get("turns") or []) if isinstance(t, dict)}
-            ng_turns = {t.get("turn"): t for t in ((arms_s.get("NEW_generous") or {}).get("turns") or []) if isinstance(t, dict)}
+            bt_turns = _arm_turn_map_811(arms_s, "BASE_tight")
+            nt_turns = _arm_turn_map_811(arms_s, "NEW_tight")
+            bg_turns = _arm_turn_map_811(arms_s, "BASE_generous")
+            ng_turns = _arm_turn_map_811(arms_s, "NEW_generous")
             for wt in (2, 3):
                 bt, nt = bt_turns.get(wt), nt_turns.get(wt)
                 if isinstance(bt, dict) and _is_num(bt.get("hit_pct")):
@@ -10060,15 +10073,15 @@ def extract_wave8_highlights(
                 f"tight warm hits: {min(base_tight_warm_hits):.2f}%-{max(base_tight_warm_hits):.2f}% -> {min(new_tight_warm_hits):.2f}%-{max(new_tight_warm_hits):.2f}%"
             )
         if tight_speedups:
-            s_parts_811.append(f"tight warm speedup={min(tight_speedups):.1f}x-{max(tight_speedups):.1f}x vs BASE")
+            s_parts_811.append(f"tight warm prefill speedup={min(tight_speedups):.1f}x-{max(tight_speedups):.1f}x vs BASE")
         if gen_speedups:
-            s_parts_811.append(f"generous={min(gen_speedups):.2f}x-{max(gen_speedups):.2f}x")
+            s_parts_811.append(f"generous warm prefill={min(gen_speedups):.2f}x-{max(gen_speedups):.2f}x")
         s_parts_811.append(f"exact={exact_turns_811}/{total_turns_811} vs OFF, graceful={graceful_arms_811}/{total_arms_811}")
         s_parts_811.append(
             f"dmesg DIFF={dm_811.get('diff')}, new_faults={dm_811.get('new_faults')}, "
             f".ze_info changed={len(zi_811['new_or_changed']) if isinstance(zi_811.get('new_or_changed'), list) else 'unknown'}"
         )
-        cav_811: list[str] = ["Direct pipe A/B (Qwen3-4B DenseGraph & Qwen3.5-9B Qwen35Graph)"]
+        cav_811: list[str] = ["Direct pipe A/B warm-prefill timings (not whole-turn or HTTP TTFT; Qwen3-4B DenseGraph & Qwen3.5-9B Qwen35Graph)"]
         if isinstance(data.get("live_coverage_note"), str) and data["live_coverage_note"].strip():
             cav_811.append(_sanitize_md_text(data["live_coverage_note"], 240))
         highlights.append({

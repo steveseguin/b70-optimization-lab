@@ -3426,10 +3426,11 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             "gate=PASS",
             "suites=4/4",
             "tight warm hits: 0.00%-0.00% -> 98.52%-98.57%",
-            "tight warm speedup=5.2x-21.4x vs BASE",
-            "generous=1.00x-1.04x",
+            "tight warm prefill speedup=5.2x-21.4x vs BASE",
+            "generous warm prefill=1.00x-1.04x",
             "exact=60/60 vs OFF, graceful=20/20",
             "dmesg DIFF=0, new_faults=0, .ze_info changed=0",
+            "warm-prefill timings (not whole-turn or HTTP TTFT",
             "Muse-Glimmer-1.5 GGUF is not mounted locally",
         ):
             self.assertIn(tok, md, f"Wave #811 summary missing {tok!r}\n{md}")
@@ -3438,6 +3439,12 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
 
         base = json.loads(p_811.read_text(encoding="utf-8"))
+
+        def _set_all_arms_gen_count_1(d: dict) -> None:
+            for arm in d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].values():
+                for tr in arm["turns"]:
+                    tr["generated_count"] = 1
+
         for label, mutate in (
             ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None)),
             ("missing_arm", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].pop("NEW_generous", None)),
@@ -3450,12 +3457,15 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("negative_decode_ms", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0].__setitem__("decode_ms", -1.0)),
             ("sha256_diff_with_exact_true", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64)),
             ("exact_flag_false", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("exact_token_stream_vs_off", False)),
+            ("all_arms_gen_count_1_799c22", _set_all_arms_gen_count_1),
             ("warm_restored_ne_prev_prompt", lambda d: (
                 d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("restored", 5000),
                 d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("evaluated", 96),
                 d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("hit_pct", 100.0 * 5000 / 5096),
             )),
             ("hc_req_done_missing", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].pop("hc_req_done", None)),
+            ("hc_req_done_finish_keep_ms_none_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].__setitem__("finish_keep_ms", None)),
+            ("hc_req_done_finish_keep_ms_omitted_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].pop("finish_keep_ms", None)),
             ("hc_req_done_skips_protected_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("skips_protected", 0)),
             ("hc_req_done_generous_entries_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_generous"]["turns"][1]["hc_req_done"].__setitem__("entries", 1)),
             ("hc_req_done_max_bytes_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("max_bytes", 123456)),
@@ -3469,12 +3479,16 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave #811 mutation {label} must fail closed")
 
-        # Verify renderer reuses exact fail-closed predicate and dynamic counts (never hardcoded 4/4 or 60/60)
+        # Verify renderer reuses exact fail-closed predicate, dynamic counts, and never throws on malformed shapes (#799 c22)
         for rlabel, rmutate, extra_tok in (
             ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None), "suites=3/4"),
             ("sha_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64), "exact=59/60 vs OFF"),
             ("non_graceful", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("exit_code", 1), "graceful=19/20"),
             ("dmesg_fault", lambda d: (d["dmesg"].__setitem__("faults_after", 12), d["dmesg"].__setitem__("new_faults", 1)), "new_faults=1"),
+            ("finish_keep_ms_none_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].__setitem__("finish_keep_ms", None), "suites=4/4"),
+            ("malformed_turns_int_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("turns", 1), "exact=57/57 vs OFF"),
+            ("malformed_turn_list_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0].__setitem__("turn", []), "exact=59/60 vs OFF"),
+            ("malformed_arm_int_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].__setitem__("NEW_tight", 1), "graceful=19/19"),
         ):
             with self.subTest(host_cache_811_render_mutation=rlabel):
                 bad_811 = json.loads(json.dumps(base))
