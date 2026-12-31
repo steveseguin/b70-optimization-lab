@@ -2049,8 +2049,10 @@ class NativeTokenizerSidecar:
         self.pieces_count = len(pieces)
         self.lock = threading.Lock()
         self.buf = bytearray()
+        tok_env = dict(os.environ)
+        _prepend_bundled_lib_dir(tok_env, binary)
         self.proc = subprocess.Popen([str(Path(binary).resolve()), model], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=tok_env, bufsize=0)
         try:
             self.in_fd = self.proc.stdin.fileno()
             self.out_fd = self.proc.stdout.fileno()
@@ -7726,6 +7728,7 @@ class EngineWorker:
             proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
         if p2p is not None:
             proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
+        _prepend_bundled_lib_dir(proc_env, engine_bin)
 
         self.cmd = cmd
         self.model_path = gguf
@@ -7795,6 +7798,7 @@ class EngineWorker:
         self.ready = False
         self._startup_cancel = startup_cancel
         _check_startup(startup_cancel)
+        self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -7803,9 +7807,9 @@ class EngineWorker:
             env=proc_env,
             text=False,
             bufsize=0,
-            # Only the gateway should receive console interrupts. The child
-            # must stay alive to finish queued work and accept its Q command.
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+            # Only the gateway should receive console/process-group interrupts. The child
+            # must stay alive to finish queued work and accept its Q command cleanly.
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
         )
         try:
             assert self.proc.stdin and self.proc.stdout
@@ -8146,6 +8150,9 @@ class EngineWorker:
     def _close_stdin(self) -> None:
         """Under _tx_lock."""
         self._close_stdin_deferred = False
+        if getattr(self, "_stdin_pipe_closed", False):
+            return
+        self._stdin_pipe_closed = True
         stdin = getattr(self.proc, "stdin", None)
         if stdin is not None:
             with suppress(Exception):
@@ -9594,6 +9601,17 @@ class EngineWorker:
                             self._write_all(b"Q\n")
                         finally:
                             self._quit_write_deadline = None
+                        # Signal EOF right after Q\n so the worker drains GPU queues and exits cleanly
+                        # without waiting on an open stdin pipe before SIGTERM fallback.
+                        tx_lock = self._get_tx_lock()
+                        if tx_lock.acquire(timeout=self._tx_close_wait):
+                            try:
+                                self._stdin_closed = True
+                                if self._pipe_writer is not None:
+                                    self._pipe_writer.close()
+                                self._close_stdin()
+                            finally:
+                                tx_lock.release()
                         self.proc.wait(timeout=quit_timeout)
                         return
                     except Exception:
@@ -14566,16 +14584,28 @@ def _kill_video_process_group(proc: subprocess.Popen) -> None:
         raise deferred
 
 
+def _prepend_bundled_lib_dir(env: dict[str, str], binary: str) -> bool:
+    """Prepend sibling <bin>/../lib to LD_LIBRARY_PATH when present (deduplicated, POSIX only)."""
+    if os.name == "nt" or not binary:
+        return False
+    lib_dir = Path(binary).expanduser().resolve().parent.parent / "lib"
+    if not lib_dir.is_dir():
+        return False
+    lib_str = str(lib_dir)
+    prev_parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+    if lib_str in prev_parts:
+        return False
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([lib_str, *prev_parts])
+    return True
+
+
 def _video_child_env(binary: str) -> dict[str, str] | None:
     """Prepend bundled ../lib to LD_LIBRARY_PATH for standalone video binaries when present."""
     if os.name == "nt":
         return None
-    lib_dir = Path(binary).resolve().parent.parent / "lib"
-    if not lib_dir.is_dir():
-        return None
     env = dict(os.environ)
-    prev = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = str(lib_dir) + (os.pathsep + prev if prev else "")
+    if not _prepend_bundled_lib_dir(env, binary):
+        return None
     return env
 
 

@@ -524,6 +524,7 @@ def plan_deepseek41_host_cache_sizing(
 
 
 _AUTO_HOST_CACHE_SOURCES = frozenset({"auto", "planner_auto", "default_auto"})
+EXPLICIT_HOST_CACHE_SOURCE = "user_explicit"
 
 
 def _utc_now_iso() -> str:
@@ -531,17 +532,21 @@ def _utc_now_iso() -> str:
 
 
 def detect_host_cache_cap_source(environ: Mapping[str, str]) -> str:
-    """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'."""
+    """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'.
+
+    Setting `B70_HOST_CACHE_SOURCE="user_explicit"` explicitly marks an override even when an
+    outer environment previously carried an automatic source marker.
+    """
     raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
     if raw_flag in _DISABLE_HOST_CACHE_VALUES:
-        return "user_explicit"
+        return EXPLICIT_HOST_CACHE_SOURCE
     raw_mb = str(environ.get("B70_HOST_CACHE_MB", "")).strip()
     if raw_mb == "":
         return "default"
     if _UINT_RE.fullmatch(raw_mb) is None:
-        return "user_explicit"
+        return EXPLICIT_HOST_CACHE_SOURCE
     raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
-    return "planner_auto" if raw_source in _AUTO_HOST_CACHE_SOURCES else "user_explicit"
+    return "planner_auto" if raw_source in _AUTO_HOST_CACHE_SOURCES else EXPLICIT_HOST_CACHE_SOURCE
 
 
 def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:

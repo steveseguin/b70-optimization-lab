@@ -741,7 +741,7 @@ class ServerAndCliWiringTests(unittest.TestCase):
         )
         with mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 6.0)):
             b70_daemon._configure_dashboard_launch(dash_plan, {"host_cache_mb": 512}, "muse-glimmer")
-        self.assertNotIn("B70_HOST_CACHE_SOURCE", dash_plan.env)
+        self.assertEqual(dash_plan.env.get("B70_HOST_CACHE_SOURCE"), "user_explicit")
         self.assertTrue(dash_plan.host_cache_budget["explicit_override"])
 
         # 2) _spawn_replicas with UNSET B70_HOST_CACHE_MB on 6x <32 GiB host reports explicit_override=False in /health!
@@ -949,6 +949,49 @@ class ServerAndCliWiringTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=2)
+
+    def test_wave_ev_dashboard_explicit_override_beats_inherited_planner_auto_source(self) -> None:
+        # Auditor #804 comment #6: when outer os.environ carries B70_HOST_CACHE_SOURCE=planner_auto,
+        # dashboard explicit host_cache_mb override MUST set B70_HOST_CACHE_SOURCE=user_explicit
+        # (not pop it) so planner.py's os.environ overlay never revives planner_auto!
+        self.assertEqual(
+            hr.detect_host_cache_cap_source({"B70_HOST_CACHE_MB": "512", "B70_HOST_CACHE_SOURCE": "user_explicit"}),
+            "user_explicit",
+        )
+        self.assertEqual(
+            hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": "512", "B70_HOST_CACHE_SOURCE": "user_explicit"}),
+            (512, True, None),
+        )
+        cli_root = str(_REPO_ROOT / "cli")
+        if cli_root not in sys.path:
+            sys.path.insert(0, cli_root)
+        import os
+        from types import SimpleNamespace
+        from b70_cli import daemon as b70_daemon
+        from b70_cli import planner as b70_planner
+
+        plan = SimpleNamespace(
+            backend="b70-universal",
+            effective_quality="balanced",
+            command=["python3", "universal_server.py", "--replicas", "2", "--kv", "f16"],
+            env={"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+            ctx=8192,
+            cards=[0, 1],
+            host_cache_budget=None,
+            quality_warning=None,
+        )
+        inherited = {"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": "planner_auto"}
+        with mock.patch.dict(os.environ, inherited, clear=False), \
+                mock.patch.object(b70_planner, "read_mem_gib", return_value=(16.0, 6.0)):
+            b70_daemon._configure_dashboard_launch(plan, {"host_cache_mb": 512}, "muse-glimmer")
+
+        self.assertEqual(plan.env["B70_HOST_CACHE_MB"], "512")
+        self.assertEqual(plan.env["B70_HOST_CACHE_SOURCE"], "user_explicit")
+        self.assertIsNotNone(plan.host_cache_budget)
+        self.assertEqual(plan.host_cache_budget["cap_source"], "user_explicit")
+        self.assertTrue(plan.host_cache_budget["explicit_override"])
+        self.assertEqual(plan.host_cache_budget["per_replica_cap_mib"], 512)
+        self.assertEqual(plan.host_cache_budget["aggregate_cap_mib"], 1024)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

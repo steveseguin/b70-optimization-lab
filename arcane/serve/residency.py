@@ -509,7 +509,7 @@ def load_studio_config(path: str | Path) -> StudioConfig:
         raise StudioConfigError("The studio config must be a JSON object")
     if type(raw.get("version")) is not int or raw["version"] != 1:
         raise StudioConfigError(f"Unsupported studio config version {raw.get('version')!r}; expected 1")
-    _warn_unknown(raw, {f.name for f in fields(StudioConfig)}, "top-level")
+    _warn_unknown(raw, {f.name for f in fields(StudioConfig)} | {"voice_server"}, "top-level")
 
     auth_raw = _table(raw.get("auth"), "auth")
     if "token" in auth_raw:
