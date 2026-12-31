@@ -3120,6 +3120,46 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertIn("missing raw per-record cache counters", msgs_c15)
         self.assertIn("explicit raw per-record slice/cache hit+miss counters", msgs_c15)
 
+    def test_wave_gh_lfm25_plain_d1f6aaec84_audit_and_tampers(self) -> None:
+        """Wave GH: audit live TurinD8 d1f6aaec84 plain LFM2.5 vs DSpark comparison + tamper fixtures."""
+        p_pl = REPO_ROOT / "results/lfm25-24b-card4-plain-warmcache-805-turind8.json"
+        if not p_pl.is_file():
+            self.skipTest("d1f6aaec84 LFM2.5 plain receipt not present")
+        rep_pl = audit.run_audit([(p_pl, "results/lfm25-24b-card4-plain-warmcache-805-turind8.json")], "wave-gh-lfm25-plain")
+        self.assertTrue(rep_pl["summary"]["all_clean"], f"Live d1f6aaec84 receipt must audit cleanly: {rep_pl['files']}")
+        self.assertGreaterEqual(rep_pl["summary"]["arithmetic_checks"], 70)
+        md_pl = audit.render_summary_markdown(rep_pl)
+        for tok in (
+            "### LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)",
+            "`results/lfm25-24b-card4-plain-warmcache-805-turind8.json`",
+            "1x Card-4 Long-Context #805 Coding Ladder (32K/64K, HC=1024)",
+            "plain vs DSpark k=5: 32K 3.38x TTFT / 3.43x T1 dec, 64K 4.95x TTFT / 10.84x T1 dec",
+            "report_defect FAIL (emitted tag-framed tool_call_name/tool_call_argument; dropped by pre-fix _lfm_function_calls)",
+            "lfm3_graph.hpp:920,930,1083-1102",
+        ):
+            self.assertIn(tok, md_pl, f"d1f6aaec84 summary missing {tok!r}\n{md_pl}")
+        hl_rows = [
+            ln for ln in md_pl.splitlines()
+            if ln.startswith("| `results/lfm25-24b-card4-plain-warmcache-805-turind8.json` |")
+            and "1x Card-4 Long-Context #805 Coding Ladder" in ln
+        ]
+        self.assertEqual(len(hl_rows), 1)
+        self.assertEqual(hl_rows[0].count("|"), 5, f"Broken Markdown pipe: {hl_rows[0]}")
+
+        pl_base = json.loads(p_pl.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("plain_t1_ttft_mismatch", lambda d: d["plain_vs_dspark_comparison"]["32k"].__setitem__("t1_ttft_ms_plain", 9999.0)),
+            ("plain_64k_prefill_speedup_lie", lambda d: d["plain_vs_dspark_comparison"]["64k"].__setitem__("plain_vs_dspark_t1_prefill_speedup", 9.99)),
+            ("plain_64k_decode_speedup_lie", lambda d: d["plain_vs_dspark_comparison"]["64k"].__setitem__("plain_vs_dspark_t1_decode_speedup", 25.0)),
+            ("plain_t2_dec_mismatch", lambda d: d["plain_vs_dspark_comparison"]["32k"].__setitem__("t2_dec_tps_plain", 200.0)),
+            ("plain_t3_pass_lie", lambda d: d["rungs"]["32k"]["t3"].__setitem__("pass", True)),
+        ):
+            with self.subTest(d1f6_mutation=label):
+                mut = json.loads(json.dumps(pl_base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"d1f6aaec84 mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

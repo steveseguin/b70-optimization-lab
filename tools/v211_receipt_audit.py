@@ -4605,6 +4605,48 @@ def _check_qwen4_longctx_coding_ladder_block(
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{pk}", message=f"Invalid prior_d5f7063d7_cold_comparison.{pk}={pv!r} (expected positive ms)"))
 
+    pvd = node.get("plain_vs_dspark_comparison")
+    if isinstance(pvd, dict) and pvd:
+        for rk, pv in pvd.items():
+            if not isinstance(pv, dict):
+                continue
+            ploc = f"{loc}.plain_vs_dspark_comparison.{rk}"
+            rv = rungs.get(rk) if isinstance(rungs.get(rk), dict) else {}
+            for tk, pf_plain_k, pf_ds_k, pf_sp_k, dec_plain_k, dec_ds_k, dec_sp_k in (
+                ("t1", "t1_ttft_ms_plain", "t1_ttft_ms_dspark_spec5", "plain_vs_dspark_t1_prefill_speedup", "t1_dec_tps_plain", "t1_dec_tps_dspark_spec5", "plain_vs_dspark_t1_decode_speedup"),
+                ("t2", "t2_ttft_ms_plain", "t2_ttft_ms_dspark_spec5", "plain_vs_dspark_t2_prefill_speedup", "t2_dec_tps_plain", "t2_dec_tps_dspark_spec5", "plain_vs_dspark_t2_decode_speedup"),
+                ("t3", "t3_ttft_ms_plain", "t3_ttft_ms_dspark_spec5", "plain_vs_dspark_t3_prefill_speedup", "t3_dec_tps_plain", "t3_dec_tps_dspark_spec5", "plain_vs_dspark_t3_decode_speedup"),
+            ):
+                tv = rv.get(tk) if isinstance(rv.get(tk), dict) else {}
+                if pv.get(pf_plain_k) is not None and _is_num(tv.get("ttft_ms")):
+                    if not _is_num(pv[pf_plain_k]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{pf_plain_k}", message=f"Non-numeric {pf_plain_k}={pv[pf_plain_k]!r}"))
+                    else:
+                        _verify_close(float(pv[pf_plain_k]), float(tv["ttft_ms"]), 0.1, f"{ploc}.{pf_plain_k}", pf_plain_k, f"rungs.{rk}.{tk}.ttft_ms", stats, findings, verified)
+                if pv.get(pf_sp_k) is not None:
+                    ds_v, pl_v = pv.get(pf_ds_k), pv.get(pf_plain_k)
+                    if not (_is_num(pv[pf_sp_k]) and _is_num(ds_v) and _is_num(pl_v) and float(pl_v) > 0.0):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{pf_sp_k}", message=f"Invalid {pf_sp_k}={pv[pf_sp_k]!r}"))
+                    else:
+                        recomp = float(ds_v) / float(pl_v)
+                        _verify_close(float(pv[pf_sp_k]), recomp, max(0.05, 0.005 * abs(recomp)), f"{ploc}.{pf_sp_k}", pf_sp_k, f"{float(ds_v):.2f}/{float(pl_v):.2f}", stats, findings, verified)
+                if pv.get(dec_plain_k) is not None and _is_num(tv.get("sustained_decode_tok_s_excl_first")):
+                    if not _is_num(pv[dec_plain_k]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{dec_plain_k}", message=f"Non-numeric {dec_plain_k}={pv[dec_plain_k]!r}"))
+                    else:
+                        _verify_close(float(pv[dec_plain_k]), float(tv["sustained_decode_tok_s_excl_first"]), 0.1, f"{ploc}.{dec_plain_k}", dec_plain_k, f"rungs.{rk}.{tk}.sustained_decode", stats, findings, verified)
+                if pv.get(dec_sp_k) is not None:
+                    ds_v, pl_v = pv.get(dec_ds_k), pv.get(dec_plain_k)
+                    if not (_is_num(pv[dec_sp_k]) and _is_num(ds_v) and _is_num(pl_v) and float(ds_v) > 0.0):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{dec_sp_k}", message=f"Invalid {dec_sp_k}={pv[dec_sp_k]!r}"))
+                    else:
+                        recomp = float(pl_v) / float(ds_v)
+                        _verify_close(float(pv[dec_sp_k]), recomp, max(0.05, 0.005 * abs(recomp)), f"{ploc}.{dec_sp_k}", dec_sp_k, f"{float(pl_v):.2f}/{float(ds_v):.2f}", stats, findings, verified)
+
 
 def _check_w75m5m_e2e_block(
     node: dict[str, Any],
@@ -8296,6 +8338,8 @@ def extract_wave8_highlights(
                 txt_t3 = str(t3.get("response_text") or "")
                 if fr_t3 == "length" and "<|tool_call_index>" in txt_t3:
                     t3_verdict = f"{target_tool_nm} FAIL (length={t3.get('completion_tokens')}, tool_call_index loop, tool_calls=[])"
+                elif "<|tool_call_name|>" in txt_t3 and "<|tool_call_argument|>" in txt_t3:
+                    t3_verdict = f"{target_tool_nm} FAIL (emitted tag-framed tool_call_name/tool_call_argument; dropped by pre-fix _lfm_function_calls)"
                 elif fr_t3 == "stop" and txt_t3.strip():
                     t3_verdict = f"{target_tool_nm} FAIL (plain-text response, finish_reason=stop, tool_calls=[])"
                 else:
@@ -8318,9 +8362,19 @@ def extract_wave8_highlights(
         if not _is_int(faults_val) and _is_int(smeta.get("journal_fault_delta")):
             faults_val = smeta.get("journal_fault_delta")
         faults_m = str(int(faults_val)) if _is_int(faults_val) else "unknown"
+        pvd_m = data.get("plain_vs_dspark_comparison")
+        pvd_bits: list[str] = []
+        if isinstance(pvd_m, dict):
+            for rk in ("32k", "64k"):
+                pv = pvd_m.get(rk)
+                if isinstance(pv, dict) and _is_num(pv.get("plain_vs_dspark_t1_prefill_speedup")) and _is_num(pv.get("plain_vs_dspark_t1_decode_speedup")):
+                    pvd_bits.append(
+                        f"{rk.upper()} {float(pv['plain_vs_dspark_t1_prefill_speedup']):.2f}x TTFT / {float(pv['plain_vs_dspark_t1_decode_speedup']):.2f}x T1 dec"
+                    )
         s_parts_m = [
             f"{pass_turns}/{total_turns} #805 PASS (rsn=0)",
             "; ".join(rung_bits),
+            *(["plain vs DSpark k=5: " + ", ".join(pvd_bits)] if pvd_bits else []),
             f"vram_drift={_fmt_num(smeta.get('vram_drift_gib'), 3)} GiB"
             + (f", SIGTERM={sig_s:.3f}s" if sig_s is not None else "")
             + f", faults={faults_m}",
@@ -8344,6 +8398,10 @@ def extract_wave8_highlights(
         elif all_zero_cached:
             kv_s = str(smeta.get("kv") or "f16").strip().lower()
             cav_parts_m.append(f"0% warm prefix cache hits across {'/'.join(present_rungs) or '32K/64K/120K'} ({hc_tag}; kv={kv_s})")
+        if isinstance(data.get("major_findings"), dict):
+            mf_hc = data["major_findings"].get("2_host_cache_enabled_but_zero_hits")
+            if isinstance(mf_hc, str) and mf_hc.strip():
+                cav_parts_m.append(_sanitize_md_text(mf_hc, 360))
         if isinstance(data.get("t3_tool_calling_diagnosis"), dict):
             diag_bits = [f"{k}: {_sanitize_md_text(str(v), 120)}" for k, v in data["t3_tool_calling_diagnosis"].items() if str(v).strip()]
             if diag_bits:

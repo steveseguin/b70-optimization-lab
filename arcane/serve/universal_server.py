@@ -989,8 +989,55 @@ def _gemma_function_call(body: str) -> dict:
     return {"name": match[1], "arguments": json.loads(args)}
 
 
+_LFM_TAG_NAME = "<|tool_call_name|>"
+_LFM_TAG_ARGS = ("<|tool_call_argument|>", "<|tool_call_arguments|>")
+_LFM_TAG_INDEX_RE = re.compile(r"<\|tool_call_index\|?>\s*\d+\s*")
+_LFM_TAG_IDENT_RE = re.compile(r"[\w.-]+")
+
+
+def _lfm_tagged_calls(body: str) -> list[dict]:
+    """Parse LFM2.5 tag-framed tool calls: <|tool_call_name|>fn [<|tool_call_argument|>{...JSON...}]."""
+    decoder = json.JSONDecoder()
+    calls: list[dict] = []
+    pos, n = 0, len(body)
+    while pos < n:
+        pos = _skip_space(body, pos)
+        if pos >= n:
+            break
+        idx_m = _LFM_TAG_INDEX_RE.match(body, pos)
+        if idx_m is not None:
+            pos = _skip_space(body, idx_m.end())
+        if not body.startswith(_LFM_TAG_NAME, pos):
+            raise ValueError("expected <|tool_call_name|> in tagged LFM tool call")
+        pos = _skip_space(body, pos + len(_LFM_TAG_NAME))
+        name_m = _LFM_TAG_IDENT_RE.match(body, pos)
+        if name_m is None:
+            raise ValueError("missing function name after <|tool_call_name|>")
+        name = name_m.group(0)
+        pos = _skip_space(body, name_m.end())
+        arg_tag = next((t for t in _LFM_TAG_ARGS if body.startswith(t, pos)), None)
+        if arg_tag is not None:
+            pos = _skip_space(body, pos + len(arg_tag))
+            if pos >= n or body.startswith(_LFM_TAG_NAME, pos) or _LFM_TAG_INDEX_RE.match(body, pos):
+                raise ValueError("missing JSON argument object after <|tool_call_argument|>")
+            args, pos = decoder.raw_decode(body, pos)
+            if not isinstance(args, dict):
+                raise ValueError("LFM tool arguments must be a JSON object")
+        elif pos >= n or body.startswith(_LFM_TAG_NAME, pos) or _LFM_TAG_INDEX_RE.match(body, pos):
+            args = {}
+        else:
+            raise ValueError("unexpected text after LFM tool name")
+        calls.append({"name": name, "arguments": args})
+    if not calls:
+        raise ValueError("empty tagged LFM tool call block")
+    return calls
+
+
 def _lfm_function_calls(body: str) -> list:
-    # The native form is [fn(key=literal), ...]. Interpret literals only.
+    # Support both Liquid LFM2.5 tag-framed calls (<|tool_call_name|>...<|tool_call_argument|>{...})
+    # and the legacy Python-literal form [fn(key=literal), ...].
+    if _LFM_TAG_NAME in body:
+        return _lfm_tagged_calls(body)
     expr = ast.parse(body, mode="eval").body
     nodes = expr.elts if isinstance(expr, ast.List) else [expr]
     calls = []
@@ -17270,6 +17317,13 @@ def make_http_handler(
                         markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
+                    elif active_dialect == "lfm3":
+                        markers += [
+                            "<|tool_call_name|>",
+                            "<|tool_call_argument|>",
+                            "<|tool_call_arguments|>",
+                            "<|tool_call_index|>",
+                        ]
                     for marker in filter(None, markers):
                         ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):

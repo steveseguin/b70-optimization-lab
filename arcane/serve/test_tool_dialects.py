@@ -201,3 +201,107 @@ class ToolDialectTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {})
 
+    def test_lfm25_tagged_tool_call_name_and_argument_format_and_chunk_splits(self) -> None:
+        """Wave GH: parse real LFM2.5-24B <|tool_call_name|>/<|tool_call_argument|> frames (d1f6aaec84)."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "report_defect",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "error_code": {"type": "string"},
+                            "severity": {"type": "string"},
+                            "summary": {"type": "string"},
+                        },
+                        "required": ["file_path", "symbol", "error_code", "severity", "summary"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_status",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+        expected_5 = {
+            "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+            "symbol": "evict_oldest_slot_32k",
+            "error_code": "ERR-32K-7419-ORBIT",
+            "severity": "P1",
+            "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+        }
+
+        def parse_lfm(text: str, width: int = 999) -> tuple[list[dict], str, str | None]:
+            parser = ToolCallParser("lfm3", "", tools)
+            deltas: list[dict] = []
+            for i in range(0, len(text), width):
+                deltas.extend(parser.feed(text[i : i + width]))
+            deltas.extend(parser.finish("stop"))
+            calls = [c for d in deltas for c in d.get("tool_calls", [])]
+            prose = "".join(d.get("content", "") for d in deltas)
+            return calls, prose, parser.warning()
+
+        # 1. Verbatim TurinD8 d1f6aaec84 32k_T3 frame across arbitrary streaming chunk widths
+        live_32k_t3 = (
+            "<|tool_call_start|>\n"
+            "<|tool_call_name|>report_defect\n"
+            '<|tool_call_argument|>{"file_path": "arcane/src/runtime/kv_ring_03.cpp", '
+            '"symbol": "evict_oldest_slot_32k", "error_code": "ERR-32K-7419-ORBIT", '
+            '"severity": "P1", "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"}\n'
+            "<|tool_call_end|>"
+        )
+        for width in (1, 3, 7, 17, 999):
+            with self.subTest(live_32k_t3_width=width):
+                calls, prose, warn = parse_lfm(live_32k_t3, width=width)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["function"]["name"], "report_defect")
+                self.assertEqual(json.loads(calls[0]["function"]["arguments"]), expected_5)
+                self.assertEqual(prose, "")
+                self.assertIsNone(warn)
+
+        # 2. Multi-call block with optional <|tool_call_index|>, zero-arg call, and tag literal inside JSON string
+        multi_tagged = (
+            "<|tool_call_start|>\n"
+            "<|tool_call_index|>0\n"
+            "<|tool_call_name|>get_status\n"
+            "<|tool_call_index|>1\n"
+            "<|tool_call_name|>report_defect\n"
+            '<|tool_call_argument|>{"file_path":"a.cpp","symbol":"fn","error_code":"E1","severity":"P1","summary":"saw <|tool_call_name|> inside string"}\n'
+            "<|tool_call_end|>"
+        )
+        calls_m, prose_m, warn_m = parse_lfm(multi_tagged, width=5)
+        self.assertEqual(len(calls_m), 2)
+        self.assertEqual(calls_m[0]["function"]["name"], "get_status")
+        self.assertEqual(json.loads(calls_m[0]["function"]["arguments"]), {})
+        self.assertEqual(calls_m[1]["function"]["name"], "report_defect")
+        self.assertEqual(json.loads(calls_m[1]["function"]["arguments"])["summary"], "saw <|tool_call_name|> inside string")
+        self.assertEqual(prose_m, "")
+        self.assertIsNone(warn_m)
+
+        # 3. Legacy [fn(key=lit)] and bare JSON LFM calls remain 100% compatible
+        legacy_py = '<|tool_call_start|>[report_defect(file_path="a.cpp", symbol="fn", error_code="E1", severity="P1", summary="ok")]<|tool_call_end|>'
+        calls_py, _, warn_py = parse_lfm(legacy_py, width=4)
+        self.assertEqual(len(calls_py), 1)
+        self.assertEqual(json.loads(calls_py[0]["function"]["arguments"])["file_path"], "a.cpp")
+        self.assertIsNone(warn_py)
+
+        # 4. Malformed tagged blocks (missing JSON after argument tag, non-dict JSON, bad JSON) fail closed to text
+        for bad_label, bad_frame in (
+            ("empty_arg_tag", "<|tool_call_start|><|tool_call_name|>report_defect<|tool_call_argument|><|tool_call_end|>"),
+            ("array_arg", "<|tool_call_start|><|tool_call_name|>report_defect<|tool_call_argument|>[1,2]<|tool_call_end|>"),
+            ("broken_json", '<|tool_call_start|><|tool_call_name|>report_defect<|tool_call_argument|>{"file_path":<|tool_call_end|>'),
+            ("dspark_index_loop", "<|tool_call_start|>\n<|tool_call_index>0\n</|tool_call_end|>"),
+        ):
+            with self.subTest(bad_lfm=bad_label):
+                calls_b, prose_b, warn_b = parse_lfm(bad_frame, width=7)
+                self.assertEqual(calls_b, [])
+                self.assertIn("tool_call", prose_b)
+                if bad_label != "dspark_index_loop":
+                    self.assertIsNotNone(warn_b)
+
