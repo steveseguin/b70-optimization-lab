@@ -54,9 +54,29 @@ from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from .ws_stdlib import StopEvent, WebSocket, WsClosed, ws_connect, ws_upgrade
+    from .ws_stdlib import (
+        MAX_FRAME_BYTES,
+        MAX_MESSAGE_BYTES,
+        VIDEO_MAX_FRAME_BYTES,
+        VIDEO_MAX_MESSAGE_BYTES,
+        StopEvent,
+        WebSocket,
+        WsClosed,
+        ws_connect,
+        ws_upgrade,
+    )
 else:
-    from ws_stdlib import StopEvent, WebSocket, WsClosed, ws_connect, ws_upgrade
+    from ws_stdlib import (
+        MAX_FRAME_BYTES,
+        MAX_MESSAGE_BYTES,
+        VIDEO_MAX_FRAME_BYTES,
+        VIDEO_MAX_MESSAGE_BYTES,
+        StopEvent,
+        WebSocket,
+        WsClosed,
+        ws_connect,
+        ws_upgrade,
+    )
 
 TTS_RATE = 24000
 AUDIO_CHUNK_BYTES = 12 * 1024  # 256 ms of PCM; 16 KiB once base64-encoded
@@ -2196,8 +2216,13 @@ class RealtimeSession:
             message = json.dumps({"type": text_delta, "event_id": _id("event"), **turn.ref, "delta": text})
 
         def on_dequeue(t: _Turn = turn, txt: str = text) -> None:
+            # Writer-wins boundary (#803): once ws._writer pops an already-queued frame under
+            # ws._cond, sending it on the wire is irreversible even if _halt() has just set
+            # turn.halted=True before acquiring ws._cond inside drop_queued(). Gate only on
+            # turn.text_sealed (which _halt() sets strictly AFTER drop_queued() returns), while
+            # send()'s guard=not turn.halted blocks any new enqueues.
             with t.text_lock:
-                if not t.text_sealed and not t.halted:
+                if not t.text_sealed:
                     t.committed_text.append(Clause(txt, 0, 0, 0))
 
         return self.ws.send(
@@ -2311,6 +2336,7 @@ class RealtimeSession:
 def serve_realtime(handler: Any, *, llm: Any, voice_url: str | None = None, voice_token: str | None = None,
                    authorize: Callable[[str | None], bool] | None = None,
                    allow_origin: Callable[[str], bool] | None = None, stop_event: StopEvent | None = None,
+                   max_frame_bytes: int | None = None, max_message_bytes: int | None = None,
                    **session_options: Any) -> None:
     """Serve GET /v1/realtime on an http.server handler, with optional STT/TTS from `arcane-voice --serve`."""
     if "wire_protocol" not in session_options:
@@ -2333,8 +2359,17 @@ def serve_realtime(handler: Any, *, llm: Any, voice_url: str | None = None, voic
                                     + body)
                 return
             session_options["wire_protocol"] = raw_proto
+    video_enabled = bool(session_options.get("supports_video", False))
+    ws_max_frame = (
+        (VIDEO_MAX_FRAME_BYTES if video_enabled else MAX_FRAME_BYTES)
+        if max_frame_bytes is None else max_frame_bytes
+    )
+    ws_max_message = (
+        (VIDEO_MAX_MESSAGE_BYTES if video_enabled else MAX_MESSAGE_BYTES)
+        if max_message_bytes is None else max_message_bytes
+    )
     ws = ws_upgrade(handler, protocols=("realtime",), authorize=authorize, allow_origin=allow_origin,
-                    stop_event=stop_event)
+                    stop_event=stop_event, max_frame_bytes=ws_max_frame, max_message_bytes=ws_max_message)
     if ws is None:
         return
     clean_voice_url = (voice_url or "").strip()

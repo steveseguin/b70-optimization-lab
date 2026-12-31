@@ -15121,10 +15121,14 @@ def make_http_handler(
                                    _RealtimeTurn.generate)
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
-                bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
-                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model,
-                                      supports_video=omni_video_ok,
-                                      video_pipeline_factory=target_video_factory if omni_video_ok else None)
+                bridge.serve_realtime(
+                    self, llm=llm, voice_url=voice_server, voice_token=voice_token,
+                    allow_origin=ws_origin_allowed, stop_event=stop, model=model,
+                    supports_video=omni_video_ok,
+                    video_pipeline_factory=target_video_factory if omni_video_ok else None,
+                    max_frame_bytes=ws.VIDEO_MAX_FRAME_BYTES if omni_video_ok else ws.MAX_FRAME_BYTES,
+                    max_message_bytes=ws.VIDEO_MAX_MESSAGE_BYTES if omni_video_ok else ws.MAX_MESSAGE_BYTES,
+                )
 
         def _transcription_stream(self) -> None:
             """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
