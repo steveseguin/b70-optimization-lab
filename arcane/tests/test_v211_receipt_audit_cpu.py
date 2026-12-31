@@ -3231,6 +3231,8 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("wrong_root_file_count_799c19", lambda d: d["sha256_verification"].__setitem__("release_root_files_checked", 0)),
             ("omitted_section_799c19", lambda d: d.pop("env_i_offline_smoke", None)),
             ("bad_tarball_sha", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "not-a-sha")),
+            ("unhashable_module_dict_799c20", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(0, {})),
+            ("pinned_internal_count_1_799c20", lambda d: d["sha256_verification"].__setitem__("internal_files_checked", 1)),
         ):
             with self.subTest(wave8c_mutation=label):
                 mut = json.loads(json.dumps(base))
@@ -3238,19 +3240,28 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave 8C mutation {label} must fail closed")
 
-        # Verify renderer reports FAIL/INCOMPLETE rather than OK when a gate fails (#799 c19).
-        bad_gate = json.loads(json.dumps(base))
-        bad_gate["live_card4_env_i_smoke"]["health_http_status"] = 500
-        bad_gate["sha256_verification"]["release_root_checksums_pass"] = False
-        with tempfile.TemporaryDirectory() as td:
-            p_bad = Path(td) / "env-i-bad.json"
-            p_bad.write_text(json.dumps(bad_gate), encoding="utf-8")
-            rep_bad = audit.run_audit([(p_bad, "results/env-i-bad.json")], "wave8c-bad-render")
-            self.assertFalse(rep_bad["summary"]["all_clean"])
-            md_bad = audit.render_summary_markdown(rep_bad)
-            self.assertIn("gate=FAIL/INCOMPLETE", md_bad)
-            self.assertIn("internal FAIL", md_bad)
-            self.assertNotIn("gate=PASS", md_bad)
+        # Verify renderer reuses exact audit predicate: pinned-count, invalid hash, arithmetic-only,
+        # and unhashable module element ALL emit gate=FAIL/INCOMPLETE (never gate=PASS, never TypeError — #799 c20).
+        for rlabel, rmutate, expect_sha_fail in (
+            ("health_and_sha_flag", lambda d: (d["live_card4_env_i_smoke"].__setitem__("health_http_status", 500), d["sha256_verification"].__setitem__("release_root_checksums_pass", False)), True),
+            ("pinned_internal_count_1_799c20", lambda d: d["sha256_verification"].__setitem__("internal_files_checked", 1), True),
+            ("invalid_tarball_sha_799c20", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "invalid"), True),
+            ("arithmetic_only_tps_799c20", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("e2e_completion_tok_s", 199.9), False),
+            ("unhashable_module_dict_799c20", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(0, {}), False),
+        ):
+            with self.subTest(env_i_render_mutation=rlabel):
+                bad_gate = json.loads(json.dumps(base))
+                rmutate(bad_gate)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "env-i-bad.json"
+                    p_bad.write_text(json.dumps(bad_gate), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/env-i-bad.json")], "wave8c-bad-render")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    if expect_sha_fail:
+                        self.assertIn("internal FAIL", md_bad, rlabel)
 
     def test_wave_gp_muse_1x_to_6x_dp_scaling_ladder_audit_and_tampers(self) -> None:
         """Wave GP: verify TurinD8 1971d811de Muse-Glimmer-1.5 1x->2x->4x->6x DP scaling ladder + tampers."""
@@ -3291,12 +3302,27 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("muse_rsn0_lie", lambda d: d["muse_scaling_ladder_summary"][0].__setitem__("rsn0", "16/16")),
             ("muse_ref6_delta_sum", lambda d: d["ref_6x_burst96_ast_58e717d41"]["per_replica_requests_delta"].__setitem__(0, 20)),
             ("muse_fdinfo_sum_lie", lambda d: d["rung_4x_meta"].__setitem__("fdinfo_ready_total_gib", 99.0)),
+            ("muse_missing_4x_rung_799c20", lambda d: d["muse_scaling_ladder_summary"].pop(2)),
+            ("muse_reordered_rungs_799c20", lambda d: d.__setitem__("muse_scaling_ladder_summary", [d["muse_scaling_ladder_summary"][0], d["muse_scaling_ladder_summary"][2], d["muse_scaling_ladder_summary"][1], d["muse_scaling_ladder_summary"][3]])),
         ):
             with self.subTest(muse_ladder_mutation=label):
                 mut = json.loads(json.dumps(base))
                 mutate(mut)
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Muse scaling mutation {label} must fail closed")
+
+        # #799 c20: partial Muse ladder (missing 4x rung) MUST render Partial scope & dynamically derived counts (48 new + 96 ref 6x), never hardcoded 112 new!
+        partial_muse = json.loads(json.dumps(base))
+        partial_muse["muse_scaling_ladder_summary"].pop(2)
+        with tempfile.TemporaryDirectory() as td:
+            p_part = Path(td) / "muse-partial.json"
+            p_part.write_text(json.dumps(partial_muse), encoding="utf-8")
+            rep_part = audit.run_audit([(p_part, "results/muse-partial.json")], "wave-gr-partial-muse")
+            self.assertFalse(rep_part["summary"]["all_clean"])
+            md_part = audit.render_summary_markdown(rep_part)
+            self.assertIn("Partial 1x->2x->6x TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)", md_part)
+            self.assertIn("total=144/144 ast_ok (48 new + 96 ref 6x)", md_part)
+            self.assertNotIn("112 new + 96 ref 6x", md_part)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
