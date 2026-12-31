@@ -84,6 +84,14 @@ B70_VRAM_GIB = GPU_PROFILES["b70"].assumed_vram_gib
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 
 UNIFIED_ENGINE_DIR_PATTERNS = ("arcane-v*-universal-*", "b70-runtime-*")
+_ENGINE_VER_RE = re.compile(r"v(\d+)\.(\d+)(?:\.(\d+))?(?=[^0-9]|$)")
+
+
+def engine_dir_sort_key(path: Path) -> tuple[tuple[int, int, int], str]:
+    """Sort engine directories numerically by vMAJOR.MINOR[.PATCH] so v2.11 > v2.10 > v2.9."""
+    m = _ENGINE_VER_RE.search(path.name)
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0, 0)
+    return (ver, path.name)
 
 ONEAPI_LIB_CANDIDATES = (
     "/opt/intel/oneapi/compiler/latest/lib",
@@ -299,7 +307,11 @@ def find_sycl_runtime(libs: dict[str, str] | None = None) -> str | None:
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
         for pat in (*UNIFIED_ENGINE_DIR_PATTERNS, "inkling2-*", "b70-universal-*"):
-            for cand in sorted(engines_root.glob(f"{pat}/lib/libsycl.so.9"), reverse=True):
+            for cand in sorted(
+                engines_root.glob(f"{pat}/lib/libsycl.so.9"),
+                key=lambda p: engine_dir_sort_key(p.parent.parent),
+                reverse=True,
+            ):
                 if cand.exists():
                     return str(cand)
     for d in ONEAPI_LIB_CANDIDATES:

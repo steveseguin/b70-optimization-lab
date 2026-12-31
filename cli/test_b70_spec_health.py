@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVE = ROOT / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+SERVE = ROOT / "arcane" / "serve"
 sys.path.insert(0, str(SERVE))
 from universal_server import EngineWorker, ThreadingHTTPServer, make_http_handler
 

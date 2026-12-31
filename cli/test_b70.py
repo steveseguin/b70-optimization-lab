@@ -1284,7 +1284,7 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
         self.assertEqual(dec.flush(), "")
 
         # Import universal_server.py helpers directly (CPU-only)
-        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
         if str(srv_dir) not in sys.path:
             sys.path.insert(0, str(srv_dir))
         import universal_server  # type: ignore
@@ -1373,7 +1373,7 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
 
     def test_universal_server_decode_wire_validation(self):
         # Wave-8G: --decode-wire bf16 is lossy, so it is refused with lossless before any engine is spawned.
-        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
         if str(srv_dir) not in sys.path:
             sys.path.insert(0, str(srv_dir))
         import contextlib
@@ -1430,7 +1430,7 @@ class TestQwen4TokenizerAndCLIRouting(unittest.TestCase):
         env.globals["raise_exception"] = _raise
         tpl = env.from_string(tpl_path.read_text(encoding="utf-8"))
 
-        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
         if str(srv_dir) not in sys.path:
             sys.path.insert(0, str(srv_dir))
         import universal_server  # type: ignore
@@ -1652,7 +1652,7 @@ def _write_mock_engine(td: Path) -> Path:
 class TestUniversalServerContinuousBatchAndReplicas(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
         if str(srv_dir) not in sys.path:
             sys.path.insert(0, str(srv_dir))
         import universal_server  # type: ignore
@@ -2420,7 +2420,7 @@ for raw in sys.stdin:
 class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        srv_dir = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "serve"
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
         if str(srv_dir) not in sys.path:
             sys.path.insert(0, str(srv_dir))
         import universal_server  # type: ignore
@@ -2496,7 +2496,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
     # b70_engine --print-dispatch runs the launch checks: invalid --cards / --slots and bad Inkling topologies exit 2.
     def _engine_bin(self) -> Path:
         override = os.environ.get("B70_ENGINE_BIN")
-        eng_root = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine"
+        eng_root = CLI_ROOT.parent / "arcane"
         binary = Path(override) if override else eng_root / "build" / "b70_engine"
         if not binary.is_file() or not os.access(binary, os.X_OK):
             self.skipTest(f"SKIPPED: no b70_engine binary at {binary} (build it, or set B70_ENGINE_BIN)")
@@ -2504,7 +2504,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             sources = [
                 eng_root / "tools" / "b70_engine.cpp",
                 eng_root / "tools" / "b70_cli_args.hpp",
-                eng_root.parent / "shared" / "tp_p2p_ink_host.hpp",
+                eng_root / "include" / "runtime" / "tp_p2p_ink_host.hpp",
             ]
             newest = max(p.stat().st_mtime for p in sources)
             if binary.stat().st_mtime < newest:
@@ -2715,7 +2715,7 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
         gxx = shutil.which("g++")
         if not gxx:
             self.skipTest("SKIPPED: g++ not found (host-only resolve_sum_plan check)")
-        shared = CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "shared"
+        shared = CLI_ROOT.parent / "arcane" / "include" / "runtime"
         src = r"""
 #include "tp_p2p_ink_host.hpp"
 #include <cstdio>
@@ -2775,7 +2775,7 @@ int main() {
     def test_inkling_sum_plan_wiring_in_launcher_source(self):
         # Source-order guard for b70_engine.cpp (valid before a rebuild): the sum plan is resolved from the pre-KV
         # requested mode before the dispatch is printed, and INK_TP_EXACT=0 is set only after the --print-dispatch return.
-        src = (CLI_ROOT.parent / "experiments" / "own-xpu-runtime" / "b70-engine" / "tools" / "b70_engine.cpp").read_text(
+        src = (CLI_ROOT.parent / "arcane" / "tools" / "b70_engine.cpp").read_text(
             encoding="utf-8")
         start = src.index("if (is_inkling2_arch(detected_arch)) {")
         block = src[start:src.index("CliInklingEngine eng(", start)]

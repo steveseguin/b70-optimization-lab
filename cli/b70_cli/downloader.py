@@ -23,7 +23,8 @@ from .catalog import (
 )
 from .gguf import split_shard_total_bytes
 from .hardware import (
-    UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, add_runtime_path, build_sycl_env, exclusive_lock, executable, get_b70_home,
+    UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, add_runtime_path, build_sycl_env, engine_dir_sort_key,
+    exclusive_lock, executable, get_b70_home,
 )
 
 
@@ -229,14 +230,7 @@ def explicit_inkling2_worker(arch: str | None = None) -> Path | None:
     return binary
 
 
-_ENGINE_VER_RE = re.compile(r"v(\d+)\.(\d+)(?:\.(\d+))?(?=[^0-9]|$)")
-
-
-def _engine_dir_sort_key(path: Path) -> tuple[tuple[int, int, int], str]:
-    """Sort engine directories numerically by vMAJOR.MINOR[.PATCH] so v2.10 beats v2.9."""
-    m = _ENGINE_VER_RE.search(path.name)
-    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0, 0)
-    return (ver, path.name)
+_engine_dir_sort_key = engine_dir_sort_key
 
 
 def find_installed_inkling2_engine() -> Path | None:

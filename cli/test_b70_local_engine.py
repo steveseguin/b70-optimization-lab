@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from b70_cli import downloader, main
+from b70_cli import downloader, hardware, main
 
 
 class TestLocalEngineStage(unittest.TestCase):
@@ -92,3 +92,70 @@ class TestLocalEngineStage(unittest.TestCase):
         self.assertEqual((path_a / "bin/b70_engine").read_bytes(), b"native a")
         self.assertEqual((path_b / "bin/b70_engine").read_bytes(), b"native b")
         self.assertEqual((self.old / "bin/b70_engine").read_bytes(), b"pinned")
+
+    def test_wave_fj_v211_version_sort_and_manifest_sha256_verification(self):
+        """Wave FJ: v2.11 > v2.10 > v2.9 across engine discovery AND find_sycl_runtime + SHA-256 fail-closed."""
+        v29 = self.home / "engines" / "arcane-v2.9-universal-bmg_g31-ubuntu2404-x86_64"
+        v210 = self.home / "engines" / "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64"
+        v211 = self.home / "engines" / "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64"
+        for d, payload in ((v29, b"v29"), (v210, b"v210"), (v211, b"v211")):
+            if not d.exists():
+                self.build(d, payload, native=True)
+            (d / "lib").mkdir(exist_ok=True)
+            (d / "lib" / "libsycl.so.9").write_bytes(payload)
+            # Ensure Windows executable lookup also sees bin/b70_engine.exe on Win11 test runs.
+            if hardware.WINDOWS:
+                (d / "bin" / "b70_engine.exe").write_bytes(payload)
+
+        self.assertEqual(downloader.find_installed_universal_engine(), v211)
+        self.assertEqual(downloader.find_installed_inkling2_engine(), v211)
+        with mock.patch.object(hardware, "WINDOWS", False):
+            self.assertEqual(hardware.find_sycl_runtime(libs={}), str(v211 / "lib" / "libsycl.so.9"))
+
+        # Verify v2.11.1 patch beats v2.11 beats v2.10 beats v2.9 numerically.
+        order = [
+            Path("arcane-v2.9-universal-bmg_g31-ubuntu2404-x86_64"),
+            Path("arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64"),
+            Path("arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64"),
+            Path("arcane-v2.11.1-universal-bmg_g31-ubuntu2404-x86_64"),
+        ]
+        ranked = [p.name for p in sorted(order, key=hardware.engine_dir_sort_key, reverse=True)]
+        self.assertEqual(
+            ranked,
+            [
+                "arcane-v2.11.1-universal-bmg_g31-ubuntu2404-x86_64",
+                "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64",
+                "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64",
+                "arcane-v2.9-universal-bmg_g31-ubuntu2404-x86_64",
+            ],
+        )
+
+        # Synthetic arcane-v2.11-universal tarball: valid SHA-256 installs cleanly; corrupted binary SHA-256 fails closed!
+        v211_pkg = "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64"
+        stage_ok = self.root / "v211_ok" / v211_pkg
+        self.build(stage_ok, b"v211-good-bin", native=True)
+        tar_ok = self.root / "v211_ok" / f"{v211_pkg}.tar.gz"
+        with tarfile.open(tar_ok, "w:gz") as tf:
+            tf.add(stage_ok, arcname=v211_pkg)
+        rel_v211 = {
+            "tag": "arcane-v2.11-universal",
+            "version": "v2.11-universal",
+            "asset_name": f"{v211_pkg}.tar.gz",
+            "asset_url": f"https://example.invalid/{v211_pkg}.tar.gz",
+            "asset_sha256": downloader.sha256_file(tar_ok),
+        }
+        installed = downloader.install_universal_release(rel_v211, local_tarball=tar_ok)
+        self.assertTrue((installed / "manifest.json").is_file())
+        self.assertEqual((installed / "bin" / "b70_engine").read_bytes(), b"v211-good-bin")
+
+        # Tamper manifest binary sha256 -> MUST fail closed with Checksum mismatch!
+        stage_bad = self.root / "v211_bad" / v211_pkg
+        self.build(stage_bad, b"v211-good-bin", native=True)
+        mf = json.loads((stage_bad / "manifest.json").read_text(encoding="utf-8"))
+        mf["binaries"]["engine"]["sha256"] = "0" * 64
+        (stage_bad / "manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+        tar_bad = self.root / "v211_bad" / f"{v211_pkg}.tar.gz"
+        with tarfile.open(tar_bad, "w:gz") as tf:
+            tf.add(stage_bad, arcname=v211_pkg)
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            downloader.install_universal_release(rel_v211, local_tarball=tar_bad)
