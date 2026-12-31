@@ -3405,6 +3405,90 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                     if extra_assert is not None:
                         self.assertIn(extra_assert, md_bad, rlabel)
 
+    def test_wave_gu_host_cache_811_self_eviction_receipt_audit_and_tampers(self) -> None:
+        """Wave GU: verify daa328a20a #811 host-cache self-eviction fix receipt, highlights & tampers."""
+        rel = "results/host-cache-811-self-eviction-fix-steve-b70s.json"
+        p_811 = REPO_ROOT / rel
+        if not p_811.is_file():
+            self.skipTest("daa328a20a #811 host-cache self-eviction receipt not present")
+
+        self.assertEqual(audit.classify_receipt(rel), "Packaging (env -i), Graceful SIGTERM & #804 Budget")
+        rep = audit.run_audit([(p_811, rel)], "wave-gu-811")
+        self.assertTrue(rep["summary"]["all_clean"], f"Wave #811 receipt must audit cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 400)
+
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            f"`{rel}`",
+            "Wave #811 Host-Cache Decode-End Self-Eviction Fix (1x Card-0)",
+            "gate=PASS",
+            "suites=4/4",
+            "tight warm hits: 0.00%-0.00% -> 98.52%-98.57%",
+            "tight warm speedup=5.2x-21.4x vs BASE",
+            "generous=1.00x-1.04x",
+            "exact=60/60 vs OFF, graceful=20/20",
+            "dmesg DIFF=0, new_faults=0, .ze_info changed=0",
+            "Muse-Glimmer-1.5 GGUF is not mounted locally",
+        ):
+            self.assertIn(tok, md, f"Wave #811 summary missing {tok!r}\n{md}")
+        for line in md.splitlines():
+            if line.startswith(f"| `{rel}` |"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        base = json.loads(p_811.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None)),
+            ("missing_arm", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].pop("NEW_generous", None)),
+            ("probe_tight_ge_2x", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["probe"].__setitem__("tight_mb", 900)),
+            ("cache_mb_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("cache_mb", 500)),
+            ("non_graceful_exit", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("exit_code", 1)),
+            ("dropped_turn3", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"].pop(2)),
+            ("restored_plus_eval_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("evaluated", 99)),
+            ("hit_pct_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("hit_pct", 99.9)),
+            ("negative_decode_ms", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0].__setitem__("decode_ms", -1.0)),
+            ("sha256_diff_with_exact_true", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64)),
+            ("exact_flag_false", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("exact_token_stream_vs_off", False)),
+            ("warm_restored_ne_prev_prompt", lambda d: (
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("restored", 5000),
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("evaluated", 96),
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("hit_pct", 100.0 * 5000 / 5096),
+            )),
+            ("hc_req_done_missing", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].pop("hc_req_done", None)),
+            ("hc_req_done_skips_protected_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("skips_protected", 0)),
+            ("hc_req_done_generous_entries_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_generous"]["turns"][1]["hc_req_done"].__setitem__("entries", 1)),
+            ("hc_req_done_max_bytes_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("max_bytes", 123456)),
+            ("dmesg_nonzero_diff", lambda d: (d["dmesg"].__setitem__("lines_after", 4225), d["dmesg"].__setitem__("diff", 1))),
+            ("ze_info_drift", lambda d: d["ze_info"].__setitem__("new_or_changed", ["kernel_foo"])),
+            ("missing_live_coverage_note", lambda d: d.__setitem__("live_coverage_note", "")),
+        ):
+            with self.subTest(host_cache_811_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave #811 mutation {label} must fail closed")
+
+        # Verify renderer reuses exact fail-closed predicate and dynamic counts (never hardcoded 4/4 or 60/60)
+        for rlabel, rmutate, extra_tok in (
+            ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None), "suites=3/4"),
+            ("sha_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64), "exact=59/60 vs OFF"),
+            ("non_graceful", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("exit_code", 1), "graceful=19/20"),
+            ("dmesg_fault", lambda d: (d["dmesg"].__setitem__("faults_after", 12), d["dmesg"].__setitem__("new_faults", 1)), "new_faults=1"),
+        ):
+            with self.subTest(host_cache_811_render_mutation=rlabel):
+                bad_811 = json.loads(json.dumps(base))
+                rmutate(bad_811)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "hc811-bad.json"
+                    p_bad.write_text(json.dumps(bad_811), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/hc811-bad.json")], f"wave-gu-811-{rlabel}")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    self.assertIn(extra_tok, md_bad, rlabel)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",
