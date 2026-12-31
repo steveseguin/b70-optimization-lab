@@ -1,0 +1,120 @@
+{
+  "wave": "turind8-wave8c-v211-universal-env-i-smoke",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (physical Card 4 / 0000:a3:00.0 isolated via ZE_AFFINITY_MASK=4; cards 0,1,2,3,5 untouched)",
+  "release_tag": "untagged-ae74e58f3b1caeb5dada",
+  "release_target_commit": "5111ab3080",
+  "release_archive": "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "head_commit": "d1f6aaec84839ada9ee30832963e5beb511f09e5",
+  "timestamp_utc": "2026-12-31T08:07:18.997457+00:00",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "sha256_verification": {
+    "release_root_checksums_pass": true,
+    "release_root_files_checked": 2,
+    "internal_checksums_pass": true,
+    "internal_files_checked": 29,
+    "tarball_sha256": "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7",
+    "tarball_matches_expected": true,
+    "manifest_sha256": "cedc9af3ded94e8b8cbc2483e7c22978668e012d965b161ade2f578247b1ef41",
+    "manifest_matches_expected": true,
+    "bin_arcane_sha256": "621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba",
+    "bin_arcane_matches_expected": true
+  },
+  "env_i_offline_smoke": {
+    "env": "env -i PATH=/usr/bin:/bin HOME=<tmp-home>",
+    "smoke_test_sh_rc": 0,
+    "smoke_test_sh_output": "==> Arcane smoke-test PASSED cleanly!",
+    "ldd_oneapi_leaks_with_bundled_lib": 0,
+    "ldd_missing_with_bundled_lib": 0,
+    "elf_binaries_scanned": [
+      "bin/arcane",
+      "bin/arcane_ltx25",
+      "bin/arcane_minimax_h3",
+      "bin/arcane_tokenizer"
+    ],
+    "bundled_lib_so_count": 7,
+    "runpath_observations": {
+      "bin/arcane": "none (requires LD_LIBRARY_PATH=<pkg>/lib; scripts/on-card.sh sets it)",
+      "bin/arcane_ltx25": "$ORIGIN/../lib",
+      "bin/arcane_minimax_h3": "$ORIGIN/../lib",
+      "bin/arcane_tokenizer": "none (no bundled libs needed)"
+    },
+    "non_blocking_polish_note": "bin/arcane has no ELF RUNPATH=$ORIGIN/../lib (unlike arcane_ltx25 and arcane_minimax_h3), so bare ldd bin/arcane without LD_LIBRARY_PATH=<pkg>/lib reports libsycl.so.9 => not found. scripts/on-card.sh and smoke-test.sh both export LD_LIBRARY_PATH=<pkg>/lib cleanly."
+  },
+  "env_i_serve_module_imports": {
+    "command": "env -i PATH=/usr/bin:/bin HOME=<tmp-home> /usr/bin/python3 -I -B",
+    "modules_checked": 9,
+    "modules_passed": 9,
+    "all_passed": true,
+    "modules": [
+      "audio_helper_server.py",
+      "host_ram.py",
+      "omni_vision_policy.py",
+      "realtime_bridge.py",
+      "residency.py",
+      "tts_helper_server.py",
+      "universal_server.py",
+      "vision_shm_ring.py",
+      "ws_stdlib.py"
+    ]
+  },
+  "live_card4_env_i_smoke": {
+    "env_i_vars": [
+      "PATH",
+      "HOME",
+      "ZE_AFFINITY_MASK",
+      "LD_LIBRARY_PATH"
+    ],
+    "ze_affinity_mask": "4",
+    "pci_bdf": "0000:a3:00.0",
+    "model": "MiniCPM-o-5_5-Q4_K_M.gguf",
+    "mode": "lossless",
+    "kv": "f16",
+    "load_s": 10.01,
+    "total_process_elapsed_s": 13.24,
+    "health_http_status": 200,
+    "health_status_field": "ready",
+    "fdinfo_ready_gib": {
+      "r4": 20.136
+    },
+    "fdinfo_ready_total_gib": 20.136,
+    "chat_completion": {
+      "http_status": 200,
+      "total_ms": 296.97,
+      "prompt_tokens": 27,
+      "completion_tokens": 18,
+      "e2e_completion_tok_s": 60.61,
+      "finish_reason": "stop",
+      "response_text": "A GPU matrix-multiply engine performs massive parallel calculations to rapidly multiply large arrays of numbers.",
+      "response_bytes": 112,
+      "non_empty_valid": true
+    },
+    "mem_avail_before_mib": 6203.6,
+    "mem_avail_min_mib": 5829.5,
+    "mem_avail_after_mib": 6149.4,
+    "swap_free_before_mib": 22115.1,
+    "swap_free_after_mib": 22115.1,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.414,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0,
+    "prior_attempt_note": "Initial smoke script polled /health expecting status=='ok' instead of 'ready'; MiniCPM-o-5_5 still loaded in 9.06 s and exited cleanly on SIGTERM (rc=0, 0 orphans, journal_fault_delta=0). Re-run after matching status=='ready' succeeded end-to-end."
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 6149.4,
+    "swap_free_after_mib": 22115.1
+  },
+  "verdict": "PASS \u2014 WAVE 8C RELEASE GATE GREEN (arcane-v2.11-universal, target 5111ab3080): All SHA-256 checksums matched (release 2/2 + internal 29/29, tarball 7a09d6b5..., manifest cedc9af3..., bin/arcane 621bfc1c...). Under strict env -i (zero oneAPI, zero PYTHONPATH): scripts/smoke-test.sh PASS (rc=0), 0 /opt/intel/oneapi leaks with LD_LIBRARY_PATH=<pkg>/lib, 9/9 serve/*.py modules imported cleanly, and live Card-4 MiniCPM-o-5_5-Q4_K_M inference passed (/health HTTP 200 in 10.01 s, r4=20.136 GiB on 0000:a3:00.0; /v1/chat/completions HTTP 200 in 296.97 ms, 18 tok @ 60.61 t/s e2e, stop; SIGTERM 0.414 s rc=0, 0 orphans, journal_fault_delta=0). Non-blocking polish note: bin/arcane lacks RUNPATH=$ORIGIN/../lib (scripts/on-card.sh sets LD_LIBRARY_PATH)."
+}

@@ -103,6 +103,7 @@ inline bool vit_fast_fp16_enabled() { return g_fast_fp16; }
 inline uint64_t vit_fast_fp16_identity(uint64_t base) { return base ^ 0x4650363149464650ull; }
 }
 
+namespace b70::minicpmo_slice_cache { enum class PrecisionMode : uint8_t { Lossless = 0, Balanced = 1, Speed = 2 }; }
 namespace minicpmo_vision {
 inline constexpr int MAX_SLICES = 9;
 }
@@ -141,6 +142,10 @@ struct Graph {
     std::unique_ptr<FakeVisionEncoder> vision_ = std::make_unique<FakeVisionEncoder>();
     bool minicpmo_vision_ = true;
     bool minicpmo_audio_ = true;
+    int quality_mode = 0;
+    static b70::minicpmo_slice_cache::PrecisionMode minicpmo_precision_mode(int m) {
+        return b70::minicpmo_slice_cache::PrecisionMode(m);
+    }
     std::unordered_map<uint32_t, Pic> pics_;
     std::unordered_map<uint32_t, Pic> auds_;
     std::unordered_map<int32_t, PictureRow> picture_rows;
@@ -296,6 +301,14 @@ int main() {
     CHECK(g.find_host_rows(2, want1_b_fast, false) == &rest2);
     g.require_row_mode(2, false);
 
+    // Wave 7 v2 (F3): require_row_mode rejects quality_mode drift even when fast_fp16 is unchanged.
+    b70::g_fast_fp16 = false;
+    g.store_host_rows(9, make_pic(2, vis_exact, 9, "rgb-Q", 1.0f), false);
+    g.require_row_mode(9, false);
+    g.quality_mode = 1;
+    CHECK(throws_invalid([&] { g.require_row_mode(9, false); return 0; }));
+    g.store_host_rows(9, make_pic(2, Graph::minicpmo_identity(Graph::kMiniCpmOVisionId, false, b70::minicpmo_slice_cache::PrecisionMode::Balanced), 9, "rgb-Q", 1.0f), false);
+    g.require_row_mode(9, false);
     std::puts("all #797 host row cache checks passed");
     return 0;
 }

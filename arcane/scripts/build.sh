@@ -407,6 +407,7 @@ else
   icpx "${COMMON_FLAGS[@]}" \
     -fsycl-device-code-split=per_source \
     -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    '-Wl,-rpath,$ORIGIN/../lib' \
     "${LINK_OBJS[@]}" -o "$OUT.tmp.$$" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
   rc=${PIPESTATUS[0]}

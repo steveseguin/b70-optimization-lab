@@ -6,11 +6,15 @@ actual `InklingStreamSplitter`, `ToolCallParser`, OpenAI SSE delta assembly, and
 from __future__ import annotations
 
 import ast
+import http.client
 import json
+import os
 from pathlib import Path
 import sys
+import threading
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 _SERVE_DIR = str(Path(__file__).resolve().parent)
 if _SERVE_DIR not in sys.path:
@@ -345,6 +349,224 @@ class InklingToolCallReplay816Tests(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep":
                 self.fail(f"{src.name}: forbidden .sleep() call at line {node.lineno}")
+
+
+class InklingStrictRequiredHttp816Tests(unittest.TestCase):
+    """#816 c4: inert HTTP opt-in test for strict_tool_call_required, X-Arcane-Strict-Tool-Calls, and env var."""
+
+    MARKERS = {mk: 900 + i for i, mk in enumerate(us.INKLING_MARKERS)}
+
+    class _Engine:
+        arch = "inkling2"
+        eos_id = -1
+        tokens: list[int] = []
+
+        def generate_with_reason(
+            self,
+            prompt_ids,
+            max_tokens,
+            stop_ids,
+            on_token,
+            cancel_event=None,
+            on_flush=None,
+            on_prefill=None,
+        ):
+            for tid in self.tokens:
+                on_token(tid)
+                if on_flush is not None:
+                    on_flush()
+            return len(self.tokens), "stop"
+
+    class _Tok:
+        def __init__(self, pieces: list[bytes], markers: dict[str, int]):
+            self.pieces = pieces
+            self.markers = markers
+
+        def encode(self, text: str, parse_special: bool = True, worker=None) -> list[int]:
+            if parse_special and text in self.markers:
+                return [self.markers[text]]
+            return [1] * max(1, len(text) // 4)
+
+        def piece_bytes(self, tid: int) -> bytes:
+            for mk, mid in self.markers.items():
+                if tid == mid:
+                    return mk.encode()
+            return self.pieces[tid]
+
+    def _tokenize_raw(self, raw: str) -> tuple[list[int], list[bytes]]:
+        pieces: list[bytes] = []
+        tokens: list[int] = []
+        idx = 0
+        ordered_markers = sorted(self.MARKERS.keys(), key=len, reverse=True)
+        while idx < len(raw):
+            matched = None
+            for mk in ordered_markers:
+                if raw.startswith(mk, idx):
+                    matched = mk
+                    break
+            if matched is not None:
+                tokens.append(self.MARKERS[matched])
+                idx += len(matched)
+            else:
+                nxt = len(raw)
+                for mk in ordered_markers:
+                    pos = raw.find(mk, idx)
+                    if pos != -1 and pos < nxt:
+                        nxt = pos
+                chunk = raw[idx:nxt]
+                # Split payload into small pieces to exercise incremental streaming reassembly too.
+                for off in range(0, len(chunk), 7):
+                    tokens.append(len(pieces))
+                    pieces.append(chunk[off : off + 7].encode("utf-8"))
+                idx = nxt
+        return tokens, pieces
+
+    def _serve_http(
+        self,
+        raw_output: str,
+        tools: list[dict[str, Any]],
+        *,
+        body_extra: dict[str, Any] | None = None,
+        headers_extra: dict[str, str] | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        tokens, pieces = self._tokenize_raw(raw_output)
+        eng = self._Engine()
+        eng.tokens = tokens
+        pool = us.ReplicaPool([us.ReplicaWorker(index=0, engine=eng, scheduler=None, card_spec="0")])
+        handler = us.make_http_handler(
+            pool,
+            self._Tok(pieces, self.MARKERS),
+            "mock",
+            "ink-816",
+            ["0"],
+            0,
+            tool_dialect="inkling2",
+        )
+        env_patch = {"ARCANE_STRICT_TOOL_CALL_REQUIRED": ""}
+        if env_extra:
+            env_patch.update(env_extra)
+        with patch.dict(os.environ, env_patch, clear=False):
+            with us.ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
+                th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+                th.start()
+                try:
+                    results: list[tuple[int, dict[str, str], str]] = []
+                    for stream in (False, True):
+                        payload: dict[str, Any] = {
+                            "model": "ink-816",
+                            "messages": [{"role": "user", "content": "check"}],
+                            "tools": tools,
+                            "stream": stream,
+                        }
+                        if body_extra:
+                            payload.update(body_extra)
+                        hdrs = {"Content-Type": "application/json"}
+                        if headers_extra:
+                            hdrs.update(headers_extra)
+                        conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+                        try:
+                            conn.request("POST", "/v1/chat/completions", json.dumps(payload), hdrs)
+                            resp = conn.getresponse()
+                            body = resp.read().decode("utf-8")
+                            self.assertEqual(resp.status, 200, body)
+                            results.append((resp.status, dict(resp.getheaders()), body))
+                        finally:
+                            conn.close()
+                finally:
+                    httpd.shutdown()
+                    th.join()
+
+        ns_obj = json.loads(results[0][2])
+        ns_choice = ns_obj["choices"][0]
+        ns_res = {
+            "tool_calls": ns_choice["message"].get("tool_calls") or [],
+            "content": ns_choice["message"].get("content"),
+            "finish_reason": ns_choice.get("finish_reason"),
+            "headers": {k.lower(): v for k, v in results[0][1].items()},
+        }
+
+        frames = [
+            json.loads(line[6:])
+            for line in results[1][2].splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        content_parts: list[str] = []
+        assembled: dict[int, dict[str, Any]] = {}
+        finish_reason = None
+        for fr in frames:
+            ch = fr["choices"][0]
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+            delta = ch.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                idx = tc["index"]
+                ent = assembled.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    ent["id"] = tc["id"]
+                if tc.get("type"):
+                    ent["type"] = tc["type"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    ent["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    ent["function"]["arguments"] += fn["arguments"]
+        st_calls = [assembled[i] for i in sorted(assembled)]
+        st_prose = "".join(content_parts)
+        st_res = {
+            "tool_calls": st_calls,
+            "content": None if st_calls and not st_prose.strip() else st_prose,
+            "finish_reason": finish_reason,
+            "headers": {k.lower(): v for k, v in results[1][1].items()},
+        }
+        return ns_res, st_res
+
+    def test_http_opt_in_strict_required_controls_and_zero_arg_parity(self) -> None:
+        raw_dual = (
+            "<|message_model|>report_defect<|content_invoke_tool_json|>"
+            '{"name":"report_defect","args":{}}<|end_message|>'
+            "<|message_model|>report_defect<|content_invoke_tool_json|>"
+            + json.dumps({"name": "report_defect", "args": EXPECTED_5_ARGS}, separators=(",", ":"))
+            + "<|end_message|><|content_model_end_sampling|>"
+        )
+
+        # 1. Default (strict off): preserves both calls verbatim across non-streaming and streaming HTTP.
+        ns_def, st_def = self._serve_http(raw_dual, [REPORT_DEFECT_TOOL])
+        for mode, res in (("non_stream", ns_def), ("stream", st_def)):
+            self.assertEqual(len(res["tool_calls"]), 2, mode)
+            self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), {}, mode)
+            self.assertEqual(json.loads(res["tool_calls"][1]["function"]["arguments"]), EXPECTED_5_ARGS, mode)
+            self.assertEqual(res["finish_reason"], "tool_calls", mode)
+
+        # 2. All 3 opt-in triggers (body flag, HTTP header, env var) reject empty call[0] and keep exact 5-arg call[1].
+        for label, kw in (
+            ("body_flag", {"body_extra": {"strict_tool_call_required": True}}),
+            ("header_1", {"headers_extra": {"X-Arcane-Strict-Tool-Calls": "1"}}),
+            ("header_true", {"headers_extra": {"X-Arcane-Strict-Tool-Calls": "true"}}),
+            ("env_1", {"env_extra": {"ARCANE_STRICT_TOOL_CALL_REQUIRED": "1"}}),
+        ):
+            with self.subTest(strict_trigger=label):
+                ns_s, st_s = self._serve_http(raw_dual, [REPORT_DEFECT_TOOL], **kw)
+                for mode, res in (("non_stream", ns_s), ("stream", st_s)):
+                    self.assertEqual(len(res["tool_calls"]), 1, f"{label}/{mode}")
+                    self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), EXPECTED_5_ARGS, f"{label}/{mode}")
+                    self.assertIn('{"name":"report_defect","args":{}}', res["content"] or "", f"{label}/{mode}")
+                    self.assertEqual(res["finish_reason"], "tool_calls", f"{label}/{mode}")
+
+        # 3. Valid zero-arg tool passes cleanly under strict HTTP opt-in (both non-stream and stream).
+        raw_zero = '<|message_model|>get_status<|content_invoke_tool_json|>{"name":"get_status","args":{}}<|end_message|><|content_model_end_sampling|>'
+        ns_z, st_z = self._serve_http(
+            raw_zero,
+            [ZERO_ARG_TOOL],
+            body_extra={"strict_tool_call_required": True},
+        )
+        for mode, res in (("non_stream", ns_z), ("stream", st_z)):
+            self.assertEqual(len(res["tool_calls"]), 1, mode)
+            self.assertEqual(res["tool_calls"][0]["function"]["name"], "get_status", mode)
+            self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), {}, mode)
+            self.assertEqual(res["finish_reason"], "tool_calls", mode)
 
 
 if __name__ == "__main__":

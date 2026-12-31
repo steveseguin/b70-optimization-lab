@@ -1348,7 +1348,22 @@ class TestWaveFAW75M5MPolicyAndTelemetry(unittest.TestCase):
         self.assertTrue(ok_photo9["records"][0]["gates"]["quality_ok"])
 
         # 4. v211_receipt_audit reconciles the realistic Suite B output with 0 discrepancies!
-        doc = {"schema": harness.SCHEMA_VERSION, "mode": "live", "ok": True, "suites": {"B": sb_real}}
+        self.assertIs(sb_real["uses_synthetic_mock"], True)  # offline transport
+        live_like_b = dict(sb_real, uses_synthetic_mock=False)
+        merged_live_b = harness.combine_suite_b_results(
+            {"ok": True, "uses_synthetic_mock": False, "cohorts": sb_real["cohorts"][:2]},
+            {"ok": True, "uses_synthetic_mock": False, "http_stage_telemetry_qualified": True, "http_cap_scaling_ok": True, "cohorts": sb_real["cohorts"][2:4]},
+        )
+        self.assertIs(merged_live_b["uses_synthetic_mock"], False)
+        merged_mock_b = harness.combine_suite_b_results(
+            {"ok": True, "uses_synthetic_mock": True, "cohorts": sb_real["cohorts"][:2]},
+            {"ok": True, "uses_synthetic_mock": False, "http_stage_telemetry_qualified": True, "http_cap_scaling_ok": True, "cohorts": sb_real["cohorts"][2:4]},
+        )
+        self.assertIs(merged_mock_b["uses_synthetic_mock"], True)
+        self.assertIs(harness._client_uses_synthetic_mock(None), False)
+        self.assertIs(harness._client_uses_synthetic_mock(harness.types.SimpleNamespace(_transport=None)), False)
+        self.assertIs(harness._client_uses_synthetic_mock(harness.types.SimpleNamespace(_transport=tr_b)), True)
+        doc = {"schema": harness.SCHEMA_VERSION, "mode": "live", "ok": True, "suites": {"B": live_like_b}}
         _, _, findings, _ = audit.check_arithmetic(doc)
         self.assertEqual(findings, [], findings)
 
