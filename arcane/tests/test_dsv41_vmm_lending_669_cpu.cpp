@@ -9,16 +9,108 @@
 
 #include "runtime/dsv41_vmm_lending_governor.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+// Thread-local scoped global operator new allocation-fault injector for proving zero-allocation,
+// strictly-noexcept post-map and post-import boundaries under real `std::bad_alloc` faults.
+namespace alloc_fault_detail {
+
+thread_local bool g_armed = false;
+thread_local int g_fail_after = 0;
+thread_local int g_alloc_count = 0;
+thread_local int g_fail_count = 0;
+
+struct ScopedAllocFault {
+    bool prev_armed;
+    int prev_fail_after;
+    int prev_alloc_count;
+    int prev_fail_count;
+
+    explicit ScopedAllocFault(int fail_after = 0, bool arm_now = true) noexcept
+        : prev_armed(g_armed),
+          prev_fail_after(g_fail_after),
+          prev_alloc_count(g_alloc_count),
+          prev_fail_count(g_fail_count) {
+        g_fail_after = fail_after;
+        g_alloc_count = 0;
+        g_fail_count = 0;
+        g_armed = arm_now;
+    }
+
+    ~ScopedAllocFault() noexcept {
+        g_armed = prev_armed;
+        g_fail_after = prev_fail_after;
+        g_alloc_count = prev_alloc_count;
+        g_fail_count = prev_fail_count;
+    }
+
+    ScopedAllocFault(const ScopedAllocFault&) = delete;
+    ScopedAllocFault& operator=(const ScopedAllocFault&) = delete;
+
+    static void arm(int fail_after = 0) noexcept {
+        g_fail_after = fail_after;
+        g_alloc_count = 0;
+        g_fail_count = 0;
+        g_armed = true;
+    }
+    static void disarm() noexcept { g_armed = false; }
+    static int alloc_count() noexcept { return g_alloc_count; }
+    static int fail_count() noexcept { return g_fail_count; }
+};
+
+inline void* checked_alloc(std::size_t n) {
+    if (g_armed) {
+        ++g_alloc_count;
+        if (g_fail_after <= 0) {
+            ++g_fail_count;
+            throw std::bad_alloc();
+        }
+        --g_fail_after;
+    }
+    void* p = std::malloc(n == 0 ? 1 : n);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+} // namespace alloc_fault_detail
+
+void* operator new(std::size_t n) {
+    return alloc_fault_detail::checked_alloc(n);
+}
+void* operator new[](std::size_t n) {
+    return alloc_fault_detail::checked_alloc(n);
+}
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    try {
+        return alloc_fault_detail::checked_alloc(n);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
+    try {
+        return alloc_fault_detail::checked_alloc(n);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
 
 namespace {
 
@@ -280,7 +372,7 @@ void test_pins_dual_fences_fault_rollbacks_foreign_and_tsan() {
         zero_fail_at = -1;
         CHECK(gov.grow_kv_committed(6) == VmmLendStatus::Ok);
         CHECK(gov.stats().kv_committed_pages == 6u && gov.all_kv_committed_pages_zeroed());
-        gov.shutdown();
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
     }
 
     // 3. Two-governor foreign-handle rejection across ALL APIs with zero state mutations!
@@ -301,8 +393,8 @@ void test_pins_dual_fences_fault_rollbacks_foreign_and_tsan() {
         CHECK(st_b1.foreign_handle_rejections == st_b0.foreign_handle_rejections + 3u);
         CHECK(st_b1.lent_published_slots == st_b0.lent_published_slots);
         CHECK(st_b1.free_pages == st_b0.free_pages);
-        gov_a.shutdown();
-        gov_b.shutdown();
+        CHECK(gov_a.shutdown() == VmmLendStatus::Ok);
+        CHECK(gov_b.shutdown() == VmmLendStatus::Ok);
     }
 
     // 4. Multi-thread TSan concurrency stress: 6 threads pinning, advancing fences, validating tokens!
@@ -643,6 +735,440 @@ void test_wave_ax_map_ledger_quiescent_teardown_and_throwing_zero() {
     }
 }
 
+// Wave DB final #669 allocation-fault boundary & teardown ownership discipline oracle:
+//   1. Boundary 1: real scoped `operator new` `std::bad_alloc` armed inside `map_page` for EVERY page
+//      k in 0..4 proves strictly 0 heap allocations occur after `map_page` returns true through commit,
+//      exhaustive pre-map `bad_alloc` sweep leaves 0 mapped/orphaned pages, and mid-batch `bad_alloc`
+//      inside `map_page` rolls back all prior mapped pages with 0 allocations during unwind!
+//   2. Boundary 2: real `operator new` `std::bad_alloc` armed inside `import_handle` proves strictly
+//      noexcept zero-alloc publication, AND post-import fault invokes explicit `release_handle` BEFORE
+//      unmapping pages (1:1 `import_handle` <-> `release_handle` lifecycle with 0 leaked handles!).
+//   3. Boundary 3: explicit drain & ownership discipline on teardown — clean RAII teardown drains all
+//      quiescent mappings & handles, while unclean teardown (incomplete fence / active lease / failed
+//      unmap) NEVER silently drops live device mappings and fires `on_unclean_teardown` loudly!
+//   4. Zero-page post-alloc boundary: `grow_kv_committed()` performs 0 allocations after `zero_page`!
+void test_wave_db_real_bad_alloc_boundaries_and_teardown_discipline() {
+    using alloc_fault_detail::ScopedAllocFault;
+
+    // Zero-allocation fixed-capacity fake VMM + external handle ledger so callbacks NEVER allocate
+    // while `ScopedAllocFault` is armed (measuring strictly Dsv41VmmLendingGovernor's own allocations!).
+    struct ZeroAllocVmmLedger {
+        enum : size_t {
+            kMaxPages = 64,
+            kMaxSlots = 256,
+        };
+
+        std::array<uint64_t, kMaxPages> mapped_va{};
+        std::array<uint64_t, kMaxSlots> imported_va{};
+        size_t mapped_count = 0;
+        size_t live_imported_count = 0;
+
+        int map_calls = 0;
+        int unmap_calls = 0;
+        int import_calls = 0;
+        int release_calls = 0;
+        int zero_calls = 0;
+
+        int arm_fault_on_map_call = -1;
+        int throw_bad_alloc_on_map_call = -1;
+        bool arm_fault_on_import = false;
+        bool throw_post_import_fault = false;
+        int unmap_false_at = -1;
+        int arm_fault_on_zero_call = -1;
+
+        int double_map_violations = 0;
+        int bad_unmap_mismatches = 0;
+        int bad_release_mismatches = 0;
+        bool saw_release_while_pages_still_mapped = false;
+
+        int unclean_teardown_calls = 0;
+        uint32_t last_unclean_remaining_mapped = 0;
+        VmmLendStatus last_unclean_status = VmmLendStatus::Ok;
+
+        FakeVmmOps ops() {
+            FakeVmmOps o{};
+            o.map_page = [this](uint32_t pid, uint64_t va_ep) -> bool {
+                const int c = map_calls++;
+                if (c == throw_bad_alloc_on_map_call) {
+                    ScopedAllocFault::arm(0); // Also verify rollback unwind does 0 allocations!
+                    throw std::bad_alloc();
+                }
+                if (pid >= kMaxPages || va_ep == 0 || mapped_va[pid] != 0) {
+                    ++double_map_violations;
+                    return false;
+                }
+                mapped_va[pid] = va_ep;
+                ++mapped_count;
+                if (c == arm_fault_on_map_call) {
+                    ScopedAllocFault::arm(0);
+                }
+                return true;
+            };
+            o.load_expert_page = [this](uint32_t, uint32_t, uint32_t pid) -> bool {
+                return pid < kMaxPages && mapped_va[pid] != 0;
+            };
+            o.import_handle = [this](uint32_t sid, uint64_t va_ep) -> bool {
+                ++import_calls;
+                if (sid >= kMaxSlots || va_ep == 0 || imported_va[sid] != 0) {
+                    ++bad_release_mismatches;
+                    return false;
+                }
+                imported_va[sid] = va_ep;
+                ++live_imported_count;
+                if (arm_fault_on_import) {
+                    ScopedAllocFault::arm(0);
+                }
+                return true;
+            };
+            o.release_handle = [this](uint32_t sid, uint64_t va_ep) {
+                ++release_calls;
+                if (mapped_count > 0) {
+                    saw_release_while_pages_still_mapped = true;
+                }
+                if (sid >= kMaxSlots || va_ep == 0 || imported_va[sid] != va_ep) {
+                    ++bad_release_mismatches;
+                    return;
+                }
+                imported_va[sid] = 0;
+                if (live_imported_count > 0) --live_imported_count;
+            };
+            o.unmap_page = [this](uint32_t pid, uint64_t va_ep) -> bool {
+                const int c = unmap_calls++;
+                if (c == unmap_false_at) return false;
+                if (pid >= kMaxPages || va_ep == 0 || mapped_va[pid] != va_ep) {
+                    ++bad_unmap_mismatches;
+                    return false;
+                }
+                mapped_va[pid] = 0;
+                if (mapped_count > 0) --mapped_count;
+                return true;
+            };
+            o.zero_page = [this](uint32_t) -> bool {
+                const int c = zero_calls++;
+                if (c == arm_fault_on_zero_call) {
+                    ScopedAllocFault::arm(0);
+                }
+                return true;
+            };
+            o.alloc_fault = [this](const char* site) {
+                if (throw_post_import_fault && site != nullptr &&
+                    site[0] == 'l' && site[5] == 'p' && site[6] == 'o') { // "lend_post_import" zero-alloc match!
+                    throw std::bad_alloc();
+                }
+            };
+            o.on_unclean_teardown = [this](uint32_t remaining_mapped, VmmLendStatus st) {
+                ++unclean_teardown_calls;
+                last_unclean_remaining_mapped = remaining_mapped;
+                last_unclean_status = st;
+            };
+            return o;
+        }
+
+        void verify_matches(const Dsv41VmmLendingGovernor& gov) const {
+            CHECK(double_map_violations == 0);
+            CHECK(bad_unmap_mismatches == 0);
+            CHECK(bad_release_mismatches == 0);
+            CHECK(gov.mapped_page_count() == mapped_count);
+            CHECK(gov.stats().mapped_pages == mapped_count);
+            for (uint32_t pid = 0; pid < kMaxPages; ++pid) {
+                if (mapped_va[pid] != 0) {
+                    const auto got = gov.mapped_va_epoch(pid);
+                    CHECK(got.has_value() && *got == mapped_va[pid]);
+                }
+            }
+        }
+    };
+
+    // ---- 1. Boundary 1: arm real `bad_alloc` inside `map_page` at EVERY page k in 0..4 ----
+    {
+        ZeroAllocVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+        for (int arm_k = 0; arm_k < 5; ++arm_k) {
+            ledger.map_calls = 0;
+            ledger.arm_fault_on_map_call = arm_k;
+            int allocs_after_map = -1;
+            int fails_after_map = -1;
+            LendSlotResult r{};
+            {
+                ScopedAllocFault scope(0, /*arm_now=*/false);
+                r = gov.lend_expert_slot(300u + static_cast<uint32_t>(arm_k));
+                allocs_after_map = ScopedAllocFault::alloc_count();
+                fails_after_map = ScopedAllocFault::fail_count();
+                ScopedAllocFault::disarm();
+            }
+            ledger.arm_fault_on_map_call = -1;
+            CHECK(r.status == VmmLendStatus::Ok);
+            CHECK(r.page_tokens.size() == 5u);
+            CHECK(allocs_after_map == 0);
+            CHECK(fails_after_map == 0);
+            CHECK(ledger.mapped_count == 5u);
+            CHECK(ledger.live_imported_count == 1u);
+            CHECK(!gov.is_drained());
+            ledger.verify_matches(gov);
+
+            CHECK(gov.revoke_lent_slot(r.handle) == VmmLendStatus::Ok);
+            CHECK(ledger.mapped_count == 0u);
+            CHECK(ledger.live_imported_count == 0u);
+            CHECK(gov.is_drained());
+            ledger.verify_matches(gov);
+        }
+        CHECK(gov.drain_for_teardown() == VmmLendStatus::Ok);
+        CHECK(gov.is_drained());
+        CHECK(ledger.unclean_teardown_calls == 0);
+    }
+
+    // ---- 2. Boundary 1: exhaustive pre-map `operator new` `bad_alloc` sweep + mid-batch map throw ----
+    {
+        ZeroAllocVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+        const uint32_t free0 = gov.stats().free_pages;
+
+        int pre_map_bad_allocs = 0;
+        bool eventually_succeeded = false;
+        for (int fail_after = 0; fail_after < 20; ++fail_after) {
+            ledger.map_calls = 0;
+            ledger.import_calls = 0;
+            ledger.release_calls = 0;
+            bool threw = false;
+            LendSlotResult r{};
+            {
+                ScopedAllocFault scope(fail_after, /*arm_now=*/true);
+                try {
+                    r = gov.lend_expert_slot(400u + static_cast<uint32_t>(fail_after));
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                ScopedAllocFault::disarm();
+            }
+            if (threw) {
+                ++pre_map_bad_allocs;
+                // Must NEVER map a page or import a handle when pre-map allocation throws!
+                CHECK(ledger.map_calls == 0);
+                CHECK(ledger.import_calls == 0);
+                CHECK(ledger.release_calls == 0);
+                CHECK(ledger.mapped_count == 0u);
+                CHECK(gov.mapped_page_count() == 0u);
+                CHECK(gov.stats().lent_pages == 0u);
+                CHECK(gov.stats().published_pages == 0u);
+                CHECK(gov.stats().lent_published_slots == 0u);
+                CHECK(gov.stats().free_pages == free0);
+            } else {
+                CHECK(r.status == VmmLendStatus::Ok);
+                CHECK(ledger.mapped_count == 5u && ledger.live_imported_count == 1u);
+                CHECK(gov.revoke_lent_slot(r.handle) == VmmLendStatus::Ok);
+                eventually_succeeded = true;
+                break;
+            }
+        }
+        CHECK(pre_map_bad_allocs >= 3); // rec.pages, mapped, tokens, slots.emplace all exercised!
+        CHECK(eventually_succeeded);
+        ledger.verify_matches(gov);
+
+        // Mid-batch `bad_alloc` thrown inside `map_page` on page k=1..4 -> rollback unmaps all k prior pages
+        // with ZERO heap allocations during rollback unwind!
+        for (int fail_k = 1; fail_k < 5; ++fail_k) {
+            ledger.map_calls = 0;
+            ledger.unmap_calls = 0;
+            ledger.import_calls = 0;
+            ledger.throw_bad_alloc_on_map_call = fail_k;
+            bool threw = false;
+            int rollback_allocs = -1;
+            {
+                ScopedAllocFault scope(0, /*arm_now=*/false);
+                try {
+                    (void)gov.lend_expert_slot(450u + static_cast<uint32_t>(fail_k));
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                rollback_allocs = ScopedAllocFault::alloc_count();
+                ScopedAllocFault::disarm();
+            }
+            ledger.throw_bad_alloc_on_map_call = -1;
+            CHECK(threw);
+            CHECK(rollback_allocs == 0);
+            CHECK(ledger.unmap_calls == fail_k);
+            CHECK(ledger.import_calls == 0);
+            CHECK(ledger.mapped_count == 0u);
+            CHECK(ledger.live_imported_count == 0u);
+            CHECK(gov.mapped_page_count() == 0u);
+            CHECK(gov.stats().lent_pages == 0u);
+            CHECK(gov.stats().free_pages == free0);
+            ledger.verify_matches(gov);
+        }
+        CHECK(gov.drain_for_teardown() == VmmLendStatus::Ok);
+    }
+
+    // ---- 3. Boundary 2: post-import zero-alloc publication + explicit release_handle rollback ----
+    {
+        ZeroAllocVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(40, 2), ledger.ops());
+        const uint32_t free0 = gov.stats().free_pages;
+
+        // (a) Arm `bad_alloc` inside `import_handle` right before returning true -> noexcept commit succeeds!
+        ledger.arm_fault_on_import = true;
+        int allocs_after_import = -1;
+        LendSlotResult ok_slot{};
+        {
+            ScopedAllocFault scope(0, /*arm_now=*/false);
+            ok_slot = gov.lend_expert_slot(500);
+            allocs_after_import = ScopedAllocFault::alloc_count();
+            ScopedAllocFault::disarm();
+        }
+        ledger.arm_fault_on_import = false;
+        CHECK(ok_slot.status == VmmLendStatus::Ok);
+        CHECK(allocs_after_import == 0);
+        CHECK(ledger.live_imported_count == 1u);
+        CHECK(gov.revoke_lent_slot(ok_slot.handle) == VmmLendStatus::Ok);
+        CHECK(ledger.live_imported_count == 0u);
+        CHECK(gov.stats().external_handles_released == 1u);
+        ledger.verify_matches(gov);
+
+        // (b) Post-import publication fault ("lend_post_import") while `operator new` is armed ->
+        //     rollback calls `release_handle` BEFORE unmapping all 5 pages with ZERO allocations!
+        ledger.arm_fault_on_import = true;
+        ledger.throw_post_import_fault = true;
+        ledger.saw_release_while_pages_still_mapped = false;
+        const int rel_before = ledger.release_calls;
+        bool caught = false;
+        int rollback_allocs = -1;
+        {
+            ScopedAllocFault scope(0, /*arm_now=*/false);
+            try {
+                (void)gov.lend_expert_slot(501);
+            } catch (const std::bad_alloc&) {
+                caught = true;
+            }
+            rollback_allocs = ScopedAllocFault::alloc_count();
+            ScopedAllocFault::disarm();
+        }
+        ledger.arm_fault_on_import = false;
+        ledger.throw_post_import_fault = false;
+        CHECK(caught);
+        CHECK(rollback_allocs == 0);
+        CHECK(ledger.release_calls == rel_before + 1);
+        CHECK(ledger.saw_release_while_pages_still_mapped);
+        CHECK(ledger.live_imported_count == 0u);
+        CHECK(ledger.mapped_count == 0u);
+        CHECK(gov.mapped_page_count() == 0u);
+        CHECK(gov.stats().free_pages == free0);
+        CHECK(gov.stats().lent_published_slots == 0u);
+        CHECK(gov.stats().external_handles_released == 2u);
+        ledger.verify_matches(gov);
+
+        // (c) Multi-slot lend + LRU KV-grow reclaim + shutdown -> exact 1:1 import <-> release balance!
+        for (uint32_t i = 0; i < 4; ++i) {
+            CHECK(gov.lend_expert_slot(510 + i).status == VmmLendStatus::Ok);
+        }
+        CHECK(ledger.live_imported_count == 4u);
+        CHECK(gov.grow_kv_committed(25) == VmmLendStatus::Ok);
+        CHECK(ledger.live_imported_count == gov.stats().lent_published_slots);
+        CHECK(gov.drain_for_teardown() == VmmLendStatus::Ok);
+        CHECK(ledger.live_imported_count == 0u);
+        CHECK(ledger.mapped_count == 0u);
+        CHECK(ledger.import_calls == ledger.release_calls);
+        ledger.verify_matches(gov);
+    }
+
+    // ---- 4. Boundary 3: explicit drain & ownership discipline on teardown ----
+    // (a) Clean RAII teardown (no manual shutdown call): drains all quiescent slots & handles cleanly!
+    {
+        ZeroAllocVmmLedger ledger;
+        {
+            Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+            auto s0 = gov.lend_expert_slot(600);
+            auto s1 = gov.lend_expert_slot(601);
+            CHECK(s0.status == VmmLendStatus::Ok && s1.status == VmmLendStatus::Ok);
+            CHECK(gov.record_producer_fences(s0.handle, 5, 3) == VmmLendStatus::Ok);
+            gov.advance_completed_fences(5, 3);
+            CHECK(ledger.mapped_count == 10u && ledger.live_imported_count == 2u);
+            // Destructor runs here -> must explicitly release both handles and unmap all 10 pages!
+        }
+        CHECK(ledger.unclean_teardown_calls == 0);
+        CHECK(ledger.mapped_count == 0u);
+        CHECK(ledger.live_imported_count == 0u);
+        CHECK(ledger.bad_unmap_mismatches == 0);
+        CHECK(ledger.bad_release_mismatches == 0);
+    }
+
+    // (b) Unclean RAII teardown with incomplete fence -> fires `on_unclean_teardown(5, FenceNotCompleted)`!
+    {
+        ZeroAllocVmmLedger ledger;
+        {
+            Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+            auto s0 = gov.lend_expert_slot(610);
+            CHECK(s0.status == VmmLendStatus::Ok);
+            CHECK(gov.record_producer_fences(s0.handle, /*compute=*/42, /*bcs=*/0) == VmmLendStatus::Ok);
+            // Destroy without completing compute fence 42 -> must NOT silently drop 5 live mappings!
+        }
+        CHECK(ledger.unclean_teardown_calls == 1);
+        CHECK(ledger.last_unclean_remaining_mapped == 5u);
+        CHECK(ledger.last_unclean_status == VmmLendStatus::FenceNotCompleted);
+    }
+
+    // (c) Unclean RAII teardown with active batch pin lease -> fires `on_unclean_teardown(5, NotQuiescent)`!
+    {
+        ZeroAllocVmmLedger ledger;
+        ExpertBatchPinLease dangling_lease;
+        {
+            Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+            auto s0 = gov.lend_expert_slot(620);
+            CHECK(s0.status == VmmLendStatus::Ok);
+            const std::vector<PublishedSlotHandle> batch = {s0.handle};
+            auto pin = gov.pin_routed_expert_batch(batch);
+            CHECK(pin.status == VmmLendStatus::Ok);
+            dangling_lease = std::move(pin.lease);
+            // Destroy governor while lease is still held!
+        }
+        CHECK(ledger.unclean_teardown_calls == 1);
+        CHECK(ledger.last_unclean_remaining_mapped == 5u);
+        CHECK(ledger.last_unclean_status == VmmLendStatus::NotQuiescent);
+        // Releasing expired lease afterwards must remain safe (weak_ptr prevents UAF)!
+        dangling_lease.reset();
+        CHECK(!dangling_lease.valid());
+    }
+
+    // (d) Unclean RAII teardown with partial unmap failure -> releases handle & fires `on_unclean_teardown(1, UnmapFailed)`!
+    {
+        ZeroAllocVmmLedger ledger;
+        {
+            Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ledger.ops());
+            auto s0 = gov.lend_expert_slot(630);
+            CHECK(s0.status == VmmLendStatus::Ok);
+            ledger.unmap_calls = 0;
+            ledger.unmap_false_at = 2;
+            // Destructor unmaps 4/5 pages, releases external handle, and reports 1 stuck page loudly!
+        }
+        CHECK(ledger.unclean_teardown_calls == 1);
+        CHECK(ledger.last_unclean_remaining_mapped == 1u);
+        CHECK(ledger.last_unclean_status == VmmLendStatus::UnmapFailed);
+        CHECK(ledger.live_imported_count == 0u);
+        CHECK(ledger.mapped_count == 1u);
+    }
+
+    // ---- 5. Zero-page post-alloc boundary in `grow_kv_committed()` ----
+    {
+        ZeroAllocVmmLedger ledger;
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(25, 2), ledger.ops());
+        ledger.zero_calls = 0;
+        ledger.arm_fault_on_zero_call = 0;
+        int allocs_after_zero = -1;
+        VmmLendStatus st = VmmLendStatus::Disabled;
+        {
+            ScopedAllocFault scope(0, /*arm_now=*/false);
+            st = gov.grow_kv_committed(8);
+            allocs_after_zero = ScopedAllocFault::alloc_count();
+            ScopedAllocFault::disarm();
+        }
+        ledger.arm_fault_on_zero_call = -1;
+        CHECK(st == VmmLendStatus::Ok);
+        CHECK(allocs_after_zero == 0);
+        CHECK(gov.stats().kv_committed_pages == 8u);
+        CHECK(gov.all_kv_committed_pages_zeroed());
+        CHECK(gov.drain_for_teardown() == VmmLendStatus::Ok);
+        CHECK(gov.is_drained());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -650,6 +1176,7 @@ int main() {
     test_growth_shrink_prefix_restore_restart_and_hot_floor();
     test_pins_dual_fences_fault_rollbacks_foreign_and_tsan();
     test_wave_ax_map_ledger_quiescent_teardown_and_throwing_zero();
+    test_wave_db_real_bad_alloc_boundaries_and_teardown_discipline();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);

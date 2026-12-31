@@ -1,0 +1,1620 @@
+{
+  "schema_version": "v2.11-turind8-wavedy-6x1-receipt",
+  "wave": "b70-wavedx-6x1-sticky-2x-and-wavedy-proxy-turind8",
+  "host": "steve-TURIND8-2L2T",
+  "timestamp_utc": "2026-12-30T23:36:43.323074+00:00",
+  "head_commit": "e908817c2c2ccd68315def9b20bf2b05d9bc05c7",
+  "head_includes": [
+    "709e27a4 (Wave DX: b70d WS reverse proxy & ReplicaPool sticky DP routing)",
+    "9c0f1b4f (Wave DY: b70d proxy session/vision header parity & native omni audio UX)",
+    "e908817c (Wave DZ: accept /v1/realtime on native omni workers without --voice-server)"
+  ],
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "engine_binary_note": "Pinned pre-Wave-2/3 binary symlink-bundled with HEAD cli/b70 + arcane/serve; zero C++ compiles.",
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_pre": "s=6bd30a0fa64c403f890aac797e458158;i=7bdd03;b=b687bd06aa244071a66781c6ee32399a;m=19c77b164a;t=663e1debc8323;x=556470d9b46053d9",
+    "journal_fault_count_pre": 14,
+    "journal_fault_count_post": 14,
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_post_wave_mib": 3910.0,
+    "absolute_path_substrings": 0
+  },
+  "findings": [
+    {
+      "id": "slots1_unconditional_reset_no_prefix_reuse",
+      "severity": "high",
+      "component": "arcane/serve/universal_server.py",
+      "lines": "9005-9053,16201-16204,16564",
+      "summary": "Even with 100% sticky DP pinning (12/12 hits, 0 fallbacks, 6/6 sessions pinned across 3 auto-prefix + 3 explicit X-Arcane-Session-Id), --slots 1 caches 0/95,784 (T2) and 0/142,448 (T3) tokens because WideScheduler/wide_cache is disabled when slots=1 and universal_server.py issues an unconditional R reset before every turn unless BOTH --prefix-cache-dir AND X-Arcane-Session (not just X-Arcane-Session-Id) are supplied."
+    },
+    {
+      "id": "wide_cache_t3_restores_t1_only",
+      "severity": "medium",
+      "component": "WideScheduler wide_cache",
+      "summary": "In the --slots 4 6x3 companion control (1 session/replica, zero eviction), wide_cache restored 48,937/95,784 tokens (51.09% = 100.0% of Turn 1) on Turn 2 (1.847x vs projected cold prefill, -32.4% wall time vs slots=1), but on Turn 3 restored the exact same 48,937 tokens (34.35% = Turn 1 only, 0% of Turn 2 delta), leaving Turn 2->3 growth uncached."
+    }
+  ],
+  "part1a_muse_6x1_slots1": {
+    "label": "requested_6x1_slots1_sticky",
+    "slots_per_replica": 1,
+    "replicas": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "quality": "balanced",
+    "tool_dialect": "muse_atem",
+    "host_cache_mb": 256,
+    "reasoning_effort": "low",
+    "max_tokens": 512,
+    "head_commit": "e908817c2c2ccd68315def9b20bf2b05d9bc05c7",
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "sticky_hits_total": 12,
+    "sticky_fallbacks_total": 0,
+    "all_sessions_pinned": true,
+    "unique_t1_replicas": 6,
+    "per_session_pinning": {
+      "muse6x1_00": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "3",
+          "3",
+          "3"
+        ],
+        "pinned": true
+      },
+      "muse6x1_01": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "4",
+          "4",
+          "4"
+        ],
+        "pinned": true
+      },
+      "muse6x1_02": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "1",
+          "1",
+          "1"
+        ],
+        "pinned": true
+      },
+      "muse6x1_03": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "replicas_t1_t2_t3": [
+          "5",
+          "5",
+          "5"
+        ],
+        "pinned": true
+      },
+      "muse6x1_04": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "replicas_t1_t2_t3": [
+          "2",
+          "2",
+          "2"
+        ],
+        "pinned": true
+      },
+      "muse6x1_05": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "replicas_t1_t2_t3": [
+          "0",
+          "0",
+          "0"
+        ],
+        "pinned": true
+      }
+    },
+    "ttft_speedups": {
+      "t1_mean_ttft_ms_per_prompt_tok": 0.5809,
+      "t2_raw_ttft_ratio_t1_over_t2": 0.523,
+      "t3_raw_ttft_ratio_t1_over_t3": 0.342,
+      "t2_projected_cold_ttft_ms": 9273.61,
+      "t3_projected_cold_ttft_ms": 13791.51,
+      "t2_speedup_vs_projected_cold": 1.024,
+      "t3_speedup_vs_projected_cold": 0.995,
+      "t2_eff_prompt_tok_per_s_ttft": 1763.0,
+      "t3_eff_prompt_tok_per_s_ttft": 1712.7
+    },
+    "total_requests": 18,
+    "http_200_count": 18,
+    "pass_count": 18,
+    "cross_bleed_count": 0,
+    "total_prompt_tokens": 287169,
+    "total_completion_tokens": 1355,
+    "fdinfo_ready_gib": {
+      "r0": 14.723,
+      "r1": 14.723,
+      "r2": 14.723,
+      "r3": 14.723,
+      "r4": 14.723,
+      "r5": 14.723
+    },
+    "fdinfo_post_gib": {
+      "r0": 14.832,
+      "r1": 14.832,
+      "r2": 14.832,
+      "r3": 14.832,
+      "r4": 14.832,
+      "r5": 14.832
+    },
+    "mem_avail_before_mib": 4651.8,
+    "mem_avail_ready_mib": 3071.8,
+    "mem_avail_min_mib": 1481.0,
+    "mem_avail_after_mib": 4761.7,
+    "total_process_elapsed_s": 80.01,
+    "orphans_after_exit": [],
+    "turn_summaries": [
+      {
+        "turn": 1,
+        "wall_s": 6.544,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 48937,
+        "mean_prompt_tokens": 8156.2,
+        "total_completion_tokens": 358,
+        "usage_cached_tokens_sum": 0,
+        "usage_cached_pct": 0.0,
+        "wide_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 0,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 4738.0,
+        "min_ttft_ms": 4347.61,
+        "max_ttft_ms": 4949.69,
+        "e2e_input_goodput_tok_s": 7477.77,
+        "agg_decode_goodput_tok_s": 54.7,
+        "per_replica_requests_cum": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 24475,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 4787.72,
+            "replicas": [
+              "3",
+              "4",
+              "1"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 24462,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 4688.27,
+            "replicas": [
+              "5",
+              "2",
+              "0"
+            ]
+          }
+        }
+      },
+      {
+        "turn": 2,
+        "wall_s": 10.967,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 95784,
+        "mean_prompt_tokens": 15964.0,
+        "total_completion_tokens": 361,
+        "usage_cached_tokens_sum": 0,
+        "usage_cached_pct": 0.0,
+        "wide_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 6,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 9055.2,
+        "min_ttft_ms": 8368.06,
+        "max_ttft_ms": 9351.7,
+        "e2e_input_goodput_tok_s": 8734.08,
+        "agg_decode_goodput_tok_s": 32.92,
+        "per_replica_requests_cum": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 47875,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 9099.61,
+            "replicas": [
+              "3",
+              "4",
+              "1"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 47909,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 9010.79,
+            "replicas": [
+              "5",
+              "2",
+              "0"
+            ]
+          }
+        }
+      },
+      {
+        "turn": 3,
+        "wall_s": 17.264,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 142448,
+        "mean_prompt_tokens": 23741.3,
+        "total_completion_tokens": 636,
+        "usage_cached_tokens_sum": 0,
+        "usage_cached_pct": 0.0,
+        "wide_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 6,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 13861.69,
+        "min_ttft_ms": 12811.91,
+        "max_ttft_ms": 14343.98,
+        "e2e_input_goodput_tok_s": 8251.35,
+        "agg_decode_goodput_tok_s": 36.84,
+        "per_replica_requests_cum": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 71241,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 13947.66,
+            "replicas": [
+              "3",
+              "4",
+              "1"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 71207,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 13775.72,
+            "replicas": [
+              "5",
+              "2",
+              "0"
+            ]
+          }
+        }
+      }
+    ],
+    "requests": [
+      {
+        "request_id": "muse6x1_00_t1",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8166,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 4526.06,
+        "latency_ms": 6087.87,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t1",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8141,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 4887.42,
+        "latency_ms": 6462.08,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t1",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8168,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 4949.69,
+        "latency_ms": 6530.82,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t1",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8149,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 4780.1,
+        "latency_ms": 6358.55,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t1",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8155,
+        "cached_tokens": 0,
+        "completion_tokens": 61,
+        "ttft_ms": 4937.11,
+        "latency_ms": 6543.87,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t1",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8158,
+        "cached_tokens": 0,
+        "completion_tokens": 57,
+        "ttft_ms": 4347.61,
+        "latency_ms": 5825.42,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_00_t2",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15974,
+        "cached_tokens": 0,
+        "completion_tokens": 63,
+        "ttft_ms": 8766.28,
+        "latency_ms": 10421.57,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t2",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15928,
+        "cached_tokens": 0,
+        "completion_tokens": 55,
+        "ttft_ms": 9245.53,
+        "latency_ms": 10693.78,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t2",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15973,
+        "cached_tokens": 0,
+        "completion_tokens": 63,
+        "ttft_ms": 9287.01,
+        "latency_ms": 10966.06,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t2",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15982,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 9312.62,
+        "latency_ms": 10911.91,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t2",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15974,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 9351.7,
+        "latency_ms": 10948.2,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t2",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15953,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 8368.06,
+        "latency_ms": 9931.76,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_00_t3",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23747,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 13423.0,
+        "latency_ms": 16298.71,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t3",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23707,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 14158.6,
+        "latency_ms": 17066.28,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t3",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23787,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 14261.37,
+        "latency_ms": 17184.11,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t3",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23742,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 14171.26,
+        "latency_ms": 17082.12,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t3",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23747,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 14343.98,
+        "latency_ms": 17262.92,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t3",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23718,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "ttft_ms": 12811.91,
+        "latency_ms": 15663.59,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      }
+    ]
+  },
+  "part1b_muse_6x4_slots4_ctrl": {
+    "label": "companion_6x3_slots4_wide_cache_ctrl",
+    "slots_per_replica": 4,
+    "replicas": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "quality": "balanced",
+    "tool_dialect": "muse_atem",
+    "host_cache_mb": 256,
+    "reasoning_effort": "low",
+    "max_tokens": 512,
+    "head_commit": "e908817c2c2ccd68315def9b20bf2b05d9bc05c7",
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "sticky_hits_total": 12,
+    "sticky_fallbacks_total": 0,
+    "all_sessions_pinned": true,
+    "unique_t1_replicas": 6,
+    "per_session_pinning": {
+      "muse6x1_00": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "1",
+          "1",
+          "1"
+        ],
+        "pinned": true
+      },
+      "muse6x1_01": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "4",
+          "4",
+          "4"
+        ],
+        "pinned": true
+      },
+      "muse6x1_02": {
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "replicas_t1_t2_t3": [
+          "5",
+          "5",
+          "5"
+        ],
+        "pinned": true
+      },
+      "muse6x1_03": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "replicas_t1_t2_t3": [
+          "3",
+          "3",
+          "3"
+        ],
+        "pinned": true
+      },
+      "muse6x1_04": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "replicas_t1_t2_t3": [
+          "2",
+          "2",
+          "2"
+        ],
+        "pinned": true
+      },
+      "muse6x1_05": {
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "replicas_t1_t2_t3": [
+          "0",
+          "0",
+          "0"
+        ],
+        "pinned": true
+      }
+    },
+    "ttft_speedups": {
+      "t1_mean_ttft_ms_per_prompt_tok": 0.609,
+      "t2_raw_ttft_ratio_t1_over_t2": 0.944,
+      "t3_raw_ttft_ratio_t1_over_t3": 0.465,
+      "t2_projected_cold_ttft_ms": 9721.38,
+      "t3_projected_cold_ttft_ms": 14457.42,
+      "t2_speedup_vs_projected_cold": 1.847,
+      "t3_speedup_vs_projected_cold": 1.353,
+      "t2_eff_prompt_tok_per_s_ttft": 3032.8,
+      "t3_eff_prompt_tok_per_s_ttft": 2222.6
+    },
+    "total_requests": 18,
+    "http_200_count": 18,
+    "pass_count": 18,
+    "cross_bleed_count": 0,
+    "total_prompt_tokens": 287169,
+    "total_completion_tokens": 1358,
+    "fdinfo_ready_gib": {
+      "r0": 16.855,
+      "r1": 16.855,
+      "r2": 16.855,
+      "r3": 16.855,
+      "r4": 16.855,
+      "r5": 16.855
+    },
+    "fdinfo_post_gib": {
+      "r0": 16.963,
+      "r1": 16.963,
+      "r2": 16.963,
+      "r3": 16.963,
+      "r4": 16.963,
+      "r5": 16.963
+    },
+    "mem_avail_before_mib": 5628.8,
+    "mem_avail_ready_mib": 3900.6,
+    "mem_avail_min_mib": 1551.0,
+    "mem_avail_after_mib": 4691.9,
+    "total_process_elapsed_s": 74.97,
+    "orphans_after_exit": [],
+    "turn_summaries": [
+      {
+        "turn": 1,
+        "wall_s": 6.809,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 48937,
+        "mean_prompt_tokens": 8156.2,
+        "total_completion_tokens": 358,
+        "usage_cached_tokens_sum": 0,
+        "usage_cached_pct": 0.0,
+        "wide_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 0,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 4966.77,
+        "min_ttft_ms": 4674.57,
+        "max_ttft_ms": 5117.97,
+        "e2e_input_goodput_tok_s": 7187.35,
+        "agg_decode_goodput_tok_s": 52.58,
+        "per_replica_requests_cum": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 24475,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 5072.49,
+            "replicas": [
+              "1",
+              "4",
+              "5"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 24462,
+            "cached_tokens_sum": 0,
+            "cached_pct": 0.0,
+            "mean_ttft_ms": 4861.05,
+            "replicas": [
+              "3",
+              "2",
+              "0"
+            ]
+          }
+        }
+      },
+      {
+        "turn": 2,
+        "wall_s": 7.414,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 95784,
+        "mean_prompt_tokens": 15964.0,
+        "total_completion_tokens": 364,
+        "usage_cached_tokens_sum": 48937,
+        "usage_cached_pct": 51.09,
+        "wide_cache_restored_delta": 48937,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 6,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 5263.73,
+        "min_ttft_ms": 4955.63,
+        "max_ttft_ms": 5562.28,
+        "e2e_input_goodput_tok_s": 12918.9,
+        "agg_decode_goodput_tok_s": 49.09,
+        "per_replica_requests_cum": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 47875,
+            "cached_tokens_sum": 24475,
+            "cached_pct": 51.12,
+            "mean_ttft_ms": 5396.31,
+            "replicas": [
+              "1",
+              "4",
+              "5"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 47909,
+            "cached_tokens_sum": 24462,
+            "cached_pct": 51.06,
+            "mean_ttft_ms": 5131.15,
+            "replicas": [
+              "3",
+              "2",
+              "0"
+            ]
+          }
+        }
+      },
+      {
+        "turn": 3,
+        "wall_s": 14.507,
+        "http_200_count": 6,
+        "pass_count": 6,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 142448,
+        "mean_prompt_tokens": 23741.3,
+        "total_completion_tokens": 636,
+        "usage_cached_tokens_sum": 48937,
+        "usage_cached_pct": 34.35,
+        "wide_cache_restored_delta": 48937,
+        "host_cache_hits_delta": 0,
+        "host_cache_restored_delta": 0,
+        "sticky_hits_delta": 6,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 10681.63,
+        "min_ttft_ms": 10080.2,
+        "max_ttft_ms": 11194.96,
+        "e2e_input_goodput_tok_s": 9819.57,
+        "agg_decode_goodput_tok_s": 43.84,
+        "per_replica_requests_cum": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "by_routing_mode": {
+          "auto_prefix": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 71241,
+            "cached_tokens_sum": 24475,
+            "cached_pct": 34.36,
+            "mean_ttft_ms": 10933.53,
+            "replicas": [
+              "1",
+              "4",
+              "5"
+            ]
+          },
+          "explicit_session_id": {
+            "count": 3,
+            "pass_count": 3,
+            "prompt_tokens_sum": 71207,
+            "cached_tokens_sum": 24462,
+            "cached_pct": 34.35,
+            "mean_ttft_ms": 10429.74,
+            "replicas": [
+              "3",
+              "2",
+              "0"
+            ]
+          }
+        }
+      }
+    ],
+    "requests": [
+      {
+        "request_id": "muse6x1_00_t1",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8166,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 5068.62,
+        "latency_ms": 6752.98,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t1",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8141,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 5030.88,
+        "latency_ms": 6707.03,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t1",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8168,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 5117.97,
+        "latency_ms": 6802.59,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t1",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8149,
+        "cached_tokens": 0,
+        "completion_tokens": 60,
+        "ttft_ms": 4809.38,
+        "latency_ms": 6466.37,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t1",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8155,
+        "cached_tokens": 0,
+        "completion_tokens": 61,
+        "ttft_ms": 5099.21,
+        "latency_ms": 6808.21,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t1",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 1,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 8158,
+        "cached_tokens": 0,
+        "completion_tokens": 57,
+        "ttft_ms": 4674.57,
+        "latency_ms": 6236.86,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_00_t2",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15974,
+        "cached_tokens": 8166,
+        "completion_tokens": 63,
+        "ttft_ms": 5348.83,
+        "latency_ms": 7204.47,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t2",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15928,
+        "cached_tokens": 8141,
+        "completion_tokens": 55,
+        "ttft_ms": 5277.83,
+        "latency_ms": 6873.99,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t2",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15973,
+        "cached_tokens": 8168,
+        "completion_tokens": 63,
+        "ttft_ms": 5562.28,
+        "latency_ms": 7414.16,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t2",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15982,
+        "cached_tokens": 8149,
+        "completion_tokens": 60,
+        "ttft_ms": 5076.96,
+        "latency_ms": 6800.58,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t2",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15974,
+        "cached_tokens": 8155,
+        "completion_tokens": 60,
+        "ttft_ms": 5360.85,
+        "latency_ms": 7121.18,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t2",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 2,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 15953,
+        "cached_tokens": 8158,
+        "completion_tokens": 63,
+        "ttft_ms": 4955.63,
+        "latency_ms": 6766.77,
+        "finish_reason": "stop",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_00_t3",
+        "session_id": "muse6x1_00",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "1",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23747,
+        "cached_tokens": 8166,
+        "completion_tokens": 106,
+        "ttft_ms": 10858.93,
+        "latency_ms": 14181.8,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_01_t3",
+        "session_id": "muse6x1_01",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "4",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23707,
+        "cached_tokens": 8141,
+        "completion_tokens": 106,
+        "ttft_ms": 10746.69,
+        "latency_ms": 14047.37,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_02_t3",
+        "session_id": "muse6x1_02",
+        "routing_mode": "auto_prefix",
+        "explicit_header": null,
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "5",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23787,
+        "cached_tokens": 8168,
+        "completion_tokens": 106,
+        "ttft_ms": 11194.96,
+        "latency_ms": 14505.52,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_03_t3",
+        "session_id": "muse6x1_03",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-03",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "3",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23742,
+        "cached_tokens": 8149,
+        "completion_tokens": 106,
+        "ttft_ms": 10312.07,
+        "latency_ms": 13551.3,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_04_t3",
+        "session_id": "muse6x1_04",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-04",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "2",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23747,
+        "cached_tokens": 8155,
+        "completion_tokens": 106,
+        "ttft_ms": 10896.94,
+        "latency_ms": 14216.87,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      },
+      {
+        "request_id": "muse6x1_05_t3",
+        "session_id": "muse6x1_05",
+        "routing_mode": "explicit_session_id",
+        "explicit_header": "sess-muse-05",
+        "turn": 3,
+        "http_status": 200,
+        "x_arcane_replica": "0",
+        "x_arcane_prefix_restored": null,
+        "prompt_tokens": 23718,
+        "cached_tokens": 8158,
+        "completion_tokens": 106,
+        "ttft_ms": 10080.2,
+        "latency_ms": 13312.74,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "cross_bleed": [],
+        "decoys_found": []
+      }
+    ]
+  },
+  "slots1_vs_slots4_delta": {
+    "t2_cached_tokens_slots1": 0,
+    "t2_cached_tokens_slots4": 48937,
+    "t2_wall_s_slots1": 10.967,
+    "t2_wall_s_slots4": 7.414,
+    "t2_wall_reduction_pct": 32.4,
+    "t2_ttft_ms_slots1": 9055.2,
+    "t2_ttft_ms_slots4": 5263.73,
+    "t2_ttft_speedup_slots4_vs_slots1": 1.72,
+    "t3_cached_tokens_slots1": 0,
+    "t3_cached_tokens_slots4": 48937,
+    "t3_wall_s_slots1": 17.264,
+    "t3_wall_s_slots4": 14.507,
+    "t3_wall_reduction_pct": 15.97,
+    "t3_ttft_ms_slots1": 13861.69,
+    "t3_ttft_ms_slots4": 10681.63,
+    "t3_ttft_speedup_slots4_vs_slots1": 1.298
+  },
+  "part2_card4_omni_wavedy_wavedz": {
+    "binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); no vision speed claims",
+    "vision_speed_claims": false,
+    "head_commit": "e908817c2c2ccd68315def9b20bf2b05d9bc05c7",
+    "health_ready_summary": {
+      "status": "ready",
+      "native_omni": true,
+      "native_audio": "MiniCPM-o-5_5-audio-F16.gguf",
+      "native_tts": "MiniCPM-o-5_5-tts-F16.gguf",
+      "native_token2wav": "token2wav-gguf",
+      "tts": {
+        "enabled": false
+      },
+      "vision_max_slice_nums_default": 9,
+      "voice_server": null
+    },
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "fdinfo_ready_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 23.962,
+      "r5": 0.002
+    },
+    "fdinfo_post_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 24.08,
+      "r5": 0.002
+    },
+    "mem_avail_before_mib": 4695.9,
+    "mem_avail_ready_mib": 4214.2,
+    "mem_avail_min_mib": 4059.0,
+    "mem_avail_after_mib": 5302.9,
+    "total_process_elapsed_s": 19.72,
+    "orphans_after_exit": [],
+    "cors_preflight": {
+      "status": 204,
+      "allow_headers": "Content-Type, Authorization, X-Arcane-Session, X-Arcane-Session-Id, X-Session-Id, X-OpenAI-Session-Id",
+      "expose_headers": "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, X-Arcane-Warning, X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend",
+      "has_x_arcane_session_id_allowed": true,
+      "all_6_vision_headers_exposed": true
+    },
+    "vision_header_check": {
+      "expected_6": [
+        "x-arcane-max-slice-nums",
+        "x-arcane-vision-rows",
+        "x-arcane-vision-cached",
+        "x-arcane-vision-chunks",
+        "x-arcane-vision-encode-ms",
+        "x-arcane-vision-vit-ms"
+      ],
+      "vis1_present": {
+        "x-arcane-max-slice-nums": true,
+        "x-arcane-vision-rows": true,
+        "x-arcane-vision-cached": true,
+        "x-arcane-vision-chunks": true,
+        "x-arcane-vision-encode-ms": true,
+        "x-arcane-vision-vit-ms": false
+      },
+      "vis2_present": {
+        "x-arcane-max-slice-nums": true,
+        "x-arcane-vision-rows": true,
+        "x-arcane-vision-cached": true,
+        "x-arcane-vision-chunks": true,
+        "x-arcane-vision-encode-ms": false,
+        "x-arcane-vision-vit-ms": false
+      },
+      "vis1_all_6_present": false,
+      "vis2_all_6_present": false
+    },
+    "vision_header_omission_note": "X-Arcane-Vision-Vit-Ms is exposed in CORS and omitted on both VIS1/VIS2 because vit_gpu_ms is null on the pinned pre-Wave-2/3 19b0c3d90312 binary; X-Arcane-Vision-Encode-Ms is emitted on fresh VIS1 (152.0000) and omitted on cached VIS2.",
+    "vision_fresh": {
+      "http_status": 200,
+      "x_arcane_headers": {
+        "X-Arcane-Trace-Id": "chatcmpl-cef9d617412e",
+        "X-Arcane-Replica": "0",
+        "X-Arcane-Max-Slice-Nums": "9",
+        "X-Arcane-Vision-Rows": "203",
+        "X-Arcane-Vision-Cached": "0",
+        "X-Arcane-Vision-Chunks": "63,70,70",
+        "X-Arcane-Vision-Encode-Ms": "152.0000"
+      },
+      "vision_meta": {
+        "image_count": 1,
+        "effective_max_slice_nums": 9,
+        "rows": 203,
+        "chunks": [
+          63,
+          70,
+          70
+        ],
+        "cached": false,
+        "vision_encode_ms": 152.0,
+        "vit_gpu_ms": null,
+        "images": [
+          {
+            "key": 249825401,
+            "effective_max_slice_nums": 9,
+            "rows": 203,
+            "chunks": [
+              63,
+              70,
+              70
+            ],
+            "cached": false,
+            "vision_encode_ms": 152.0,
+            "vit_gpu_ms": null
+          }
+        ]
+      },
+      "ttft_ms": 302.07,
+      "total_ms": 442.27,
+      "finish_reason": "stop",
+      "content": "Red circle, blue square. ARCANE-77",
+      "errors": []
+    },
+    "vision_repeat": {
+      "http_status": 200,
+      "x_arcane_headers": {
+        "X-Arcane-Trace-Id": "chatcmpl-a314aff02f56",
+        "X-Arcane-Replica": "0",
+        "X-Arcane-Max-Slice-Nums": "9",
+        "X-Arcane-Vision-Rows": "203",
+        "X-Arcane-Vision-Cached": "1",
+        "X-Arcane-Vision-Chunks": "63,70,70"
+      },
+      "vision_meta": {
+        "image_count": 1,
+        "effective_max_slice_nums": 9,
+        "rows": 203,
+        "chunks": [
+          63,
+          70,
+          70
+        ],
+        "cached": true,
+        "vision_encode_ms": null,
+        "vit_gpu_ms": null,
+        "images": [
+          {
+            "key": 249825401,
+            "effective_max_slice_nums": 9,
+            "rows": 203,
+            "chunks": [
+              63,
+              70,
+              70
+            ],
+            "cached": true,
+            "vision_encode_ms": null,
+            "vit_gpu_ms": null
+          }
+        ]
+      },
+      "ttft_ms": 78.28,
+      "total_ms": 161.8,
+      "finish_reason": "stop",
+      "content": "Red circle, blue square. ARCANE-77",
+      "errors": []
+    },
+    "audio_speech_probe": {
+      "status": 400,
+      "body_json": {
+        "error": {
+          "message": "Native omni speech towers (--tts/--token2wav) are loaded for turn-coupled/duplex voice (use /v1/realtime with --voice-server), not standalone /v1/audio/speech or /v1/audio/voices. Speech output requires --tts-helper tts[:<model>[@<device>]], --tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      }
+    },
+    "audio_voices_probe": {
+      "status": 400,
+      "body_json": {
+        "error": {
+          "message": "Native omni speech towers (--tts/--token2wav) are loaded for turn-coupled/duplex voice (use /v1/realtime with --voice-server), not standalone /v1/audio/speech or /v1/audio/voices. Speech output requires --tts-helper tts[:<model>[@<device>]], --tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      }
+    },
+    "audio_transcriptions_stream_probe": {
+      "status": 501,
+      "body_json": {
+        "error": {
+          "code": "voice_server_required",
+          "message": "This endpoint requires --voice-server http://HOST:PORT",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    "realtime_ws_dz": {
+      "upgraded_101": true,
+      "session_created": true,
+      "session_updated": true,
+      "audio_modality_error_code": "voice_server_required",
+      "audio_append_error_code": "voice_server_required",
+      "event_types": [
+        "session.created",
+        "session.updated",
+        "error",
+        "error",
+        "conversation.item.created",
+        "response.created",
+        "response.text.delta",
+        "response.text.done",
+        "response.done",
+        "conversation.item.created",
+        "response.created",
+        "response.text.delta",
+        "response.text.delta",
+        "response.text.done",
+        "response.done",
+        "error"
+      ],
+      "errors": [
+        {
+          "type": "error",
+          "event_id": "event_7c5fecb1313248a69414",
+          "error": {
+            "type": "invalid_request_error",
+            "code": "response_cancel_not_active",
+            "message": "There is no such active response",
+            "param": "response_id",
+            "event_id": null
+          }
+        }
+      ],
+      "status_line": "HTTP/1.1 101 Switching Protocols",
+      "handshake_headers": {
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Accept": "C1wlYBLATLUQvB8ibrmM9/YP/C0=",
+        "Sec-WebSocket-Protocol": "realtime"
+      },
+      "session_created_modalities": [
+        "text"
+      ],
+      "audio_modality_error_message": "Audio output over /v1/realtime requires --voice-server http://HOST:PORT (use modalities=[\"text\"] for native omni text/video sessions)",
+      "text_turn": {
+        "text": "HELLO_WAVEDZ",
+        "status": "completed",
+        "ttft_ms": 85.06,
+        "total_ms": 85.18,
+        "events": [
+          "conversation.item.created",
+          "response.created",
+          "response.text.delta",
+          "response.text.done",
+          "response.done"
+        ]
+      },
+      "cancel_turn": {
+        "cancel_sent": true,
+        "deltas_before_done": 2,
+        "status": "completed",
+        "events": [
+          "conversation.item.created",
+          "response.created",
+          "response.text.delta",
+          "response.text.delta",
+          "response.text.done",
+          "response.done"
+        ]
+      },
+      "recovery_turn": {
+        "text": "",
+        "status": null
+      }
+    },
+    "realtime_cancel_race_note": "MiniCPM-o-5.5 completed 2 text deltas and emitted response.done before the client's response.cancel frame arrived, so the server correctly returned response_cancel_not_active; the client loop broke on that error frame while waiting for recovery_turn. Zero crashes or resets."
+  }
+}

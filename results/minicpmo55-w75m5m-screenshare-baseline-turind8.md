@@ -10,7 +10,7 @@
   - Thinker GGUF: `MiniCPM-o-5_5-Q4_K_M.gguf` — `20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b`
   - Vision GGUF: `MiniCPM-o-5_5-vision-F16.gguf` — `f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b`
 - **Config:** `--cards 4 --ctx 8192 --kv f16`, `max_slice_nums=9` (`578` rows, `chunks=[66,64,64,64,64,64,64,64,64]`), `vision_framing=minicpmo5`, `B70_PROF=0`, `VRAM=21.17 GiB` (both modes), `max_tokens=64`, `seed=0`, distinct frame keys (zero whole-frame cache hits).
-- **Fixture:** `vision_fixtures.py` `screen_share_video` `1920x1080` (`8` frames, `4x2` grid, unchanged static slices `[0, 1, 2, 4, 5, 6]`, changing slices `[3, 7]`, `expected_cache_hit_ratio_frames_1_to_7=0.75` = `42/56` slice lookups unchanged, bicubic boundary margin `24 px`).
+- **Fixture:** `vision_fixtures.py` `screen_share_video` `1920x1080` (`8` frames, `4x2` grid, unchanged static slices `[0, 1, 2, 4, 5, 6]`, changing slices `[3, 7]`, `expected_cache_hit_ratio_frames_1_to_7=0.75` = `42/56` slice lookups unchanged, bicubic boundary margin `20 px`).
 
 ## Summary (Pre-Wave-7 Before-Numbers — All 9 Chunks Re-Encoded Every Frame)
 

@@ -1,0 +1,1169 @@
+{
+  "schema": "ikc.multivendor.live.qualification.v1",
+  "wave": "Wave DD",
+  "timestamp_utc": "2026-12-30T20:45:28Z",
+  "host_label": "AI-5090 (Windows 11 x64 + WSL2 Ubuntu)",
+  "repo_base_commit": "586913a29086879225d6ff8e124f8441c5277000",
+  "issues_covered": [
+    "#775",
+    "#789",
+    "#746",
+    "#662"
+  ],
+  "ikc_source_edits_required": false,
+  "bugs_found_in_ikc_or_engine": 0,
+  "nvidia_titan_rtx": {
+    "hardware_and_toolchain": {
+      "name": "NVIDIA TITAN RTX",
+      "pci_bus_id": "00000000:02:00.0",
+      "driver_version": "610.47",
+      "memory_total": "24576 MiB",
+      "compute_cap": "7.5",
+      "max_gr_clock": "2100 MHz",
+      "max_mem_clock": "7001 MHz",
+      "temp_c": "70",
+      "nvcc_version": "Cuda compilation tools, release 12.9, V12.9.41",
+      "ptxas_version": "Cuda compilation tools, release 12.9, V12.9.41",
+      "cuobjdump_version": "Cuda compilation tools, release 12.9, V12.9.26"
+    },
+    "cubin_sha256": {
+      "baseline": "af0095073e8cc95e146cd4b14bff0890bfed3ce4117e4f5b98e8c72a843ca9d2",
+      "candidate": "175bb17d40a17dbed6bb5bbd45c4ea282415dad9820d7b9e008cfe2e97f9a1e8",
+      "alt_candidate": "d8933065e37ad0d6c3da7fba488ec61c72c90b0ff30fd96cc2049443b13f1aab",
+      "spill": "1e778bb18dd1050c980c11fb2db974d4e446737a1e8674f783f54c6ae7eac1c3"
+    },
+    "offline_scans_775": {
+      "baseline_ptxas": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "cd9c4fb17065f5ec966ccd5a37b1e7c9040ba68b240b6f8f291640c94a781137",
+        "kernels": [
+          {
+            "name": "k_gemv_baseline",
+            "format": "ptxas",
+            "registers": 43,
+            "spill_stores_bytes": 0,
+            "spill_loads_bytes": 0,
+            "stack_frame_bytes": 0,
+            "spill_bytes": 0,
+            "status": "pass"
+          }
+        ],
+        "raw_excerpt": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'k_gemv_baseline' for 'sm_75'\nptxas info    : Function properties for k_gemv_baseline\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 43 registers, used 0 barriers, 384 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nk_gemv_baseline.cu"
+      },
+      "baseline_cuobjdump": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "436b9d39fd04acbb7b34c24e6f9c93b73c692580f43688bd7044bb642811a526",
+        "kernels": [
+          {
+            "name": "k_gemv_baseline",
+            "format": "cuobjdump",
+            "registers": 43,
+            "spill_stores_bytes": null,
+            "spill_loads_bytes": null,
+            "stack_frame_bytes": 0,
+            "spill_bytes": null,
+            "status": "pass",
+            "cuobj_stack_bytes": 0,
+            "cuobj_local_bytes": 0
+          }
+        ],
+        "raw_excerpt": "Resource usage:\n Common:\n  GLOBAL:0\n Function k_gemv_baseline:\n  REG:43 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:384 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "candidate_ptxas": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "7f75e92f17189836951b27447c759b83ae230825d7562cbd1bf06a6f8bfe3c6c",
+        "kernels": [
+          {
+            "name": "k_gemv_warp_f4",
+            "format": "ptxas",
+            "registers": 70,
+            "spill_stores_bytes": 0,
+            "spill_loads_bytes": 0,
+            "stack_frame_bytes": 0,
+            "spill_bytes": 0,
+            "status": "pass"
+          }
+        ],
+        "raw_excerpt": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'k_gemv_warp_f4' for 'sm_75'\nptxas info    : Function properties for k_gemv_warp_f4\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 70 registers, used 0 barriers, 384 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nk_gemv_candidate.cu"
+      },
+      "candidate_cuobjdump": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "708c519717ce392456040ae32a8cae1460b2e79b7706e0507e531f050f7c5fc5",
+        "kernels": [
+          {
+            "name": "k_gemv_warp_f4",
+            "format": "cuobjdump",
+            "registers": 70,
+            "spill_stores_bytes": null,
+            "spill_loads_bytes": null,
+            "stack_frame_bytes": 0,
+            "spill_bytes": null,
+            "status": "pass",
+            "cuobj_stack_bytes": 0,
+            "cuobj_local_bytes": 0
+          }
+        ],
+        "raw_excerpt": "Resource usage:\n Common:\n  GLOBAL:0\n Function k_gemv_warp_f4:\n  REG:70 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:384 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "alt_candidate_ptxas": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "75ae0b9f4e8e89053e31aa005b3e69bf5be6c0ef3ea094650f5691ef40532073",
+        "kernels": [
+          {
+            "name": "k_gemv_warp_f4_u2",
+            "format": "ptxas",
+            "registers": 67,
+            "spill_stores_bytes": 0,
+            "spill_loads_bytes": 0,
+            "stack_frame_bytes": 0,
+            "spill_bytes": 0,
+            "status": "pass"
+          }
+        ],
+        "raw_excerpt": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'k_gemv_warp_f4_u2' for 'sm_75'\nptxas info    : Function properties for k_gemv_warp_f4_u2\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 67 registers, used 0 barriers, 384 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nk_gemv_alt.cu"
+      },
+      "alt_candidate_cuobjdump": {
+        "exit_code": 0,
+        "status": "pass",
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "registers": null,
+        "stack_frame_bytes": 0,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "03e1240c5c8a178f0d390b6185cc746604de72f46f5b88c09a9c2958cace1d4a",
+        "kernels": [
+          {
+            "name": "k_gemv_warp_f4_u2",
+            "format": "cuobjdump",
+            "registers": 67,
+            "spill_stores_bytes": null,
+            "spill_loads_bytes": null,
+            "stack_frame_bytes": 0,
+            "spill_bytes": null,
+            "status": "pass",
+            "cuobj_stack_bytes": 0,
+            "cuobj_local_bytes": 0
+          }
+        ],
+        "raw_excerpt": "Resource usage:\n Common:\n  GLOBAL:0\n Function k_gemv_warp_f4_u2:\n  REG:67 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:384 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      },
+      "spill_ptxas": {
+        "exit_code": 1,
+        "status": "fail",
+        "spill_bytes": {
+          "value": 708,
+          "status": "fail"
+        },
+        "registers": null,
+        "stack_frame_bytes": 160,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "e3d95c3a79001026c00814d4217fdce1eeadefa564604227ca151997beac04f4",
+        "kernels": [
+          {
+            "name": "k_spill_regpressure",
+            "format": "ptxas",
+            "registers": 24,
+            "spill_stores_bytes": 356,
+            "spill_loads_bytes": 352,
+            "stack_frame_bytes": 160,
+            "spill_bytes": 708,
+            "status": "fail"
+          }
+        ],
+        "raw_excerpt": "ptxas info    : Overriding maximum register limit 256 for 'k_spill_regpressure' with  24 of maxrregcount option\nptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'k_spill_regpressure' for 'sm_75'\nptxas info    : Function properties for k_spill_regpressure\n    160 bytes stack frame, 356 bytes spill stores, 352 bytes spill loads\nptxas info    : Used 24 registers, used 0 barriers, 160 bytes cumulative stack size, 376 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nk_spill_regpressure.cu"
+      },
+      "spill_cuobjdump": {
+        "exit_code": 0,
+        "status": "warn",
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "registers": null,
+        "stack_frame_bytes": 160,
+        "lmem_bytes": null,
+        "spill_stores_bytes": null,
+        "spill_loads_bytes": null,
+        "sha256": "e26a149f186010249b37cec4f23f1d3d1fe0056e205299f63004b1e3ecc3cf7d",
+        "kernels": [
+          {
+            "name": "k_spill_regpressure",
+            "format": "cuobjdump",
+            "registers": 24,
+            "spill_stores_bytes": null,
+            "spill_loads_bytes": null,
+            "stack_frame_bytes": 160,
+            "spill_bytes": null,
+            "status": "warn",
+            "cuobj_stack_bytes": 160,
+            "cuobj_local_bytes": 0
+          }
+        ],
+        "raw_excerpt": "Resource usage:\n Common:\n  GLOBAL:0\n Function k_spill_regpressure:\n  REG:24 STACK:160 SHARED:0 LOCAL:0 CONSTANT[0]:376 TEXTURE:0 SURFACE:0 SAMPLER:0"
+      }
+    },
+    "preregistered_plan_746": {
+      "plan_sha256": "ed8628be3ce5c75653e4a7e49c936ff011b3adef486925d66df7760ba6db0cc4",
+      "host_id": "ai5090-win11-titanrtx",
+      "driver_version": "610.47",
+      "compiler_version": "Cuda compilation tools, release 12.9, V12.9.41",
+      "oracle_id": "fp64_cpu_gemv_reference_v1",
+      "profile_id": "nvidia-cuda",
+      "timing_domain": "device_timestamp",
+      "order_seed": 20261230,
+      "expected_buckets": [
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048"
+      ],
+      "n_blocks_total": 44,
+      "n_pairs_total": 88,
+      "block_order": [
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "BAAB",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "BAAB",
+        "ABBA",
+        "BAAB",
+        "ABBA",
+        "BAAB",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "BAAB",
+        "ABBA",
+        "BAAB",
+        "BAAB",
+        "ABBA",
+        "ABBA",
+        "ABBA",
+        "BAAB",
+        "ABBA"
+      ],
+      "buckets": [
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048",
+        "gemv_m1_n4096_k2048",
+        "gemv_m1_n8192_k2048"
+      ],
+      "aa_samples_ms_pairs": {
+        "gemv_m1_n4096_k2048": [
+          [
+            0.334976,
+            0.317056
+          ],
+          [
+            0.315552,
+            0.317472
+          ],
+          [
+            0.315424,
+            0.316544
+          ],
+          [
+            0.318656,
+            0.316928
+          ],
+          [
+            0.316576,
+            0.315392
+          ],
+          [
+            0.315392,
+            0.319648
+          ],
+          [
+            0.31744,
+            0.315584
+          ],
+          [
+            0.317248,
+            0.31744
+          ],
+          [
+            0.3176,
+            0.316064
+          ],
+          [
+            0.315392,
+            0.315936
+          ]
+        ],
+        "gemv_m1_n8192_k2048": [
+          [
+            0.320192,
+            0.317824
+          ],
+          [
+            0.317408,
+            0.319488
+          ],
+          [
+            0.316896,
+            0.31728
+          ],
+          [
+            0.31952,
+            0.318688
+          ],
+          [
+            0.319104,
+            0.320928
+          ],
+          [
+            0.317824,
+            0.319264
+          ],
+          [
+            0.318144,
+            0.31744
+          ],
+          [
+            0.317472,
+            0.319424
+          ],
+          [
+            0.318112,
+            0.317792
+          ],
+          [
+            0.319936,
+            0.317248
+          ]
+        ]
+      }
+    },
+    "abba_raw_device_event_blocks_ms": [
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.336608,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.061408,
+        "a2_ms": 0.314848
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315968,
+        "b1_ms": 0.11632,
+        "b2_ms": 0.116448,
+        "a2_ms": 0.316
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.314784,
+        "b1_ms": 0.061344,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.315456
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.318688,
+        "b1_ms": 0.116736,
+        "b2_ms": 0.117152,
+        "a2_ms": 0.342016
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.316128,
+        "b1_ms": 0.061056,
+        "b2_ms": 0.060192,
+        "a2_ms": 0.315392
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315392,
+        "b1_ms": 0.124928,
+        "b2_ms": 0.116544,
+        "a2_ms": 0.315392
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.314944,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.314304
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31632,
+        "b1_ms": 0.11568,
+        "b2_ms": 0.116704,
+        "a2_ms": 0.318784
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315392,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.315808
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31568,
+        "b1_ms": 0.115424,
+        "b2_ms": 0.116576,
+        "a2_ms": 0.315296
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315008,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.060864,
+        "a2_ms": 0.31328
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.317056,
+        "b1_ms": 0.116128,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.31504
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31536,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.060928,
+        "a2_ms": 0.315392
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.316736,
+        "b1_ms": 0.116544,
+        "b2_ms": 0.116672,
+        "a2_ms": 0.31552
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31456,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.06096,
+        "a2_ms": 0.315104
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315552,
+        "b1_ms": 0.116096,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.316896
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.314112,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.31744
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31744,
+        "b1_ms": 0.116256,
+        "b2_ms": 0.124928,
+        "a2_ms": 0.317504
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315104,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.060032,
+        "a2_ms": 0.313536
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.316544,
+        "b1_ms": 0.116768,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.316192
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.321344,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.060896,
+        "a2_ms": 0.315328
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.316736,
+        "b1_ms": 0.124864,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.318752
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.313408,
+        "b1_ms": 0.060992,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.313888
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.339968,
+        "b1_ms": 0.116416,
+        "b2_ms": 0.120832,
+        "a2_ms": 0.317344
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.314112,
+        "b1_ms": 0.066368,
+        "b2_ms": 0.062112,
+        "a2_ms": 0.314048
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.316992,
+        "b1_ms": 0.126976,
+        "b2_ms": 0.1168,
+        "a2_ms": 0.316672
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315552,
+        "b1_ms": 0.060768,
+        "b2_ms": 0.060864,
+        "a2_ms": 0.315104
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315936,
+        "b1_ms": 0.116736,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.31744
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.31712,
+        "b1_ms": 0.061248,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.3136
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315424,
+        "b1_ms": 0.117952,
+        "b2_ms": 0.116448,
+        "a2_ms": 0.318432
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315392,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.061536,
+        "a2_ms": 0.317056
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.325376,
+        "b1_ms": 0.12288,
+        "b2_ms": 0.116224,
+        "a2_ms": 0.31744
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.31376,
+        "b1_ms": 0.06032,
+        "b2_ms": 0.061056,
+        "a2_ms": 0.315072
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.317536,
+        "b1_ms": 0.116736,
+        "b2_ms": 0.116288,
+        "a2_ms": 0.315392
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315424,
+        "b1_ms": 0.06144,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.315072
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31744,
+        "b1_ms": 0.116512,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.316096
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.31392,
+        "b1_ms": 0.060064,
+        "b2_ms": 0.059808,
+        "a2_ms": 0.313792
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31776,
+        "b1_ms": 0.116256,
+        "b2_ms": 0.122304,
+        "a2_ms": 0.319232
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.315392,
+        "b1_ms": 0.068224,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.314592
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.317728,
+        "b1_ms": 0.147488,
+        "b2_ms": 0.117184,
+        "a2_ms": 0.315648
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.313408,
+        "b1_ms": 0.061312,
+        "b2_ms": 0.06144,
+        "a2_ms": 0.316416
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.315392,
+        "b1_ms": 0.115328,
+        "b2_ms": 0.116032,
+        "a2_ms": 0.315392
+      },
+      {
+        "bucket": "gemv_m1_n4096_k2048",
+        "order": "BAAB",
+        "a1_ms": 0.31456,
+        "b1_ms": 0.05984,
+        "b2_ms": 0.060608,
+        "a2_ms": 0.313408
+      },
+      {
+        "bucket": "gemv_m1_n8192_k2048",
+        "order": "ABBA",
+        "a1_ms": 0.317472,
+        "b1_ms": 0.116288,
+        "b2_ms": 0.116736,
+        "a2_ms": 0.315072
+      }
+    ],
+    "offline_verify_exit_code": 0,
+    "offline_verify_ok": true,
+    "per_shape_summary": {
+      "gemv_m1_n4096_k2048": {
+        "dimensions": {
+          "M": 1,
+          "N": 4096,
+          "K": 2048,
+          "dtype": "fp32"
+        },
+        "n_blocks": 22,
+        "n_pairs": 44,
+        "n_required_80pct_power": 22,
+        "aa_sigma_log": 0.018593,
+        "aa_mdd_one_sided_rel": 0.006844,
+        "baseline_mean_ms": 0.31553,
+        "candidate_mean_ms": 0.0614,
+        "geom_mean_speedup": 5.139886,
+        "student_t_lcb95": 5.104344,
+        "bootstrap_lcb95": 5.102559,
+        "abba_verdict": "PASS",
+        "fp64_cpu_oracle": {
+          "baseline_max_abs": 1.869112837e-05,
+          "baseline_rel_l2": 7.946571301e-07,
+          "candidate_max_abs": 1.798007334e-06,
+          "candidate_rel_l2": 1.068484942e-07
+        },
+        "ledger_strict_p_valid": {
+          "qualified": true,
+          "strict_p_status": "pass",
+          "basis": "device_timestamp_abba",
+          "recomputed_speedup": 5.13955,
+          "recomputed_t_lcb": 5.103451,
+          "recomputed_bootstrap_lcb": 5.102944
+        },
+        "ledger_strict_p_tampered_lcb": {
+          "qualified": false,
+          "strict_p_status": "unqualified",
+          "reason": "contradictory_claimed_student_t_lcb"
+        }
+      },
+      "gemv_m1_n8192_k2048": {
+        "dimensions": {
+          "M": 1,
+          "N": 8192,
+          "K": 2048,
+          "dtype": "fp32"
+        },
+        "n_blocks": 22,
+        "n_pairs": 44,
+        "n_required_80pct_power": 3,
+        "aa_sigma_log": 0.005508,
+        "aa_mdd_one_sided_rel": 0.002023,
+        "baseline_mean_ms": 0.31797,
+        "candidate_mean_ms": 0.1184,
+        "geom_mean_speedup": 2.687595,
+        "student_t_lcb95": 2.657679,
+        "bootstrap_lcb95": 2.658246,
+        "abba_verdict": "PASS",
+        "fp64_cpu_oracle": {
+          "baseline_max_abs": 2.392046701e-05,
+          "baseline_rel_l2": 8.185185449e-07,
+          "candidate_max_abs": 1.87949688e-06,
+          "candidate_rel_l2": 1.064992024e-07
+        },
+        "ledger_strict_p_valid": {
+          "qualified": true,
+          "strict_p_status": "pass",
+          "basis": "device_timestamp_abba",
+          "recomputed_speedup": 2.68651,
+          "recomputed_t_lcb": 2.65533,
+          "recomputed_bootstrap_lcb": 2.654688
+        },
+        "ledger_strict_p_tampered_lcb": {
+          "qualified": false,
+          "strict_p_status": "unqualified",
+          "reason": "contradictory_claimed_student_t_lcb"
+        }
+      }
+    },
+    "xforge_bridge_662_checks": {
+      "positive_winner": {
+        "trial_verdict": "ACCEPT_CANDIDATE",
+        "promotion_verdict": "PROMOTE_ELIGIBLE",
+        "ok": true,
+        "shape_buckets": {
+          "gemv_m1_n4096_k2048": "gemv_m1_n4096_k2048",
+          "gemv_m1_n8192_k2048": "gemv_m1_n8192_k2048"
+        },
+        "reason": "candidate eligible for promotion: trial accepted + #746 plan/receipt verified (plan_sha256=ed8628be3ce5..., candidate_sha256=7f75e92f1718..., 2 bucket(s) passed abba-ci)"
+      },
+      "negative_candidate_substitution_promo": {
+        "verdict": "REJECT_PLAN_MISMATCH",
+        "ok": false,
+        "reason": "promotion receipt candidate/shape identity mismatch: receipt candidate_sha256 (7f75e92f17189836951b27447c759b83ae230825d7562cbd1bf06a6f8bfe3c6c) != evaluated trial candidate_sha256 (75ae0b9f4e8e89053e31aa005b3e69bf5be6c0ef3ea094650f5691ef40532073)"
+      },
+      "negative_candidate_substitution_trial": {
+        "verdict": "REJECT_ARTIFACT_MISMATCH",
+        "ok": false,
+        "reason": "candidate_sha256 mismatch: expected 75ae0b9f4e8e89053e31aa005b3e69bf5be6c0ef3ea094650f5691ef40532073, got 7f75e92f17189836951b27447c759b83ae230825d7562cbd1bf06a6f8bfe3c6c"
+      },
+      "negative_missing_shape_bucket": {
+        "verdict": "REJECT_PLAN_MISMATCH",
+        "ok": false,
+        "reason": "promotion receipt candidate/shape identity mismatch: unmeasured trial shapes missing timed ABBA buckets: missing=['gemv_m1_n8192_k2048'], extra=[] (evidence.shape_coverage names alone cannot satisfy timed ABBA coverage without 1:1 timed buckets or preregistered plan.shape_buckets)"
+      },
+      "negative_cuobjdump_775_unsupported": {
+        "verdict": "REJECT_GATE_VIOLATION",
+        "ok": false,
+        "reason": "IKC scan spill coverage is unsupported/unknown; IKC scan report field spill_bytes has non-pass status='unsupported'; IKC scan report field spill_bytes has null value; IKC scan kernel 'k_gemv_warp_f4' reported null/unknown spill_bytes"
+      },
+      "negative_ptxas_real_spill": {
+        "verdict": "REJECT_GATE_VIOLATION",
+        "ok": false,
+        "reason": "IKC scan status must be 'pass', got 'fail'; IKC scan report field spill_bytes has non-pass status='fail'; IKC scan reported spill_bytes=708; IKC scan kernel 'k_spill_regpressure' non-pass status='fail'; IKC scan kernel 'k_spill_regpressure' reported spill_bytes=708; IKC scan reported spills=1"
+      }
+    }
+  },
+  "amd_rx_9060_xt": {
+    "hardware_pnp": {
+      "name": "AMD Radeon RX 9060 XT",
+      "driver_version": "32.0.22042.14002",
+      "pci_id": "PCI\\VEN_1002&DEV_7590&SUBSYS_06391043&REV_C0",
+      "architecture": "RDNA 4 (gfx1200)"
+    },
+    "windows_hip_runtime_dlls": {
+      "amdhip64_7.dll": {
+        "present": true,
+        "hipGetDeviceCount_rc": 0,
+        "device_count": 1,
+        "runtime_version": 70051384,
+        "driver_version": 70051384,
+        "device_0_name": "AMD Radeon RX 9060 XT"
+      },
+      "amdhip64_6.dll": {
+        "present": true,
+        "hipGetDeviceCount_rc": 0,
+        "device_count": 1,
+        "runtime_version": 60551382,
+        "driver_version": 60551382,
+        "device_0_name": "AMD Radeon RX 9060 XT"
+      }
+    },
+    "windows_rocm_sdk_tools_present": {
+      "hipcc": false,
+      "rocm-smi": false,
+      "amd-smi": true,
+      "llvm-objdump": false,
+      "ld.lld": false,
+      "C_Program_Files_AMD_ROCm_dir": false,
+      "hiprtc_dll_in_system32": false
+    },
+    "live_amd_gpu_kernel_launch": {
+      "status": "unsupported_missing_rocm_compiler_linker",
+      "reason": "Windows has live HIP runtime DLLs (amdhip64_7.dll v70051384 and amdhip64_6.dll v60551382) enumerating AMD Radeon RX 9060 XT (device_count=1), but no hipcc, hiprtc*.dll, rocm-smi, llvm-objdump, or ld.lld is installed on Windows or WSL (ROCm intentionally not installed). Live AMDGPU kernel dispatch is therefore honestly reported as null/unsupported.",
+      "measured_abba_ms": null
+    },
+    "wsl_llvm_amdgpu_compiler": {
+      "clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1) | Target: x86_64-pc-linux-gnu",
+      "lld_and_objdump": "absent",
+      "target": "amdgcn-amd-amdhsa",
+      "mcpu": "gfx1200",
+      "compile_flags": "-target amdgcn-amd-amdhsa -mcpu=gfx1200 -nogpulib -O3 -x cl -c"
+    },
+    "offline_elf64_scans_789": {
+      "clean_vecadd_gfx1200_elf64": {
+        "description": "Clean OpenCL C vector FMA kernel compiled for gfx1200 (EM_AMDGPU ELF64)",
+        "artifact_bytes": 3848,
+        "exit_code": 0,
+        "report": {
+          "status": "pass",
+          "spill_bytes": {
+            "value": 0,
+            "status": "pass"
+          },
+          "spill_registers": 0,
+          "sgpr_spill_count": 0,
+          "vgpr_spill_count": 0,
+          "scratch_bytes": 0,
+          "spills": 0,
+          "scratch_warnings": 0,
+          "spill_kernels": [],
+          "scratch_warning_kernels": [],
+          "kernels": [
+            {
+              "name": "k_gfx1200_vecadd_clean",
+              "spill_bytes": 0,
+              "spill_status": "pass",
+              "scratch_bytes": 0,
+              "scratch_reported": true,
+              "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
+              "status": "pass"
+            }
+          ],
+          "kernel_count": 1,
+          "violating_kernels": 0,
+          "profile_id": "amd-rocm",
+          "sha256": "8a746d32a41858f51ed979a52b0d1b9cf43d3ba6ceda48ed2ccd558f228f5300"
+        }
+      },
+      "scratch_array_gfx1200_elf64": {
+        "description": "Dynamic-indexed local array kernel compiled for gfx1200 (uses 176 B private scratch, 0 reg spills)",
+        "artifact_bytes": 5232,
+        "exit_code": 0,
+        "report": {
+          "status": "warn",
+          "spill_bytes": {
+            "value": 0,
+            "status": "pass"
+          },
+          "spill_registers": 0,
+          "sgpr_spill_count": 0,
+          "vgpr_spill_count": 0,
+          "scratch_bytes": 176,
+          "spills": 0,
+          "scratch_warnings": 1,
+          "spill_kernels": [],
+          "scratch_warning_kernels": [
+            {
+              "name": "k_gfx1200_regpressure_spill",
+              "spill_bytes": 0,
+              "spill_status": "pass",
+              "scratch_bytes": 176,
+              "scratch_reported": true,
+              "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
+              "status": "warn"
+            }
+          ],
+          "kernels": [
+            {
+              "name": "k_gfx1200_regpressure_spill",
+              "spill_bytes": 0,
+              "spill_status": "pass",
+              "scratch_bytes": 176,
+              "scratch_reported": true,
+              "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
+              "status": "warn"
+            }
+          ],
+          "kernel_count": 1,
+          "violating_kernels": 0,
+          "profile_id": "amd-rocm",
+          "sha256": "03f25ca289ad15654e435fb20e6ec7b008102a6eafb9438a052e9534f1a41c71"
+        }
+      },
+      "vgpr_spill_gfx1200_elf64": {
+        "description": "64 live scalar accumulators with amdgpu_waves_per_eu(16,16) compiled for gfx1200 (real VGPR spill)",
+        "artifact_bytes": 7136,
+        "exit_code": 1,
+        "report": {
+          "status": "fail",
+          "spill_bytes": {
+            "value": null,
+            "status": "fail"
+          },
+          "spill_registers": 9,
+          "sgpr_spill_count": 0,
+          "vgpr_spill_count": 9,
+          "scratch_bytes": 32,
+          "spills": 1,
+          "scratch_warnings": 0,
+          "spill_kernels": [
+            {
+              "name": "k_gfx1200_vgpr_spill",
+              "spill_bytes": null,
+              "spill_status": "fail",
+              "scratch_bytes": 32,
+              "scratch_reported": true,
+              "spill_registers": 9,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 9,
+              "status": "fail"
+            }
+          ],
+          "scratch_warning_kernels": [],
+          "kernels": [
+            {
+              "name": "k_gfx1200_vgpr_spill",
+              "spill_bytes": null,
+              "spill_status": "fail",
+              "scratch_bytes": 32,
+              "scratch_reported": true,
+              "spill_registers": 9,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 9,
+              "status": "fail"
+            }
+          ],
+          "kernel_count": 1,
+          "violating_kernels": 1,
+          "error": "register spill usage detected",
+          "profile_id": "amd-rocm",
+          "sha256": "21555900e15f6c2adb664e8827d2fd930d754d4d49007e791759fa19c25c2d86"
+        }
+      },
+      "partial_meta_789_gfx1200_elf64": {
+        "description": "Real clean_gfx1200.s with .vgpr_spill_count omitted and assembled via clang -target amdgcn-amd-amdhsa -mcpu=gfx1200 -c",
+        "artifact_bytes": 3912,
+        "exit_code": 0,
+        "report": {
+          "status": "pass",
+          "spill_bytes": {
+            "value": null,
+            "status": "unsupported"
+          },
+          "spill_registers": null,
+          "sgpr_spill_count": 0,
+          "vgpr_spill_count": null,
+          "scratch_bytes": 0,
+          "spills": 0,
+          "scratch_warnings": 0,
+          "spill_kernels": [],
+          "scratch_warning_kernels": [],
+          "kernels": [
+            {
+              "name": "k_gfx1200_vecadd_clean",
+              "spill_bytes": null,
+              "spill_status": "unsupported",
+              "scratch_bytes": 0,
+              "scratch_reported": true,
+              "spill_registers": null,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": null,
+              "status": "pass"
+            }
+          ],
+          "kernel_count": 1,
+          "violating_kernels": 0,
+          "profile_id": "amd-rocm",
+          "sha256": "72802c1a6d0347e45bf8bfb2b66e3fe4e813aedad00d23dccf70c575fb19f26f"
+        }
+      }
+    },
+    "xforge_bridge_662_checks": {
+      "clean_gfx1200_accept": {
+        "ok": true,
+        "verdict": "ACCEPT_CANDIDATE",
+        "reason": "candidate accepted for paired #746 abba-ci promotion gate (speedup=1.250000x, 0 spills, exact oracle pass)",
+        "scan_sha256": "8a746d32a41858f51ed979a52b0d1b9cf43d3ba6ceda48ed2ccd558f228f5300"
+      },
+      "vgpr_spill_gfx1200_reject": {
+        "ok": false,
+        "verdict": "REJECT_GATE_VIOLATION",
+        "reason": "IKC scan status must be 'pass', got 'fail'; IKC scan report field spill_bytes has non-pass status='fail'; IKC scan report field spill_bytes has null value; IKC scan reported spill_registers=9; IKC scan kernel 'k_gfx1200_vgpr_spill' non-pass status='fail'; IKC scan kernel 'k_gfx1200_vgpr_spill' reported null/unknown spill_bytes; IKC scan kernel 'k_gfx1200_vgpr_spill' reported spill_registers=9; IKC scan kernel 'k_gfx1200_vgpr_spill' reported vgpr_spill_count=9; IKC scan reported spills=1",
+        "scan_sha256": "21555900e15f6c2adb664e8827d2fd930d754d4d49007e791759fa19c25c2d86"
+      },
+      "partial_meta_789_gfx1200_reject": {
+        "ok": false,
+        "verdict": "REJECT_GATE_VIOLATION",
+        "reason": "IKC scan spill coverage is unsupported/unknown; IKC scan report field spill_bytes has non-pass status='unsupported'; IKC scan report field spill_bytes has null value; IKC scan report reported null/unknown spill_registers; IKC scan kernel 'k_gfx1200_vecadd_clean' reported null/unknown spill_bytes; IKC scan kernel 'k_gfx1200_vecadd_clean' reported null/unknown spill_registers; IKC scan kernel 'k_gfx1200_vecadd_clean' reported null vgpr_spill_count",
+        "scan_sha256": "72802c1a6d0347e45bf8bfb2b66e3fe4e813aedad00d23dccf70c575fb19f26f"
+      }
+    }
+  }
+}

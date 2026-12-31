@@ -1,0 +1,1006 @@
+{
+  "wave": "CR",
+  "date_utc": "2026-12-30T18:00:06Z",
+  "git_head": "c338ccb042",
+  "host": {
+    "name": "AI-5090",
+    "cpu": "Intel Core Ultra 7 265K",
+    "os": "Windows 11 Pro 25H2 x64",
+    "gpu": "Intel(R) Graphics (Xe-LPG, 8086:7D67, 64 CUs)",
+    "driver": "32.0.101.9261",
+    "compiler": "Intel oneAPI icx 2026.2.1 (-DB70_XE_LPG=1 -fsycl -fsycl-targets=spir64)"
+  },
+  "rebuilt_worker": {
+    "path": "arcane/build/windows-xe-lpg/arcane.exe",
+    "bytes": 23348736,
+    "sha256": "76053b759877de20a364b95f577865edfc6dd4a2fa7a03c136f77236b48e0620"
+  },
+  "local_vision_checkpoint_inventory": {
+    "qwen35_or_qwen4_or_minicpmo55_vision_present": false,
+    "note": "No Qwen3.5/Qwen3.5-MoE/Qwen4/MiniCPM-o 5.5 vision mmproj checkpoints are present locally on AI-5090; Xe-LPG vision qualification ran on local LFM2-VL-1.6B + gemma-4-12B-it vision checkpoints, and native Win32 SHM consumer ring ingress was live-verified cross-process via MSVC C++ VisionShmRingConsumer.",
+    "checkpoints": [
+      {
+        "file": "LFM2-VL-1.6B-Q8_0.gguf",
+        "bytes": 1246252448,
+        "mmproj": "mmproj-LFM2-VL-1.6B-F16.gguf",
+        "mmproj_bytes": 830339008
+      },
+      {
+        "file": "gemma-4-12B-it-Q8_0.gguf",
+        "bytes": 12669645728,
+        "mmproj": "mmproj-gemma-4-12B-it-Q8_0.gguf",
+        "mmproj_bytes": 158987584
+      }
+    ]
+  },
+  "pre_run_safety": {
+    "orphan_pids": [],
+    "event_log_faults": 0
+  },
+  "lfm2_vl_direct_pipe": {
+    "cap_line": "@@CAP g2=1 sampling=1 host_cache=1 vision=1 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 shm_ring=0 pci_bdfs=0000:00:02.0",
+    "ready_line": "@@READY arch=lfm2 ctx=4096 kv=f16 kv_layout=f16 vocab=65536 eos=7 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=lfm2 mode=lossless",
+    "caps": {
+      "g2": "1",
+      "sampling": "1",
+      "host_cache": "1",
+      "vision": "1",
+      "wide_mask": "0",
+      "slot_chunk": "0",
+      "wide_cache": "0",
+      "lookup": "1",
+      "video": "0",
+      "json_schema": "1",
+      "prefix_ckpt": "0",
+      "wide_cone": "0",
+      "cancel": "0",
+      "wide_sampling": "0",
+      "fork_kv": "0",
+      "park": "0",
+      "audio": "0",
+      "tts": "0",
+      "token2wav": "0",
+      "duplex": "0",
+      "kv_layout": "1",
+      "shm_ring": "0",
+      "pci_bdfs": "0000:00:02.0"
+    },
+    "cap_honesty": {
+      "vision_is_1": true,
+      "shm_ring_is_0": true,
+      "max_slice_nums_absent": true,
+      "vision_chunks_absent": true
+    },
+    "fail_closed_sr": "@@ERR no_vision",
+    "fail_closed_is": "@@ERR no_vision",
+    "fail_closed_i_max_slices_4": "@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)",
+    "cases": {
+      "red_256x192": {
+        "dims": [
+          256,
+          192
+        ],
+        "rgb_bytes": 147456,
+        "rgb_sha256": "81c470c80a712828b46e865b52cc69bd5711d21791e2c6396cd4f096593b9e4e",
+        "i_reply_cold": "@@IMG 101 70 1073741824 0.837",
+        "i_cold_ms": 843.2,
+        "i_reply_warm": "@@IMG 101 70 1073741824 0.000 cached",
+        "i_warm_ms": 6.38,
+        "warm_cached": true,
+        "rows": 70,
+        "run1": {
+          "prompt_tokens": 92,
+          "fed_reply": "@@FED 92 1597 731.50 restored=0 eval=92 restore_ms=0.00",
+          "fed_ms": 731.73,
+          "gen_ms": 32.11,
+          "done_reply": "@@DONE 1 31.77",
+          "generated_token_ids": [
+            1597
+          ],
+          "decoded_text": "red"
+        },
+        "run2": {
+          "prompt_tokens": 92,
+          "fed_reply": "@@FED 92 1597 740.15 restored=0 eval=92 restore_ms=0.00",
+          "fed_ms": 740.39,
+          "gen_ms": 32.49,
+          "done_reply": "@@DONE 1 32.32",
+          "generated_token_ids": [
+            1597
+          ],
+          "decoded_text": "red"
+        },
+        "greedy_exact_repeat_parity": true
+      },
+      "blue_256x192": {
+        "dims": [
+          256,
+          192
+        ],
+        "rgb_bytes": 147456,
+        "rgb_sha256": "528b9ebf9f2856f3a109f835a42498408de9ff9178aed3fd92b06f4782a3c434",
+        "i_reply_cold": "@@IMG 102 70 1073741894 0.841",
+        "i_cold_ms": 848.7,
+        "i_reply_warm": "@@IMG 102 70 1073741894 0.000 cached",
+        "i_warm_ms": 9.85,
+        "warm_cached": true,
+        "rows": 70,
+        "run1": {
+          "prompt_tokens": 92,
+          "fed_reply": "@@FED 92 24976 731.52 restored=0 eval=92 restore_ms=0.00",
+          "fed_ms": 731.96,
+          "gen_ms": 32.24,
+          "done_reply": "@@DONE 1 31.89",
+          "generated_token_ids": [
+            24976
+          ],
+          "decoded_text": "blue"
+        },
+        "run2": {
+          "prompt_tokens": 92,
+          "fed_reply": "@@FED 92 24976 732.29 restored=0 eval=92 restore_ms=0.00",
+          "fed_ms": 732.62,
+          "gen_ms": 33.4,
+          "done_reply": "@@DONE 1 33.21",
+          "generated_token_ids": [
+            24976
+          ],
+          "decoded_text": "blue"
+        },
+        "greedy_exact_repeat_parity": true
+      },
+      "odd15_160x96": {
+        "dims": [
+          160,
+          96
+        ],
+        "rgb_bytes": 46080,
+        "rgb_sha256": "7a6b79b3962e5f37ee51cde40209b4131fa555d395642fdedf3d0aaa6cfe5bc9",
+        "i_reply_cold": "@@IMG 103 77 1073741964 0.937",
+        "i_cold_ms": 943.01,
+        "i_reply_warm": "@@IMG 103 77 1073741964 0.000 cached",
+        "i_warm_ms": 8.72,
+        "warm_cached": true,
+        "rows": 77,
+        "run1": {
+          "prompt_tokens": 98,
+          "fed_reply": "@@FED 98 24976 761.44 restored=0 eval=98 restore_ms=0.00",
+          "fed_ms": 761.57,
+          "gen_ms": 95.34,
+          "done_reply": "@@DONE 3 95.19",
+          "generated_token_ids": [
+            24976,
+            810,
+            9897
+          ],
+          "decoded_text": "blue and yellow"
+        },
+        "run2": {
+          "prompt_tokens": 98,
+          "fed_reply": "@@FED 98 24976 764.11 restored=0 eval=98 restore_ms=0.00",
+          "fed_ms": 764.34,
+          "gen_ms": 97.67,
+          "done_reply": "@@DONE 3 97.45",
+          "generated_token_ids": [
+            24976,
+            810,
+            9897
+          ],
+          "decoded_text": "blue and yellow"
+        },
+        "greedy_exact_repeat_parity": true
+      },
+      "wide_512x128": {
+        "dims": [
+          512,
+          128
+        ],
+        "rgb_bytes": 196608,
+        "rgb_sha256": "0dbd11cd32c0d19c23536c5f3e89874d1829e06b5e4453923274b394016882ee",
+        "i_reply_cold": "@@IMG 104 64 1073742041 0.724",
+        "i_cold_ms": 730.04,
+        "i_reply_warm": "@@IMG 104 64 1073742041 0.000 cached",
+        "i_warm_ms": 9.74,
+        "warm_cached": true,
+        "rows": 64,
+        "run1": {
+          "prompt_tokens": 84,
+          "fed_reply": "@@FED 84 1098 678.32 restored=0 eval=84 restore_ms=0.00",
+          "fed_ms": 678.65,
+          "gen_ms": 510.55,
+          "done_reply": "@@DONE 16 510.43",
+          "generated_token_ids": [
+            1098,
+            2204,
+            11277,
+            9670,
+            988,
+            3191,
+            811,
+            2084,
+            938,
+            3460,
+            521,
+            5253,
+            521,
+            810,
+            7043,
+            523
+          ],
+          "decoded_text": "The three colors listed from left to right are red, green, and blue."
+        },
+        "run2": {
+          "prompt_tokens": 84,
+          "fed_reply": "@@FED 84 1098 671.66 restored=0 eval=84 restore_ms=0.00",
+          "fed_ms": 671.84,
+          "gen_ms": 513.76,
+          "done_reply": "@@DONE 16 513.62",
+          "generated_token_ids": [
+            1098,
+            2204,
+            11277,
+            9670,
+            988,
+            3191,
+            811,
+            2084,
+            938,
+            3460,
+            521,
+            5253,
+            521,
+            810,
+            7043,
+            523
+          ],
+          "decoded_text": "The three colors listed from left to right are red, green, and blue."
+        },
+        "greedy_exact_repeat_parity": true
+      },
+      "ocr_ui_448x448": {
+        "dims": [
+          448,
+          448
+        ],
+        "rgb_bytes": 602112,
+        "rgb_sha256": "ee3c8bcf7b3f21ecd052186096f3c8dda55fdfbbda9f783415bec96e9685310e",
+        "i_reply_cold": "@@IMG 105 196 1073742105 5.333",
+        "i_cold_ms": 5342.34,
+        "i_reply_warm": "@@IMG 105 196 1073742105 0.000 cached",
+        "i_warm_ms": 6.54,
+        "warm_cached": true,
+        "rows": 196,
+        "run1": {
+          "prompt_tokens": 217,
+          "fed_reply": "@@FED 217 2443 1678.73 restored=0 eval=217 restore_ms=0.00",
+          "fed_ms": 1679.01,
+          "gen_ms": 606.59,
+          "done_reply": "@@DONE 20 606.25",
+          "generated_token_ids": [
+            2443,
+            4646,
+            4427,
+            768,
+            5354,
+            8660,
+            916,
+            768,
+            5214,
+            10046,
+            2714,
+            521,
+            42524,
+            768,
+            22017,
+            10933,
+            916,
+            3727,
+            5691,
+            803
+          ],
+          "decoded_text": "This image shows a computer screen with a code editor open, displaying a Python script with various lines of"
+        },
+        "run2": {
+          "prompt_tokens": 217,
+          "fed_reply": "@@FED 217 2443 1683.18 restored=0 eval=217 restore_ms=0.00",
+          "fed_ms": 1683.5,
+          "gen_ms": 606.06,
+          "done_reply": "@@DONE 20 605.89",
+          "generated_token_ids": [
+            2443,
+            4646,
+            4427,
+            768,
+            5354,
+            8660,
+            916,
+            768,
+            5214,
+            10046,
+            2714,
+            521,
+            42524,
+            768,
+            22017,
+            10933,
+            916,
+            3727,
+            5691,
+            803
+          ],
+          "decoded_text": "This image shows a computer screen with a code editor open, displaying a Python script with various lines of"
+        },
+        "greedy_exact_repeat_parity": true
+      }
+    }
+  },
+  "lfm2_vl_http_lossless": {
+    "mode": "lossless",
+    "ready_ms": 2059.47,
+    "health_initial": {
+      "status": "ready",
+      "arch": "lfm2",
+      "kv": "f16",
+      "vision": "mmproj-LFM2-VL-1.6B-F16.gguf",
+      "vision_framing": null,
+      "vision_max_slice_nums_default": 9,
+      "vision_shm_ring": false,
+      "omni_video_streaming": false,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": true,
+        "vision": true,
+        "audio_input": false,
+        "json_schema": true,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      },
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": true,
+        "vision": true,
+        "wide_mask": "0",
+        "slot_chunk": "0",
+        "wide_cache": "0",
+        "lookup": true,
+        "video": false,
+        "json_schema": true,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": false,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "shm_ring": false,
+        "pci_bdfs": "0000:00:02.0"
+      }
+    },
+    "health_honesty": {
+      "status_ready": true,
+      "vision_shm_ring_false": true,
+      "omni_video_streaming_false": true,
+      "vision_max_slice_nums_default_9": true,
+      "client_capabilities_vision_true": true,
+      "worker_resets_0": true
+    },
+    "legacy_i_http_cases": {
+      "red_run1": {
+        "status": 200,
+        "ms": 1986.56,
+        "text": "red",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_run2": {
+        "status": 200,
+        "ms": 809.18,
+        "text": "red",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_repeat_exact": true,
+      "blue_run1": {
+        "status": 200,
+        "ms": 1642.11,
+        "text": "blue",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "green_run1": {
+        "status": 200,
+        "ms": 1635.26,
+        "text": "green",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "fail_closed_max_slice_nums": {
+      "top_level_4": {
+        "status": 400,
+        "ms": 21.47,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "extra_body_1": {
+        "status": 400,
+        "ms": 14.76,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "invalid_0": {
+        "status": 400,
+        "ms": 15.13,
+        "error": {
+          "message": "max_slice_nums must be an integer between 1 and 9",
+          "type": "invalid_request_error"
+        }
+      },
+      "all_http_400": true,
+      "post_400_survival": {
+        "status": 200,
+        "ms": 799.45,
+        "text": "blue",
+        "same_worker_pids": true,
+        "worker_resets_after": 0
+      }
+    },
+    "bench_vision_795_live_http": {
+      "ocr_448_status": 200,
+      "ocr_448_ms": 7878.03,
+      "ocr_448_text": "The text appears to be a mix of programming code and system information. It includes lines of code in",
+      "ocr_448_completion_tokens": 20,
+      "cached_tristate": null,
+      "scope_from_tristate": [
+        "unqualified",
+        null,
+        9,
+        false,
+        null,
+        null
+      ],
+      "fps_snapshot": {
+        "vit_gpu_fps": null,
+        "vit_gpu_fps_denom": null,
+        "image_encode_fps": null,
+        "image_encode_fps_denom": null,
+        "raw_frame_e2e_fps": null,
+        "raw_frame_e2e_fps_denom": null,
+        "ttft_fps": null,
+        "ttft_fps_denom": null,
+        "committed_turn_fps": 0.13,
+        "committed_turn_fps_denom": "turn_wall_ms"
+      },
+      "ms4_payload_has_max_slice_nums": true,
+      "ms4_http_status": 400,
+      "ms4_error_message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)"
+    }
+  },
+  "lfm2_vl_http_balanced": {
+    "mode": "balanced",
+    "ready_ms": 2087.34,
+    "health_initial": {
+      "status": "ready",
+      "arch": "lfm2",
+      "kv": "f16",
+      "vision": "mmproj-LFM2-VL-1.6B-F16.gguf",
+      "vision_framing": null,
+      "vision_max_slice_nums_default": 9,
+      "vision_shm_ring": false,
+      "omni_video_streaming": false,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": true,
+        "vision": true,
+        "audio_input": false,
+        "json_schema": true,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      },
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": true,
+        "vision": true,
+        "wide_mask": "0",
+        "slot_chunk": "0",
+        "wide_cache": "0",
+        "lookup": true,
+        "video": false,
+        "json_schema": true,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": false,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "shm_ring": false,
+        "pci_bdfs": "0000:00:02.0"
+      }
+    },
+    "health_honesty": {
+      "status_ready": true,
+      "vision_shm_ring_false": true,
+      "omni_video_streaming_false": true,
+      "vision_max_slice_nums_default_9": true,
+      "client_capabilities_vision_true": true,
+      "worker_resets_0": true
+    },
+    "legacy_i_http_cases": {
+      "red_run1": {
+        "status": 200,
+        "ms": 1426.63,
+        "text": "red",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_run2": {
+        "status": 200,
+        "ms": 813.28,
+        "text": "red",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_repeat_exact": true,
+      "blue_run1": {
+        "status": 200,
+        "ms": 1302.33,
+        "text": "blue",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "green_run1": {
+        "status": 200,
+        "ms": 1311.42,
+        "text": "green",
+        "usage": {
+          "prompt_tokens": 92,
+          "completion_tokens": 1,
+          "total_tokens": 93,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "fail_closed_max_slice_nums": {
+      "top_level_4": {
+        "status": 400,
+        "ms": 15.82,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "extra_body_1": {
+        "status": 400,
+        "ms": 14.7,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "invalid_0": {
+        "status": 400,
+        "ms": 15.15,
+        "error": {
+          "message": "max_slice_nums must be an integer between 1 and 9",
+          "type": "invalid_request_error"
+        }
+      },
+      "all_http_400": true,
+      "post_400_survival": {
+        "status": 200,
+        "ms": 793.27,
+        "text": "blue",
+        "same_worker_pids": true,
+        "worker_resets_after": 0
+      }
+    }
+  },
+  "gemma4_12b_direct_pipe": {
+    "cap_line": "@@CAP g2=1 sampling=1 host_cache=1 vision=1 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=0 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 shm_ring=0 pci_bdfs=0000:00:02.0",
+    "ready_line": "@@READY arch=gemma4 ctx=4096 kv=f16 kv_layout=f16 vocab=262144 eos=1 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+    "caps": {
+      "g2": "1",
+      "sampling": "1",
+      "host_cache": "1",
+      "vision": "1",
+      "wide_mask": "0",
+      "slot_chunk": "0",
+      "wide_cache": "0",
+      "lookup": "0",
+      "video": "0",
+      "json_schema": "0",
+      "prefix_ckpt": "0",
+      "wide_cone": "0",
+      "cancel": "1",
+      "wide_sampling": "0",
+      "fork_kv": "0",
+      "park": "0",
+      "audio": "0",
+      "tts": "0",
+      "token2wav": "0",
+      "duplex": "0",
+      "kv_layout": "1",
+      "shm_ring": "0",
+      "pci_bdfs": "0000:00:02.0"
+    },
+    "cap_honesty": {
+      "vision_is_1": true,
+      "shm_ring_is_0": true,
+      "max_slice_nums_absent": true
+    },
+    "fail_closed_sr": "@@ERR no_vision",
+    "fail_closed_is": "@@ERR no_vision",
+    "fail_closed_i_max_slices_4": "@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)",
+    "red_256x192": {
+      "i_reply_cold": "@@IMG 201 80 1073741824 0.544",
+      "i_cold_ms": 549.06,
+      "i_reply_warm": "@@IMG 201 80 1073741824 0.000 cached",
+      "i_warm_ms": 5.84,
+      "warm_cached": true,
+      "rows": 80,
+      "run1": {
+        "prompt_tokens": 102,
+        "fed_reply": "@@FED 102 100 5940.49 restored=0 eval=102 restore_ms=0.00",
+        "fed_ms": 5940.64,
+        "gen_ms": 1704.27,
+        "done_reply": "@@DONE 5 1704.10",
+        "generated_token_ids": [
+          100,
+          45518,
+          107,
+          101,
+          9264
+        ],
+        "decoded_text": "<|channel>thought\n<channel|>Red"
+      },
+      "run2": {
+        "prompt_tokens": 102,
+        "fed_reply": "@@FED 102 100 5936.54 restored=0 eval=102 restore_ms=0.00",
+        "fed_ms": 5936.82,
+        "gen_ms": 1719.85,
+        "done_reply": "@@DONE 5 1719.69",
+        "generated_token_ids": [
+          100,
+          45518,
+          107,
+          101,
+          9264
+        ],
+        "decoded_text": "<|channel>thought\n<channel|>Red"
+      },
+      "greedy_exact_repeat_parity": true
+    }
+  },
+  "gemma4_12b_http_lossless": {
+    "mode": "lossless",
+    "ready_ms": 10321.48,
+    "health_initial": {
+      "status": "ready",
+      "arch": "gemma4",
+      "kv": "f16",
+      "vision": "mmproj-gemma-4-12B-it-Q8_0.gguf",
+      "vision_framing": null,
+      "vision_max_slice_nums_default": 9,
+      "vision_shm_ring": false,
+      "omni_video_streaming": false,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": false,
+        "vision": true,
+        "audio_input": false,
+        "json_schema": false,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      },
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": true,
+        "vision": true,
+        "wide_mask": "0",
+        "slot_chunk": "0",
+        "wide_cache": "0",
+        "lookup": false,
+        "video": false,
+        "json_schema": false,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": true,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "shm_ring": false,
+        "pci_bdfs": "0000:00:02.0"
+      }
+    },
+    "health_honesty": {
+      "status_ready": true,
+      "vision_shm_ring_false": true,
+      "omni_video_streaming_false": true,
+      "vision_max_slice_nums_default_9": true,
+      "client_capabilities_vision_true": true,
+      "worker_resets_0": true
+    },
+    "legacy_i_http_cases": {
+      "red_run1": {
+        "status": 200,
+        "ms": 7896.78,
+        "text": "<|channel>thought\n<channel|>Red",
+        "usage": {
+          "prompt_tokens": 102,
+          "completion_tokens": 5,
+          "total_tokens": 107,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_run2": {
+        "status": 200,
+        "ms": 7584.04,
+        "text": "<|channel>thought\n<channel|>Red",
+        "usage": {
+          "prompt_tokens": 102,
+          "completion_tokens": 5,
+          "total_tokens": 107,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "red_repeat_exact": true,
+      "blue_run1": {
+        "status": 200,
+        "ms": 7695.44,
+        "text": "<|channel>thought\n<channel|>Blue",
+        "usage": {
+          "prompt_tokens": 102,
+          "completion_tokens": 5,
+          "total_tokens": 107,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "green_run1": {
+        "status": 200,
+        "ms": 7680.74,
+        "text": "<|channel>thought\n<channel|>Green",
+        "usage": {
+          "prompt_tokens": 102,
+          "completion_tokens": 5,
+          "total_tokens": 107,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    },
+    "fail_closed_max_slice_nums": {
+      "top_level_4": {
+        "status": 400,
+        "ms": 21.11,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "extra_body_1": {
+        "status": 400,
+        "ms": 14.83,
+        "error": {
+          "message": "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability (never silently drop slices)",
+          "type": "invalid_request_error",
+          "code": "unsupported_input"
+        }
+      },
+      "invalid_0": {
+        "status": 400,
+        "ms": 15.18,
+        "error": {
+          "message": "max_slice_nums must be an integer between 1 and 9",
+          "type": "invalid_request_error"
+        }
+      },
+      "all_http_400": true,
+      "post_400_survival": {
+        "status": 200,
+        "ms": 7586.47,
+        "text": "<|channel>thought\n<channel|>Blue",
+        "same_worker_pids": true,
+        "worker_resets_after": 0
+      }
+    }
+  },
+  "win32_shm_ring_live_crosslang": {
+    "compiler": "MSVC cl /std:c++20 /O2 /W4 /WX (B70_PCKPT_SHA_NI=1)",
+    "transport": "Win32 CreateFileMappingW (Python) -> OpenFileMappingA + MapViewOfFile (C++)",
+    "win32_sha_ni_before_fix_p50_ms": {
+      "448x448": 2.09,
+      "896x672": 5.488,
+      "1920x1080": 17.916
+    },
+    "slot_count": 3,
+    "published_total": 18,
+    "acked_total": 18,
+    "wraparound_count": 15,
+    "in_flight_final": 0,
+    "sr_close_rc": 0,
+    "resolutions": {
+      "448x448": {
+        "width": 448,
+        "height": 448,
+        "rgb_bytes": 602112,
+        "digest_sha256": "cff9f96e30649fcc895d6b5966873a977523500471f71b35967df67867ace4cb",
+        "bit_exact_parity": true,
+        "shm_tempfiles_created": 0,
+        "legacy_tempfiles_created": 5,
+        "shm_samples_ms": [
+          0.814,
+          0.586,
+          0.284,
+          0.242,
+          0.242
+        ],
+        "shm_p50_ms": 0.284,
+        "tempfile_samples_ms": [
+          4.114,
+          3.277,
+          4.023,
+          3.583,
+          3.871
+        ],
+        "tempfile_p50_ms": 3.871,
+        "speedup_vs_tempfile": 13.63,
+        "delta_ms": 3.587,
+        "note": "SHM path includes full C++ hardware SHA-NI SHA-256 (B70_PCKPT_SHA_NI=1 on Win32 x64) inside VisionShmRingConsumer; legacy baseline uses CPython OpenSSL SHA-256 + disk mkstemp/write/read/unlink"
+      },
+      "896x672": {
+        "width": 896,
+        "height": 672,
+        "rgb_bytes": 1806336,
+        "digest_sha256": "0f2cea517215662fb02ef5f71c34bb547c87974280c2a0c3f7e4a0c17e6eb75c",
+        "bit_exact_parity": true,
+        "shm_tempfiles_created": 0,
+        "legacy_tempfiles_created": 5,
+        "shm_samples_ms": [
+          1.857,
+          1.752,
+          1.222,
+          1.231,
+          1.165
+        ],
+        "shm_p50_ms": 1.231,
+        "tempfile_samples_ms": [
+          5.013,
+          5.739,
+          5.215,
+          5.01,
+          5.386
+        ],
+        "tempfile_p50_ms": 5.215,
+        "speedup_vs_tempfile": 4.24,
+        "delta_ms": 3.984,
+        "note": "SHM path includes full C++ hardware SHA-NI SHA-256 (B70_PCKPT_SHA_NI=1 on Win32 x64) inside VisionShmRingConsumer; legacy baseline uses CPython OpenSSL SHA-256 + disk mkstemp/write/read/unlink"
+      },
+      "1920x1080": {
+        "width": 1920,
+        "height": 1080,
+        "rgb_bytes": 6220800,
+        "digest_sha256": "d1a3f8f32aa31fe388eeab209f6a9c5ec14118877ffdbb931f4a507eb6a2cc5d",
+        "bit_exact_parity": true,
+        "shm_tempfiles_created": 0,
+        "legacy_tempfiles_created": 5,
+        "shm_samples_ms": [
+          6.543,
+          6.241,
+          3.687,
+          3.691,
+          3.803
+        ],
+        "shm_p50_ms": 3.803,
+        "tempfile_samples_ms": [
+          10.304,
+          10.141,
+          9.452,
+          9.456,
+          10.211
+        ],
+        "tempfile_p50_ms": 10.141,
+        "speedup_vs_tempfile": 2.67,
+        "delta_ms": 6.338,
+        "note": "SHM path includes full C++ hardware SHA-NI SHA-256 (B70_PCKPT_SHA_NI=1 on Win32 x64) inside VisionShmRingConsumer; legacy baseline uses CPython OpenSSL SHA-256 + disk mkstemp/write/read/unlink"
+      }
+    }
+  },
+  "post_run_safety": {
+    "orphan_pids": [],
+    "orphan_count": 0,
+    "event_log_faults_after": 0,
+    "whea_display_fault_delta": 0
+  }
+}

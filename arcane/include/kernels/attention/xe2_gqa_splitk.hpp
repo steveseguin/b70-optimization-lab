@@ -10,6 +10,8 @@
 #include <sycl/sycl.hpp>
 #ifndef B70_XE_LPG
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #endif
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cmath>
@@ -498,6 +500,250 @@ struct GqaSplitKPartEsimd256SlmKernel {
         part_ms[part_idx * 2 + 1] = sum_e;
     }
 };
+inline constexpr int kDpasHd256MinLen = 4096;
+
+// Issue #580 Stage 2: Direct 16-bit FP16 KV XMX DPAS Split-K part kernel (HD=256, 2-thread D-sliced).
+// Each WG (local=2) owns one (m, kvh, qt_in_m, sp) so split bounds depend ONLY on row_end = pos0 + m + 1
+// (0-ULP M-invariant across M=1..8). Uses 2048 B double-buffered SLM for 1 barrier per 16 keys,
+// 0 spills / 0 private / 0 thread_buffer on grf_size<128>, fail-closed K/Q NaN & Inf-Inf poisoning
+// (poison_mask avoids acc writes inside branch -> 0 thread_buffer), and exact uint32 0x7C00 bad_v guard
+// with rare scalar fallback (lane-exact V-NaN isolation & finite bt==0 underflow).
+// Non-Lossless global attention only (swa_window == 0, first >= kDpasHd256MinLen); rollback: B70_GQA_SPLITK_DPAS=0.
+struct GqaSplitKPartDpas256Slice2Kernel {
+    static constexpr int BQ = 8, BK = 16, HD = 256, HALF_HD = 128, DT = HALF_HD / 16; // DT=8 per slice
+    static constexpr uint32_t kSliceBytes = BQ * BK * sizeof(float); // 512 B
+    static constexpr uint32_t kBufBytes = 2u * kSliceBytes;          // 1024 B
+    static constexpr uint32_t kSlmBytes = 2u * kBufBytes;            // 2048 B
+    static constexpr float kLog2e = 1.4426950408889634f;
+    static constexpr float kLn2   = 0.6931471805599453f;
+    static constexpr float kNegInf = -1.0e38f;
+
+    const float* Q;
+    const sycl::half* k_f16;
+    const sycl::half* v_f16;
+    float* part_o;
+    float* part_ms;
+    int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_splits;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        using hf = sycl::half;
+
+        es::slm_init<kSlmBytes>();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int sid = static_cast<int>(it.get_local_id(0)); // 0 or 1
+        const int sp = wg % n_splits;
+        const int tmp = wg / n_splits;
+        const int q_tiles_m = 1 + (gqa_ratio - 1) / BQ;
+        const int qt = tmp % q_tiles_m;
+        const int tmp2 = tmp / q_tiles_m;
+        const int kvh = tmp2 % n_kv_heads;
+        const int m = tmp2 / n_kv_heads;
+
+        const int64_t row_end = static_cast<int64_t>(pos0) + m + 1;
+        const int row_len_i = row_end > std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max()
+                            : static_cast<int>(row_end);
+        const int row_splits = gqa_splitk_row_splits(row_len_i, n_heads, HD);
+        const int64_t total_tiles = (row_end + BK - 1) / BK;
+        const int64_t tb = (sp < row_splits && row_splits > 0)
+                         ? (static_cast<int64_t>(sp) * total_tiles) / row_splits : 0;
+        const int64_t te = (sp < row_splits && row_splits > 0)
+                         ? (static_cast<int64_t>(sp + 1) * total_tiles) / row_splits : 0;
+
+        const int d_base = sid * HALF_HD;
+        if (sp >= row_splits || tb >= te) {
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                const int hg = qt * BQ + r;
+                if (hg >= gqa_ratio) continue;
+                const int h = kvh * gqa_ratio + hg;
+                const size_t part_idx = (static_cast<size_t>(m) * n_heads + h) * n_splits + sp;
+                if (sid == 0) {
+                    part_ms[part_idx * 2] = kNegInf;
+                    part_ms[part_idx * 2 + 1] = 0.0f;
+                }
+                const es::simd<float, 16> z = 0.0f;
+                #pragma unroll
+                for (int dt = 0; dt < DT; ++dt)
+                    es::block_store<float, 16>(part_o + part_idx * HD + d_base + dt * 16, z);
+            }
+            return;
+        }
+
+        es::simd<hf, BQ * 16> q[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) q[dt] = hf(0.0f);
+        #pragma unroll
+        for (int r = 0; r < BQ; ++r) {
+            const int hg = qt * BQ + r;
+            if (hg >= gqa_ratio) continue;
+            const int h = kvh * gqa_ratio + hg;
+            const float* qp = Q + (static_cast<size_t>(m) * n_heads + h) * HD + d_base;
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt)
+                q[dt].template select<16, 1>(r * 16) = es::convert<hf>(es::block_load<float, 16>(qp + dt * 16));
+        }
+
+        const auto* k_base = reinterpret_cast<const uint32_t*>(k_f16 + static_cast<size_t>(kvh) * HD + d_base);
+        const hf* v_base = v_f16 + static_cast<size_t>(kvh) * HD + d_base;
+        const unsigned surf_w = static_cast<unsigned>(HALF_HD * sizeof(hf)) - 1u;
+        const unsigned kv_pitch = static_cast<unsigned>(static_cast<size_t>(n_kv_heads) * HD * sizeof(hf)) - 1u;
+        const unsigned kv_rows = static_cast<unsigned>(row_end) - 1u;
+        const size_t v_stride = static_cast<size_t>(n_kv_heads) * HD;
+
+        es::simd<float, BQ * 16> acc[DT];
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) acc[dt] = 0.0f;
+        es::simd<float, BQ> top = kNegInf;
+        es::simd<float, BQ> sum = 0.0f;
+        uint32_t poison_mask = 0u;
+        const float scale_l2 = scale * kLog2e;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+        int buf_idx = 0;
+        #pragma unroll 1
+        for (int64_t ti = tb; ti < te; ++ti) {
+            const int k0 = static_cast<int>(ti * BK);
+            es::simd<float, BQ * 16> s = 0.0f;
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) {
+                es::simd<uint32_t, 128> w = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    k_base, surf_w, kv_rows, kv_pitch, dt * 8, k0);
+                s = xmx::dpas<8, BQ, float>(s, w.template bit_cast_view<hf>().read(), q[dt]);
+            }
+            const uint32_t buf_off = static_cast<uint32_t>(buf_idx) * kBufBytes;
+            es::slm_block_store<float, BQ * 16>(buf_off + static_cast<uint32_t>(sid) * kSliceBytes, s);
+            es::barrier();
+            const uint32_t other_off = buf_off + static_cast<uint32_t>(sid ^ 1) * kSliceBytes;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r)
+                s.template select<16, 1>(r * 16) += es::slm_block_load<float, 16>(other_off + static_cast<uint32_t>(r * 64));
+            s *= scale_l2;
+            buf_idx ^= 1;
+
+            const bool whole = (static_cast<int64_t>(k0) + BK <= row_end);
+            es::simd_mask<16> bad_k = 0;
+            if (!whole) {
+                bad_k = (es::simd<int32_t, 16>(k0, 1) >= static_cast<int32_t>(row_end));
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) s.template select<16, 1>(r * 16).merge(kNegInf, bad_k);
+            }
+            es::simd<float, BQ> new_top, mass;
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                es::simd<float, 16> sr = s.template select<16, 1>(r * 16).read();
+                const float t = std::max(float(top[r]), es::hmax<float>(sr));
+                sr -= t;
+                new_top[r] = t;
+                s.template select<16, 1>(r * 16) = sr;
+            }
+            if ((s != s).any() || (new_top >= std::numeric_limits<float>::infinity()).any() || poison_mask != 0u) [[unlikely]] {
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const es::simd<float, 16> sr = s.template select<16, 1>(r * 16).read();
+                    const bool bad_r = ((poison_mask >> r) & 1u) != 0u ||
+                                       std::isinf(float(new_top[r])) ||
+                                       std::isnan(float(new_top[r])) ||
+                                       (sr != sr).any();
+                    if (bad_r) {
+                        poison_mask |= (1u << r);
+                        s.template select<16, 1>(r * 16) = kNegInf;
+                        new_top[r] = top[r];
+                    }
+                }
+            }
+            s = es::exp2(s);
+            if (!whole) {
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) s.template select<16, 1>(r * 16).merge(0.0f, bad_k);
+            }
+            // Capture exact FP32 (>0) active-weight mask BEFORE FP16 conversion so rare bad_v
+            // fallback never suppresses NaN/±Inf when FP32 weight is positive but FP16 rounds to 0.
+            uint16_t pos_mask[BQ];
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r)
+                pos_mask[r] = static_cast<uint16_t>(es::pack_mask(s.template select<16, 1>(r * 16).read() > 0.0f));
+            #pragma unroll
+            for (int r = 0; r < BQ; ++r)
+                mass[r] = es::reduce<float>(es::simd<float, 16>(s.template select<16, 1>(r * 16)), std::plus<>{});
+            const es::simd<hf, BQ * 16> p = es::convert<hf>(s);
+            const es::simd<float, BQ> alpha = es::exp2(es::simd<float, BQ>(top - new_top));
+            sum = sum * alpha + mass;
+            top = new_top;
+            if ((alpha != 1.0f).any()) {
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const float f = alpha[r];
+                    #pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) acc[dt].template select<16, 1>(r * 16) *= f;
+                }
+            }
+
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) {
+                es::simd<hf, 256> b = esx::lsc_load_2d<hf, 16, 16, 1, false, true>(
+                    v_base, surf_w, kv_rows, kv_pitch, dt * 16, k0);
+                // Exact IEEE-754 FP16 Inf/NaN test on all 65,536 bit patterns (zero cross-lane carry).
+                es::simd<uint32_t, 128> u32 = b.template bit_cast_view<uint32_t>().read();
+                const bool bad_v = ((((u32 & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u) != 0u).any();
+                if (!bad_v) [[likely]] {
+                    acc[dt] = xmx::dpas<8, BQ, float>(acc[dt], b, p);
+                } else {
+                    for (int k = 0; k < BK; ++k) {
+                        if (static_cast<int64_t>(k0) + k >= row_end) break;
+                        const es::simd<float, 16> vf = es::convert<float>(
+                            es::block_load<hf, 16>(v_base + static_cast<size_t>(k0 + k) * v_stride + dt * 16));
+                        #pragma unroll
+                        for (int r = 0; r < BQ; ++r) {
+                            if (((pos_mask[r] >> k) & 1u) != 0u) {
+                                const float pr = static_cast<float>(hf(p[r * 16 + k]));
+                                if (pr > 0.0f) {
+                                    acc[dt].template select<16, 1>(r * 16) += pr * vf;
+                                } else {
+                                    // FP32 weight > 0 but rounded to 0 in FP16: propagate non-finite V lanes only.
+                                    const es::simd_mask<16> nonfin =
+                                        (vf != vf) |
+                                        (vf == std::numeric_limits<float>::infinity()) |
+                                        (vf == -std::numeric_limits<float>::infinity());
+                                    es::simd<float, 16> w_eff = 0.0f;
+                                    w_eff.merge(1.0e-30f, nonfin);
+                                    acc[dt].template select<16, 1>(r * 16) += w_eff * vf;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < BQ; ++r) {
+            const int hg = qt * BQ + r;
+            if (hg >= gqa_ratio) continue;
+            const int h = kvh * gqa_ratio + hg;
+            const size_t part_idx = (static_cast<size_t>(m) * n_heads + h) * n_splits + sp;
+            float* po = part_o + part_idx * HD + d_base;
+            const bool poisoned = ((poison_mask >> r) & 1u) != 0u;
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt)
+                es::block_store<float, 16>(po + dt * 16, poisoned ? es::simd<float, 16>(qnan) : acc[dt].template select<16, 1>(r * 16).read());
+            if (sid == 0) {
+                part_ms[part_idx * 2] = poisoned ? qnan : (float(top[r]) * kLn2);
+                part_ms[part_idx * 2 + 1] = poisoned ? qnan : float(sum[r]);
+            }
+        }
+    }
+};
 #endif // B70_XE_LPG
 
 template <bool Q8_KV, int HD>
@@ -508,7 +754,7 @@ inline bool launch_gqa_splitk_hd(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
     float scale, int swa_window, float* split_scratch, size_t split_scratch_floats,
-    ProfEmitFn emit = nullptr, bool esimd_hd256 = false) {
+    ProfEmitFn emit = nullptr, bool esimd_hd256 = false, bool dpas_hd256 = false) {
     if (!split_scratch || !Q || !out || M <= 0 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M ||
         swa_window < 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || !q.is_in_order())
         return false;
@@ -534,23 +780,33 @@ inline bool launch_gqa_splitk_hd(
             const size_t s0 = static_cast<size_t>(start_pos);
             const size_t n_pos = static_cast<size_t>(end_pos - start_pos);
             if constexpr (!Q8_KV) {
-                if (kv_stride > SIZE_MAX / sizeof(sycl::half) ||
+                if (!k_f16 || !v_f16 ||
+                    s0 > SIZE_MAX - n_pos ||
+                    kv_stride > SIZE_MAX / sizeof(sycl::half) ||
                     s0 > SIZE_MAX / (kv_stride * sizeof(sycl::half)) ||
                     n_pos > SIZE_MAX / (kv_stride * sizeof(sycl::half))) return false;
                 const size_t off_b = s0 * kv_stride * sizeof(sycl::half);
                 const size_t len_b = n_pos * kv_stride * sizeof(sycl::half);
+                if (reinterpret_cast<uintptr_t>(k_f16) > UINTPTR_MAX - off_b ||
+                    reinterpret_cast<uintptr_t>(v_f16) > UINTPTR_MAX - off_b) return false;
                 if (gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
                         reinterpret_cast<const uint8_t*>(k_f16) + off_b, len_b) ||
                     gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
                         reinterpret_cast<const uint8_t*>(v_f16) + off_b, len_b)) return false;
             } else {
                 const size_t sc_stride = static_cast<size_t>(n_kv_heads) * static_cast<size_t>(HD / 32);
-                if (s0 > SIZE_MAX / kv_stride || n_pos > SIZE_MAX / kv_stride ||
+                if (!k_q8 || !k_sc || !v_q8 || !v_sc ||
+                    s0 > SIZE_MAX - n_pos ||
+                    s0 > SIZE_MAX / kv_stride || n_pos > SIZE_MAX / kv_stride ||
                     sc_stride > SIZE_MAX / sizeof(sycl::half) ||
                     s0 > SIZE_MAX / (sc_stride * sizeof(sycl::half)) ||
                     n_pos > SIZE_MAX / (sc_stride * sizeof(sycl::half))) return false;
                 const size_t off_q = s0 * kv_stride, len_q = n_pos * kv_stride;
                 const size_t off_s = s0 * sc_stride * sizeof(sycl::half), len_s = n_pos * sc_stride * sizeof(sycl::half);
+                if (reinterpret_cast<uintptr_t>(k_q8) > UINTPTR_MAX - off_q ||
+                    reinterpret_cast<uintptr_t>(v_q8) > UINTPTR_MAX - off_q ||
+                    reinterpret_cast<uintptr_t>(k_sc) > UINTPTR_MAX - off_s ||
+                    reinterpret_cast<uintptr_t>(v_sc) > UINTPTR_MAX - off_s) return false;
                 if (gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
                         reinterpret_cast<const uint8_t*>(k_q8) + off_q, len_q) ||
                     gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
@@ -562,13 +818,31 @@ inline bool launch_gqa_splitk_hd(
             }
         }
     }
+#ifndef B70_XE_LPG
+    // Preserve 0-ULP M-invariance and chunk-invariance across the DPAS256 crossover boundary (4096).
+    if constexpr (!Q8_KV && HD == 256) {
+        if (esimd_hd256 && dpas_hd256 && swa_window == 0 &&
+            first < kDpasHd256MinLen && last >= kDpasHd256MinLen) {
+            const int split_m = kDpasHd256MinLen - first;
+            const size_t offset = size_t(split_m) * n_heads * HD;
+            return launch_gqa_splitk_hd<Q8_KV, HD>(
+                       q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
+                       split_m, pos0, n_heads, n_kv_heads, scale, swa_window,
+                       split_scratch, split_scratch_floats, emit, esimd_hd256, dpas_hd256) &&
+                   launch_gqa_splitk_hd<Q8_KV, HD>(
+                       q, Q + offset, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out + offset,
+                       M - split_m, pos0 + split_m, n_heads, n_kv_heads, scale, swa_window,
+                       split_scratch, split_scratch_floats, emit, esimd_hd256, dpas_hd256);
+        }
+    }
+#endif
     if (M > chunk_m) {
         for (int off = 0; off < M; ) {
             const int sub_m = std::min(chunk_m, M - off);
             const size_t offset = size_t(off) * n_heads * HD;
             if (!launch_gqa_splitk_hd<Q8_KV, HD>(
                     q, Q + offset, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out + offset,
-                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap, emit, esimd_hd256))
+                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap, emit, esimd_hd256, dpas_hd256))
                 return false;
             off += sub_m;
         }
@@ -583,6 +857,31 @@ inline bool launch_gqa_splitk_hd(
 
 #ifndef B70_XE_LPG
     if constexpr (!Q8_KV && HD == 256) {
+        if (esimd_hd256 && dpas_hd256 && swa_window == 0 && first >= kDpasHd256MinLen &&
+            (n_heads % 4 == 0) && (gqa_ratio % 4 == 0) &&
+            k_f16 != nullptr && v_f16 != nullptr &&
+            ((reinterpret_cast<uintptr_t>(k_f16) & 63u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(v_f16) & 63u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(part_o) & 15u) == 0u) &&
+            (static_cast<size_t>(n_kv_heads) * HD * sizeof(sycl::half) <= (1u << 24)) &&
+            (static_cast<int64_t>(pos0) + M <= (1 << 24))) {
+            const int q_tiles_m = 1 + (gqa_ratio - 1) / 8;
+            const size_t wg_count = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads) *
+                                    static_cast<size_t>(q_tiles_m) * static_cast<size_t>(max_splits);
+            if (wg_count <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                const sycl::event part_ev = q.parallel_for(
+                    sycl::nd_range<1>(wg_count * 2u, 2u),
+                    GqaSplitKPartDpas256Slice2Kernel{Q, k_f16, v_f16, part_o, part_ms,
+                        M, pos0, n_heads, n_kv_heads, gqa_ratio, max_splits, scale});
+                if (emit) emit(part_ev);
+                const sycl::event merge_ev = q.parallel_for(
+                    sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
+                    GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, max_splits});
+                if (emit) emit(merge_ev);
+                return true;
+            }
+        }
         if (esimd_hd256 && (n_heads % 4 == 0) && (gqa_ratio % 4 == 0) &&
             k_f16 != nullptr && v_f16 != nullptr &&
             ((reinterpret_cast<uintptr_t>(k_f16) & 15u) == 0u) &&
@@ -625,7 +924,7 @@ bool launch_gqa_splitk_if_applicable(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0, float* split_scratch = nullptr, size_t split_scratch_floats = 0,
-    bool enabled = true, ProfEmitFn emit = nullptr, bool esimd_hd256 = false) {
+    bool enabled = true, ProfEmitFn emit = nullptr, bool esimd_hd256 = false, bool dpas_hd256 = false) {
     if (!enabled || !q.is_in_order() || Q == nullptr || out == nullptr ||
         M < 1 || M > 8 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M || pos0 + M < 128 ||
         n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || swa_window < 0 ||
@@ -641,12 +940,12 @@ bool launch_gqa_splitk_if_applicable(
     }
     if (head_dim == 128)
         return detail::launch_gqa_splitk_hd<Q8_KV, 128>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256, dpas_hd256);
     if (head_dim == 256)
         return detail::launch_gqa_splitk_hd<Q8_KV, 256>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256, dpas_hd256);
     return detail::launch_gqa_splitk_hd<Q8_KV, 512>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
+        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256, dpas_hd256);
 }
 
 #endif // B70_SHARED_HOST_ONLY

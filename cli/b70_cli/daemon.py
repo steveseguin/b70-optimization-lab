@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -29,6 +29,7 @@ from .planner import (
     LaunchOptions,
     LaunchPlan,
     WorkerHandle,
+    _is_minicpmo55_entry,
     _server_supports_flag,
     build_launch_plan,
     normalize_dflash_dir,
@@ -51,6 +52,176 @@ _HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
+_WS_HANDSHAKE_TIMEOUT_S = 10.0
+_WS_NON101_RELAY_TIMEOUT_S = 2.0
+_WS_BUFFER_LIMIT_BYTES = 256 * 1024
+_WS_READ_CHUNK_BYTES = 65536
+_WS_BACKPRESSURE_TIMEOUT_S = 30.0
+_WS_IDLE_TIMEOUT_S = 300.0
+_WS_SELECT_POLL_S = 0.25
+
+
+def _tunnel_websocket(
+    client_sock: Any,
+    upstream_sock: Any,
+    closing_event: threading.Event,
+    *,
+    initial_to_client: bytes = b"",
+    max_buffer_bytes: int = _WS_BUFFER_LIMIT_BYTES,
+    read_chunk_bytes: int = _WS_READ_CHUNK_BYTES,
+    backpressure_timeout_s: float = _WS_BACKPRESSURE_TIMEOUT_S,
+    idle_timeout_s: float = _WS_IDLE_TIMEOUT_S,
+    poll_interval_s: float = _WS_SELECT_POLL_S,
+    select_fn: Any = select.select,
+    clock_fn: Any = time.monotonic,
+) -> str:
+    """Bidirectional nonblocking TCP/WebSocket tunnel with strictly bounded per-direction buffers.
+
+    Preserves exact byte order across partial sends, delays SHUT_WR until pending bytes drain,
+    enforces per-direction backpressure and overall idle deadlines, and exits promptly when
+    ``closing_event`` is set so managed daemon slots are never stranded by a stalled peer (#802).
+    """
+    max_buf = max(1, int(max_buffer_bytes))
+    chunk_cap = max(1, int(read_chunk_bytes))
+    try:
+        client_sock.setblocking(False)
+        upstream_sock.setblocking(False)
+    except OSError:
+        return "socket_error"
+
+    now = clock_fn()
+    last_activity = now
+    # Direction state: [src, dst, pending_buf, eof_in, shutdown_sent, blocked_since]
+    c2u: dict[str, Any] = {
+        "src": client_sock,
+        "dst": upstream_sock,
+        "buf": bytearray(),
+        "eof": False,
+        "shut_wr": False,
+        "blocked_since": None,
+    }
+    u2c: dict[str, Any] = {
+        "src": upstream_sock,
+        "dst": client_sock,
+        "buf": bytearray(initial_to_client),
+        "eof": False,
+        "shut_wr": False,
+        "blocked_since": now if initial_to_client else None,
+    }
+    dirs = (c2u, u2c)
+
+    def _maybe_shutdown_wr(d: dict[str, Any]) -> None:
+        if d["eof"] and not d["buf"] and not d["shut_wr"]:
+            d["shut_wr"] = True
+            try:
+                d["dst"].shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _flush(d: dict[str, Any], ts: float) -> tuple[bool, bool]:
+        """Try one nonblocking send from d['buf']. Returns (ok, made_progress)."""
+        buf: bytearray = d["buf"]
+        if not buf:
+            d["blocked_since"] = None
+            _maybe_shutdown_wr(d)
+            return True, False
+        try:
+            sent = d["dst"].send(buf)
+        except BlockingIOError:
+            if d["blocked_since"] is None:
+                d["blocked_since"] = ts
+            return True, False
+        except OSError:
+            return False, False
+        if sent <= 0:
+            return False, False
+        del buf[:sent]
+        if buf:
+            d["blocked_since"] = ts
+        else:
+            d["blocked_since"] = None
+            _maybe_shutdown_wr(d)
+        return True, True
+
+    while not closing_event.is_set():
+        if c2u["eof"] and not c2u["buf"] and u2c["eof"] and not u2c["buf"]:
+            return "closed"
+
+        rlist: list[Any] = []
+        wlist: list[Any] = []
+        xlist: list[Any] = []
+        for d in dirs:
+            if not d["eof"] and len(d["buf"]) < max_buf:
+                rlist.append(d["src"])
+            if d["buf"]:
+                wlist.append(d["dst"])
+        for sock in (client_sock, upstream_sock):
+            if sock in rlist or sock in wlist:
+                xlist.append(sock)
+        if not rlist and not wlist:
+            return "closed"
+
+        now = clock_fn()
+        wait_s = max(0.0, float(poll_interval_s))
+        for d in dirs:
+            bs = d["blocked_since"]
+            if bs is not None:
+                rem_bp = backpressure_timeout_s - (now - bs)
+                if rem_bp <= 0.0:
+                    return "backpressure_timeout"
+                wait_s = min(wait_s, rem_bp)
+        rem_idle = idle_timeout_s - (now - last_activity)
+        if rem_idle <= 0.0:
+            return "idle_timeout"
+        wait_s = min(wait_s, rem_idle)
+
+        try:
+            readable, writable, errored = select_fn(rlist, wlist, xlist, wait_s)
+        except (OSError, ValueError):
+            return "select_error"
+        if errored:
+            return "socket_error"
+        if closing_event.is_set():
+            return "closing"
+
+        ts = clock_fn()
+        # Flush writable destinations first to preserve exact order and free buffer capacity.
+        for d in dirs:
+            if d["dst"] in writable and d["buf"]:
+                ok, progressed = _flush(d, ts)
+                if not ok:
+                    return "peer_error"
+                if progressed:
+                    last_activity = ts
+
+        # Read from readable sources strictly bounded by remaining buffer capacity.
+        for d in dirs:
+            if d["src"] not in readable or d["eof"]:
+                continue
+            room = max_buf - len(d["buf"])
+            if room <= 0:
+                continue
+            try:
+                data = d["src"].recv(min(chunk_cap, room))
+            except BlockingIOError:
+                continue
+            except OSError:
+                return "peer_error"
+            if not data:
+                d["eof"] = True
+                _maybe_shutdown_wr(d)
+                continue
+            d["buf"].extend(data)
+            last_activity = ts
+            if d["blocked_since"] is None:
+                d["blocked_since"] = ts
+            ok, progressed = _flush(d, ts)
+            if not ok:
+                return "peer_error"
+            if progressed:
+                last_activity = ts
+
+    return "closing"
 
 
 def _is_live_audio(path: str) -> bool:
@@ -310,6 +481,24 @@ class DaemonController:
             d["observed_spec_kind"] = obs_kind
         if type(obs_depth) is int:
             d["observed_spec_depth"] = obs_depth
+        for attr, key in (
+            ("observed_vision", "vision"),
+            ("observed_audio", "native_audio"),
+            ("observed_tts", "native_tts"),
+            ("observed_token2wav", "native_token2wav"),
+        ):
+            val = getattr(w, attr, None)
+            if isinstance(val, str) and val:
+                d[key] = val
+        obs_ms = getattr(w, "observed_max_slice_nums", None)
+        if type(obs_ms) is int:
+            d["vision_max_slice_nums_default"] = obs_ms
+        obs_ovs = getattr(w, "observed_omni_video_streaming", None)
+        if type(obs_ovs) is bool:
+            d["omni_video_streaming"] = obs_ovs
+        obs_nomni = getattr(w, "observed_native_omni", None)
+        if type(obs_nomni) is bool:
+            d["native_omni"] = obs_nomni
         return d
 
     def begin_request(self, slot: ManagedSlot) -> bool:
@@ -621,8 +810,12 @@ class DaemonController:
                 entry = replace(entry, drafter_path=None)
         opts = LaunchOptions(
             quality=str(payload.get("quality") or ("balanced" if kv in ("q8_0", "fp4") else "lossless")),
-            kv=kv if kv is not None and (kv == "fp4" or Inkling2Adapter.supports(entry) or
-                                       (entry.architecture or "").lower() == "deepseek41") else None,
+            kv=kv if kv is not None and (
+                kv == "fp4"
+                or Inkling2Adapter.supports(entry)
+                or (entry.architecture or "").lower() in ("deepseek41", "muse-glimmer")
+                or _is_minicpmo55_entry(entry)
+            ) else None,
             strict_quality=bool(payload.get("strict_quality", False)),
             tool_dialect=payload.get("tool_dialect", "auto"),
             strict_params=payload.get("strict_params", False),
@@ -636,6 +829,8 @@ class DaemonController:
             port=upstream_port,
             use_drafter=bool(payload.get("use_drafter", True)),
             use_vision=use_vision,
+            use_omni=_payload_bool(payload.get("use_omni", False), "use_omni"),
+            max_slice_nums=payload.get("max_slice_nums"),
             ctxkeeper=ck_enabled,
             ctxkeeper_port=ck_port,
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),
@@ -867,10 +1062,15 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("Access-Control-Allow-Origin", allowed)
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                      + (", DELETE" if live_audio else ""))
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session"
+                    self.send_header("Access-Control-Allow-Headers",
+                                     "Content-Type, Authorization, X-Arcane-Session, X-Arcane-Session-Id, "
+                                     "X-Session-Id, X-OpenAI-Session-Id"
                                      + (", X-Turn-Id, X-Audio-Language" if live_audio else ""))
                     self.send_header("Access-Control-Expose-Headers",
                                      "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                     "X-Arcane-Warning, X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, "
+                                     "X-Arcane-Vision-Cached, X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, "
+                                     "X-Arcane-Vision-Vit-Ms, "
                                      "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
                                      "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
                                      + (", Retry-After" if live_audio or self.admission_rejected else "")
@@ -1216,7 +1416,180 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         slot=slot,
                     )
 
+        def _proxy_websocket(self) -> None:
+            """Bidirectional TCP/WebSocket reverse proxy (RFC 6455 Upgrade: websocket -> 101 tunnel)."""
+            parsed = urlsplit(self.path)
+            qs = parse_qs(parsed.query)
+            req_model = (qs.get("model", [""])[0] or "").strip()
+            slot = (
+                ctrl.route_slot(req_model, allow_fallback=False)
+                if req_model
+                else ctrl.route_slot(None)
+            )
+            if slot is None:
+                with ctrl.lock:
+                    loaded = list(ctrl.slots)
+                self._send_json(
+                    503 if not loaded else 404,
+                    {
+                        "error": {
+                            "message": (
+                                "No model loaded. Run 'b70 switch <model>' or open /ui."
+                                if not loaded
+                                else f"Model '{req_model}' is not loaded. Loaded slots: {loaded}"
+                            ),
+                            "type": "service_unavailable" if not loaded else "model_not_found",
+                            "code": "model_not_found",
+                        }
+                    },
+                )
+                return
+
+            self.cors_slot = slot
+            if ctrl.begin_request(slot) is False:
+                self._send_json(409, {"error": "The requested slot changed during routing", "code": "slot_changed"})
+                return
+
+            upstream: socket.socket | None = None
+            try:
+                base = urlsplit(slot.handle.base_url())
+                upstream_host = base.hostname or "127.0.0.1"
+                upstream_port = base.port or slot.handle.plan.port
+                hs_deadline = time.monotonic() + _WS_HANDSHAKE_TIMEOUT_S
+
+                def _hs_remaining() -> float:
+                    return hs_deadline - time.monotonic()
+
+                rem = _hs_remaining()
+                if ctrl.closing.is_set() or rem <= 0.0:
+                    self._send_json(503, {"error": {"message": "Daemon is shutting down", "type": "service_unavailable"}})
+                    return
+                try:
+                    upstream = socket.create_connection((upstream_host, upstream_port), timeout=rem)
+                except OSError as exc:
+                    self._send_json(502, {"error": {"message": f"WebSocket upstream unavailable: {exc}", "type": "bad_gateway"}})
+                    return
+
+                # Forward exact path + query string and WebSocket upgrade headers verbatim.
+                drop = {"host", "proxy-connection", "keep-alive"}
+                if expected_key is not None:
+                    drop.add("authorization")
+                req_lines = [
+                    f"GET {self.path} HTTP/1.1",
+                    f"Host: {upstream_host}:{upstream_port}",
+                ]
+                has_upgrade = False
+                has_connection = False
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in drop:
+                        continue
+                    if kl == "upgrade":
+                        has_upgrade = True
+                    elif kl == "connection":
+                        has_connection = True
+                    req_lines.append(f"{k}: {v}")
+                if not has_upgrade:
+                    req_lines.append("Upgrade: websocket")
+                if not has_connection:
+                    req_lines.append("Connection: Upgrade")
+                req_raw = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1", errors="ignore")
+                rem = _hs_remaining()
+                if ctrl.closing.is_set() or rem <= 0.0:
+                    self._send_json(504, {"error": {"message": "WebSocket upstream handshake timed out", "type": "gateway_timeout"}})
+                    return
+                upstream.settimeout(rem)
+                try:
+                    upstream.sendall(req_raw)
+                except OSError as exc:
+                    self._send_json(502, {"error": {"message": f"WebSocket upstream write failed: {exc}", "type": "bad_gateway"}})
+                    return
+
+                # Read upstream HTTP upgrade response headers (bounded at 64 KiB and total handshake deadline).
+                resp_buf = bytearray()
+                while b"\r\n\r\n" not in resp_buf:
+                    if ctrl.closing.is_set():
+                        return
+                    rem = _hs_remaining()
+                    if rem <= 0.0:
+                        self._send_json(504, {"error": {"message": "WebSocket upstream handshake timed out", "type": "gateway_timeout"}})
+                        return
+                    if len(resp_buf) >= 65536:
+                        self._send_json(502, {"error": {"message": "WebSocket upstream response header too large", "type": "bad_gateway"}})
+                        return
+                    upstream.settimeout(min(rem, _WS_SELECT_POLL_S))
+                    try:
+                        chunk = upstream.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError as exc:
+                        self._send_json(502, {"error": {"message": f"WebSocket upstream handshake failed: {exc}", "type": "bad_gateway"}})
+                        return
+                    if not chunk:
+                        self._send_json(502, {"error": {"message": "WebSocket upstream closed before handshake", "type": "bad_gateway"}})
+                        return
+                    resp_buf.extend(chunk)
+
+                hdr_bytes, sep, leftover = bytes(resp_buf).partition(b"\r\n\r\n")
+                status_line = hdr_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+                parts = status_line.split(" ", 2)
+                status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+
+                self.close_connection = True
+                client_sock = self.connection
+
+                if status_code != 101:
+                    # Non-101 response (e.g. 400/401/404/503): relay headers + bounded body with explicit deadline.
+                    relay_deadline = time.monotonic() + _WS_NON101_RELAY_TIMEOUT_S
+                    try:
+                        client_sock.settimeout(_WS_NON101_RELAY_TIMEOUT_S)
+                        client_sock.sendall(hdr_bytes + sep)
+                        if leftover:
+                            client_sock.sendall(leftover)
+                    except OSError:
+                        return
+                    while not ctrl.closing.is_set():
+                        rem = relay_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        upstream.settimeout(min(rem, _WS_SELECT_POLL_S))
+                        try:
+                            chunk = upstream.recv(16384)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        try:
+                            client_sock.settimeout(max(0.05, relay_deadline - time.monotonic()))
+                            client_sock.sendall(chunk)
+                        except OSError:
+                            break
+                    return
+
+                # 101 Switching Protocols: queue 101 headers + any trailing bytes into the nonblocking bounded tunnel.
+                _tunnel_websocket(
+                    client_sock,
+                    upstream,
+                    ctrl.closing,
+                    initial_to_client=hdr_bytes + sep + leftover,
+                )
+            finally:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except OSError:
+                        pass
+                with ctrl.lock:
+                    slot.in_flight = max(0, slot.in_flight - 1)
+                with ctrl.metrics_lock:
+                    ctrl.requests_active = max(0, ctrl.requests_active - 1)
+
         def do_GET(self) -> None:
+            if self.headers.get("Upgrade", "").strip().lower() == "websocket":
+                self._proxy_websocket()
+                return
             if self.path in ("/ui", "/ui/"):
                 self._send_html(200, DASHBOARD_HTML)
                 return
@@ -1336,6 +1709,10 @@ def daemon_bind_allowed(host: str, api_key: str, allow_unauthenticated: bool) ->
     print(f"b70d: binding to {host!r} requires --api-key or B70_API_KEY. "
           "Use --allow-unauthenticated to explicitly allow access without a key.", file=sys.stderr)
     return False
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    request_queue_size = 256
 
 
 class _IPv6HTTPServer(ThreadingHTTPServer):

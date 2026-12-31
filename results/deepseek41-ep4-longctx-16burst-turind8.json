@@ -1,0 +1,1579 @@
+{
+  "wave": "b70-dsv41-ep4-longctx-16burst-turind8",
+  "timestamp_utc": "2026-12-30T21:35:56.521036+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "model": "DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS + MXFP8 Engram",
+  "cards_ep4": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+  "hygiene": {
+    "journalctl_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_baseline_fault_count": 14,
+    "journalctl_post_cursor_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "restricted: Operation not permitted",
+    "orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "engine_or_cli_or_server_edits": 0,
+    "cpp_compiles": 0
+  },
+  "summary": {
+    "part1_arms_pass": "6/6",
+    "part1_pairs_bit_exact": "3/3",
+    "fp4_extra_tier0_mib_126k_252k_504k": [
+      406.0,
+      812.8,
+      1611.4
+    ],
+    "fp4_extra_tier0_exp_126k_252k_504k": [
+      132,
+      113,
+      137
+    ],
+    "part2_16burst_pass": "16/16",
+    "part2_16burst_conn_resets": 0,
+    "part2_16burst_worker_resets": 0,
+    "part2_16burst_wall_s": 41.175,
+    "part2_16burst_goodput_tok_s": 41.21,
+    "part2_16burst_max_batch": 16,
+    "part2_16burst_wr_restored": 16573,
+    "part2_16burst_wr_pct": 83.8
+  },
+  "part1_crossover_pairs": [
+    {
+      "label": "126K",
+      "ctx": 131072,
+      "prompt_tokens": 126000,
+      "f16_pass": true,
+      "fp4_pass": true,
+      "f16_pf_tok_s": 1518.22,
+      "fp4_pf_tok_s": 2005.31,
+      "fp4_over_f16_pf": 1.321,
+      "f16_dec_tok_s": 29.83,
+      "fp4_dec_tok_s": 29.77,
+      "fp4_over_f16_dec": 0.998,
+      "f16_tier0_experts_total": 11627,
+      "fp4_tier0_experts_total": 11759,
+      "fp4_extra_tier0_experts": 132,
+      "f16_tier0_mib_total": 112655.9,
+      "fp4_tier0_mib_total": 113061.9,
+      "fp4_extra_tier0_mib": 406.0,
+      "theoretical_kv_savings_mib": 404.2,
+      "raw_ids_bit_exact": true,
+      "first_diff_idx": null,
+      "text_exact": true,
+      "f16_sha12": "0d93079162f0",
+      "fp4_sha12": "0d93079162f0",
+      "text": "SAPPHIRE-4826-Q8"
+    },
+    {
+      "label": "252K",
+      "ctx": 262144,
+      "prompt_tokens": 252000,
+      "f16_pass": true,
+      "fp4_pass": true,
+      "f16_pf_tok_s": 2009.08,
+      "fp4_pf_tok_s": 1937.03,
+      "fp4_over_f16_pf": 0.964,
+      "f16_dec_tok_s": 26.42,
+      "fp4_dec_tok_s": 26.25,
+      "fp4_over_f16_dec": 0.994,
+      "f16_tier0_experts_total": 11676,
+      "fp4_tier0_experts_total": 11789,
+      "fp4_extra_tier0_experts": 113,
+      "f16_tier0_mib_total": 112091.4,
+      "fp4_tier0_mib_total": 112904.2,
+      "fp4_extra_tier0_mib": 812.8,
+      "theoretical_kv_savings_mib": 808.5,
+      "raw_ids_bit_exact": true,
+      "first_diff_idx": null,
+      "text_exact": true,
+      "f16_sha12": "2adac7271bb6",
+      "fp4_sha12": "2adac7271bb6",
+      "text": "HELIOS-7395-K6"
+    },
+    {
+      "label": "504K",
+      "ctx": 524288,
+      "prompt_tokens": 504000,
+      "f16_pass": true,
+      "fp4_pass": true,
+      "f16_pf_tok_s": 1827.82,
+      "fp4_pf_tok_s": 1744.66,
+      "fp4_over_f16_pf": 0.955,
+      "f16_dec_tok_s": 23.04,
+      "fp4_dec_tok_s": 23.25,
+      "fp4_over_f16_dec": 1.009,
+      "f16_tier0_experts_total": 11630,
+      "fp4_tier0_experts_total": 11767,
+      "fp4_extra_tier0_experts": 137,
+      "f16_tier0_mib_total": 110972.4,
+      "fp4_tier0_mib_total": 112583.8,
+      "fp4_extra_tier0_mib": 1611.4,
+      "theoretical_kv_savings_mib": 1617.0,
+      "raw_ids_bit_exact": true,
+      "first_diff_idx": null,
+      "text_exact": true,
+      "f16_sha12": "9e57d7f322c1",
+      "fp4_sha12": "9e57d7f322c1",
+      "text": "ZEPHYR-6052-M9"
+    }
+  ],
+  "part1_arms": [
+    {
+      "tag": "ep4_c128k_f16",
+      "ctx": 131072,
+      "kv": "f16",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=131072 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2888 experts 27944.9 MiB (budget 28405.5, 58..86 per block) | tier1 8 experts 85.8 MiB host (need 9458.5) | tier2 944 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2871 experts 27845.9 MiB (budget 28306.7, 56..89 per block) | tier1 8 experts 84.7 MiB host (need 9557.6) | tier2 961 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2914 experts 28242.6 MiB (budget 28706.0, 56..88 per block) | tier1 8 experts 80.5 MiB host (need 9160.8) | tier2 918 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2954 experts 28622.5 MiB (budget 29086.5, 62..91 per block) | tier1 9 experts 82.9 MiB host (need 8780.9) | tier2 877 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 349.5 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 5081 MiB",
+        "[DeepSeek41] offload rank 0: hits 4335395 resident (11423 probation) 15093 staged (0.3% miss) | 8199 experts staged in 3847 batches (0 borrowed) | 1058 promotions | stage banks 2, probation 1 per block | tier2 direct 24540 (72240.0 MiB) buffered 0 fallbacks 0 | direct_bytes=75749109760 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 3991402 resident (15830 probation) 21604 staged (0.5% miss) | 10729 experts staged in 4219 batches (0 borrowed) | 1023 promotions | stage banks 2, probation 1 per block | tier2 direct 31944 (92679.7 MiB) buffered 0 fallbacks 0 | direct_bytes=97181712384 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 3759108 resident (14936 probation) 20550 staged (0.5% miss) | 10328 experts staged in 4241 batches (0 borrowed) | 1013 promotions | stage banks 2, probation 1 per block | tier2 direct 30582 (89870.9 MiB) buffered 0 fallbacks 0 | direct_bytes=94236491776 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 4085999 resident (10842 probation) 15441 staged (0.4% miss) | 8187 experts staged in 3793 batches (0 borrowed) | 1011 promotions | stage banks 2, probation 1 per block | tier2 direct 24102 (69975.8 MiB) buffered 0 fallbacks 0 | direct_bytes=73374949376 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2888,
+            "tier0_mib": 27944.9,
+            "tier1_experts": 8,
+            "tier1_mib": 85.8,
+            "tier2_streamed": 944
+          },
+          "r1": {
+            "tier0_experts": 2871,
+            "tier0_mib": 27845.9,
+            "tier1_experts": 8,
+            "tier1_mib": 84.7,
+            "tier2_streamed": 961
+          },
+          "r2": {
+            "tier0_experts": 2914,
+            "tier0_mib": 28242.6,
+            "tier1_experts": 8,
+            "tier1_mib": 80.5,
+            "tier2_streamed": 918
+          },
+          "r3": {
+            "tier0_experts": 2954,
+            "tier0_mib": 28622.5,
+            "tier1_experts": 9,
+            "tier1_mib": 82.9,
+            "tier2_streamed": 877
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 349.5
+      },
+      "loaded_vram_gib": 123.22,
+      "fdinfo_ready_gib": {
+        "r0": 30.848,
+        "r1": 30.895,
+        "r2": 30.895,
+        "r3": 30.935,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_128k",
+        "prompt_tokens": 126000,
+        "prompt_ids_sha256": "8d8e5df794a1c085dddc34c9c4f7ad58678bc36bcf3c3f9dd9dd0d2288113024",
+        "expected_answer": "SAPPHIRE-4826-Q8",
+        "max_tokens": 96,
+        "prefill_ms": 82991.78,
+        "prefill_tok_s": 1518.22,
+        "decode_ms": 301.73,
+        "decode_tok_s": 29.83,
+        "generated_count": 9,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          53,
+          3973,
+          20050,
+          34549,
+          15,
+          24980,
+          24,
+          31891,
+          26
+        ],
+        "generated_ids_sha256": "0d93079162f075bfde9694df077f9df61a12a11fe0e1ed4abc56938fa7264188",
+        "generated_text": "SAPPHIRE-4826-Q8",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.914,
+          "r1": 30.957,
+          "r2": 30.958,
+          "r3": 30.988,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 5507.6,
+      "mem_avail_ready_mib": 3441.4,
+      "mem_avail_min_mib": 2209.6,
+      "mem_avail_after_mib": 5510.9,
+      "elapsed_s": 117.34,
+      "orphans_after_exit": []
+    },
+    {
+      "tag": "ep4_c128k_fp4",
+      "ctx": 131072,
+      "kv": "fp4",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=131072 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2914 experts 28001.2 MiB (budget 28463.5, 54..90 per block) | tier1 8 experts 83.7 MiB host (need 9402.2) | tier2 918 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2912 experts 27961.1 MiB (budget 28422.2, 56..91 per block) | tier1 8 experts 85.8 MiB host (need 9442.4) | tier2 920 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2947 experts 28360.2 MiB (budget 28821.5, 54..92 per block) | tier1 8 experts 80.9 MiB host (need 9043.2) | tier2 885 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2986 experts 28739.4 MiB (budget 29202.0, 58..92 per block) | tier1 8 experts 76.4 MiB host (need 8664.1) | tier2 846 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 351.2 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 5109 MiB",
+        "[DeepSeek41] offload rank 0: hits 4344757 resident (163 probation) 585 staged (0.0% miss) | 521 experts staged in 405 batches (0 borrowed) | 376 promotions | stage banks 2, probation 1 per block | tier2 direct 1557 (5014.1 MiB) buffered 0 fallbacks 0 | direct_bytes=5257650176 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 4014374 resident (148 probation) 610 staged (0.0% miss) | 532 experts staged in 380 batches (0 borrowed) | 339 promotions | stage banks 2, probation 1 per block | tier2 direct 1575 (5163.0 MiB) buffered 0 fallbacks 0 | direct_bytes=5413773312 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 3779762 resident (173 probation) 629 staged (0.0% miss) | 525 experts staged in 381 batches (0 borrowed) | 345 promotions | stage banks 2, probation 1 per block | tier2 direct 1584 (5103.4 MiB) buffered 0 fallbacks 0 | direct_bytes=5351280640 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 4103415 resident (129 probation) 460 staged (0.0% miss) | 414 experts staged in 319 batches (0 borrowed) | 284 promotions | stage banks 2, probation 1 per block | tier2 direct 1218 (3972.0 MiB) buffered 0 fallbacks 0 | direct_bytes=4164980736 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2914,
+            "tier0_mib": 28001.2,
+            "tier1_experts": 8,
+            "tier1_mib": 83.7,
+            "tier2_streamed": 918
+          },
+          "r1": {
+            "tier0_experts": 2912,
+            "tier0_mib": 27961.1,
+            "tier1_experts": 8,
+            "tier1_mib": 85.8,
+            "tier2_streamed": 920
+          },
+          "r2": {
+            "tier0_experts": 2947,
+            "tier0_mib": 28360.2,
+            "tier1_experts": 8,
+            "tier1_mib": 80.9,
+            "tier2_streamed": 885
+          },
+          "r3": {
+            "tier0_experts": 2986,
+            "tier0_mib": 28739.4,
+            "tier1_experts": 8,
+            "tier1_mib": 76.4,
+            "tier2_streamed": 846
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 351.2
+      },
+      "loaded_vram_gib": 123.22,
+      "fdinfo_ready_gib": {
+        "r0": 30.847,
+        "r1": 30.895,
+        "r2": 30.898,
+        "r3": 30.935,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_128k",
+        "prompt_tokens": 126000,
+        "prompt_ids_sha256": "8d8e5df794a1c085dddc34c9c4f7ad58678bc36bcf3c3f9dd9dd0d2288113024",
+        "expected_answer": "SAPPHIRE-4826-Q8",
+        "max_tokens": 96,
+        "prefill_ms": 62833.3,
+        "prefill_tok_s": 2005.31,
+        "decode_ms": 302.3,
+        "decode_tok_s": 29.77,
+        "generated_count": 9,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          53,
+          3973,
+          20050,
+          34549,
+          15,
+          24980,
+          24,
+          31891,
+          26
+        ],
+        "generated_ids_sha256": "0d93079162f075bfde9694df077f9df61a12a11fe0e1ed4abc56938fa7264188",
+        "generated_text": "SAPPHIRE-4826-Q8",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.913,
+          "r1": 30.957,
+          "r2": 30.96,
+          "r3": 30.989,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 5510.7,
+      "mem_avail_ready_mib": 4395.6,
+      "mem_avail_min_mib": 4019.2,
+      "mem_avail_after_mib": 8042.6,
+      "elapsed_s": 96.96,
+      "orphans_after_exit": []
+    },
+    {
+      "tag": "ep4_c256k_f16",
+      "ctx": 262144,
+      "kv": "f16",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=262144 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2903 experts 27863.3 MiB (budget 28325.7, 53..91 per block) | tier1 34 experts 347.2 MiB host (need 9540.1) | tier2 903 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2886 experts 27684.6 MiB (budget 28146.7, 56..93 per block) | tier1 35 experts 352.7 MiB host (need 9718.9) | tier2 919 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2926 experts 28084.4 MiB (budget 28546.0, 54..91 per block) | tier1 33 experts 338.8 MiB host (need 9319.0) | tier2 881 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2961 experts 28459.1 MiB (budget 28926.5, 55..94 per block) | tier1 32 experts 324.5 MiB host (need 8944.4) | tier2 847 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 1372.1 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 6771 MiB",
+        "[DeepSeek41] offload rank 0: hits 8665874 resident (459 probation) 826 staged (0.0% miss) | 746 experts staged in 615 batches (0 borrowed) | 552 promotions | stage banks 2, probation 1 per block | tier2 direct 2058 (6507.6 MiB) buffered 0 fallbacks 0 | direct_bytes=6823763968 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 7874761 resident (851 probation) 1298 staged (0.0% miss) | 1131 experts staged in 935 batches (0 borrowed) | 821 promotions | stage banks 2, probation 1 per block | tier2 direct 2979 (9440.8 MiB) buffered 0 fallbacks 0 | direct_bytes=9899372544 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 7507411 resident (583 probation) 863 staged (0.0% miss) | 755 experts staged in 582 batches (0 borrowed) | 507 promotions | stage banks 2, probation 1 per block | tier2 direct 2238 (7105.9 MiB) buffered 0 fallbacks 0 | direct_bytes=7451111424 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 8073917 resident (665 probation) 874 staged (0.0% miss) | 763 experts staged in 602 batches (0 borrowed) | 538 promotions | stage banks 2, probation 1 per block | tier2 direct 2067 (6571.0 MiB) buffered 0 fallbacks 0 | direct_bytes=6890180608 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2903,
+            "tier0_mib": 27863.3,
+            "tier1_experts": 34,
+            "tier1_mib": 347.2,
+            "tier2_streamed": 903
+          },
+          "r1": {
+            "tier0_experts": 2886,
+            "tier0_mib": 27684.6,
+            "tier1_experts": 35,
+            "tier1_mib": 352.7,
+            "tier2_streamed": 919
+          },
+          "r2": {
+            "tier0_experts": 2926,
+            "tier0_mib": 28084.4,
+            "tier1_experts": 33,
+            "tier1_mib": 338.8,
+            "tier2_streamed": 881
+          },
+          "r3": {
+            "tier0_experts": 2961,
+            "tier0_mib": 28459.1,
+            "tier1_experts": 32,
+            "tier1_mib": 324.5,
+            "tier2_streamed": 847
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 1372.1
+      },
+      "loaded_vram_gib": 123.21,
+      "fdinfo_ready_gib": {
+        "r0": 30.847,
+        "r1": 30.894,
+        "r2": 30.896,
+        "r3": 30.931,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_256k",
+        "prompt_tokens": 252000,
+        "prompt_ids_sha256": "01fd1c37c8405ccac8c0b5dc93d8c7e7fc5827a5694ad451e070fa3e3502f21b",
+        "expected_answer": "HELIOS-7395-K6",
+        "max_tokens": 96,
+        "prefill_ms": 125430.55,
+        "prefill_tok_s": 2009.08,
+        "decode_ms": 302.83,
+        "decode_tok_s": 26.42,
+        "generated_count": 8,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          4369,
+          34833,
+          4687,
+          15,
+          30793,
+          23,
+          12496,
+          24
+        ],
+        "generated_ids_sha256": "2adac7271bb6b2e2860dce93b08660367daf51263db3ea2181044be831e5cebc",
+        "generated_text": "HELIOS-7395-K6",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.913,
+          "r1": 30.956,
+          "r2": 30.959,
+          "r3": 30.985,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 8068.2,
+      "mem_avail_ready_mib": 5333.0,
+      "mem_avail_min_mib": 3066.0,
+      "mem_avail_after_mib": 7255.6,
+      "elapsed_s": 159.67,
+      "orphans_after_exit": []
+    },
+    {
+      "tag": "ep4_c256k_fp4",
+      "ctx": 262144,
+      "kv": "fp4",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=262144 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2923 experts 27979.6 MiB (budget 28441.2, 52..92 per block) | tier1 26 experts 269.1 MiB host (need 9423.8) | tier2 891 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2918 experts 27913.4 MiB (budget 28377.7, 55..91 per block) | tier1 25 experts 265.3 MiB host (need 9490.0) | tier2 897 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2955 experts 28314.4 MiB (budget 28777.0, 52..91 per block) | tier1 26 experts 260.8 MiB host (need 9089.0) | tier2 859 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2993 experts 28696.8 MiB (budget 29157.5, 56..95 per block) | tier1 23 experts 247.9 MiB host (need 8706.6) | tier2 824 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 1053.3 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 6135 MiB",
+        "[DeepSeek41] offload rank 0: hits 8664373 resident (58 probation) 312 staged (0.0% miss) | 294 experts staged in 227 batches (0 borrowed) | 221 promotions | stage banks 2, probation 1 per block | tier2 direct 909 (3051.6 MiB) buffered 0 fallbacks 0 | direct_bytes=3199782912 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 7871339 resident (56 probation) 377 staged (0.0% miss) | 336 experts staged in 250 batches (0 borrowed) | 240 promotions | stage banks 2, probation 1 per block | tier2 direct 1005 (3363.2 MiB) buffered 0 fallbacks 0 | direct_bytes=3526594560 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 7524329 resident (71 probation) 302 staged (0.0% miss) | 284 experts staged in 220 batches (0 borrowed) | 214 promotions | stage banks 2, probation 1 per block | tier2 direct 840 (2809.2 MiB) buffered 0 fallbacks 0 | direct_bytes=2945691648 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 8064528 resident (53 probation) 264 staged (0.0% miss) | 246 experts staged in 178 batches (0 borrowed) | 170 promotions | stage banks 2, probation 1 per block | tier2 direct 738 (2463.4 MiB) buffered 0 fallbacks 0 | direct_bytes=2583109632 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2923,
+            "tier0_mib": 27979.6,
+            "tier1_experts": 26,
+            "tier1_mib": 269.1,
+            "tier2_streamed": 891
+          },
+          "r1": {
+            "tier0_experts": 2918,
+            "tier0_mib": 27913.4,
+            "tier1_experts": 25,
+            "tier1_mib": 265.3,
+            "tier2_streamed": 897
+          },
+          "r2": {
+            "tier0_experts": 2955,
+            "tier0_mib": 28314.4,
+            "tier1_experts": 26,
+            "tier1_mib": 260.8,
+            "tier2_streamed": 859
+          },
+          "r3": {
+            "tier0_experts": 2993,
+            "tier0_mib": 28696.8,
+            "tier1_experts": 23,
+            "tier1_mib": 247.9,
+            "tier2_streamed": 824
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 1053.3
+      },
+      "loaded_vram_gib": 123.22,
+      "fdinfo_ready_gib": {
+        "r0": 30.847,
+        "r1": 30.892,
+        "r2": 30.896,
+        "r3": 30.938,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_256k",
+        "prompt_tokens": 252000,
+        "prompt_ids_sha256": "01fd1c37c8405ccac8c0b5dc93d8c7e7fc5827a5694ad451e070fa3e3502f21b",
+        "expected_answer": "HELIOS-7395-K6",
+        "max_tokens": 96,
+        "prefill_ms": 130095.94,
+        "prefill_tok_s": 1937.03,
+        "decode_ms": 304.81,
+        "decode_tok_s": 26.25,
+        "generated_count": 8,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          4369,
+          34833,
+          4687,
+          15,
+          30793,
+          23,
+          12496,
+          24
+        ],
+        "generated_ids_sha256": "2adac7271bb6b2e2860dce93b08660367daf51263db3ea2181044be831e5cebc",
+        "generated_text": "HELIOS-7395-K6",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.913,
+          "r1": 30.954,
+          "r2": 30.958,
+          "r3": 30.991,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 7272.0,
+      "mem_avail_ready_mib": 4491.2,
+      "mem_avail_min_mib": 3836.6,
+      "mem_avail_after_mib": 8114.1,
+      "elapsed_s": 164.47,
+      "orphans_after_exit": []
+    },
+    {
+      "tag": "ep4_c512k_fp4",
+      "ctx": 524288,
+      "kv": "fp4",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=524288 kv=fp4 kv_layout=fp4 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2922 experts 27935.7 MiB (budget 28396.7, 51..92 per block) | tier1 34 experts 354.6 MiB host (need 9467.8) | tier2 884 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2910 experts 27823.4 MiB (budget 28288.7, 53..90 per block) | tier1 35 experts 354.6 MiB host (need 9580.1) | tier2 895 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2950 experts 28223.9 MiB (budget 28688.0, 47..91 per block) | tier1 33 experts 344.4 MiB host (need 9179.6) | tier2 857 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2985 experts 28600.8 MiB (budget 29068.5, 54..95 per block) | tier1 33 experts 329.0 MiB host (need 8802.6) | tier2 822 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 1393.6 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 6649 MiB",
+        "[DeepSeek41] offload rank 0: hits 17192032 resident (284 probation) 548 staged (0.0% miss) | 467 experts staged in 338 batches (0 borrowed) | 292 promotions | stage banks 2, probation 1 per block | tier2 direct 1359 (4595.1 MiB) buffered 0 fallbacks 0 | direct_bytes=4818337792 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 15667996 resident (406 probation) 708 staged (0.0% miss) | 655 experts staged in 554 batches (0 borrowed) | 510 promotions | stage banks 2, probation 1 per block | tier2 direct 1791 (5698.4 MiB) buffered 0 fallbacks 0 | direct_bytes=5975236608 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 14943966 resident (545 probation) 717 staged (0.0% miss) | 628 experts staged in 493 batches (0 borrowed) | 452 promotions | stage banks 2, probation 1 per block | tier2 direct 1842 (6049.5 MiB) buffered 0 fallbacks 0 | direct_bytes=6343323648 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 16082588 resident (566 probation) 453 staged (0.0% miss) | 383 experts staged in 297 batches (0 borrowed) | 269 promotions | stage banks 2, probation 1 per block | tier2 direct 1146 (3733.5 MiB) buffered 0 fallbacks 0 | direct_bytes=3914809344 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2922,
+            "tier0_mib": 27935.7,
+            "tier1_experts": 34,
+            "tier1_mib": 354.6,
+            "tier2_streamed": 884
+          },
+          "r1": {
+            "tier0_experts": 2910,
+            "tier0_mib": 27823.4,
+            "tier1_experts": 35,
+            "tier1_mib": 354.6,
+            "tier2_streamed": 895
+          },
+          "r2": {
+            "tier0_experts": 2950,
+            "tier0_mib": 28223.9,
+            "tier1_experts": 33,
+            "tier1_mib": 344.4,
+            "tier2_streamed": 857
+          },
+          "r3": {
+            "tier0_experts": 2985,
+            "tier0_mib": 28600.8,
+            "tier1_experts": 33,
+            "tier1_mib": 329.0,
+            "tier2_streamed": 822
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 1393.6
+      },
+      "loaded_vram_gib": 123.21,
+      "fdinfo_ready_gib": {
+        "r0": 30.848,
+        "r1": 30.891,
+        "r2": 30.894,
+        "r3": 30.931,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_512k",
+        "prompt_tokens": 504000,
+        "prompt_ids_sha256": "e7f70eab4706a8ffcc2e027275ca5b527fc63955ba3c5d23026fa7b21d20788b",
+        "expected_answer": "ZEPHYR-6052-M9",
+        "max_tokens": 96,
+        "prefill_ms": 288881.4,
+        "prefill_tok_s": 1744.66,
+        "decode_ms": 387.15,
+        "decode_tok_s": 23.25,
+        "generated_count": 9,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          60,
+          7989,
+          43176,
+          52,
+          15,
+          25641,
+          20,
+          5329,
+          27
+        ],
+        "generated_ids_sha256": "9e57d7f322c10652cca791e4babf6a599df464fa9c0bfba1b6c6f8ca1da64091",
+        "generated_text": "ZEPHYR-6052-M9",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.915,
+          "r1": 30.953,
+          "r2": 30.958,
+          "r3": 30.984,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 8106.7,
+      "mem_avail_ready_mib": 5292.3,
+      "mem_avail_min_mib": 3403.3,
+      "mem_avail_after_mib": 8016.2,
+      "elapsed_s": 323.56,
+      "orphans_after_exit": []
+    },
+    {
+      "tag": "ep4_c512k_f16_probe",
+      "ctx": 524288,
+      "kv": "f16",
+      "mode": "balanced",
+      "admitted": true,
+      "skipped_prefill_reason": null,
+      "rc": 0,
+      "error": null,
+      "stderr_error_lines": [],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0",
+      "ready_line": "@@READY arch=deepseek41 ctx=524288 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=4 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=balanced wire=f32",
+      "ep_placement_line": "[DeepSeek41] EP placement n=4 blocks=0-7|8-19|20-31|32-39 experts=96/96/96/96 dspark=32/32/32/32 embd=0 head=3 kv20=2 mirrors=3 | mode=identity path=epn embed_host=0 offload=1 ep_place_auto=0",
+      "offload_lines": [
+        "[DeepSeek41] offload rank 0: tier0 2901 experts 27701.3 MiB (budget 28165.7, 50..93 per block) | tier1 33 experts 340.0 MiB host (need 9702.2) | tier2 906 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 1: tier0 2874 experts 27362.8 MiB (budget 27826.7, 47..91 per block) | tier1 34 experts 353.9 MiB host (need 10040.6) | tier2 932 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 2: tier0 2910 experts 27764.1 MiB (budget 28226.0, 48..93 per block) | tier1 32 experts 339.0 MiB host (need 9639.3) | tier2 898 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload rank 3: tier0 2945 experts 28144.2 MiB (budget 28606.5, 51..94 per block) | tier1 31 experts 323.5 MiB host (need 9259.2) | tier2 864 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+        "[DeepSeek41] offload host RAM: tier1 1367.0 MiB process-wide (bounce reserve 184.5 MiB) | MemAvailable 6615 MiB",
+        "[DeepSeek41] offload rank 0: hits 17167898 resident (61 probation) 301 staged (0.0% miss) | 285 experts staged in 204 batches (0 borrowed) | 194 promotions | stage banks 2, probation 1 per block | tier2 direct 813 (2787.2 MiB) buffered 0 fallbacks 0 | direct_bytes=2922582016 quartered=0",
+        "[DeepSeek41] offload rank 1: hits 15693063 resident (46 probation) 350 staged (0.0% miss) | 320 experts staged in 220 batches (0 borrowed) | 213 promotions | stage banks 2, probation 1 per block | tier2 direct 942 (3184.7 MiB) buffered 0 fallbacks 0 | direct_bytes=3339386880 quartered=0",
+        "[DeepSeek41] offload rank 2: hits 14972116 resident (107 probation) 298 staged (0.0% miss) | 277 experts staged in 193 batches (0 borrowed) | 183 promotions | stage banks 2, probation 1 per block | tier2 direct 837 (2890.1 MiB) buffered 0 fallbacks 0 | direct_bytes=3030499328 quartered=0",
+        "[DeepSeek41] offload rank 3: hits 16054748 resident (29 probation) 234 staged (0.0% miss) | 218 experts staged in 163 batches (0 borrowed) | 159 promotions | stage banks 2, probation 1 per block | tier2 direct 642 (2182.4 MiB) buffered 0 fallbacks 0 | direct_bytes=2288431104 quartered=0"
+      ],
+      "offload_summary": {
+        "ranks": {
+          "r0": {
+            "tier0_experts": 2901,
+            "tier0_mib": 27701.3,
+            "tier1_experts": 33,
+            "tier1_mib": 340.0,
+            "tier2_streamed": 906
+          },
+          "r1": {
+            "tier0_experts": 2874,
+            "tier0_mib": 27362.8,
+            "tier1_experts": 34,
+            "tier1_mib": 353.9,
+            "tier2_streamed": 932
+          },
+          "r2": {
+            "tier0_experts": 2910,
+            "tier0_mib": 27764.1,
+            "tier1_experts": 32,
+            "tier1_mib": 339.0,
+            "tier2_streamed": 898
+          },
+          "r3": {
+            "tier0_experts": 2945,
+            "tier0_mib": 28144.2,
+            "tier1_experts": 31,
+            "tier1_mib": 323.5,
+            "tier2_streamed": 864
+          }
+        },
+        "vram_resident_share": null,
+        "tier1_host_mib": 1367.0
+      },
+      "loaded_vram_gib": 123.21,
+      "fdinfo_ready_gib": {
+        "r0": 30.845,
+        "r1": 30.892,
+        "r2": 30.897,
+        "r3": 30.936,
+        "r4": 0.002,
+        "r5": 0.002
+      },
+      "run": {
+        "prompt_id": "needle_512k",
+        "prompt_tokens": 504000,
+        "prompt_ids_sha256": "e7f70eab4706a8ffcc2e027275ca5b527fc63955ba3c5d23026fa7b21d20788b",
+        "expected_answer": "ZEPHYR-6052-M9",
+        "max_tokens": 96,
+        "prefill_ms": 275738.57,
+        "prefill_tok_s": 1827.82,
+        "decode_ms": 390.66,
+        "decode_tok_s": 23.04,
+        "generated_count": 9,
+        "saw_eos": true,
+        "done_reason": null,
+        "generated_ids": [
+          60,
+          7989,
+          43176,
+          52,
+          15,
+          25641,
+          20,
+          5329,
+          27
+        ],
+        "generated_ids_sha256": "9e57d7f322c10652cca791e4babf6a599df464fa9c0bfba1b6c6f8ca1da64091",
+        "generated_text": "ZEPHYR-6052-M9",
+        "score": {
+          "pass": true,
+          "has_expected": true,
+          "decoys_found": [],
+          "saw_eos": true
+        },
+        "fdinfo_post_prefill_gib": {
+          "r0": 30.911,
+          "r1": 30.955,
+          "r2": 30.96,
+          "r3": 30.99,
+          "r4": 0.002,
+          "r5": 0.002
+        }
+      },
+      "mem_avail_before_mib": 8030.2,
+      "mem_avail_ready_mib": 5087.4,
+      "mem_avail_min_mib": 3744.3,
+      "mem_avail_after_mib": 8094.7,
+      "elapsed_s": 310.08,
+      "orphans_after_exit": []
+    }
+  ],
+  "part2_16burst_by_kind": {
+    "math": {
+      "count": 6,
+      "pass_count": 6,
+      "prompt_tokens": 6516,
+      "completion_tokens": 388,
+      "mean_elapsed_ms": 23674.8
+    },
+    "json": {
+      "count": 4,
+      "pass_count": 4,
+      "prompt_tokens": 4621,
+      "completion_tokens": 284,
+      "mean_elapsed_ms": 24720.1
+    },
+    "tool": {
+      "count": 6,
+      "pass_count": 6,
+      "prompt_tokens": 8647,
+      "completion_tokens": 1025,
+      "mean_elapsed_ms": 34493.9
+    }
+  },
+  "part2_16burst_raw": {
+    "timestamp_utc": "2026-12-30T21:35:56.521036+00:00",
+    "plan_rc": 0,
+    "plan_text": "4xB70 Xe2 native (cards 0,1,2,3, EP=4, deepseek41, kv=fp4, slots=16, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)\nBALANCED | FP4 KV | XMX dense prefill (can change tokens) | plain | 4xB70 EP=4\n/usr/bin/python3 <path> --engine-bin <path> --tokhelper native --native-tokenizer-helper <path> --on-card '' --model <path> --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3 --ctx 16384 --kv fp4 --host 127.0.0.1 --port 8001 --mode balanced --slots 16 --ple <path> --tool-dialect deepseek_dsml\n\nWARNING: EP=4 uses 3-tier expert offload across VRAM, host RAM and NVMe. Set the host RAM budget with --moe-host-gb auto|GiB. Low host RAM for DeepSeek-V4.1 4-card offload (MemTotal=15.2 GiB, MemAvailable=7.9 GiB): --moe-host-gb auto caps Tier-1 host RAM at <= 2 GiB minus per-rank bounce buffers (so Tier-1 can drop to 0 GiB on 4-card offload) and spills experts to NVMe. Avoid large manual --moe-host-gb values on 16 GiB RAM hosts (host OOM risk); prefer --moe-host-gb auto or a small budget. Multi-slot DeepSeek-V4.1 (--slots 16) runs the plain target (auto-DSpark disabled; DSpark requires --slots 1).",
+    "error": null,
+    "ready_s": 37.22,
+    "burst_wall_s": 41.175,
+    "http_200_count": 16,
+    "clean_finish_count": 16,
+    "pass_count": 16,
+    "total_reqs": 16,
+    "connection_reset_errors": 0,
+    "worker_resets_post_burst": 0,
+    "total_prompt_tokens": 19784,
+    "total_completion_tokens": 1697,
+    "goodput_tok_s": 41.21,
+    "max_batch_seen": 16,
+    "wide_cache_restored_tokens": 16573,
+    "wide_steps": 322,
+    "wide_tokens": 4908,
+    "active_slots_post_burst": 0,
+    "engine_pids_ready": [
+      1302725
+    ],
+    "engine_pids_post_burst": [
+      1302725
+    ],
+    "same_engine_pid": true,
+    "fdinfo_ready_gib": {
+      "r0": 30.851,
+      "r1": 30.902,
+      "r2": 30.893,
+      "r3": 30.939,
+      "r4": 0.002,
+      "r5": 0.002
+    },
+    "fdinfo_peak_gib": {
+      "r0": 30.92,
+      "r1": 30.967,
+      "r2": 30.957,
+      "r3": 30.991,
+      "r4": 0.002,
+      "r5": 0.002
+    },
+    "mem_avail_before_mib": 8140.7,
+    "mem_avail_ready_mib": 5173.7,
+    "mem_avail_min_mib": 3031.6,
+    "mem_avail_after_mib": 7576.0,
+    "health_ready": {
+      "status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      },
+      "model": "deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006",
+      "version": "0.5.0-arcane",
+      "arch": "deepseek41",
+      "mode": "balanced",
+      "kv": "fp4",
+      "requested_kv": "fp4",
+      "kv_layout": "fp4",
+      "kv_scale": null,
+      "effective_kv": "fp4",
+      "max_context": 16384,
+      "card": 0,
+      "cards": "0,1,2,3",
+      "tp": 4,
+      "p2p": "auto",
+      "requested_ep_p2p": "auto",
+      "mtp": 0,
+      "mtp_adaptive": false,
+      "mtp_tau": null,
+      "mtp_tau_cum": null,
+      "spec": "none",
+      "dflash_spec": 0,
+      "draft": null,
+      "vision": null,
+      "observed_spec_kind": "none",
+      "observed_spec_depth": 0,
+      "slots": 16,
+      "tokenizer": "native-cpu",
+      "tool_dialect": "deepseek_dsml",
+      "qwen35_chat_framing": null,
+      "vision_helper": false,
+      "audio_helper": false,
+      "audio_transcription": false,
+      "audio_live_input": false,
+      "features": {
+        "audio_transcription": false,
+        "audio_live_input": false
+      },
+      "tts_helper": false,
+      "tts": {
+        "enabled": false
+      },
+      "prefix_checkpoint": {
+        "enabled": false,
+        "dir_configured": false,
+        "max_bytes": 536870912
+      },
+      "video_audio": false,
+      "native_video": false,
+      "multimodal_apis": [
+        "openai",
+        "anthropic",
+        "ollama"
+      ],
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": false,
+        "vision": false,
+        "wide_mask": "1",
+        "slot_chunk": "1",
+        "wide_cache": "1",
+        "lookup": false,
+        "video": false,
+        "json_schema": true,
+        "prefix_ckpt": false,
+        "wide_cone": "1",
+        "cancel": false,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0"
+      },
+      "replicas": 1,
+      "ready_replicas": 1,
+      "total_slots": 16,
+      "in_flight": 0,
+      "continuous_batching": true,
+      "wide_mtp": false,
+      "wide_mtp_steps": 0,
+      "wide_mtp_rows": 0,
+      "wide_mtp_tokens": 0,
+      "replica_status": [
+        {
+          "index": 0,
+          "cards": "0,1,2,3",
+          "ready": true,
+          "capabilities": {
+            "g2": true,
+            "sampling": true,
+            "host_cache": false,
+            "vision": false,
+            "wide_mask": "1",
+            "slot_chunk": "1",
+            "wide_cache": "1",
+            "lookup": false,
+            "video": false,
+            "json_schema": true,
+            "prefix_ckpt": false,
+            "wide_cone": "1",
+            "cancel": false,
+            "wide_sampling": "0",
+            "fork_kv": false,
+            "park": "0",
+            "audio": "0",
+            "tts": "0",
+            "token2wav": "0",
+            "duplex": "0",
+            "kv_layout": true,
+            "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0"
+          },
+          "kv_layout": "fp4",
+          "kv_scale": null,
+          "slots": 16,
+          "in_flight": 0,
+          "requests_total": 0,
+          "tokens_generated": 0,
+          "continuous_batching": true,
+          "active_slots": 0,
+          "waiting_requests": 0,
+          "wide_steps": 0,
+          "wide_tokens": 0,
+          "wide_prefill_positions": 0,
+          "wide_decode_positions": 0,
+          "wide_output_tokens": 0,
+          "wide_mtp": false,
+          "wide_mtp_steps": 0,
+          "wide_mtp_rows": 0,
+          "wide_mtp_tokens": 0,
+          "wide_chunk_steps": 0,
+          "wide_chunk_tokens": 0,
+          "wide_prefill_chunk": 512,
+          "wide_prefill_burst_chunk": 512,
+          "wide_cache": true,
+          "wide_cache_restored_tokens": 0,
+          "wide_mask": true,
+          "max_batch_seen": 0,
+          "wide_slot_packing": false,
+          "max_wide_slot_id_seen": -1
+        }
+      ],
+      "max_concurrent_generations": 16,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": false,
+        "thinking_control": true,
+        "vision": false,
+        "audio_input": false,
+        "json_schema": false,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      }
+    },
+    "health_post_burst": {
+      "status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      },
+      "model": "deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006",
+      "version": "0.5.0-arcane",
+      "arch": "deepseek41",
+      "mode": "balanced",
+      "kv": "fp4",
+      "requested_kv": "fp4",
+      "kv_layout": "fp4",
+      "kv_scale": null,
+      "effective_kv": "fp4",
+      "max_context": 16384,
+      "card": 0,
+      "cards": "0,1,2,3",
+      "tp": 4,
+      "p2p": "auto",
+      "requested_ep_p2p": "auto",
+      "mtp": 0,
+      "mtp_adaptive": false,
+      "mtp_tau": null,
+      "mtp_tau_cum": null,
+      "spec": "none",
+      "dflash_spec": 0,
+      "draft": null,
+      "vision": null,
+      "observed_spec_kind": "none",
+      "observed_spec_depth": 0,
+      "slots": 16,
+      "tokenizer": "native-cpu",
+      "tool_dialect": "deepseek_dsml",
+      "qwen35_chat_framing": null,
+      "vision_helper": false,
+      "audio_helper": false,
+      "audio_transcription": false,
+      "audio_live_input": false,
+      "features": {
+        "audio_transcription": false,
+        "audio_live_input": false
+      },
+      "tts_helper": false,
+      "tts": {
+        "enabled": false
+      },
+      "prefix_checkpoint": {
+        "enabled": false,
+        "dir_configured": false,
+        "max_bytes": 536870912
+      },
+      "video_audio": false,
+      "native_video": false,
+      "multimodal_apis": [
+        "openai",
+        "anthropic",
+        "ollama"
+      ],
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": false,
+        "vision": false,
+        "wide_mask": "1",
+        "slot_chunk": "1",
+        "wide_cache": "1",
+        "lookup": false,
+        "video": false,
+        "json_schema": true,
+        "prefix_ckpt": false,
+        "wide_cone": "1",
+        "cancel": false,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0"
+      },
+      "replicas": 1,
+      "ready_replicas": 1,
+      "total_slots": 16,
+      "in_flight": 0,
+      "continuous_batching": true,
+      "wide_mtp": false,
+      "wide_mtp_steps": 0,
+      "wide_mtp_rows": 0,
+      "wide_mtp_tokens": 0,
+      "replica_status": [
+        {
+          "index": 0,
+          "cards": "0,1,2,3",
+          "ready": true,
+          "capabilities": {
+            "g2": true,
+            "sampling": true,
+            "host_cache": false,
+            "vision": false,
+            "wide_mask": "1",
+            "slot_chunk": "1",
+            "wide_cache": "1",
+            "lookup": false,
+            "video": false,
+            "json_schema": true,
+            "prefix_ckpt": false,
+            "wide_cone": "1",
+            "cancel": false,
+            "wide_sampling": "0",
+            "fork_kv": false,
+            "park": "0",
+            "audio": "0",
+            "tts": "0",
+            "token2wav": "0",
+            "duplex": "0",
+            "kv_layout": true,
+            "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0"
+          },
+          "kv_layout": "fp4",
+          "kv_scale": null,
+          "slots": 16,
+          "in_flight": 0,
+          "requests_total": 16,
+          "tokens_generated": 1697,
+          "continuous_batching": true,
+          "active_slots": 0,
+          "waiting_requests": 0,
+          "wide_steps": 322,
+          "wide_tokens": 4908,
+          "wide_prefill_positions": 3211,
+          "wide_decode_positions": 1697,
+          "wide_output_tokens": 1697,
+          "wide_mtp": false,
+          "wide_mtp_steps": 0,
+          "wide_mtp_rows": 0,
+          "wide_mtp_tokens": 0,
+          "wide_chunk_steps": 22,
+          "wide_chunk_tokens": 3211,
+          "wide_prefill_chunk": 512,
+          "wide_prefill_burst_chunk": 512,
+          "wide_cache": true,
+          "wide_cache_restored_tokens": 16573,
+          "wide_mask": true,
+          "max_batch_seen": 16,
+          "wide_slot_packing": false,
+          "max_wide_slot_id_seen": 15
+        }
+      ],
+      "max_concurrent_generations": 16,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": false,
+        "thinking_control": true,
+        "vision": false,
+        "audio_input": false,
+        "json_schema": false,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      }
+    },
+    "requests": [
+      {
+        "req_id": "j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 24195.14,
+        "finish_reason": "stop",
+        "prompt_tokens": 1154,
+        "completion_tokens": 71,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        }
+      },
+      {
+        "req_id": "j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 25361.35,
+        "finish_reason": "stop",
+        "prompt_tokens": 1160,
+        "completion_tokens": 72,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        }
+      },
+      {
+        "req_id": "j02",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 24951.66,
+        "finish_reason": "stop",
+        "prompt_tokens": 1156,
+        "completion_tokens": 71,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4103",
+            "service": "search-idx",
+            "severity": "P1",
+            "minutes": 27
+          }
+        }
+      },
+      {
+        "req_id": "j03",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 24372.09,
+        "finish_reason": "stop",
+        "prompt_tokens": 1151,
+        "completion_tokens": 70,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4104",
+            "service": "billing-q",
+            "severity": "P3",
+            "minutes": 9
+          }
+        }
+      },
+      {
+        "req_id": "m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 25853.3,
+        "finish_reason": "stop",
+        "prompt_tokens": 1085,
+        "completion_tokens": 77,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 19144.95,
+        "finish_reason": "stop",
+        "prompt_tokens": 1082,
+        "completion_tokens": 40,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 24951.21,
+        "finish_reason": "stop",
+        "prompt_tokens": 1095,
+        "completion_tokens": 60,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m03",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 18782.68,
+        "finish_reason": "stop",
+        "prompt_tokens": 1086,
+        "completion_tokens": 40,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m04",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 25489.09,
+        "finish_reason": "stop",
+        "prompt_tokens": 1088,
+        "completion_tokens": 77,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "m05",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 27827.68,
+        "finish_reason": "stop",
+        "prompt_tokens": 1080,
+        "completion_tokens": 94,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        }
+      },
+      {
+        "req_id": "t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 41173.43,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1441,
+        "completion_tokens": 285,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 39378.14,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1442,
+        "completion_tokens": 235,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t02",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 37606.14,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1439,
+        "completion_tokens": 198,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "core-eu-1",
+            "metric": "error_rate_5m"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 29776.39,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1441,
+        "completion_tokens": 102,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t06",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 29867.32,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1443,
+        "completion_tokens": 105,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "ledger-db",
+            "priority": "P2",
+            "summary": "WAL fsync stall"
+          },
+          "tool_call_count": 1
+        }
+      },
+      {
+        "req_id": "t07",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 29161.97,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1441,
+        "completion_tokens": 100,
+        "pass": true,
+        "conn_reset": false,
+        "error": null,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "auth-sso",
+            "priority": "P1",
+            "summary": "JWKS timeout"
+          },
+          "tool_call_count": 1
+        }
+      }
+    ],
+    "orphans_after_exit": []
+  }
+}

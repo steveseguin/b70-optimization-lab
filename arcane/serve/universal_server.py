@@ -50,6 +50,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from urllib.parse import parse_qs, parse_qsl, unquote_to_bytes, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import url2pathname
 from dataclasses import dataclass, field
@@ -4213,16 +4214,924 @@ def _worker_supports_shm_ring(engine: Any) -> bool:
     return bool(getattr(engine, "supports_shm_ring", False))
 
 
-def supports_omni_video(engine: Any) -> bool:
-    """True when a vision worker supports persistent WebSocket omni video streaming (e.g. MiniCPM-o 5.5)."""
-    if not _vision_enabled(engine):
+_ENGINE_VIDEO_WIRE_LOCKS_LOCK = threading.Lock()
+_WORKER_PICTURE_CACHES_LOCK = threading.Lock()
+_WORKER_PICTURE_CACHES_FALLBACK: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_ACTIVE_VIDEO_ADAPTERS_LOCK = threading.Lock()
+_ACTIVE_VIDEO_ADAPTERS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+
+DEFAULT_PICTURE_HOST_CACHE_BYTES = 256 * 1024 * 1024  # Mirrors C++ picture_host_cap_ (256 MiB)
+DEFAULT_PICTURE_ROW_BYTES = 32768  # Conservative upper bound (>= 8192 * sizeof(float)) when n_embd is unknown
+DEFAULT_MAX_OWNED_VIDEO_FRAME_BYTES = 16 * 1024 * 1024  # Bounded per-session retained RGB budget for eviction recovery
+
+
+def _worker_picture_cache_cap_bytes(engine: Any) -> int:
+    raw = getattr(engine, "picture_host_cache_bytes", None)
+    if type(raw) is int and raw > 0:
+        return raw
+    for env_name in ("B70_QWEN35_VISION_HOST_MB", "B70_VISION_HOST_MB"):
+        raw_env = os.environ.get(env_name)
+        if raw_env:
+            try:
+                mb = int(raw_env.strip())
+                if mb > 0:
+                    return mb << 20
+            except ValueError:
+                pass
+    return DEFAULT_PICTURE_HOST_CACHE_BYTES
+
+
+def _worker_picture_cache_max_entries(engine: Any) -> int | None:
+    raw = getattr(engine, "picture_host_cache_max_entries", None)
+    return raw if type(raw) is int and raw > 0 else None
+
+
+def _worker_picture_row_bytes(engine: Any) -> int:
+    raw = getattr(engine, "picture_row_bytes", None)
+    if type(raw) is int and raw > 0:
+        return raw
+    n_embd = getattr(engine, "n_embd", None)
+    if type(n_embd) is int and n_embd > 0:
+        return n_embd * 4
+    return DEFAULT_PICTURE_ROW_BYTES
+
+
+class _WorkerPictureCacheTracker:
+    """Per-EngineWorker bounded LRU residency tracker for process-local picture rows (#796).
+
+    Updated on every ``@@IMG`` registration across Realtime sessions AND stateless HTTP image/video
+    requests so a Realtime turn detects same-worker LRU eviction before native prefill ever sees
+    stale or overwritten row IDs.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[int, tuple[int, int, int]] = collections.OrderedDict()
+        self._current_bytes: int = 0
+        self._evictions: int = 0
+        self._worker_pid: int | None = None
+        self._worker_generation: int | None = None
+
+    def _sync_generation_locked(self, engine: Any) -> None:
+        ident = _engine_worker_identity(engine)
+        pid, gen = ident["worker_pid"], ident["worker_generation"]
+        if self._worker_pid is not None and (self._worker_pid != pid or self._worker_generation != gen):
+            self._entries.clear()
+            self._current_bytes = 0
+        self._worker_pid = pid
+        self._worker_generation = gen
+
+    def _trim_locked(self, cap_bytes: int, max_entries: int | None, *, protect_key: int | None = None) -> int:
+        evicted = 0
+        while self._entries and (
+            self._current_bytes > cap_bytes
+            or (max_entries is not None and len(self._entries) > max_entries)
+        ):
+            oldest_key = next(iter(self._entries))
+            if oldest_key == protect_key and len(self._entries) == 1:
+                break
+            _, _, old_bytes = self._entries.pop(oldest_key)
+            self._current_bytes = max(0, self._current_bytes - old_bytes)
+            self._evictions += 1
+            evicted += 1
+        return evicted
+
+    def record_registration(
+        self,
+        engine: Any,
+        *,
+        picture_key: int,
+        first_id: int,
+        total_rows: int,
+        cached: bool = False,
+    ) -> int:
+        _ = cached
+        cap_bytes = _worker_picture_cache_cap_bytes(engine)
+        max_entries = _worker_picture_cache_max_entries(engine)
+        est_bytes = max(1, int(total_rows)) * _worker_picture_row_bytes(engine)
+        with self._lock:
+            self._sync_generation_locked(engine)
+            existing = self._entries.get(picture_key)
+            if existing is not None and existing[0] == first_id and existing[1] == total_rows:
+                self._entries.move_to_end(picture_key)
+                return self._trim_locked(cap_bytes, max_entries, protect_key=picture_key)
+            if existing is not None:
+                self._current_bytes = max(0, self._current_bytes - existing[2])
+                del self._entries[picture_key]
+            if est_bytes > cap_bytes:
+                return self._trim_locked(cap_bytes, max_entries)
+            self._entries[picture_key] = (int(first_id), int(total_rows), est_bytes)
+            self._current_bytes += est_bytes
+            return self._trim_locked(cap_bytes, max_entries, protect_key=picture_key)
+
+    def is_resident(self, engine: Any, *, picture_key: int, first_id: int, total_rows: int) -> bool:
+        with self._lock:
+            self._sync_generation_locked(engine)
+            entry = self._entries.get(picture_key)
+            # Do NOT touch LRU on read: C++ prefill does not refresh picture_clock_ (only I/IS does).
+            return entry is not None and entry[0] == first_id and entry[1] == total_rows
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._current_bytes = 0
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "entry_count": len(self._entries),
+                "current_bytes": self._current_bytes,
+                "evictions": self._evictions,
+                "resident_keys": list(self._entries.keys()),
+            }
+
+
+def _engine_picture_cache_tracker(engine: Any) -> _WorkerPictureCacheTracker:
+    with _WORKER_PICTURE_CACHES_LOCK:
+        tracker = getattr(engine, "_picture_cache_tracker", None)
+        if isinstance(tracker, _WorkerPictureCacheTracker):
+            return tracker
+        try:
+            existing = _WORKER_PICTURE_CACHES_FALLBACK.get(engine)
+            if isinstance(existing, _WorkerPictureCacheTracker):
+                return existing
+        except TypeError:
+            pass
+        tracker = _WorkerPictureCacheTracker()
+        try:
+            engine._picture_cache_tracker = tracker
+        except AttributeError:
+            try:
+                _WORKER_PICTURE_CACHES_FALLBACK[engine] = tracker
+            except TypeError:
+                pass
+        return tracker
+
+
+def _record_worker_picture_residency(
+    engine: Any,
+    picture_key: int,
+    first_id: int,
+    total_rows: int,
+    *,
+    cached: bool = False,
+) -> int:
+    if engine is None:
+        return 0
+    return _engine_picture_cache_tracker(engine).record_registration(
+        engine,
+        picture_key=picture_key,
+        first_id=first_id,
+        total_rows=total_rows,
+        cached=cached,
+    )
+
+
+def _is_worker_picture_resident(
+    engine: Any,
+    *,
+    picture_key: int,
+    first_id: int,
+    total_rows: int,
+) -> bool:
+    if engine is None or not _worker_is_live(engine):
+        return False
+    return _engine_picture_cache_tracker(engine).is_resident(
+        engine,
+        picture_key=picture_key,
+        first_id=first_id,
+        total_rows=total_rows,
+    )
+
+
+def _assert_worker_pictures_resident(
+    engine: Any,
+    pics: tuple[tuple[int, int, int], ...] | list[tuple[int, int, int]],
+) -> None:
+    for picture_key, first_id, total_rows in pics:
+        if not _is_worker_picture_resident(
+            engine,
+            picture_key=picture_key,
+            first_id=first_id,
+            total_rows=total_rows,
+        ):
+            raise WorkerUnavailable(
+                f"Committed video picture rows (key={picture_key}, first_id={first_id}, rows={total_rows}) "
+                "were evicted from the worker host picture cache (#796 fail-closed)"
+            )
+
+
+def _register_active_video_adapter(session_id: str, adapter: Any) -> None:
+    with _ACTIVE_VIDEO_ADAPTERS_LOCK:
+        _ACTIVE_VIDEO_ADAPTERS[session_id] = adapter
+
+
+def _unregister_active_video_adapter(session_id: str, adapter: Any) -> None:
+    with _ACTIVE_VIDEO_ADAPTERS_LOCK:
+        if _ACTIVE_VIDEO_ADAPTERS.get(session_id) is adapter:
+            _ACTIVE_VIDEO_ADAPTERS.pop(session_id, None)
+
+
+def _get_active_video_adapter(session_id: str) -> Any | None:
+    if not session_id:
+        return None
+    with _ACTIVE_VIDEO_ADAPTERS_LOCK:
+        return _ACTIVE_VIDEO_ADAPTERS.get(session_id)
+
+
+def _engine_worker_identity(engine: Any) -> dict[str, Any]:
+    """Snapshot live process-local identity of an EngineWorker for picture-ID ownership (#796)."""
+    explicit_id = getattr(engine, "worker_id", None)
+    worker_id = str(explicit_id) if explicit_id is not None and str(explicit_id) else f"worker-{id(engine)}"
+    proc = getattr(engine, "proc", None)
+    raw_pid = getattr(proc, "pid", None) if proc is not None else getattr(engine, "pid", None)
+    worker_pid = int(raw_pid) if type(raw_pid) is int else 0
+    raw_gen = getattr(engine, "worker_generation", None)
+    base_gen = int(raw_gen) if type(raw_gen) is int else 0
+    resets = int(getattr(engine, "recovery_resets", 0) or 0)
+    return {
+        "worker_id": worker_id,
+        "worker_pid": worker_pid,
+        "worker_generation": base_gen + resets,
+    }
+
+
+def _worker_is_live(engine: Any) -> bool:
+    """True when ``engine`` is alive, unbroken, ready, and its subprocess (if any) has not exited."""
+    if engine is None or getattr(engine, "broken", False) is True:
+        return False
+    if getattr(engine, "ready", True) is False:
+        return False
+    proc = getattr(engine, "proc", None)
+    if proc is not None and callable(getattr(proc, "poll", None)):
+        if isinstance(proc.poll(), int):
+            return False
+    return True
+
+
+def _worker_matches_identity(engine: Any, owner: Mapping[str, Any]) -> bool:
+    """Strict process-local ownership check: worker_id, worker_pid, and worker_generation must all match."""
+    if not _worker_is_live(engine):
+        return False
+    want_id = owner.get("worker_id")
+    if not isinstance(want_id, str) or not want_id:
+        return False
+    live = _engine_worker_identity(engine)
+    if live["worker_id"] != want_id:
+        return False
+    want_pid = owner.get("worker_pid")
+    if want_pid is not None and live["worker_pid"] != int(want_pid):
+        return False
+    want_gen = owner.get("worker_generation")
+    if want_gen is not None and live["worker_generation"] != int(want_gen):
+        return False
+    return True
+
+
+def _pool_supports_pinned_video_ownership(target_pool: Any) -> bool:
+    """Multi-replica pools must support acquire_pinned() so worker-local picture IDs never cross replicas."""
+    if target_pool is None:
+        return True
+    replicas = getattr(target_pool, "replicas", None)
+    if replicas is None:
+        return True
+    try:
+        n_replicas = len(replicas)
+    except TypeError:
+        return False
+    if n_replicas <= 1:
+        return True
+    return callable(getattr(target_pool, "acquire_pinned", None))
+
+
+def _is_strict_minicpmo55_omni_video_worker(engine: Any) -> bool:
+    """True strictly when engine has vision=1 AND explicit vision_framing=='minicpmo5' (W75M5M-Server)."""
+    if engine is None or not _vision_enabled(engine):
         return False
     caps = getattr(engine, "capabilities", None) or {}
-    if caps.get("omni_video") == "1":
+    framing = caps.get("vision_framing") or getattr(engine, "vision_framing", "")
+    return framing == "minicpmo5"
+
+
+def _has_wired_omni_video_callbacks(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
+    """True only when real session-bound native encoder + prefill callbacks are explicitly wired (#796)."""
+    if callable(video_pipeline_factory):
         return True
-    if is_minicpmo55_vision_worker(engine):
+    if engine is None:
+        return False
+    if callable(getattr(engine, "omni_video_pipeline_factory", None)):
         return True
-    return _native_video_enabled(engine)
+    if (
+        callable(getattr(engine, "omni_video_encode_frame", None))
+        and callable(getattr(engine, "omni_video_prefill_frame", None))
+    ):
+        return True
+    return (
+        callable(getattr(engine, "omni_video_encode_slices", None))
+        and callable(getattr(engine, "omni_video_prefill_chunk", None))
+    )
+
+
+def _engine_video_wire_lock(engine: Any) -> threading.Lock:
+    """Fallback per-engine lock only when a mock worker lacks ``engine.lock``."""
+    with _ENGINE_VIDEO_WIRE_LOCKS_LOCK:
+        lock = getattr(engine, "_omni_video_wire_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                engine._omni_video_wire_lock = lock
+            except AttributeError:
+                pass
+        return lock
+
+
+def _worker_wire_lock(engine: Any) -> Any:
+    """Single shared per-worker lock serializing I/IS/V wire registration, shadow residency, and F/KP prefill."""
+    lock = getattr(engine, "lock", None)
+    if lock is not None and callable(getattr(lock, "__enter__", None)) and callable(getattr(lock, "__exit__", None)):
+        return lock
+    return _engine_video_wire_lock(engine)
+
+
+class MiniCpmOEngineVideoAdapter:
+    """Session-bound EngineWorker-backed OmniVideoCallbacks for MiniCPM-o 5.5 realtime video (W75M5M-Server).
+
+    Dispatches raw RGB24 frames over the worker's SHM ring (``SR``/``IS``) when ``shm_ring=1``,
+    falling back seamlessly to legacy ``I`` when ``shm_ring=0``; validates ``@@IMG ... chunks=...``
+    against ``max_slice_nums`` (#795 fail-closed); and wraps the real registered picture IDs via
+    ``_wrap_vision_ids()`` for injection into THAT session's subsequent LLM turn prompt.
+    """
+
+    _MAX_COMMITTED = 64
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        engine: Any,
+        tok: Any,
+        framing: str | None = None,
+        max_owned_frame_bytes: int | None = None,
+    ) -> None:
+        ov = _omni_vision_policy_module()
+        if ov is None:
+            raise RuntimeError("omni_vision_policy module is unavailable")
+        if not isinstance(session_id, str) or not session_id.strip() or session_id.strip().lower().startswith(
+            ov.STATELESS_HTTP_SESSION_PREFIX
+        ):
+            raise ov.StatelessHttpCacheIsolationError(
+                f"MiniCpmOEngineVideoAdapter requires a valid non-HTTP session_id, got {session_id!r}"
+            )
+        if not _is_strict_minicpmo55_omni_video_worker(engine):
+            raise UnsupportedInput("MiniCpmOEngineVideoAdapter requires a MiniCPM-o 5.5 vision worker")
+        if tok is None:
+            raise UnsupportedInput("MiniCpmOEngineVideoAdapter requires a tokenizer")
+        self.session_id = session_id
+        self.engine = engine
+        self.tok = tok
+        self.framing = framing
+        self._ov = ov
+        self._lock = threading.Lock()
+        self._wire_lock = _worker_wire_lock(engine)
+        self._closed = False
+        self._reset_epoch = 0
+        self._committed: list[dict[str, Any]] = []
+        if type(max_owned_frame_bytes) is int and max_owned_frame_bytes >= 0:
+            owned_cap = max_owned_frame_bytes
+        else:
+            eng_cap = getattr(engine, "omni_video_max_owned_frame_bytes", None)
+            owned_cap = eng_cap if type(eng_cap) is int and eng_cap >= 0 else DEFAULT_MAX_OWNED_VIDEO_FRAME_BYTES
+        self._max_owned_frame_bytes: int = owned_cap
+        self._owned_frames: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self._owned_frame_bytes: int = 0
+        self.reregistrations: int = 0
+        self._img_delims: tuple[int, int] | None = None
+        self._slice_delims: tuple[int, int] | None = None
+        try:
+            s_img = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+            e_img = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+            if len(s_img) == 1 and len(e_img) == 1:
+                self._img_delims = (int(s_img[0]), int(e_img[0]))
+            s_sl = encode_chat_segments(tok, [("<slice>", True)], worker=engine, framing=framing)
+            e_sl = encode_chat_segments(tok, [("</slice>", True)], worker=engine, framing=framing)
+            if len(s_sl) == 1 and len(e_sl) == 1:
+                self._slice_delims = (int(s_sl[0]), int(e_sl[0]))
+        except Exception:
+            pass
+        _register_active_video_adapter(session_id, self)
+
+    def _wrap_minicpmo_ids_cached(self, pic: _RegisteredPicture, *, locked: bool = False) -> list[int]:
+        """Wrap MiniCPM-o 5.5 picture rows using pre-cached delimiter IDs (never re-acquires worker.lock)."""
+        raw_chunks = tuple(getattr(pic, "chunks", ()) or ())
+        chunks = raw_chunks if raw_chunks else (len(pic),)
+        if not pic or sum(chunks) != len(pic):
+            raise RuntimeError("Invalid MiniCPM-o picture chunk layout")
+        if self._img_delims is not None and (len(chunks) <= 1 or self._slice_delims is not None):
+            total_len = len(pic) + 2 * len(chunks)
+            if total_len > self.engine.ctx:
+                raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
+            img_s, img_e = self._img_delims
+            out: list[int] = []
+            off = 0
+            for idx, count in enumerate(chunks):
+                span = list(pic[off:off + count])
+                off += count
+                if idx == 0:
+                    out.append(img_s)
+                    out.extend(span)
+                    out.append(img_e)
+                else:
+                    sl_s, sl_e = self._slice_delims  # type: ignore[misc]
+                    out.append(sl_s)
+                    out.extend(span)
+                    out.append(sl_e)
+            return out
+        if locked:
+            raise ChatRequestError("minicpmo5 vision delimiters unavailable under locked eviction recovery")
+        return _wrap_vision_ids(self.tok, self.engine, pic, framing=self.framing)
+
+    def _validate_img_chunks(self, pic: _RegisteredPicture, *, max_slice_nums: int) -> tuple[int, ...]:
+        chunks = tuple(getattr(pic, "chunks", ()) or ())
+        caps = getattr(self.engine, "capabilities", None) or {}
+        if max_slice_nums < MINICPMO_DEFAULT_MAX_SLICE_NUMS and not chunks:
+            raise ChatRequestError(
+                "Worker omitted chunks= in @@IMG reply under max_slice_nums < 9 (#795 fail-closed)"
+            )
+        if caps.get("vision_chunks") == "1" and not chunks:
+            raise ChatRequestError(
+                "Worker with vision_chunks=1 omitted chunks= in @@IMG reply (#795 fail-closed)"
+            )
+        if chunks:
+            # MiniCPM-o 5.5: max_slice_nums=1 => overview-only (1 chunk); max_slice_nums=N => 1 overview + <=N slices.
+            max_allowed_chunks = 1 if max_slice_nums == 1 else (max_slice_nums + 1)
+            if len(chunks) > max_allowed_chunks:
+                raise ChatRequestError(
+                    f"Contradictory @@IMG reply: observed {len(chunks)} chunks "
+                    f"(slices={len(chunks) - 1}) exceeds requested max_slice_nums={max_slice_nums}"
+                )
+        return chunks
+
+    def _register_pixels_on_engine(
+        self,
+        *,
+        key: int,
+        width: int,
+        height: int,
+        pixels: bytes,
+        max_slice_nums: int,
+        expected_reset_epoch: int,
+        expected_owner: Mapping[str, Any] | None = None,
+        locked: bool = False,
+    ) -> tuple[_RegisteredPicture, str, dict[str, Any]]:
+        transport = "legacy_i"
+        pic: _RegisteredPicture | None = None
+        worker_ident: dict[str, Any] = {}
+        lock_ctx = nullcontext() if locked else self._wire_lock
+        with lock_ctx:
+            with self._lock:
+                if self._closed or self._reset_epoch != expected_reset_epoch:
+                    raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed")
+            if not _worker_is_live(self.engine):
+                raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+            worker_ident = _engine_worker_identity(self.engine)
+            if expected_owner is not None and not _worker_matches_identity(self.engine, expected_owner):
+                raise WorkerUnavailable(
+                    "MiniCPM-o engine worker identity/generation changed before image re-registration"
+                )
+            if _worker_supports_shm_ring(self.engine):
+                shm_pic = _register_image_via_shm_ring(
+                    self.engine, key, width, height, pixels, max_slice_nums=max_slice_nums, locked=True
+                )
+                if shm_pic is not None:
+                    pic = shm_pic
+                    transport = "shm"
+            if pic is None:
+                wire = (
+                    (lambda name: f"I {key} {width} {height} {name}\n")
+                    if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+                    else (lambda name: f"I {key} {width} {height} {name} max_slices={max_slice_nums}\n")
+                )
+                pic = _stage_rgb_picture(
+                    self.engine,
+                    pixels,
+                    "arcane-omni-img-",
+                    wire,
+                    key=key,
+                    what="picture",
+                    max_slice_nums=max_slice_nums,
+                    locked=True,
+                )
+                transport = "legacy_i"
+            if not _worker_matches_identity(self.engine, worker_ident):
+                raise WorkerUnavailable("MiniCPM-o engine worker restarted during image registration")
+        return pic, transport, worker_ident
+
+    def encode_frame(self, frame: Any, decision: Any) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            start_reset_epoch = self._reset_epoch
+        if not _worker_is_live(self.engine):
+            raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+
+        ms = parse_max_slice_nums(decision.max_slice_nums)
+        if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not _worker_supports_max_slice_nums(self.engine):
+            raise UnsupportedInput(
+                "Per-frame max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+                "(never silently drop slices)"
+            )
+
+        width, height, pixels = int(frame.width), int(frame.height), bytes(frame.rgb_bytes)
+        # Distinct session + frame + slice-cap key: reduced-slice frames never collide with full-detail
+        # frames, another session's frames, or stateless single-image HTTP keys (#795/#796/#797).
+        key_prefix = f"omni:{self.session_id}:seq={frame.frame_seq}:{width}x{height}:ms={ms}:"
+        digest = hashlib.sha256(key_prefix.encode("utf-8"))
+        digest.update(pixels)
+        key = (int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)) or 1
+
+        pic, transport, worker_ident = self._register_pixels_on_engine(
+            key=key,
+            width=width,
+            height=height,
+            pixels=pixels,
+            max_slice_nums=ms,
+            expected_reset_epoch=start_reset_epoch,
+        )
+
+        chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
+        total_rows = len(pic)
+        if total_rows <= 0:
+            raise ChatRequestError("Image encoder returned empty visual token range")
+        first_id = int(pic[0])
+        return {
+            "session_id": self.session_id,
+            "session_reset_epoch": start_reset_epoch,
+            "worker_id": worker_ident["worker_id"],
+            "worker_pid": worker_ident["worker_pid"],
+            "worker_generation": worker_ident["worker_generation"],
+            "picture_key": key,
+            "first_id": first_id,
+            "total_rows": total_rows,
+            "chunks": chunks,
+            "cached": bool(getattr(pic, "cached", False)),
+            "encode_seconds": getattr(pic, "encode_seconds", None),
+            "transport": transport,
+            "max_slice_nums": ms,
+            "pic": pic,
+        }
+
+    def prefill_frame(self, encoded_pic: dict[str, Any], frame: Any, decision: Any) -> Any:
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            cur_reset_epoch = self._reset_epoch
+        if not isinstance(encoded_pic, dict) or encoded_pic.get("session_id") != self.session_id:
+            raise self._ov.StatelessHttpCacheIsolationError(
+                f"Cross-session encoded picture rejected for session {self.session_id!r}"
+            )
+        if encoded_pic.get("session_reset_epoch", cur_reset_epoch) != cur_reset_epoch:
+            raise WorkerUnavailable("Encoded video frame superseded by session clear/reset")
+        if not _worker_matches_identity(self.engine, encoded_pic):
+            raise WorkerUnavailable(
+                "MiniCPM-o engine worker identity/generation changed between encode and prefill"
+            )
+        pic = encoded_pic.get("pic")
+        if pic is None or len(pic) <= 0:
+            raise ChatRequestError("Missing registered picture rows for MiniCPM-o video framing")
+
+        wrapped_ids = _wrap_vision_ids(self.tok, self.engine, pic, framing=self.framing)
+        if not wrapped_ids:
+            raise ChatRequestError("_wrap_vision_ids returned empty visual token sequence")
+
+        picture_key = int(encoded_pic["picture_key"])
+        first_id = int(encoded_pic["first_id"])
+        total_rows = int(encoded_pic["total_rows"])
+        chunks = tuple(encoded_pic.get("chunks") or ())
+        transport = str(encoded_pic.get("transport") or "legacy_i")
+        cached = bool(encoded_pic.get("cached", False))
+        ms = int(encoded_pic.get("max_slice_nums", decision.max_slice_nums))
+        worker_id = str(encoded_pic["worker_id"])
+        worker_pid = int(encoded_pic["worker_pid"])
+        worker_generation = int(encoded_pic["worker_generation"])
+
+        slice_ids_list: list[str] = []
+        off = first_id
+        for idx, count in enumerate(chunks or (total_rows,)):
+            slice_ids_list.append(f"{self.session_id}:p{picture_key}:c{idx}:{off}+{count}")
+            off += count
+
+        frame_id = f"mco:{self.session_id}:f{frame.frame_seq}:k{picture_key}"
+        image_id = f"img:{picture_key}:{first_id}:{total_rows}"
+        meta = {
+            "worker_id": worker_id,
+            "worker_pid": worker_pid,
+            "worker_generation": worker_generation,
+            "adapter_reset_epoch": cur_reset_epoch,
+            "picture_key": picture_key,
+            "first_id": first_id,
+            "total_rows": total_rows,
+            "chunks": list(chunks),
+            "effective_slice_count": max(0, len(chunks) - 1) if chunks else 0,
+            "cached": cached,
+            "transport": transport,
+            "max_slice_nums": ms,
+            "wrapped_token_ids": list(wrapped_ids),
+        }
+
+        raw_rgb = bytes(frame.rgb_bytes)
+        rgb_len = len(raw_rgb)
+        with self._lock:
+            if self._closed or self._reset_epoch != cur_reset_epoch:
+                raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed before commit")
+            self._committed.append({
+                "frame_seq": frame.frame_seq,
+                "frame_id": frame_id,
+                "image_id": image_id,
+                **meta,
+            })
+            if len(self._committed) > self._MAX_COMMITTED:
+                del self._committed[:len(self._committed) - self._MAX_COMMITTED]
+            # Retain bounded session-owned RGB pixels solely for same-worker LRU eviction recovery.
+            if rgb_len <= self._max_owned_frame_bytes:
+                old_owned = self._owned_frames.pop(frame_id, None)
+                if old_owned is not None:
+                    self._owned_frame_bytes = max(0, self._owned_frame_bytes - len(old_owned["rgb_bytes"]))
+                while self._owned_frames and (
+                    self._owned_frame_bytes + rgb_len > self._max_owned_frame_bytes
+                    or len(self._owned_frames) >= self._MAX_COMMITTED
+                ):
+                    _, dropped = self._owned_frames.popitem(last=False)
+                    self._owned_frame_bytes = max(0, self._owned_frame_bytes - len(dropped["rgb_bytes"]))
+                self._owned_frames[frame_id] = {
+                    "session_id": self.session_id,
+                    "adapter_reset_epoch": cur_reset_epoch,
+                    "frame_seq": frame.frame_seq,
+                    "width": int(frame.width),
+                    "height": int(frame.height),
+                    "rgb_bytes": raw_rgb,
+                    "max_slice_nums": ms,
+                    "picture_key": picture_key,
+                    "first_id": first_id,
+                    "total_rows": total_rows,
+                    "chunks": chunks,
+                    "wrapped_token_ids": list(wrapped_ids),
+                    "worker_id": worker_id,
+                    "worker_pid": worker_pid,
+                    "worker_generation": worker_generation,
+                }
+                self._owned_frame_bytes += rgb_len
+
+        return self._ov.VideoCommitReceipt(
+            session_id=self.session_id,
+            frame_seq=frame.frame_seq,
+            frame_id=frame_id,
+            image_id=image_id,
+            timestamp_ms=frame.timestamp_ms,
+            committed_tokens=len(wrapped_ids),
+            slice_ids=tuple(slice_ids_list),
+            scope_label=decision.scope_label,
+            policy=decision.policy,
+            max_slice_nums=decision.max_slice_nums,
+            cached_slices=decision.cached_slices,
+            total_slices=len(chunks) if chunks else 1,
+            cancel_epoch=frame.cancel_epoch,
+            session_reset_epoch=cur_reset_epoch,
+            worker_id=worker_id,
+            worker_pid=worker_pid,
+            worker_generation=worker_generation,
+            metadata=meta,
+        )
+
+    def drop_owned_pixels(self, frame_id: str | None = None) -> None:
+        """Explicitly release retained RGB snapshots (all or one frame_id)."""
+        with self._lock:
+            if frame_id is None:
+                self._owned_frames.clear()
+                self._owned_frame_bytes = 0
+            else:
+                removed = self._owned_frames.pop(frame_id, None)
+                if removed is not None:
+                    self._owned_frame_bytes = max(0, self._owned_frame_bytes - len(removed["rgb_bytes"]))
+
+    def ensure_frame_resident(
+        self,
+        *,
+        frame_id: str,
+        expected_reset_epoch: int | None,
+        expected_owner: Mapping[str, Any],
+        locked: bool = False,
+    ) -> tuple[list[int], int, int, int]:
+        """Ensure ``frame_id`` is resident on ``self.engine``; re-register owned pixels if LRU-evicted, else fail closed."""
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            if expected_reset_epoch is not None and self._reset_epoch != expected_reset_epoch:
+                raise WorkerUnavailable("Committed video frame superseded by session reset (#796 fail-closed)")
+            owned = self._owned_frames.get(frame_id)
+            if owned is None:
+                raise WorkerUnavailable(
+                    f"Committed video frame {frame_id!r} was evicted from worker host picture cache "
+                    "and owned frame pixels are unavailable (#796 fail-closed)"
+                )
+            snap = dict(owned)
+            cur_reset_epoch = self._reset_epoch
+
+        if not _worker_matches_identity(self.engine, expected_owner):
+            raise WorkerUnavailable("MiniCPM-o engine worker identity/generation changed (#796 fail-closed)")
+
+        # If a prior turn already re-registered this exact frame and those fresh rows are still resident, reuse them.
+        if _is_worker_picture_resident(
+            self.engine,
+            picture_key=snap["picture_key"],
+            first_id=snap["first_id"],
+            total_rows=snap["total_rows"],
+        ):
+            return (
+                list(snap["wrapped_token_ids"]),
+                int(snap["picture_key"]),
+                int(snap["first_id"]),
+                int(snap["total_rows"]),
+            )
+
+        # Re-register the session's own RGB pixels onto the pinned worker (honoring SHM/legacy I & #795 chunks).
+        ms = int(snap["max_slice_nums"])
+        key = int(snap["picture_key"])
+        pic, _transport, _worker_ident = self._register_pixels_on_engine(
+            key=key,
+            width=int(snap["width"]),
+            height=int(snap["height"]),
+            pixels=bytes(snap["rgb_bytes"]),
+            max_slice_nums=ms,
+            expected_reset_epoch=cur_reset_epoch,
+            expected_owner=expected_owner,
+            locked=locked,
+        )
+        chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
+        total_rows = len(pic)
+        if total_rows <= 0:
+            raise ChatRequestError("Image encoder returned empty visual token range during eviction recovery")
+        first_id = int(pic[0])
+        wrapped_ids = self._wrap_minicpmo_ids_cached(pic, locked=locked)
+        if not wrapped_ids:
+            raise ChatRequestError("_wrap_vision_ids returned empty visual token sequence during eviction recovery")
+        if not _is_worker_picture_resident(
+            self.engine,
+            picture_key=key,
+            first_id=first_id,
+            total_rows=total_rows,
+        ):
+            raise WorkerUnavailable(
+                "Re-registered video frame does not fit in worker host picture cache (#796 fail-closed)"
+            )
+
+        with self._lock:
+            if self._closed or self._reset_epoch != cur_reset_epoch:
+                raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed during eviction recovery")
+            live_owned = self._owned_frames.get(frame_id)
+            if live_owned is not None:
+                live_owned["first_id"] = first_id
+                live_owned["total_rows"] = total_rows
+                live_owned["chunks"] = chunks
+                live_owned["wrapped_token_ids"] = list(wrapped_ids)
+            self.reregistrations += 1
+        return list(wrapped_ids), key, first_id, total_rows
+
+    def on_reset(self, session_id: str) -> None:
+        _ = session_id
+        with self._lock:
+            self._reset_epoch += 1
+            self._committed.clear()
+            self._owned_frames.clear()
+            self._owned_frame_bytes = 0
+
+    def on_close(self, session_id: str) -> None:
+        _ = session_id
+        with self._lock:
+            self._closed = True
+            self._reset_epoch += 1
+            self._committed.clear()
+            self._owned_frames.clear()
+            self._owned_frame_bytes = 0
+        _unregister_active_video_adapter(self.session_id, self)
+
+    def as_callbacks(self) -> Any:
+        return self._ov.OmniVideoCallbacks(
+            encode_frame=self.encode_frame,
+            prefill_frame=self.prefill_frame,
+            session_id=self.session_id,
+            on_reset=self.on_reset,
+            on_close=self.on_close,
+        )
+
+
+def make_minicpmo_video_pipeline_factory(
+    engine: Any,
+    tok: Any,
+    *,
+    framing: str | None = None,
+) -> Callable[[str], Any] | None:
+    """Build a session-bound EngineWorker-backed OmniVideoCallbacks factory for MiniCPM-o 5.5, or None."""
+    if not _is_strict_minicpmo55_omni_video_worker(engine):
+        return None
+    if tok is None or _omni_vision_policy_module() is None:
+        return None
+    if not (
+        callable(getattr(engine, "_write_all", None))
+        and callable(getattr(engine, "_readline_bytes", None))
+        and hasattr(engine, "lock")
+    ):
+        return None
+    # Verify tokenizer can encode MiniCPM-o 5.5 <image>/</image> single-token delimiters before advertising.
+    try:
+        img_s = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+        img_e = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+        if len(img_s) != 1 or len(img_e) != 1:
+            return None
+    except Exception:
+        return None
+
+    def _factory(session_id: str) -> Any:
+        return MiniCpmOEngineVideoAdapter(
+            session_id=session_id,
+            engine=engine,
+            tok=tok,
+            framing=framing,
+        ).as_callbacks()
+
+    return _factory
+
+
+def _resolve_omni_video_pipeline_factory(
+    engine: Any,
+    *,
+    video_pipeline_factory: Any = None,
+    tok: Any = None,
+    framing: str | None = None,
+) -> Any:
+    """Return a session-bound ``(session_id) -> OmniVideoCallbacks`` factory if wired, else ``None``."""
+    if video_pipeline_factory is False:
+        return None
+    if callable(video_pipeline_factory):
+        import inspect
+
+        try:
+            n_pos = sum(
+                1
+                for p in inspect.signature(video_pipeline_factory).parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                and p.default is inspect.Parameter.empty
+            )
+            has_varargs = any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL
+                for p in inspect.signature(video_pipeline_factory).parameters.values()
+            )
+        except (TypeError, ValueError):
+            n_pos, has_varargs = 1, False
+        if n_pos >= 2 or has_varargs:
+            return lambda session_id, _f=video_pipeline_factory, _e=engine: _f(session_id, _e)
+        return video_pipeline_factory
+    if engine is None:
+        return None
+    eng_factory = getattr(engine, "omni_video_pipeline_factory", None)
+    if callable(eng_factory):
+        return eng_factory
+    enc_f = getattr(engine, "omni_video_encode_frame", None)
+    pre_f = getattr(engine, "omni_video_prefill_frame", None)
+    if callable(enc_f) and callable(pre_f):
+        on_reset = getattr(engine, "omni_video_reset_session", None)
+        on_close = getattr(engine, "omni_video_close_session", None)
+        return lambda session_id, _ef=enc_f, _pf=pre_f, _rst=on_reset, _cls=on_close: {
+            "session_id": session_id,
+            "encode_frame": _ef,
+            "prefill_frame": _pf,
+            "on_reset": _rst if callable(_rst) else None,
+            "on_close": _cls if callable(_cls) else None,
+        }
+    enc = getattr(engine, "omni_video_encode_slices", None)
+    pre = getattr(engine, "omni_video_prefill_chunk", None)
+    if callable(enc) and callable(pre):
+        on_reset = getattr(engine, "omni_video_reset_session", None)
+        on_close = getattr(engine, "omni_video_close_session", None)
+        return lambda session_id, _enc=enc, _pre=pre, _rst=on_reset, _cls=on_close: {
+            "session_id": session_id,
+            "encode_slices": _enc,
+            "prefill_chunk": _pre,
+            "on_reset": _rst if callable(_rst) else None,
+            "on_close": _cls if callable(_cls) else None,
+        }
+    return make_minicpmo_video_pipeline_factory(engine, tok, framing=framing)
+
+
+def supports_omni_video(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
+    """True strictly when engine is a MiniCPM-o 5.5 vision worker (vision=1 & vision_framing=minicpmo5)
+    AND real session-bound native encoder + prefill callbacks are wired (#796 / W75M5M-Server).
+
+    Fails closed (returns ``False``) for non-MiniCPM-o workers and unwired engines, while preserving
+    HTTP single-image ``client_capabilities.vision`` and ``#793`` contracts intact.
+    """
+    if not _is_strict_minicpmo55_omni_video_worker(engine):
+        return False
+    return _has_wired_omni_video_callbacks(engine, video_pipeline_factory=video_pipeline_factory)
 
 
 def _deepseek41_slot_cap() -> tuple[int, str]:
@@ -4444,6 +5353,40 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
             raise ValueError(f"Invalid --spec {spec}; expected 1..{spec_max} with --draft")
     if vision and slots > 1:
         raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
+
+
+def validate_minicpmo_omni_args(
+    audio: str,
+    tts: str,
+    token2wav: str,
+    *,
+    arch: str = "",
+    card_groups: list[str] | None = None,
+    slots: int = 1,
+    draft: str = "",
+    dflash: str = "",
+    dflash_spec: int | None = None,
+    mtp: int = -1,
+    lookup: int | None = None,
+) -> None:
+    """Validate MiniCPM-o 5.5 native omni tower flags (--audio, --tts, --token2wav) matching b70_engine.cpp."""
+    if not (audio or tts or token2wav):
+        return
+    for flag, val in (("--audio", audio), ("--tts", tts), ("--token2wav", token2wav)):
+        if val and val.startswith("-"):
+            raise ValueError(f"{flag} needs a path that does not start with '-'")
+    flag = "--audio" if audio else ("--tts" if tts else "--token2wav")
+    if arch and arch not in ("qwen35", "qwen35moe"):
+        raise ValueError(f"{flag} requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got arch={arch})")
+    if slots != 1:
+        raise ValueError(f"{flag} requires --slots 1 (got {slots})")
+    if (tts or token2wav) and card_groups and any(len(g.split(",")) > 1 for g in card_groups):
+        tflag = "--tts" if tts else "--token2wav"
+        raise ValueError(f"{tflag} runs on one card per replica (--card N)")
+    if draft or dflash or dflash_spec is not None or mtp > 0 or (lookup is not None and lookup > 0):
+        raise ValueError(
+            f"{flag} cannot be combined with --draft, --dflash, --spec, --mtp > 0 or --lookup > 0"
+        )
 
 
 class _PictureMarker(str):
@@ -5705,6 +6648,45 @@ def _decode_images(images: dict[str, _ImageSource | _RGBFrame | _VideoSource]
     return dict(zip(keys, decoded))
 
 
+def _exchange_picture_registration(
+    engine: Any,
+    command: bytes,
+    *,
+    key: int,
+    what: str,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    error_prefix: str = "Image encoder rejected the picture: ",
+    locked: bool = False,
+    on_shm_ack: Callable[[], None] | None = None,
+    on_shm_abort: Callable[[], None] | None = None,
+) -> _RegisteredPicture:
+    """Run wire I/IS/V AND record shadow picture-cache residency atomically under the shared worker lock."""
+    lock_ctx = nullcontext() if locked else _worker_wire_lock(engine)
+    with lock_ctx:
+        try:
+            raw = _exchange_line_locked(engine, command)
+        except Exception:
+            if on_shm_abort is not None:
+                with suppress(Exception):
+                    on_shm_abort()
+            raise
+        reply = raw.split()
+        if reply[:1] == [b"@@ERR"]:
+            if on_shm_abort is not None:
+                with suppress(Exception):
+                    on_shm_abort()
+            raise ChatRequestError(error_prefix + b" ".join(reply[1:]).decode(errors="replace"))
+        if on_shm_ack is not None:
+            try:
+                on_shm_ack()
+            except Exception:
+                if on_shm_abort is not None:
+                    with suppress(Exception):
+                        on_shm_abort()
+                raise
+        return _picture_ids(engine, reply, key, what, max_slice_nums=max_slice_nums)
+
+
 def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], prefix: str,
                        wire: Callable[[str], str]) -> list[bytes]:
     # The engine opens this file itself. Keep its private pathname alive
@@ -5724,6 +6706,42 @@ def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], pref
             pass
 
 
+def _stage_rgb_picture(
+    engine: Any,
+    pixels: bytes | tuple[memoryview, ...],
+    prefix: str,
+    wire: Callable[[str], str],
+    *,
+    key: int,
+    what: str,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    error_prefix: str = "Image encoder rejected the picture: ",
+    locked: bool = False,
+) -> _RegisteredPicture:
+    """Stage RGB payload and atomically exchange I/V + record shadow picture-cache residency under worker.lock."""
+    fd, name = tempfile.mkstemp(suffix=".rgb", prefix=prefix, dir=_rgb_staging_dir())
+    try:
+        with os.fdopen(fd, "wb") as rgb:
+            if isinstance(pixels, tuple):
+                rgb.writelines(pixels)
+            else:
+                rgb.write(pixels)
+        return _exchange_picture_registration(
+            engine,
+            wire(name).encode(),
+            key=key,
+            what=what,
+            max_slice_nums=max_slice_nums,
+            error_prefix=error_prefix,
+            locked=locked,
+        )
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
 def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[int]:
     """One native V temporal block: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> @@IMG rows."""
     n_frames, width, height, pixels = video if isinstance(video, _DecodedVideo) else _decode_source(video)
@@ -5731,15 +6749,19 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     for block in pixels if isinstance(pixels, tuple) else (pixels,):
         digest.update(block)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
-    reply = _stage_rgb_command(engine, pixels, "arcane-vid-",
-                               lambda name: f"V {key} {n_frames} {width} {height} {name}\n")
-    if reply[:1] == [b"@@ERR"]:
-        raise ChatRequestError("Video encoder rejected the clip: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "video")
+    return _stage_rgb_picture(
+        engine,
+        pixels,
+        "arcane-vid-",
+        lambda name: f"V {key} {n_frames} {width} {height} {name}\n",
+        key=key,
+        what="video",
+        error_prefix="Video encoder rejected the clip: ",
+    )
 
 
 class _RegisteredPicture(list):
-    """Registered vision token IDs carrying optional chunk metadata from ``@@IMG ... chunks=...``."""
+    """Registered vision token IDs carrying optional chunk/timing metadata from ``@@IMG ...``."""
 
     def __init__(
         self,
@@ -5748,6 +6770,7 @@ class _RegisteredPicture(list):
         chunks: tuple[int, ...] = (),
         cached: bool = False,
         encode_seconds: float | None = None,
+        vit_gpu_ms: float | None = None,
         key: int = 0,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     ) -> None:
@@ -5755,6 +6778,7 @@ class _RegisteredPicture(list):
         self.chunks: tuple[int, ...] = tuple(chunks)
         self.cached: bool = bool(cached)
         self.encode_seconds: float | None = encode_seconds
+        self.vit_gpu_ms: float | None = vit_gpu_ms
         self.key: int = int(key)
         self.max_slice_nums: int = int(max_slice_nums)
 
@@ -5782,7 +6806,7 @@ def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
             ring.close()
 
 
-def _ensure_worker_shm_ring(engine: Any) -> Any | None:
+def _ensure_worker_shm_ring(engine: Any, *, locked: bool = False) -> Any | None:
     """Lazily negotiate a bounded SHM RGB ring when worker advertises ``shm_ring=1``.
 
     Returns the attached ``VisionShmRing`` on success, or ``None`` so the caller falls
@@ -5808,7 +6832,8 @@ def _ensure_worker_shm_ring(engine: Any) -> Any | None:
             slot_payload_bytes=neg.slot_payload_bytes,
         )
         attach_cmd = mod.format_shm_attach_command(ring).encode("ascii")
-        reply = _exchange_line(engine, attach_cmd).split()
+        raw = _exchange_line_locked(engine, attach_cmd) if locked else _exchange_line(engine, attach_cmd)
+        reply = raw.split()
         if not mod.parse_shm_attach_reply(reply, ring):
             ring.close()
             try:
@@ -5840,45 +6865,41 @@ def _register_image_via_shm_ring(
     pixels: bytes | bytearray | memoryview | tuple[memoryview, ...],
     *,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    locked: bool = False,
 ) -> list[int] | None:
-    """Publish raw RGB24 through a negotiated SHM ring, or return None to fall back to ``I``."""
-    ring = _ensure_worker_shm_ring(engine)
-    if ring is None:
-        return None
+    """Publish raw RGB24 through a negotiated SHM ring atomically under worker.lock, or return None to fall back to ``I``."""
     mod = _vision_shm_ring_module()
     if mod is None:
         return None
-    expected_bytes = width * height * 3
-    if expected_bytes > ring.slot_payload_bytes:
-        return None
-    try:
-        lease = ring.publish(
-            pixels,
-            width,
-            height,
-            frame_key=key,
-            max_slice_nums=max_slice_nums,
-        )
-    except (mod.ShmRingFullError, mod.ShmRingClosedError):
-        return None
-    try:
+    lock_ctx = nullcontext() if locked else _worker_wire_lock(engine)
+    with lock_ctx:
+        ring = _ensure_worker_shm_ring(engine, locked=True)
+        if ring is None:
+            return None
+        expected_bytes = width * height * 3
+        if expected_bytes > ring.slot_payload_bytes:
+            return None
+        try:
+            lease = ring.publish(
+                pixels,
+                width,
+                height,
+                frame_key=key,
+                max_slice_nums=max_slice_nums,
+            )
+        except (mod.ShmRingFullError, mod.ShmRingClosedError):
+            return None
         wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
-        reply = _exchange_line(engine, wire_cmd).split()
-    except Exception:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise
-    if reply[:1] == [b"@@ERR"]:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    try:
-        ring.host_ack_after_wire_reply(lease.seq)
-    except Exception:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise
-    return _picture_ids(engine, reply, key, "picture", max_slice_nums=max_slice_nums)
+        return _exchange_picture_registration(
+            engine,
+            wire_cmd,
+            key=key,
+            what="picture",
+            max_slice_nums=max_slice_nums,
+            locked=True,
+            on_shm_ack=lambda: ring.host_ack_after_wire_reply(lease.seq),
+            on_shm_abort=lambda: ring.abort_in_flight(lease.seq),
+        )
 
 
 def _register_image(
@@ -5914,10 +6935,15 @@ def _register_image(
         if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
         else (lambda name: f"I {key} {width} {height} {name} max_slices={ms}\n")
     )
-    reply = _stage_rgb_command(engine, pixels, "arcane-img-", wire)
-    if reply[:1] == [b"@@ERR"]:
-        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "picture", max_slice_nums=ms)
+    return _stage_rgb_picture(
+        engine,
+        pixels,
+        "arcane-img-",
+        wire,
+        key=key,
+        what="picture",
+        max_slice_nums=ms,
+    )
 
 
 def _register_image_with_slices(engine: Any, source: Any, max_slice_nums: int) -> list[int]:
@@ -5952,9 +6978,18 @@ def _picture_ids(
     cached = False
     chunks: tuple[int, ...] = ()
     seen_chunks = False
+    vit_gpu_ms: float | None = None
     for token in reply[4:]:
         if token == b"cached":
             cached = True
+        elif token.startswith(b"vit_ms=") or token.startswith(b"vit_gpu_ms="):
+            raw_vit = token.split(b"=", 1)[1]
+            try:
+                vms = float(raw_vit.decode("ascii"))
+                if math.isfinite(vms) and vms > 0.0:
+                    vit_gpu_ms = vms
+            except (ValueError, UnicodeDecodeError):
+                vit_gpu_ms = None
         elif token.startswith(b"chunks="):
             if seen_chunks:
                 raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
@@ -5979,14 +7014,92 @@ def _picture_ids(
         engine.last_picture_chunks = chunks
     except AttributeError:
         pass
+    _record_worker_picture_residency(engine, key, first, rows, cached=cached)
     return _RegisteredPicture(
         range(first, first + rows),
         chunks=chunks,
         cached=cached,
         encode_seconds=encode_seconds,
+        vit_gpu_ms=vit_gpu_ms,
         key=key,
         max_slice_nums=max_slice_nums,
     )
+
+
+def _build_http_vision_telemetry(
+    registered_pics: Sequence[Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build additive vision_meta and X-Arcane-Vision-* headers strictly from worker-observed pictures.
+
+    Never fabricates timings or counts: any stage not emitted by the worker is None/omitted.
+    """
+    pics = [p for p in registered_pics if isinstance(p, _RegisteredPicture)]
+    if not pics:
+        return {}, {}
+
+    per_image: list[dict[str, Any]] = []
+    enc_ms_vals: list[float] = []
+    vit_ms_vals: list[float] = []
+    for p in pics:
+        enc_ms = (
+            round(float(p.encode_seconds) * 1000.0, 4)
+            if isinstance(p.encode_seconds, (int, float))
+            and not isinstance(p.encode_seconds, bool)
+            and math.isfinite(float(p.encode_seconds))
+            and float(p.encode_seconds) > 0.0
+            else None
+        )
+        vit_ms = (
+            round(float(p.vit_gpu_ms), 4)
+            if isinstance(p.vit_gpu_ms, (int, float))
+            and not isinstance(p.vit_gpu_ms, bool)
+            and math.isfinite(float(p.vit_gpu_ms))
+            and float(p.vit_gpu_ms) > 0.0
+            else None
+        )
+        if enc_ms is not None:
+            enc_ms_vals.append(enc_ms)
+        if vit_ms is not None:
+            vit_ms_vals.append(vit_ms)
+        per_image.append({
+            "key": int(p.key),
+            "effective_max_slice_nums": int(p.max_slice_nums),
+            "rows": len(p),
+            "chunks": list(p.chunks) if p.chunks else None,
+            "cached": bool(p.cached),
+            "vision_encode_ms": enc_ms,
+            "vit_gpu_ms": vit_ms,
+        })
+
+    total_rows = sum(len(p) for p in pics)
+    all_cached = all(bool(p.cached) for p in pics)
+    total_enc_ms = round(sum(enc_ms_vals), 4) if len(enc_ms_vals) == len(pics) else None
+    total_vit_ms = round(sum(vit_ms_vals), 4) if len(vit_ms_vals) == len(pics) else None
+    single_chunks = list(pics[0].chunks) if len(pics) == 1 and pics[0].chunks else None
+    eff_cap = int(pics[0].max_slice_nums) if len(pics) == 1 else max(int(p.max_slice_nums) for p in pics)
+
+    vision_meta: dict[str, Any] = {
+        "image_count": len(pics),
+        "effective_max_slice_nums": eff_cap,
+        "rows": total_rows,
+        "chunks": single_chunks,
+        "cached": all_cached,
+        "vision_encode_ms": total_enc_ms,
+        "vit_gpu_ms": total_vit_ms,
+        "images": per_image,
+    }
+    headers: dict[str, str] = {
+        "X-Arcane-Max-Slice-Nums": str(eff_cap),
+        "X-Arcane-Vision-Rows": str(total_rows),
+        "X-Arcane-Vision-Cached": "1" if all_cached else "0",
+    }
+    if single_chunks is not None:
+        headers["X-Arcane-Vision-Chunks"] = ",".join(str(c) for c in single_chunks)
+    if total_enc_ms is not None:
+        headers["X-Arcane-Vision-Encode-Ms"] = f"{total_enc_ms:.4f}"
+    if total_vit_ms is not None:
+        headers["X-Arcane-Vision-Vit-Ms"] = f"{total_vit_ms:.4f}"
+    return vision_meta, headers
 
 
 def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
@@ -6062,6 +7175,7 @@ def _encode_image_segments(
     framing: str | None = None,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     image_max_slices: Mapping[str, int] | None = None,
+    registered_out: list[Any] | None = None,
 ):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
@@ -6071,6 +7185,8 @@ def _encode_image_segments(
             if fragment in images:
                 ms = image_max_slices.get(fragment, max_slice_nums) if image_max_slices else max_slice_nums
                 pic = _register_image_with_slices(engine, images[fragment], ms)
+                if registered_out is not None:
+                    registered_out.append(pic)
                 ids.extend(_wrap_vision_ids(tok, engine, pic, framing=framing))
                 seen.add(fragment)
             elif fragment:
@@ -6236,12 +7352,60 @@ def _validate_prefix_cache(directory: str | None, budget: int | None) -> None:
             raise ValueError("--prefix-cache-max-bytes must be a positive unsigned 64-bit integer")
 
 
+_SESSION_HEADERS: tuple[str, ...] = (
+    "X-Arcane-Session",
+    "X-Arcane-Session-Id",
+    "X-Session-Id",
+    "X-OpenAI-Session-Id",
+)
+
+
 def _session_id(value: Any) -> str:
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
             or value.endswith(".lock")):
         raise ChatRequestError("Invalid session id. Use 1–64 ASCII letters, digits, dots, underscores or "
                                "hyphens, starting with a letter or digit and without a .lock suffix.")
     return value
+
+
+def _extract_request_session_id(headers: Any, req: Mapping[str, Any] | None = None) -> str:
+    """Resolve and validate one canonical session id across the unified session header family + arcane_session.
+
+    Accepts X-Arcane-Session, X-Arcane-Session-Id, X-Session-Id, X-OpenAI-Session-Id (deterministic
+    precedence matching _SESSION_HEADERS) and body field `arcane_session`. Rejects duplicate copies of
+    any single header, invalid session IDs, or conflicting values across headers/body.
+    """
+    session_id = ""
+    src_name = ""
+    if headers is not None:
+        has_get_all = hasattr(headers, "get_all")
+        lower_map = (
+            {str(k).lower(): v for k, v in headers.items()}
+            if (not has_get_all and hasattr(headers, "items"))
+            else None
+        )
+        for hdr in _SESSION_HEADERS:
+            if has_get_all:
+                if hdr not in headers:
+                    continue
+                vals = headers.get_all(hdr)
+            else:
+                if lower_map is None or hdr.lower() not in lower_map:
+                    continue
+                vals = [lower_map[hdr.lower()]]
+            if len(vals) != 1:
+                raise ChatRequestError(f"Expected one {hdr} header")
+            key = _session_id(vals[0])
+            if session_id and session_id != key:
+                raise ChatRequestError(f"{src_name} and {hdr} disagree")
+            if not session_id:
+                session_id, src_name = key, hdr
+    if isinstance(req, Mapping) and "arcane_session" in req:
+        key = _session_id(req["arcane_session"])
+        if session_id and session_id != key:
+            raise ChatRequestError(f"{src_name} and arcane_session disagree")
+        session_id = key
+    return session_id
 
 
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
@@ -6252,14 +7416,24 @@ def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
     return out
 
 
+def _exchange_line_locked(worker: "EngineWorker", command: bytes) -> bytes:
+    """Exchange one command/reply on the shared engine pipe while caller already holds worker.lock."""
+    if _exchange_line is not _DEFAULT_EXCHANGE_LINE:
+        return _exchange_line(worker, command)
+    worker._write_all(command)
+    reply = worker._readline_bytes()
+    if reply.startswith(b"@@ERR"):
+        _check_request_error(reply)
+    return reply
+
+
 def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
     """Own the shared engine pipes from the first command byte through its one-line reply."""
-    with worker.lock:
-        worker._write_all(command)
-        reply = worker._readline_bytes()
-        if reply.startswith(b"@@ERR"):
-            _check_request_error(reply)
-        return reply
+    with _worker_wire_lock(worker):
+        return _exchange_line_locked(worker, command)
+
+
+_DEFAULT_EXCHANGE_LINE = _exchange_line
 
 
 class WorkerError(RuntimeError):
@@ -6398,6 +7572,9 @@ class EngineWorker:
         p2p: str | None = None,
         draft: str = "",
         vision: str = "",
+        audio: str = "",
+        tts: str = "",
+        token2wav: str = "",
         mtp_weights: str | None = None,
         lookup: int | None = None,
         startup_cancel: threading.Event | None = None,
@@ -6433,8 +7610,19 @@ class EngineWorker:
         spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
         validate_lookup_args(lookup, slots, dflash, draft, mtp)
-
         card_spec = cards.strip() if cards.strip() else str(card)
+        validate_minicpmo_omni_args(
+            audio, tts, token2wav,
+            arch=gguf_architecture(gguf),
+            card_groups=[card_spec],
+            slots=slots,
+            draft=draft,
+            dflash=dflash,
+            dflash_spec=dflash_spec,
+            mtp=mtp,
+            lookup=lookup,
+        )
+
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
         extra: list[str] = []
@@ -6477,6 +7665,12 @@ class EngineWorker:
                 extra.extend(["--spec", str(dflash_spec)])
         if vision:
             extra.extend(["--vision", vision])
+        if audio:
+            extra.extend(["--audio", audio])
+        if tts:
+            extra.extend(["--tts", tts])
+        if token2wav:
+            extra.extend(["--token2wav", token2wav])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -6561,6 +7755,9 @@ class EngineWorker:
         self.dflash = dflash
         self.draft = draft
         self.vision = vision
+        self.audio = audio
+        self.tts = tts
+        self.token2wav = token2wav
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.lookup = lookup
         self.spec_kind = ("dflash2" if (dflash or draft)
@@ -7789,6 +8986,7 @@ class EngineWorker:
         session_id: str = "",
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """on_tx_id gets the ID that send_cancel() takes. A worker without engine cancellation never calls it."""
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
@@ -7813,8 +9011,11 @@ class EngineWorker:
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
                 session_id=session_id, on_tx_id=on_tx_id,
+                prepare_prompt_locked=prepare_prompt_locked,
             )
         # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
+        # Build req_wire before acquiring self.lock so prompt serialization never holds the engine lock
+        # unless prepare_prompt_locked re-registers an evicted video frame under self.lock.
         req_wire = (
             "R\nF "
             + " ".join(str(t) for t in prompt_ids)
@@ -7823,8 +9024,8 @@ class EngineWorker:
             + "\n"
         ).encode("ascii")
         # The engine has one untagged reply stream. Keep this entire R/F/G
-        # transaction together through DONE so another request's E or TC
-        # cannot consume its replies.
+        # transaction together through DONE so another request's E, TC, or I/IS
+        # cannot interleave before F consumes registered picture rows.
         with self.lock:
             # Native tokenization and earlier generations can outlive the
             # waiting client. Check once before committing any R/F/G bytes.
@@ -7834,6 +9035,24 @@ class EngineWorker:
                 raise concurrent.futures.CancelledError()
             if self.broken:
                 raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+            if prepare_prompt_locked is not None:
+                new_prompt_ids = prepare_prompt_locked(prompt_ids)
+                if not new_prompt_ids:
+                    new_prompt_ids = [0]
+                if new_prompt_ids != prompt_ids:
+                    prompt_ids = new_prompt_ids
+                    room = _generation_room(self, len(prompt_ids))
+                    if room is not None:
+                        max_tokens = min(max_tokens, room)
+                    if max_tokens == 0 and json_cmd is None:
+                        return 0, "length"
+                    req_wire = (
+                        "R\nF "
+                        + " ".join(str(t) for t in prompt_ids)
+                        + f"\n{'G2' if self.has_g2 else 'G'} {max_tokens}"
+                        + (f" {stop_s}" if stop_s else "")
+                        + "\n"
+                    ).encode("ascii")
             # Acknowledge engine-wide changes after R and before submitting F/G.
             configure = (bool(session_id) or json_cmd is not None or self._json_active or
                          (self.supports_sampling and (sampling is not None or self._sampling_active)))
@@ -7958,6 +9177,7 @@ class EngineWorker:
         cancel_event: threading.Event | None,
         session_id: str,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
@@ -7966,12 +9186,32 @@ class EngineWorker:
             prev_deadline = self._drain_deadline
             with self._get_tx_lock():
                 idle_write_failed = self._cancel_write_failed
+            if idle_write_failed:
+                # An X sent between requests failed, so the state of the pipe is unknown.
+                self._retire_locked()
+                raise WorkerPipeError("prior idle cancel write failed; worker retired")
+            if self.broken:
+                raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+            if self._cancel_requested(cancel_event):
+                raise concurrent.futures.CancelledError()
+            if prepare_prompt_locked is not None:
+                # Runs atomically under self.lock BEFORE arming active_tx or writing R/KP,
+                # so no concurrent I/IS can evict picture rows and no external X can collide with re-registration.
+                prompt_ids = prepare_prompt_locked(prompt_ids)
+                if not prompt_ids:
+                    prompt_ids = [0]
+                room = _generation_room(self, len(prompt_ids))
+                if room is not None:
+                    max_tokens = min(max_tokens, room)
+                if max_tokens == 0 and json_cmd is None:
+                    return 0, "length"
+            with self._get_tx_lock():
+                idle_write_failed = self._cancel_write_failed
                 if not idle_write_failed:
                     self._tx_seq += 1
                     tx_id = self._active_tx = self._tx_seq
                     self._cancel_sent = False
             if idle_write_failed:
-                # An X sent between requests failed, so the state of the pipe is unknown.
                 self._retire_locked()
                 raise WorkerPipeError("prior idle cancel write failed; worker retired")
             pc_staged = False
@@ -8545,6 +9785,7 @@ class _BatchRequest:
     # engine is done with it: its slot is free again, or its exclusive F/G has ended, and any reset after it as well.
     # on_tx_id gets the ID of the engine transaction, which only an exclusive request has.
     on_tx_id: Callable[[int], None] | None = None
+    prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None
     running: bool = False
     drained: threading.Event = field(default_factory=threading.Event)
 
@@ -8681,6 +9922,7 @@ class ContinuousBatchScheduler:
         requires_f: bool = False,
         json_cmd: bytes | None = None,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
@@ -8688,10 +9930,11 @@ class ContinuousBatchScheduler:
             stop_ids=set(stop_ids),
             sampling=sampling,
             json_cmd=json_cmd,
-            requires_f=(requires_f or json_cmd is not None
+            requires_f=(requires_f or json_cmd is not None or prepare_prompt_locked is not None
                         or (sampling is not None and not self._wide_sampling)),
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
             on_tx_id=on_tx_id,
+            prepare_prompt_locked=prepare_prompt_locked,
         )
         if req.max_tokens <= 0 and json_cmd is None:
             req.out_queue.put(("done", ("length", 0)))
@@ -8773,6 +10016,7 @@ class ContinuousBatchScheduler:
         json_cmd: bytes | None = None,
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Return, or raise, once the engine is done with the request, so that the caller's lease covers all of it.
 
@@ -8783,7 +10027,8 @@ class ContinuousBatchScheduler:
         """
         cancel = cancel_event if cancel_event is not None else threading.Event()
         req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
-                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd, on_tx_id=on_tx_id)
+                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd, on_tx_id=on_tx_id,
+                          prepare_prompt_locked=prepare_prompt_locked)
         gen_n = 0
         try:
             while True:
@@ -9112,6 +10357,8 @@ class ContinuousBatchScheduler:
                 **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
                 on_prefill=req.observer, cancel_event=req.cancel_event,
                 **({"on_tx_id": req.on_tx_id} if req.on_tx_id is not None else {}),
+                **({"prepare_prompt_locked": req.prepare_prompt_locked}
+                   if req.prepare_prompt_locked is not None else {}),
             )
             req.out_queue.put(("done", (reason, count)))
             if self._wide_cache or _vision_enabled(self.worker):
@@ -9730,6 +10977,7 @@ class ReplicaWorker:
         session_id: str = "",
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """on_tx_id: see EngineWorker. Wide slots have no transaction of their own; there cancel_event cancels.
 
@@ -9739,7 +10987,8 @@ class ReplicaWorker:
         if self.scheduler is not None:
             # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
             if ((sampling is None or getattr(self.scheduler, "wide_sampling_enabled", False))
-                    and json_cmd is None and not requires_f and on_prefill is not None
+                    and json_cmd is None and not requires_f and prepare_prompt_locked is None
+                    and on_prefill is not None
                     and not getattr(self.scheduler, "wide_cache_enabled", False)):
                 on_prefill(0)
 
@@ -9749,8 +10998,11 @@ class ReplicaWorker:
                     on_flush()
             return self.scheduler.generate_with_reason(
                 prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
-                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f, json_cmd=json_cmd,
+                sampling=sampling, on_prefill=on_prefill,
+                requires_f=(requires_f or prepare_prompt_locked is not None), json_cmd=json_cmd,
                 **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
+                **({"prepare_prompt_locked": prepare_prompt_locked}
+                   if prepare_prompt_locked is not None else {}),
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
@@ -9760,6 +11012,8 @@ class ReplicaWorker:
             **({"sampling": sampling} if sampling is not None else {}),
             **({"json_cmd": json_cmd} if json_cmd is not None else {}),
             **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
+            **({"prepare_prompt_locked": prepare_prompt_locked}
+               if prepare_prompt_locked is not None else {}),
         )
 
     def close(self) -> None:
@@ -9768,11 +11022,105 @@ class ReplicaWorker:
         self.engine.close()
 
 
+def _extract_dp_affinity_key(
+    headers: Any,
+    req: Mapping[str, Any] | None,
+    *,
+    is_chat: bool,
+    framing: str | None = None,
+) -> str | None:
+    """Compute a deterministic session/prefix affinity key for multi-replica DP routing.
+
+    Priority:
+      1. Explicit session header (_SESSION_HEADERS: X-Arcane-Session / X-Arcane-Session-Id /
+         X-Session-Id / X-OpenAI-Session-Id) or body field `arcane_session`.
+      2. Leading conversation prefix (system/developer prompt + first user message) so multi-turn
+         Turn 1 -> Turn 2 -> Turn 3 requests of the same conversation share one affinity key while
+         concurrent users with distinct Turn-1 prompts spread evenly across replicas.
+      3. Leading prompt prefix for raw /v1/completions requests.
+    """
+    if headers is not None:
+        has_get_all = hasattr(headers, "get_all")
+        lower_map = (
+            {str(k).lower(): v for k, v in headers.items()}
+            if (not has_get_all and hasattr(headers, "items"))
+            else None
+        )
+        for hdr in _SESSION_HEADERS:
+            raw = headers.get(hdr) if has_get_all else (lower_map.get(hdr.lower()) if lower_map is not None else None)
+            if isinstance(raw, str):
+                val = raw.strip()
+                if val:
+                    return f"hdr:{val[:256]}"
+    if not isinstance(req, Mapping):
+        return None
+    raw_body_sess = req.get("arcane_session")
+    if isinstance(raw_body_sess, str):
+        val = raw_body_sess.strip()
+        if val:
+            return f"hdr:{val[:256]}"
+
+    def _norm_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content[:8192]
+        if isinstance(content, list):
+            parts: list[str] = []
+            total = 0
+            for item in content:
+                if isinstance(item, str):
+                    txt = item
+                elif isinstance(item, Mapping):
+                    txt = str(item.get("text") or item.get("content") or "")
+                else:
+                    txt = ""
+                if txt:
+                    take = txt[: max(0, 8192 - total)]
+                    parts.append(take)
+                    total += len(take)
+                    if total >= 8192:
+                        break
+            return "\n".join(parts)
+        return ""
+
+    if is_chat:
+        h = hashlib.blake2b(digest_size=12, person=(framing or "dp")[:16].encode("ascii", errors="ignore"))
+        got_signal = False
+        sys_top = req.get("system")
+        if sys_top:
+            h.update(b"S:")
+            h.update(_norm_content(sys_top).encode("utf-8", errors="ignore"))
+            got_signal = True
+        msgs = req.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if not isinstance(msg, Mapping):
+                    continue
+                role = str(msg.get("role") or "").strip().lower()
+                if role in ("system", "developer"):
+                    h.update(b"|S:")
+                    h.update(_norm_content(msg.get("content")).encode("utf-8", errors="ignore"))
+                    got_signal = True
+                elif role == "user":
+                    h.update(b"|U:")
+                    h.update(_norm_content(msg.get("content")).encode("utf-8", errors="ignore"))
+                    got_signal = True
+                    break
+        return f"chat:{h.hexdigest()}" if got_signal else None
+
+    prompt = req.get("prompt")
+    if isinstance(prompt, str) and prompt:
+        h = hashlib.blake2b(digest_size=12, person=(framing or "dp")[:16].encode("ascii", errors="ignore"))
+        h.update(prompt[:512].encode("utf-8", errors="ignore"))
+        return f"cmpl:{h.hexdigest()}"
+    return None
+
+
 class ReplicaPool:
-    """Prefer a warm idle worker. Never queue behind one for the sake of affinity."""
+    """Prefer a warm unsaturated worker for session/prefix affinity; fall back cleanly on saturation."""
 
     _PREFIX_LIMIT = 256
     _BLOCK_TOKENS = 32
+    _AFFINITY_LIMIT = 4096
 
     def __init__(self, replicas: list[ReplicaWorker]) -> None:
         if not replicas:
@@ -9781,6 +11129,9 @@ class ReplicaPool:
         self.lock = threading.Lock()
         self._parking = False
         self.last_unpark_was_retired: bool | None = None
+        self._affinity_map: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._sticky_hits: int = 0
+        self._sticky_fallbacks: int = 0
 
     @property
     def primary(self) -> ReplicaWorker:
@@ -9840,7 +11191,8 @@ class ReplicaPool:
                     replica.prefixes.popitem(last=False)
 
     def acquire(self, prompt_ids: list[int] | None = None, *,
-                current: ReplicaWorker | None = None, framing: str | None = None) -> ReplicaWorker:
+                current: ReplicaWorker | None = None, framing: str | None = None,
+                affinity_key: str | None = None) -> ReplicaWorker:
         """Acquire or atomically transfer the reservation used for native tokenization."""
         keys = []
         if prompt_ids and len(self.replicas) > 1:
@@ -9849,14 +11201,23 @@ class ReplicaPool:
                 ends = {n for r in self.replicas for n, _ in r.prefixes if n <= len(prompt_ids)}
             keys = self._prefix_keys(prompt_ids, ends, framing)
 
-        def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
-            load = r.in_flight - int(r is current)
-            match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
-            return load, -match, r.requests_total - int(r is current), r.index
-
         with self.lock:
             if getattr(self, "_parking", False):
                 raise WorkerUnavailable("ReplicaPool is parking or unparking")
+            affinity_map = getattr(self, "_affinity_map", None)
+            preferred_idx: int | None = None
+            if affinity_key and affinity_map is not None and len(self.replicas) > 1:
+                preferred_idx = affinity_map.get(affinity_key)
+
+            def rank(r: ReplicaWorker) -> tuple[int, int, int, int, int, int, int]:
+                load = r.in_flight - int(r is current)
+                cap = max(1, int(getattr(r.engine, "slots", 1) or 1))
+                saturated = int(load >= cap)
+                is_sticky = -1 if (preferred_idx is not None and r.index == preferred_idx and not saturated) else 0
+                match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
+                unsaturated_match = -match if not saturated else 0
+                return saturated, unsaturated_match, is_sticky, load, -match, r.requests_total - int(r is current), r.index
+
             chosen = min(
                 (r for r in self.replicas if self._usable(r)),
                 key=rank,
@@ -9871,8 +11232,77 @@ class ReplicaPool:
                 if key in chosen.prefixes:
                     chosen.prefixes.move_to_end(key)
                     break
+            if affinity_key and affinity_map is not None and len(self.replicas) > 1:
+                if preferred_idx is not None:
+                    if current is None:
+                        if chosen.index == preferred_idx:
+                            self._sticky_hits = int(getattr(self, "_sticky_hits", 0)) + 1
+                            affinity_map.move_to_end(affinity_key)
+                        else:
+                            self._sticky_fallbacks = int(getattr(self, "_sticky_fallbacks", 0)) + 1
+                            # If the preferred replica retired, rebind affinity to the healthy replacement;
+                            # if it was merely saturated, preserve its warm binding for the next turn.
+                            pref_rep = next((r for r in self.replicas if r.index == preferred_idx), None)
+                            if pref_rep is None or not self._usable(pref_rep):
+                                affinity_map[affinity_key] = chosen.index
+                                affinity_map.move_to_end(affinity_key)
+                    elif chosen.index != preferred_idx:
+                        # Post-tokenization prefix match moved this request to the actual warm replica:
+                        # align the session binding without counting a fallback.
+                        affinity_map[affinity_key] = chosen.index
+                        affinity_map.move_to_end(affinity_key)
+                else:
+                    affinity_map[affinity_key] = chosen.index
+                    affinity_map.move_to_end(affinity_key)
+                    if len(affinity_map) > self._AFFINITY_LIMIT:
+                        affinity_map.popitem(last=False)
             chosen.in_flight += 1
             chosen.requests_total += 1
+            return chosen
+
+    def acquire_pinned(
+        self,
+        worker_id: str,
+        *,
+        worker_pid: int | None = None,
+        worker_generation: int | None = None,
+        current: ReplicaWorker | None = None,
+    ) -> ReplicaWorker:
+        """Acquire or transfer a lease strictly to the replica owning process-local picture IDs (#796).
+
+        Never silently falls back to a foreign replica when the owning replica is busy, retired,
+        replaced, or restarted with a different PID or generation.
+        """
+        owner = {
+            "worker_id": worker_id,
+            "worker_pid": worker_pid,
+            "worker_generation": worker_generation,
+        }
+        with self.lock:
+            if getattr(self, "_parking", False):
+                raise WorkerUnavailable("ReplicaPool is parking or unparking")
+            chosen = next(
+                (r for r in self.replicas if self._usable(r) and _worker_matches_identity(r.engine, owner)),
+                None,
+            )
+            if chosen is None:
+                raise WorkerUnavailable(
+                    f"Pinned video worker {worker_id!r} (pid={worker_pid}, gen={worker_generation}) "
+                    "is unavailable, retired, or restarted"
+                )
+            effective_load = chosen.in_flight - int(chosen is current)
+            capacity = max(1, int(getattr(chosen.engine, "slots", 1) or 1))
+            if effective_load >= capacity:
+                raise WorkerUnavailable(
+                    f"Pinned video worker {worker_id!r} is busy (in_flight={effective_load}, slots={capacity}); "
+                    "refusing cross-replica fallback with foreign picture IDs"
+                )
+            if current is not None and current is not chosen:
+                current.in_flight = max(0, current.in_flight - 1)
+                current.requests_total = max(0, current.requests_total - 1)
+            if chosen is not current:
+                chosen.in_flight += 1
+                chosen.requests_total += 1
             return chosen
 
     def release(self, replica: ReplicaWorker, gen_tokens: int = 0) -> None:
@@ -9919,6 +11349,8 @@ class ReplicaPool:
             "ready_replicas": len(live_caps),
             "total_slots": total_slots,
             "in_flight": total_in_flight,
+            "sticky_hits": int(getattr(self, "_sticky_hits", 0)),
+            "sticky_fallbacks": int(getattr(self, "_sticky_fallbacks", 0)),
             "continuous_batching": any(st["ready"] and st["continuous_batching"] for st in rep_status),
             "wide_mtp": any(st["ready"] and st.get("wide_mtp", False) for st in rep_status),
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
@@ -10167,6 +11599,9 @@ def _spawn_replicas(
     p2p: str | None = None,
     draft: str = "",
     vision: str = "",
+    audio: str = "",
+    tts: str = "",
+    token2wav: str = "",
     mtp_weights: str | None = None,
     lookup: int | None = None,
     startup_cancel: threading.Event | None = None,
@@ -10225,6 +11660,9 @@ def _spawn_replicas(
             prefill_borrow=prefill_borrow,
             draft=draft,
             vision=vision,
+            audio=audio,
+            tts=tts,
+            token2wav=token2wav,
             lookup=lookup,
             startup_cancel=startup_cancel,
             prefix_cache_dir=prefix_cache_dir,
@@ -11155,6 +12593,30 @@ class LiveAudioManager:
 
 _TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]], "
                     "--tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'")
+
+
+def _tts_unavailable_hint(engine: Any) -> str:
+    """Clarify native omni duplex speech towers vs standalone --tts-helper when /v1/audio/speech or /voices is called."""
+    if engine is not None and (getattr(engine, "tts", "") or getattr(engine, "token2wav", "")):
+        return (
+            "Native omni speech towers (--tts/--token2wav) are loaded for turn-coupled/duplex voice "
+            "(use /v1/realtime with --voice-server), not standalone /v1/audio/speech or /v1/audio/voices. "
+            + _TTS_HELPER_HINT
+        )
+    return _TTS_HELPER_HINT
+
+
+def _audio_transcription_unavailable_hint(engine: Any) -> str:
+    """Clarify native omni --audio tower vs standalone --audio-helper when /v1/audio/transcriptions is called."""
+    if engine is not None and getattr(engine, "audio", ""):
+        return (
+            "Native omni audio tower (--audio) is loaded for multimodal/duplex engine turns, "
+            "not standalone /v1/audio/transcriptions. "
+            + _AUDIO_HELPER_HINT
+        )
+    return _AUDIO_HELPER_HINT
+
+
 _TTS_BODY_BYTES = 512 * 1024
 _TTS_METADATA = ("sample_rate", "channels", "sample_format", "voices", "formats", "streaming",
                  "backend", "model", "device", "loaded", "load_ms", "vram_bytes")
@@ -11442,6 +12904,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
+    ap.add_argument("--audio", default="", metavar="PATH",
+                    help="MiniCPM-o 5.5 native audio encoder GGUF (--slots 1, no drafter).")
+    ap.add_argument("--tts", default="", metavar="PATH",
+                    help="MiniCPM-o 5.5 native TTS talker GGUF (--slots 1, one card, no drafter).")
+    ap.add_argument("--token2wav", default="", metavar="DIR",
+                    help="MiniCPM-o 5.5 native token2wav GGUF directory (--slots 1, one card, no drafter).")
     ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
                     metavar="1..9",
                     help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
@@ -12236,10 +13704,159 @@ class _RealtimeTurn:
         self.replica, self.strict_params = replica, strict_params
         (self.pool, _, self.tok, self.model_name, _, self.chat_template, self.framing, _, _) = binding
         self.tokens = 0
+        self._resolved_video_pics: tuple[tuple[int, int, int], ...] = ()
+        self._video_prompt_splice: tuple[list[int], list[int]] | None = None
 
     def send_cancel(self, timeout: float, tx_id: int) -> bool:
         # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
         return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
+
+    @staticmethod
+    def _extract_committed_video_entries(
+        messages: list[dict],
+    ) -> tuple[list[dict], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Extract session-scoped visual receipt entries and strict worker ownership from committed receipts.
+
+        Strips the synthetic ``[omni_video_context ...]`` text banner when real framed visual token IDs
+        are present so the native MiniCPM-o 5.5 prompt carries genuine ``<image>``/``<slice>`` tokens.
+        """
+        entries: list[dict[str, Any]] = []
+        owners: list[dict[str, Any]] = []
+        owner_keys: set[tuple[str, int, int]] = set()
+        for msg in messages:
+            vframes = msg.get("video_frames")
+            if not isinstance(vframes, list):
+                continue
+            for rec in vframes:
+                if not isinstance(rec, dict):
+                    continue
+                meta = rec.get("metadata")
+                if not isinstance(meta, dict):
+                    continue
+                tids = meta.get("wrapped_token_ids")
+                if isinstance(tids, list) and tids and all(type(t) is int for t in tids):
+                    wid = str(rec.get("worker_id") or meta.get("worker_id") or "")
+                    if not wid:
+                        raise WorkerUnavailable(
+                            "Committed video receipt missing worker_id ownership metadata (#796 fail-closed)"
+                        )
+                    raw_pid = rec.get("worker_pid", meta.get("worker_pid", 0))
+                    raw_gen = rec.get("worker_generation", meta.get("worker_generation", 0))
+                    wpid = int(raw_pid) if type(raw_pid) is int else 0
+                    wgen = int(raw_gen) if type(raw_gen) is int else 0
+                    okey = (wid, wpid, wgen)
+                    if okey not in owner_keys:
+                        owner_keys.add(okey)
+                        owners.append({
+                            "worker_id": wid,
+                            "worker_pid": wpid,
+                            "worker_generation": wgen,
+                        })
+                    raw_pk = meta.get("picture_key")
+                    raw_fid = meta.get("first_id")
+                    raw_rows = meta.get("total_rows")
+                    raw_are = meta.get("adapter_reset_epoch")
+                    entries.append({
+                        "session_id": str(rec.get("session_id") or ""),
+                        "frame_id": str(rec.get("frame_id") or ""),
+                        "adapter_reset_epoch": int(raw_are) if type(raw_are) is int else None,
+                        "picture_key": int(raw_pk) if type(raw_pk) is int else None,
+                        "first_id": int(raw_fid) if type(raw_fid) is int else None,
+                        "total_rows": int(raw_rows) if type(raw_rows) is int else None,
+                        "wrapped_token_ids": list(tids),
+                    })
+        if not entries:
+            return messages, [], []
+        if len(owners) > 1:
+            raise WorkerUnavailable(
+                "Committed video receipts span multiple workers; refusing cross-worker picture-ID injection"
+            )
+        cleaned: list[dict] = []
+        for msg in messages:
+            if msg.get("role") == "system" and isinstance(msg.get("video_frames"), list):
+                raw_content = str(msg.get("content") or "")
+                kept_lines = [
+                    ln for ln in raw_content.splitlines()
+                    if not ln.strip().startswith("[omni_video_context ")
+                ]
+                trimmed = "\n".join(kept_lines).strip()
+                if trimmed:
+                    cleaned.append({"role": "system", "content": trimmed})
+            else:
+                cleaned.append({"role": msg["role"], "content": msg["content"]})
+        return cleaned, entries, owners
+
+    @classmethod
+    def _extract_committed_video_tokens(
+        cls, messages: list[dict]
+    ) -> tuple[list[dict], list[int], list[dict[str, Any]]]:
+        cleaned, entries, owners = cls._extract_committed_video_entries(messages)
+        wrapped_ids: list[int] = []
+        for entry in entries:
+            wrapped_ids.extend(entry["wrapped_token_ids"])
+        return cleaned, wrapped_ids, owners
+
+    @staticmethod
+    def _assert_worker_owns_video_receipts(engine: Any, owners: list[dict[str, Any]]) -> None:
+        if not owners:
+            return
+        owner = owners[0]
+        if not _worker_matches_identity(engine, owner):
+            live = _engine_worker_identity(engine) if engine is not None else {}
+            raise WorkerUnavailable(
+                f"Video picture-ID worker ownership mismatch: receipts belong to "
+                f"{owner['worker_id']!r} (pid={owner['worker_pid']}, gen={owner['worker_generation']}), "
+                f"but turn leased {live.get('worker_id')!r} (pid={live.get('worker_pid')}, "
+                f"gen={live.get('worker_generation')})"
+            )
+
+    def _resolve_committed_video_tokens(
+        self,
+        eng: Any,
+        messages: list[dict],
+        *,
+        locked: bool = False,
+    ) -> tuple[list[dict], list[int], list[dict[str, Any]], list[tuple[int, int, int]]]:
+        """Verify worker ownership & host picture-cache residency, re-registering evicted owned frames or failing closed."""
+        cleaned, entries, owners = self._extract_committed_video_entries(messages)
+        if not entries:
+            return cleaned, [], [], []
+        self._assert_worker_owns_video_receipts(eng, owners)
+        owner = owners[0]
+        wrapped_ids: list[int] = []
+        resolved_pics: list[tuple[int, int, int]] = []
+        for entry in entries:
+            pk = entry["picture_key"]
+            fid = entry["first_id"]
+            rows = entry["total_rows"]
+            if pk is None or fid is None or rows is None or rows <= 0:
+                raise WorkerUnavailable(
+                    "Committed video receipt missing picture cache coordinates (picture_key/first_id/total_rows) "
+                    "(#796 fail-closed)"
+                )
+            if _is_worker_picture_resident(eng, picture_key=pk, first_id=fid, total_rows=rows):
+                wrapped_ids.extend(entry["wrapped_token_ids"])
+                resolved_pics.append((pk, fid, rows))
+                continue
+            # Picture rows were LRU-evicted from this worker's host cache: attempt bounded owned-pixel
+            # re-registration on THIS pinned worker, or fail closed if unavailable.
+            adapter = _get_active_video_adapter(entry["session_id"])
+            if adapter is None or adapter.engine is not eng:
+                raise WorkerUnavailable(
+                    f"Committed video frame {entry['frame_id']!r} (key={pk}, first_id={fid}) was evicted from "
+                    "the worker host picture cache and cannot be re-registered (#796 fail-closed)"
+                )
+            fresh_ids, new_pk, new_fid, new_rows = adapter.ensure_frame_resident(
+                frame_id=entry["frame_id"],
+                expected_reset_epoch=entry["adapter_reset_epoch"],
+                expected_owner=owner,
+                locked=locked,
+            )
+            wrapped_ids.extend(fresh_ids)
+            resolved_pics.append((new_pk, new_fid, new_rows))
+        # Final simultaneous-residency check (catches multi-frame self-eviction under tiny host cache caps).
+        _assert_worker_pictures_resident(eng, resolved_pics)
+        return cleaned, wrapped_ids, owners, resolved_pics
 
     def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
         """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter) for a voice turn.
@@ -12247,6 +13864,9 @@ class _RealtimeTurn:
         Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
         """
         eng, tok, framing = self.replica.engine, self.tok, self.framing
+        messages, committed_video_ids, video_owners, resolved_pics = self._resolve_committed_video_tokens(eng, messages)
+        self._resolved_video_pics = tuple(resolved_pics)
+        self._video_prompt_splice = None
         arch, native = eng.arch, getattr(eng, "native_text_chat", "")
         in_think, marker_ids, stop_strs = False, {}, []
         if arch in LFM_NATIVE_ARCHS and not native:
@@ -12257,6 +13877,9 @@ class _RealtimeTurn:
             prompt_ids, stop_ids = eng.encode_native_text_chat(
                 messages, in_think, **({"helper": helper} if helper is not None else {}),
                 **({"effort": "low"} if native == "muse-glimmer" else {}))
+            if committed_video_ids:
+                self._video_prompt_splice = ([], list(prompt_ids))
+                prompt_ids = [*committed_video_ids, *prompt_ids]
         else:
             if arch == "muse-glimmer":
                 segs = _format_muse_segments(messages, effort="low")
@@ -12284,7 +13907,26 @@ class _RealtimeTurn:
                         if i and segs[i-1:i+1] == header:
                             replay.extend(empty)
                     segs = replay
-            prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
+            if committed_video_ids:
+                # Inject framed <image>/<slice> visual token IDs right after the latest user header.
+                insert_at = None
+                for idx in range(len(segs) - 1):
+                    if segs[idx] == ("<|im_start|>", True) and segs[idx + 1] == ("user\n", False):
+                        insert_at = idx + 2
+                if insert_at is not None:
+                    prefix_ids = encode_chat_segments(tok, segs[:insert_at], worker=eng, framing=framing)
+                    suffix_ids = encode_chat_segments(tok, segs[insert_at:], worker=eng, framing=framing)
+                    self._video_prompt_splice = (list(prefix_ids), list(suffix_ids))
+                    prompt_ids = [*prefix_ids, *committed_video_ids, *suffix_ids]
+                else:
+                    suffix_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing)
+                    self._video_prompt_splice = ([], list(suffix_ids))
+                    prompt_ids = [*committed_video_ids, *suffix_ids]
+                stop_ids = []
+            else:
+                prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
+        if committed_video_ids and len(prompt_ids) > eng.ctx:
+            raise ContextLengthExceeded("Realtime prompt with committed video frames exceeds the worker context")
         if eng.eos_id >= 0:
             stop_ids = [*stop_ids, eng.eos_id]
         long_stops = []
@@ -12316,11 +13958,52 @@ class _RealtimeTurn:
 
         An engine that cannot sample refuses the turn with --strict-params and otherwise stays greedy, as for HTTP.
         """
+        _, _, video_owners = self._extract_committed_video_tokens(messages)
+        if video_owners:
+            owner = video_owners[0]
+            if not _worker_matches_identity(self.replica.engine, owner):
+                acquire_pinned = getattr(self.pool, "acquire_pinned", None)
+                if callable(acquire_pinned):
+                    self.replica = acquire_pinned(
+                        owner["worker_id"],
+                        worker_pid=owner["worker_pid"],
+                        worker_generation=owner["worker_generation"],
+                        current=self.replica,
+                    )
+                else:
+                    self._assert_worker_owns_video_receipts(self.replica.engine, video_owners)
         prompt_ids, stop_ids, stop_strs, marker_ids, splitter = self.prompt(messages)
         affinity = len(self.pool.replicas) > 1
-        if affinity:  # Go back to the replica that has this conversation in its cache.
+        if affinity and not video_owners:  # Never migrate a video-pinned turn off its picture-owning replica!
             self.replica = self.pool.acquire(prompt_ids, current=self.replica, framing=self.framing)
         eng, scheduler = self.replica.engine, self.replica.scheduler
+        final_prompt_ids = [prompt_ids]
+        prepare_video_prompt_locked: Callable[[list[int]], list[int]] | None = None
+        if video_owners:
+            self._assert_worker_owns_video_receipts(eng, video_owners)
+            splice = self._video_prompt_splice
+
+            def prepare_video_prompt_locked(cur_prompt_ids: list[int]) -> list[int]:
+                # Runs atomically while eng.lock is ALREADY HELD right before F/KP wire submission,
+                # eliminating any TOCTOU window where another thread's I/IS could evict our rows!
+                self._assert_worker_owns_video_receipts(eng, video_owners)
+                if all(
+                    _is_worker_picture_resident(eng, picture_key=pk, first_id=fid, total_rows=rows)
+                    for pk, fid, rows in self._resolved_video_pics
+                ):
+                    final_prompt_ids[0] = cur_prompt_ids
+                    return cur_prompt_ids
+                _, fresh_video_ids, _, fresh_pics = self._resolve_committed_video_tokens(eng, messages, locked=True)
+                if splice is None:
+                    raise WorkerUnavailable("Video prompt splice unavailable during locked eviction recovery")
+                prefix_ids, suffix_ids = splice
+                rebuilt = [*prefix_ids, *fresh_video_ids, *suffix_ids]
+                if len(rebuilt) > eng.ctx:
+                    raise ContextLengthExceeded("Realtime prompt with committed video frames exceeds the worker context")
+                self._resolved_video_pics = tuple(fresh_pics)
+                final_prompt_ids[0] = rebuilt
+                return rebuilt
+
         command = None
         if sampling is not None and (getattr(eng, "supports_sampling", False) or (
                 scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
@@ -12350,16 +14033,25 @@ class _RealtimeTurn:
             if matcher.matched:
                 cancel_event.set()  # The answer is complete. End the generation, as a client's cancel would.
 
+        gen_kwargs: dict[str, Any] = {
+            "cancel_event": cancel_event,
+            "sampling": command,
+            "on_tx_id": on_tx_id,
+        }
+        if prepare_video_prompt_locked is not None:
+            gen_kwargs["prepare_prompt_locked"] = prepare_video_prompt_locked
+            if scheduler is not None:
+                gen_kwargs["requires_f"] = True
+
         try:
             _, reason = self.replica.generate_with_reason(
-                prompt_ids, max_tokens, stop_ids, on_token, cancel_event=cancel_event, sampling=command,
-                on_tx_id=on_tx_id)
+                prompt_ids, max_tokens, stop_ids, on_token, **gen_kwargs)
         except concurrent.futures.CancelledError:
             if not matcher.matched:
                 raise
             reason = "stop"
         if affinity and command is None:
-            self.pool.remember_prompt(self.replica, prompt_ids, framing=self.framing)
+            self.pool.remember_prompt(self.replica, final_prompt_ids[0], framing=self.framing)
         if not matcher.matched:
             emit(utf8.push(matcher.pending))
         emit(utf8.flush())
@@ -12841,6 +14533,7 @@ def make_http_handler(
     voice_server: str = "",
     voice_token: str | None = None,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    omni_video_pipeline_factory: Any = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry).
 
@@ -12855,6 +14548,15 @@ def make_http_handler(
         if not (voice_token.isascii() and voice_token.isprintable()):
             # http.client would refuse it later, with an error message that quotes it.
             raise ValueError("the pairing token for the voice server must be printable ASCII")
+
+    def _ensure_voice_bridge() -> tuple[Any, Any] | None:
+        nonlocal ws, bridge
+        if ws is None or bridge is None:
+            try:
+                ws, bridge = _voice_bridge()
+            except ImportError:
+                return None
+        return ws, bridge
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
@@ -12867,6 +14569,16 @@ def make_http_handler(
     # A studio may have no model loaded yet. Its requests bind their own model in _post.
     primary_eng = pool.primary.engine if registry is None else SimpleNamespace(arch="")
     active_framing = _active_qwen35_framing(primary_eng, model_name, qwen35_chat_framing)
+    primary_video_factory = (
+        _resolve_omni_video_pipeline_factory(
+            primary_eng,
+            video_pipeline_factory=omni_video_pipeline_factory,
+            tok=tok,
+            framing=active_framing,
+        )
+        if registry is None and _pool_supports_pinned_video_ownership(pool)
+        else None
+    )
 
     def checkpoint_key(session_id: str) -> str:
         # Keep existing filenames for preserve. The opt-in namespace must fit even a 64-byte session ID.
@@ -13063,16 +14775,22 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
                 allowed = "Content-Type, Authorization"
+                req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
-                        or "x-arcane-session" in request_headers.get("Access-Control-Request-Headers", "").lower()):
+                        or "x-arcane-session" in req_acrh):
                     allowed += ", X-Arcane-Session"
+                for hdr_name in ("X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id"):
+                    if hdr_name.lower() in req_acrh:
+                        allowed = _merge_header_names(allowed, hdr_name)
                 if live_route:
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
                     allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
                 exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
+                           "X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, "
+                           "X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, "
                            "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
                            "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend, "
                            "X-Arcane-Audio-Duration-Ms, X-Arcane-Audio-Synth-Ms"
@@ -13260,15 +14978,18 @@ def make_http_handler(
                 "capabilities": capabilities,
             }, headers)
 
-        def _ws_refused(self) -> bool:
+        def _ws_refused(self, *, allow_without_voice_server: bool = False) -> bool:
             """Check everything that a WebSocket route needs before the 101. Sends the JSON error itself."""
             def refuse(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> bool:
                 self._json(status, {"error": {"code": code, "message": message, "type": "invalid_request_error"}},
                            headers)
                 return True
 
-            if not voice_server:
+            if not voice_server and not allow_without_voice_server:
                 return refuse(501, "voice_server_required", "This endpoint requires --voice-server http://HOST:PORT")
+            if _ensure_voice_bridge() is None:
+                return refuse(501, "voice_server_required",
+                              "Realtime WebSocket modules (ws_stdlib/realtime_bridge) are not installed in this bundle")
             try:
                 ws.check_upgrade(self.command, self.headers, self.request_version)
             except ws.HandshakeError as exc:
@@ -13319,11 +15040,53 @@ def make_http_handler(
                                      gen_tokens=turn.tokens if turn else 0, handle=lease.handle)
 
         def _realtime(self) -> None:
-            """GET /v1/realtime: a voice session over this server's models and --voice-server."""
-            if self._ws_refused():
-                return
-            entry, model = None, model_name
-            if registry is not None:
+            """GET /v1/realtime: a realtime session over this server's models (--voice-server or native omni)."""
+            def _has_native_omni_towers(eng: Any) -> bool:
+                return bool(
+                    eng is not None
+                    and getattr(eng, "vision", "")
+                    and getattr(eng, "audio", "")
+                    and getattr(eng, "tts", "")
+                    and getattr(eng, "token2wav", "")
+                )
+
+            def _resolve_target_omni(t_pool: Any, t_eng: Any, t_tok: Any, t_framing: str | None) -> tuple[Any, bool, bool]:
+                vf = (
+                    _resolve_omni_video_pipeline_factory(
+                        t_eng,
+                        video_pipeline_factory=omni_video_pipeline_factory,
+                        tok=t_tok,
+                        framing=t_framing,
+                    )
+                    if t_eng is not None and _pool_supports_pinned_video_ownership(t_pool)
+                    else None
+                )
+                video_ok = supports_omni_video(t_eng, video_pipeline_factory=vf) if t_eng is not None else False
+                return vf, video_ok, (_has_native_omni_towers(t_eng) or video_ok)
+
+            if registry is None:
+                target_pool = pool
+                target_eng = pool.primary.engine
+                target_video_factory, omni_video_ok, native_omni_ok = _resolve_target_omni(
+                    target_pool, target_eng, tok, active_framing
+                )
+                if self._ws_refused(allow_without_voice_server=native_omni_ok):
+                    return
+                entry, model = None, model_name
+            else:
+                studio_native_omni = False
+                if not voice_server:
+                    for reg_entry in registry.entries.values():
+                        ep = getattr(reg_entry, "pool", None)
+                        ee = getattr(getattr(ep, "primary", None), "engine", None)
+                        if ee is None:
+                            continue
+                        ef = _active_qwen35_framing(ee, reg_entry.spec.id, qwen35_chat_framing)
+                        if _resolve_target_omni(ep, ee, getattr(reg_entry, "tok", None), ef)[2]:
+                            studio_native_omni = True
+                            break
+                if self._ws_refused(allow_without_voice_server=studio_native_omni):
+                    return
                 try:
                     entry = realtime_entry(parse_qs(urlsplit(self.path).query).get("model", [""])[0].strip())
                 except residency.ModelNotFoundError as exc:
@@ -13335,30 +15098,37 @@ def make_http_handler(
                         "/v1/realtime", f"model {model!r} is a {entry.spec.kind} model and cannot generate text",
                         "invalid_request_error", "unsupported_model_kind"))
                     return
+                entry_pool = getattr(entry, "pool", None)
+                target_pool = entry_pool
+                target_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
+                target_tok = getattr(entry, "tok", None)
+                target_framing = (
+                    _active_qwen35_framing(target_eng, entry.spec.id, qwen35_chat_framing)
+                    if target_eng is not None
+                    else None
+                )
+                target_video_factory, omni_video_ok, native_omni_ok = _resolve_target_omni(
+                    target_pool, target_eng, target_tok, target_framing
+                )
+                if not voice_server and not native_omni_ok:
+                    self._json(501, {"error": {
+                        "code": "voice_server_required",
+                        "message": "This endpoint requires --voice-server http://HOST:PORT",
+                        "type": "invalid_request_error",
+                    }})
+                    return
             llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
                                    _RealtimeTurn.generate)
-            if entry is not None:
-                entry_pool = getattr(entry, "pool", None)
-                entry_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
-                omni_video_ok = (
-                    supports_omni_video(entry_eng)
-                    if entry_eng is not None
-                    else (
-                        bool(getattr(entry.spec, "vision_path", None))
-                        and is_minicpmo55_model(
-                            getattr(entry.spec, "model_path", None),
-                            getattr(entry.spec, "vision_path", None),
-                            entry.spec.id,
-                        )
-                    )
-                )
-            else:
-                omni_video_ok = supports_omni_video(pool.primary.engine)
             self.close_connection = True
             with self.realtime_sessions.register(ws.StopEvent()) as stop:
-                bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
-                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model,
-                                      supports_video=omni_video_ok)
+                bridge.serve_realtime(
+                    self, llm=llm, voice_url=voice_server, voice_token=voice_token,
+                    allow_origin=ws_origin_allowed, stop_event=stop, model=model,
+                    supports_video=omni_video_ok,
+                    video_pipeline_factory=target_video_factory if omni_video_ok else None,
+                    max_frame_bytes=ws.VIDEO_MAX_FRAME_BYTES if omni_video_ok else ws.MAX_FRAME_BYTES,
+                    max_message_bytes=ws.VIDEO_MAX_MESSAGE_BYTES if omni_video_ok else ws.MAX_MESSAGE_BYTES,
+                )
 
         def _transcription_stream(self) -> None:
             """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
@@ -13469,7 +15239,8 @@ def make_http_handler(
                 if voice_server and not tts_helper:
                     return self._voice_proxy("/v1/audio/voices")
                 if not tts_helper:
-                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
+                    self._json(400, {"error": {"message": _tts_unavailable_hint(primary_eng),
+                                               "type": "invalid_request_error",
                                                "code": "unsupported_input"}})
                     return
                 try:
@@ -13529,6 +15300,13 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    **({"native_audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
+                    **({"native_tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
+                    **({"native_token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
+                    **({"native_omni": True}
+                       if (getattr(primary_eng, "vision", "") and getattr(primary_eng, "audio", "")
+                           and getattr(primary_eng, "tts", "") and getattr(primary_eng, "token2wav", ""))
+                       else {}),
                     "vision_framing": (
                         "minicpmo5" if is_minicpmo55_vision_worker(primary_eng)
                         else (getattr(primary_eng, "vision_framing", "") or None)
@@ -13555,7 +15333,9 @@ def make_http_handler(
                     },
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
-                    "omni_video_streaming": supports_omni_video(primary_eng),
+                    "omni_video_streaming": supports_omni_video(
+                        primary_eng, video_pipeline_factory=primary_video_factory
+                    ),
                     "vision_shm_ring": bool(getattr(primary_eng, "supports_shm_ring", False)),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
@@ -14430,7 +16210,7 @@ def make_http_handler(
                     raise ChatRequestError("Content-Length must be nonnegative")
                 if speech:
                     if not tts_helper:
-                        raise UnsupportedInput(_TTS_HELPER_HINT)
+                        raise UnsupportedInput(_tts_unavailable_hint(primary_eng))
                     if length > _TTS_BODY_BYTES:
                         self._json(413, error_body("Speech request exceeds 512 KiB"))
                         return
@@ -14448,7 +16228,7 @@ def make_http_handler(
                         self._json(413, error_body("Transcription upload exceeds 64 MiB"))
                         return
                     if not audio_helper:
-                        raise UnsupportedInput(_AUDIO_HELPER_HINT)
+                        raise UnsupportedInput(_audio_transcription_unavailable_hint(primary_eng))
                     data, fmt, response_format = _transcription_upload(
                         self.rfile.read(length), self.headers.get("Content-Type", ""))
                     try:
@@ -14481,16 +16261,7 @@ def make_http_handler(
                         return
                     entry, lane = routed
                     model_name = entry.spec.id
-                session_id = ""
-                if "X-Arcane-Session" in self.headers:
-                    if len(self.headers.get_all("X-Arcane-Session")) != 1:
-                        raise ChatRequestError("Expected one X-Arcane-Session header")
-                    session_id = _session_id(self.headers["X-Arcane-Session"])
-                if "arcane_session" in req:
-                    key = _session_id(req["arcane_session"])
-                    if session_id and session_id != key:
-                        raise ChatRequestError("X-Arcane-Session and arcane_session disagree")
-                    session_id = key
+                session_id = _extract_request_session_id(self.headers, req)
                 if registry is None and ollama:
                     requested = req.get("model", req.get("name", model_name))
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
@@ -14698,8 +16469,13 @@ def make_http_handler(
                         result = None
                     return result
 
+                affinity_key = (
+                    _extract_dp_affinity_key(self.headers, req, is_chat=is_chat, framing=framing)
+                    if len(card_groups) > 1
+                    else None
+                )
                 if registry is None:
-                    replica = pool.acquire()
+                    replica = pool.acquire(affinity_key=affinity_key) if affinity_key is not None else pool.acquire()
                 eng = replica.engine
                 sampling = validate_sampling(replica)
                 tool_parser = None
@@ -14714,6 +16490,7 @@ def make_http_handler(
                 # to wait for the shared engine pipe.
                 text_stops, extra_ids = _parse_stops(req)
                 matcher = _StopStrings(text_stops)
+                registered_pics: list[Any] = []
                 if is_chat:
                     if tool_prompt.call_tools and json_cmd is None:
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
@@ -14749,16 +16526,17 @@ def make_http_handler(
                                 tok, prompt_ids, eng, tool_prompt.markers,
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
+                            def _resolve_native_img(pair: tuple[str, Any]) -> list[int]:
+                                pic = _register_image_with_slices(
+                                    eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
+                                )
+                                registered_pics.append(pic)
+                                return _wrap_vision_ids(tok, eng, pic, framing=framing)
+
                             prompt_ids = _splice_native_markers(
                                 tok, prompt_ids, eng,
                                 {marker: (marker, image) for marker, image in images.items()},
-                                lambda pair: _wrap_vision_ids(
-                                    tok, eng,
-                                    _register_image_with_slices(
-                                        eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
-                                    ),
-                                    framing=framing,
-                                ),
+                                _resolve_native_img,
                             )
                         stop_strs = []
                     elif eng.arch == "muse-glimmer":
@@ -14799,6 +16577,7 @@ def make_http_handler(
                             _encode_image_segments(
                                 tok, segs, eng, images, framing=framing,
                                 max_slice_nums=req_max_slice_nums, image_max_slices=image_max_slices,
+                                registered_out=registered_pics,
                             )
                             if images
                             else encode_chat_segments(tok, segs, worker=eng, framing=framing)
@@ -14824,13 +16603,19 @@ def make_http_handler(
                 # text can move after encoding. Picture IDs belong to one worker.
                 affinity = len(card_groups) > 1 and not images
                 if affinity and prompt_ids:
-                    replica = pool.acquire(prompt_ids, current=replica, framing=framing)
+                    if affinity_key is not None:
+                        replica = pool.acquire(prompt_ids, current=replica, framing=framing, affinity_key=affinity_key)
+                    else:
+                        replica = pool.acquire(prompt_ids, current=replica, framing=framing)
                     eng = replica.engine
                     # Prefix affinity can move sampling onto a replica that cannot serve it.
                     sampling = validate_sampling(replica)
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
+                vision_meta_obj, vision_hdrs = _build_http_vision_telemetry(registered_pics)
+                if vision_hdrs:
+                    extra_hdrs.update(vision_hdrs)
                 checkpoint_session = (session_id and replica.scheduler is None and eng.slots == 1
                                       and getattr(eng, "supports_prefix_ckpt", False))
                 if session_id:
@@ -14942,9 +16727,9 @@ def make_http_handler(
 
                     clock.start()
                     try:
-                        # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
+                        # Record per-token clock for Ollama and vision requests (truthful arrival->first_token).
                         count, reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
+                            prompt_ids, max_tokens, stop_ids, timed_token if (ollama or registered_pics) else deliver,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
                                                        or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,
@@ -14976,6 +16761,21 @@ def make_http_handler(
                                       or (sampling is not None
                                           and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
                     return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def vision_timings_obj() -> dict[str, Any]:
+                    """Return strictly observed worker/clock timings for vision requests (zero guesses)."""
+                    if not vision_meta_obj:
+                        return {}
+                    t_out: dict[str, Any] = {}
+                    if vision_meta_obj.get("vision_encode_ms") is not None:
+                        t_out["vision_encode_ms"] = vision_meta_obj["vision_encode_ms"]
+                    if vision_meta_obj.get("vit_gpu_ms") is not None:
+                        t_out["vit_gpu_ms"] = vision_meta_obj["vit_gpu_ms"]
+                    if clock.prefill_end is not None and clock.prefill_end > clock.request_start:
+                        t_out["arrival_to_fed_ms"] = round((clock.prefill_end - clock.request_start) / 1_000_000.0, 4)
+                    if clock.first_token is not None and clock.first_token > clock.request_start:
+                        t_out["ttft_ms"] = round((clock.first_token - clock.request_start) / 1_000_000.0, 4)
+                    return t_out
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
@@ -15162,6 +16962,11 @@ def make_http_handler(
                             }
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if is_chat and vision_meta_obj:
+                            end_ev["vision_meta"] = vision_meta_obj
+                            vt = vision_timings_obj()
+                            if vt:
+                                end_ev["timings"] = vt
                         if stream_warning:
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
@@ -15267,7 +17072,7 @@ def make_http_handler(
                                                                matcher.stop_sequence),
                                        extra_headers=extra_hdrs)
                             return
-                        self._json(200, {
+                        chat_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "chat.completion",
                             "created": created,
@@ -15278,7 +17083,13 @@ def make_http_handler(
                                 "finish_reason": finish_reason,
                             }],
                             "usage": usage_obj,
-                        }, extra_headers=extra_hdrs)
+                        }
+                        if vision_meta_obj:
+                            chat_resp["vision_meta"] = vision_meta_obj
+                            vt = vision_timings_obj()
+                            if vt:
+                                chat_resp["timings"] = vt
+                        self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
                         self._json(200, {
                             "id": cid,
@@ -15742,6 +17553,17 @@ def main(argv: list[str] | None = None) -> int:
         card_groups = parse_replica_card_groups(
             card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
         )
+        validate_minicpmo_omni_args(
+            args.audio, args.tts, args.token2wav,
+            arch=model_arch,
+            card_groups=card_groups,
+            slots=args.slots,
+            draft=args.draft,
+            dflash=args.dflash,
+            dflash_spec=args.dflash_spec,
+            mtp=args.mtp,
+            lookup=args.lookup,
+        )
     except ValueError as exc:
         ap.error(str(exc))
     if args.audio_helper:
@@ -15849,6 +17671,9 @@ def main(argv: list[str] | None = None) -> int:
             prefill_borrow=args.prefill_borrow,
             draft=args.draft,
             vision=args.vision,
+            audio=args.audio,
+            tts=args.tts,
+            token2wav=args.token2wav,
             lookup=args.lookup,
             startup_cancel=stop,
             prefix_cache_dir=args.prefix_cache_dir,

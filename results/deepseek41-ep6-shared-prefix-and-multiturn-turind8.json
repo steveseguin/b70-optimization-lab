@@ -1,0 +1,1341 @@
+{
+  "wave": "b70-dsv41-ep6-shared-prefix-and-multiturn-turind8",
+  "generated_utc": "2026-12-30T22:59:37.064220+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "hardware": "6x Intel Arc Pro B70 32 GiB (BMG-G31), AMD EPYC 9015 8-core, 15 GiB RAM",
+  "engine_binary_basename": "b70_engine",
+  "engine_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "git_base_commit": "ce07ce36",
+  "zero_compile": true,
+  "server_config": {
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "slots": 16,
+    "ctx": 65536,
+    "quality": "balanced",
+    "kv": "fp4",
+    "tool_dialect": "deepseek_dsml",
+    "env": {
+      "B70_PROF": "0",
+      "B70_HOST_CACHE_MB": "1024",
+      "B70_DSV41_VRAM_LOG": "1"
+    },
+    "capabilities": {
+      "wide_cache": "1",
+      "host_cache": false,
+      "prefix_ckpt": false
+    },
+    "same_engine_pid": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "fdinfo_ready_gib": {
+      "r0": 26.969,
+      "r1": 26.423,
+      "r2": 26.604,
+      "r3": 26.937,
+      "r4": 26.728,
+      "r5": 27.158
+    },
+    "fdinfo_ready_total_gib": 160.819,
+    "fdinfo_post_gib": {
+      "r0": 27.027,
+      "r1": 26.481,
+      "r2": 26.662,
+      "r3": 26.996,
+      "r4": 26.775,
+      "r5": 27.205
+    },
+    "fdinfo_post_total_gib": 161.146,
+    "mem_avail_before_mib": 5813.3,
+    "mem_avail_ready_mib": 2580.9,
+    "mem_avail_min_mib": 1121.6,
+    "mem_avail_after_mib": 8057.9,
+    "total_elapsed_s": 214.31,
+    "orphans_after_exit": []
+  },
+  "part1_shared_prefix_16x32k": {
+    "cold_baseline_ref": {
+      "commit": "f8d6361d8c",
+      "wall_s": 147.26,
+      "e2e_input_goodput_tok_s": 3500.93,
+      "agg_decode_goodput_tok_s": 4.88
+    },
+    "speedup_vs_cold_baseline": {
+      "wall_speedup_warm": 4.1,
+      "wall_s_including_seed": 45.43,
+      "wall_speedup_including_seed": 3.24,
+      "e2e_input_goodput_speedup": 4.21,
+      "agg_decode_goodput_speedup": 4.5
+    },
+    "seed_request": {
+      "http_status": 200,
+      "prompt_tokens": 31080,
+      "completion_tokens": 3,
+      "ttft_ms": 9331.93,
+      "total_ms": 9513.96,
+      "content": "READY_OK",
+      "wr_delta": {
+        "wide_cache_restored_tokens": 0,
+        "wide_prefill_positions": 31080,
+        "wide_decode_positions": 3,
+        "wide_steps": 64,
+        "requests_total": 1,
+        "tokens_generated": 3,
+        "worker_resets": 0,
+        "max_batch_seen": 1,
+        "max_wide_slot_id_seen": 0
+      }
+    },
+    "shared_prefix_tokens_est": 29640,
+    "shared_prefix_sha256": "6a8f0da459a3c517c8dbb53cb22deb9eebf2894867eb7ed2a88da8012eba1b3e",
+    "wall_s": 35.916,
+    "http_200_count": 16,
+    "pass_count": 16,
+    "cross_contamination_count": 0,
+    "total_prompt_tokens": 529151,
+    "total_completion_tokens": 788,
+    "e2e_input_goodput_tok_s": 14733.11,
+    "agg_decode_goodput_tok_s": 21.94,
+    "agg_total_goodput_tok_s": 14755.05,
+    "mean_ttft_ms": 30234.06,
+    "min_ttft_ms": 28093.29,
+    "max_ttft_ms": 32489.08,
+    "wr_delta": {
+      "wide_cache_restored_tokens": 434882,
+      "wide_prefill_positions": 94269,
+      "wide_decode_positions": 788,
+      "wide_steps": 280,
+      "requests_total": 16,
+      "tokens_generated": 788,
+      "worker_resets": 0,
+      "max_batch_seen": 16,
+      "max_wide_slot_id_seen": 15
+    },
+    "wr_prefix_restore_pct": 82.18,
+    "requests": [
+      {
+        "request_id": "p00_cfg",
+        "category": "cfg",
+        "suffix_sha256": "300a80523205406bd27d64ad1eca50acd6d71c63557773786b4500a9743732d4",
+        "http_status": 200,
+        "prompt_tokens": 33058,
+        "cached_tokens": 31063,
+        "completion_tokens": 21,
+        "total_tokens": 33079,
+        "ttft_ms": 29456.89,
+        "decode_span_ms": 3662.46,
+        "latency_ms": 33119.57,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-00 PORT=9100 WORKERS=6 SUM=9106",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p01_cfg",
+        "category": "cfg",
+        "suffix_sha256": "bc30be04c5bef9823a8ed051e637212de24330c7e538cd8b66fb3e5da83d994d",
+        "http_status": 200,
+        "prompt_tokens": 33062,
+        "cached_tokens": 31063,
+        "completion_tokens": 21,
+        "total_tokens": 33083,
+        "ttft_ms": 28093.29,
+        "decode_span_ms": 4767.1,
+        "latency_ms": 32860.61,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-01 PORT=9117 WORKERS=8 SUM=9125",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p02_cfg",
+        "category": "cfg",
+        "suffix_sha256": "5b40da7758d1ab2b09390281eac100fda1d7a1078a2c3f22b5bdfdcd23b0a478",
+        "http_status": 200,
+        "prompt_tokens": 33057,
+        "cached_tokens": 31063,
+        "completion_tokens": 21,
+        "total_tokens": 33078,
+        "ttft_ms": 28333.88,
+        "decode_span_ms": 4577.57,
+        "latency_ms": 32911.65,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-02 PORT=9134 WORKERS=10 SUM=9144",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p03_cfg",
+        "category": "cfg",
+        "suffix_sha256": "8bbaeff3100ac2b3e0b8e94b039d08ff63c631b15d2ccd5b9ac05fad83209f43",
+        "http_status": 200,
+        "prompt_tokens": 33103,
+        "cached_tokens": 0,
+        "completion_tokens": 21,
+        "total_tokens": 33124,
+        "ttft_ms": 32489.08,
+        "decode_span_ms": 1128.86,
+        "latency_ms": 33618.11,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-03 PORT=9151 WORKERS=12 SUM=9163",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p04_cfg",
+        "category": "cfg",
+        "suffix_sha256": "7acbd54358b1fea51fea45b34deb3d6176c755b4761a38e49b1070dda9cb9e91",
+        "http_status": 200,
+        "prompt_tokens": 33059,
+        "cached_tokens": 31063,
+        "completion_tokens": 21,
+        "total_tokens": 33080,
+        "ttft_ms": 31874.78,
+        "decode_span_ms": 1645.87,
+        "latency_ms": 33520.85,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-04 PORT=9168 WORKERS=14 SUM=9182",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p05_cfg",
+        "category": "cfg",
+        "suffix_sha256": "6429a0ad9a3694b89d7ce9746070e4693c6e9cd3d06667147b87a3abaa583315",
+        "http_status": 200,
+        "prompt_tokens": 33064,
+        "cached_tokens": 31063,
+        "completion_tokens": 21,
+        "total_tokens": 33085,
+        "ttft_ms": 30654.81,
+        "decode_span_ms": 2663.37,
+        "latency_ms": 33318.32,
+        "finish_reason": "stop",
+        "content": "SVC=svc-shared-05 PORT=9185 WORKERS=16 SUM=9201",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p06_math",
+        "category": "math",
+        "suffix_sha256": "a0ea79f720e4bc46ac80a94887011c423769c993e5332666c2741e18732148a2",
+        "http_status": 200,
+        "prompt_tokens": 33062,
+        "cached_tokens": 31063,
+        "completion_tokens": 52,
+        "total_tokens": 33114,
+        "ttft_ms": 28893.66,
+        "decode_span_ms": 5634.73,
+        "latency_ms": 34528.55,
+        "finish_reason": "stop",
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=14, stride_a=22, offset_b=35\n\n(14 \u00d7 22) + 35 = 308 + 35 = 343\n\nAUDIT_TOTAL=343",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p07_math",
+        "category": "math",
+        "suffix_sha256": "e3b1872d90270c5f21c9c85b7e423cf56b5e565ecfead6e11c2b30a30567966b",
+        "http_status": 200,
+        "prompt_tokens": 33104,
+        "cached_tokens": 31063,
+        "completion_tokens": 52,
+        "total_tokens": 33156,
+        "ttft_ms": 30060.87,
+        "decode_span_ms": 4631.04,
+        "latency_ms": 34692.05,
+        "finish_reason": "stop",
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=17, stride_a=26, offset_b=46\n\n(17 \u00d7 26) + 46 = 442 + 46 = 488\n\nAUDIT_TOTAL=488",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p08_math",
+        "category": "math",
+        "suffix_sha256": "7a79014869fdcfcc96169103fea325e2a736737bbdf03a266e1ae8f943f63679",
+        "http_status": 200,
+        "prompt_tokens": 33099,
+        "cached_tokens": 31063,
+        "completion_tokens": 52,
+        "total_tokens": 33151,
+        "ttft_ms": 29756.4,
+        "decode_span_ms": 4897.6,
+        "latency_ms": 34654.14,
+        "finish_reason": "stop",
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=20, stride_a=30, offset_b=57\n\n(20 \u00d7 30) + 57 = 600 + 57 = 657\n\nAUDIT_TOTAL=657",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p09_math",
+        "category": "math",
+        "suffix_sha256": "e242d4a1bcc96f80e666054ba8e09279ca7ffb168240dcdd0cc518e39fc3cc6f",
+        "http_status": 200,
+        "prompt_tokens": 33065,
+        "cached_tokens": 31063,
+        "completion_tokens": 52,
+        "total_tokens": 33117,
+        "ttft_ms": 31262.08,
+        "decode_span_ms": 3576.61,
+        "latency_ms": 34838.84,
+        "finish_reason": "stop",
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=23, stride_a=34, offset_b=68\n\n(23 \u00d7 34) + 68 = 782 + 68 = 850\n\nAUDIT_TOTAL=850",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p10_math",
+        "category": "math",
+        "suffix_sha256": "ec9cf3a04cd0b1c42274019ba56d6e5bf8279c8c976edd32b86dbd11ec98ea74",
+        "http_status": 200,
+        "prompt_tokens": 33060,
+        "cached_tokens": 31063,
+        "completion_tokens": 54,
+        "total_tokens": 33114,
+        "ttft_ms": 28613.97,
+        "decode_span_ms": 5962.29,
+        "latency_ms": 34576.45,
+        "finish_reason": "stop",
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=26, stride_a=38, offset_b=79\n\n(26 \u00d7 38) + 79 = 988 + 79 = 1067\n\nAUDIT_TOTAL=1067",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p11_tool",
+        "category": "tool",
+        "suffix_sha256": "f3c571c95ad24a97a431748ee0688faf53bc492275ffc38cca8c6e0bb3d9d61a",
+        "http_status": 200,
+        "prompt_tokens": 33093,
+        "cached_tokens": 31063,
+        "completion_tokens": 80,
+        "total_tokens": 33173,
+        "ttft_ms": 31576.17,
+        "decode_span_ms": 4278.3,
+        "latency_ms": 35854.61,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_ac3ebe0bba394b02b696ca00d9e31859",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-sh-11\",\"priority\":\"P1\",\"summary\":\"shared slot 11 fp4 alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-sh-11",
+            "priority": "P1",
+            "summary": "shared slot 11 fp4 alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p12_tool",
+        "category": "tool",
+        "suffix_sha256": "bf9953baa4c44ffd13e0c5985ec597db8509f4544992bd1fa71ecad416891395",
+        "http_status": 200,
+        "prompt_tokens": 33100,
+        "cached_tokens": 31063,
+        "completion_tokens": 80,
+        "total_tokens": 33180,
+        "ttft_ms": 30366.07,
+        "decode_span_ms": 5364.94,
+        "latency_ms": 35731.22,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_c67903f9a7574dceb4c74b09c506b80f",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-sh-12\",\"priority\":\"P2\",\"summary\":\"shared slot 12 fp4 alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-sh-12",
+            "priority": "P2",
+            "summary": "shared slot 12 fp4 alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p13_tool",
+        "category": "tool",
+        "suffix_sha256": "499fb9942268ce4fc990b3bc3fc10e617ca0e7f8b555db98ab3d8f6cb49d8a23",
+        "http_status": 200,
+        "prompt_tokens": 33058,
+        "cached_tokens": 0,
+        "completion_tokens": 80,
+        "total_tokens": 33138,
+        "ttft_ms": 32174.94,
+        "decode_span_ms": 3739.76,
+        "latency_ms": 35914.86,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_e6aa2e2a93b74657983efb73e21ac3ef",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-sh-13\",\"priority\":\"P1\",\"summary\":\"shared slot 13 fp4 alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-sh-13",
+            "priority": "P1",
+            "summary": "shared slot 13 fp4 alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p14_tool",
+        "category": "tool",
+        "suffix_sha256": "20ce6bf53339c085d7b30ec2119bd7e2ad484639cbb3ffd54623d9b9f980992b",
+        "http_status": 200,
+        "prompt_tokens": 33056,
+        "cached_tokens": 31063,
+        "completion_tokens": 80,
+        "total_tokens": 33136,
+        "ttft_ms": 30964.27,
+        "decode_span_ms": 4831.17,
+        "latency_ms": 35795.58,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_c4935a60fe7c4a58ab306494c077ba74",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-sh-14\",\"priority\":\"P2\",\"summary\":\"shared slot 14 fp4 alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-sh-14",
+            "priority": "P2",
+            "summary": "shared slot 14 fp4 alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "p15_tool",
+        "category": "tool",
+        "suffix_sha256": "28b3fc267724f4adf3af98c3d47e6c4e540d54cf3a55d8f6b832b8815a57e399",
+        "http_status": 200,
+        "prompt_tokens": 33051,
+        "cached_tokens": 31063,
+        "completion_tokens": 80,
+        "total_tokens": 33131,
+        "ttft_ms": 29173.82,
+        "decode_span_ms": 6424.32,
+        "latency_ms": 35598.3,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_3802f69a04c54a3eacc1182316e84137",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-sh-15\",\"priority\":\"P1\",\"summary\":\"shared slot 15 fp4 alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-sh-15",
+            "priority": "P1",
+            "summary": "shared slot 15 fp4 alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      }
+    ]
+  },
+  "part2_multiturn_8x3": {
+    "total_wall_s_sum": 117.984,
+    "finding": "Functionally 24/24 PASS with 0/24 cross-session bleed across growing 8K->16K->24K turns. However, with capabilities host_cache=false and prefix_ckpt=false, wide_cache restored only the shared system+tools prefix (~1,398 tok/user = 11,184 tok on Turns 2 & 3, i.e., 8.3% and 5.7%), NOT each user's unique prior conversation turn. Per-session multi-turn radix/checkpoint KV caching is therefore a clear future v2.12 step-function optimization target.",
+    "sessions": 8,
+    "turns_per_session": 3,
+    "total_requests": 24,
+    "http_200_count": 24,
+    "pass_count": 24,
+    "cross_bleed_count": 0,
+    "total_prompt_tokens": 406023,
+    "total_completion_tokens": 856,
+    "turn_summaries": [
+      {
+        "turn": 1,
+        "wall_s": 20.298,
+        "http_200_count": 8,
+        "pass_count": 8,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 72931,
+        "total_completion_tokens": 104,
+        "mean_ttft_ms": 19367.14,
+        "min_ttft_ms": 18574.29,
+        "max_ttft_ms": 19813.62,
+        "wr_delta": {
+          "wide_cache_restored_tokens": 9786,
+          "wide_prefill_positions": 63145,
+          "wide_decode_positions": 104,
+          "wide_steps": 152,
+          "requests_total": 8,
+          "tokens_generated": 104,
+          "worker_resets": 0,
+          "max_batch_seen": 16,
+          "max_wide_slot_id_seen": 15
+        },
+        "wr_prefix_restore_pct": 13.42,
+        "e2e_input_goodput_tok_s": 3593.07,
+        "agg_decode_goodput_tok_s": 5.12
+      },
+      {
+        "turn": 2,
+        "wall_s": 39.173,
+        "http_200_count": 8,
+        "pass_count": 8,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 135293,
+        "total_completion_tokens": 120,
+        "mean_ttft_ms": 38124.42,
+        "min_ttft_ms": 37692.87,
+        "max_ttft_ms": 38585.01,
+        "wr_delta": {
+          "wide_cache_restored_tokens": 11184,
+          "wide_prefill_positions": 124109,
+          "wide_decode_positions": 120,
+          "wide_steps": 277,
+          "requests_total": 8,
+          "tokens_generated": 120,
+          "worker_resets": 0,
+          "max_batch_seen": 16,
+          "max_wide_slot_id_seen": 15
+        },
+        "wr_prefix_restore_pct": 8.27,
+        "e2e_input_goodput_tok_s": 3453.76,
+        "agg_decode_goodput_tok_s": 3.06
+      },
+      {
+        "turn": 3,
+        "wall_s": 58.513,
+        "http_200_count": 8,
+        "pass_count": 8,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 197799,
+        "total_completion_tokens": 632,
+        "mean_ttft_ms": 54826.61,
+        "min_ttft_ms": 54400.32,
+        "max_ttft_ms": 55340.43,
+        "wr_delta": {
+          "wide_cache_restored_tokens": 11184,
+          "wide_prefill_positions": 186615,
+          "wide_decode_positions": 632,
+          "wide_steps": 462,
+          "requests_total": 8,
+          "tokens_generated": 632,
+          "worker_resets": 0,
+          "max_batch_seen": 16,
+          "max_wide_slot_id_seen": 15
+        },
+        "wr_prefix_restore_pct": 5.65,
+        "e2e_input_goodput_tok_s": 3380.41,
+        "agg_decode_goodput_tok_s": 10.8
+      }
+    ],
+    "requests": [
+      {
+        "request_id": "conv_00_t1",
+        "session_id": "conv_00",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9118,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9131,
+        "ttft_ms": 19683.16,
+        "decode_span_ms": 587.0,
+        "latency_ms": 20270.26,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-10 QUOTA_A=100",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_01_t1",
+        "session_id": "conv_01",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9125,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9138,
+        "ttft_ms": 19270.92,
+        "decode_span_ms": 876.73,
+        "latency_ms": 20147.73,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-11 QUOTA_A=115",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_02_t1",
+        "session_id": "conv_02",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9094,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9107,
+        "ttft_ms": 19182.15,
+        "decode_span_ms": 930.81,
+        "latency_ms": 20113.05,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-12 QUOTA_A=130",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_03_t1",
+        "session_id": "conv_03",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9134,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9147,
+        "ttft_ms": 19365.26,
+        "decode_span_ms": 816.46,
+        "latency_ms": 20181.8,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-13 QUOTA_A=145",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_04_t1",
+        "session_id": "conv_04",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9194,
+        "cached_tokens": 0,
+        "completion_tokens": 13,
+        "total_tokens": 9207,
+        "ttft_ms": 19813.62,
+        "decode_span_ms": 483.71,
+        "latency_ms": 20297.4,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-14 QUOTA_A=160",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_05_t1",
+        "session_id": "conv_05",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9046,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9059,
+        "ttft_ms": 18574.29,
+        "decode_span_ms": 1428.06,
+        "latency_ms": 20002.45,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-15 QUOTA_A=175",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_06_t1",
+        "session_id": "conv_06",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9095,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9108,
+        "ttft_ms": 19590.38,
+        "decode_span_ms": 651.5,
+        "latency_ms": 20241.95,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-16 QUOTA_A=190",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_07_t1",
+        "session_id": "conv_07",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 9125,
+        "cached_tokens": 1398,
+        "completion_tokens": 13,
+        "total_tokens": 9138,
+        "ttft_ms": 19457.37,
+        "decode_span_ms": 755.3,
+        "latency_ms": 20212.76,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-17 QUOTA_A=205",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_00_t2",
+        "session_id": "conv_00",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16857,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16872,
+        "ttft_ms": 38585.01,
+        "decode_span_ms": 587.24,
+        "latency_ms": 39172.36,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-10 SHARD=r0 TOTAL=120",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_01_t2",
+        "session_id": "conv_01",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16954,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16969,
+        "ttft_ms": 38200.76,
+        "decode_span_ms": 882.4,
+        "latency_ms": 39083.27,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-11 SHARD=r1 TOTAL=142",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_02_t2",
+        "session_id": "conv_02",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16876,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16891,
+        "ttft_ms": 38480.32,
+        "decode_span_ms": 662.76,
+        "latency_ms": 39143.19,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-12 SHARD=r2 TOTAL=164",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_03_t2",
+        "session_id": "conv_03",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16963,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16978,
+        "ttft_ms": 38348.11,
+        "decode_span_ms": 766.56,
+        "latency_ms": 39114.83,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-13 SHARD=r3 TOTAL=186",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_04_t2",
+        "session_id": "conv_04",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16968,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16983,
+        "ttft_ms": 37692.87,
+        "decode_span_ms": 1251.63,
+        "latency_ms": 38944.66,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-14 SHARD=r4 TOTAL=208",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_05_t2",
+        "session_id": "conv_05",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16985,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 17000,
+        "ttft_ms": 38055.59,
+        "decode_span_ms": 995.69,
+        "latency_ms": 39051.41,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-15 SHARD=r5 TOTAL=230",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_06_t2",
+        "session_id": "conv_06",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16818,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16833,
+        "ttft_ms": 37865.45,
+        "decode_span_ms": 1151.04,
+        "latency_ms": 39016.61,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-16 SHARD=r0 TOTAL=252",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_07_t2",
+        "session_id": "conv_07",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 16872,
+        "cached_tokens": 1398,
+        "completion_tokens": 15,
+        "total_tokens": 16887,
+        "ttft_ms": 37767.27,
+        "decode_span_ms": 1213.54,
+        "latency_ms": 38980.92,
+        "finish_reason": "stop",
+        "content": "CODENAME=FALCON-17 SHARD=r1 TOTAL=274",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_00_t3",
+        "session_id": "conv_00",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24715,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24794,
+        "ttft_ms": 54855.63,
+        "decode_span_ms": 3567.18,
+        "latency_ms": 58422.93,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_a9bda56ccc84404e9fd5a8b587074cc1",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-10\",\"priority\":\"P1\",\"summary\":\"r0 total=120\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-10",
+            "priority": "P1",
+            "summary": "r0 total=120"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_01_t3",
+        "session_id": "conv_01",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24757,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24836,
+        "ttft_ms": 54498.43,
+        "decode_span_ms": 3820.57,
+        "latency_ms": 58319.15,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_30b97c6c29db4a229ed58d363696e487",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-11\",\"priority\":\"P1\",\"summary\":\"r1 total=142\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-11",
+            "priority": "P1",
+            "summary": "r1 total=142"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_02_t3",
+        "session_id": "conv_02",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24746,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24825,
+        "ttft_ms": 55016.64,
+        "decode_span_ms": 3437.22,
+        "latency_ms": 58453.97,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_6663a99c70e54cb28b4a2f8079c86f1e",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-12\",\"priority\":\"P1\",\"summary\":\"r2 total=164\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-12",
+            "priority": "P1",
+            "summary": "r2 total=164"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_03_t3",
+        "session_id": "conv_03",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24688,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24767,
+        "ttft_ms": 54706.72,
+        "decode_span_ms": 3683.79,
+        "latency_ms": 58390.63,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_b4b14ec188124cb3af982c414c8a8399",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-13\",\"priority\":\"P1\",\"summary\":\"r3 total=186\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-13",
+            "priority": "P1",
+            "summary": "r3 total=186"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_04_t3",
+        "session_id": "conv_04",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24741,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24820,
+        "ttft_ms": 54614.34,
+        "decode_span_ms": 3740.73,
+        "latency_ms": 58355.25,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_5c640e4bb884418b970980ba061a461b",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-14\",\"priority\":\"P1\",\"summary\":\"r4 total=208\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-14",
+            "priority": "P1",
+            "summary": "r4 total=208"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_05_t3",
+        "session_id": "conv_05",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24749,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24828,
+        "ttft_ms": 54400.32,
+        "decode_span_ms": 3881.2,
+        "latency_ms": 58281.7,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_20dcbabc4f8246048013abf26dbe3a7d",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-15\",\"priority\":\"P1\",\"summary\":\"r5 total=230\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-15",
+            "priority": "P1",
+            "summary": "r5 total=230"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_06_t3",
+        "session_id": "conv_06",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24668,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24747,
+        "ttft_ms": 55340.43,
+        "decode_span_ms": 3172.12,
+        "latency_ms": 58512.66,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_7c6a9d08350245dbbd81c3fdf7b39179",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-16\",\"priority\":\"P1\",\"summary\":\"r0 total=252\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-16",
+            "priority": "P1",
+            "summary": "r0 total=252"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "conv_07_t3",
+        "session_id": "conv_07",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 24735,
+        "cached_tokens": 1398,
+        "completion_tokens": 79,
+        "total_tokens": 24814,
+        "ttft_ms": 55180.37,
+        "decode_span_ms": 3303.79,
+        "latency_ms": 58484.27,
+        "finish_reason": "tool_calls",
+        "content": "\n\n",
+        "tool_calls": [
+          {
+            "id": "call_70315f340a9e464299ce1d93e726edeb",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"FALCON-17\",\"priority\":\"P1\",\"summary\":\"r1 total=274\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "FALCON-17",
+            "priority": "P1",
+            "summary": "r1 total=274"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      }
+    ]
+  },
+  "hygiene": {
+    "engine_orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "journalctl_kernel_fault_baseline": 14,
+    "journalctl_kernel_fault_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_kernel_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "read kernel buffer failed: Operation not permitted"
+  }
+}

@@ -915,6 +915,67 @@ class TestDaemonControlPlane(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_daemon_and_helper_servers_request_queue_size_at_least_256(self):
+        self.assertGreaterEqual(daemon.ThreadingHTTPServer.request_queue_size, 256)
+        self.assertGreaterEqual(daemon._IPv6HTTPServer.request_queue_size, 256)
+        serve_dir = str(Path(__file__).resolve().parents[1] / "arcane" / "serve")
+        added = serve_dir not in sys.path
+        if added:
+            sys.path.insert(0, serve_dir)
+        try:
+            import audio_helper_server  # noqa: PLC0415
+            import tts_helper_server  # noqa: PLC0415
+        finally:
+            if added:
+                sys.path.remove(serve_dir)
+        self.assertGreaterEqual(audio_helper_server.ThreadingHTTPServer.request_queue_size, 256)
+        self.assertGreaterEqual(tts_helper_server.ThreadingHTTPServer.request_queue_size, 256)
+
+    def test_daemon_unstaggered_64_thread_simultaneous_burst(self):
+        import http.client  # noqa: PLC0415
+
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=0)
+        srv = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl))
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        ctrl.port = port
+        server_thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        server_thread.start()
+        n_clients = 64
+        barrier = threading.Barrier(n_clients)
+        results: list[tuple[int, str | None]] = [(0, "not-run")] * n_clients
+
+        def worker(idx: int) -> None:
+            conn = None
+            try:
+                barrier.wait(timeout=10.0)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15.0)
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                results[idx] = (resp.status, body.get("status"))
+            except Exception as exc:
+                results[idx] = (-1, f"{type(exc).__name__}: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_clients)]
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=20.0)
+            self.assertEqual(len(results), n_clients)
+            failures = [(i, res) for i, res in enumerate(results) if res != (200, "idle")]
+            self.assertEqual(failures, [], f"64-thread simultaneous burst had failures: {failures[:8]}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            server_thread.join(timeout=5.0)
+
     def test_multi_slot_least_busy_routing(self):
         ctrl = daemon.DaemonController(host="127.0.0.1", port=18099)
 
@@ -6319,6 +6380,139 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
             dl_mock.assert_not_called()
 
+    def test_745_universal_binary_with_unrelated_xe_lpg_strings_and_explicit_engine_over_old_bundle(self):
+        """#745: unrelated Xe-LPG env/arch strings in a universal B70 binary must not trigger false Xe-LPG refusal."""
+        # Realistic universal B70 binary: includes unconditional kernel_plan_config.hpp / device.hpp /
+        # dsv41_ep.hpp strings alongside the real Wave-P1A Muse 2..16 marker.
+        realistic_universal_elf = (
+            b"\x7fELF Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
+            b"Architectures: muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft)\n"
+            b"B70_XE_LPG_FULL_TILES\x00B70_XE_LPG_Q8_R4\x00"
+            b"Xe-LPG\x00EP6 MXFP8 combine unavailable on Xe-LPG\x00"
+            b"ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft\n"
+            b"Usage: --lookup --prompt-lookup\x00"
+        )
+        # 1. Real source-checkout layout (checkout/arcane/build/b70_engine + checkout/arcane/serve/universal_server.py)
+        #    while an older pre-multislot bundle is present in BOTH B70_UNIVERSAL_ENGINE_DIR and B70_HOME/engines/.
+        old_bundle = self._bundle(
+            self.LEGACY_ELF, server_text=self.SERVER_STUB_1, bundle_dir=self.tmp / "engines" / "arcane-v2.9-universal"
+        )
+        checkout = self.tmp / "checkout" / "arcane"
+        (checkout / "build").mkdir(parents=True, exist_ok=True)
+        (checkout / "serve").mkdir(parents=True, exist_ok=True)
+        exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+        src_bin = checkout / "build" / exe_name
+        src_bin.write_bytes(realistic_universal_elf)
+        src_bin.chmod(0o755)
+        checkout_server = (
+            self.SERVER_STUB_16
+            + 'ap.add_argument("--tool-dialect", choices=["auto", "generic_json", "muse_atem", "deepseek_dsml"])\n'
+        )
+        (checkout / "serve" / "universal_server.py").write_text(checkout_server, encoding="utf-8")
+
+        # Passing the direct binary path (arcane/build/b70_engine) to _muse_multislot_pair_capabilities also resolves
+        # the matching sibling serve/universal_server.py without requiring engine_root to be pre-stripped.
+        w_direct, s_direct, bin_direct, srv_direct = planner._muse_multislot_pair_capabilities(src_bin)
+        self.assertFalse(w_direct.xe_lpg)
+        self.assertEqual(w_direct.effective_cap, 16)
+        self.assertEqual(s_direct.effective_cap, 16)
+        self.assertEqual(bin_direct, src_bin.absolute())
+        self.assertEqual(srv_direct, checkout / "serve" / "universal_server.py")
+
+        env = {
+            "B70_HOME": str(self.tmp),
+            "B70_UNIVERSAL_ENGINE_DIR": str(old_bundle),
+            "B70_UNIVERSAL_ENGINE_BIN": str(src_bin),
+        }
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(downloader.find_installed_universal_engine(), checkout)
+            plan8 = planner.build_launch_plan(
+                self.entry,
+                planner.LaunchOptions(slots=8, use_vision=False, tool_dialect="muse_atem"),
+                free_cards=[4],
+            )
+            self.assertEqual(self._arg(plan8.command, "--slots"), "8")
+            self.assertEqual(self._arg(plan8.command, "--card"), "4")
+            self.assertEqual(self._arg(plan8.command, "--tool-dialect"), "muse_atem")
+            self.assertEqual(Path(plan8.command[1]), checkout / "serve" / "universal_server.py")
+            self.assertEqual(Path(self._arg(plan8.command, "--engine-bin")), src_bin)
+
+            plan16 = planner.build_launch_plan(
+                self.entry, planner.LaunchOptions(slots=16, use_vision=False), free_cards=[4]
+            )
+            self.assertEqual(self._arg(plan16.command, "--slots"), "16")
+
+            # Strict fail-closed exclusions stay enforced on the capable source worker.
+            with self.assertRaisesRegex(ValueError, "1\\.\\.16"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=17, use_vision=False), free_cards=[4])
+            with self.assertRaisesRegex(ValueError, "1 card per replica"):
+                planner.build_launch_plan(
+                    self.entry, planner.LaunchOptions(gpus=2, slots=8, use_vision=False), free_cards=[0, 1]
+                )
+            with self.assertRaisesRegex(ValueError, "does not support --vision"):
+                planner.build_launch_plan(
+                    self.entry, planner.LaunchOptions(slots=8, use_vision=True), free_cards=[4]
+                )
+
+        # 2. Genuine #ifdef B70_XE_LPG binaries (even when they also embed line-3795's 2..16 error text!)
+        #    MUST still classify as xe_lpg=True and fail closed on --slots > 1.
+        for marker in planner._XE_LPG_WORKER_MARKERS:
+            lpg_checkout = self.tmp / "lpg-sub" / "arcane"
+            lpg_dir = lpg_checkout / "build" / "windows-xe-lpg"
+            lpg_dir.mkdir(parents=True, exist_ok=True)
+            (lpg_checkout / "serve").mkdir(parents=True, exist_ok=True)
+            (lpg_checkout / "serve" / "universal_server.py").write_text(self.SERVER_STUB_16, encoding="utf-8")
+            lpg_bin = lpg_dir / exe_name
+            lpg_bin.write_bytes(
+                b"\x7fELF " + marker + b"\n"
+                b"ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft\n"
+            )
+            lpg_bin.chmod(0o755)
+            with self.subTest(xe_lpg_marker=marker), mock.patch.dict(
+                os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin), "B70_UNIVERSAL_ENGINE_DIR": str(old_bundle)}
+            ):
+                self.assertEqual(downloader.find_installed_universal_engine(), lpg_checkout)
+                with self.assertRaises(ValueError) as ctx:
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2, use_vision=False), free_cards=[0])
+                self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        # 3. Inverse/mismatch checks:
+        #    (a) 16-slot source binary paired with an 8-slot server allows 8 and refuses 9..16.
+        mismatch_checkout = self.tmp / "mismatch" / "arcane"
+        (mismatch_checkout / "build").mkdir(parents=True, exist_ok=True)
+        (mismatch_checkout / "serve").mkdir(parents=True, exist_ok=True)
+        mismatch_bin = mismatch_checkout / "build" / exe_name
+        mismatch_bin.write_bytes(realistic_universal_elf)
+        mismatch_bin.chmod(0o755)
+        (mismatch_checkout / "serve" / "universal_server.py").write_text(self.SERVER_STUB_8, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(mismatch_bin)}):
+            self.assertEqual(
+                self._arg(planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0]).command, "--slots"),
+                "8",
+            )
+            with self.assertRaisesRegex(ValueError, "server.*1\\.\\.8.*worker supports 1\\.\\.16"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=9), free_cards=[0])
+
+        #    (b) Legacy pre-multislot binary with unrelated B70_XE_LPG_FULL_TILES still fails closed cleanly.
+        legacy_bin = self.tmp / "legacy-only" / "build" / exe_name
+        legacy_bin.parent.mkdir(parents=True, exist_ok=True)
+        legacy_bin.write_bytes(self.LEGACY_ELF + b"\nB70_XE_LPG_FULL_TILES\x00")
+        legacy_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(legacy_bin)}):
+            with self.assertRaises(ValueError) as ctx:
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2), free_cards=[0])
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        # 4. Chunk-boundary split: Xe-LPG marker straddling the 1 MiB read boundary is still detected.
+        split_bin = self.tmp / "split-chunk" / "build" / exe_name
+        split_bin.parent.mkdir(parents=True, exist_ok=True)
+        long_marker = planner._XE_LPG_WORKER_MARKERS[-1]
+        pad = b"A" * (1024 * 1024 - 12)
+        split_bin.write_bytes(pad + long_marker + b"\n--slots 2..16 and no --draft\n")
+        cap_split = planner._muse_worker_capability(split_bin, split_bin.parent.parent)
+        self.assertTrue(cap_split.xe_lpg)
+        self.assertEqual(cap_split.effective_cap, 0)
+
         # Direct serve path (real repo universal_server.py): validate_muse_args and planner server probe agree on 16.
         repo_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
         srv_cap = planner._muse_server_capability(repo_server, repo_server.parent.parent)
@@ -6505,6 +6699,288 @@ class TestSafetensorsDirInspectIssue640(unittest.TestCase):
         self.assertIn("gguf", payload)
         self.assertEqual(payload["gguf"]["architecture"], "qwen3")
         self.assertEqual(payload["gguf"]["context_length"], 8192)
+
+
+class TestMiniCpmO55LaunchFidelity(unittest.TestCase):
+    """Wave DT: MiniCPM-o 5.5 Balanced FP16 KV default, --omni sidecars, and --max-slice-nums=9."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.b70_home = self.root / "b70_home"
+        self.engine_dir = self.b70_home / "engines" / "b70-universal"
+        (self.engine_dir / "bin").mkdir(parents=True)
+        (self.engine_dir / "serve").mkdir(parents=True)
+        exe_name = "b70_engine.exe" if planner.WINDOWS else "b70_engine"
+        self.engine_bin = self.engine_dir / "bin" / exe_name
+        self.engine_bin.write_bytes(b"fake-b70-engine B70_VISION_PATH --mode --kv --vision --audio --tts --token2wav")
+        if not planner.WINDOWS:
+            self.engine_bin.chmod(0o755)
+        self.server_py = self.engine_dir / "serve" / "universal_server.py"
+        self.server_py.write_text(
+            'ap.add_argument("--mode")\n'
+            'ap.add_argument("--kv")\n'
+            'ap.add_argument("--vision")\n'
+            'ap.add_argument("--max-slice-nums")\n'
+            'ap.add_argument("--audio")\n'
+            'ap.add_argument("--tts")\n'
+            'ap.add_argument("--token2wav")\n',
+            encoding="utf-8",
+        )
+        self.model_dir = self.root / "minicpm-o-5.5"
+        (self.model_dir / "vision").mkdir(parents=True)
+        (self.model_dir / "audio").mkdir(parents=True)
+        (self.model_dir / "tts").mkdir(parents=True)
+        (self.model_dir / "token2wav-gguf").mkdir(parents=True)
+        self.main_gguf = _make_synthetic_gguf(
+            self.model_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", "qwen35moe", "MiniCPM-o 5.5", ctx_len=131072
+        )
+        self.vis_gguf = self.model_dir / "vision" / "MiniCPM-o-5_5-vision-F16.gguf"
+        self.vis_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.audio_gguf = self.model_dir / "audio" / "MiniCPM-o-5_5-audio-F16.gguf"
+        self.audio_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.tts_gguf = self.model_dir / "tts" / "MiniCPM-o-5_5-tts-F16.gguf"
+        self.tts_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.tts_projector_gguf = self.model_dir / "tts" / "MiniCPM-o-5_5-projector-F16.gguf"
+        self.tts_projector_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
+            (self.model_dir / "token2wav-gguf" / fname).write_bytes(b"GGUF" + b"\x00" * 32)
+
+        self.entry = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        self.entry.local_path = str(self.main_gguf)
+        self.entry.vision_path = str(self.vis_gguf)
+        self.entry.size_bytes = 21166323776
+        self.report = _free_b70_report([0])
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _plan(self, opts: planner.LaunchOptions) -> planner.LaunchPlan:
+        with mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}):
+            return planner.build_launch_plan(self.entry, opts, self.report)
+
+    @staticmethod
+    def _flag_val(cmd: list[str], flag: str) -> str | None:
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+    def test_balanced_and_lossless_keep_fp16_kv_and_default_max_slice_nums_9(self):
+        # 1. Balanced default MUST keep --kv f16 (NEVER silently fall back to Q8!) and --max-slice-nums 9
+        p_bal = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_bal.command, "--mode"), "balanced")
+        self.assertEqual(self._flag_val(p_bal.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_bal.command, "--vision"), str(self.vis_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_bal.command, "--max-slice-nums"), "9")
+        self.assertIn("FP16 KV", p_bal.fidelity_badge)
+
+        # 2. Lossless keeps --kv f16 and --max-slice-nums 9, and refuses --kv q8_0
+        p_ll = self._plan(planner.LaunchOptions(quality="lossless", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_ll.command, "--mode"), "lossless")
+        self.assertEqual(self._flag_val(p_ll.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_ll.command, "--max-slice-nums"), "9")
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="lossless", kv="q8_0", use_vision="auto", cards=[0]))
+
+        # 3. Explicit opt-in --kv q8_0 in balanced succeeds; --kv fp4 rejected
+        p_q8 = self._plan(planner.LaunchOptions(quality="balanced", kv="q8_0", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_q8.command, "--kv"), "q8_0")
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="balanced", kv="fp4", use_vision="auto", cards=[0]))
+
+        # 4. Non-strict --quality speed falls back to balanced with FP16 KV (never Q8!)
+        p_spd = self._plan(planner.LaunchOptions(quality="speed", use_vision="auto", cards=[0]))
+        self.assertEqual(self._flag_val(p_spd.command, "--mode"), "balanced")
+        self.assertEqual(self._flag_val(p_spd.command, "--kv"), "f16")
+
+    def test_omni_sidecars_max_slice_nums_override_and_fail_closed_guards(self):
+        # 1. --omni attaches vision + audio + tts + token2wav + quality-first max_slice_nums=9
+        p_omni = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        self.assertEqual(self._flag_val(p_omni.command, "--kv"), "f16")
+        self.assertEqual(self._flag_val(p_omni.command, "--vision"), str(self.vis_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--max-slice-nums"), "9")
+        self.assertEqual(self._flag_val(p_omni.command, "--audio"), str(self.audio_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--tts"), str(self.tts_gguf.resolve()))
+        self.assertEqual(self._flag_val(p_omni.command, "--token2wav"), str((self.model_dir / "token2wav-gguf").resolve()))
+        self.assertIn("omni", p_omni.topology_label)
+
+        # 2. Explicit opt-in --max-slice-nums 4 forwarded cleanly; out-of-range rejected
+        p_s4 = self._plan(planner.LaunchOptions(quality="balanced", use_vision=True, max_slice_nums=4, cards=[0]))
+        self.assertEqual(self._flag_val(p_s4.command, "--max-slice-nums"), "4")
+        for bad_ms in (0, 10):
+            with self.assertRaises(ValueError):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision=True, max_slice_nums=bad_ms, cards=[0]))
+
+        # 3. --omni with --no-vision or missing sidecars fails closed with actionable error
+        with self.assertRaises(ValueError):
+            self._plan(planner.LaunchOptions(quality="balanced", use_vision=False, use_omni=True, cards=[0]))
+        self.audio_gguf.unlink()
+        with self.assertRaises(ValueError) as ctx:
+            self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        self.assertIn("b70 pull minicpm-o-5.5 --omni", str(ctx.exception))
+
+    def test_cli_parser_and_opts_plumb_omni_and_max_slice_nums(self):
+        parser = main.build_parser()
+        args = parser.parse_args([
+            "serve", "minicpm-o-5.5", "--quality", "balanced", "--omni", "--max-slice-nums", "9", "--kv", "f16",
+        ])
+        opts = main._opts_from_args(args)
+        self.assertTrue(opts.use_omni)
+        self.assertEqual(opts.max_slice_nums, 9)
+        self.assertEqual(opts.kv, "f16")
+        self.assertEqual(opts.quality, "balanced")
+
+    def test_daemon_load_payload_preserves_minicpmo_kv_omni_and_max_slice_nums(self):
+        from b70_cli import daemon as b70_daemon
+        captured: list[planner.LaunchOptions] = []
+
+        def _fake_build(entry, opts, report=None, free_cards=None):
+            captured.append(opts)
+            return self._plan(opts)
+
+        ctrl = b70_daemon.DaemonController("127.0.0.1", 8001)
+        fake_handle = mock.Mock()
+        fake_handle.plan = self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        fake_handle.started_at = 0.0
+        fake_handle.base_url.return_value = "http://127.0.0.1:18199"
+        fake_handle.ctxkeeper_url.return_value = None
+        fake_handle.process.pid = 4242
+        fake_handle.log_path = self.b70_home / "worker.log"
+        fake_handle.health_details = {}
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}),
+            mock.patch.object(b70_daemon, "run_doctor", return_value=self.report),
+            mock.patch.object(b70_daemon, "discover_models", return_value=[self.entry]),
+            mock.patch.object(b70_daemon, "resolve_model", return_value=self.entry),
+            mock.patch.object(b70_daemon, "pick_free_port", return_value=18199),
+            mock.patch.object(b70_daemon, "build_launch_plan", side_effect=_fake_build),
+            mock.patch.object(b70_daemon, "start_worker", return_value=fake_handle),
+        ):
+            ctrl.load_model({
+                "model": "minicpm-o-5.5",
+                "quality": "balanced",
+                "kv": "f16",
+                "use_vision": "auto",
+                "use_omni": True,
+                "max_slice_nums": 9,
+                "cards": [0],
+            })
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].kv, "f16")
+        self.assertTrue(captured[0].use_omni)
+        self.assertEqual(captured[0].max_slice_nums, 9)
+        self.assertEqual(captured[0].quality, "balanced")
+
+    def test_issue800_omni_preflight_exact_sidecars_and_implicit_pull(self):
+        # 1. Server flag matrix: omitting ANY of --audio, --tts, --token2wav fails closed (never silently drops).
+        full_flags = ["--mode", "--kv", "--vision", "--max-slice-nums", "--audio", "--tts", "--token2wav"]
+        orig_srv = self.server_py.read_text(encoding="utf-8")
+        try:
+            for omit in ("--audio", "--tts", "--token2wav"):
+                self.server_py.write_text(
+                    "".join(f'ap.add_argument("{f}")\n' for f in full_flags if f != omit),
+                    encoding="utf-8",
+                )
+                with self.subTest(omit_server_flag=omit), self.assertRaisesRegex(ValueError, f"does not support {omit} for --omni"):
+                    self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            self.server_py.write_text(orig_srv, encoding="utf-8")
+
+        # 2. Engine binary capability matrix (ELF/PE): missing any omni engine marker fails closed before launch.
+        orig_bin = self.engine_bin.read_bytes()
+        try:
+            hdr = b"MZ\x00\x00" if planner.WINDOWS else b"\x7fELF\x02\x01\x01\x00"
+            for omit_name, keep_blob in (
+                ("MiniCPM-o audio", b"B70_QWEN35_TTS_PATH B70_QWEN35_TOKEN2WAV_DIR"),
+                ("MiniCPM-o TTS", b"B70_QWEN35_AUDIO_PATH B70_QWEN35_TOKEN2WAV_DIR"),
+                ("MiniCPM-o token2wav", b"B70_QWEN35_AUDIO_PATH B70_QWEN35_TTS_PATH"),
+            ):
+                self.engine_bin.write_bytes(hdr + keep_blob)
+                with self.subTest(omit_engine=omit_name), self.assertRaisesRegex(ValueError, f"lacks {omit_name}"):
+                    self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            self.engine_bin.write_bytes(orig_bin)
+
+        # 3. Exact canonical TTS + companion projector: projector-only MUST fail closed (never passed as --tts!).
+        tts_bytes = self.tts_gguf.read_bytes()
+        proj_bytes = self.tts_projector_gguf.read_bytes()
+        try:
+            self.tts_gguf.unlink()
+            with self.assertRaisesRegex(ValueError, r"requires local tts sidecars.*b70 pull minicpm-o-5\.5 --omni"):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+            self.tts_gguf.write_bytes(tts_bytes)
+            self.tts_projector_gguf.unlink()
+            with self.assertRaisesRegex(ValueError, r"requires local tts_projector sidecars.*b70 pull minicpm-o-5\.5 --omni"):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            if not self.tts_gguf.is_file():
+                self.tts_gguf.write_bytes(tts_bytes)
+            if not self.tts_projector_gguf.is_file():
+                self.tts_projector_gguf.write_bytes(proj_bytes)
+
+        # 4. Complete flat layout (all sidecars directly beside main GGUF) succeeds identically to subdir layout.
+        flat_dir = self.root / "minicpm-o-5.5-flat"
+        flat_dir.mkdir()
+        flat_main = _make_synthetic_gguf(flat_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", "qwen35moe", "MiniCPM-o 5.5", ctx_len=131072)
+        flat_vis = flat_dir / "MiniCPM-o-5_5-vision-F16.gguf"
+        flat_vis.write_bytes(b"GGUF" + b"\x00" * 64)
+        flat_aud = flat_dir / "MiniCPM-o-5_5-audio-F16.gguf"
+        flat_aud.write_bytes(b"GGUF" + b"\x00" * 64)
+        flat_tts = flat_dir / "MiniCPM-o-5_5-tts-F16.gguf"
+        flat_tts.write_bytes(b"GGUF" + b"\x00" * 64)
+        (flat_dir / "MiniCPM-o-5_5-projector-F16.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+        for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
+            (flat_dir / fname).write_bytes(b"GGUF" + b"\x00" * 32)
+        flat_entry = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        flat_entry.local_path = str(flat_main)
+        flat_entry.vision_path = str(flat_vis)
+        with mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}):
+            p_flat = planner.build_launch_plan(
+                flat_entry, planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]), self.report
+            )
+        self.assertEqual(self._flag_val(p_flat.command, "--audio"), str(flat_aud.resolve()))
+        self.assertEqual(self._flag_val(p_flat.command, "--tts"), str(flat_tts.resolve()))
+        self.assertEqual(self._flag_val(p_flat.command, "--token2wav"), str(flat_dir.resolve()))
+
+        # 5. Text-only (--no-vision) and vision-only controls succeed without omni towers.
+        p_txt = self._plan(planner.LaunchOptions(quality="balanced", use_vision=False, cards=[0]))
+        self.assertNotIn("--vision", p_txt.command)
+        self.assertNotIn("--audio", p_txt.command)
+        self.assertEqual(self._flag_val(p_txt.command, "--kv"), "f16")
+
+        # 6. Implicit pull (_ensure_model_present): fresh non-TTY shows full omni size & --omni hint; --yes pulls all towers;
+        #    local partial stays offline (zero network download).
+        fresh = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        fresh.local_path = None
+        omni_opts = planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0])
+        with (
+            mock.patch.object(main, "resolve_model", return_value=fresh),
+            mock.patch.object(sys.stdin, "isatty", return_value=False),
+            self.assertRaises(FileNotFoundError) as ntty_ctx,
+        ):
+            main._ensure_model_present("minicpm-o-5.5", yes=False, opts=omni_opts)
+        self.assertIn("23.0 GiB", str(ntty_ctx.exception))
+        self.assertIn("b70 pull minicpm-o-5.5 --omni", str(ntty_ctx.exception))
+
+        with (
+            mock.patch.object(main, "resolve_model", return_value=fresh),
+            mock.patch.object(main, "pull_model", return_value=fresh) as mock_pull,
+        ):
+            main._ensure_model_present("minicpm-o-5.5", yes=True, opts=omni_opts)
+        mock_pull.assert_called_once()
+        _, pull_kw = mock_pull.call_args
+        self.assertTrue(pull_kw.get("include_vision"))
+        self.assertTrue(pull_kw.get("include_audio"))
+        self.assertTrue(pull_kw.get("include_tts"))
+
+        partial = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        partial.local_path = str(self.main_gguf)
+        with (
+            mock.patch.object(main, "resolve_model", return_value=partial),
+            mock.patch.object(main, "require_runtime"),
+            mock.patch.object(main, "pull_model") as mock_pull_partial,
+        ):
+            res_partial = main._ensure_model_present("minicpm-o-5.5", yes=True, opts=omni_opts)
+        self.assertIs(res_partial, partial)
+        mock_pull_partial.assert_not_called()
 
 
 if __name__ == "__main__":

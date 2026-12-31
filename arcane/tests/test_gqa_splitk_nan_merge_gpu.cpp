@@ -10,7 +10,7 @@
 // pin ONEAPI_DEVICE_SELECTOR=level_zero:0).
 //
 // IMPORTANT: This test expects the FIXED fail-closed GqaSplitKMergeKernel
-// (xe2_gqa_splitk.hpp:338,343,352). Against unfixed HEAD, merge skips splits with
+// (xe2_gqa_splitk.hpp lines 340-357, 360, 369, 378). Against unfixed HEAD, merge skips splits with
 // `!(ms_e > 0.0f)`, which silently drops splits whose K-derived sum_e became NaN
 // even after max_s recovered to finite. Against unfixed HEAD this test catches
 // that NaN-skip bug and fails loudly (non-zero exit + FAIL lines).
@@ -621,6 +621,123 @@ void run_cases_for_config(sycl::queue& q, Stats& st) {
     }
 }
 
+void run_valid_inf_and_expired_swa_cases(sycl::queue& q, Stats& st) {
+    // (f) Explicit valid +/-Inf K score poison + expired-SWA-boundary immunity via production launcher.
+    constexpr int H = 16, KVH = 4, HD = 256, P = 512, SWA = 128;
+    constexpr size_t CAP = 8u * 1024u * 1024u / sizeof(float);
+    const size_t kv_n = size_t(P + 4) * KVH * HD;
+    std::vector<sycl::half> hk(kv_n, sycl::half(0.05f)), hv(kv_n, sycl::half(0.25f));
+    std::vector<float> hq(size_t(H) * HD, 0.0f);
+    for (int h = 0; h < H; ++h) hq[h * HD] = 1.0f;
+
+    DevBuf<sycl::half> dk(q, kv_n), dv(q, kv_n);
+    DevBuf<float> dq(q, hq.size()), dscr(q, CAP), dout(q, size_t(H) * HD);
+    const std::vector<float> inf_sent(size_t(H) * HD, std::numeric_limits<float>::infinity());
+    auto run_f16 = [&](int swa) -> std::vector<float> {
+        q.memcpy(dout.p, inf_sent.data(), inf_sent.size() * 4).wait_and_throw();
+        const bool ok = b70::launch_gqa_splitk_if_applicable<false>(
+            q, dq.p, dk.p, dv.p, nullptr, nullptr, nullptr, nullptr,
+            dout.p, 1, P, H, KVH, HD, 1.0f, swa, dscr.p, CAP, true, nullptr, false, false);
+        st.expect(ok, "(f): launch_gqa_splitk_if_applicable returned false");
+        q.wait_and_throw();
+        std::vector<float> out(size_t(H) * HD);
+        q.memcpy(out.data(), dout.p, out.size() * 4).wait_and_throw();
+        return out;
+    };
+
+    q.memcpy(dq.p, hq.data(), hq.size() * 4).wait_and_throw();
+    q.memcpy(dv.p, hv.data(), kv_n * 2).wait_and_throw();
+
+    // Clean baseline with SWA=128 (active window: [P+1-128, P+1) = [385, 513)).
+    q.memcpy(dk.p, hk.data(), kv_n * 2).wait_and_throw();
+    const auto clean_swa = run_f16(SWA);
+    {
+        bool clean_ok = true;
+        for (float v : clean_swa) {
+            if (!std::isfinite(v) || std::fabs(v - 0.25f) > 1e-5f) { clean_ok = false; break; }
+        }
+        st.expect(clean_ok, "(f) clean_swa must be 100% finite and equal constant V=0.25f");
+    }
+
+    // 1. Valid +Inf score at active key t=400 (kv head 0): V0 computes the exact mathematical
+    //    softmax limit (weight 1.0 on t=400, 0.0 on finite peers) -> affected heads [0, 4) equal
+    //    V[t=400] = 0.25f; unaffected heads [4, 16) stay 0.25f and 100% finite (zero NaN/Inf).
+    //    Also verify with distinct V[t=400] = 0.75f to prove the +Inf key truly dominated!
+    {
+        auto hk_p = hk, hv_p = hv;
+        hk_p[size_t(400) * KVH * HD] = sycl::half(std::numeric_limits<float>::infinity());
+        for (int d = 0; d < HD; ++d) hv_p[size_t(400) * KVH * HD + d] = sycl::half(0.75f);
+        q.memcpy(dk.p, hk_p.data(), kv_n * 2).wait_and_throw();
+        q.memcpy(dv.p, hv_p.data(), kv_n * 2).wait_and_throw();
+        const auto out = run_f16(0);
+        for (int h = 0; h < H; ++h) {
+            bool ok_h = true;
+            const float expected = (h < 4) ? 0.75f : 0.25f;
+            for (int d = 0; d < HD; ++d) {
+                const float v = out[h * HD + d];
+                if (!std::isfinite(v) || std::fabs(v - expected) > 1e-5f) { ok_h = false; break; }
+            }
+            st.expect(ok_h, "(f) valid +Inf K score exact softmax limit h=" + std::to_string(h));
+        }
+        q.memcpy(dv.p, hv.data(), kv_n * 2).wait_and_throw();
+    }
+
+    // 1b. Two valid +Inf keys at t=400 and t=100 (different splits!) -> exact average (0.75 + 0.50)/2 = 0.625f.
+    {
+        auto hk_p = hk, hv_p = hv;
+        hk_p[size_t(100) * KVH * HD] = sycl::half(std::numeric_limits<float>::infinity());
+        hk_p[size_t(400) * KVH * HD] = sycl::half(std::numeric_limits<float>::infinity());
+        for (int d = 0; d < HD; ++d) {
+            hv_p[size_t(100) * KVH * HD + d] = sycl::half(0.50f);
+            hv_p[size_t(400) * KVH * HD + d] = sycl::half(0.75f);
+        }
+        q.memcpy(dk.p, hk_p.data(), kv_n * 2).wait_and_throw();
+        q.memcpy(dv.p, hv_p.data(), kv_n * 2).wait_and_throw();
+        const auto out = run_f16(0);
+        for (int h = 0; h < H; ++h) {
+            bool ok_h = true;
+            const float expected = (h < 4) ? 0.625f : 0.25f;
+            for (int d = 0; d < HD; ++d) {
+                const float v = out[h * HD + d];
+                if (!std::isfinite(v) || std::fabs(v - expected) > 1e-5f) { ok_h = false; break; }
+            }
+            st.expect(ok_h, "(f) two-split +Inf K score exact average h=" + std::to_string(h));
+        }
+        q.memcpy(dv.p, hv.data(), kv_n * 2).wait_and_throw();
+    }
+
+    // 2. Valid -Inf score at active key t=400 (with other finite keys present) -> stays 100% finite!
+    {
+        auto hk_n = hk;
+        hk_n[size_t(400) * KVH * HD] = sycl::half(-std::numeric_limits<float>::infinity());
+        q.memcpy(dk.p, hk_n.data(), kv_n * 2).wait_and_throw();
+        const auto out = run_f16(0);
+        for (int h = 0; h < H; ++h) {
+            bool all_fin = true;
+            for (int d = 0; d < HD; ++d) if (!std::isfinite(out[h * HD + d])) { all_fin = false; break; }
+            st.expect(all_fin, "(f) valid -Inf K score with finite peers stays 100% finite h=" + std::to_string(h));
+        }
+    }
+
+    // 3. Expired SWA boundary: poison K and V at t=384 (last expired key just before start=385!)
+    //    with NaN/+Inf/-Inf -> MUST match clean_swa bit-exact (memcmp == 0)!
+    {
+        auto hk_e = hk, hv_e = hv;
+        for (int d = 0; d < HD; ++d) {
+            hk_e[size_t(384) * KVH * HD + d] = (d % 3 == 0) ? half_nan()
+                : ((d % 3 == 1) ? sycl::half(std::numeric_limits<float>::infinity())
+                                : sycl::half(-std::numeric_limits<float>::infinity()));
+            hv_e[size_t(384) * KVH * HD + d] = half_nan();
+        }
+        q.memcpy(dk.p, hk_e.data(), kv_n * 2).wait_and_throw();
+        q.memcpy(dv.p, hv_e.data(), kv_n * 2).wait_and_throw();
+        const auto out = run_f16(SWA);
+        st.expect(out.size() == clean_swa.size() &&
+                      std::memcmp(out.data(), clean_swa.data(), out.size() * 4) == 0,
+                  "(f) expired SWA boundary t=384 (NaN/+Inf/-Inf) is bit-exact immune");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +755,7 @@ int main() {
         run_cases_for_config<true,  256>(q, st);
         run_cases_for_config<false, 512>(q, st);
         run_cases_for_config<true,  512>(q, st);
+        run_valid_inf_and_expired_swa_cases(q, st);
 
         if (st.failures != 0) {
             std::printf("GQA_SPLITK_NAN_MERGE_GPU FAIL checks=%zu failures=%zu\n",
