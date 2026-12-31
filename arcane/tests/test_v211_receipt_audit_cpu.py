@@ -2716,9 +2716,9 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             "prompt_id_proof_verified": True,
             "ok": True,
             "checks": {
-                "ordered_frames_and_real_adapter_prefill": {"ok": True},
+                "ordered_frames_and_real_adapter_prefill": {"ok": True, "consumed_registered_ids_ok": True},
                 "response_cancellation_and_recovery": {"ok": True},
-                "session_reset_epoch_isolation": {"ok": True},
+                "session_reset_epoch_isolation": {"ok": True, "negative_leakage_ok": True},
             },
         }
         with tempfile.TemporaryDirectory() as td:
@@ -2746,6 +2746,10 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("suite_c_false_native_verified", lambda d: d["suites"]["C"]["cohorts"][1]["records"][0].__setitem__("parity_vs_full", False)),
             ("suite_c_adaptive_marked_lossless", lambda d: d["suites"]["C"]["cohorts"][2].__setitem__("lossless_full_detail", True)),
             ("suite_d_cancel_mismatch", lambda d: d["suites"]["D"]["checks"]["response_cancellation_and_recovery"].__setitem__("ok", False)),
+            ("suite_d_prompt_id_proof_missing", lambda d: d["suites"]["D"].pop("prompt_id_proof_verified", None)),
+            ("suite_d_prompt_id_proof_false", lambda d: d["suites"]["D"].__setitem__("prompt_id_proof_verified", False)),
+            ("suite_d_consumed_ids_false", lambda d: d["suites"]["D"]["checks"]["ordered_frames_and_real_adapter_prefill"].__setitem__("consumed_registered_ids_ok", False)),
+            ("suite_d_negative_leakage_false", lambda d: d["suites"]["D"]["checks"]["session_reset_epoch_isolation"].__setitem__("negative_leakage_ok", False)),
         ):
             with self.subTest(w75m5m_mutation=label):
                 mut = json.loads(json.dumps(live_rep))
@@ -3184,6 +3188,40 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 mutate(mut)
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"d1f6aaec84 mutation {label} must fail closed")
+
+    def test_wave8d_turind8_env_i_smoke_receipt_and_tampers(self) -> None:
+        """Wave 8D: verify TurinD8 49d0c16ead env -i Card-4 smoke receipt arithmetic, highlight & tampers."""
+        p_smk = REPO_ROOT / "results/arcane-v2.11-universal-env-i-smoke-turind8.json"
+        if not p_smk.is_file():
+            self.skipTest("49d0c16ead TurinD8 env -i smoke receipt not present")
+        rep = audit.run_audit([(p_smk, "results/arcane-v2.11-universal-env-i-smoke-turind8.json")], "wave8d-env-i-smoke")
+        self.assertTrue(rep["summary"]["all_clean"], f"Wave 8C env -i smoke must audit cleanly: {rep['files']}")
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 15)
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "`results/arcane-v2.11-universal-env-i-smoke-turind8.json`",
+            "SHA256 2/2 root + 29/29 internal OK",
+            "env -i smoke-test.sh rc=0, 0 oneAPI leaks",
+            "9/9 serve/*.py imports",
+            "HTTP 200 60.61 t/s",
+            "SIGTERM=0.414s rc=0, faults=0",
+        ):
+            self.assertIn(tok, md, f"Wave 8C summary missing {tok!r}\n{md}")
+
+        base = json.loads(p_smk.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("oneapi_leak", lambda d: d["env_i_offline_smoke"].__setitem__("ldd_oneapi_leaks_with_bundled_lib", 1)),
+            ("missing_import", lambda d: d["env_i_serve_module_imports"].__setitem__("modules_passed", 8)),
+            ("e2e_tps_lie", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("e2e_completion_tok_s", 199.9)),
+            ("response_bytes_mismatch", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("response_bytes", 999)),
+            ("fault_delta_mismatch", lambda d: d["hygiene"].__setitem__("journal_fault_delta", 1)),
+            ("bad_tarball_sha", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "not-a-sha")),
+        ):
+            with self.subTest(wave8c_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave 8C mutation {label} must fail closed")
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
