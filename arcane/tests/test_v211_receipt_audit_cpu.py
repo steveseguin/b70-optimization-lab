@@ -1779,6 +1779,182 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"LFM2.5 mutation {label} must fail closed")
 
+    def test_wave_fr_799_comment9_dspark_ab_raw_sha_bijection_and_malformed(self) -> None:
+        """Wave FR / #799 c9: joint-forged comparison SHAs, raw-only SHA drift, swapped duplicate pair, malformed row."""
+        ab_rel = "results/dsv41-ep6-dspark-vs-plain-coding-turind8.json"
+        ab_path = REPO_ROOT / ab_rel
+        if not ab_path.is_file():
+            self.skipTest("dsv41-ep6-dspark-vs-plain-coding-turind8.json not present in checkout")
+        base = json.loads(ab_path.read_text(encoding="utf-8"))
+
+        def _joint_forge_shas(d: dict) -> None:
+            d["comparisons"][0]["plain_response_sha256"] = "0" * 64
+            d["comparisons"][0]["dspark_response_sha256"] = "0" * 64
+
+        def _raw_only_sha_drift(d: dict) -> None:
+            d["dspark_k5_4k"]["turns"][0]["response_sha256"] = "f" * 64
+
+        def _swapped_duplicate_pair(d: dict) -> None:
+            d["comparisons"][1] = json.loads(json.dumps(d["comparisons"][0]))
+
+        def _malformed_row(d: dict) -> None:
+            d["comparisons"][0] = {"rung": "4k", "kind": "codegen"}
+
+        for label, mutate in (
+            ("joint_forge_comparison_shas", _joint_forge_shas),
+            ("raw_only_dspark_sha_drift", _raw_only_sha_drift),
+            ("swapped_duplicate_same_count_pair", _swapped_duplicate_pair),
+            ("malformed_comparison_row", _malformed_row),
+        ):
+            with self.subTest(c9_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"#799 c9 mutation {label} must fail closed")
+
+    def test_wave_fr_qwen4_6x_burst_and_chaos_plus_generic_inkling_receipts(self) -> None:
+        """Wave FR: Qwen4 3,990.06 t/s burst & 4,170.06/4,257.49 t/s chaos receipts + generic Inkling-2-Mini 6x TP1."""
+        q_burst_rel = "results/qwen4-35b-a3b-xebit4-6x-tp1-burst-turind8.json"
+        q_chaos_rel = "results/qwen4-35b-a3b-xebit4-6x-tp1-96slot-chaos-turind8.json"
+        q_burst = REPO_ROOT / q_burst_rel
+        q_chaos = REPO_ROOT / q_chaos_rel
+        pairs: list[tuple[Path, str]] = []
+        if q_burst.is_file():
+            pairs.append((q_burst, q_burst_rel))
+        if q_chaos.is_file():
+            pairs.append((q_chaos, q_chaos_rel))
+        if not pairs:
+            self.skipTest("Qwen4 6x B70 burst/chaos receipts not present in checkout")
+
+        rep = audit.run_audit(pairs, "wave-fr-qwen4")
+        self.assertTrue(rep["summary"]["all_clean"], f"Qwen4 6x receipts must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        md = audit.render_summary_markdown(rep)
+        self.assertIn("### Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)", md)
+        if q_burst.is_file():
+            self.assertEqual(audit.classify_receipt(q_burst_rel), "Qwen4-35B-A3B 6x B70 Burst & Chaos")
+            self.assertIn("3,990.06 tok/s", md)
+            self.assertIn("464.88 tok/s", md)
+            self.assertIn("145/145 HTTP 200", md)
+        if q_chaos.is_file():
+            self.assertEqual(audit.classify_receipt(q_chaos_rel), "Qwen4-35B-A3B 6x B70 Burst & Chaos")
+            self.assertIn("4,170.06 tok/s", md)
+            self.assertIn("4,257.49 tok/s", md)
+            self.assertIn("3,099.32 tok/s", md)
+            self.assertIn("2,644.21 tok/s", md)
+            self.assertIn("480/480 HTTP 200", md)
+            self.assertIn("RSTs_isolated=12", md)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        for line in md[hl_start:hl_end].splitlines():
+            if line.startswith("| `results/qwen4-"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        if q_burst.is_file():
+            bdoc = json.loads(q_burst.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_anchor_decode", lambda d: d["arms"]["1x_card4_anchor"]["anchor_4k"].__setitem__("sustained_decode_tok_s_excl_first", 999.0)),
+                ("tamper_burst48_goodput", lambda d: d["arms"]["6x_tp1_s8_dblaze"]["bursts"]["burst48"].__setitem__("agg_decode_goodput_tok_s", 5555.0)),
+                ("tamper_totals_200", lambda d: d["totals"].__setitem__("http_200_count", 144)),
+            ):
+                with self.subTest(qwen4_burst_mutation=label):
+                    mut = json.loads(json.dumps(bdoc))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Qwen4 burst mutation {label} must fail closed")
+
+        if q_chaos.is_file():
+            cdoc = json.loads(q_chaos.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_chaos_goodput", lambda d: d["arms"]["6x_tp1_s8_dblaze_96"]["phases"]["burst96_rst"].__setitem__("agg_decode_goodput_tok_s", 9999.0)),
+                ("tamper_rst_isolated", lambda d: d["totals"].__setitem__("tcp_rst_aborts_isolated", 11)),
+                ("tamper_replica_delta", lambda d: d["arms"]["6x_tp1_s8_dblaze_96"]["phases"]["burst96_rst"].__setitem__("per_replica_requests_delta", [16, 16, 16, 16, 16, 15])),
+            ):
+                with self.subTest(qwen4_chaos_mutation=label):
+                    mut = json.loads(json.dumps(cdoc))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Qwen4 chaos mutation {label} must fail closed")
+
+        # Day-1 generic Inkling-2-Mini 6x TP1 burst + chaos receipt readiness
+        ink_rel = "results/inkling2-mini-6x-tp1-burst-chaos-turind8.json"
+        ink_doc = {
+            "wave": "b70-inkling-6x-tp1-burst-chaos-turind8",
+            "model": "Inkling-2-Mini-Q8_0",
+            "totals": {
+                "normal_requests": 4,
+                "http_200_count": 4,
+                "error_count": 0,
+                "tcp_rst_aborts_isolated": 1,
+                "worker_resets": 0,
+                "chaos_vram_drift_gib": 0.0,
+                "journal_fault_delta": 0,
+            },
+            "hygiene": {"journal_fault_delta": 0},
+            "arms": {
+                "6x_tp1_inkling": {
+                    "fdinfo_post_clean_total_gib": 42.0,
+                    "fdinfo_post_chaos_total_gib": 42.0,
+                    "chaos_vram_drift_gib": 0.0,
+                    "sigterm": {"sigterm_to_exit_s": 1.111, "returncode": 0},
+                    "phases": {
+                        "burst_clean": {
+                            "total_requests": 2,
+                            "rst_sent_count": 0,
+                            "http_200_count": 2,
+                            "stop_count": 2,
+                            "pass_count": 2,
+                            "error_count": 0,
+                            "wall_s": 1.0,
+                            "total_prompt_tokens": 200,
+                            "total_completion_tokens": 1000,
+                            "agg_decode_goodput_tok_s": 1000.0,
+                            "e2e_input_goodput_tok_s": 200.0,
+                            "ttft_p95_ms": 120.0,
+                            "per_replica_requests_delta": [1, 1, 0, 0, 0, 0],
+                            "aborts": [],
+                            "total_incl_aborts": 2,
+                            "requests": [
+                                {"http_status": 200, "prompt_tokens": 100, "completion_tokens": 500, "finish_reason": "stop", "pass": True, "errors": []},
+                                {"http_status": 200, "prompt_tokens": 100, "completion_tokens": 500, "finish_reason": "stop", "pass": True, "errors": []},
+                            ],
+                        },
+                        "burst_rst": {
+                            "total_requests": 2,
+                            "rst_sent_count": 1,
+                            "http_200_count": 2,
+                            "stop_count": 2,
+                            "pass_count": 2,
+                            "error_count": 0,
+                            "wall_s": 1.0,
+                            "total_prompt_tokens": 200,
+                            "total_completion_tokens": 980,
+                            "agg_decode_goodput_tok_s": 980.0,
+                            "e2e_input_goodput_tok_s": 200.0,
+                            "per_replica_requests_delta": [1, 1, 1, 0, 0, 0],
+                            "aborts": [{"rst_sent": True}],
+                            "total_incl_aborts": 3,
+                            "requests": [
+                                {"http_status": 200, "prompt_tokens": 100, "completion_tokens": 490, "finish_reason": "stop", "pass": True, "errors": []},
+                                {"http_status": 200, "prompt_tokens": 100, "completion_tokens": 490, "finish_reason": "stop", "pass": True, "errors": []},
+                            ],
+                        },
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pi = Path(td) / "inkling2-mini-6x-tp1-burst-chaos-turind8.json"
+            pi.write_text(json.dumps(ink_doc), encoding="utf-8")
+            self.assertEqual(audit.classify_receipt(ink_rel), "Inkling-2-Mini 6x B70 Burst & Chaos")
+            repi = audit.run_audit([(pi, ink_rel)], "wave-fr-inkling")
+            self.assertTrue(repi["summary"]["all_clean"], f"Generic Inkling-2-Mini receipt must pass: {repi['files']}")
+            mdi = audit.render_summary_markdown(repi)
+            self.assertIn("### Inkling-2-Mini (6x B70 Burst & Chaos)", mdi)
+            self.assertIn("clean=1,000.00 tok/s", mdi)
+            self.assertIn("chaos=980.00 tok/s", mdi)
+            self.assertIn("RSTs_isolated=1", mdi)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

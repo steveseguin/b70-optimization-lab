@@ -2396,18 +2396,43 @@ def lfm2_template_opens_think(template: str) -> bool:
     return "<|im_start|>assistant\\n<think>" in template or "<|im_start|>assistant\n<think>" in template
 
 
+def _qwen3_hybrid_no_think_template(template: str) -> bool:
+    """True when a Qwen3 chat template declares the official enable_thinking=false empty-think branch."""
+    return (template or "").replace("\r\n", "\n").rstrip().endswith(
+        "{%- if add_generation_prompt %}\n"
+        "    {{- '<|im_start|>assistant\\n' }}\n"
+        "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+        "    {%- endif %}\n"
+        "{%- endif %}")
+
+
+def _parse_thinking_flag(value: Any, field: str) -> bool:
+    """Parse a thinking/enable_thinking boolean or Anthropic-style {'type': 'enabled'|'disabled'|'adaptive'} dict."""
+    if isinstance(value, dict):
+        ttype = str(value.get("type") or "").strip().lower()
+        if ttype == "disabled":
+            return False
+        if ttype in ("enabled", "adaptive"):
+            return True
+        raise ChatRequestError(f"Unsupported {field}.type {value.get('type')!r}; expected enabled, disabled or adaptive")
+    return _parse_strict_bool(value, field)
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
     if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
         return False
     ctk = req.get("chat_template_kwargs")
-    if isinstance(ctk, dict) and "enable_thinking" in ctk:
-        value = ctk["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
-    if "enable_thinking" in req:
-        value = req["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is not None:
+        return _parse_strict_bool(ctk["enable_thinking"], "enable_thinking")
+    if req.get("enable_thinking") is not None:
+        return _parse_strict_bool(req["enable_thinking"], "enable_thinking")
+    if isinstance(ctk, dict) and ctk.get("thinking") is not None:
+        return _parse_thinking_flag(ctk["thinking"], "thinking")
+    if req.get("thinking") is not None:
+        return _parse_thinking_flag(req["thinking"], "thinking")
     raw_effort = None
     if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
         raw_effort = ctk.get("reasoning_effort")
@@ -2420,13 +2445,6 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, defaul
         return False
     if effort in ("low", "medium", "high", "on", "true", "1"):
         return True
-    thinking = req.get("thinking")
-    if isinstance(thinking, dict):
-        ttype = str(thinking.get("type") or "").strip().lower()
-        if ttype == "disabled":
-            return False
-        if ttype in ("enabled", "adaptive"):
-            return True
     req_model = str(req.get("model") or model_name).lower()
     if req_model.endswith("-chat"):
         return False
@@ -3366,17 +3384,21 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
     effort = "medium" if muse and str(raw_effort).strip().lower() == "medium" else normalize_reasoning_effort(raw_effort)
 
     thinking: Any = None
-    if "enable_thinking" in ctk:
-        thinking = ctk["enable_thinking"]
-    elif "enable_thinking" in req:
-        thinking = req["enable_thinking"]
+    thinking_field = "enable_thinking"
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        if source.get(key) is not None:
+            thinking = source[key]
+            thinking_field = key
+            break
     if thinking is not None:
-        # An explicit enable_thinking wins on conflict (as _resolve_thinking always let it).
-        if not _parse_strict_bool(thinking, "enable_thinking"):
+        # An explicit enable_thinking/thinking switch wins on conflict (as _resolve_thinking always let it).
+        if not _parse_thinking_flag(thinking, thinking_field):
             return "low" if muse else "off"
         return effort if effort not in (None, "off") else "high"
     if muse:
-        return "low" if effort == "off" else effort or "xhigh"
+        if effort == "off" or (effort is None and str(req.get("model") or "").lower().endswith("-chat")):
+            return "low"
+        return effort or "xhigh"
     if effort is not None:
         return effort
     return "off"
@@ -14304,13 +14326,7 @@ class _RealtimeTurn:
                 # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
                 # branch, not a model name or a mention of <think> in the history renderer.
                 if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
-                        and (self.chat_template or "").replace("\r\n", "\n").rstrip().endswith(
-                            "{%- if add_generation_prompt %}\n"
-                            "    {{- '<|im_start|>assistant\\n' }}\n"
-                            "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
-                            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
-                            "    {%- endif %}\n"
-                            "{%- endif %}")):
+                        and _qwen3_hybrid_no_think_template(self.chat_template or "")):
                     # Replay the same empty marker after prior role headers. Otherwise the next
                     # KP misses even the system prefix. Never splice markup into user content.
                     header = [("<|im_start|>", True), ("assistant\n", False)]
@@ -17004,6 +17020,11 @@ def make_http_handler(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
                             qwen35_chat_framing=qwen35_chat_framing,
                         )
+                        if (eng.arch == "qwen3"
+                                and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
+                                and _qwen3_hybrid_no_think_template(chat_template or "")
+                                and (json_cmd is not None or not _resolve_thinking("qwen35", req, model_name, default=True))):
+                            segs.extend([("<think>", True), ("\n\n", False), ("</think>", True), ("\n\n", False)])
                     if not native_chat:
                         segs = tool_prompt.segments(segs)
                         prompt_ids = (

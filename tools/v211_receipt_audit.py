@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ast
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -71,6 +72,8 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "wavefg", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
     ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "wavefa-wavefi", "wavefi", "autoclamp", "sigterm", "env-i", "waveel")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
+    ("Qwen4-35B-A3B 6x B70 Burst & Chaos", ("qwen4-35b", "qwen4-")),
+    ("Inkling-2-Mini 6x B70 Burst & Chaos", ("inkling2-", "inkling-")),
     ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-", "lfm25-")),
     ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
     ("4x B70 EP4", ("ep4",)),
@@ -2826,14 +2829,51 @@ def _check_dspark_vs_plain_ab_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile DSpark vs plain A/B comparisons[] & totals directly against raw plain_<rung>/dspark_k5_<rung> turns."""
+    """Reconcile DSpark vs plain A/B comparisons[] & totals directly against raw plain_<rung>/dspark_k5_<rung> turns (#799)."""
     comps = node.get("comparisons")
     arms_meta = node.get("arms_meta")
-    if not (isinstance(comps, list) and comps and isinstance(arms_meta, dict)):
+    has_ab_arms = any(str(k).startswith("plain_") for k in node) and any(str(k).startswith("dspark_k5_") for k in node)
+    if not (isinstance(comps, list) and (isinstance(arms_meta, dict) or has_ab_arms)):
         return
-    if not all(isinstance(c, dict) and "plain_decode_tok_s" in c and "dspark_decode_tok_s" in c for c in comps):
+    if not comps:
+        stats["checks"] += 1
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=f"{loc}.comparisons",
+                message="DSpark vs plain A/B receipt has empty comparisons[]",
+            )
+        )
         return
 
+    # Index all raw plain_<rung>.turns and dspark_k5_<rung>.turns with strict non-empty unique req_id enforcement.
+    raw_plain: dict[str, dict[str, Any]] = {}
+    raw_dspark: dict[str, dict[str, Any]] = {}
+    for k, blk in node.items():
+        ks = str(k)
+        if not (isinstance(blk, dict) and isinstance(blk.get("turns"), list)):
+            continue
+        target_map = raw_plain if ks.startswith("plain_") else (raw_dspark if ks.startswith("dspark_k5_") else None)
+        if target_map is None:
+            continue
+        for ti, turn in enumerate(blk["turns"]):
+            stats["checks"] += 1
+            if not isinstance(turn, dict):
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.{ks}.turns[{ti}]", message="Non-dict raw turn in A/B arm"))
+                continue
+            rid = turn.get("req_id")
+            if not isinstance(rid, str) or not rid.strip():
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.{ks}.turns[{ti}].req_id", message="Missing or empty req_id in raw A/B turn"))
+                continue
+            if rid in target_map:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.{ks}.turns[{ti}].req_id", message=f"Duplicate req_id {rid!r} in {ks}.turns"))
+                continue
+            stats["passed"] += 1
+            target_map[rid] = turn
+
+    expected_pair_ids = set(raw_plain.keys()) & set(raw_dspark.keys())
+    seen_comp_ids: set[str] = set()
     recomp_passed = 0
     recomp_parity = 0
     dec_speedups: list[float] = []
@@ -2841,22 +2881,33 @@ def _check_dspark_vs_plain_ab_block(
 
     for idx, c in enumerate(comps):
         cloc = f"{loc}.comparisons[{idx}]"
-        rung = str(c.get("rung") or "")
-        kind = str(c.get("kind") or "")
-        req_id = f"{rung}_{kind}"
-        p_blk = node.get(f"plain_{rung}")
-        d_blk = node.get(f"dspark_k5_{rung}")
-        p_turn = next(
-            (t for t in (p_blk.get("turns") if isinstance(p_blk, dict) and isinstance(p_blk.get("turns"), list) else [])
-             if isinstance(t, dict) and t.get("req_id") == req_id),
-            None,
-        )
-        d_turn = next(
-            (t for t in (d_blk.get("turns") if isinstance(d_blk, dict) and isinstance(d_blk.get("turns"), list) else [])
-             if isinstance(t, dict) and t.get("req_id") == req_id),
-            None,
-        )
         stats["checks"] += 1
+        if not isinstance(c, dict) or "plain_decode_tok_s" not in c or "dspark_decode_tok_s" not in c:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=cloc,
+                    message="Malformed DSpark vs plain comparison row (missing dict or decode rate keys)",
+                )
+            )
+            continue
+        rung = str(c.get("rung") or "").strip()
+        kind = str(c.get("kind") or "").strip()
+        req_id = f"{rung}_{kind}" if (rung and kind) else ""
+        if not req_id or req_id in seen_comp_ids:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=cloc,
+                    message=f"Missing or duplicate comparison pair req_id={req_id!r}",
+                )
+            )
+            continue
+        seen_comp_ids.add(req_id)
+        p_turn = raw_plain.get(req_id)
+        d_turn = raw_dspark.get(req_id)
         if p_turn is None or d_turn is None:
             findings.append(
                 AuditFinding(
@@ -2964,15 +3015,54 @@ def _check_dspark_vs_plain_ab_block(
                     elif rk == "total_e2e_speedup_x":
                         e2e_speedups.append(float(c[rk]))
 
-        # Parity & pass booleans
+        # Visible output parity & summary-vs-raw SHA-256 binding (#799 comment #9)
         p_sha = c.get("plain_response_sha256")
         d_sha = c.get("dspark_response_sha256")
-        if isinstance(p_sha, str) and isinstance(d_sha, str) and isinstance(c.get("exact_greedy_parity"), bool):
-            eq_sha = p_sha == d_sha
-            if eq_sha:
+        raw_p_sha = p_turn.get("response_sha256")
+        raw_d_sha = d_turn.get("response_sha256")
+        for ck, comp_sha, raw_sha, raw_turn, arm_lbl in (
+            ("plain_response_sha256", p_sha, raw_p_sha, p_turn, "plain"),
+            ("dspark_response_sha256", d_sha, raw_d_sha, d_turn, "dspark"),
+        ):
+            if comp_sha is not None or raw_sha is not None:
+                stats["checks"] += 1
+                if isinstance(comp_sha, str) and isinstance(raw_sha, str) and comp_sha == raw_sha:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{ck}",
+                            message=f"{ck}={comp_sha!r} != raw {arm_lbl}.response_sha256={raw_sha!r}",
+                        )
+                    )
+            rt = raw_turn.get("response_text")
+            if isinstance(rt, str) and rt and raw_turn.get("finish_reason") != "tool_calls" and isinstance(raw_sha, str):
+                stats["checks"] += 1
+                recomp_sha = hashlib.sha256(rt.encode("utf-8")).hexdigest()
+                if recomp_sha == raw_sha:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{ck}",
+                            message=f"raw {arm_lbl}.response_sha256={raw_sha!r} != sha256(response_text)={recomp_sha!r}",
+                        )
+                    )
+        if isinstance(raw_p_sha, str) and isinstance(raw_d_sha, str) and isinstance(c.get("exact_greedy_parity"), bool):
+            vis_eq = (
+                raw_p_sha == raw_d_sha
+                and p_turn.get("response_text") == d_turn.get("response_text")
+                and p_turn.get("tool_name") == d_turn.get("tool_name")
+                and p_turn.get("tool_args") == d_turn.get("tool_args")
+            )
+            if vis_eq:
                 recomp_parity += 1
             stats["checks"] += 1
-            if eq_sha == c["exact_greedy_parity"]:
+            if vis_eq == c["exact_greedy_parity"]:
                 stats["passed"] += 1
             else:
                 findings.append(
@@ -2980,7 +3070,7 @@ def _check_dspark_vs_plain_ab_block(
                         check="arithmetic",
                         severity="error",
                         location=f"{cloc}.exact_greedy_parity",
-                        message=f"exact_greedy_parity={c['exact_greedy_parity']} contradicts response sha256 equality ({eq_sha})",
+                        message=f"exact_greedy_parity={c['exact_greedy_parity']} contradicts raw visible output parity ({vis_eq})",
                     )
                 )
 
@@ -3001,12 +3091,28 @@ def _check_dspark_vs_plain_ab_block(
                     )
                 )
 
+    # Exact 1-to-1 bijection between comparisons[] and all matched raw turn pairs
+    stats["checks"] += 1
+    if seen_comp_ids == expected_pair_ids and len(comps) == len(expected_pair_ids):
+        stats["passed"] += 1
+    else:
+        missing_ids = sorted(expected_pair_ids - seen_comp_ids)
+        extra_ids = sorted(seen_comp_ids - expected_pair_ids)
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=f"{loc}.comparisons",
+                message=f"comparisons[] bijection mismatch (missing={missing_ids}, extra={extra_ids}, len={len(comps)} vs expected={len(expected_pair_ids)})",
+            )
+        )
+
     tot = node.get("totals")
     if isinstance(tot, dict):
         for fld, recomp in (
-            ("total_requests", 2 * len(comps)),
+            ("total_requests", 2 * len(expected_pair_ids)),
             ("passed_requests", recomp_passed),
-            ("exact_greedy_parity_total", len(comps)),
+            ("exact_greedy_parity_total", len(expected_pair_ids)),
             ("exact_greedy_parity_count", recomp_parity),
         ):
             if fld in tot and tot[fld] is not None:
@@ -3038,6 +3144,168 @@ def _check_dspark_vs_plain_ab_block(
                         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.totals.{fld}", message=f"Non-numeric {fld}={tot[fld]!r}"))
                     else:
                         _verify_close(float(tot[fld]), recomp, 0.02, f"{loc}.totals.{fld}", f"ab_{fld}", "comparisons", stats, findings, verified)
+
+
+def _check_6x_tp1_burst_and_chaos_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile 6x TP1 burst & TCP-RST chaos receipts (Qwen4-35B-A3B, Inkling-2-Mini, etc.) against raw arms."""
+    arms = node.get("arms")
+    if not (isinstance(arms, dict) and arms) or isinstance(node.get("head_to_head_highlights"), dict):
+        return
+    has_burst_or_phase = any(
+        isinstance(av, dict)
+        and any(
+            isinstance(pv, dict) and isinstance(pv.get("requests"), list) and pv["requests"]
+            for ck in ("bursts", "phases")
+            if isinstance(av.get(ck), dict)
+            for pv in av[ck].values()
+        )
+        for av in arms.values()
+    )
+    if not has_burst_or_phase:
+        return
+
+    total_normal_reqs = 0
+    total_http_200 = 0
+    total_errors = 0
+    total_rst_aborts = 0
+    arm_chaos_drifts: list[float] = []
+
+    for ak, av in arms.items():
+        if not isinstance(av, dict):
+            continue
+        aloc = f"{loc}.arms.{ak}"
+
+        # Optional 1x anchor turn(s) (e.g., anchor_4k)
+        for fk, fv in av.items():
+            if not (str(fk).startswith("anchor") and isinstance(fv, dict) and "prompt_tokens" in fv):
+                continue
+            floc = f"{aloc}.{fk}"
+            total_normal_reqs += 1
+            if fv.get("http_status") == 200:
+                total_http_200 += 1
+            if fv.get("errors"):
+                total_errors += len(fv["errors"])
+            ct = fv.get("completion_tokens")
+            dec_ms = fv.get("decode_span_ms")
+            ttft_ms = fv.get("ttft_ms")
+            tot_ms = fv.get("total_ms")
+            rep_dec = fv.get("sustained_decode_tok_s_excl_first")
+            if rep_dec is not None:
+                if not (_is_num(rep_dec) and _is_int(ct) and int(ct) > 1 and _is_num(dec_ms) and float(dec_ms) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{floc}.sustained_decode_tok_s_excl_first", message=f"Invalid anchor decode rate={rep_dec!r}"))
+                else:
+                    recomp_dec = (int(ct) - 1) / (float(dec_ms) / 1000.0)
+                    _verify_close(float(rep_dec), recomp_dec, max(0.25, 0.005 * abs(recomp_dec)), f"{floc}.sustained_decode_tok_s_excl_first", "turn_sustained_decode_tok_s", f"({int(ct)}-1)/({float(dec_ms):.2f}ms/1000)", stats, findings, verified)
+            if _is_num(tot_ms) and _is_num(ttft_ms) and _is_num(dec_ms):
+                recomp_tot = float(ttft_ms) + float(dec_ms)
+                _verify_close(float(tot_ms), recomp_tot, max(0.1, 0.002 * abs(recomp_tot)), f"{floc}.total_ms", "turn_total_ms", "ttft+decode", stats, findings, verified)
+            ast_v = fv.get("ast_verdict")
+            if isinstance(ast_v, dict) and ast_v.get("status") == "PASS":
+                vc, vp = ast_v.get("vectors_checked"), ast_v.get("vectors_passed")
+                stats["checks"] += 1
+                if _is_int(vc) and _is_int(vp) and int(vc) > 0 and int(vp) == int(vc):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{floc}.ast_verdict", message=f"AST PASS requires vectors_passed==vectors_checked>0 (got {vp!r}/{vc!r})"))
+
+        # Chaos VRAM drift reconciliation per arm
+        if _is_num(av.get("chaos_vram_drift_gib")):
+            arm_chaos_drifts.append(float(av["chaos_vram_drift_gib"]))
+            if _is_num(av.get("fdinfo_post_chaos_total_gib")) and _is_num(av.get("fdinfo_post_clean_total_gib")):
+                recomp_drift = float(av["fdinfo_post_chaos_total_gib"]) - float(av["fdinfo_post_clean_total_gib"])
+                _verify_close(float(av["chaos_vram_drift_gib"]), recomp_drift, 0.02, f"{aloc}.chaos_vram_drift_gib", "chaos_vram_drift_gib", "post_chaos-post_clean", stats, findings, verified)
+
+        # Bursts & Phases dicts
+        for container_k in ("bursts", "phases"):
+            cdict = av.get(container_k)
+            if not isinstance(cdict, dict):
+                continue
+            for pk, pv in cdict.items():
+                if not isinstance(pv, dict):
+                    continue
+                reqs = pv.get("requests")
+                if not (isinstance(reqs, list) and reqs and all(isinstance(r, dict) for r in reqs)):
+                    continue
+                ploc = f"{aloc}.{container_k}.{pk}"
+                total_normal_reqs += len(reqs)
+                total_http_200 += sum(1 for r in reqs if r.get("http_status") == 200)
+                total_errors += sum(1 for r in reqs if r.get("errors"))
+
+                aborts = pv.get("aborts")
+                rst_cnt = pv.get("rst_sent_count")
+                if isinstance(aborts, list):
+                    recomp_rst = sum(1 for a in aborts if isinstance(a, dict) and a.get("rst_sent") is True)
+                    total_rst_aborts += recomp_rst
+                    if rst_cnt is not None:
+                        stats["checks"] += 1
+                        if _is_int(rst_cnt) and int(rst_cnt) == recomp_rst == len(aborts):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.rst_sent_count", message=f"rst_sent_count={rst_cnt!r} != aborts({len(aborts)}, rst_sent={recomp_rst})"))
+                    if "total_incl_aborts" in pv and pv["total_incl_aborts"] is not None:
+                        stats["checks"] += 1
+                        if _is_int(pv["total_incl_aborts"]) and int(pv["total_incl_aborts"]) == len(reqs) + len(aborts):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.total_incl_aborts", message=f"total_incl_aborts={pv['total_incl_aborts']!r} != {len(reqs)}+{len(aborts)}"))
+                elif _is_int(rst_cnt):
+                    total_rst_aborts += int(rst_cnt)
+
+                rep_delta = pv.get("per_replica_requests_delta")
+                if isinstance(rep_delta, list) and all(_is_int(x) for x in rep_delta):
+                    expected_disp = len(reqs) + (len(aborts) if isinstance(aborts, list) else 0)
+                    stats["checks"] += 1
+                    if sum(int(x) for x in rep_delta) == expected_disp:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.per_replica_requests_delta", message=f"sum(per_replica_requests_delta)={sum(int(x) for x in rep_delta)} != {expected_disp}"))
+
+                if "stop_count" in pv and pv["stop_count"] is not None:
+                    recomp_stop = sum(1 for r in reqs if r.get("finish_reason") == "stop")
+                    stats["checks"] += 1
+                    if _is_int(pv["stop_count"]) and int(pv["stop_count"]) == recomp_stop:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.stop_count", message=f"stop_count={pv['stop_count']!r} != recomputed {recomp_stop}"))
+
+                per_user_rates = [float(r["per_user_decode_tok_s"]) for r in reqs if _is_num(r.get("per_user_decode_tok_s"))]
+                if len(per_user_rates) == len(reqs):
+                    for fk, recomp_v, mname in (
+                        ("per_user_decode_mean_tok_s", sum(per_user_rates) / len(per_user_rates), "burst_per_user_decode_mean"),
+                        ("per_user_decode_min_tok_s", min(per_user_rates), "burst_per_user_decode_min"),
+                        ("per_user_decode_max_tok_s", max(per_user_rates), "burst_per_user_decode_max"),
+                    ):
+                        if fk in pv and _is_num(pv[fk]):
+                            _verify_close(float(pv[fk]), recomp_v, 0.15, f"{ploc}.{fk}", mname, f"from {len(reqs)} requests", stats, findings, verified)
+
+    tot = node.get("totals")
+    if isinstance(tot, dict):
+        for fld, recomp in (
+            ("total_requests", total_normal_reqs),
+            ("normal_requests", total_normal_reqs),
+            ("http_200_count", total_http_200),
+            ("error_count", total_errors),
+            ("tcp_rst_aborts_isolated", total_rst_aborts),
+        ):
+            if fld in tot and tot[fld] is not None:
+                stats["checks"] += 1
+                if _is_int(tot[fld]) and int(tot[fld]) == recomp:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.totals.{fld}", message=f"totals.{fld}={tot[fld]!r} != recomputed {recomp}"))
+        if "chaos_vram_drift_gib" in tot and tot["chaos_vram_drift_gib"] is not None and arm_chaos_drifts:
+            if not _is_num(tot["chaos_vram_drift_gib"]):
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.totals.chaos_vram_drift_gib", message=f"Non-numeric chaos_vram_drift_gib={tot['chaos_vram_drift_gib']!r}"))
+            else:
+                _verify_close(float(tot["chaos_vram_drift_gib"]), max(arm_chaos_drifts), 0.02, f"{loc}.totals.chaos_vram_drift_gib", "totals_chaos_vram_drift_gib", "max(arm_drifts)", stats, findings, verified)
 
 
 def _check_lfm25_burst_and_dspark_ab_block(
@@ -3292,6 +3560,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_muse_h2h_block(node, loc, stats, findings, verified)
             _check_dspark_vs_plain_ab_block(node, loc, stats, findings, verified)
             _check_lfm25_burst_and_dspark_ab_block(node, loc, stats, findings, verified)
+            _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -5460,9 +5729,9 @@ def extract_wave8_highlights(
         s_parts: list[str] = []
         if _is_num(b384_1.get("agg_decode_goodput_tok_s")) and _is_num(b384_2.get("agg_decode_goodput_tok_s")):
             s_parts.append(
-                f"6x TP1 burst24 peak={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
+                f"6x TP1 burst24 capped_gen={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
                 f"{_fmt_num(b384_2['agg_decode_goodput_tok_s'])} tok/s "
-                f"(max384, p50={_fmt_num(b384_1.get('per_user_decode_p50_tok_s'))}/"
+                f"(max384, 0/24 stop, 0 visible bytes, p50={_fmt_num(b384_1.get('per_user_decode_p50_tok_s'))}/"
                 f"{_fmt_num(b384_2.get('per_user_decode_p50_tok_s'))} tok/s, "
                 f"{b384_1.get('http_200_count')}/{b384_1.get('total_requests')} HTTP 200)"
             )
@@ -5471,7 +5740,7 @@ def extract_wave8_highlights(
             tok_s = f"{int(tok_ct):,} tok" if _is_int(tok_ct) else f"{tok_ct} tok"
             s_parts.append(
                 f"sustained={_fmt_num(b1536['agg_decode_goodput_tok_s'])} tok/s "
-                f"(max1536, {tok_s}, stop={b1536.get('stop_count')}/{b1536.get('total_requests')})"
+                f"(max1536, {tok_s}, stop/pass={b1536.get('stop_count')}/{b1536.get('total_requests')})"
             )
         if _is_num(t4k.get("sustained_decode_tok_s_excl_first")) and _is_num(t16k.get("sustained_decode_tok_s_excl_first")):
             ast4 = t4k.get("ast_verdict") if isinstance(t4k.get("ast_verdict"), dict) else {}
@@ -5502,11 +5771,145 @@ def extract_wave8_highlights(
                 + (" with exact_token_parity=False under balanced p_min=0.000" if any_mismatch else "")
             )
         if b384_1:
-            cav_parts.append("burst24 max384 runs are length-capped (pass_count=0)")
+            cav_parts.append("#805 burst24 max384 is aggregate capped raw token generation (0/24 stop, 0 visible bytes), not verified goodput; max1536 has 20/24 length-capped")
         highlights.append({
             "group": "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
             "rel_path": rel_path,
             "label": "6x TP1 Burst24 & 1x Plain / DSpark A/B",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_parts),
+        })
+
+    # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos)
+    arms_6x = data.get("arms")
+    if (
+        isinstance(arms_6x, dict)
+        and not isinstance(data.get("head_to_head_highlights"), dict)
+        and any(
+            isinstance(av, dict)
+            and any(
+                isinstance(pv, dict) and isinstance(pv.get("requests"), list) and pv["requests"]
+                for ck in ("bursts", "phases")
+                if isinstance(av.get(ck), dict)
+                for pv in av[ck].values()
+            )
+            for av in arms_6x.values()
+        )
+    ):
+        model_s = str(data.get("model") or "")
+        is_qwen4 = "qwen4" in model_s.lower() or "qwen4" in name_low
+        is_inkling = "inkling" in model_s.lower() or "inkling" in name_low
+        grp = (
+            "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
+            if is_qwen4
+            else ("Inkling-2-Mini (6x B70 Burst & Chaos)" if is_inkling else "6x B70 TP1 Burst & Chaos")
+        )
+        tot = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+        hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+        has_chaos = any(isinstance(av, dict) and isinstance(av.get("phases"), dict) for av in arms_6x.values())
+        s_parts: list[str] = []
+        cav_parts: list[str] = []
+        sig_times: list[str] = []
+
+        for ak, av in arms_6x.items():
+            if not isinstance(av, dict):
+                continue
+            sig = av.get("sigterm") if isinstance(av.get("sigterm"), dict) else {}
+            if _is_num(sig.get("sigterm_to_exit_s")):
+                sig_times.append(f"{float(sig['sigterm_to_exit_s']):.3f}s")
+
+            # 1x anchor
+            for fk, fv in av.items():
+                if str(fk).startswith("anchor") and isinstance(fv, dict) and _is_num(fv.get("sustained_decode_tok_s_excl_first")):
+                    ast_v = fv.get("ast_verdict") if isinstance(fv.get("ast_verdict"), dict) else {}
+                    ast_s = f", AST {ast_v.get('vectors_passed')}/{ast_v.get('vectors_checked')} PASS" if ast_v.get("status") == "PASS" else ""
+                    s_parts.append(f"1x anchor={_fmt_num(fv['sustained_decode_tok_s_excl_first'])} tok/s ({fv.get('prompt_tokens')} pt{ast_s})")
+
+            # Multi-burst arms (e.g., s4/s8 burst24/burst48)
+            bursts = av.get("bursts")
+            if isinstance(bursts, dict):
+                best_k, best_b = max(
+                    ((bk, bv) for bk, bv in bursts.items() if isinstance(bv, dict) and _is_num(bv.get("agg_decode_goodput_tok_s"))),
+                    key=lambda kv: float(kv[1]["agg_decode_goodput_tok_s"]),
+                    default=(None, None),
+                )
+                if best_b is not None:
+                    s_parts.append(
+                        f"{ak} {best_k}={_fmt_num(best_b['agg_decode_goodput_tok_s'])} tok/s "
+                        f"({best_b.get('http_200_count')}/{best_b.get('total_requests')} HTTP 200, "
+                        f"stop={best_b.get('stop_count')}/{best_b.get('total_requests')}, "
+                        f"TTFT p50={_fmt_num(best_b.get('ttft_p50_ms'))} ms, p95={_fmt_num(best_b.get('ttft_p95_ms'))} ms)"
+                    )
+
+            # Chaos phase arms (clean + rst + post_chaos)
+            phases = av.get("phases")
+            if isinstance(phases, dict):
+                clean_p = [
+                    (pk, pv) for pk, pv in phases.items()
+                    if isinstance(pv, dict) and "clean" in str(pk).lower() and _is_num(pv.get("agg_decode_goodput_tok_s"))
+                ]
+                rst_p = [
+                    (pk, pv) for pk, pv in phases.items()
+                    if isinstance(pv, dict)
+                    and "post_" not in str(pk).lower()
+                    and (
+                        "_rst" in str(pk).lower()
+                        or "chaos" in str(pk).lower()
+                        or (_is_int(pv.get("rst_sent_count")) and int(pv["rst_sent_count"]) > 0)
+                    )
+                    and _is_num(pv.get("agg_decode_goodput_tok_s"))
+                ]
+                post_p = next(
+                    (pv for pk, pv in phases.items() if isinstance(pv, dict) and "post_" in str(pk).lower()),
+                    None,
+                )
+                arm_bits: list[str] = []
+                if clean_p:
+                    pk, pv = max(clean_p, key=lambda kv: float(kv[1]["agg_decode_goodput_tok_s"]))
+                    arm_bits.append(
+                        f"clean={_fmt_num(pv['agg_decode_goodput_tok_s'])} tok/s "
+                        f"({pv.get('http_200_count')}/{pv.get('total_requests')} HTTP 200, "
+                        f"stop={pv.get('stop_count')}/{pv.get('total_requests')}, TTFT p95={_fmt_num(pv.get('ttft_p95_ms'))} ms)"
+                    )
+                if rst_p:
+                    pk, pv = max(rst_p, key=lambda kv: float(kv[1]["agg_decode_goodput_tok_s"]))
+                    arm_bits.append(
+                        f"chaos={_fmt_num(pv['agg_decode_goodput_tok_s'])} tok/s "
+                        f"({pv.get('http_200_count')}/{pv.get('total_requests')} survivors, {pv.get('rst_sent_count')} RSTs)"
+                    )
+                if isinstance(post_p, dict) and _is_num(post_p.get("per_user_decode_p50_tok_s")):
+                    arm_bits.append(
+                        f"post-chaos p50={_fmt_num(post_p['per_user_decode_p50_tok_s'])} tok/s / "
+                        f"{_fmt_num(post_p.get('ttft_p50_ms'))} ms TTFT"
+                    )
+                if arm_bits:
+                    s_parts.append(f"{ak}: {', '.join(arm_bits)}")
+
+        tot_req = tot.get("normal_requests", tot.get("total_requests"))
+        if tot_req is not None and tot.get("http_200_count") is not None:
+            tot_s = f"{tot['http_200_count']}/{tot_req} HTTP 200, errors={tot.get('error_count', 0)}, resets={tot.get('worker_resets', 0)}"
+            if tot.get("tcp_rst_aborts_isolated"):
+                tot_s += f", RSTs_isolated={tot['tcp_rst_aborts_isolated']}, drift={_fmt_num(tot.get('chaos_vram_drift_gib'))} GiB"
+            s_parts.append(tot_s)
+        if sig_times:
+            s_parts.append(f"SIGTERM={'/'.join(sig_times)}, faults={hyg.get('journal_fault_delta', tot.get('journal_fault_delta', 0))}")
+
+        rej = data.get("slots16_dflash_plan_rejection")
+        if isinstance(rej, dict) and rej.get("returncode") is not None:
+            cav_parts.append(f"--dflash requires --slots 1..8 (--slots 16 rejected rc={rej['returncode']}); s8 burst96 queues 96 reqs across 48 slots")
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        if isinstance(verd.get("length_note"), str) and verd["length_note"].strip():
+            cav_parts.append(_sanitize_md_text(verd["length_note"], 160))
+
+        lbl = (
+            "6x TP1 96-Req Clean & TCP-RST Chaos"
+            if has_chaos
+            else "6x TP1 Burst (s4/s8) & 1x Anchor"
+        )
+        highlights.append({
+            "group": grp,
+            "rel_path": rel_path,
+            "label": lbl,
             "summary": "; ".join(s_parts),
             "caveat": "; ".join(cav_parts),
         })
@@ -6008,6 +6411,8 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "MiniCPM-o 5.5 Speech (Stage 5A-5F)",
         "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
         "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+        "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+        "Inkling-2-Mini (6x B70 Burst & Chaos)",
         "Muse-Glimmer-1.5 Multi-GPU & Chaos",
         "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
         "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
