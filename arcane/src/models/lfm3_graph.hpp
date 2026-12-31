@@ -15,6 +15,7 @@
 #endif
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
+#include "lfm3_host_cache_policy.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -553,6 +554,7 @@ public:
         is_lfm3 = cfg.arch == "lfm3";
         has_swa_pattern_ = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         validate_geometry(gguf);
+        think_tail_tokens_ = lfm3_hc::scan_gguf_think_tail_tokens(gguf.file.data, gguf.file.size, cfg.vocab_size);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         // Shared GQA iterates int positions in strides of 16, including its final increment.
         if (max_ctx > std::numeric_limits<int>::max() - 15)
@@ -799,6 +801,7 @@ public:
         lookup_.clear();
         lookup_hist_.clear();
         hc.on_reset();
+        last_cut_len_ = 0;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         const bool recovery = !vmm_healthy_;
         // Invalidate before even submitting the clears: memset itself can throw.
@@ -905,6 +908,7 @@ public:
                 // neither restores nor saves a host prefix snapshot; it runs plain chunks.
                 seq_had_picture_ = true;
                 hc.invalidate();
+                last_cut_len_ = 0;
                 hc.last = {};
                 const size_t chunk_size = size_t(std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK));
                 int32_t next_tok = -1;
@@ -917,7 +921,7 @@ public:
                 return next_tok;
             }
         }
-        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        return lfm3_prefill(tokens, n, max_chunk);
     }
     void finish_request() override {
         prof_report();
@@ -927,7 +931,7 @@ public:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
-        if (!seq_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!seq_had_picture_ && hc.active(1)) (void)lfm3_save_snapshot(/*next_tok=*/-1, last_cut_len_);
     }
 
     // ---- Wave-16P: LFM2-VL pictures (--vision <mmproj.gguf>, clip.projector_type lfm2 / lfm2v) ----
@@ -996,6 +1000,7 @@ public:
         dspark_stats_on_ = stats;
         hc.cache.configure(false, 0);   // see set_serve_mode
         hc.on_reset();
+        last_cut_len_ = 0;
         std::fprintf(stderr, "[LFM3] DSpark drafter %s on card %d: k=%d p_min=%.3f draft_mib=%.1f target_kv=%s "
                      "host_cache=off\n", path.c_str(), dev->card_idx, dspark_k_, double(dspark_pmin_),
                      double(dspark_->vram_bytes()) / double(1u << 20), q8_kv ? "q8_0" : "f16");
@@ -1285,6 +1290,135 @@ private:
 
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+    // hc_glue::save_snapshot for this one-rank graph. The saved entry holding the first protected_prefix_len tokens is
+    // never evicted to make room: the new snapshot is skipped instead when the budget cannot hold both.
+    bool lfm3_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
+        if (last_req_cancelled()) return false;   // finish_request() of a cancelled request
+        if (!hc.active(1) || !hc.hist_ok) return false;
+        const int pos = current_pos();
+        if (pos <= 0 || pos > max_ctx || static_cast<size_t>(pos) < hc.cache.min_tokens()) return false;
+        if (hc.hist.size() != static_cast<size_t>(pos)) return false;
+        const HostCacheKey key = hc_key();
+        size_t total = 0;
+        HostCacheEntry entry;
+        try {
+            total = hc_visit(0, pos, [](void*, size_t, size_t, bool) noexcept {});
+            if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok, protected_prefix_len))
+                return false;
+            entry.key = key;
+            entry.tokens = hc.hist;
+            entry.next_tok = next_tok;
+            entry.rank_blobs.resize(1);
+            entry.rank_blobs[0].resize(total);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        with_host_cache_copy_batch(hc_queue(0), [&] {
+            uint8_t* base = entry.rank_blobs[0].data();
+            const size_t got = hc_visit(0, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) {
+                hc_copy(0, /*to_dev=*/false, dev_ptr, base + off, bytes, vmm);
+            });
+            if (got != total) throw std::logic_error("host cache: snapshot size drift");
+        });
+        try {
+            return hc.cache.insert(std::move(entry), protected_prefix_len);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    // hc_glue::prefill plus one snapshot at the cut before the think tail, which the next turn's prompt still contains.
+    int32_t lfm3_prefill(const int32_t* tokens, size_t n, int max_chunk) {
+        hc.last = {};
+        set_last_prefill_cancelled(false);
+        last_cut_len_ = 0;
+        // Clear last_cut_len_ on any cancel or thrown exception so finish_request() never protects a stale cut.
+        struct CutGuard {
+            size_t& cut;
+            bool commit = false;
+            ~CutGuard() { if (!commit) cut = 0; }
+        } cut_guard{last_cut_len_};
+        if (!tokens || n == 0) return -1;
+        const int cur = current_pos();
+        if (n > static_cast<size_t>(std::max(0, max_ctx - cur)))
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        const int eff_chunk = std::max(1, std::min(max_chunk, MAX_PREFILL_CHUNK));
+        // Before the lookup: a full hit runs no chunk, and finish_request() must still protect the cut.
+        const size_t derived_cut = (hc.active(1) && cur == 0)
+                                       ? lfm3_hc::derive_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens())
+                                       : 0;
+        last_cut_len_ = derived_cut;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (hc.active(1) && cur == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    hc_glue::restore_snapshot(*this, *hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        hc.last.restored = restored;
+                        hc.last.evaluated = 0;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
+            }
+        }
+        if (restored < n) {
+            struct FutureGuard {
+                Lfm3Graph& g;
+                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+            } guard{*this};
+            const size_t cut = (derived_cut > restored) ? derived_cut : 0;   // 0 too when restored from the cut itself
+            size_t off = restored;
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
+                const size_t step = lfm3_hc::next_prefill_chunk_len(off, n, static_cast<size_t>(eff_chunk), cut);
+                const bool is_last = (off + step == n);
+                const size_t rem = n - (off + step);
+                set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                              ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+                next_tok = forward_chunk(tokens + off, static_cast<int>(step), is_last);
+                off += step;
+                if (cut > 0 && off == cut && hc.active(1) && !cancel_requested() &&
+                    static_cast<size_t>(current_pos()) == cut) {
+                    const double t0 = now_s();
+                    if (lfm3_save_snapshot(/*next_tok=*/-1, /*protected_prefix_len=*/0))
+                        hc.last.keep_ms += (now_s() - t0) * 1e3;
+                }
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, current_pos()) stay live on the device. No snapshot: its D2H copy would delay the reply.
+                set_last_prefill_cancelled(true);
+                hc.last.restored = restored;
+                hc.last.evaluated = off - restored;
+                return -1;
+            }
+            // A sampled or constrained pick is never stored (next_tok = -1), as in hc_glue::prefill.
+            if (hc.active(1) && static_cast<size_t>(current_pos()) == static_cast<size_t>(cur) + n) {
+                const double t0 = now_s();
+                if (lfm3_save_snapshot(sampling ? -1 : next_tok, last_cut_len_))
+                    hc.last.keep_ms += (now_s() - t0) * 1e3;
+            }
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        cut_guard.commit = true;
+        return next_tok;
     }
 
     // PromptLookup history never holds picture ids (>= vocab), so a draft can never propose one.
@@ -2308,6 +2442,10 @@ private:
     int32_t next_picture_id_ = kPictureId0;
     uint64_t picture_clock_ = 0;
     bool seq_had_picture_ = false;
+
+    // ---- Issue #817: snapshot before the think tail of the generation prompt (lfm3_host_cache_policy.hpp) ----
+    lfm3_hc::ThinkTailTokens think_tail_tokens_{};
+    size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
 
     const Pic* find_picture(int32_t id) const noexcept {
         if (id < kPictureId0 || picture_index_.empty()) return nullptr;
