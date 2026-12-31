@@ -426,9 +426,12 @@ def normalize_mtp_weights(raw: str | None) -> str | None:
     raise ValueError(f"--mtp-weights expects a .gguf file, .safetensors file, or shard directory: {path}")
 
 
-# Architectures whose native Arcane worker accepts an external --draft GGUF (universal_server.py DRAFT_ARCHS).
+# Architectures whose native Arcane worker accepts an external MTP --draft GGUF (universal_server.py DRAFT_ARCHS).
 DRAFT_UNIVERSAL_ARCHS = frozenset({"gemma4", "qwen35", "qwen35moe"})
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP drafter depth (universal_server.py --mtp 0..4 with --draft)
+# LFM2.5 MoE (lfm2moe) accepts an explicit opt-in DSpark --draft GGUF (--spec 1..7, one card, one slot; Issue #716).
+LFM_DSPARK_ARCHS = frozenset({"lfm2moe"})
+LFM_DSPARK_SPEC_MAX = 7
 
 
 def normalize_draft(raw: str | None) -> str | None:
@@ -1224,6 +1227,9 @@ def _preflight_universal_bundle(
     # Base architecture checks are shared with pull in ensure_universal_runtime.
     if arch == DEEPSEEK41_ARCH and draft:
         server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
+    elif arch in LFM_DSPARK_ARCHS and draft:
+        engine["LFM2.5 MoE DSpark --draft"] = (b"B70_LFM3_DSPARK_DRAFT",)
+        server["LFM2.5 MoE DSpark --draft"] = arch  # universal_server.py DRAFT_ARCHS
     elif arch == "muse-glimmer" and draft:
         engine["Muse DFlash-2"] = (b"muse-glimmer-dflash2",)
         server["Muse DFlash-2"] = "validate_muse_args"
@@ -2818,6 +2824,7 @@ class B70UniversalAdapter:
         if arch_low == DEEPSEEK41_ARCH:
             return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
         muse_depth = None
+        lfm_dspark_depth = None
         if arch_low == "muse-glimmer":
             self._validate_muse_gpus(opts.gpus)
             if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
@@ -2829,10 +2836,27 @@ class B70UniversalAdapter:
                 muse_depth = opts.spec
                 if type(muse_depth) is not int or not 1 <= muse_depth <= 15:
                     raise ValueError("Muse Glimmer --spec must be an integer in 1..15")
+        elif arch_low in LFM_DSPARK_ARCHS:
+            if opts.spec is not None and draft_path is None:
+                raise ValueError("LFM2.5 MoE (lfm2moe) --spec requires --draft <DSpark.gguf>")
+            if draft_path is not None:
+                if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
+                        or opts.mtp_tau_cum is not None or mtp_weights_path is not None):
+                    raise ValueError("LFM2.5 MoE (lfm2moe) has no MTP head. Use --draft with --spec 1..7.")
+                if opts.lookup:
+                    raise ValueError("LFM2.5 MoE (lfm2moe) --draft (DSpark) cannot be combined with --lookup > 0.")
+                if opts.use_vision is True:
+                    raise ValueError("LFM2.5 MoE (lfm2moe) --draft (DSpark) cannot be combined with --vision.")
+                if opts.spec is not None:
+                    lfm_dspark_depth = opts.spec
+                    if type(lfm_dspark_depth) is not int or not 1 <= lfm_dspark_depth <= LFM_DSPARK_SPEC_MAX:
+                        raise ValueError(
+                            f"LFM2.5 MoE (lfm2moe) --spec must be an integer in 1..{LFM_DSPARK_SPEC_MAX}"
+                        )
         elif opts.spec is not None:
             raise ValueError(
-                f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
-                "--dflash-spec (Qwen4 DFlash-2)"
+                f"--spec sets the DeepSeek-V4.1 DSpark depth (or LFM2.5 MoE DSpark / Muse DFlash-2 depth); "
+                f"arch='{arch_low}' uses --mtp (MTP drafters) or --dflash-spec (Qwen4 DFlash-2)"
             )
         if opts.slots is not None and (type(opts.slots) is not int or opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
@@ -2888,12 +2912,12 @@ class B70UniversalAdapter:
                 raise ValueError("--dflash cannot be combined with --mtp > 0, --mtp-adaptive or --mtp-weights")
             if eff_slots > 8:
                 raise ValueError(f"--dflash requires --slots 1..8 (got {eff_slots})")
-        if draft_path is not None and arch_low != "muse-glimmer":
+        if draft_path is not None and arch_low != "muse-glimmer" and arch_low not in LFM_DSPARK_ARCHS:
             if arch_low not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
                     f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or an Inkling-2 or Muse "
-                    f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights "
-                    "(or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
+                    f"DFlash-2 drafter, or a DeepSeek-V4.1 / LFM2.5 MoE DSpark drafter); got arch={entry.architecture!r}. "
+                    "Qwen4 uses --mtp / --mtp-weights (or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
                 )
             if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:
                 raise ValueError(f"Invalid --mtp {opts.mtp} with --draft; the MTP drafter depth is 0..{DRAFT_MTP_MAX}")
@@ -3184,6 +3208,10 @@ class B70UniversalAdapter:
                 if not _server_supports_flag(server_py, "--spec"):
                     raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
                 cmd.extend(["--spec", str(muse_depth)])
+            elif lfm_dspark_depth is not None:
+                if not _server_supports_flag(server_py, "--spec"):
+                    raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
+                cmd.extend(["--spec", str(lfm_dspark_depth)])
         if opts.use_omni:
             if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
                 raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
@@ -3212,7 +3240,11 @@ class B70UniversalAdapter:
                 "LFM2-VL or muse-glimmer); "
                 f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
             )
-        projector = _vision_projector(entry, eff_vision_opts, eligible=native_vision and eff_slots == 1)
+        projector = _vision_projector(
+            entry,
+            eff_vision_opts,
+            eligible=native_vision and eff_slots == 1 and not (arch_low in LFM_DSPARK_ARCHS and draft_path is not None),
+        )
         if projector:
             if eff_slots != 1:
                 raise ValueError(
@@ -3297,6 +3329,12 @@ class B70UniversalAdapter:
             else:
                 extra_lbl.append("spec=auto")
                 fidelity_badge += " | DFlash-2 k=auto(6,3..7)"
+        elif arch_low in LFM_DSPARK_ARCHS and draft_path is not None:
+            if lfm_dspark_depth is not None:
+                extra_lbl.append(f"spec={lfm_dspark_depth}")
+                fidelity_badge += f" | DSpark k={lfm_dspark_depth}"
+            else:
+                fidelity_badge += " | DSpark"
         if ple_path is not None:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
@@ -4361,6 +4399,10 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
                 path = entry.drafter_path
             else:
                 path = find_dspark_drafter(entry.local_path)
+        elif arch in LFM_DSPARK_ARCHS:
+            kind, source = "DSpark", "external"
+            if entry.drafter_path and Path(entry.drafter_path).is_file():
+                path = entry.drafter_path
         elif arch == "qwen4exp":
             if _auto_qwen4_dflash(entry.drafter_path):
                 kind, source, path = "DFlash-2", "external", entry.drafter_path

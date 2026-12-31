@@ -985,16 +985,37 @@ class WideMtpServingTest(unittest.TestCase):
                     self.assertNotIn(248054, prompt)
 
     def test_lfm2_native_chat_follows_template_think(self):
-        # Wave-16C: lfm2 / lfm2moe use the engine's native LFM chat encoder; the LFM2.5 template
-        # always opens <think>, so the request starts inside the reasoning block either way.
+        # LFM2.5's chat template always appends <think> even with TC 0. Default requests keep
+        # thinking enabled, while explicit disable switches (enable_thinking=False, reasoning_effort=none/off,
+        # reasoning.effort=none, thinking.type=disabled, -chat) pass TC 0 and close </think>\n in the prompt
+        # so the answer starts immediately with zero <think> waste.
         forced = '{{- "<|im_start|>assistant\\n<think>" -}}'
         plain = '{{- "<|im_start|>assistant\\n" -}}'
         body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
-        for arch, template, req_extra, expected in (
-            ("lfm2", forced, {}, True),
-            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, True),
-            ("lfm2", plain, {}, False),
-            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True),
+        close_ids = [199, ord("\n")]
+        tok = Mock(spec=["encode", "decode", "piece_bytes"])
+        tok.encode.side_effect = lambda text, parse_special=False: (
+            [199] if (parse_special and text == "</think>") else [ord(c) for c in text]
+        )
+        tok.decode.side_effect = lambda ids: "".join(chr(i) for i in ids if 0 <= i < 128)
+        tok.piece_bytes.side_effect = lambda tid: bytes([tid]) if 0 <= tid < 256 else b""
+        for arch, template, req_extra, expected_think, expect_closed in (
+            ("lfm2", forced, {}, True, False),
+            ("lfm2moe", forced, {}, True, False),
+            ("lfm2moe", forced, {"reasoning_effort": "high"}, True, False),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": True}}, True, False),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, False, True),
+            ("lfm2moe", forced, {"enable_thinking": False}, False, True),
+            ("lfm2moe", forced, {"reasoning_effort": "none"}, False, True),
+            ("lfm2moe", forced, {"reasoning_effort": "off"}, False, True),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"reasoning_effort": "none"}}, False, True),
+            ("lfm2moe", forced, {"reasoning": {"effort": "none"}}, False, True),
+            ("lfm2moe", forced, {"thinking": {"type": "disabled"}}, False, True),
+            ("lfm2moe", forced, {"model": "lfm2.5-24b-chat"}, False, True),
+            ("lfm2", forced, {"reasoning_effort": "none"}, False, True),
+            ("lfm2", plain, {}, False, False),
+            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True, False),
+            ("lfm2moe", plain, {"reasoning_effort": "none"}, False, False),
         ):
             seen = []
 
@@ -1003,12 +1024,37 @@ class WideMtpServingTest(unittest.TestCase):
                 return [1, 2, 3], []
 
             with (self.subTest(arch=arch, template=template, req=req_extra),
-                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop"))):
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as gen):
                 self.worker.arch = arch
                 self.worker.native_text_chat = "lfm2"
                 self.worker.encode_native_text_chat = encode
-                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template)
-                self.assertEqual(seen, [expected])
+                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template, tokenizer=tok)
+                self.assertEqual(seen, [expected_think])
+                prompt = gen.call_args.args[0]
+                self.assertEqual(prompt, [1, 2, 3, *close_ids] if expect_closed else [1, 2, 3])
+
+        # Verify /health reports thinking_control=True for LFM2.5 and generated answer stays in content (not reasoning).
+        self.worker.arch = "lfm2moe"
+        self.worker.native_text_chat = "lfm2"
+        self.worker.encode_native_text_chat = lambda messages, thinking: ([1, 2, 3], [])
+        health = json.loads(self.http("/health", chat_template=forced, tokenizer=tok))
+        self.assertTrue(health["client_capabilities"]["thinking_control"])
+
+        def emit_answer(prompt, max_tokens, stops, on_token, **_kw):
+            for ch in b"ANSWER":
+                on_token(ch)
+            return 6, "stop"
+
+        with patch.object(self.sched, "generate_with_reason", side_effect=emit_answer):
+            resp = json.loads(self.http(
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16, "reasoning_effort": "none"},
+                chat_template=forced,
+                tokenizer=tok,
+            ))
+        msg = resp["choices"][0]["message"]
+        self.assertEqual(msg["content"], "ANSWER")
+        self.assertIsNone(msg.get("reasoning_content"))
 
     def test_lfm2_chat_requires_native_encoder(self):
         body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
@@ -1163,6 +1209,21 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(server.spec_label("lookup", 4), "lookup(k=4)")
         self.assertEqual(server.spec_label("mtp", 3, True), "3+adaptive")
         self.assertEqual(server.spec_label("none", 0), "0")
+
+    def test_lfm2moe_dspark_draft(self):
+        # Issue #716: lfm2moe takes --draft <LFM2.5-24B-A2B-DSpark.gguf> [--spec 1..7], single slot only.
+        self.assertIn("lfm2moe", server.DRAFT_ARCHS)
+        server.validate_draft_arch("LFM2.5-24B-A2B-DSpark-F16.gguf", "lfm2moe")
+        for spec in (None, 1, 5, 7):
+            with self.subTest(spec=spec):
+                server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", spec, -1, 1)
+        with self.assertRaisesRegex(ValueError, "expected 1..7"):
+            server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", 8, -1, 1)
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", 5, -1, 2)
+        for bad_arch in ("lfm2", "lfm3", "deepseek2"):
+            with self.subTest(arch=bad_arch), self.assertRaisesRegex(ValueError, "lfm2moe"):
+                server.validate_draft_arch("LFM2.5-24B-A2B-DSpark-F16.gguf", bad_arch)
 
     def test_draft_mtp_and_spec_reach_the_engine_command(self):
         # The spawn path forwards --draft with --mtp (or --spec) unchanged; b70_engine validates the arch range.

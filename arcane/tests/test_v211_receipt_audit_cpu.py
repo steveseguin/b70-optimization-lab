@@ -1738,6 +1738,47 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"DSpark A/B mutation {label} must fail closed")
 
+    def test_wave_fq_lfm25_burst_and_dspark_ab_reconciliation_and_highlight(self) -> None:
+        """Wave FQ: LFM2.5-24B-A2B 6x TP1 burst24 (887.05 t/s) & 1x plain/DSpark A/B receipt passes & fails closed on tamper."""
+        lfm_rel = "results/lfm25-24b-dspark-and-6x-tp1-burst-turind8.json"
+        lfm_path = REPO_ROOT / lfm_rel
+        if not lfm_path.is_file():
+            self.skipTest("lfm25-24b-dspark-and-6x-tp1-burst-turind8.json not present in checkout")
+
+        self.assertEqual(audit.classify_receipt(lfm_rel), "#715 LFM2.5 Planar/DPAS")
+        rep = audit.run_audit([(lfm_path, lfm_rel)], "wave-fq-lfm25")
+        self.assertTrue(rep["summary"]["all_clean"], f"{lfm_rel} must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 40)
+
+        md = audit.render_summary_markdown(rep)
+        self.assertIn("### LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)", md)
+        self.assertIn("887.05/884.30 tok/s", md)
+        self.assertIn("860.94 tok/s", md)
+        self.assertIn("145.31 (4K) / 128.89 (16K) tok/s", md)
+        self.assertIn("direct DSpark k=5 slower than plain", md)
+        self.assertIn("exact_token_parity=False", md)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        for line in md[hl_start:hl_end].splitlines():
+            if line.startswith(f"| `{lfm_rel}` |"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        base = json.loads(lfm_path.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("tamper_1x_plain_decode", lambda d: d["part1a_1x_card4_http_plain"]["turns"]["4k"].__setitem__("sustained_decode_tok_s_excl_first", 299.0)),
+            ("tamper_dspark_decode_speedup", lambda d: d["part1b_1x_card4_direct_engine_dspark_ab"]["comparison"][0].__setitem__("decode_speedup_x", 2.5)),
+            ("tamper_dspark_parity", lambda d: d["part1b_1x_card4_direct_engine_dspark_ab"]["comparison"][1].__setitem__("exact_token_parity", True)),
+            ("tamper_burst_agg_goodput", lambda d: d["part2_6x_tp1_managed_b70d_bursts"]["burst24_max384_run1"]["burst24"].__setitem__("agg_decode_goodput_tok_s", 999.0)),
+            ("tamper_replica_delta_sum", lambda d: d["part2_6x_tp1_managed_b70d_bursts"]["burst24_max1536"]["burst24"].__setitem__("per_replica_requests_delta", [4, 4, 4, 4, 4, 3])),
+            ("tamper_stop_count", lambda d: d["part2_6x_tp1_managed_b70d_bursts"]["burst24_max1536"]["burst24"].__setitem__("stop_count", 24)),
+        ):
+            with self.subTest(lfm25_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"LFM2.5 mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

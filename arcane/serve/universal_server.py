@@ -2396,7 +2396,7 @@ def lfm2_template_opens_think(template: str) -> bool:
     return "<|im_start|>assistant\\n<think>" in template or "<|im_start|>assistant\n<think>" in template
 
 
-def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
+def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
     if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
@@ -2408,15 +2408,29 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
     if "enable_thinking" in req:
         value = req["enable_thinking"]
         return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
-    effort = str(req.get("reasoning_effort") or "").strip().lower()
+    raw_effort = None
+    if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
+        raw_effort = ctk.get("reasoning_effort")
+    elif req.get("reasoning_effort") is not None:
+        raw_effort = req.get("reasoning_effort")
+    elif isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
+        raw_effort = req["reasoning"].get("effort")
+    effort = str(raw_effort or "").strip().lower()
     if effort in ("none", "off", "disabled", "false", "0"):
         return False
     if effort in ("low", "medium", "high", "on", "true", "1"):
         return True
+    thinking = req.get("thinking")
+    if isinstance(thinking, dict):
+        ttype = str(thinking.get("type") or "").strip().lower()
+        if ttype == "disabled":
+            return False
+        if ttype in ("enabled", "adaptive"):
+            return True
     req_model = str(req.get("model") or model_name).lower()
     if req_model.endswith("-chat"):
         return False
-    return False
+    return default
 
 
 class ChatRequestError(ValueError):
@@ -5364,9 +5378,10 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
     """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
 
     --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
-    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the
-    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp). The depth is given once; b70_engine applies the
-    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
+    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4), the
+    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp) or the LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7,
+    one card, one slot, no --vision). The depth is given once; b70_engine applies the arch-specific range (and
+    ignores --mtp for Inkling-2, which has no MTP head)."""
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
@@ -7346,17 +7361,18 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe")
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot)."""
+    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot) or the
+    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
-            f" Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
-            f" (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 or LFM2.5 MoE DSpark"
+            f" drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1 or LFM2.5 MoE"
+            f" (lfm2moe) model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
 
 
@@ -14268,11 +14284,13 @@ class _RealtimeTurn:
         if arch in LFM_NATIVE_ARCHS and not native:
             raise UnsupportedInput(f"{arch} chat requires an Arcane bundle with native chat encoding")
         if native:
-            in_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
+            opens_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
             helper = getattr(tok, "cpu_helper", None)
             prompt_ids, stop_ids = eng.encode_native_text_chat(
-                messages, in_think, **({"helper": helper} if helper is not None else {}),
+                messages, False, **({"helper": helper} if helper is not None else {}),
                 **({"effort": "low"} if native == "muse-glimmer" else {}))
+            if opens_think:
+                prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
             if committed_video_ids:
                 self._video_prompt_splice = ([], list(prompt_ids))
                 prompt_ids = [*committed_video_ids, *prompt_ids]
@@ -15119,8 +15137,7 @@ def make_http_handler(
         arch = primary_eng.arch
         chat = bool(live) and (arch not in LFM_NATIVE_ARCHS or bool(native))
         if native:
-            thinking = native == "muse-glimmer" or (native in NATIVE_THINKING_FAMILIES and
-                        not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
+            thinking = native == "muse-glimmer" or native in NATIVE_THINKING_FAMILIES
         else:
             thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
@@ -16926,15 +16943,16 @@ def make_http_handler(
                     if native_chat:
                         opens_think = native_chat == "lfm2" and lfm2_template_opens_think(chat_template or "")
                         if json_cmd is None:
-                            started_in_think = _resolve_thinking(native_chat, req, model_name) or opens_think
+                            started_in_think = _resolve_thinking(native_chat, req, model_name, default=opens_think)
                         cpu_helper = getattr(tok, "cpu_helper", None)
                         chat_options = {"helper": cpu_helper} if cpu_helper is not None else {}
                         if native_chat == "muse-glimmer":
                             chat_options["effort"] = _resolve_reasoning_effort(req, muse=True)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think, **chat_options)
-                        if json_cmd is not None and opens_think:
-                            # LFM2.5 appends <think> even with TC 0. Close it in the
-                            # prompt so the first constrained token starts the answer.
+                        if opens_think and not started_in_think:
+                            # LFM2.5 appends <think> even with TC 0. Close it in the prompt whenever
+                            # thinking is disabled (reasoning_effort="none", enable_thinking=False,
+                            # -chat, or constrained JSON) so the first generated token starts the answer.
                             prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
                         if tool_prompt.markers:
                             prompt_ids = _splice_native_markers(
@@ -17959,6 +17977,10 @@ def main(argv: list[str] | None = None) -> int:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
                               spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+        if model_arch:
+            validate_draft_arch(args.draft, model_arch)
+        if model_arch == "lfm2moe" and args.draft and args.vision:
+            raise ValueError("LFM2.5 MoE (lfm2moe) --draft cannot be combined with --vision")
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
         _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
         if args.tts_helper is not None:

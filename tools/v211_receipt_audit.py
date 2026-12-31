@@ -71,7 +71,7 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "wavefg", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
     ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "wavefa-wavefi", "wavefi", "autoclamp", "sigterm", "env-i", "waveel")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
-    ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
+    ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-", "lfm25-")),
     ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
     ("4x B70 EP4", ("ep4",)),
     ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41", "dsv41")),
@@ -3040,6 +3040,191 @@ def _check_dspark_vs_plain_ab_block(
                         _verify_close(float(tot[fld]), recomp, 0.02, f"{loc}.totals.{fld}", f"ab_{fld}", "comparisons", stats, findings, verified)
 
 
+def _check_lfm25_burst_and_dspark_ab_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile LFM2.5-24B-A2B 1x plain turns, direct DSpark A/B speedups/parity, and 6x TP1 burst24 stats."""
+    p1a = node.get("part1a_1x_card4_http_plain")
+    if isinstance(p1a, dict) and isinstance(p1a.get("turns"), dict):
+        for rk, turn in p1a["turns"].items():
+            if not isinstance(turn, dict):
+                continue
+            tloc = f"{loc}.part1a_1x_card4_http_plain.turns.{rk}"
+            ct = turn.get("completion_tokens")
+            dec_ms = turn.get("decode_span_ms")
+            ttft_ms = turn.get("ttft_ms")
+            tot_ms = turn.get("total_ms")
+            rep_dec = turn.get("sustained_decode_tok_s_excl_first")
+            if rep_dec is not None:
+                if not (_is_num(rep_dec) and _is_int(ct) and int(ct) > 1 and _is_num(dec_ms) and float(dec_ms) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{tloc}.sustained_decode_tok_s_excl_first",
+                            message=f"Invalid LFM2.5 plain decode rate={rep_dec!r} vs ct={ct!r}, decode_span_ms={dec_ms!r}",
+                        )
+                    )
+                else:
+                    recomp_dec = (int(ct) - 1) / (float(dec_ms) / 1000.0)
+                    _verify_close(
+                        float(rep_dec),
+                        recomp_dec,
+                        max(0.2, 0.005 * abs(recomp_dec)),
+                        f"{tloc}.sustained_decode_tok_s_excl_first",
+                        "turn_sustained_decode_tok_s",
+                        f"({int(ct)}-1)/({float(dec_ms):.2f}ms/1000)",
+                        stats,
+                        findings,
+                        verified,
+                    )
+            if _is_num(tot_ms) and _is_num(ttft_ms) and _is_num(dec_ms):
+                recomp_tot = float(ttft_ms) + float(dec_ms)
+                _verify_close(
+                    float(tot_ms),
+                    recomp_tot,
+                    max(0.1, 0.002 * abs(recomp_tot)),
+                    f"{tloc}.total_ms",
+                    "turn_total_ms",
+                    f"ttft({float(ttft_ms):.2f})+decode({float(dec_ms):.2f})",
+                    stats,
+                    findings,
+                    verified,
+                )
+            ast_v = turn.get("ast_verdict")
+            if isinstance(ast_v, dict) and ast_v.get("status") == "PASS":
+                vc = ast_v.get("vectors_checked")
+                vp = ast_v.get("vectors_passed")
+                stats["checks"] += 1
+                if _is_int(vc) and _is_int(vp) and int(vc) > 0 and int(vp) == int(vc):
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{tloc}.ast_verdict",
+                            message=f"AST PASS requires vectors_passed==vectors_checked>0 (got {vp!r}/{vc!r})",
+                        )
+                    )
+
+    p1b = node.get("part1b_1x_card4_direct_engine_dspark_ab")
+    if isinstance(p1b, dict) and isinstance(p1b.get("comparison"), list):
+        for idx, row in enumerate(p1b["comparison"]):
+            if not isinstance(row, dict):
+                continue
+            rloc = f"{loc}.part1b_1x_card4_direct_engine_dspark_ab.comparison[{idx}]"
+            for sp_k, d_k, p_k, met in (
+                ("prefill_speedup_x", "dspark_prefill_tok_s", "plain_prefill_tok_s", "lfm25_dspark_prefill_speedup"),
+                ("decode_speedup_x", "dspark_decode_tok_s", "plain_decode_tok_s", "lfm25_dspark_decode_speedup"),
+            ):
+                if sp_k in row and row[sp_k] is not None:
+                    dv, pv, rv = row.get(d_k), row.get(p_k), row[sp_k]
+                    if not (_is_num(rv) and float(rv) > 0.0 and _is_num(dv) and _is_num(pv) and float(pv) > 0.0):
+                        stats["checks"] += 1
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{rloc}.{sp_k}",
+                                message=f"Invalid {sp_k}={rv!r} vs {dv!r}/{pv!r}",
+                            )
+                        )
+                    else:
+                        recomp_sp = float(dv) / float(pv)
+                        _verify_close(
+                            float(rv),
+                            recomp_sp,
+                            max(0.02, 0.01 * abs(recomp_sp)),
+                            f"{rloc}.{sp_k}",
+                            met,
+                            f"{float(dv):.2f}/{float(pv):.2f}",
+                            stats,
+                            findings,
+                            verified,
+                        )
+            p_sha = row.get("plain_gen_ids_sha256")
+            d_sha = row.get("dspark_gen_ids_sha256")
+            if isinstance(p_sha, str) and isinstance(d_sha, str) and isinstance(row.get("exact_token_parity"), bool):
+                eq_sha = p_sha == d_sha
+                stats["checks"] += 1
+                if eq_sha == row["exact_token_parity"]:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{rloc}.exact_token_parity",
+                            message=f"exact_token_parity={row['exact_token_parity']} contradicts gen_ids_sha256 equality ({eq_sha})",
+                        )
+                    )
+
+    p2 = node.get("part2_6x_tp1_managed_b70d_bursts")
+    if isinstance(p2, dict):
+        for bname, barm in p2.items():
+            if not isinstance(barm, dict) or not isinstance(barm.get("burst24"), dict):
+                continue
+            b = barm["burst24"]
+            bloc = f"{loc}.part2_6x_tp1_managed_b70d_bursts.{bname}.burst24"
+            reqs = b.get("requests")
+            if not (isinstance(reqs, list) and reqs and all(isinstance(r, dict) for r in reqs)):
+                continue
+            rep_delta = b.get("per_replica_requests_delta")
+            if isinstance(rep_delta, list) and all(_is_int(x) for x in rep_delta):
+                stats["checks"] += 1
+                if sum(int(x) for x in rep_delta) == len(reqs):
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{bloc}.per_replica_requests_delta",
+                            message=f"sum(per_replica_requests_delta)={sum(int(x) for x in rep_delta)} != len(requests)={len(reqs)}",
+                        )
+                    )
+            if "stop_count" in b and b["stop_count"] is not None:
+                recomp_stop = sum(1 for r in reqs if r.get("finish_reason") == "stop")
+                stats["checks"] += 1
+                if _is_int(b["stop_count"]) and int(b["stop_count"]) == recomp_stop:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{bloc}.stop_count",
+                            message=f"stop_count={b['stop_count']!r} != recomputed {recomp_stop}",
+                        )
+                    )
+            per_user_rates = [float(r["per_user_decode_tok_s"]) for r in reqs if _is_num(r.get("per_user_decode_tok_s"))]
+            if len(per_user_rates) == len(reqs):
+                mean_r = sum(per_user_rates) / len(per_user_rates)
+                for fk, recomp_v, mname in (
+                    ("per_user_decode_mean_tok_s", mean_r, "burst_per_user_decode_mean"),
+                    ("per_user_decode_min_tok_s", min(per_user_rates), "burst_per_user_decode_min"),
+                    ("per_user_decode_max_tok_s", max(per_user_rates), "burst_per_user_decode_max"),
+                ):
+                    if fk in b and _is_num(b[fk]):
+                        _verify_close(
+                            float(b[fk]),
+                            recomp_v,
+                            0.1,
+                            f"{bloc}.{fk}",
+                            mname,
+                            f"from {len(reqs)} requests",
+                            stats,
+                            findings,
+                            verified,
+                        )
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -3106,6 +3291,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_interleaved_switch_block(node, loc, stats, findings, verified)
             _check_muse_h2h_block(node, loc, stats, findings, verified)
             _check_dspark_vs_plain_ab_block(node, loc, stats, findings, verified)
+            _check_lfm25_burst_and_dspark_ab_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -5254,6 +5440,77 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts),
         })
 
+    # 4b. LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)
+    if (
+        isinstance(data.get("part1a_1x_card4_http_plain"), dict)
+        and isinstance(data.get("part1b_1x_card4_direct_engine_dspark_ab"), dict)
+        and isinstance(data.get("part2_6x_tp1_managed_b70d_bursts"), dict)
+    ):
+        p1a = data["part1a_1x_card4_http_plain"]
+        p1b = data["part1b_1x_card4_direct_engine_dspark_ab"]
+        p2 = data["part2_6x_tp1_managed_b70d_bursts"]
+        b1536 = (p2.get("burst24_max1536") or {}).get("burst24") if isinstance(p2.get("burst24_max1536"), dict) else {}
+        b384_1 = (p2.get("burst24_max384_run1") or {}).get("burst24") if isinstance(p2.get("burst24_max384_run1"), dict) else {}
+        b384_2 = (p2.get("burst24_max384_run2") or {}).get("burst24") if isinstance(p2.get("burst24_max384_run2"), dict) else {}
+        sig2 = (p2.get("burst24_max1536") or {}).get("sigterm") if isinstance(p2.get("burst24_max1536"), dict) else {}
+        sig1 = p1a.get("sigterm") if isinstance(p1a.get("sigterm"), dict) else {}
+        t1a = p1a.get("turns") if isinstance(p1a.get("turns"), dict) else {}
+        t4k = t1a.get("4k") if isinstance(t1a.get("4k"), dict) else {}
+        t16k = t1a.get("16k") if isinstance(t1a.get("16k"), dict) else {}
+        s_parts: list[str] = []
+        if _is_num(b384_1.get("agg_decode_goodput_tok_s")) and _is_num(b384_2.get("agg_decode_goodput_tok_s")):
+            s_parts.append(
+                f"6x TP1 burst24 peak={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
+                f"{_fmt_num(b384_2['agg_decode_goodput_tok_s'])} tok/s "
+                f"(max384, p50={_fmt_num(b384_1.get('per_user_decode_p50_tok_s'))}/"
+                f"{_fmt_num(b384_2.get('per_user_decode_p50_tok_s'))} tok/s, "
+                f"{b384_1.get('http_200_count')}/{b384_1.get('total_requests')} HTTP 200)"
+            )
+        if _is_num(b1536.get("agg_decode_goodput_tok_s")):
+            tok_ct = b1536.get("total_completion_tokens")
+            tok_s = f"{int(tok_ct):,} tok" if _is_int(tok_ct) else f"{tok_ct} tok"
+            s_parts.append(
+                f"sustained={_fmt_num(b1536['agg_decode_goodput_tok_s'])} tok/s "
+                f"(max1536, {tok_s}, stop={b1536.get('stop_count')}/{b1536.get('total_requests')})"
+            )
+        if _is_num(t4k.get("sustained_decode_tok_s_excl_first")) and _is_num(t16k.get("sustained_decode_tok_s_excl_first")):
+            ast4 = t4k.get("ast_verdict") if isinstance(t4k.get("ast_verdict"), dict) else {}
+            ast16 = t16k.get("ast_verdict") if isinstance(t16k.get("ast_verdict"), dict) else {}
+            s_parts.append(
+                f"1x Card-4 plain={_fmt_num(t4k['sustained_decode_tok_s_excl_first'])} (4K) / "
+                f"{_fmt_num(t16k['sustained_decode_tok_s_excl_first'])} (16K) tok/s "
+                f"(AST {ast4.get('vectors_passed')}/{ast4.get('vectors_checked')} & "
+                f"{ast16.get('vectors_passed')}/{ast16.get('vectors_checked')} PASS)"
+            )
+        if _is_num(sig2.get("sigterm_to_exit_s")):
+            hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+            s_parts.append(
+                f"SIGTERM={float(sig2['sigterm_to_exit_s']):.3f}s (1x {sig1.get('sigterm_to_exit_s')}s, "
+                f"faults={hyg.get('journal_fault_delta', 0)})"
+            )
+        cav_parts: list[str] = []
+        comps = p1b.get("comparison") if isinstance(p1b.get("comparison"), list) else []
+        if comps:
+            sp_bits = [
+                f"{c.get('rung')}: dec={_fmt_num(c.get('decode_speedup_x'))}x/pf={_fmt_num(c.get('prefill_speedup_x'))}x"
+                for c in comps
+                if isinstance(c, dict)
+            ]
+            any_mismatch = any(isinstance(c, dict) and c.get("exact_token_parity") is False for c in comps)
+            cav_parts.append(
+                f"direct DSpark k=5 slower than plain ({', '.join(sp_bits)})"
+                + (" with exact_token_parity=False under balanced p_min=0.000" if any_mismatch else "")
+            )
+        if b384_1:
+            cav_parts.append("burst24 max384 runs are length-capped (pass_count=0)")
+        highlights.append({
+            "group": "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
+            "rel_path": rel_path,
+            "label": "6x TP1 Burst24 & 1x Plain / DSpark A/B",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_parts),
+        })
+
     # 5. 3-Model Co-Residency, #810 Hot-Swap & Mixed Soak
     bva_key = next((k for k in data if k.startswith("before_vs_after") and isinstance(data[k], dict)), None)
     if bva_key is not None:
@@ -5752,6 +6009,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
         "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
         "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+        "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
         "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
         "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
     )
