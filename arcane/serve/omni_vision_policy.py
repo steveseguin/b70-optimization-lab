@@ -43,6 +43,11 @@ POLICY_FULL = "full"
 POLICY_EXACT_SLICE_CACHE = "exact_slice_cache"
 POLICY_OVERVIEW = "overview"
 POLICY_ADAPTIVE = "adaptive"
+POLICY_ADAPTIVE_OVERVIEW = "adaptive_overview"
+
+_POLICY_ALIASES: dict[str, str] = {
+    POLICY_ADAPTIVE_OVERVIEW: POLICY_ADAPTIVE,
+}
 
 VALID_VIDEO_POLICIES = frozenset({
     POLICY_FULL,
@@ -162,8 +167,9 @@ def _normalize_policy(policy: Any, param: str = "policy") -> str:
     if not isinstance(policy, str):
         raise OmniVideoError(f"{param} must be a string", "invalid_video_policy", param)
     normalized = policy.strip().lower()
+    normalized = _POLICY_ALIASES.get(normalized, normalized)
     if normalized not in VALID_VIDEO_POLICIES:
-        allowed = ", ".join(sorted(VALID_VIDEO_POLICIES))
+        allowed = ", ".join(sorted(VALID_VIDEO_POLICIES | set(_POLICY_ALIASES)))
         raise OmniVideoError(
             f"Unsupported video policy {policy!r}; expected one of: {allowed}",
             "unsupported_value",
@@ -1369,6 +1375,10 @@ class OmniVideoStreamSession:
         self._last_timestamp_ms: int | float | None = None
         self._dropped_stale_frames = 0
         self._processed_frames = 0
+        self._engine_slice_hits = 0
+        self._engine_slice_misses = 0
+        self._engine_slice_counters_seen = False
+        self._engine_slice_cache_supported: bool | None = None
         self._cancel_epoch = 0
         self._reset_epoch = 0
         self._cancel_event = threading.Event()
@@ -2204,12 +2214,29 @@ class OmniVideoStreamSession:
                 raw_chunks = encoded_pic.get("chunks") or ()
                 total_slices = len(raw_chunks) if isinstance(raw_chunks, (list, tuple)) and raw_chunks else 1
                 is_cached = bool(encoded_pic.get("cached", False))
+                raw_sh = encoded_pic.get("slice_hits")
+                raw_sm = encoded_pic.get("slice_misses")
+                raw_st = encoded_pic.get("slice_total")
+                raw_sc_sup = encoded_pic.get("engine_slice_cache_supported")
             else:
                 raw_chunks = getattr(encoded_pic, "chunks", ()) or ()
                 total_slices = len(raw_chunks) if raw_chunks else 1
                 is_cached = bool(getattr(encoded_pic, "cached", False))
-            cached_slices = total_slices if is_cached else 0
-            encoded_slices = 0 if is_cached else total_slices
+                raw_sh = getattr(encoded_pic, "slice_hits", None)
+                raw_sm = getattr(encoded_pic, "slice_misses", None)
+                raw_st = getattr(encoded_pic, "slice_total", None)
+                raw_sc_sup = getattr(encoded_pic, "engine_slice_cache_supported", None)
+
+            if _is_strict_int(raw_st) and raw_st > 0:
+                total_slices = max(total_slices, raw_st)
+            if _is_strict_int(raw_sh) and raw_sh >= 0:
+                cached_slices = min(raw_sh, total_slices)
+                encoded_slices = (
+                    raw_sm if (_is_strict_int(raw_sm) and raw_sm >= 0) else max(0, total_slices - cached_slices)
+                )
+            else:
+                cached_slices = total_slices if is_cached else 0
+                encoded_slices = 0 if is_cached else total_slices
             if decision.policy == POLICY_EXACT_SLICE_CACHE:
                 decision = replace(
                     decision,
@@ -2222,6 +2249,16 @@ class OmniVideoStreamSession:
                 )
             else:
                 decision = replace(decision, cached_slices=cached_slices, total_slices=total_slices)
+            with self._cond:
+                if isinstance(raw_sc_sup, bool):
+                    self._engine_slice_cache_supported = raw_sc_sup
+                if _is_strict_int(raw_sh) and raw_sh >= 0:
+                    self._engine_slice_counters_seen = True
+                    self._engine_slice_hits += raw_sh
+                    if _is_strict_int(raw_sm) and raw_sm >= 0:
+                        self._engine_slice_misses += raw_sm
+                    else:
+                        self._engine_slice_misses += max(0, total_slices - cached_slices)
             # Re-check reset/clear epoch immediately after encode_frame() returns before prefill!
             if self._is_cancelled(frame.cancel_epoch, effective_cancel, start_reset_epoch=start_reset_epoch):
                 cancelled = True
@@ -2426,6 +2463,12 @@ class OmniVideoStreamSession:
                 "session_reset_epoch": self._reset_epoch,
                 "audio_gate": self._audio_gate.stats(),
                 "slice_cache": self._slice_cache.stats() if self._slice_cache is not None else None,
+                "engine_slice_cache": {
+                    "supported": self._engine_slice_cache_supported,
+                    "counters_seen": self._engine_slice_counters_seen,
+                    "hits": self._engine_slice_hits if self._engine_slice_counters_seen else None,
+                    "misses": self._engine_slice_misses if self._engine_slice_counters_seen else None,
+                },
             }
 
 
@@ -2434,6 +2477,7 @@ __all__ = [
     "POLICY_EXACT_SLICE_CACHE",
     "POLICY_OVERVIEW",
     "POLICY_ADAPTIVE",
+    "POLICY_ADAPTIVE_OVERVIEW",
     "VALID_VIDEO_POLICIES",
     "FULL_MAX_SLICE_NUMS",
     "OVERVIEW_MAX_SLICE_NUMS",

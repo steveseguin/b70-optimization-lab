@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -293,6 +294,157 @@ struct GdnXmxChunkPrepKernel {
         es::block_store<float, 16>(reinterpret_cast<float*>(rec + OFF_BV), bv);
     }
 };
+
+// Kernel A for H_v = 2 * H_k with v-heads h_k and h_k + H_k on K/Q head h_k (hf_v_per_k = 0, hv_offset a multiple of H_k):
+// one thread per (chunk, k-head) forms K K^T and Q K^T once and writes the records of both v-heads. Each record holds the
+// bits GdnXmxChunkPrepKernel writes: the same operations in the same order.
+template <int PREC>
+struct GdnXmxChunkPrepGrouped2Kernel {
+    static constexpr int S = 128;
+    using XT = GdnXmxElemT<PREC>;
+    static constexpr bool SPLIT = gdn_xmx_split<PREC>();
+
+    const float* Q;
+    const float* K;
+    const float* g;
+    const float* beta;
+    uint8_t* scr;
+    int M, H_k, H_v, n_items_k;
+    float q_scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = gdnx_detail::es;
+        using namespace gdnx_detail;
+        const int gid = static_cast<int>(it.get_global_id(0));
+        if (gid >= n_items_k) return;
+        const int h_k   = gid % H_k;
+        const int c_idx = gid / H_k;
+        const int c0    = c_idx * 16;
+        const int L     = (M - c0 < 16) ? (M - c0) : 16;
+        const float* Kb = K + static_cast<size_t>(h_k) * S;
+        const float* Qb = Q + static_cast<size_t>(h_k) * S;
+        const unsigned surf_w  = S * 4 - 1;
+        const unsigned surf_h  = static_cast<unsigned>(M) - 1u;
+        const unsigned pitch_k = static_cast<unsigned>(H_k) * S * 4 - 1;
+        const es::simd<int, 16> iota(0, 1);
+        const es::simd_mask<16> valid = iota < L;
+
+        // K K^T and Q K^T over all 128 dims (rows t, cols i)
+        es::simd<float, 256> kk = 0.0f, qk = 0.0f;
+        #pragma unroll 2
+        for (int sl = 0; sl < 16; ++sl) {
+            es::simd<float, 128> Kt = load_t8x16(Kb, surf_w, surf_h, pitch_k, sl * 8, c0);
+            es::simd<float, 128> Qt = load_t8x16(Qb, surf_w, surf_h, pitch_k, sl * 8, c0);
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                es::simd<float, 16> kd = Kt.template select<16, 1>(d * 16);
+                es::simd<float, 16> qd = Qt.template select<16, 1>(d * 16);
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    kk.template select<16, 1>(t * 16) += float(kd[t]) * kd;
+                    qk.template select<16, 1>(t * 16) += float(qd[t]) * kd;
+                }
+            }
+        }
+
+        const float psc = q_scale * SC_O;
+        #pragma unroll 1
+        for (int r = 0; r < 2; ++r) {
+            const int h_v = h_k + r * H_k;
+            uint8_t* rec = scr + (static_cast<size_t>(c_idx) * H_v + h_v) * ITEM_BYTES;
+            const es::simd<uint32_t, 16> gb_off =
+                (es::simd<uint32_t, 16>(static_cast<uint32_t>(c0)) + es::simd<uint32_t, 16>(0, 1)) *
+                    static_cast<uint32_t>(H_v * 4) + static_cast<uint32_t>(h_v * 4);
+            es::simd<float, 16> gv = es::gather<float, 16>(g, gb_off, valid);
+            es::simd<float, 16> bv = es::gather<float, 16>(beta, gb_off, valid);
+            gv.merge(es::simd<float, 16>(0.0f), !valid);
+            bv.merge(es::simd<float, 16>(0.0f), !valid);
+
+            // kk and qk stay live (32 GRF), so M, T and P each leave scope as soon as they are used.
+            es::simd<float, 256> Pm;
+            {
+                es::simd<float, 256> T;
+                {
+                    es::simd<float, 256> Mm;
+                    #pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        es::simd<float, 16> h = gv;
+                        h.merge(es::simd<float, 16>(0.0f), iota > t);
+                        es::simd<float, 16> dec = exp_nonpos<16>(suffix_excl16(h));
+                        es::simd<float, 16> mrow = kk.template select<16, 1>(t * 16) * dec * float(bv[t]);
+                        mrow.merge(es::simd<float, 16>(0.0f), iota >= t);
+                        es::simd<float, 16> prow = qk.template select<16, 1>(t * 16) * dec * psc;
+                        prow.merge(es::simd<float, 16>(0.0f), iota > t);
+                        Mm.template select<16, 1>(t * 16) = mrow;
+                        Pm.template select<16, 1>(t * 16) = prow;
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        es::simd<float, 16> row = 0.0f;
+                        row.merge(es::simd<float, 16>(1.0f), iota == t);
+                        #pragma unroll
+                        for (int i = 0; i < t; ++i) row -= float(Mm[t * 16 + i]) * T.template select<16, 1>(i * 16);
+                        T.template select<16, 1>(t * 16) = row;
+                    }
+                }
+                es::simd<float, 256> Tt;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) Tt.template select<16, 1>(i * 16) = T.template select<16, 16>(i);
+                es::block_store<float, 128>(reinterpret_cast<float*>(rec + OFF_TT), Tt.template select<128, 1>(0).read());
+                es::block_store<float, 128>(reinterpret_cast<float*>(rec + OFF_TT + 512), Tt.template select<128, 1>(128).read());
+            }
+            {
+                es::simd<float, 256> Pt;   // Pt[i][t] = P[t][i]
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) Pt.template select<16, 1>(i * 16) = Pm.template select<16, 16>(i);
+                es::simd<XT, 256> ph, pl;
+                split2<XT, SPLIT>(Pt, ph, pl);
+                es::simd<XT, 256> pk = pack_rows_vnni<XT, 16>(ph);
+                es::block_store<XT, 256>(reinterpret_cast<XT*>(rec + OFF_PH), pk);
+                if constexpr (SPLIT) {
+                    es::simd<XT, 256> pkl = pack_rows_vnni<XT, 16>(pl);
+                    es::block_store<XT, 256>(reinterpret_cast<XT*>(rec + OFF_PL), pkl);
+                }
+            }
+            es::simd<float, 16> gam = exp_nonpos<16>(prefix_incl16(gv));
+            es::simd<float, 16> kde = exp_nonpos<16>(suffix_excl16(gv));
+            es::block_store<float, 16>(reinterpret_cast<float*>(rec + OFF_GAM), gam);
+            es::block_store<float, 16>(reinterpret_cast<float*>(rec + OFF_KDE), kde);
+            es::block_store<float, 16>(reinterpret_cast<float*>(rec + OFF_BV), bv);
+        }
+    }
+};
+
+// Launches GdnXmxChunkPrepGrouped2Kernel. The caller checked H_v == 2 * H_k and hv_offset % H_k == 0; anything else throws.
+template <int PREC>
+inline sycl::event launch_gdn_xmx_chunk_prep_g2(
+    sycl::queue& q,
+    const float* Q, const float* K, const float* g, const float* beta,
+    uint8_t* scr,               // ceil(M / 16) * H_v records of ITEM_BYTES
+    int M, int H_k, int H_v, int hv_offset, float q_scale
+) {
+    if (!Q || !K || !g || !beta || !scr || !q.is_in_order())
+        throw std::invalid_argument("launch_gdn_xmx_chunk_prep_g2: null pointer or out-of-order queue");
+    if (M < 1 || H_k < 1 || H_k > 32768 ||
+        static_cast<int64_t>(H_v) != 2 * static_cast<int64_t>(H_k) ||
+        hv_offset < 0 || hv_offset % H_k != 0)
+        throw std::invalid_argument("launch_gdn_xmx_chunk_prep_g2: needs H_v = 2 * H_k and hv_offset a multiple of H_k");
+    constexpr size_t WG = 16;
+    const int64_t n_chunks = (static_cast<int64_t>(M) + 15) / 16;
+    const int64_t n_items_k64 = n_chunks * static_cast<int64_t>(H_k);
+    if (n_items_k64 <= 0 || n_items_k64 > std::numeric_limits<int>::max() ||
+        n_chunks * static_cast<int64_t>(H_v) > std::numeric_limits<int>::max() / static_cast<int64_t>(gdnx_detail::ITEM_BYTES) ||
+        static_cast<int64_t>(M) * static_cast<int64_t>(H_v) > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("launch_gdn_xmx_chunk_prep_g2: dimensions exceed index range");
+    const int n_items_k = static_cast<int>(n_items_k64);
+    const size_t glob = (static_cast<size_t>(n_items_k) + WG - 1) / WG * WG;
+    return prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG),
+        GdnXmxChunkPrepGrouped2Kernel<PREC>{Q, K, g, beta, scr, M, H_k, H_v, n_items_k, q_scale}));
+}
 
 // Kernel B: sequential chunk recurrence, producer/consumer with a skewed pair pipeline (one barrier per chunk).
 // A work-group owns ROWS = 8*NPAIR state rows of one v-head: 2*NPAIR XMX threads + 32 builder threads (16 K-side, 16 Q/V-side).
@@ -1199,6 +1351,143 @@ inline bool try_launch_gdn_xmx_prefill_128(
     const int npair = (plan.npair == 4 || plan.npair == 8 || plan.npair == 16) ? plan.npair : 0;
     launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, final_dst ? final_dst : ssm_state, out,
                                M, H_k, H_v, hv_offset, hf_v_per_k, *ws, npair, plan.prec, plan.seg_tokens, plan.fused);
+    return true;
+}
+
+// launch_conv1d_silu_split() and launch_head_l2_norm() of Q and K (xe2_ops.hpp) in one launch for S = 128, bit for bit: the
+// same FP32 expressions, and the norm reduces over the same 16-lane sub-group, k = 0..7 in order. V heads get no norm.
+// One work-group per head (H_k Q heads, H_k K heads, hv_local V heads) with 16 threads, each on its own block of rows.
+// The convolution only looks back three rows of qkv_in, so the rows are independent. Thread 0 owns rows 0..2, the only ones
+// that read conv_state, and it writes the new state after its rows: no other thread touches the state, so no barrier is needed.
+// Every row reads its four inputs and the four weights again (L1). Arrays that held the weights, the history and the row for all
+// k cost 1 KiB of private memory per thread.
+struct GdnConvSiluL2Norm128Kernel {
+    static constexpr int SG = 16, S = 128, NK = S / SG, THREADS = 16;
+
+    const float* qkv_in;   // [M][conv_dim]
+    const float* conv_w;   // [conv_dim][4]
+    float* conv_state;     // [conv_dim][3]
+    float* q_out;          // [M][qk_dim]
+    float* k_out;          // [M][qk_dim]
+    float* v_out;          // [M][v_dim]
+    int M, H_k, qk_dim, v_dim, conv_dim;
+    int rows;              // per thread, at least 3
+    float eps;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m_begin = tid * rows;
+        if (m_begin >= M) return;
+        const int m_end = (M - m_begin < rows) ? M : m_begin + rows;
+
+        const int h = static_cast<int>(it.get_group(0));
+        const int c = h * S + lane;
+        const bool norm = h < 2 * H_k;   // uniform in the work-group
+        const int width = norm ? qk_dim : v_dim;
+        float* const out = h < H_k ? q_out + c : (norm ? k_out + (c - qk_dim) : v_out + (c - 2 * qk_dim));
+
+        int m = m_begin;
+        for (; m < 3 && m < m_end; ++m) emit_row<true>(sg, m, c, norm, out + static_cast<size_t>(m) * width);   // thread 0
+        for (; m < m_end; ++m) emit_row<false>(sg, m, c, norm, out + static_cast<size_t>(m) * width);
+
+        if (tid == 0) {   // the last three inputs, after rows 0..2 have read the old state; part of it stays while M < 3
+            const float* const tail = qkv_in + static_cast<size_t>(M - 1) * conv_dim + c;
+            #pragma unroll
+            for (int k = 0; k < NK; ++k) {
+                const float* const x = tail + k * SG;
+                float* const st = conv_state + static_cast<size_t>(c + k * SG) * 3;
+                const float n0 = M >= 3 ? *(x - 2 * static_cast<ptrdiff_t>(conv_dim)) : st[M];
+                const float n1 = M >= 2 ? *(x - static_cast<ptrdiff_t>(conv_dim)) : st[2];
+                const float n2 = *x;
+                st[0] = n0; st[1] = n1; st[2] = n2;
+            }
+        }
+    }
+
+private:
+    // SiLU of the convolution at row m, channel ch. OLD_STATE: m < 3, so 3 - m of the inputs before row m come from conv_state.
+    template <bool OLD_STATE>
+    inline __attribute__((always_inline)) float conv_silu(int m, int ch) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const ptrdiff_t up = conv_dim;
+        const float* const x = qkv_in + static_cast<size_t>(m) * conv_dim + ch;
+        const float* const cw = conv_w + static_cast<size_t>(ch) * 4;
+        float s0, s1, s2;
+        if constexpr (OLD_STATE) {
+            const float* const st = conv_state + static_cast<size_t>(ch) * 3;
+            s0 = st[m];
+            s1 = m >= 2 ? *(x - 2 * up) : st[m + 1];
+            s2 = m >= 1 ? *(x - up) : st[2];
+        } else {
+            s0 = *(x - 3 * up);
+            s1 = *(x - 2 * up);
+            s2 = *(x - up);
+        }
+        const float cur = *x;
+        const float y = s0 * cw[0] + s1 * cw[1] + s2 * cw[2] + cur * cw[3];
+        return y / (1.0f + sycl::exp(-y));
+    }
+
+    // One row of the 128 channels c + 16 k. Eight scalars and no float[8]: the front end keeps #pragma unroll loops, so an array
+    // is still private memory in the SPIR-V, and only the backend decides whether it becomes registers.
+    template <bool OLD_STATE, class SubGroup>
+    inline __attribute__((always_inline)) void emit_row(const SubGroup& sg, int m, int c, bool norm, float* row) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        static_assert(NK == 8);
+        const float a0 = conv_silu<OLD_STATE>(m, c), a1 = conv_silu<OLD_STATE>(m, c + SG);
+        const float a2 = conv_silu<OLD_STATE>(m, c + 2 * SG), a3 = conv_silu<OLD_STATE>(m, c + 3 * SG);
+        const float a4 = conv_silu<OLD_STATE>(m, c + 4 * SG), a5 = conv_silu<OLD_STATE>(m, c + 5 * SG);
+        const float a6 = conv_silu<OLD_STATE>(m, c + 6 * SG), a7 = conv_silu<OLD_STATE>(m, c + 7 * SG);
+        const auto store = [row](float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
+            row[0] = v0; row[SG] = v1; row[2 * SG] = v2; row[3 * SG] = v3;
+            row[4 * SG] = v4; row[5 * SG] = v5; row[6 * SG] = v6; row[7 * SG] = v7;
+        };
+        if (!norm) {
+            store(a0, a1, a2, a3, a4, a5, a6, a7);
+            return;
+        }
+        float s = 0.0f;
+        s += a0 * a0; s += a1 * a1; s += a2 * a2; s += a3 * a3;
+        s += a4 * a4; s += a5 * a5; s += a6 * a6; s += a7 * a7;
+        s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+        const float inv = sycl::rsqrt(s + eps);
+        store(a0 * inv, a1 * inv, a2 * inv, a3 * inv, a4 * inv, a5 * inv, a6 * inv, a7 * inv);
+    }
+};
+
+// False: nothing was launched, and the caller takes the three separate launches. qkv_in must not overlap an output.
+inline bool try_launch_conv1d_silu_split_l2norm_128(
+    sycl::queue& q,
+    const float* qkv_in, const float* conv_w, float* conv_state,
+    float* q_out, float* k_out, float* v_out,
+    int M, int H_k, int hv_local, int S, float eps
+) {
+    using Kernel = GdnConvSiluL2Norm128Kernel;
+    if (S != Kernel::S || M < 1 || H_k < 1 || hv_local < 1 || H_k > 32768 || hv_local > 32768 || !q.is_in_order()) return false;
+    if (!qkv_in || !conv_w || !conv_state || !q_out || !k_out || !v_out) return false;
+    const int heads = 2 * H_k + hv_local, qk_dim = H_k * S, v_dim = hv_local * S;
+    const int64_t rows64 = std::max<int64_t>(3, (static_cast<int64_t>(M) - 1) / Kernel::THREADS + 1);
+    if (rows64 > std::numeric_limits<int>::max() / Kernel::THREADS ||
+        static_cast<int64_t>(M) > std::numeric_limits<int>::max() - rows64 * Kernel::THREADS)
+        return false;
+    const int rows = static_cast<int>(rows64);
+    constexpr size_t WG = static_cast<size_t>(Kernel::THREADS) * Kernel::SG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(heads) * WG, WG),
+        Kernel{qkv_in, conv_w, conv_state, q_out, k_out, v_out, M, H_k, qk_dim, v_dim, heads * S, rows, eps}));
     return true;
 }
 

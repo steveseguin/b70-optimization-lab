@@ -69,10 +69,10 @@ jobs:
           bash -n arcane/scripts/make-release.sh
           bash -n scripts/make-b70-runtime-release.sh
           python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
-      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, daemon burst, and CLI #684/#640
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, daemon burst, and CLI #684/#640/#814
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestDaemonControlPlane test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640 test_b70.TestMiniCpmO55LaunchFidelity
+        run: python3 -B -m unittest -v test_b70.TestDaemonControlPlane test_b70.TestDaemonLfm2MoeDsparkSpec test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640 test_b70.TestMiniCpmO55LaunchFidelity
       - name: Test CLI -> daemon -> universal_server.py end-to-end launch contract
         timeout-minutes: 2
         run: |
@@ -82,12 +82,16 @@ jobs:
           python3 -B -m unittest -v arcane/serve/test_replica_sticky_dp_routing.py
           python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
           python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
-      - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
+          python3 -B -m unittest -v arcane/serve/test_inkling_tool_call_replay_816_cpu.py
+      - name: Test DeepSeek-V4.1 radix prefix cache v2.12 and LFM3 host-cache think-tail (#817) CPU oracles
         timeout-minutes: 2
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
           /tmp/test_dsv41_radix_v212
           rm -f /tmp/test_dsv41_radix_v212
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I arcane/include arcane/tests/test_lfm3_host_cache_think_tail_oracle_cpu.cpp -o /tmp/test_lfm3_hc_817
+          /tmp/test_lfm3_hc_817
+          rm -f /tmp/test_lfm3_hc_817
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2

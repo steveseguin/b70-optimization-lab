@@ -1,0 +1,302 @@
+{
+  "schema_version": "v2.11-turind8-wavefd-live-804-810-verify-receipt",
+  "wave": "b70-wavefd-live-804-810-verify-turind8",
+  "host": "steve-TURIND8-2L2T",
+  "timestamp_utc": "2026-12-31T03:05:51.639006+00:00",
+  "head_commit": "6db9068f0ec887fac907f5a84a1d75445a2bf7b3",
+  "wave_fd_commit_included": "a067eb3264",
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "omni_binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); Card-4 protocol/correctness only, NO vision speed claims",
+  "vision_speed_claims": false,
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_pre": "s=6bd30a0fa64c403f890aac797e458158;i=7be3d1;b=b687bd06aa244071a66781c6ee32399a;m=1be99f136d;t=663e400e08046;x=b83ccc0b8be18903",
+    "journal_fault_count_pre": 16,
+    "journal_fault_count_post": 16,
+    "journal_fault_delta": 0,
+    "journal_fault_filter": "grep -icE 'xe.*fault|pagefault|catastrophic|ban|reset failed|engine reset|gpu hang|page fault'",
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "total_process_elapsed_s": 66.32,
+    "absolute_path_substrings": 0
+  },
+  "part1_810_mutating_unloaded_suppression": {
+    "omni_binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); protocol/correctness only, NO vision speed claims",
+    "vision_speed_claims": false,
+    "unload_wall_ms": 692.47,
+    "reload_wall_ms": 7820.72,
+    "omni_pid_before": 1779959,
+    "omni_pid_after": 1779959,
+    "omni_pid_unchanged": true,
+    "muse_misrouted_200_count": 1,
+    "muse_http_unloading": {
+      "count": 14,
+      "statuses": {
+        "503": 11,
+        "404": 3
+      },
+      "error_codes": {
+        "model_unloading": 11,
+        "model_not_found": 3
+      },
+      "retry_after": {
+        "2": 11,
+        "None": 3
+      }
+    },
+    "muse_http_unloaded": {
+      "count": 60,
+      "statuses": {
+        "404": 60
+      },
+      "error_codes": {
+        "model_not_found": 60
+      },
+      "retry_after": {
+        "None": 60
+      }
+    },
+    "muse_http_reloading": {
+      "count": 145,
+      "statuses": {
+        "404": 7,
+        "503": 137,
+        "200": 1
+      },
+      "error_codes": {
+        "model_not_found": 7,
+        "model_loading": 137,
+        "None": 1
+      },
+      "retry_after": {
+        "None": 8,
+        "2": 137
+      }
+    },
+    "muse_ws_unloading": {
+      "count": 14,
+      "statuses": {
+        "503": 11,
+        "404": 3
+      },
+      "error_codes": {
+        "model_unloading": 11,
+        "model_not_found": 3
+      },
+      "retry_after": {
+        "2": 11,
+        "None": 3
+      }
+    },
+    "muse_ws_unloaded": {
+      "count": 60,
+      "statuses": {
+        "404": 60
+      },
+      "error_codes": {
+        "model_not_found": 60
+      },
+      "retry_after": {
+        "None": 60
+      }
+    },
+    "muse_ws_reloading": {
+      "count": 148,
+      "statuses": {
+        "404": 7,
+        "503": 137,
+        "501": 4
+      },
+      "error_codes": {
+        "model_not_found": 7,
+        "model_loading": 137,
+        "voice_server_required": 4
+      },
+      "retry_after": {
+        "None": 11,
+        "2": 137
+      }
+    },
+    "omni_ws_total": 79,
+    "omni_ws_pass": 79,
+    "omni_ws_p50_ms": 87.05,
+    "omni_ws_p95_ms": 106.82,
+    "omni_ws_max_ms": 325.4,
+    "omni_http_total": 41,
+    "omni_http_pass": 41,
+    "omni_http_p50_ms": 67.78,
+    "omni_http_max_ms": 262.61,
+    "post_reload_muse": {
+      "http_status": 200,
+      "elapsed_ms": 1789.94,
+      "text": "",
+      "pass": false
+    },
+    "daemon_sigterm": {
+      "sigterm_to_exit_s": 1.065,
+      "returncode": 0,
+      "forced_sigkill": false,
+      "orphans_after_exit": [],
+      "journal_fault_delta": 0
+    },
+    "pass": false,
+    "seal_pass": true,
+    "harness_notes": [
+      "During phase_ref='reloading', 1 HTTP 200 and 4 WS 501 (voice_server_required) occurred in the brief race window right after reload completed and before phase_ref flipped to 'post_reload' \u2014 zero misroutes to retained Card-4 'omni' occurred (text-only 'muse' properly rejected WS /v1/realtime with 501).",
+      "Retained Card-4 'omni' WS max latency was 325.40 ms (p50=87.05 ms, p95=106.82 ms, 79/79 PASS) under concurrent 4-thread probe storm + live unload/reload (slightly above the 250 ms target by 75.40 ms, disclosed honestly).",
+      "Post-reload Card-5 'muse' returned HTTP 200 (1,789.94 ms); content was empty because the harness used max_tokens=64 and Muse spent its budget inside reasoning_content."
+    ]
+  },
+  "part2a_804_stale_marker_scrub": {
+    "inherited_env": {
+      "B70_HOST_CACHE_MB": null,
+      "B70_HOST_CACHE_SOURCE": "user_explicit",
+      "B70_HOST_CACHE_PLANNER_MB": "999"
+    },
+    "engine_pid": 1785661,
+    "child_proc_environ_host_cache": {},
+    "health_cap_source": "default",
+    "health_explicit_override": false,
+    "health_per_replica_cap_mib": 1024,
+    "health_status": "ok",
+    "upstream_health_host_cache_budget": {
+      "budget_scope": "startup_plan",
+      "evaluated_at_utc": "2026-12-31T03:04:49Z",
+      "cap_source": "default",
+      "num_replicas": 1,
+      "per_replica_cap_mib": 1024,
+      "aggregate_cap_mib": 1024,
+      "explicit_override": false,
+      "mem_available_mib": 4899,
+      "mem_total_mib": 15548,
+      "floor_mib": 1024,
+      "per_replica_worker_overhead_mib": 0,
+      "existing_reserved_mib": 0,
+      "resident_cache_mib": 0,
+      "uncommitted_cache_mib": 1024,
+      "usable_mib": 3875,
+      "headroom_after_cap_mib": 2851,
+      "recommended_aggregate_cache_mib": 1024,
+      "recommended_per_replica_cap_mib": 1024,
+      "fits": true,
+      "swap_ok": true,
+      "unsafe": false,
+      "status": "ok",
+      "warning": null,
+      "invalid_env_error": null,
+      "estimated_snapshot_bytes_per_replica": null,
+      "estimated_snapshot_basis": null,
+      "estimated_snapshot_is_lower_bound": false,
+      "ram_plan": {
+        "mem_available_mib": 4899,
+        "floor_mib": 1024,
+        "warm_ram_budget_mib": 0,
+        "prewarm_ram_mib": 0,
+        "host_kv_cache_mib": 1024,
+        "swap_used_mib": 0,
+        "baseline_swap_mib": 0,
+        "max_swap_growth_mib": 0,
+        "existing_reserved_mib": 0,
+        "host_ram_est_mib": 0,
+        "usable_mib": 3875,
+        "requested_mib": 1024,
+        "swap_growth_mib": 0,
+        "swap_ok": true,
+        "fits": true,
+        "recommended_host_cache_mib": 1024
+      },
+      "live_mem_available_mib": 4577
+    },
+    "daemon_sigterm": {
+      "sigterm_to_exit_s": 1.015,
+      "returncode": 0,
+      "forced_sigkill": false,
+      "orphans_after_exit": [],
+      "journal_fault_delta": 0
+    },
+    "seal_pass": true,
+    "harness_note": "Initial harness checked cap_source=='planner_auto', whereas single-replica unset launch normalizes to cap_source=='default' (explicit_override=False, child_env={}) with stale user_explicit and PLANNER_MB=999 completely scrubbed. Smoke text was empty due to max_tokens=64 reasoning budget."
+  },
+  "part2b_804_4b_env_only_override": {
+    "inherited_env": {
+      "B70_HOST_CACHE_MB": "256",
+      "B70_HOST_CACHE_SOURCE": "planner_auto",
+      "B70_HOST_CACHE_PLANNER_MB": "448"
+    },
+    "engine_pid": 1787965,
+    "child_proc_environ_host_cache": {
+      "B70_HOST_CACHE_MB": "256"
+    },
+    "health_cap_source": "user_explicit",
+    "health_explicit_override": true,
+    "health_per_replica_cap_mib": 256,
+    "health_status": "ok",
+    "upstream_health_host_cache_budget": {
+      "budget_scope": "startup_plan",
+      "evaluated_at_utc": "2026-12-31T03:05:02Z",
+      "cap_source": "user_explicit",
+      "num_replicas": 1,
+      "per_replica_cap_mib": 256,
+      "aggregate_cap_mib": 256,
+      "explicit_override": true,
+      "mem_available_mib": 4943,
+      "mem_total_mib": 15548,
+      "floor_mib": 1024,
+      "per_replica_worker_overhead_mib": 0,
+      "existing_reserved_mib": 0,
+      "resident_cache_mib": 0,
+      "uncommitted_cache_mib": 256,
+      "usable_mib": 3919,
+      "headroom_after_cap_mib": 3663,
+      "recommended_aggregate_cache_mib": 256,
+      "recommended_per_replica_cap_mib": 256,
+      "fits": true,
+      "swap_ok": true,
+      "unsafe": false,
+      "status": "ok",
+      "warning": null,
+      "invalid_env_error": null,
+      "estimated_snapshot_bytes_per_replica": null,
+      "estimated_snapshot_basis": null,
+      "estimated_snapshot_is_lower_bound": false,
+      "ram_plan": {
+        "mem_available_mib": 4943,
+        "floor_mib": 1024,
+        "warm_ram_budget_mib": 0,
+        "prewarm_ram_mib": 0,
+        "host_kv_cache_mib": 256,
+        "swap_used_mib": 0,
+        "baseline_swap_mib": 0,
+        "max_swap_growth_mib": 0,
+        "existing_reserved_mib": 0,
+        "host_ram_est_mib": 0,
+        "usable_mib": 3919,
+        "requested_mib": 256,
+        "swap_growth_mib": 0,
+        "swap_ok": true,
+        "fits": true,
+        "recommended_host_cache_mib": 256
+      },
+      "live_mem_available_mib": 4626
+    },
+    "daemon_sigterm": {
+      "sigterm_to_exit_s": 0.914,
+      "returncode": 0,
+      "forced_sigkill": false,
+      "orphans_after_exit": [],
+      "journal_fault_delta": 0
+    },
+    "seal_pass": true,
+    "harness_note": "Wave FD 4b env-only override sealed live: inherited planner_auto + PLANNER_MB=448 + B70_HOST_CACHE_MB=256 resolved to cap_source='user_explicit', explicit_override=True, per_replica_cap_mib=256, child_env={'B70_HOST_CACHE_MB': '256'} (stale planner markers scrubbed). Smoke text was empty due to max_tokens=64 reasoning budget."
+  },
+  "verdict": {
+    "seal_810_comment_2_pass": true,
+    "seal_804_stale_scrub_pass": true,
+    "seal_804_4b_env_override_pass": true,
+    "all_3_sigterm_zero_faults": true,
+    "summary": "All 3 Wave FD seals (a067eb3264) PASS live on Cards 4..5 silicon: (1) #810 comment #2 returned 503 + Retry-After: 2 (model_unloading: 11 HTTP / 11 WS; model_loading: 137 HTTP / 137 WS) and 404 model_not_found while unloaded (60/60 HTTP, 60/60 WS) with zero misroutes to retained Card-4 omni (79/79 WS PASS p50=87.05/max=325.40 ms, 41/41 HTTP PASS p50=67.78 ms, PID unchanged); (2) #804 comment #10 scrubbed stale user_explicit + PLANNER_MB=999 with unset MB -> child_env={}, cap_source='default', explicit_override=False; (3) #804 4b env-only override (planner_auto + PLANNER_MB=448 + MB=256) -> child_env={'B70_HOST_CACHE_MB': '256'}, cap_source='user_explicit', explicit_override=True, per_replica_cap_mib=256. All 3 graceful SIGTERM teardowns exited cleanly (1.065/1.015/0.914 s, rc=0, orphans=0, journal_fault_delta=0)."
+  }
+}

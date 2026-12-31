@@ -428,12 +428,12 @@ bash -n "$PKG_ROOT/scripts/on-card.sh"
 for py in "$PKG_ROOT"/serve/*.py; do
   [[ -f "$py" ]] && python3 -c 'import ast,sys; ast.parse(open(sys.argv[1],"rb").read())' "$py"
 done
-python3 -I - "$PKG_ROOT/serve" <<'PY'
+python3 -I -B - "$PKG_ROOT/serve" <<'PY'
 import importlib, sys
 from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "audio_helper_server", "tts_helper_server"):
     if (serve_dir / f"{mod_name}.py").is_file():
         importlib.import_module(mod_name)
 PY
@@ -473,7 +473,7 @@ fi
 if [[ -f "$PKG_ROOT/bin/arcane-voice" ]]; then
   env -i PATH=/usr/bin:/bin "$PKG_ROOT/bin/arcane-voice" --help >/dev/null
 fi
-python3 "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
+env -i PATH=/usr/bin:/bin python3 -I -B "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
 if [[ $# -eq 0 ]]; then
   echo "==> Arcane smoke-test PASSED cleanly!"
   exit 0
@@ -635,13 +635,13 @@ for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py visio
     python3 -m py_compile "$UNP/serve/$helper_mod"
   fi
 done
-python3 -I - "$UNP/serve" <<'PY'
+python3 -I -B - "$UNP/serve" <<'PY'
 import importlib, json, sys
 from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
 loaded = {}
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "audio_helper_server", "tts_helper_server"):
     if (serve_dir / f"{mod_name}.py").is_file():
         loaded[mod_name] = importlib.import_module(mod_name)
 ex_dir = serve_dir / "examples"

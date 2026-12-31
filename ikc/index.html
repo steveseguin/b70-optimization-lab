@@ -30,9 +30,9 @@
 <style>
   .ikc-hero { padding: clamp(36px, 6vw, 72px) 0 36px; border-bottom: 1px solid var(--line); }
   .ikc-hero h1 { margin: 8px 0 12px; font: 900 clamp(32px, 4.5vw, 52px)/1.05 var(--display); letter-spacing: -.03em; }
-  .ikc-hero .pitch { font-size: clamp(18px, 2vw, 22px); font-weight: 700; margin: 0 0 12px; color: var(--ink); }
-  .ikc-hero p { max-width: 70ch; color: var(--muted); }
-  .ikc-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  .ikc-hero .pitch { font-size: clamp(18px, 2vw, 22px); font-weight: 700; margin: 0 0 12px; color: var(--ink); max-width: 58ch; }
+  .ikc-hero p { max-width: 72ch; color: var(--muted); }
+  .ikc-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
   .ikc-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 10px 18px; border: 2px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font: 700 12px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .05em; text-decoration: none; }
   .ikc-btn:hover { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); text-decoration: none; }
   .ikc-btn.primary { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); }
@@ -40,9 +40,38 @@
   .ikc-btn.ghost { background: transparent; color: var(--ink); border-color: var(--border-strong); }
   .ikc-btn.ghost:hover { background: var(--btn-bg); color: var(--btn-ink); border-color: var(--btn-border); }
 
-  .ikc-section { padding: 36px 0; border-bottom: 1px solid var(--line); }
+  .ikc-toc { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 24px; padding-top: 16px; border-top: 1px dashed var(--line); font: 600 12px/1.5 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+  .ikc-toc a { color: var(--muted); text-decoration: none; }
+  .ikc-toc a:hover { color: var(--spot-dark); text-decoration: underline; }
+
+  .ikc-section { padding: clamp(32px, 5vw, 52px) 0; border-bottom: 1px solid var(--line); }
   .ikc-section h2 { margin: 6px 0 12px; font: 900 clamp(24px, 3vw, 32px)/1.12 var(--display); letter-spacing: -.025em; }
   .ikc-section > p { max-width: 74ch; color: var(--muted); }
+
+  .ikc-split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(260px, 0.85fr); gap: clamp(22px, 4vw, 44px); align-items: start; margin-top: 18px; }
+  .ikc-split.reverse { grid-template-columns: minmax(260px, 0.85fr) minmax(0, 1.15fr); }
+  @media (max-width: 860px) {
+    .ikc-split, .ikc-split.reverse { grid-template-columns: 1fr; }
+  }
+  .ikc-copy p { margin: 0 0 14px; color: var(--muted); line-height: 1.65; }
+  .ikc-copy strong { color: var(--ink); }
+
+  .ikc-pillars { display: grid; gap: 12px; margin: 18px 0; }
+  .ikc-pillar { border: 1px solid var(--line); border-left: 4px solid var(--spot); background: var(--card); padding: 14px 16px; }
+  .ikc-pillar strong { display: block; font: 800 14px/1.3 var(--display); text-transform: uppercase; letter-spacing: .03em; margin-bottom: 4px; color: var(--ink); }
+  .ikc-pillar span { font-size: 14.5px; color: var(--muted); line-height: 1.55; }
+
+  .ikc-figure { margin: 0; border: 1px solid var(--line); background: var(--card); padding: 12px; }
+  .ikc-figure a { display: block; line-height: 0; border: 1px solid var(--line); overflow: hidden; background: #0b111c; }
+  .ikc-figure img { display: block; width: 100%; height: auto; transition: transform .2s ease; }
+  .ikc-figure a:hover img { transform: scale(1.012); }
+  .ikc-figure figcaption { margin-top: 10px; font-size: 13px; color: var(--muted); line-height: 1.5; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .ikc-figure figcaption a { display: inline; border: 0; background: none; line-height: inherit; font: 700 11.5px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+
+  .ikc-filelist { list-style: none; padding: 0; margin: 14px 0 18px; display: grid; gap: 10px; }
+  .ikc-filelist li { border: 1px solid var(--line); background: var(--card); padding: 12px 14px; font-size: 14px; }
+  .ikc-filelist .step-num { display: inline-block; margin-right: 8px; padding: 2px 7px; background: var(--surface); border: 1px solid var(--line); font: 700 11px/1.2 var(--mono); color: var(--spot-dark); }
+  .ikc-filelist .links { display: block; margin-top: 6px; font: 500 12.5px/1.6 var(--mono); }
 
   .ikc-dl { border: 3px solid var(--spot); background: var(--card); padding: 22px 24px; margin: 18px 0 0; }
   .ikc-dl-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; }
@@ -63,6 +92,12 @@
   table.ikc-table thead th { background: var(--thead-bg); color: var(--thead-ink); font: 700 11.5px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .05em; }
   table.ikc-table tbody tr:nth-child(even) { background: var(--row-alt); }
   .ikc-note { margin-top: 16px; padding: 14px 18px; border-left: 3px solid var(--spot); background: var(--accent-tint); font-size: 14.5px; color: var(--ink); max-width: 78ch; }
+
+  .ikc-models-box { margin-top: 24px; border: 1px solid var(--line); background: var(--card); padding: 18px 20px; }
+  .ikc-models-box summary { cursor: pointer; font: 800 15px/1.4 var(--display); text-transform: uppercase; letter-spacing: .02em; color: var(--ink); }
+  .ikc-models-box summary::-webkit-details-marker { color: var(--spot); }
+  .ikc-models-box .ikc-split { margin-top: 16px; }
+
   .ikc-footer { padding: 28px 0 40px; font-size: 14px; color: var(--muted); }
   .ikc-footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
 </style>
@@ -85,19 +120,118 @@
   <div class="wrap">
     <p class="eyebrow">Open specification · Vendor-neutral · Zero SYCL requirement</p>
     <h1>Inference Kernel Contract (IKC)</h1>
-    <p class="pitch">Open, hardware-agnostic building blocks for custom GPU inference kernels. Take one piece. Keep your engine.</p>
-    <p>Custom GPU inference engines keep reinventing incompatible weight layouts, unverified kernels, and broken benchmarks. IKC gives Intel, AMD, NVIDIA, and Vulkan engines a shared way to describe memory layouts, declare measured numerical accuracy contracts, inspect compiled kernels for spills, and measure speed honestly. IKC lets every backend keep its own native bare-metal kernels — targeting measured hardware ceilings with no forced runtime or framework — as building blocks toward multi-vendor model splits.</p>
+    <p class="pitch">Kernel optimization shouldn't be disposable. Take one piece. Keep your engine.</p>
+    <p>Every AI runtime writes private GPU code — and when the next engine or GPU arrives, hard-won speedups get thrown away and rebuilt from scratch. IKC turns custom GPU optimizations into open, verified, hardware-agnostic blueprints that Intel, AMD, NVIDIA, Vulkan, and <code>llama.cpp</code> engines (and AI coding agents) can share, verify, and drop straight into their own codebases.</p>
     <div class="ikc-actions">
-      <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (108.3 KiB) ↓</a>
-      <a class="ikc-btn ghost" href="#layers">4-layer schematic ↓</a>
-      <a class="ikc-btn ghost" href="#peers">For engine authors ↓</a>
+      <a class="ikc-btn primary" href="#start-here">Start here in 60 seconds ↓</a>
+      <a class="ikc-btn" href="walkthrough.html">Step-by-step walkthrough →</a>
+      <a class="ikc-btn ghost" href="ikc.pyz" download>Download ikc.pyz (108.3 KiB) ↓</a>
     </div>
+    <nav class="ikc-toc" aria-label="On this page">
+      <a href="#start-here">1. Plain-English intro</a>
+      <a href="#blueprint">2. Real blueprint</a>
+      <a href="#quickstart">3. Try in 30s</a>
+      <a href="#layers">4. The 4 layers</a>
+      <a href="#backends">5. Backend matrix</a>
+      <a href="#peers">6. Community &amp; models</a>
+    </nav>
   </div>
 </header>
 
 <main id="main" class="wrap">
+  <section id="start-here" class="ikc-section" aria-labelledby="start-title">
+    <p class="eyebrow">Step 1 · Plain-English introduction</p>
+    <h2 id="start-title">Start here in 60 seconds: what is IKC?</h2>
+    <div class="ikc-split">
+      <div class="ikc-copy">
+        <p><strong>The problem today:</strong> making a model fast on a GPU takes weeks of careful memory-layout packing, register budgeting, and accuracy testing. Today those wins stay locked inside one private runtime — whether it's a CUDA fork, a ROCm branch, an Intel Xe engine, or a custom <code>llama.cpp</code> kernel.</p>
+        <p><strong>The IKC idea is simple:</strong> publish the <em>contract</em> around a fast kernel as plain, vendor-neutral building blocks, so every backend keeps its own bare-metal kernels while sharing the exact same memory layout, numerical tests, and honest speed checks.</p>
+        <div class="ikc-pillars">
+          <div class="ikc-pillar">
+            <strong>1. Exact Recipe (No Vendor Lock-In)</strong>
+            <span>Plain math formulas and byte-for-byte memory layouts with zero-dependency C99 headers — drop into CUDA, ROCm, Vulkan, OpenCL, SYCL, or Rust.</span>
+          </div>
+          <div class="ikc-pillar">
+            <strong>2. Built-In Tests (Verify, Don't Guess)</strong>
+            <span>32 golden binary test vectors and declared FP64 accuracy bounds catch silent packing bugs, register spills, and FMA drift in seconds.</span>
+          </div>
+          <div class="ikc-pillar">
+            <strong>3. AI-Agent Friendly &amp; Honest Speed Checks</strong>
+            <span>Hand any human developer or coding agent an IKC blueprint and a 108 KiB standalone verifier to port a speedup cleanly and benchmark it honestly.</span>
+          </div>
+        </div>
+        <p>You never have to adopt a framework or switch runtimes. Take just one C99 layout header, run the offline spill scanner in CI for peer engines like <strong>xe-serve</strong>, <strong>b-line</strong>, or <strong>llama.cpp</strong>, or combine all four layers.</p>
+      </div>
+      <figure class="ikc-figure">
+        <a href="assets/ikc-overview.jpg" target="_blank" rel="noopener">
+          <img src="assets/ikc-overview.jpg" width="864" height="1152" loading="eager" alt="What is IKC infographic: shows Intel, NVIDIA, AMD, and llama.cpp isolated today, unified by one portable IKC blueprint with exact recipe, built-in tests, and speed checks.">
+        </a>
+        <figcaption>
+          <span>Plain-English overview of IKC's portable kernel blueprint.</span>
+          <a href="assets/ikc-overview.jpg" target="_blank" rel="noopener">Open full-res ↗</a>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="blueprint" class="ikc-section" aria-labelledby="bp-title">
+    <p class="eyebrow">Step 2 · Concrete files in the repo</p>
+    <h2 id="bp-title">See a real blueprint end-to-end</h2>
+    <p>Instead of abstract slides, here is a real IKC blueprint you can inspect, compile, and verify right now across Intel, NVIDIA, and AMD GPUs.</p>
+    <div class="ikc-split reverse">
+      <figure class="ikc-figure">
+        <a href="assets/ikc-technical-example.jpg" target="_blank" rel="noopener">
+          <img src="assets/ikc-technical-example.jpg" width="864" height="1152" loading="lazy" alt="IKC Technical Example infographic showing the four repo components: layout specs, pure C99 packers and zero-SYCL C ABI, golden test vectors and standalone ikc.pyz verifier, and verified 3-vendor proof.">
+        </a>
+        <figcaption>
+          <span>Exact repository files for one portable kernel blueprint.</span>
+          <a href="assets/ikc-technical-example.jpg" target="_blank" rel="noopener">Open full-res ↗</a>
+        </figcaption>
+      </figure>
+      <div class="ikc-copy">
+        <p>Every IKC blueprint ships four small, inspectable pieces — licensed <strong>MIT-0</strong> (specs &amp; vectors) and <strong>MIT-0 OR Apache-2.0</strong> (headers) so anyone can copy them freely:</p>
+        <ul class="ikc-filelist">
+          <li>
+            <span class="step-num">1</span><strong>Layout &amp; Math Spec</strong> — exact byte bijection (e.g. splitting Q8_0 scales for contiguous int8 reads, or 16&times;256 coalesced 64B tiles).
+            <span class="links">
+              <a href="../spec/ikc/layouts/q8_0_planar_v1.md">spec/ikc/layouts/q8_0_planar_v1.md</a> ·
+              <a href="../spec/ikc/layouts/xetile16_v0.md">xetile16_v0.md</a> ·
+              <a href="../arcane/include/kernels/registry/layouts_v0.json">layouts_v0.json</a>
+            </span>
+          </li>
+          <li>
+            <span class="step-num">2</span><strong>Pure C99 Packers &amp; Zero-SYCL C ABI</strong> — drop-in headers with zero framework dependencies.
+            <span class="links">
+              <a href="../spec/ikc/reference/ikc_q8_0_planar.h">ikc_q8_0_planar.h</a> ·
+              <a href="../spec/ikc/reference/ikc_xetile16.h">ikc_xetile16.h</a> ·
+              <a href="../arcane/include/tier_b/arcane_tier_b_v0.h">arcane_tier_b_v0.h</a>
+            </span>
+          </li>
+          <li>
+            <span class="step-num">3</span><strong>Golden Test Vectors &amp; Standalone Verifier</strong> — prove bit-exact packing parity, FP64 error bounds, and 0-spill GPU compiles automatically.
+            <span class="links">
+              <a href="../tools/ikc/vectors/manifest.json">tools/ikc/vectors/manifest.json</a> ·
+              <a href="../arcane/include/kernels/registry/oracles_v0.json">oracles_v0.json</a> ·
+              <a href="ikc.pyz" download>ikc/ikc.pyz</a>
+            </span>
+          </li>
+          <li>
+            <span class="step-num">4</span><strong>Live 3-Vendor Proof</strong> — the same <code>q8_0-planar</code> layout &amp; contract verified on real Intel Xe, NVIDIA CUDA, and AMD ROCm/Vulkan hardware.
+            <span class="links">
+              <a href="../results/ikc-windows-3vendor-vulkan.md">results/ikc-windows-3vendor-vulkan.md</a> ·
+              <a href="../results/ikc-windows-nvidia-amd.md">ikc-windows-nvidia-amd.md</a>
+            </span>
+          </li>
+        </ul>
+        <div class="ikc-actions">
+          <a class="ikc-btn primary" href="walkthrough.html">Open the full technical walkthrough →</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section id="quickstart" class="ikc-section" aria-labelledby="qs-title">
-    <p class="eyebrow">5-minute quickstart</p>
+    <p class="eyebrow">Step 3 · 30-second hands-on check</p>
     <h2 id="qs-title">Standalone conformance tool (<code>ikc.pyz</code>)</h2>
     <p>Pure Python standard library. No GPU, no SDK, and no Arcane checkout required. Licensed under <strong>Apache-2.0</strong>.</p>
     <div class="ikc-dl">
@@ -129,7 +263,7 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
   </section>
 
   <section id="layers" class="ikc-section" aria-labelledby="layers-title">
-    <p class="eyebrow">Architecture</p>
+    <p class="eyebrow">Step 4 · Modular architecture</p>
     <h2 id="layers-title">The 4-layer schematic</h2>
     <p>Each layer is usable on its own. Adopt a single layout header, run the spill scanner in CI, or link a prebuilt zero-SYCL C kernel module — without changing your engine architecture.</p>
     <div class="ikc-grid">
@@ -177,7 +311,7 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
   </section>
 
   <section id="backends" class="ikc-section" aria-labelledby="backends-title">
-    <p class="eyebrow">Multi-vendor matrix</p>
+    <p class="eyebrow">Step 5 · Multi-vendor verification</p>
     <h2 id="backends-title">Backend profile status</h2>
     <p>One tool across vendors. Every profile keeps the backend honest about what its driver exposes — missing stats report <code>null / unsupported</code>, never fake zeros.</p>
     <div class="ikc-table-wrap">
@@ -221,9 +355,9 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
   </section>
 
   <section id="peers" class="ikc-section" aria-labelledby="peers-title">
-    <p class="eyebrow">Community adoption</p>
-    <h2 id="peers-title">Built for peer engines and solo kernel authors</h2>
-    <p>IKC is not an Arcane-only wrapper. Projects like <strong>xe-serve</strong>, <strong>b-line</strong>, and independent GPU inference developers on GitHub can adopt a single piece immediately — and register their own layouts, kernel cards, or hardware sheets as equal peers while keeping kernel source in their own repos under their own licenses.</p>
+    <p class="eyebrow">Step 6 · Community adoption &amp; tuned models</p>
+    <h2 id="peers-title">Built for peer engines, solo authors, and real models</h2>
+    <p>IKC is not an Arcane-only wrapper. Projects like <strong>xe-serve</strong>, <strong>b-line</strong>, <strong>llama.cpp</strong> forks, and independent GPU developers on GitHub can adopt a single piece immediately — and register their own layouts, kernel cards, or hardware sheets as equal peers while keeping kernel source in their own repos under their own licenses.</p>
     <div class="ikc-grid">
       <div class="ikc-card">
         <h3>OpenCL C / Level Zero</h3>
@@ -239,6 +373,30 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
       </div>
     </div>
     <p class="ikc-note"><strong>Split licensing:</strong> specs, schemas, and golden vectors are <strong>MIT-0</strong>; standalone <code>ikc.pyz</code> tooling is <strong>Apache-2.0</strong>; reference C99 layout headers and Tier B C ABI headers are <strong>MIT-0 OR Apache-2.0</strong>.</p>
+
+    <details class="ikc-models-box" open>
+      <summary>See the real tuned models built with these practices (Arcane Engine)</summary>
+      <div class="ikc-split">
+        <div class="ikc-copy">
+          <p>IKC was extracted directly from building and qualifying <strong>Arcane</strong> — our open-source inference engine covering <strong>20 GGUF architectures</strong>, <strong>2 native video engines</strong>, and <strong>3 speech helpers</strong> across Xe2 (Arc Pro B70/B60/B50), Xe1, and Xe-LPG GPUs.</p>
+          <p>Everything from <code>q8_0-planar</code> MoE weights in DeepSeek-V4.1 and LFM2.5 to zero-spill DPAS/XMX attention and DFlash-2/DSpark speculative decoding was validated with these exact contracts — so peer engines can reuse the verified building blocks without adopting Arcane's SYCL runtime.</p>
+          <div class="ikc-actions">
+            <a class="ikc-btn primary" href="../models/">Explore tuned models →</a>
+            <a class="ikc-btn ghost" href="../downloads.html">Downloads &amp; installers →</a>
+            <a class="ikc-btn ghost" href="../own-runtime.html">About Arcane →</a>
+          </div>
+        </div>
+        <figure class="ikc-figure">
+          <a href="assets/arcane-models.jpg" target="_blank" rel="noopener">
+            <img src="assets/arcane-models.jpg" width="864" height="1152" loading="lazy" alt="Arcane Engine summary card listing 20 GGUF architectures (DeepSeek-V4.1-Flash 748B, Muse Glimmer 1.5, Qwen4 35B-A3B, Inkling-2-Mini, MiniCPM-o 5.5, LFM2.5, Gemma 4), 2 video engines (MiniMax-H3 and LTX 2.5), and 3 speech helpers.">
+          </a>
+          <figcaption>
+            <span>Arcane Engine tuned model lineup built with IKC contracts.</span>
+            <a href="assets/arcane-models.jpg" target="_blank" rel="noopener">Open full-res ↗</a>
+          </figcaption>
+        </figure>
+      </div>
+    </details>
   </section>
 </main>
 
@@ -246,7 +404,9 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
   <div class="wrap">
     <strong>neural.download</strong>
     <a href="../">Home</a>
+    <a href="walkthrough.html">IKC Walkthrough</a>
     <a href="../downloads.html">Downloads</a>
+    <a href="../models/">Models</a>
     <a href="../own-runtime.html">Arcane</a>
     <a href="../windows/">Windows preview</a>
     <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub ↗</a>

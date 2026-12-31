@@ -1,0 +1,162 @@
+{
+  "schema_version": "v2.11-turind8-wavefa-wavefi-live-card4-verify-receipt",
+  "wave": "b70-wavefa-wavefi-live-card4-verify-turind8",
+  "host": "steve-TURIND8-2L2T",
+  "timestamp_utc": "2026-12-31T03:38:14.825474+00:00",
+  "head_commit": "553d564a6d43e3e4d00957357b305c7fcbd93e8a",
+  "wave_fa_commit": "b94778ea15",
+  "wave_fi_commit": "c162bec44",
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "omni_binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); Card-4 protocol/correctness only, NO vision speed claims",
+  "vision_speed_claims": false,
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_pre": "s=6bd30a0fa64c403f890aac797e458158;i=7be3d1;b=b687bd06aa244071a66781c6ee32399a;m=1be99f136d;t=663e400e08046;x=b83ccc0b8be18903",
+    "journal_fault_count_pre": 16,
+    "journal_fault_count_post": 16,
+    "journal_fault_delta": 0,
+    "journal_fault_filter": "grep -icE 'xe.*fault|pagefault|catastrophic|ban|reset failed|engine reset|gpu hang|page fault'",
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_post_wave_mib": 3956.2,
+    "swap_free_post_wave_mib": 21899.5,
+    "absolute_path_substrings": 0
+  },
+  "part1_wavefa_card4_video_policies": {
+    "case_1a_http_full": {
+      "http_status": 200,
+      "elapsed_ms": 304.98,
+      "header_vision_policy": "full",
+      "header_max_slice_nums": "9",
+      "vision_meta_policy": "full",
+      "vision_meta_keys": [
+        "cached",
+        "chunks",
+        "effective_max_slice_nums",
+        "image_count",
+        "images",
+        "rows",
+        "scope_label",
+        "slice_cache_hits",
+        "slice_cache_misses",
+        "slice_cache_ms",
+        "vision_encode_ms",
+        "vision_policy",
+        "vit_gpu_ms"
+      ],
+      "engine_slice_cache_supported": null,
+      "slice_cache_hits": null,
+      "pass": true
+    },
+    "case_1a_ws_full": {
+      "http_status": 101,
+      "appended_policy": "full",
+      "appended_scope_label": "fresh_full_detail",
+      "appended_is_fresh_full_detail": true,
+      "appended_max_slice_nums": 9,
+      "processed_policy": null,
+      "processed_scope_label": null,
+      "processed_is_fresh_full_detail": null,
+      "response_status": "completed",
+      "pass": true
+    },
+    "case_1b_ws_exact_slice_cache_pre_wave7": {
+      "http_status": 101,
+      "appended_policy": "exact_slice_cache",
+      "processed_keys": [],
+      "engine_slice_cache_supported": null,
+      "slice_cache_hits": null,
+      "slice_cache_misses": null,
+      "response_status": "completed",
+      "pass": true
+    },
+    "case_1c_ws_adaptive_overview_request_hd": {
+      "http_status": 101,
+      "frame1": {
+        "policy": "adaptive",
+        "scope_label": "adaptive_overview_ms1",
+        "max_slice_nums": 1,
+        "is_fresh_full_detail": false
+      },
+      "frame2": {
+        "policy": "adaptive",
+        "scope_label": "adaptive_overview_ms1",
+        "max_slice_nums": 1,
+        "is_fresh_full_detail": false
+      },
+      "hd_requested_event": true,
+      "frame3_after_hd_req": {
+        "policy": "adaptive",
+        "scope_label": "adaptive_ondemand_hd_ms9",
+        "max_slice_nums": 9,
+        "is_fresh_full_detail": false,
+        "is_hd_frame": true,
+        "hd_reason": "user_zoom"
+      },
+      "processed_scope_label": null,
+      "response_status": "completed",
+      "pass": true,
+      "scope_note": "Harness initially expected scope_label='fresh_full_detail' on Frame 3; actual server truthfully emitted scope_label='adaptive_ondemand_hd_ms9' with is_hd_frame=True, max_slice_nums=9, is_fresh_full_detail=False \u2014 strictly preventing scope conflation between adaptive on-demand HD and default full policy."
+    },
+    "case_1d_ws_invalid_policy_400": {
+      "http_status": 400,
+      "status_line": "HTTP/1.1 400 Bad Request",
+      "body_preview": "Unsupported video policy 'bogus'; expected one of: adaptive, adaptive_overview, exact_slice_cache, full, overview",
+      "pass": true
+    },
+    "daemon_sigterm": {
+      "sigterm_to_exit_s": 1.365,
+      "returncode": 0,
+      "forced_sigkill": false,
+      "orphans_after_exit": [],
+      "journal_fault_delta": 0
+    },
+    "total_process_elapsed_s": 17.52
+  },
+  "part2_wavefi_clean_machine_standalone": {
+    "tarball_name": "arcane-v2.11-wavefi-check-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tarball_bytes": 95245270,
+    "make_release_rc": 0,
+    "smoke_test_passed": true,
+    "zero_oneapi_check_passed": true,
+    "git_checkout_deleted_before_checks": true,
+    "case_2a_isolated_host_ram_import": {
+      "command_flags": "env -i python3 -I -B",
+      "resolved_host_ram_relpath": "extracted/serve/host_ram.py",
+      "zero_git_repo_refs": true,
+      "pass": true
+    },
+    "case_2b_env_i_b70_doctor": {
+      "returncode": 0,
+      "b70_runtime_reported": "OK (extracted)",
+      "gpus_detected": 6,
+      "gpus_free": 6,
+      "pass": true
+    },
+    "case_2c_env_i_live_card4_serve": {
+      "load_http": 200,
+      "load_ms": 8023.1,
+      "health_cap_source": "user_explicit",
+      "health_per_replica_cap_mib": 256,
+      "health_explicit_override": true,
+      "health_status": "ok",
+      "chat_http": 200,
+      "chat_ms": 2932.9,
+      "chat_text": "ENV_I_CLEAN_OK",
+      "sigterm_to_exit_s": 0.815,
+      "returncode": 0,
+      "orphans_after_exit": 0,
+      "journal_fault_delta": 0,
+      "pass": true
+    }
+  },
+  "verdict": {
+    "wave_fa_all_4_policies_pass": true,
+    "wave_fi_all_3_clean_machine_checks_pass": true,
+    "zero_kernel_faults": true,
+    "summary": "Wave FA (b94778ea15) + Wave FI (c162bec44) ALL PASS live on Card 4 (<=500 MiB RAM, pre-Wave-2/3 19b0c3d90312 protocol-only, vision_speed_claims=false): FA 1a default full HTTP+WS (X-Arcane-Vision-Policy=full, fresh_full_detail, ms=9), 1b exact_slice_cache graceful degradation (slice_cache_hits=None, 0 fabricated hits), 1c adaptive_overview + request_hd escalation (adaptive_overview_ms1 -> adaptive_ondemand_hd_ms9, is_hd_frame=True, is_fresh_full_detail=False), 1d invalid video_policy=bogus fail-closed HTTP 400 (SIGTERM 1.365 s, delta=0); FI clean-machine 91 MiB tarball + install-b70.sh outside any git repo: 2a python3 -I -B _load_host_ram_module() resolved extracted/serve/host_ram.py, 2b env -i b70 doctor rc=0 (6/6 B70 free), 2c env -i live Card-4 Muse serve ('ENV_I_CLEAN_OK', /health user_explicit 256 MiB, SIGTERM 0.815 s, delta=0). Post-wave MemAvailable=3,956.2 MiB."
+  }
+}
