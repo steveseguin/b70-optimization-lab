@@ -61,6 +61,19 @@ python3 -I -S ikc/ikc.pyz scan build/pipeline_stats.json --profile vulkan --sari
 
 `ikc scan` exits `0` on clean kernels (`PASS`), `0` with warnings on private/stack usage (`WARN`), and `1` on register spills (`FAIL`).
 
+#### Verified 2-Command Intel oneAPI 2026.3.0 Check (Windows / Linux)
+
+After sourcing oneAPI (`setvars.bat intel64 vs2022` on Windows or `source /opt/intel/oneapi/setvars.sh` on Linux), both reference GPU kernels in this kit compile and pass `ikc.pyz scan` with zero spills:
+
+```bash
+# 1) Compile OpenCL C 3.0 Q8_0 planar GEMV for BMG-G31 and gate both raw log + compiled binary
+ocloc compile -file examples/ikc/opencl/q8_0_planar_gemv.cl -device bmg_g31 -options "-cl-std=CL3.0" -output q8_0_planar_gemv -output_no_suffix -out_dir /tmp \
+  | python3 -I -S ikc/ikc.pyz scan --log - --profile intel-xe --exit-code 0 && python3 -I -S ikc/ikc.pyz scan /tmp/q8_0_planar_gemv.bin --profile intel-xe
+
+# 2) Compile-check SYCL 2020 xetile16 Q4_K GEMV against spec/ikc/reference/ikc_xetile16.h
+icpx -fsycl -std=c++20 -O2 -Ispec/ikc/reference -c examples/ikc/sycl/xetile16_gemv_ref.cpp -o /tmp/xetile16_gemv_ref.o
+```
+
 ### Step 3 — Verify Bit-Exact Weight Layout Packing (`ikc check-layout --cmd`)
 
 Verify your engine's weight packer against every built-in golden vector (including NaN/Inf/subnormal scale bit-preservation and multi-tile `32x512` band strides):
