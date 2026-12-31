@@ -1,0 +1,302 @@
+{
+  "wave": "turind8-codex-responses-live-smoke",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (physical Card 4 / 0000:a3:00.0 isolated via ZE_AFFINITY_MASK=4; cards 0..3,5 untouched)",
+  "provenance": {
+    "universal_server_source": "arcane/serve/universal_server.py from origin/main commit 7630c28674 (Wave HB, tested at HEAD 97e6c80b)",
+    "engine_bundle": "shipped arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+    "env_mode": "clean env -i (PATH=/usr/bin:/bin, HOME=<tmp-home>, ZE_AFFINITY_MASK=4, LD_LIBRARY_PATH=<pkg>/lib, B70_HOST_CACHE_MB=1024, B70_HOST_CACHE_STATS=1)",
+    "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-V4-Qwen4-35B-A3B (DFlash-2 spec=7, ctx=32768, kv=q8_0, mode=balanced)"
+  },
+  "timestamp_utc": "2026-12-31T16:52:46.675554+00:00",
+  "head_commit": "97e6c80bb2fb760d6de3c164f08d7f10a9dd2c55",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "checks_passed": 8,
+  "checks_total": 8,
+  "before_vs_after_summary": {
+    "codex_v1_responses_nonstream": "4ed8b483 (shipped v2.11): HTTP 404 Unsupported endpoint (0.77 ms) -> 7630c28674 (Wave HB): 4/4 HTTP 200 PASS (185.6-498.8 ms, fc_*/call_*, exact 5 args, cached=367 round-trip)",
+    "codex_v1_responses_stream_sse": "4ed8b483 (shipped v2.11): HTTP 404 Unsupported endpoint (0.37 ms) -> 7630c28674 (Wave HB): 2/2 HTTP 200 PASS (54.32 ms text / 19.74 ms tool TTFT, full wire sequence, monotonic sequence_number, delta==done, cached=367/367)",
+    "anthropic_v1_messages_auto_think_off": "4ed8b483 (shipped v2.11): block_types=['text', 'tool_use'] with stray leading '</think>' -> 7630c28674 (Wave HB): SPOTLESS block_types=['tool_use'] with raw_text_preview='' on BOTH stream (9.37 ms TTFT) and non-stream (291.86 ms)"
+  },
+  "minor_observation": "On /v1/responses non-stream reasoning_toggle (effort='medium'), output correctly contained ['reasoning', 'message'] (reasoning_summary_chars=60, text='391', output_tokens=53), while usage.output_tokens_details.reasoning_tokens reported 0. Non-blocking minor telemetry detail.",
+  "server_meta": {
+    "load_s": 13.21,
+    "total_process_elapsed_s": 17.86,
+    "health_summary": {
+      "status": "ready",
+      "model": "qwen4-35b-a3b-xebit4",
+      "arch": "qwen4exp",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "max_context": 32768,
+      "tool_dialect": "chatml_qwen",
+      "tokenizer": "native-cpu",
+      "observed_spec_kind": "dflash2",
+      "observed_spec_depth": 7
+    },
+    "fdinfo_ready_gib": {
+      "r4": 20.206
+    },
+    "fdinfo_ready_total_gib": 20.206,
+    "mem_avail_before_mib": 4586.0,
+    "mem_avail_min_mib": 3216.2,
+    "mem_avail_after_mib": 4421.0,
+    "swap_free_before_mib": 22256.5,
+    "swap_free_after_mib": 22256.5,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.414,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0
+  },
+  "responses_nonstream": {
+    "plain_text": {
+      "http_status": 200,
+      "total_ms": 185.63,
+      "id_prefix_ok": true,
+      "object": "response",
+      "status": "completed",
+      "output_item_types": [
+        "message"
+      ],
+      "reasoning_items": 0,
+      "text_preview": "KV cache reuse is the technique of storing and reusing previously computed key-value attention tensors across inference steps or requests to avoid redundant computation and reduce latency.",
+      "usage": {
+        "input_tokens": 41,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 30,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 71
+      },
+      "pass": true
+    },
+    "reasoning_toggle": {
+      "http_status": 200,
+      "total_ms": 187.3,
+      "status": "completed",
+      "output_item_types": [
+        "reasoning",
+        "message"
+      ],
+      "reasoning_items": 1,
+      "reasoning_summary_chars": 60,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 35,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 53,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 88
+      },
+      "pass": true
+    },
+    "flat_function_tool_call": {
+      "http_status": 200,
+      "total_ms": 385.05,
+      "status": "completed",
+      "output_item_types": [
+        "function_call"
+      ],
+      "fc_id": "fc_de6f062ae1274014b9d7f5ff",
+      "call_id": "call_b260b9a5e545457298da9ac18b88710d",
+      "fc_id_ok": true,
+      "call_id_ok": true,
+      "name": "report_defect",
+      "parsed_args": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "usage": {
+        "input_tokens": 367,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 134,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 501
+      },
+      "pass": true
+    },
+    "multiturn_function_call_output": {
+      "http_status": 200,
+      "total_ms": 498.8,
+      "status": "completed",
+      "output_item_types": [
+        "message"
+      ],
+      "text_preview": "The defect has been successfully reported with the following details:\n\n- **File**: `arcane/src/runtime/kv_ring_03.cpp`\n- **Symbol**: `evict_oldest_slot_32k`\n- **Error Code**: `ERR-32K-7419-ORBIT`\n- **Severity**: P1\n- **Summary**: active def",
+      "usage": {
+        "input_tokens": 585,
+        "input_tokens_details": {
+          "cached_tokens": 367
+        },
+        "output_tokens": 129,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 714
+      },
+      "pass": true
+    }
+  },
+  "responses_stream_sse": {
+    "stream_text": {
+      "http_status": 200,
+      "ttft_ms": 54.32,
+      "total_ms": 67.48,
+      "event_count": 12,
+      "event_names_dedup_order": [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed"
+      ],
+      "required_events_present": true,
+      "monotonic_sequence_number": true,
+      "delta_text_preview": "Codex SSE OK",
+      "usage": {
+        "input_tokens": 39,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 4,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 43
+      },
+      "usage_fields_ok": true,
+      "pass": true
+    },
+    "stream_tool_call": {
+      "http_status": 200,
+      "ttft_ms": 19.74,
+      "total_ms": 301.41,
+      "event_count": 7,
+      "event_names_dedup_order": [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed"
+      ],
+      "required_events_present": true,
+      "monotonic_sequence_number": true,
+      "fc_id": "fc_5f8dc6dd03a84abca13b1d13",
+      "call_id": "call_748e7b06eb7846bf91490ee5df7200fe",
+      "fc_id_ok": true,
+      "call_id_ok": true,
+      "name": "report_defect",
+      "parsed_args": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "delta_equals_done": true,
+      "exact_match": true,
+      "usage": {
+        "input_tokens": 367,
+        "input_tokens_details": {
+          "cached_tokens": 367
+        },
+        "output_tokens": 134,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 501
+      },
+      "usage_fields_ok": true,
+      "pass": true
+    }
+  },
+  "anthropic_think_fix": {
+    "stream_tool_auto_thinking_disabled": {
+      "http_status": 200,
+      "ttft_ms": 9.37,
+      "total_ms": 291.44,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "",
+      "spotless_tool_use_only": true,
+      "pass": true
+    },
+    "nonstream_tool_auto_thinking_disabled": {
+      "http_status": 200,
+      "total_ms": 291.86,
+      "stop_reason": "tool_use",
+      "block_types": [
+        "tool_use"
+      ],
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "",
+      "spotless_tool_use_only": true,
+      "pass": true
+    }
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 4421.0,
+    "swap_free_after_mib": 22256.5
+  },
+  "verdict": "8/8 PASS ON LIVE B70 SILICON \u2014 AI-5090 Wave HB (7630c28674) VERIFIED! OpenAI /v1/responses non-stream (4/4 PASS: plain text 185.6 ms, reasoning toggle 187.3 ms '391', flat function_call fc_*/call_* exact 5 args 385.1 ms, multi-turn function_call_output round-trip 498.8 ms w/ cached=367) + SSE stream (2/2 PASS: text 54.32 ms TTFT / 12 events, tool_call 19.74 ms TTFT / 7 events / 367/367 cached / monotonic sequence_number / delta==done). Anthropic /v1/messages unforced auto tool_use w/ thinking=disabled is now SPOTLESS ['tool_use'] (stray leading '</think>' from 4ed8b483 GONE on both stream 9.37 ms TTFT and non-stream 291.86 ms). Minor note: usage.output_tokens_details.reasoning_tokens reported 0 on reasoning_toggle. SIGTERM 0.414 s rc=0, 0 orphans, mem_min=3,216.2 MiB, journal_fault_delta=0."
+}
