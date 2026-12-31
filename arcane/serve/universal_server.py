@@ -11132,6 +11132,7 @@ class ReplicaPool:
         self._affinity_map: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._sticky_hits: int = 0
         self._sticky_fallbacks: int = 0
+        self.host_cache_budget: Any = None
 
     @property
     def primary(self) -> ReplicaWorker:
@@ -11357,6 +11358,8 @@ class ReplicaPool:
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
+            **({"host_cache_budget": self.host_cache_budget.to_dict()}
+               if getattr(self, "host_cache_budget", None) is not None else {}),
         }
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
@@ -11539,6 +11542,48 @@ def _multi_replica_default_env(
     return out
 
 
+def _read_mem_available_mib() -> int | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(0, int(parts[1]) // 1024)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _plan_server_host_cache_budget(
+    num_replicas: int,
+    environ: Mapping[str, str],
+    *,
+    mem_available_mib: int | None = None,
+    mem_total_mib: int | None = None,
+    kv: str = "",
+    ctx: int = 0,
+) -> Any:
+    """Evaluate aggregate host KV cache budget via arcane/serve/host_ram.py (#804)."""
+    try:
+        if __package__:
+            from . import host_ram as _hr
+        else:
+            import host_ram as _hr  # type: ignore
+    except ImportError:
+        return None
+    avail = _read_mem_available_mib() if mem_available_mib is None else mem_available_mib
+    total = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
+    return _hr.plan_multi_replica_host_cache(
+        num_replicas=max(1, num_replicas),
+        environ=environ,
+        mem_available_mib=avail,
+        mem_total_mib=total,
+        kv=kv,
+        ctx_tokens=ctx,
+    )
+
+
 def _read_mem_available_gib() -> float | None:
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as fh:
@@ -11623,6 +11668,12 @@ def _spawn_replicas(
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
+    effective_cache_env = {**default_env, **environ}
+    host_cache_budget = _plan_server_host_cache_budget(
+        len(card_groups), effective_cache_env, kv=kv, ctx=ctx,
+    )
+    if host_cache_budget is not None and host_cache_budget.warning:
+        print(f"[universal_server] WARNING: {host_cache_budget.warning}", file=sys.stderr, flush=True)
     wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)
     if wide_ctx_env:
         default_env.update(wide_ctx_env)
@@ -11690,7 +11741,9 @@ def _spawn_replicas(
         return ReplicaWorker(index=idx, card_spec=cspec, engine=eng, scheduler=sched)
 
     if len(card_groups) == 1:
-        return ReplicaPool([_build_one(0, card_groups[0])])
+        pool = ReplicaPool([_build_one(0, card_groups[0])])
+        pool.host_cache_budget = host_cache_budget
+        return pool
 
     replicas: list[ReplicaWorker | None] = [None] * len(card_groups)
     futs: dict[concurrent.futures.Future[ReplicaWorker], int] = {}
@@ -11712,7 +11765,9 @@ def _spawn_replicas(
             except Exception as exc:
                 print(f"[universal_server] replica cleanup failed: {exc}", file=sys.stderr, flush=True)
         raise
-    return ReplicaPool([r for r in replicas if r is not None])
+    pool = ReplicaPool([r for r in replicas if r is not None])
+    pool.host_cache_budget = host_cache_budget
+    return pool
 
 
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
