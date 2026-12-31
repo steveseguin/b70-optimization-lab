@@ -1702,6 +1702,42 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             _, _, f7_bad = audit.check_vision_cohorts(w7_rel, bad_w7)
             self.assertGreater(len(f7_bad), 0)
 
+    def test_wave_fp_dspark_vs_plain_ab_reconciliation_and_highlight(self) -> None:
+        """Wave FP: DSpark k=5 vs plain #805 A/B receipt reconciles comparisons/totals against raw turns & renders cleanly."""
+        ab_rel = "results/dsv41-ep6-dspark-vs-plain-coding-turind8.json"
+        ab_path = REPO_ROOT / ab_rel
+        if not ab_path.is_file():
+            self.skipTest("dsv41-ep6-dspark-vs-plain-coding-turind8.json not present in checkout")
+
+        rep = audit.run_audit([(ab_path, ab_rel)], "wave-fp-ab")
+        self.assertTrue(rep["summary"]["all_clean"], f"{ab_rel} must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        md = audit.render_summary_markdown(rep)
+        self.assertIn("6x EP6 Auto-DSpark k=5 vs Plain #805 A/B (4K/32K/64K)", md)
+        self.assertIn("exact_parity=6/6 (SHA-256)", md)
+        self.assertIn("decode=3.10x-3.76x", md)
+        self.assertIn("#805 6/6 blocks PASS/CONTRACT_PASS", md)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        for line in md[hl_start:hl_end].splitlines():
+            if line.startswith(f"| `{ab_rel}` |"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        base = json.loads(ab_path.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("tamper_decode_speedup", lambda d: d["comparisons"][0].__setitem__("decode_speedup_x", 9.99)),
+            ("tamper_e2e_speedup", lambda d: d["comparisons"][5].__setitem__("total_e2e_speedup_x", 5.55)),
+            ("tamper_dspark_tok_s", lambda d: d["comparisons"][2].__setitem__("dspark_decode_tok_s", 250.0)),
+            ("tamper_parity_flag", lambda d: d["comparisons"][0].__setitem__("dspark_response_sha256", "0" * 64)),
+            ("tamper_totals_max", lambda d: d["totals"].__setitem__("decode_speedup_max_x", 4.50)),
+            ("non_numeric_speedup", lambda d: d["comparisons"][0].__setitem__("decode_speedup_x", "3.76x")),
+        ):
+            with self.subTest(ab_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"DSpark A/B mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

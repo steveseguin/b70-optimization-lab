@@ -2819,6 +2819,227 @@ def _check_muse_h2h_block(
                         )
 
 
+def _check_dspark_vs_plain_ab_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile DSpark vs plain A/B comparisons[] & totals directly against raw plain_<rung>/dspark_k5_<rung> turns."""
+    comps = node.get("comparisons")
+    arms_meta = node.get("arms_meta")
+    if not (isinstance(comps, list) and comps and isinstance(arms_meta, dict)):
+        return
+    if not all(isinstance(c, dict) and "plain_decode_tok_s" in c and "dspark_decode_tok_s" in c for c in comps):
+        return
+
+    recomp_passed = 0
+    recomp_parity = 0
+    dec_speedups: list[float] = []
+    e2e_speedups: list[float] = []
+
+    for idx, c in enumerate(comps):
+        cloc = f"{loc}.comparisons[{idx}]"
+        rung = str(c.get("rung") or "")
+        kind = str(c.get("kind") or "")
+        req_id = f"{rung}_{kind}"
+        p_blk = node.get(f"plain_{rung}")
+        d_blk = node.get(f"dspark_k5_{rung}")
+        p_turn = next(
+            (t for t in (p_blk.get("turns") if isinstance(p_blk, dict) and isinstance(p_blk.get("turns"), list) else [])
+             if isinstance(t, dict) and t.get("req_id") == req_id),
+            None,
+        )
+        d_turn = next(
+            (t for t in (d_blk.get("turns") if isinstance(d_blk, dict) and isinstance(d_blk.get("turns"), list) else [])
+             if isinstance(t, dict) and t.get("req_id") == req_id),
+            None,
+        )
+        stats["checks"] += 1
+        if p_turn is None or d_turn is None:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=cloc,
+                    message=f"Comparison {req_id!r} missing raw turn in plain_{rung} or dspark_k5_{rung}",
+                )
+            )
+            continue
+        stats["passed"] += 1
+
+        # Exact cross-copy checks against raw turns
+        int_checks = (
+            ("prompt_tokens", p_turn.get("prompt_tokens"), "plain.prompt_tokens"),
+            ("prompt_tokens", d_turn.get("prompt_tokens"), "dspark.prompt_tokens"),
+            ("plain_cached_tokens", p_turn.get("cached_tokens"), "plain.cached_tokens"),
+            ("dspark_cached_tokens", d_turn.get("cached_tokens"), "dspark.cached_tokens"),
+            ("completion_tokens_plain", p_turn.get("completion_tokens"), "plain.completion_tokens"),
+            ("completion_tokens_dspark", d_turn.get("completion_tokens"), "dspark.completion_tokens"),
+        )
+        for ck, src_v, label in int_checks:
+            if ck in c and c[ck] is not None:
+                stats["checks"] += 1
+                if _is_int(c[ck]) and _is_int(src_v) and int(c[ck]) == int(src_v):
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{ck}",
+                            message=f"{ck}={c[ck]!r} != {label}={src_v!r}",
+                        )
+                    )
+
+        float_checks = (
+            ("plain_decode_tok_s", p_turn.get("sustained_decode_tok_s_excl_first"), "plain.sustained_decode"),
+            ("dspark_decode_tok_s", d_turn.get("sustained_decode_tok_s_excl_first"), "dspark.sustained_decode"),
+            ("plain_decode_span_ms", p_turn.get("decode_span_ms"), "plain.decode_span_ms"),
+            ("dspark_decode_span_ms", d_turn.get("decode_span_ms"), "dspark.decode_span_ms"),
+            ("plain_ttft_ms", p_turn.get("ttft_ms"), "plain.ttft_ms"),
+            ("dspark_ttft_ms", d_turn.get("ttft_ms"), "dspark.ttft_ms"),
+            ("plain_total_ms", p_turn.get("total_ms"), "plain.total_ms"),
+            ("dspark_total_ms", d_turn.get("total_ms"), "dspark.total_ms"),
+        )
+        for ck, src_v, label in float_checks:
+            if ck in c and c[ck] is not None:
+                if not _is_num(c[ck]) or not _is_num(src_v):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{ck}",
+                            message=f"Invalid {ck}={c[ck]!r} vs {label}={src_v!r}",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(c[ck]),
+                        float(src_v),
+                        0.05,
+                        f"{cloc}.{ck}",
+                        f"ab_{ck}",
+                        label,
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+        # Speedup ratios (validated independently of numeric type)
+        ratio_specs = (
+            ("decode_speedup_x", d_turn.get("sustained_decode_tok_s_excl_first"), p_turn.get("sustained_decode_tok_s_excl_first"), "dspark_decode_speedup"),
+            ("decode_span_speedup_x", p_turn.get("decode_span_ms"), d_turn.get("decode_span_ms"), "ab_decode_span_speedup"),
+            ("total_e2e_speedup_x", p_turn.get("total_ms"), d_turn.get("total_ms"), "ab_total_e2e_speedup"),
+        )
+        for rk, num_v, den_v, metric_name in ratio_specs:
+            if rk in c and c[rk] is not None:
+                if not _is_num(c[rk]) or float(c[rk]) <= 0.0 or not _is_num(num_v) or not _is_num(den_v) or float(den_v) <= 0.0:
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{rk}",
+                            message=f"Invalid {rk}={c[rk]!r} vs {num_v!r}/{den_v!r}",
+                        )
+                    )
+                else:
+                    recomp_r = float(num_v) / float(den_v)
+                    _verify_close(
+                        float(c[rk]),
+                        recomp_r,
+                        max(0.02, 0.008 * abs(float(c[rk]))),
+                        f"{cloc}.{rk}",
+                        metric_name,
+                        f"{float(num_v):.2f}/{float(den_v):.2f}",
+                        stats,
+                        findings,
+                        verified,
+                    )
+                    if rk == "decode_speedup_x":
+                        dec_speedups.append(float(c[rk]))
+                    elif rk == "total_e2e_speedup_x":
+                        e2e_speedups.append(float(c[rk]))
+
+        # Parity & pass booleans
+        p_sha = c.get("plain_response_sha256")
+        d_sha = c.get("dspark_response_sha256")
+        if isinstance(p_sha, str) and isinstance(d_sha, str) and isinstance(c.get("exact_greedy_parity"), bool):
+            eq_sha = p_sha == d_sha
+            if eq_sha:
+                recomp_parity += 1
+            stats["checks"] += 1
+            if eq_sha == c["exact_greedy_parity"]:
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.exact_greedy_parity",
+                        message=f"exact_greedy_parity={c['exact_greedy_parity']} contradicts response sha256 equality ({eq_sha})",
+                    )
+                )
+
+        p_ok = p_turn.get("pass") is True
+        d_ok = d_turn.get("pass") is True
+        recomp_passed += int(p_ok) + int(d_ok)
+        if isinstance(c.get("both_pass"), bool):
+            stats["checks"] += 1
+            if (p_ok and d_ok) == c["both_pass"]:
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.both_pass",
+                        message=f"both_pass={c['both_pass']} contradicts raw turns pass=({p_ok}, {d_ok})",
+                    )
+                )
+
+    tot = node.get("totals")
+    if isinstance(tot, dict):
+        for fld, recomp in (
+            ("total_requests", 2 * len(comps)),
+            ("passed_requests", recomp_passed),
+            ("exact_greedy_parity_total", len(comps)),
+            ("exact_greedy_parity_count", recomp_parity),
+        ):
+            if fld in tot and tot[fld] is not None:
+                stats["checks"] += 1
+                if _is_int(tot[fld]) and int(tot[fld]) == recomp:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.totals.{fld}",
+                            message=f"totals.{fld}={tot[fld]!r} != recomputed {recomp}",
+                        )
+                    )
+        if dec_speedups:
+            for fld, recomp in (("decode_speedup_min_x", min(dec_speedups)), ("decode_speedup_max_x", max(dec_speedups))):
+                if fld in tot and tot[fld] is not None:
+                    if not _is_num(tot[fld]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.totals.{fld}", message=f"Non-numeric {fld}={tot[fld]!r}"))
+                    else:
+                        _verify_close(float(tot[fld]), recomp, 0.02, f"{loc}.totals.{fld}", f"ab_{fld}", "comparisons", stats, findings, verified)
+        if e2e_speedups:
+            for fld, recomp in (("total_e2e_speedup_min_x", min(e2e_speedups)), ("total_e2e_speedup_max_x", max(e2e_speedups))):
+                if fld in tot and tot[fld] is not None:
+                    if not _is_num(tot[fld]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.totals.{fld}", message=f"Non-numeric {fld}={tot[fld]!r}"))
+                    else:
+                        _verify_close(float(tot[fld]), recomp, 0.02, f"{loc}.totals.{fld}", f"ab_{fld}", "comparisons", stats, findings, verified)
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -2884,6 +3105,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_wave8_flagship_ratios(node, loc, stats, findings, verified)
             _check_interleaved_switch_block(node, loc, stats, findings, verified)
             _check_muse_h2h_block(node, loc, stats, findings, verified)
+            _check_dspark_vs_plain_ab_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -4682,6 +4904,55 @@ def extract_wave8_highlights(
             "summary": "; ".join(s_parts),
             "caveat": "; ".join(cav_bits),
         })
+
+    # DeepSeek-V4.1 #805-verified auto-DSpark k=5 vs plain A/B receipt
+    if isinstance(data.get("comparisons"), list) and isinstance(data.get("arms_meta"), dict):
+        comps = [c for c in data["comparisons"] if isinstance(c, dict) and "plain_decode_tok_s" in c and "dspark_decode_tok_s" in c]
+        if comps:
+            tot = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+            am = data["arms_meta"]
+            p_meta = am.get("plain") if isinstance(am.get("plain"), dict) else {}
+            d_meta = am.get("dspark_k5") if isinstance(am.get("dspark_k5"), dict) else {}
+            p_sig = p_meta.get("daemon_sigterm") if isinstance(p_meta.get("daemon_sigterm"), dict) else {}
+            d_sig = d_meta.get("daemon_sigterm") if isinstance(d_meta.get("daemon_sigterm"), dict) else {}
+            rungs_seen: list[str] = []
+            rung_bits: list[str] = []
+            for c in comps:
+                r = str(c.get("rung") or "").upper()
+                k = str(c.get("kind") or "")
+                if r and r not in rungs_seen:
+                    rungs_seen.append(r)
+                if _is_num(c.get("dspark_decode_tok_s")) and _is_num(c.get("plain_decode_tok_s")) and _is_num(c.get("decode_speedup_x")):
+                    rung_bits.append(
+                        f"{r}/{k}: {float(c['plain_decode_tok_s']):.2f}->{float(c['dspark_decode_tok_s']):.2f} t/s ({float(c['decode_speedup_x']):.2f}x)"
+                    )
+            s_parts = [
+                f"pass={tot.get('passed_requests')}/{tot.get('total_requests')}",
+                f"exact_parity={tot.get('exact_greedy_parity_count')}/{tot.get('exact_greedy_parity_total')} (SHA-256)",
+                f"decode={_fmt_num(tot.get('decode_speedup_min_x'))}x-{_fmt_num(tot.get('decode_speedup_max_x'))}x",
+                f"e2e_wall={_fmt_num(tot.get('total_e2e_speedup_min_x'))}x-{_fmt_num(tot.get('total_e2e_speedup_max_x'))}x",
+            ]
+            if rung_bits:
+                s_parts.append(", ".join(rung_bits))
+            if _is_num(p_meta.get("fdinfo_ready_total_gib")) and _is_num(d_meta.get("fdinfo_ready_total_gib")):
+                s_parts.append(
+                    f"VRAM={float(p_meta['fdinfo_ready_total_gib']):.2f} vs {float(d_meta['fdinfo_ready_total_gib']):.2f} GiB"
+                )
+            if _is_num(p_sig.get("sigterm_to_exit_s")) and _is_num(d_sig.get("sigterm_to_exit_s")):
+                s_parts.append(
+                    f"SIGTERM={float(p_sig['sigterm_to_exit_s']):.3f}s/{float(d_sig['sigterm_to_exit_s']):.3f}s (faults={tot.get('journal_fault_delta', 0)})"
+                )
+            clean_blocks = sum(1 for sr in semantic_reports if sr.get("clean_quality_pass") is True)
+            cav_parts = [f"#805 {clean_blocks}/{len(semantic_reports)} blocks PASS/CONTRACT_PASS"]
+            if isinstance(data.get("cache_note"), str) and data["cache_note"].strip():
+                cav_parts.append(_sanitize_md_text(data["cache_note"], 140))
+            highlights.append({
+                "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+                "rel_path": rel_path,
+                "label": f"6x EP6 Auto-DSpark k=5 vs Plain #805 A/B ({'/'.join(rungs_seen)})",
+                "summary": "; ".join(s_parts),
+                "caveat": "; ".join(cav_parts),
+            })
 
     # DeepSeek-V4.1 #805-verified interleaved coding receipt
     if isinstance(data.get("interleaved_switch_metrics"), dict) and isinstance(data.get("totals"), dict):
