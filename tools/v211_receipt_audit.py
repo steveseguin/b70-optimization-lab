@@ -80,7 +80,7 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41", "dsv41")),
     ("Muse 1.5 48-slot & 128K Lossless", ("muse-",)),
     ("MiniCPM-o Stage 5A-5F Speech", ("stage5a", "stage5b", "stage5c", "stage5d", "stage5e", "stage5f")),
-    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "vision", "waveeb-waveec")),
+    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "w75m5m", "vision", "waveeb-waveec")),
     ("Win11 & Multi-Vendor IKC", ("ikc-", "win11-", "windows-", "xelpg-")),
 )
 
@@ -4422,8 +4422,30 @@ def _check_qwen4_longctx_coding_ladder_block(
 
             exp_tool = tv.get("expected_tool")
             if isinstance(exp_tool, dict):
+                tool_ok = (
+                    tv.get("finish_reason") == "tool_calls"
+                    and tv.get("tool_name") == exp_tool.get("name")
+                    and tv.get("tool_args") == exp_tool.get("args")
+                )
+                rep_pass = tv.get("pass")
                 stats["checks"] += 1
-                if tv.get("finish_reason") == "tool_calls" and tv.get("tool_name") == exp_tool.get("name") and tv.get("tool_args") == exp_tool.get("args"):
+                if isinstance(rep_pass, bool):
+                    if rep_pass == tool_ok:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{tloc}.tool_args",
+                                message=(
+                                    f"Tool call pass={rep_pass} contradicts contract match={tool_ok}: "
+                                    f"got ({tv.get('finish_reason')!r}, {tv.get('tool_name')!r}, {tv.get('tool_args')!r}) "
+                                    f"vs expected {exp_tool!r}"
+                                ),
+                            )
+                        )
+                elif tool_ok:
                     stats["passed"] += 1
                 else:
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tool_args", message=f"Tool call mismatch: got ({tv.get('finish_reason')!r}, {tv.get('tool_name')!r}, {tv.get('tool_args')!r}) != expected {exp_tool!r}"))
@@ -4440,6 +4462,389 @@ def _check_qwen4_longctx_coding_ladder_block(
                 else:
                     recomp_sp = float(t1_ttft) / float(tgt_ttft)
                     _verify_close(float(sv), recomp_sp, max(0.05, 0.005 * abs(recomp_sp)), f"{rloc}.{sk}", "ttft_speedup_vs_t1_cold", f"{float(t1_ttft):.2f}/{float(tgt_ttft):.2f}", stats, findings, verified)
+
+
+def _check_w75m5m_e2e_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile MiniCPM-o 5.5 Wave 7 (arcane-minicpmo-w75m5m-e2e/v1) Suites A/B/C/D arithmetic, parity & #790/#795 scopes."""
+    if node.get("schema") != "arcane-minicpmo-w75m5m-e2e/v1":
+        return
+    suites = node.get("suites")
+    if not isinstance(suites, dict) or not suites:
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites", message="W75M5M receipt missing non-empty suites dict"))
+        return
+
+    # Top-level ok & full_qualification_complete reconciliation
+    suite_oks = [isinstance(sv, dict) and sv.get("ok") is True for sv in suites.values()]
+    stats["checks"] += 1
+    if isinstance(node.get("ok"), bool) and node["ok"] == all(suite_oks):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.ok", message=f"W75M5M top-level ok={node.get('ok')!r} disagrees with suites ok={ {k: (v.get('ok') if isinstance(v, dict) else None) for k, v in suites.items()} }"))
+
+    if "full_qualification_complete" in node:
+        fqc = node["full_qualification_complete"]
+        ev_cls = node.get("evidence_classes") if isinstance(node.get("evidence_classes"), dict) else {}
+        expected_fqc = (
+            node.get("mode") == "live"
+            and set(suites.keys()) >= {"A", "B", "C", "D"}
+            and all(suite_oks)
+            and all(isinstance(sv, dict) and not sv.get("uses_synthetic_mock", False) for sv in suites.values())
+            and bool(ev_cls)
+            and all(v is True for v in ev_cls.values())
+        )
+        stats["checks"] += 1
+        if isinstance(fqc, bool) and (not fqc or expected_fqc):
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.full_qualification_complete", message=f"full_qualification_complete={fqc!r} invalid for mode={node.get('mode')!r} / evidence_classes={ev_cls!r}"))
+
+    # Suite A: #797 protocol gate (pipe_I / pipe_IS collision & 1080p 66/246/578 cap row counts)
+    sa = suites.get("A")
+    if isinstance(sa, dict):
+        aloc = f"{loc}.suites.A"
+        transports = sa.get("transports")
+        if not isinstance(transports, dict) or not transports:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.transports", message="Suite A missing non-empty transports"))
+        else:
+            is_1080p = sa.get("resolution") == "1920x1080"
+            exp_1080p = {"cap1": 66, "cap4": 246, "cap9": 578}
+            for tr_k, tr_v in transports.items():
+                if not isinstance(tr_v, dict):
+                    continue
+                tloc = f"{aloc}.transports.{tr_k}"
+                for col_k in ("forward_9_to_1", "reverse_1_to_9"):
+                    cv = tr_v.get(col_k)
+                    if isinstance(cv, dict):
+                        stats["checks"] += 1
+                        if isinstance(cv.get("rejected"), bool) and (not tr_v.get("ok") or (cv["rejected"] is True and cv.get("exact_collision_error") is True)):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.{col_k}", message=f"Suite A {col_k} contradicts transport ok={tr_v.get('ok')!r}: {cv!r}"))
+                dc = tr_v.get("distinct_caps")
+                if isinstance(dc, dict):
+                    for ck, cv in dc.items():
+                        if not isinstance(cv, dict):
+                            continue
+                        cloc = f"{tloc}.distinct_caps.{ck}"
+                        obs_r, exp_r = cv.get("observed_rows"), cv.get("expected_rows")
+                        if _is_int(obs_r) and _is_int(exp_r):
+                            stats["checks"] += 1
+                            ok_rows = (int(obs_r) == int(exp_r)) and (not is_1080p or ck not in exp_1080p or int(obs_r) == exp_1080p[ck])
+                            if not tr_v.get("ok") or ok_rows:
+                                stats["passed"] += 1
+                            else:
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.observed_rows", message=f"{ck} observed_rows={obs_r} != expected {exp_r}"))
+                        obs_ch = cv.get("observed_chunks")
+                        if isinstance(obs_ch, list) and obs_ch and all(_is_int(x) for x in obs_ch) and _is_int(obs_r):
+                            stats["checks"] += 1
+                            if sum(int(x) for x in obs_ch) == int(obs_r):
+                                stats["passed"] += 1
+                            else:
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.observed_chunks", message=f"sum(observed_chunks)={sum(int(x) for x in obs_ch)} != observed_rows={obs_r}"))
+
+    # Suite B: #795 per-cap I/IS/HTTP + content scores + #790 non-mixed FPS timing cohorts
+    sb = suites.get("B")
+    if isinstance(sb, dict):
+        bloc = f"{loc}.suites.B"
+        cohorts = sb.get("cohorts")
+        if not isinstance(cohorts, list) or not cohorts:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.cohorts", message="Suite B missing non-empty cohorts[]"))
+        else:
+            csep = sb.get("cohort_separation")
+            if isinstance(csep, dict) and csep.get("cohort_count") is not None:
+                stats["checks"] += 1
+                if _is_int(csep["cohort_count"]) and int(csep["cohort_count"]) == len(cohorts):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.cohort_separation.cohort_count", message=f"cohort_count={csep['cohort_count']!r} != len(cohorts)={len(cohorts)}"))
+            seen_b_ids: set[str] = set()
+            for ci, coh in enumerate(cohorts):
+                cloc = f"{bloc}.cohorts[{ci}]"
+                if not isinstance(coh, dict):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message="Non-dict cohort in Suite B"))
+                    continue
+                cid = coh.get("cohort_id")
+                stats["checks"] += 1
+                if isinstance(cid, str) and cid.strip() and cid not in seen_b_ids:
+                    seen_b_ids.add(cid)
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.cohort_id", message=f"Missing or duplicate Suite B cohort_id={cid!r}"))
+                recs = coh.get("records")
+                if not isinstance(recs, list) or not recs or any(not isinstance(r, dict) for r in recs):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.records", message="Suite B cohort missing valid records[]"))
+                    continue
+                for ri, r in enumerate(recs):
+                    rloc = f"{cloc}.records[{ri}]"
+                    for fk in ("scope", "transport", "cap"):
+                        if coh.get(fk) is not None and r.get(fk) != coh.get(fk):
+                            stats["checks"] += 1
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{fk}", message=f"Cohort conflation: record.{fk}={r.get(fk)!r} != cohort.{fk}={coh.get(fk)!r}"))
+                    ch, rw = r.get("chunks"), r.get("rows")
+                    if isinstance(ch, list) and ch and all(_is_int(x) for x in ch) and _is_int(rw):
+                        stats["checks"] += 1
+                        if sum(int(x) for x in ch) == int(rw):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.chunks", message=f"sum(chunks)={sum(int(x) for x in ch)} != rows={rw}"))
+                    for ms_k, fps_k, mname in (
+                        ("vit_gpu_ms", "vit_only_fps", "w75m5m_vit_only_fps"),
+                        ("engine_encode_ms", "engine_encode_fps", "w75m5m_engine_encode_fps"),
+                        ("arrival_to_fed_ms", "raw_frame_e2e_fed_fps", "w75m5m_raw_frame_e2e_fed_fps"),
+                        ("arrival_to_done_ms", "committed_turn_done_fps", "w75m5m_committed_turn_done_fps"),
+                    ):
+                        mv, fv = r.get(ms_k), r.get(fps_k)
+                        if mv is not None and fv is not None:
+                            if not (_is_num(mv) and float(mv) > 0.0 and _is_num(fv)):
+                                stats["checks"] += 1
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{fps_k}", message=f"Invalid {fps_k}={fv!r} vs {ms_k}={mv!r}"))
+                            else:
+                                recomp = 1000.0 / float(mv)
+                                _verify_close(float(fv), recomp, max(0.05, 0.005 * abs(recomp)), f"{rloc}.{fps_k}", mname, f"1000/{float(mv):.4f}ms", stats, findings, verified)
+                    fed_ms, done_ms, ttft_ms = r.get("arrival_to_fed_ms"), r.get("arrival_to_done_ms"), r.get("ttft_ms")
+                    if _is_num(fed_ms) and _is_num(done_ms):
+                        stats["checks"] += 1
+                        if float(done_ms) + 0.01 >= float(fed_ms):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.arrival_to_done_ms", message=f"arrival_to_done_ms={done_ms} < arrival_to_fed_ms={fed_ms}"))
+                    if _is_num(ttft_ms) and _is_num(done_ms):
+                        stats["checks"] += 1
+                        if float(done_ms) + 0.01 >= float(ttft_ms):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.arrival_to_done_ms", message=f"arrival_to_done_ms={done_ms} < ttft_ms={ttft_ms}"))
+                    cs = r.get("content_scores")
+                    if isinstance(cs, dict) and _is_int(cs.get("expected_token_count")):
+                        ntok = int(cs["expected_token_count"])
+                        for rec_k, cnt_k, match_k, miss_k in (
+                            ("strict_exact_recall", "strict_matched_count", "strict_exact_match", "strict_missing_tokens"),
+                            ("ws_ci_recall", "ws_ci_matched_count", "ws_ci_exact_match", "ws_ci_missing_tokens"),
+                        ):
+                            if _is_num(cs.get(rec_k)) and _is_int(cs.get(cnt_k)):
+                                exp_rec = (int(cs[cnt_k]) / ntok) if ntok > 0 else 1.0
+                                _verify_close(float(cs[rec_k]), exp_rec, 0.002, f"{rloc}.content_scores.{rec_k}", f"w75m5m_{rec_k}", f"{cs[cnt_k]}/{ntok}", stats, findings, verified)
+                            if isinstance(cs.get(match_k), bool) and isinstance(cs.get(miss_k), list):
+                                stats["checks"] += 1
+                                if cs[match_k] == (len(cs[miss_k]) == 0):
+                                    stats["passed"] += 1
+                                else:
+                                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.content_scores.{match_k}", message=f"{match_k}={cs[match_k]} contradicts len({miss_k})={len(cs[miss_k])}"))
+
+                summ = coh.get("summary")
+                if isinstance(summ, dict):
+                    for sk, getter in (
+                        ("vit_only_fps", lambda x: x.get("vit_only_fps")),
+                        ("engine_encode_fps", lambda x: x.get("engine_encode_fps")),
+                        ("raw_frame_e2e_fed_fps", lambda x: x.get("raw_frame_e2e_fed_fps")),
+                        ("ttft_ms", lambda x: x.get("ttft_ms")),
+                        ("committed_turn_done_fps", lambda x: x.get("committed_turn_done_fps")),
+                        ("strict_exact_recall", lambda x: (x.get("content_scores") or {}).get("strict_exact_recall")),
+                        ("ws_ci_recall", lambda x: (x.get("content_scores") or {}).get("ws_ci_recall")),
+                    ):
+                        sv = summ.get(sk)
+                        vals = [float(getter(r)) for r in recs if _is_num(getter(r))]
+                        if sv is not None and vals:
+                            if not _is_num(sv):
+                                stats["checks"] += 1
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.summary.{sk}", message=f"Non-numeric summary.{sk}={sv!r}"))
+                            else:
+                                recomp_m = sum(vals) / len(vals)
+                                _verify_close(float(sv), recomp_m, max(0.05, 0.005 * abs(recomp_m)), f"{cloc}.summary.{sk}", f"w75m5m_suite_b_{sk}", f"mean({len(vals)} recs)", stats, findings, verified)
+
+    # Suite C: Wave 7 W75M5M 3-policy matrix (full vs exact_slice_cache vs adaptive_overview)
+    sc = suites.get("C")
+    if isinstance(sc, dict):
+        cloc_root = f"{loc}.suites.C"
+        cohorts_c = sc.get("cohorts")
+        if not isinstance(cohorts_c, list) or not cohorts_c:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.cohorts", message="Suite C missing non-empty cohorts[]"))
+        else:
+            policy_contracts = {
+                "full": ("fresh_full_detail", False, True),
+                "exact_slice_cache": ("cached", True, True),
+                "adaptive_overview": ("adaptive", True, False),
+            }
+            by_policy: dict[str, dict[str, Any]] = {}
+            for ci, coh in enumerate(cohorts_c):
+                cloc = f"{cloc_root}.cohorts[{ci}]"
+                if not isinstance(coh, dict):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message="Non-dict cohort in Suite C"))
+                    continue
+                pol = str(coh.get("policy") or "")
+                by_policy[pol] = coh
+                if pol in policy_contracts:
+                    exp_scope, exp_opt_in, exp_lossless = policy_contracts[pol]
+                    stats["checks"] += 1
+                    if (
+                        coh.get("scope") == exp_scope
+                        and coh.get("opt_in_non_default") is exp_opt_in
+                        and coh.get("lossless_full_detail") is exp_lossless
+                    ):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message=f"Suite C policy {pol!r} contract violation: scope={coh.get('scope')!r}, opt_in={coh.get('opt_in_non_default')!r}, lossless={coh.get('lossless_full_detail')!r}"))
+                recs = coh.get("records")
+                summ = coh.get("summary")
+                if not isinstance(recs, list) or not recs or any(not isinstance(r, dict) for r in recs) or not isinstance(summ, dict):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.records", message="Suite C cohort missing valid records[] or summary"))
+                    continue
+                # Per-record scope/policy non-mixing + slice_total / slice_cache_ms checks
+                for ri, r in enumerate(recs):
+                    rloc = f"{cloc}.records[{ri}]"
+                    if r.get("policy") != coh.get("policy") or r.get("scope") != coh.get("scope"):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Suite C record conflation: policy/scope ({r.get('policy')!r}/{r.get('scope')!r}) != cohort ({coh.get('policy')!r}/{coh.get('scope')!r})"))
+                    sh, sm, stot = r.get("slice_hits"), r.get("slice_misses"), r.get("slice_total")
+                    if _is_int(sh) and _is_int(sm):
+                        stats["checks"] += 1
+                        if int(sh) >= 0 and int(sm) >= 0:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Negative slice_hits/slice_misses: {sh}/{sm}"))
+                        if stot is not None:
+                            stats["checks"] += 1
+                            if _is_int(stot) and int(sh) + int(sm) == int(stot):
+                                stats["passed"] += 1
+                            else:
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.slice_total", message=f"slice_hits({sh})+slice_misses({sm}) != slice_total({stot!r})"))
+                    scms = r.get("slice_cache_ms")
+                    if scms is not None:
+                        stats["checks"] += 1
+                        if _is_num(scms) and float(scms) >= 0.0:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.slice_cache_ms", message=f"Invalid slice_cache_ms={scms!r}"))
+
+                if summ.get("n_frames") is not None:
+                    stats["checks"] += 1
+                    if _is_int(summ["n_frames"]) and int(summ["n_frames"]) == len(recs):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.summary.n_frames", message=f"n_frames={summ['n_frames']!r} != len(records)={len(recs)}"))
+                walls = [float(r["wall_ms"]) for r in recs if _is_num(r.get("wall_ms"))]
+                if summ.get("mean_frame_ms") is not None and len(walls) == len(recs):
+                    recomp_w = sum(walls) / len(walls)
+                    _verify_close(float(summ["mean_frame_ms"]), recomp_w, max(0.05, 0.005 * abs(recomp_w)), f"{cloc}.summary.mean_frame_ms", "w75m5m_suite_c_mean_frame_ms", f"mean({len(walls)} frames)", stats, findings, verified)
+
+                # Reconcile total_cache_hits, total_cache_misses, steady_state_hit_rate across all 3 Suite C modes
+                if all(_is_int(r.get("slice_hits")) for r in recs):
+                    recomp_hits = sum(int(r["slice_hits"]) for r in recs)
+                    recomp_misses = sum(int(r["slice_misses"]) if _is_int(r.get("slice_misses")) else 0 for r in recs)
+                    recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                elif all(_is_int(r.get("cache_hits")) and _is_int(r.get("cache_misses")) for r in recs):
+                    recomp_hits = sum(int(r["cache_hits"]) for r in recs)
+                    recomp_misses = sum(int(r["cache_misses"]) for r in recs)
+                    st_h = sum(int(r["cache_hits"]) for r in recs[1:])
+                    st_m = sum(int(r["cache_misses"]) for r in recs[1:])
+                    recomp_rate = st_h / max(1, st_h + st_m) if len(recs) > 1 else recomp_hits / max(1, recomp_hits + recomp_misses)
+                elif all(isinstance(r.get("cached"), bool) for r in recs):
+                    recomp_hits = sum(1 for r in recs if r["cached"] is True)
+                    recomp_misses = len(recs) - recomp_hits
+                    recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                else:
+                    recomp_hits = None
+                    recomp_misses = None
+                    recomp_rate = None
+
+                if recomp_hits is not None and summ.get("total_cache_hits") is not None:
+                    stats["checks"] += 1
+                    if _is_int(summ["total_cache_hits"]) and int(summ["total_cache_hits"]) == recomp_hits:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.summary.total_cache_hits", message=f"total_cache_hits={summ['total_cache_hits']!r} != recomputed {recomp_hits}"))
+                if recomp_misses is not None and summ.get("total_cache_misses") is not None:
+                    stats["checks"] += 1
+                    if _is_int(summ["total_cache_misses"]) and int(summ["total_cache_misses"]) == recomp_misses:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.summary.total_cache_misses", message=f"total_cache_misses={summ['total_cache_misses']!r} != recomputed {recomp_misses}"))
+                if recomp_rate is not None and summ.get("steady_state_hit_rate") is not None:
+                    if not _is_num(summ["steady_state_hit_rate"]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.summary.steady_state_hit_rate", message=f"Non-numeric steady_state_hit_rate={summ['steady_state_hit_rate']!r}"))
+                    else:
+                        _verify_close(float(summ["steady_state_hit_rate"]), recomp_rate, 0.002, f"{cloc}.summary.steady_state_hit_rate", "w75m5m_suite_c_hit_rate", f"recomp_rate={recomp_rate:.4f}", stats, findings, verified)
+
+            # Live-mode Suite C top-level reconciliation
+            if sc.get("mode") == "live_engine" and "exact_slice_cache" in by_policy:
+                ex_c = by_policy["exact_slice_cache"]
+                ex_s = ex_c.get("summary") or {}
+                ex_r = ex_c.get("records") or []
+                full_c = by_policy.get("full") or {}
+                full_s = full_c.get("summary") or {}
+                if sc.get("exact_cache_measured_hits") is not None and _is_int(ex_s.get("total_cache_hits")):
+                    stats["checks"] += 1
+                    if _is_int(sc["exact_cache_measured_hits"]) and int(sc["exact_cache_measured_hits"]) == int(ex_s["total_cache_hits"]):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_hits", message=f"exact_cache_measured_hits={sc['exact_cache_measured_hits']!r} != cohort summary {ex_s['total_cache_hits']}"))
+                if sc.get("exact_cache_measured_misses") is not None and _is_int(ex_s.get("total_cache_misses")):
+                    stats["checks"] += 1
+                    if _is_int(sc["exact_cache_measured_misses"]) and int(sc["exact_cache_measured_misses"]) == int(ex_s["total_cache_misses"]):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_measured_misses", message=f"exact_cache_measured_misses={sc['exact_cache_measured_misses']!r} != cohort summary {ex_s['total_cache_misses']}"))
+                recomp_par = bool(ex_r) and all(isinstance(r, dict) and r.get("parity_vs_full") is True for r in ex_r)
+                if isinstance(sc.get("exact_cache_parity_ok"), bool):
+                    stats["checks"] += 1
+                    if sc["exact_cache_parity_ok"] == recomp_par:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.exact_cache_parity_ok", message=f"exact_cache_parity_ok={sc['exact_cache_parity_ok']} != recomputed {recomp_par}"))
+                if sc.get("native_slice_cache_verified") is True:
+                    stats["checks"] += 1
+                    if (
+                        sc.get("native_slice_cache_supported") is True
+                        and _is_int(sc.get("exact_cache_measured_hits"))
+                        and int(sc["exact_cache_measured_hits"]) > 0
+                        and recomp_par
+                        and int(full_s.get("total_cache_hits") or 0) == 0
+                    ):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True contradicts measured hits/parity/full-cold evidence"))
+
+    # Suite D: #796 / Wave 7 /v1/realtime WebSocket MiniCpmOEngineVideoAdapter gate
+    sd = suites.get("D")
+    if isinstance(sd, dict):
+        dloc = f"{loc}.suites.D"
+        dchecks = sd.get("checks")
+        if not isinstance(dchecks, dict) or not dchecks:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.checks", message="Suite D missing non-empty checks dict"))
+        else:
+            all_d_ok = all(isinstance(v, dict) and v.get("ok") is True for v in dchecks.values())
+            stats["checks"] += 1
+            if isinstance(sd.get("ok"), bool) and sd["ok"] == all_d_ok:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.ok", message=f"Suite D ok={sd.get('ok')!r} != all(checks.ok)={all_d_ok}"))
+            if sd.get("mode") == "live_remote":
+                for fld, chk_k in (
+                    ("cancel_verified", "response_cancellation_and_recovery"),
+                    ("reset_isolation_verified", "session_reset_epoch_isolation"),
+                ):
+                    if isinstance(sd.get(fld), bool) and isinstance(dchecks.get(chk_k), dict):
+                        stats["checks"] += 1
+                        if sd[fld] == (dchecks[chk_k].get("ok") is True):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.{fld}", message=f"{fld}={sd[fld]} != checks.{chk_k}.ok={dchecks[chk_k].get('ok')!r}"))
 
 
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
@@ -4515,6 +4920,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_wavefv_ep4_scaling_block(node, loc, stats, findings, verified)
             _check_qwen4_dp_scaling_ladder_block(node, loc, stats, findings, verified)
             _check_qwen4_longctx_coding_ladder_block(node, loc, stats, findings, verified)
+            _check_w75m5m_e2e_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
@@ -6360,6 +6766,63 @@ def extract_wave8_highlights(
                 "caveat": "separated #790 scope/policy cohort",
             })
 
+    # 2b. MiniCPM-o 5.5 Wave 7 (arcane-minicpmo-w75m5m-e2e/v1) E2E Qualification (Suites A/B/C/D)
+    if data.get("schema") == "arcane-minicpmo-w75m5m-e2e/v1" and isinstance(data.get("suites"), dict):
+        suites_w = data["suites"]
+        s_parts_w: list[str] = [f"mode={data.get('mode')}, ok={data.get('ok')}"]
+        sa_w = suites_w.get("A") if isinstance(suites_w.get("A"), dict) else {}
+        if sa_w:
+            trs = sorted((sa_w.get("transports") or {}).keys()) if isinstance(sa_w.get("transports"), dict) else []
+            s_parts_w.append(f"Suite A #797={'PASS' if sa_w.get('ok') else 'FAIL'} ({'/'.join(trs)}, qual={sa_w.get('qualification_level')})")
+        sb_w = suites_w.get("B") if isinstance(suites_w.get("B"), dict) else {}
+        if sb_w and isinstance(sb_w.get("cohorts"), list):
+            fresh_c = [c for c in sb_w["cohorts"] if isinstance(c, dict) and c.get("scope") == "fresh_full_detail" and isinstance(c.get("summary"), dict)]
+            fed_vals = [float(c["summary"]["raw_frame_e2e_fed_fps"]) for c in fresh_c if _is_num(c["summary"].get("raw_frame_e2e_fed_fps"))]
+            done_vals = [float(c["summary"]["committed_turn_done_fps"]) for c in fresh_c if _is_num(c["summary"].get("committed_turn_done_fps"))]
+            fps_bit = (
+                f", fresh_full_detail cap9 raw_e2e={min(fed_vals):.2f}-{max(fed_vals):.2f} FPS / committed={min(done_vals):.2f}-{max(done_vals):.2f} FPS"
+                if fed_vals and done_vals
+                else ""
+            )
+            s_parts_w.append(f"Suite B #795={'PASS' if sb_w.get('ok') else 'FAIL'} ({len(sb_w['cohorts'])} non-mixed cohorts{fps_bit})")
+        sc_w = suites_w.get("C") if isinstance(suites_w.get("C"), dict) else {}
+        if sc_w and isinstance(sc_w.get("cohorts"), list):
+            c_map = {str(c.get("policy")): c for c in sc_w["cohorts"] if isinstance(c, dict)}
+            c_bits: list[str] = []
+            for pk in ("full", "exact_slice_cache", "adaptive_overview"):
+                co = c_map.get(pk)
+                if not co or not isinstance(co.get("summary"), dict):
+                    continue
+                sm = co["summary"]
+                if pk == "exact_slice_cache":
+                    c_bits.append(
+                        f"exact_slice_cache={_fmt_num(sm.get('mean_frame_ms'))}ms "
+                        f"(hits={sm.get('total_cache_hits')}/{int(sm.get('total_cache_hits') or 0) + int(sm.get('total_cache_misses') or 0)}, "
+                        f"gran={co.get('cache_granularity') or sc_w.get('cache_granularity') or 'policy_mock'})"
+                    )
+                else:
+                    c_bits.append(f"{pk}={_fmt_num(sm.get('mean_frame_ms'))}ms")
+            s_parts_w.append(f"Suite C W75M5M={'PASS' if sc_w.get('ok') else 'FAIL'} ({', '.join(c_bits)})")
+        sd_w = suites_w.get("D") if isinstance(suites_w.get("D"), dict) else {}
+        if sd_w and isinstance(sd_w.get("checks"), dict):
+            d_pass = sum(1 for v in sd_w["checks"].values() if isinstance(v, dict) and v.get("ok") is True)
+            s_parts_w.append(f"Suite D #796={'PASS' if sd_w.get('ok') else 'FAIL'} ({d_pass}/{len(sd_w['checks'])} WS checks)")
+
+        cav_w: list[str] = [
+            "#790/#795 strictly non-mixed cohorts: Suite C separates full (default) vs exact_slice_cache (opt-in lossless) vs adaptive_overview (opt-in non-lossless)"
+        ]
+        if data.get("mode") != "live" or any(isinstance(v, dict) and v.get("uses_synthetic_mock") for v in suites_w.values()):
+            cav_w.append(f"non-live/offline qualification run (mode={data.get('mode')!r}; includes synthetic mock harness)")
+        elif "full_qualification_complete" in data:
+            cav_w.append(f"full_qualification_complete={data['full_qualification_complete']}")
+        highlights.append({
+            "group": "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+            "rel_path": rel_path,
+            "label": _sanitize_md_text(f"Wave 7 W75M5M E2E ({data.get('mode') or 'unknown'})", 64),
+            "summary": "; ".join(s_parts_w),
+            "caveat": "; ".join(cav_w),
+        })
+
     # 3. DeepSeek-V4.1 (6x EP6 & 4x EP4) — DSpark, 64-slot/16-slot bursts, EP4 shared-prefix, & #805 multi-turn agents
     top_sum = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     if isinstance(top_sum.get("part1_ep6_504k_1m"), list):
@@ -7182,7 +7645,13 @@ def extract_wave8_highlights(
                 if think_tags_known and tot_think_tags > 0:
                     cav_parts.append(f"observed {tot_think_tags} <think> leaks across burst rows")
             elif has_strict_rsn0_field and tot_strict_rsn0 < tot_reqs:
-                cav_parts.append(f"strict_rsn0={tot_strict_rsn0}/{tot_reqs} (non-zero reasoning_content; {think_leak_prose})")
+                if rsn0_known and tot_rsn0 < tot_reqs:
+                    rsn_reason = f"{tot_reqs - tot_rsn0}/{tot_reqs} non-zero reasoning_content"
+                elif rsn0_known and tot_rsn0 == tot_reqs:
+                    rsn_reason = "strict composite gate failure with zero reasoning_content (AST/stop/pass/think-tag)"
+                else:
+                    rsn_reason = "reasoning_content unknown"
+                cav_parts.append(f"strict_rsn0={tot_strict_rsn0}/{tot_reqs} ({rsn_reason}; {think_leak_prose})")
             elif think_tags_known and tot_think_tags > 0:
                 cav_parts.append(f"observed {tot_think_tags} <think> leaks across burst rows")
             if isinstance(p1_anc, dict) and isinstance(p1_anc.get("cases"), dict):
@@ -7328,7 +7797,7 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts_l),
         })
 
-    # 4b-vii. 1x Card-4 Qwen4 Long-Context #805 Coding-Agent Ladder (32K/64K/120K, HC=2048)
+    # 4b-vii. 1x Card-4 Long-Context #805 Coding-Agent Ladder (Qwen4 / Inkling-2-Mini 32K/64K/120K)
     if (
         isinstance(data.get("rungs"), dict)
         and data["rungs"]
@@ -7341,9 +7810,20 @@ def extract_wave8_highlights(
         rungs_d = data["rungs"]
         smeta = data["server_meta"]
         hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+        model_l = str(data.get("model") or "").lower()
+        is_ink_l = "inkling" in model_l or "inkling" in name_low
+        grp_l = (
+            "Inkling-2-Mini (6x B70 Burst & Chaos)"
+            if is_ink_l
+            else "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
+        )
+        hc_mb = smeta.get("host_cache_mb")
+        hc_tag = f"HC={hc_mb}" if _is_int(hc_mb) else "HC=unknown"
         rung_bits: list[str] = []
         pass_turns = 0
         total_turns = 0
+        t3_buffered_null = False
+        all_zero_cached = True
         for rk in ("32k", "64k", "120k"):
             rv = rungs_d.get(rk)
             if not isinstance(rv, dict):
@@ -7354,12 +7834,21 @@ def extract_wave8_highlights(
                     total_turns += 1
                     if tv.get("pass") is True:
                         pass_turns += 1
+                    if _is_int(tv.get("cached_tokens")) and int(tv["cached_tokens"]) > 0:
+                        all_zero_cached = False
+            if isinstance(t3, dict) and t3.get("sustained_decode_tok_s_excl_first") is None:
+                t3_buffered_null = True
             ast_v = t2.get("ast_verdict") if isinstance(t2.get("ast_verdict"), dict) else {}
+            t3_verdict = (
+                f"{t3.get('tool_name')} CONTRACT_PASS"
+                if t3.get("pass") is True
+                else f"{t3.get('tool_name')} FAIL (tool_args={t3.get('tool_args')})"
+            )
             rung_bits.append(
                 f"{rk.upper()}: T1={_fmt_num(t1.get('ttft_ms'), 1)}ms -> T2={_fmt_num(t2.get('ttft_ms'), 1)}ms "
                 f"({_fmt_num(rv.get('t2_ttft_speedup_vs_t1'))}x, {_fmt_num(t2.get('cached_pct'))}% cached, "
                 f"{_fmt_num(t2.get('sustained_decode_tok_s_excl_first'))} tok/s, AST {ast_v.get('vectors_passed')}/{ast_v.get('vectors_checked')}) -> "
-                f"T3={_fmt_num(t3.get('ttft_ms'), 1)}ms ({_fmt_num(rv.get('t3_ttft_speedup_vs_t1'))}x, {t3.get('tool_name')} CONTRACT_PASS)"
+                f"T3={_fmt_num(t3.get('ttft_ms'), 1)}ms ({_fmt_num(rv.get('t3_ttft_speedup_vs_t1'))}x, {t3_verdict})"
             )
         sig_m = smeta.get("sigterm") if isinstance(smeta.get("sigterm"), dict) else {}
         faults_m = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
@@ -7370,15 +7859,21 @@ def extract_wave8_highlights(
             + (f", SIGTERM={float(sig_m['sigterm_to_exit_s']):.3f}s" if _is_num(sig_m.get("sigterm_to_exit_s")) else "")
             + f", faults={faults_m}",
         ]
-        cav_parts_m = [
-            "Prompts retargeted with Qwen4 tokenizer (neutral filler trimmed; [DEPRECATED]/[ACTIVE] blocks preserved verbatim) because raw Muse 120K prompt tokenizes to 140,790 Qwen4 tokens (>131,072 ctx)",
-            "T3 tool_calls SSE payload emitted in single buffered burst (decode_span_ms < 5 ms); decode rate withheld (null) in favor of TTFT/total_ms",
-            "B70_HOST_CACHE_MB=2048 protect-prompt skips 120K decode-end saves to preserve 119,972-tok prompt-end snapshot (99.75% T3 cache hit)",
-        ]
+        cav_parts_m: list[str] = []
+        if isinstance(data.get("tokenizer_note"), str) and data["tokenizer_note"].strip():
+            cav_parts_m.append(_sanitize_md_text(data["tokenizer_note"], 260))
+        if t3_buffered_null:
+            cav_parts_m.append(
+                "T3 tool_calls SSE payload emitted in single buffered burst (decode_span_ms < 5 ms); decode rate withheld (null) in favor of TTFT/total_ms"
+            )
+        if isinstance(data.get("host_cache_disclosure"), str) and data["host_cache_disclosure"].strip():
+            cav_parts_m.append(_sanitize_md_text(data["host_cache_disclosure"], 260))
+        elif all_zero_cached:
+            cav_parts_m.append(f"0% warm prefix cache hits across 32K/64K/120K ({hc_tag}; kv=f16 snapshots exceeded cap)")
         highlights.append({
-            "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+            "group": grp_l,
             "rel_path": rel_path,
-            "label": "1x Card-4 Long-Context #805 Coding Ladder (32K/64K/120K, HC=2048)",
+            "label": f"1x Card-4 Long-Context #805 Coding Ladder (32K/64K/120K, {hc_tag})",
             "summary": "; ".join(s_parts_m),
             "caveat": "; ".join(cav_parts_m),
         })

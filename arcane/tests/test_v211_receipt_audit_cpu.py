@@ -2549,6 +2549,207 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertIn("unknown <think> leaks", md_ab)
             self.assertNotIn("0 <think> leaks", md_ab)
 
+        # 5. #799 c13: zero-reasoning row failing strict gate via 1 <think> leak MUST NOT be labeled "non-zero reasoning_content"!
+        if dsv_path.is_file():
+            zero_rsn_leak = json.loads(dsv_path.read_text(encoding="utf-8"))
+            zero_rsn_leak.pop("thinking_off_disclosure", None)
+            zero_rsn_leak["burst32_ast"]["requests"][0]["has_think_tag"] = True
+            zero_rsn_leak["burst32_ast"]["requests"][0]["strict_rsn0_pass"] = False
+            zero_rsn_leak["burst32_ast"]["think_tag_count"] = 1
+            zero_rsn_leak["burst32_ast"]["strict_rsn0_pass_count"] = 31
+            with tempfile.TemporaryDirectory() as td:
+                zl_file = Path(td) / "dsv41-zero-rsn-leak.json"
+                zl_file.write_text(json.dumps(zero_rsn_leak), encoding="utf-8")
+                rep_zl = audit.run_audit([(zl_file, "results/dsv41-zero-rsn-leak.json")], "c13-zero-rsn-leak")
+                self.assertTrue(rep_zl["summary"]["all_clean"], f"Zero-rsn 1-leak fixture must audit cleanly: {rep_zl['files']}")
+                md_zl = audit.render_summary_markdown(rep_zl)
+                self.assertIn("strict composite gate failure with zero reasoning_content", md_zl)
+                self.assertIn("1 <think> leaks", md_zl)
+                self.assertNotIn("non-zero reasoning_content", md_zl)
+
+    def test_wave_gc_w75m5m_e2e_self_test_live_schema_and_tampers(self) -> None:
+        """Wave GC: lock bench_minicpmo_w75m5m_e2e.py (Suites A/B/C/D, live & self-test) <-> v211_receipt_audit.py."""
+        import importlib.util
+
+        bench_path = REPO_ROOT / "arcane" / "benchmarks" / "bench_minicpmo_w75m5m_e2e.py"
+        if not bench_path.is_file():
+            self.skipTest("bench_minicpmo_w75m5m_e2e.py not present")
+        spec = importlib.util.spec_from_file_location("bench_minicpmo_w75m5m_e2e_mod", bench_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Run real offline self-test producer -> audit cleanly on first try!
+        self_rep = mod.run_self_test()
+        self.assertEqual(audit.classify_receipt("results/w75m5m-e2e-card0.json"), "MiniCPM-o Stage 5G-5M & Vision")
+        with tempfile.TemporaryDirectory() as td:
+            p_st = Path(td) / "w75m5m-selftest.json"
+            p_st.write_text(mod.dumps_strict_json(self_rep), encoding="utf-8")
+            rep_st = audit.run_audit([(p_st, "results/w75m5m-selftest.json")], "wave-gc-w75m5m-st")
+            self.assertTrue(rep_st["summary"]["all_clean"], f"W75M5M self-test must pass cleanly: {rep_st['files']}")
+            self.assertEqual(rep_st["summary"]["path_leak_total_hits"], 0)
+            self.assertEqual(rep_st["summary"]["arithmetic_unverified_files"], 0)
+            self.assertGreaterEqual(rep_st["summary"]["arithmetic_checks"], 300)
+            self.assertGreaterEqual(rep_st["summary"]["vision_checks"], 50)
+            md_st = audit.render_summary_markdown(rep_st)
+            for tok in (
+                "`results/w75m5m-selftest.json`",
+                "Wave 7 W75M5M E2E (self_test_offline)",
+                "Suite A #797=PASS",
+                "Suite B #795=PASS (18 non-mixed cohorts",
+                "Suite C W75M5M=PASS",
+                "Suite D #796=PASS (5/5 WS checks)",
+                "#790/#795 strictly non-mixed cohorts",
+            ):
+                self.assertIn(tok, md_st, f"W75M5M summary missing {tok!r}")
+            for line in md_st.splitlines():
+                if line.startswith("| `results/w75m5m-selftest.json` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        # 2. Construct live-mode W75M5M receipt (per-slice slice_hits/slice_misses/slice_total/slice_cache_ms + live Suite D)
+        live_rep = json.loads(json.dumps(self_rep))
+        live_rep["mode"] = "live"
+        live_rep["requested_suites"] = ["A", "B", "C", "D"]
+        live_rep["evidence_classes"] = {
+            "suite_a_pipe_and_shm": True,
+            "suite_b_http_stage_telemetry": True,
+            "suite_c_native_exact_cache": True,
+            "suite_d_realtime_cancel_and_reset": True,
+        }
+        live_rep["full_qualification_complete"] = True
+        live_rep["suites"]["C"] = {
+            "suite": "C_w75m5m_video_3policy_matrix",
+            "mode": "live_engine",
+            "uses_synthetic_mock": False,
+            "cache_granularity": "per_slice_temporal",
+            "parity_basis": "rows_chunks_token_ids",
+            "per_slice_cache_verified": True,
+            "native_slice_cache_supported": True,
+            "native_slice_cache_verified": True,
+            "exact_cache_measured_hits": 12,
+            "exact_cache_measured_misses": 6,
+            "exact_cache_parity_ok": True,
+            "unsupported_reason": None,
+            "ok": True,
+            "resolution": "1920x1080",
+            "n_frames": 2,
+            "mixed_scope_conflation_rejected": True,
+            "cohorts": [
+                {
+                    "cohort_id": "video_1080p_8f:full:fresh_full_detail",
+                    "policy": "full",
+                    "scope": "fresh_full_detail",
+                    "opt_in_non_default": False,
+                    "lossless_full_detail": True,
+                    "summary": {
+                        "n_frames": 2,
+                        "total_cache_hits": 0,
+                        "total_cache_misses": 2,
+                        "steady_state_hit_rate": 0.0,
+                        "memcmp_parity_vs_full_all_frames": True,
+                        "mean_frame_ms": 110.0,
+                    },
+                    "records": [
+                        {"frame_index": 0, "policy": "full", "scope": "fresh_full_detail", "cached": False, "wall_ms": 100.0},
+                        {"frame_index": 1, "policy": "full", "scope": "fresh_full_detail", "cached": False, "wall_ms": 120.0},
+                    ],
+                },
+                {
+                    "cohort_id": "video_1080p_8f:exact_slice_cache:cached",
+                    "policy": "exact_slice_cache",
+                    "scope": "cached",
+                    "opt_in_non_default": True,
+                    "lossless_full_detail": True,
+                    "cache_granularity": "per_slice_temporal",
+                    "summary": {
+                        "n_frames": 2,
+                        "total_cache_hits": 12,
+                        "total_cache_misses": 6,
+                        "steady_state_hit_rate": 0.6667,
+                        "memcmp_parity_vs_full_all_frames": None,
+                        "rows_chunks_token_parity_vs_full": True,
+                        "mean_frame_ms": 60.0,
+                    },
+                    "records": [
+                        {
+                            "frame_index": 0, "policy": "exact_slice_cache", "scope": "cached",
+                            "cached": False, "slice_hits": 5, "slice_misses": 4, "slice_total": 9,
+                            "slice_cache_ms": 0.18, "parity_vs_full": True, "wall_ms": 70.0,
+                        },
+                        {
+                            "frame_index": 1, "policy": "exact_slice_cache", "scope": "cached",
+                            "cached": False, "slice_hits": 7, "slice_misses": 2, "slice_total": 9,
+                            "slice_cache_ms": 0.16, "parity_vs_full": True, "wall_ms": 50.0,
+                        },
+                    ],
+                },
+                {
+                    "cohort_id": "video_1080p_8f:adaptive_overview:adaptive",
+                    "policy": "adaptive_overview",
+                    "scope": "adaptive",
+                    "opt_in_non_default": True,
+                    "lossless_full_detail": False,
+                    "summary": {
+                        "n_frames": 2,
+                        "total_cache_hits": 0,
+                        "total_cache_misses": 2,
+                        "steady_state_hit_rate": 0.0,
+                        "memcmp_parity_vs_full_all_frames": None,
+                        "mean_frame_ms": 35.0,
+                    },
+                    "records": [
+                        {"frame_index": 0, "policy": "adaptive_overview", "scope": "adaptive", "cached": False, "wall_ms": 40.0},
+                        {"frame_index": 1, "policy": "adaptive_overview", "scope": "adaptive", "cached": False, "wall_ms": 30.0},
+                    ],
+                },
+            ],
+        }
+        live_rep["suites"]["D"] = {
+            "suite": "D_796_realtime_ws_adapter",
+            "mode": "live_remote",
+            "uses_synthetic_mock": False,
+            "cancel_verified": True,
+            "reset_isolation_verified": True,
+            "prompt_id_proof_verified": True,
+            "ok": True,
+            "checks": {
+                "ordered_frames_and_real_adapter_prefill": {"ok": True},
+                "response_cancellation_and_recovery": {"ok": True},
+                "session_reset_epoch_isolation": {"ok": True},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p_lv = Path(td) / "w75m5m-live-card0.json"
+            p_lv.write_text(json.dumps(live_rep), encoding="utf-8")
+            rep_lv = audit.run_audit([(p_lv, "results/w75m5m-live-card0.json")], "wave-gc-w75m5m-live")
+            self.assertTrue(rep_lv["summary"]["all_clean"], f"Live W75M5M fixture must pass cleanly: {rep_lv['files']}")
+            md_lv = audit.render_summary_markdown(rep_lv)
+            self.assertIn("Wave 7 W75M5M E2E (live)", md_lv)
+            self.assertIn("full_qualification_complete=True", md_lv)
+            self.assertIn("gran=per_slice_temporal", md_lv)
+
+        # 3. 13 tamper fixtures covering Suites A, B, C, D and live qualification gates (all MUST fail closed!)
+        for label, mutate in (
+            ("top_ok_mismatch", lambda d: d.__setitem__("ok", False)),
+            ("fake_full_qual_on_mock", lambda d: d["suites"]["C"].__setitem__("uses_synthetic_mock", True)),
+            ("suite_a_wrong_1080p_rows", lambda d: d["suites"]["A"]["transports"]["pipe_I"]["distinct_caps"]["cap9"].__setitem__("observed_rows", 500)),
+            ("suite_a_unrejected_collision", lambda d: d["suites"]["A"]["transports"]["pipe_I"]["forward_9_to_1"].__setitem__("rejected", False)),
+            ("suite_b_fps_mismatch", lambda d: d["suites"]["B"]["cohorts"][0]["records"][0].__setitem__("raw_frame_e2e_fed_fps", 999999.0)),
+            ("suite_b_stage_inversion", lambda d: d["suites"]["B"]["cohorts"][0]["records"][0].__setitem__("arrival_to_done_ms", 0.001)),
+            ("suite_b_ocr_recall_mismatch", lambda d: d["suites"]["B"]["cohorts"][0]["records"][0]["content_scores"].__setitem__("ws_ci_recall", 0.99)),
+            ("suite_b_scope_conflation", lambda d: d["suites"]["B"]["cohorts"][0]["records"][0].__setitem__("scope", "fresh_full_detail")),
+            ("suite_c_slice_total_mismatch", lambda d: d["suites"]["C"]["cohorts"][1]["records"][0].__setitem__("slice_total", 10)),
+            ("suite_c_hits_summary_mismatch", lambda d: d["suites"]["C"]["cohorts"][1]["summary"].__setitem__("total_cache_hits", 99)),
+            ("suite_c_false_native_verified", lambda d: d["suites"]["C"]["cohorts"][1]["records"][0].__setitem__("parity_vs_full", False)),
+            ("suite_c_adaptive_marked_lossless", lambda d: d["suites"]["C"]["cohorts"][2].__setitem__("lossless_full_detail", True)),
+            ("suite_d_cancel_mismatch", lambda d: d["suites"]["D"]["checks"]["response_cancellation_and_recovery"].__setitem__("ok", False)),
+        ):
+            with self.subTest(w75m5m_mutation=label):
+                mut = json.loads(json.dumps(live_rep))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"W75M5M mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",
