@@ -342,6 +342,7 @@ K(launch_add_inplace) K(launch_gdn_beta_g) K(launch_conv1d_silu_split) K(launch_
 K(launch_gdn_chunkwise_prefill_128)
 K(launch_gated_rmsnorm_silu) K(launch_moe_ffn) K(launch_moe_gate_up_act) K(launch_qwen35_p2p_add)
 K(launch_qwen35_p2p_add_rmsnorm) K(apply_mrope_table)
+template <class... A> bool try_launch_conv1d_silu_split_l2norm_128(A&&...) { return false; }   // take the split path
 template <bool Q8, class... A> void launch_gqa_attn_impl(sycl::queue& q, A&&...) { q.work(); }
 namespace q35_vision { K(launch_mrope) }
 namespace kernel_plan {
@@ -462,6 +463,7 @@ struct Graph {
     template <class... A> bool launch_ptq1_attention_336(A&&...) { return false; }
     template <class... A> bool launch_ptq1_gate_up_swiglu(A&&...) { return false; }
     template <class... A> bool launch_gdn_xmx_prefill(A&&...) { return false; }
+    template <class... A> bool launch_moe_expert_major(A&&...) const { return false; }
     bool gdn_xmx_active() const { return false; }
     template <class... A> bool can_reuse_xmx_split(A&&...) const { return false; }
     template <class... A> void launch_dense_gemm(sycl::queue& q, A&&...) { q.work(); }
