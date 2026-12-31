@@ -1,0 +1,1395 @@
+{
+  "wave": "b70-omni-cli-launch-and-muse-multiturn-turind8",
+  "generated_utc": "2026-12-30T23:07:32.700698+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "hardware": "6x Intel Arc Pro B70 32 GiB (BMG-G31), AMD EPYC 9015 8-core, 15 GiB RAM",
+  "engine_binary_basename": "b70_engine",
+  "engine_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "git_base_commit": "51c27a07ec",
+  "zero_compile": true,
+  "binary_disclosure": "Zero-compile Python integration proof running HEAD cli/b70 + arcane/serve/universal_server.py (Wave DU + Wave DM) symlink-bundled against pinned pre-Wave-2/3 b70_engine binary (19b0c3d90312). No vision FPS or Wave-2/3 speed claims are mixed.",
+  "part1_card4_minicpmo_omni": {
+    "card": 4,
+    "mode": "balanced",
+    "kv": "f16",
+    "vision_max_slice_nums_default": 9,
+    "plan_checks": {
+      "old_bundle_failed_closed": true,
+      "new_bundle_rc0": true,
+      "has_kv_f16": true,
+      "has_max_slice_9": true,
+      "has_vision": true,
+      "has_audio": true,
+      "has_tts": true,
+      "has_token2wav": true
+    },
+    "old_bundle_error": "b70 error: Installed universal_server.py does not support --audio for --omni. Run 'b70 update' with an updated CLI or rebuild Arcane from main and select the matching bundle with B70_UNIVERSAL_ENGINE_DIR or --engine arcane/build/b70_engine.",
+    "new_bundle_plan": "1xB70 Xe2 native (card 4, qwen35moe, kv=f16, omni, max_slice_nums=9)\nBALANCED | FP16 KV | Arcane Xe2\n/usr/bin/python3 <bundle>/serve/universal_server.py --engine-bin <bundle>/build/b70_engine --tokhelper native --native-tokenizer-helper <bundle>/build/arcane_tokenizer --on-card '' --model <path> --model-name minicpm-o-5-5-q4-k-m --card 4 --ctx 8192 --kv f16 --host 127.0.0.1 --port 8001 --mode balanced --vision <path> --max-slice-nums 9 --audio <path> --tts <path> --token2wav <path>\n",
+    "health_ready_fields": {
+      "status": "ready",
+      "kv": "f16",
+      "card": 4,
+      "vision": "MiniCPM-o-5_5-vision-F16.gguf",
+      "audio": "MiniCPM-o-5_5-audio-F16.gguf",
+      "tts_observed": {
+        "enabled": false
+      },
+      "token2wav": "token2wav-gguf",
+      "vision_max_slice_nums_default": 9,
+      "omni_video_streaming": true
+    },
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "fdinfo_ready_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 23.962,
+      "r5": 0.002
+    },
+    "fdinfo_post_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 24.048,
+      "r5": 0.002
+    },
+    "mem_avail_before_mib": 4986.0,
+    "mem_avail_ready_mib": 4482.0,
+    "mem_avail_min_mib": 4007.7,
+    "mem_avail_after_mib": 4738.6,
+    "orphans_after_exit": [],
+    "vision_cache_ttft_speedup": 3.73,
+    "vision_fresh": {
+      "http_status": 200,
+      "x_arcane_vision_headers": {
+        "X-Arcane-Vision-Rows": "203",
+        "X-Arcane-Vision-Cached": "0",
+        "X-Arcane-Vision-Chunks": "63,70,70",
+        "X-Arcane-Vision-Encode-Ms": "146.0000"
+      },
+      "vision_meta": {
+        "image_count": 1,
+        "effective_max_slice_nums": 9,
+        "rows": 203,
+        "chunks": [
+          63,
+          70,
+          70
+        ],
+        "cached": false,
+        "vision_encode_ms": 146.0,
+        "vit_gpu_ms": null,
+        "images": [
+          {
+            "key": 249825401,
+            "effective_max_slice_nums": 9,
+            "rows": 203,
+            "chunks": [
+              63,
+              70,
+              70
+            ],
+            "cached": false,
+            "vision_encode_ms": 146.0,
+            "vit_gpu_ms": null
+          }
+        ]
+      },
+      "timings": {
+        "vision_encode_ms": 146.0,
+        "arrival_to_fed_ms": 296.81,
+        "ttft_ms": 296.8646
+      },
+      "usage": {
+        "prompt_tokens": 242,
+        "completion_tokens": 21,
+        "total_tokens": 263,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sse_events": 23,
+      "ttft_ms": 298.22,
+      "total_ms": 497.98,
+      "finish_reason": "stop",
+      "content": "Shapes and colors:\n- Red circle\n- Blue square\n\nText:\nARCANE-77",
+      "reasoning_content": "",
+      "errors": []
+    },
+    "vision_repeat": {
+      "http_status": 200,
+      "x_arcane_vision_headers": {
+        "X-Arcane-Vision-Rows": "203",
+        "X-Arcane-Vision-Cached": "1",
+        "X-Arcane-Vision-Chunks": "63,70,70"
+      },
+      "vision_meta": {
+        "image_count": 1,
+        "effective_max_slice_nums": 9,
+        "rows": 203,
+        "chunks": [
+          63,
+          70,
+          70
+        ],
+        "cached": true,
+        "vision_encode_ms": null,
+        "vit_gpu_ms": null,
+        "images": [
+          {
+            "key": 249825401,
+            "effective_max_slice_nums": 9,
+            "rows": 203,
+            "chunks": [
+              63,
+              70,
+              70
+            ],
+            "cached": true,
+            "vision_encode_ms": null,
+            "vit_gpu_ms": null
+          }
+        ]
+      },
+      "timings": {
+        "arrival_to_fed_ms": 78.4796,
+        "ttft_ms": 78.5121
+      },
+      "usage": {
+        "prompt_tokens": 242,
+        "completion_tokens": 21,
+        "total_tokens": 263,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sse_events": 23,
+      "ttft_ms": 79.85,
+      "total_ms": 224.83,
+      "finish_reason": "stop",
+      "content": "Shapes and colors:\n- Red circle\n- Blue square\n\nText:\nARCANE-77",
+      "reasoning_content": "",
+      "errors": []
+    },
+    "realtime_ws_probe": {
+      "status_line": "HTTP/1.1 501 Not Implemented",
+      "upgraded_101": false,
+      "event_count": 0,
+      "unique_event_types": [],
+      "saw_session_created": false,
+      "saw_response_done": false,
+      "saw_error": false,
+      "audio_pcm_bytes": 0,
+      "transcript_or_text": "",
+      "sample_events": [],
+      "elapsed_s": 0.0,
+      "error": "WS upgrade failed: HTTP/1.1 501 Not Implemented"
+    },
+    "audio_speech_probe": {
+      "http_status": 400,
+      "content_type": "application/json",
+      "bytes": 226,
+      "is_riff_wav": false,
+      "elapsed_s": 0.0,
+      "error": "{\"error\": {\"message\": \"Speech output requires --tts-helper tts[:<model>[@<device>]], --tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'\", \"type\": \"invalid_request_error\", \"code\": \"unsupported_input\"}}\n"
+    },
+    "p1_findings": [
+      {
+        "id": "tts-health-key-collision",
+        "severity": "P1",
+        "location": "arcane/serve/universal_server.py:15045,15065",
+        "detail": "Line 15065 ('tts': tts_helper.metadata() if tts_helper else {'enabled': bool(voice_server)}) unconditionally overwrites line 15045's native tower entry ('tts': Path(primary_eng.tts).name) in /health JSON, hiding the attached MiniCPM-o-5_5-tts-F16.gguf tower."
+      },
+      {
+        "id": "b70d-realtime-501-and-speech-400",
+        "severity": "P1",
+        "location": "cli/b70_cli/daemon.py",
+        "detail": "GET /v1/realtime WebSocket upgrade through b70d returned HTTP 501 Not Implemented (no WS proxy), and POST /v1/audio/speech returned HTTP 400 requiring --tts-helper rather than driving native TTS_UNIT/TTS_CODES/TTS_WAV towers."
+      }
+    ]
+  },
+  "part2_muse_6x_tp1_multiturn": {
+    "mode": "balanced",
+    "replicas": 6,
+    "slots_per_replica": 4,
+    "ctx": 32768,
+    "kv": "f16",
+    "tool_dialect": "muse_atem",
+    "reasoning_effort": "low",
+    "env": {
+      "B70_PROF": "0",
+      "B70_HOST_CACHE_MB": "256"
+    },
+    "capabilities": {
+      "host_cache": false,
+      "wide_cache": "1",
+      "prefix_ckpt": false
+    },
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "fdinfo_ready_gib": {
+      "r0": 16.855,
+      "r1": 16.855,
+      "r2": 16.855,
+      "r3": 16.855,
+      "r4": 16.855,
+      "r5": 16.855
+    },
+    "fdinfo_ready_total_gib": 101.13,
+    "fdinfo_post_gib": {
+      "r0": 16.965,
+      "r1": 16.963,
+      "r2": 16.963,
+      "r3": 16.963,
+      "r4": 16.963,
+      "r5": 16.963
+    },
+    "fdinfo_post_total_gib": 101.78,
+    "mem_avail_before_mib": 5098.7,
+    "mem_avail_ready_mib": 3374.9,
+    "mem_avail_min_mib": 1541.4,
+    "mem_avail_after_mib": 5081.1,
+    "orphans_after_exit": [],
+    "total_requests": 36,
+    "http_200_count": 36,
+    "pass_count": 36,
+    "cross_bleed_count": 0,
+    "total_prompt_tokens": 368327,
+    "total_completion_tokens": 2718,
+    "same_replica_full_turn_cache_hits": {
+      "turn2_full_hits": [
+        {
+          "request_id": "muse_07_t2",
+          "prompt_tokens": 10226,
+          "cached_tokens": 5950,
+          "ttft_ms": 5711.49
+        },
+        {
+          "request_id": "muse_09_t2",
+          "prompt_tokens": 10233,
+          "cached_tokens": 5972,
+          "ttft_ms": 6168.91
+        }
+      ],
+      "turn2_hit_mean_ttft_ms": 5940.2,
+      "turn2_miss_mean_ttft_ms": 9944.94,
+      "turn2_ttft_speedup": 1.67,
+      "turn3_full_hits": [
+        {
+          "request_id": "muse_06_t3",
+          "prompt_tokens": 14524,
+          "cached_tokens": 10243,
+          "ttft_ms": 6688.31
+        }
+      ],
+      "turn3_hit_mean_ttft_ms": 6688.31,
+      "turn3_miss_mean_ttft_ms": 14777.59,
+      "turn3_ttft_speedup": 2.21,
+      "finding": "Muse wide_cache DOES restore 100% of prior per-session turns (5,950t, 5,972t on Turn 2; 10,243t on Turn 3 -> 1.66x-2.16x faster TTFT!) whenever a session lands back on the same DP replica. Non-sticky round-robin DP routing caused the other 9-11 users to hit only the 1,715t shared system+tools prefix. Adding session-sticky DP routing is a high-ROI v2.12 Python-only optimization."
+    },
+    "turn_summaries": [
+      {
+        "turn": 1,
+        "wall_s": 8.415,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 71489,
+        "total_completion_tokens": 754,
+        "usage_cached_tokens_sum": 10290,
+        "usage_cached_pct": 14.39,
+        "wide_cache_restored_delta": 10290,
+        "host_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "mean_ttft_ms": 6361.83,
+        "min_ttft_ms": 6021.01,
+        "max_ttft_ms": 6556.92,
+        "e2e_input_goodput_tok_s": 8495.69,
+        "agg_decode_goodput_tok_s": 89.6,
+        "per_replica_requests_cum": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      {
+        "turn": 2,
+        "wall_s": 12.373,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 122812,
+        "total_completion_tokens": 692,
+        "usage_cached_tokens_sum": 29072,
+        "usage_cached_pct": 23.67,
+        "wide_cache_restored_delta": 29072,
+        "host_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "mean_ttft_ms": 9277.48,
+        "min_ttft_ms": 5711.49,
+        "max_ttft_ms": 10648.79,
+        "e2e_input_goodput_tok_s": 9926.01,
+        "agg_decode_goodput_tok_s": 55.93,
+        "per_replica_requests_cum": [
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ]
+      },
+      {
+        "turn": 3,
+        "wall_s": 20.048,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 174026,
+        "total_completion_tokens": 1272,
+        "usage_cached_tokens_sum": 27393,
+        "usage_cached_pct": 15.74,
+        "wide_cache_restored_delta": 27393,
+        "host_cache_restored_delta": 0,
+        "host_cache_hits_delta": 0,
+        "mean_ttft_ms": 14103.48,
+        "min_ttft_ms": 6688.31,
+        "max_ttft_ms": 16757.43,
+        "e2e_input_goodput_tok_s": 8680.42,
+        "agg_decode_goodput_tok_s": 63.45,
+        "per_replica_requests_cum": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "request_id": "muse_00_t1",
+        "session_id": "muse_00",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5942,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6006,
+        "ttft_ms": 6456.34,
+        "latency_ms": 8298.73,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-20 QUOTA_A=200",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t1",
+        "session_id": "muse_01",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5946,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6010,
+        "ttft_ms": 6133.42,
+        "latency_ms": 7993.65,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-21 QUOTA_A=210",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t1",
+        "session_id": "muse_02",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5942,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6006,
+        "ttft_ms": 6052.17,
+        "latency_ms": 7910.05,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-22 QUOTA_A=220",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t1",
+        "session_id": "muse_03",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5968,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6032,
+        "ttft_ms": 6508.94,
+        "latency_ms": 8369.45,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-23 QUOTA_A=230",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t1",
+        "session_id": "muse_04",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5957,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6021,
+        "ttft_ms": 6164.1,
+        "latency_ms": 8021.08,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-24 QUOTA_A=240",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t1",
+        "session_id": "muse_05",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5961,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6025,
+        "ttft_ms": 6432.4,
+        "latency_ms": 8291.8,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-25 QUOTA_A=250",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t1",
+        "session_id": "muse_06",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5964,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6028,
+        "ttft_ms": 6462.7,
+        "latency_ms": 8320.31,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-26 QUOTA_A=260",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t1",
+        "session_id": "muse_07",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5950,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6014,
+        "ttft_ms": 6556.92,
+        "latency_ms": 8413.66,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-27 QUOTA_A=270",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t1",
+        "session_id": "muse_08",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5970,
+        "cached_tokens": 1715,
+        "completion_tokens": 50,
+        "total_tokens": 6020,
+        "ttft_ms": 6487.36,
+        "latency_ms": 7920.64,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-28 QUOTA_A=280",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t1",
+        "session_id": "muse_09",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5972,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6036,
+        "ttft_ms": 6539.61,
+        "latency_ms": 8398.25,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-29 QUOTA_A=290",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t1",
+        "session_id": "muse_10",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5951,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6015,
+        "ttft_ms": 6526.97,
+        "latency_ms": 8385.34,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-30 QUOTA_A=300",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t1",
+        "session_id": "muse_11",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5966,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6030,
+        "ttft_ms": 6021.01,
+        "latency_ms": 7880.98,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-31 QUOTA_A=310",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_00_t2",
+        "session_id": "muse_00",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10232,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10291,
+        "ttft_ms": 9838.26,
+        "latency_ms": 11588.38,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-20 SHARD=r0 TOTAL=230",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t2",
+        "session_id": "muse_01",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10212,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10271,
+        "ttft_ms": 9806.22,
+        "latency_ms": 11558.54,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-21 SHARD=r1 TOTAL=245",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t2",
+        "session_id": "muse_02",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10222,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10281,
+        "ttft_ms": 8649.76,
+        "latency_ms": 10379.57,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-22 SHARD=r2 TOTAL=260",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t2",
+        "session_id": "muse_03",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10245,
+        "cached_tokens": 1715,
+        "completion_tokens": 56,
+        "total_tokens": 10301,
+        "ttft_ms": 10085.93,
+        "latency_ms": 11741.98,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-23 SHARD=r3 TOTAL=275",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t2",
+        "session_id": "muse_04",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10242,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10301,
+        "ttft_ms": 10585.53,
+        "latency_ms": 12342.73,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-24 SHARD=r4 TOTAL=290",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t2",
+        "session_id": "muse_05",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10248,
+        "cached_tokens": 1715,
+        "completion_tokens": 58,
+        "total_tokens": 10306,
+        "ttft_ms": 10648.79,
+        "latency_ms": 12371.92,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-25 SHARD=r5 TOTAL=305",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t2",
+        "session_id": "muse_06",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10243,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10302,
+        "ttft_ms": 8727.54,
+        "latency_ms": 10453.35,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-26 SHARD=r0 TOTAL=320",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t2",
+        "session_id": "muse_07",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10226,
+        "cached_tokens": 5950,
+        "completion_tokens": 59,
+        "total_tokens": 10285,
+        "ttft_ms": 5711.49,
+        "latency_ms": 9842.61,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-27 SHARD=r1 TOTAL=335",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t2",
+        "session_id": "muse_08",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10239,
+        "cached_tokens": 1715,
+        "completion_tokens": 58,
+        "total_tokens": 10297,
+        "ttft_ms": 10463.78,
+        "latency_ms": 12179.21,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-28 SHARD=r2 TOTAL=350",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t2",
+        "session_id": "muse_09",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10233,
+        "cached_tokens": 5972,
+        "completion_tokens": 54,
+        "total_tokens": 10287,
+        "ttft_ms": 6168.91,
+        "latency_ms": 9826.25,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-29 SHARD=r3 TOTAL=365",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t2",
+        "session_id": "muse_10",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10213,
+        "cached_tokens": 1715,
+        "completion_tokens": 53,
+        "total_tokens": 10266,
+        "ttft_ms": 10495.25,
+        "latency_ms": 12060.38,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-30 SHARD=r4 TOTAL=380",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t2",
+        "session_id": "muse_11",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10257,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10316,
+        "ttft_ms": 10148.31,
+        "latency_ms": 11888.29,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-31 SHARD=r5 TOTAL=395",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_00_t3",
+        "session_id": "muse_00",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14489,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14595,
+        "ttft_ms": 13866.2,
+        "latency_ms": 19478.42,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_ac069edf7cf14adb8ac88ad6fe307883",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-20\",\"priority\":\"P1\",\"summary\":\"r0 total=230\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-20",
+            "priority": "P1",
+            "summary": "r0 total=230"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t3",
+        "session_id": "muse_01",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14492,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14598,
+        "ttft_ms": 13384.8,
+        "latency_ms": 18567.4,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_64ed848225fc4c56a2baec1e25efa870",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-21\",\"priority\":\"P1\",\"summary\":\"r1 total=245\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-21",
+            "priority": "P1",
+            "summary": "r1 total=245"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t3",
+        "session_id": "muse_02",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14479,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14585,
+        "ttft_ms": 12834.62,
+        "latency_ms": 18257.99,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_7e046e934a634dd4944cf7a11a7feda7",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-22\",\"priority\":\"P1\",\"summary\":\"r2 total=260\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-22",
+            "priority": "P1",
+            "summary": "r2 total=260"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t3",
+        "session_id": "muse_03",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14501,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14607,
+        "ttft_ms": 16709.49,
+        "latency_ms": 19999.21,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_6ab82ca52105488a8b58e4fa0b8c0e03",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-23\",\"priority\":\"P1\",\"summary\":\"r3 total=275\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-23",
+            "priority": "P1",
+            "summary": "r3 total=275"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t3",
+        "session_id": "muse_04",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14517,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14623,
+        "ttft_ms": 15497.64,
+        "latency_ms": 18767.16,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_cb57c820e2094854889f02dbfd6c53a5",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-24\",\"priority\":\"P1\",\"summary\":\"r4 total=290\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-24",
+            "priority": "P1",
+            "summary": "r4 total=290"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t3",
+        "session_id": "muse_05",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14516,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14622,
+        "ttft_ms": 13990.69,
+        "latency_ms": 19255.1,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_34356454b18243d58bf9745d1179c169",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-25\",\"priority\":\"P1\",\"summary\":\"r5 total=305\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-25",
+            "priority": "P1",
+            "summary": "r5 total=305"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t3",
+        "session_id": "muse_06",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14524,
+        "cached_tokens": 10243,
+        "completion_tokens": 106,
+        "total_tokens": 14630,
+        "ttft_ms": 6688.31,
+        "latency_ms": 15233.21,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_ef5848720ba14980b979d3b8954b9914",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-26\",\"priority\":\"P1\",\"summary\":\"r0 total=320\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-26",
+            "priority": "P1",
+            "summary": "r0 total=320"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t3",
+        "session_id": "muse_07",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14493,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14599,
+        "ttft_ms": 16433.0,
+        "latency_ms": 19712.71,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_3652a4a3822544598028b58fa00c478a",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-27\",\"priority\":\"P1\",\"summary\":\"r1 total=335\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-27",
+            "priority": "P1",
+            "summary": "r1 total=335"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t3",
+        "session_id": "muse_08",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14500,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14606,
+        "ttft_ms": 16757.43,
+        "latency_ms": 20048.01,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_62c2cd3ff4f8495395ad0fb03e5f6163",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-28\",\"priority\":\"P1\",\"summary\":\"r2 total=350\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-28",
+            "priority": "P1",
+            "summary": "r2 total=350"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t3",
+        "session_id": "muse_09",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14494,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14600,
+        "ttft_ms": 15745.57,
+        "latency_ms": 19017.9,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_ba7cad9f07f54afcb62135f6563116a6",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-29\",\"priority\":\"P1\",\"summary\":\"r3 total=365\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-29",
+            "priority": "P1",
+            "summary": "r3 total=365"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t3",
+        "session_id": "muse_10",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14490,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14596,
+        "ttft_ms": 14253.14,
+        "latency_ms": 19587.67,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_4f3458df013c4dcbba1f18a40c35dab5",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-30\",\"priority\":\"P1\",\"summary\":\"r4 total=380\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-30",
+            "priority": "P1",
+            "summary": "r4 total=380"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t3",
+        "session_id": "muse_11",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14531,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "total_tokens": 14637,
+        "ttft_ms": 13080.86,
+        "latency_ms": 16334.57,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_4bf03ad6a3504623a824963090be8160",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-31\",\"priority\":\"P1\",\"summary\":\"r5 total=395\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-31",
+            "priority": "P1",
+            "summary": "r5 total=395"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      }
+    ]
+  },
+  "comparison_vs_dsv41_51c27a07ec": {
+    "dsv41_ep6_part2": {
+      "commit": "51c27a07ec",
+      "sessions_x_turns": "8x3 (24 reqs, ~8K->16K->24K)",
+      "pass_and_bleed": "24/24 PASS, 0/24 bleed",
+      "capabilities": {
+        "host_cache": false,
+        "wide_cache": "1",
+        "prefix_ckpt": false
+      },
+      "turn_restore_pct": {
+        "t1": 13.42,
+        "t2": 8.27,
+        "t3": 5.65
+      },
+      "behavior": "Single EP6 replica; wide_cache restored only ~1,398t/user global system+tools prefix on Turns 2 & 3."
+    },
+    "muse_6x_tp1_part2": {
+      "sessions_x_turns": "12x3 (36 reqs, ~6K->10.2K->14.5K)",
+      "pass_and_bleed": "36/36 PASS, 0/36 bleed",
+      "capabilities": {
+        "host_cache": false,
+        "wide_cache": "1",
+        "prefix_ckpt": false
+      },
+      "turn_restore_pct": {
+        "t1": 14.39,
+        "t2": 23.67,
+        "t3": 15.74
+      },
+      "behavior": "6x TP1 DP round-robin; wide_cache restored 100% of prior turns on same-replica hits (58.2%/58.4%/70.5%), 1,715t system+tools prefix on cross-replica misses."
+    }
+  },
+  "hygiene": {
+    "engine_orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "journalctl_kernel_fault_baseline": 14,
+    "journalctl_kernel_fault_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_kernel_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "read kernel buffer failed: Operation not permitted"
+  }
+}

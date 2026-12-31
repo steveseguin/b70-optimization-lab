@@ -47,6 +47,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import selectors
 import shutil
@@ -88,6 +89,7 @@ STAGE_TIMER_KEYS: tuple[str, ...] = (
     "sha256_client_ms",
     "sha256_rgb_ms",
     "ipc_tempfile_ms",
+    "shm_publish_ms",
     "pil_bicubic_resize_slice_norm_ms",
     "patchify_hwc_ms",
     "index_upload_ms",
@@ -361,6 +363,7 @@ class StageTimerBreakdown:
     sha256_client_ms: float | None = None
     sha256_rgb_ms: float | None = None
     ipc_tempfile_ms: float | None = None
+    shm_publish_ms: float | None = None
     pil_bicubic_resize_slice_norm_ms: float | None = None
     patchify_hwc_ms: float | None = None
     index_upload_ms: float | None = None
@@ -1072,6 +1075,21 @@ def _load_vision_fixtures_module() -> Any:
     return mod
 
 
+def _load_vision_shm_ring_module() -> Any:
+    """Load `arcane/serve/vision_shm_ring.py` deterministically (works for both script and importlib execution)."""
+    for existing in ("arcane.serve.vision_shm_ring", "vision_shm_ring", "arcane_vision_shm_ring"):
+        if existing in sys.modules:
+            return sys.modules[existing]
+    mod_path = REPO_ROOT / "arcane" / "serve" / "vision_shm_ring.py"
+    spec = importlib.util.spec_from_file_location("arcane_vision_shm_ring", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load vision_shm_ring module from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["arcane_vision_shm_ring"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 _CASE_TO_CANONICAL_RES: dict[str, str] = {
     "minicpmo_1080p": "1920x1080",
     "browser_1080p": "1920x1080",
@@ -1435,6 +1453,8 @@ _CANONICAL_STAGE_MAP: dict[str, str] = {
     "sha256_rgb_ms": "sha256_rgb_ms",
     "ipc_tempfile": "ipc_tempfile_ms",
     "ipc_tempfile_ms": "ipc_tempfile_ms",
+    "shm_publish": "shm_publish_ms",
+    "shm_publish_ms": "shm_publish_ms",
     "pil_bicubic_resize_slice_norm": "pil_bicubic_resize_slice_norm_ms",
     "pil_bicubic_resize_slice_norm_ms": "pil_bicubic_resize_slice_norm_ms",
     "slice_and_preprocess": "pil_bicubic_resize_slice_norm_ms",
@@ -1677,6 +1697,19 @@ def _extract_effective_slice_metadata(
     return eff_chunks, eff_slices
 
 
+def _max_chunks_for_cap(max_slice_nums: int) -> tuple[int, int]:
+    """Return `(max_chunks, max_refined_slices)` for MiniCPM-o `max_slice_nums` in 1..9.
+
+    Per `minicpmo_vision.hpp::best_grid`, `max_slice_nums == 1` yields `{0, 0}` ->
+    overview ONLY (`1` chunk total, `0` refined slices). Caps `2..9` allow `1` overview
+    plus up to `cap` refined slices (`<= cap + 1` chunks total).
+    """
+    ms = _validate_max_slice_nums(max_slice_nums)
+    if ms == 1:
+        return 1, 0
+    return ms + 1, ms
+
+
 def classify_frame_scope(
     *,
     cached: bool | None = None,
@@ -1685,21 +1718,25 @@ def classify_frame_scope(
     effective_chunks: list[int] | tuple[int, ...] | None = None,
     effective_slice_count: int | None = None,
 ) -> str:
-    """Classify a vision run into strict #790/#795 scope buckets (tri-state cached; fail-closed on missing evidence)."""
+    """Classify a vision run into strict #790/#795 scope buckets (tri-state cached; fail-closed on missing/contradictory slice evidence)."""
     if cached is True:
         return "cached"
     if cached is None:
         return "unqualified"
     if not isinstance(cached, bool):
         raise ValueError(f"cached must be bool or None, got {cached!r}")
-    if adaptive:
-        return "adaptive"
     ms = _validate_max_slice_nums(int(max_slice_nums))
-    if ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
-        return "reduced_slice"
     eff_chunks, eff_slices = _extract_effective_slice_metadata(effective_chunks, effective_slice_count)
+    # Missing or contradictory effective slice evidence MUST unqualify (never 'reduced_slice' or 'fresh_full_detail').
     if eff_chunks is None or eff_slices is None:
         return "unqualified"
+    max_chunks, max_refined = _max_chunks_for_cap(ms)
+    if eff_slices > max_refined or len(eff_chunks) > max_chunks:
+        return "unqualified"
+    if adaptive:
+        return "adaptive"
+    if ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        return "reduced_slice"
     return "fresh_full_detail"
 
 
@@ -1715,12 +1752,17 @@ def _scope_qualification_reason(
         return "cached_hit"
     if cached is None:
         return "unknown_cache_state"
+    ms = int(max_slice_nums)
+    eff_chunks, eff_slices = _extract_effective_slice_metadata(effective_chunks, effective_slice_count)
+    if eff_chunks is None or eff_slices is None:
+        return "missing_effective_slice_evidence"
+    max_chunks, max_refined = _max_chunks_for_cap(ms)
+    if eff_slices > max_refined or len(eff_chunks) > max_chunks:
+        return f"contradictory_effective_slices_{eff_slices}_chunks_{len(eff_chunks)}_gt_max_{max_chunks}_cap_{ms}"
     if adaptive:
         return "adaptive_mode"
-    if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
-        return f"reduced_slice_max_{int(max_slice_nums)}"
-    if effective_chunks is None or effective_slice_count is None:
-        return "missing_effective_slice_evidence"
+    if ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        return f"reduced_slice_max_{ms}"
     return "verified_fresh_full_detail"
 
 
@@ -1911,6 +1953,7 @@ class EnginePipeClient:
         *,
         vision_framing: str = "",
         transport: Any = None,
+        _force_threaded_stdout: bool = False,
     ) -> None:
         self.cmd = cmd
         self.timeout_s = timeout_s
@@ -1937,8 +1980,17 @@ class EnginePipeClient:
         self._rx_buf = bytearray()
         self._stderr_lines: deque[str] = deque(maxlen=4096)
         self._closed = False
+        self._shm_attached = False
+        self._shm_slots = 0
+        self._shm_slot_bytes = 0
+        self._shm_ring: Any = None
+        self._shm_vshm: Any = None
         self.proc: Any = None
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_queue: queue.Queue[bytes | BaseException | None] | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stdout_eof: bool = False
+        self._use_threaded_stdout: bool = bool(_force_threaded_stdout or sys.platform == "win32")
 
         if self._transport is not None:
             try:
@@ -1965,12 +2017,35 @@ class EnginePipeClient:
             assert self.proc.stdin is not None and self.proc.stdout is not None and self.proc.stderr is not None
             self._in_fd = self.proc.stdin.fileno()
             self._out_fd = self.proc.stdout.fileno()
+            if self._use_threaded_stdout:
+                self._stdout_queue = queue.Queue()
+                self._stdout_thread = threading.Thread(target=self._drain_stdout_chunks, daemon=True)
+                self._stdout_thread.start()
             self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
             self._stderr_thread.start()
             self._wait_ready()
         except BaseException:
             self.close()
             raise
+
+    def _drain_stdout_chunks(self) -> None:
+        """Windows-safe blocking pipe reader (avoids WinError 10038 from select() on pipes)."""
+        q = self._stdout_queue
+        assert q is not None
+        try:
+            while True:
+                chunk = os.read(self._out_fd, 65536)
+                if not chunk:
+                    q.put(None)
+                    return
+                q.put(chunk)
+        except OSError as exc:
+            if not self._closed:
+                q.put(exc)
+            q.put(None)
+        except BaseException as exc:
+            q.put(exc)
+            q.put(None)
 
     def _drain_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -2021,19 +2096,35 @@ class EnginePipeClient:
                 line = bytes(buf[:nl + 1])
                 del buf[:nl + 1]
                 return line
+            if self._stdout_eof:
+                if buf:
+                    rem_bytes = bytes(buf)
+                    buf.clear()
+                    return rem_bytes
+                return b""
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine reply")
-            sel = selectors.DefaultSelector()
-            try:
-                sel.register(self._out_fd, selectors.EVENT_READ)
-                events = sel.select(timeout=rem)
-            finally:
-                sel.close()
-            if not events:
-                raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout")
-            chunk = os.read(self._out_fd, 65536)
+            if self._stdout_queue is not None:
+                try:
+                    item = self._stdout_queue.get(timeout=rem)
+                except queue.Empty as exc:
+                    raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout") from exc
+                if isinstance(item, BaseException):
+                    raise item
+                chunk = b"" if item is None else item
+            else:
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(self._out_fd, selectors.EVENT_READ)
+                    events = sel.select(timeout=rem)
+                finally:
+                    sel.close()
+                if not events:
+                    raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout")
+                chunk = os.read(self._out_fd, 65536)
             if not chunk:
+                self._stdout_eof = True
                 if buf:
                     rem_bytes = bytes(buf)
                     buf.clear()
@@ -2082,6 +2173,10 @@ class EnginePipeClient:
     def supports_max_slice_nums(self) -> bool:
         return self.capabilities.get("max_slice_nums") == "1"
 
+    @property
+    def supports_shm_ring(self) -> bool:
+        return self.capabilities.get("shm_ring") == "1"
+
     def require_max_slice_nums_support(self, max_slice_nums: int) -> int:
         ms = _validate_max_slice_nums(max_slice_nums)
         if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not self.supports_max_slice_nums:
@@ -2091,31 +2186,142 @@ class EnginePipeClient:
             )
         return ms
 
-    def register_image(
+    def require_shm_ring_support(self) -> None:
+        if not self.supports_shm_ring:
+            raise RuntimeError(
+                "Requested --shm transport requires worker @@CAP shm_ring=1 "
+                "(fail-closed before creating/attaching SHM or sending SR/IS)"
+            )
+
+    def open_shm_ring(
+        self,
+        *,
+        slot_payload_bytes: int,
+        slot_count: int = 3,
+        ring_factory: Callable[..., Any] | None = None,
+    ) -> Any:
+        """Allocate a `VisionShmRing`, negotiate `SR` -> `@@SHM_OK`, and keep it attached until `close_shm_ring()`."""
+        self.require_shm_ring_support()
+        if self._shm_ring is not None:
+            return self._shm_ring
+        vshm = _load_vision_shm_ring_module()
+        neg = vshm.parse_shm_ring_caps(self, default_slots=slot_count, default_payload_bytes=slot_payload_bytes)
+        if slot_payload_bytes > neg.slot_payload_bytes and "shm_ring_max_bytes" in self.capabilities:
+            raise RuntimeError(
+                f"Requested SHM payload {slot_payload_bytes} bytes exceeds worker shm_ring_max_bytes={neg.slot_payload_bytes}"
+            )
+        use_slots = min(slot_count, neg.slot_count) if "shm_ring_slots" in self.capabilities else slot_count
+        use_slots = max(vshm.MIN_SLOT_COUNT, use_slots)
+        create_fn = vshm.VisionShmRing.create if ring_factory is None else ring_factory
+        ring = create_fn(slot_count=use_slots, slot_payload_bytes=slot_payload_bytes)
+        try:
+            self._write_all(vshm.format_shm_attach_command(ring).encode("ascii"))
+            reply = self._readline_str()
+            if not vshm.parse_shm_attach_reply(reply, ring):
+                raise RuntimeError(f"Worker rejected SHM ring attach (SR): {reply!r}")
+        except BaseException:
+            try:
+                ring.close()
+            except Exception:
+                pass
+            raise
+        self._shm_ring = ring
+        self._shm_vshm = vshm
+        self._shm_attached = True
+        self._shm_slots = ring.slot_count
+        self._shm_slot_bytes = ring.slot_payload_bytes
+        return ring
+
+    def close_shm_ring(self) -> None:
+        """Send fire-and-forget `SR_CLOSE <name>` and close/unlink the owned `VisionShmRing` (idempotent)."""
+        ring = getattr(self, "_shm_ring", None)
+        vshm = getattr(self, "_shm_vshm", None)
+        self._shm_ring = None
+        self._shm_vshm = None
+        self._shm_attached = False
+        self._shm_slots = 0
+        self._shm_slot_bytes = 0
+        if ring is None:
+            return
+        try:
+            if vshm is not None:
+                try:
+                    self._write_all(vshm.format_shm_close_command(ring).encode("ascii"))
+                except Exception:
+                    pass
+        finally:
+            try:
+                ring.close()
+            except Exception:
+                pass
+
+    def register_shm_rgb(
         self,
         key: int,
         width: int,
         height: int,
-        rgb_path: Path,
+        rgb_bytes: bytes | bytearray | memoryview,
         *,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
-        command: str = "I",
     ) -> dict[str, Any]:
-        if command not in ("I", "IS"):
-            raise ValueError(f"Unsupported image command {command!r}; expected 'I' or 'IS'")
+        """Publish raw RGB24 bytes into the attached `VisionShmRing`, send native `IS`, and ACK after `@@IMG`."""
+        ring = getattr(self, "_shm_ring", None)
+        vshm = getattr(self, "_shm_vshm", None)
+        if ring is None or vshm is None or not getattr(self, "_shm_attached", False):
+            raise RuntimeError("register_shm_rgb requires an attached SHM ring (call open_shm_ring first)")
         ms = self.require_max_slice_nums_support(max_slice_nums)
-        wire = (
-            f"{command} {key} {width} {height} {rgb_path}\n"
-            if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
-            else f"{command} {key} {width} {height} {rgb_path} max_slices={ms}\n"
-        )
+        t_pub0 = time.perf_counter()
+        lease = ring.publish(rgb_bytes, width, height, frame_key=key, max_slice_nums=ms)
+        shm_publish_ms = (time.perf_counter() - t_pub0) * 1000.0
+        wire = vshm.format_shm_image_command(lease)
         t0 = time.perf_counter()
-        self._write_all(wire.encode("utf-8"))
-        line = self._readline_str()
-        wall_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            self._write_all(wire.encode("ascii"))
+            line = self._readline_str()
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            parsed = self._parse_img_reply(line, key, ms, wall_ms, "IS")
+        except BaseException:
+            try:
+                ring.abort_in_flight(lease.seq)
+            except Exception:
+                pass
+            raise
+        ring.host_ack_after_wire_reply(lease.seq)
+        parsed["transport"] = "shm"
+        parsed["shm_slot_index"] = lease.slot_index
+        parsed["shm_seq"] = lease.seq
+        parsed["shm_publish_ms"] = round(shm_publish_ms, 4)
+        return parsed
+
+    def attach_shm_ring(self, name: str, slots: int, slot_bytes: int) -> None:
+        """Attach a POSIX SHM vision ring via `SR <name> <slots> <slot_bytes>` -> `@@SHM_OK`."""
+        if not self.supports_shm_ring:
+            raise RuntimeError("SHM ring attach (SR) requires worker @@CAP shm_ring=1")
+        if not name or any(ch.isspace() for ch in name):
+            raise ValueError(f"Invalid SHM ring name: {name!r}")
+        if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+            raise ValueError(f"Invalid SHM ring slots: {slots!r}")
+        if isinstance(slot_bytes, bool) or not isinstance(slot_bytes, int) or slot_bytes < 1:
+            raise ValueError(f"Invalid SHM ring slot_bytes: {slot_bytes!r}")
+        self._write_all(f"SR {name} {slots} {slot_bytes}\n".encode("ascii"))
+        reply = self._readline_str()
+        if reply != "@@SHM_OK" and not reply.startswith("@@SHM_OK "):
+            raise RuntimeError(f"Unexpected SR reply: {reply!r}")
+        self._shm_attached = True
+        self._shm_slots = slots
+        self._shm_slot_bytes = slot_bytes
+
+    def _parse_img_reply(
+        self,
+        line: str,
+        key: int,
+        ms: int,
+        wall_ms: float,
+        cmd_label: str,
+    ) -> dict[str, Any]:
         parts = line.split()
         if len(parts) < 5 or parts[0] != "@@IMG":
-            raise RuntimeError(f"Unexpected {command} reply: {line!r}")
+            raise RuntimeError(f"Unexpected {cmd_label} reply: {line!r}")
         rkey = int(parts[1])
         rows = int(parts[2])
         first_id = int(parts[3])
@@ -2141,6 +2347,16 @@ class EnginePipeClient:
             raise RuntimeError(f"Mismatched @@IMG key {rkey} != {key}")
         effective_chunks: list[int] | None = list(chunk_counts) if has_chunks_field else None
         effective_slice_count: int | None = max(0, len(chunk_counts) - 1) if has_chunks_field else None
+        # Fail closed on contradictory replies where observed chunks/slices exceed requested max_slice_nums!
+        # Note: max_slice_nums=1 means overview ONLY (max 1 chunk / 0 refined slices); 2..9 allow max cap+1 chunks.
+        if effective_chunks is not None and effective_slice_count is not None:
+            max_chunks, max_refined = _max_chunks_for_cap(ms)
+            if effective_slice_count > max_refined or len(effective_chunks) > max_chunks:
+                raise RuntimeError(
+                    f"Contradictory @@IMG reply: requested max_slice_nums={ms} "
+                    f"(max {max_chunks} chunks / {max_refined} refined slices), got {len(effective_chunks)} chunks "
+                    f"/ {effective_slice_count} refined slices ({line!r})"
+                )
         return {
             "key": rkey,
             "rows": rows,
@@ -2154,6 +2370,61 @@ class EnginePipeClient:
             "wall_encode_ms": round(wall_ms, 3),
             "cached": cached,
         }
+
+    def register_image(
+        self,
+        key: int,
+        width: int,
+        height: int,
+        rgb_path: Path,
+        *,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ) -> dict[str, Any]:
+        """Register a file-staged RGB24 image via `I <key> <width> <height> <rgb_path> [max_slices=N]`."""
+        ms = self.require_max_slice_nums_support(max_slice_nums)
+        wire = (
+            f"I {key} {width} {height} {rgb_path}\n"
+            if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+            else f"I {key} {width} {height} {rgb_path} max_slices={ms}\n"
+        )
+        t0 = time.perf_counter()
+        self._write_all(wire.encode("utf-8"))
+        line = self._readline_str()
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        return self._parse_img_reply(line, key, ms, wall_ms, "I")
+
+    def register_shm_image(
+        self,
+        key: int,
+        slot_idx: int,
+        seq: int,
+        width: int,
+        height: int,
+        byte_len: int,
+        *,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ) -> dict[str, Any]:
+        """Register an SHM-ring RGB24 frame via `IS <key> <slot_idx> <seq> <width> <height> <byte_len> [max_slices=N]`."""
+        if not getattr(self, "_shm_attached", False):
+            raise RuntimeError("IS requires prior SR <name> <slots> <slot_bytes> -> @@SHM_OK attach")
+        ms = self.require_max_slice_nums_support(max_slice_nums)
+        if isinstance(slot_idx, bool) or not isinstance(slot_idx, int) or not (0 <= slot_idx < self._shm_slots):
+            raise ValueError(f"Invalid SHM slot_idx={slot_idx!r} (slots={self._shm_slots})")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise ValueError(f"Invalid SHM seq={seq!r}")
+        expected_bytes = width * height * 3
+        if isinstance(byte_len, bool) or not isinstance(byte_len, int) or byte_len != expected_bytes or byte_len > self._shm_slot_bytes:
+            raise ValueError(f"Invalid SHM byte_len={byte_len!r} (expected {expected_bytes}, max {self._shm_slot_bytes})")
+        wire = (
+            f"IS {key} {slot_idx} {seq} {width} {height} {byte_len}\n"
+            if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+            else f"IS {key} {slot_idx} {seq} {width} {height} {byte_len} max_slices={ms}\n"
+        )
+        t0 = time.perf_counter()
+        self._write_all(wire.encode("ascii"))
+        line = self._readline_str()
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        return self._parse_img_reply(line, key, ms, wall_ms, "IS")
 
     def register_video(self, key: int, n_frames: int, width: int, height: int,
                        concat_rgb_path: Path) -> dict[str, Any]:
@@ -2372,6 +2643,10 @@ class EnginePipeClient:
         if self._closed:
             return
         self._closed = True
+        try:
+            self.close_shm_ring()
+        except Exception:
+            pass
         if getattr(self, "_transport", None) is not None:
             try:
                 self._write_all(b"Q\n")
@@ -2400,8 +2675,6 @@ class EnginePipeClient:
                             self.proc.kill()
                             self.proc.wait(timeout=5.0)
         finally:
-            if self._stderr_thread is not None and self._stderr_thread.is_alive():
-                self._stderr_thread.join(timeout=2.0)
             if self.proc is not None:
                 for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                     if stream is not None:
@@ -2409,6 +2682,9 @@ class EnginePipeClient:
                             stream.close()
                         except Exception:
                             pass
+            for th in (self._stdout_thread, self._stderr_thread):
+                if th is not None and th.is_alive():
+                    th.join(timeout=2.0)
 
 
 def build_engine_serve_cmd(
@@ -2479,17 +2755,19 @@ def _eval_case_quality(case: TestCaseImage, text: str) -> dict[str, Any]:
 
 def run_video_case(client: "EnginePipeClient", model_label: str, video: TestVideo,
                    max_tokens: int = 128, variant: str = "xmx",
-                   max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> dict[str, Any]:
-    """Frame-by-frame I burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
+                   max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+                   use_shm: bool = False) -> dict[str, Any]:
+    """Frame-by-frame I/IS burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
     ms = client.require_max_slice_nums_support(max_slice_nums)
     burst_rows = burst_tokens = 0
     burst_ms = 0.0
     for i, path in enumerate(video.frame_rgb_paths):
-        reg = client.register_image(
-            _make_key(f"video-frame-{video.width}x{video.height}", 5000 + i,
-                      width=video.width, height=video.height, max_slice_nums=ms),
-            video.width, video.height, path, max_slice_nums=ms,
-        )
+        vkey = _make_key(f"video-frame-{video.width}x{video.height}", 5000 + i,
+                         width=video.width, height=video.height, max_slice_nums=ms)
+        if use_shm:
+            reg = client.register_shm_rgb(vkey, video.width, video.height, path.read_bytes(), max_slice_nums=ms)
+        else:
+            reg = client.register_image(vkey, video.width, video.height, path, max_slice_nums=ms)
         burst_rows += reg["rows"]
         burst_tokens += len(client.wrap_vision_ids(reg["ids"], chunk_counts=reg.get("chunk_counts")))
         burst_ms += reg["engine_encode_ms"]
@@ -2553,10 +2831,14 @@ def run_pipe_suite(
     vision_framing: str = "",
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
+    use_shm: bool = False,
+    shm_slot_count: int = 3,
+    shm_ring_factory: Callable[..., Any] | None = None,
     client_factory: Callable[..., EnginePipeClient] | None = None,
 ) -> dict[str, Any]:
     """Run cold/warm encode, 12-stage E2E timing, prefill/decode, and seq4 burst via `b70_engine --serve`."""
     ms = _validate_max_slice_nums(max_slice_nums)
+    transport_label = "shm" if use_shm else "legacy_file"
     results: list[dict[str, Any]] = []
     video_runs: list[dict[str, Any]] = []
     if client_factory is not None:
@@ -2564,8 +2846,18 @@ def run_pipe_suite(
     else:
         client = EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing=vision_framing)
     try:
-        # Fail closed BEFORE sending ANY I/IS command if max_slice_nums < 9 is unsupported by worker @@CAP!
+        # Fail closed BEFORE allocating SHM or sending ANY SR/I/IS command!
         client.require_max_slice_nums_support(ms)
+        if use_shm:
+            client.require_shm_ring_support()
+            max_payload = max((c.width * c.height * 3 for c in cases), default=1920 * 1080 * 3)
+            if video_frames > 0:
+                max_payload = max(max_payload, video_size * video_size * 3)
+            client.open_shm_ring(
+                slot_payload_bytes=max_payload,
+                slot_count=shm_slot_count,
+                ring_factory=shm_ring_factory,
+            )
 
         for idx, case in enumerate(cases):
             key = _make_key(case.case_id, 1000 + idx, width=case.width, height=case.height, max_slice_nums=ms)
@@ -2585,21 +2877,28 @@ def run_pipe_suite(
             _ = hashlib.sha256(rgb_bytes).hexdigest()
             sha256_rgb_ms = (time.perf_counter() - t_hr0) * 1000.0
 
-            stage_dir = resolve_image_workdir(workdir) if workdir is not None else case.rgb_path.parent
-            t_ipc0 = time.perf_counter()
-            fd, tmp_rgb_name = tempfile.mkstemp(suffix=".rgb", prefix=f"bench-{case.case_id}-", dir=str(stage_dir))
-            tmp_rgb_path = Path(tmp_rgb_name)
             stderr_off = client.stderr_offset()
-            try:
-                with os.fdopen(fd, "wb") as f_rgb:
-                    f_rgb.write(rgb_bytes)
-                ipc_tempfile_ms = (time.perf_counter() - t_ipc0) * 1000.0
-                cold = client.register_image(key, case.width, case.height, tmp_rgb_path, max_slice_nums=ms)
-            finally:
+            ipc_tempfile_ms: float | None = None
+            shm_publish_ms: float | None = None
+            if use_shm:
+                cold = client.register_shm_rgb(key, case.width, case.height, rgb_bytes, max_slice_nums=ms)
+                shm_publish_ms = cold["shm_publish_ms"]
+                ipc_tempfile_ms = None
+            else:
+                stage_dir = resolve_image_workdir(workdir) if workdir is not None else case.rgb_path.parent
+                t_ipc0 = time.perf_counter()
+                fd, tmp_rgb_name = tempfile.mkstemp(suffix=".rgb", prefix=f"bench-{case.case_id}-", dir=str(stage_dir))
+                tmp_rgb_path = Path(tmp_rgb_name)
                 try:
-                    tmp_rgb_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    with os.fdopen(fd, "wb") as f_rgb:
+                        f_rgb.write(rgb_bytes)
+                    ipc_tempfile_ms = (time.perf_counter() - t_ipc0) * 1000.0
+                    cold = client.register_image(key, case.width, case.height, tmp_rgb_path, max_slice_nums=ms)
+                finally:
+                    try:
+                        tmp_rgb_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             prompt_ids = client.build_chat_prompt_ids(
                 cold["ids"], case.prompt, chunk_counts=cold.get("chunk_counts") or None
@@ -2609,7 +2908,10 @@ def run_pipe_suite(
             prof_st = case_prof["stage_timers"]
 
             # Probe cache reuse separately with the SAME key & max_slice_nums so it cannot contaminate cold timing.
-            warm = client.register_image(key, case.width, case.height, case.rgb_path, max_slice_nums=ms)
+            if use_shm:
+                warm = client.register_shm_rgb(key, case.width, case.height, rgb_bytes, max_slice_nums=ms)
+            else:
+                warm = client.register_image(key, case.width, case.height, case.rgb_path, max_slice_nums=ms)
             text = client.decode_tokens(turn["generated_ids"])
             qual = _eval_case_quality(case, text)
 
@@ -2621,14 +2923,23 @@ def run_pipe_suite(
             t_burst_enc0 = time.perf_counter()
             try:
                 for b_idx in range(seq_burst):
-                    b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
-                    if b_idx > 0:
-                        burst_frames.append(b_case)
                     b_key = _make_key(
                         case.case_id, 2000 + idx * 32 + b_idx,
-                        width=b_case.width, height=b_case.height, max_slice_nums=ms,
+                        width=case.width, height=case.height, max_slice_nums=ms,
                     )
-                    b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path, max_slice_nums=ms)
+                    if use_shm:
+                        if b_idx == 0:
+                            b_rgb = rgb_bytes
+                        else:
+                            mut = bytearray(rgb_bytes)
+                            _apply_nonce_pixel(mut, case.width, case.height, b_idx + 1)
+                            b_rgb = bytes(mut)
+                        b_reg = client.register_shm_rgb(b_key, case.width, case.height, b_rgb, max_slice_nums=ms)
+                    else:
+                        b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
+                        if b_idx > 0:
+                            burst_frames.append(b_case)
+                        b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path, max_slice_nums=ms)
                     burst_cold_ms.append(b_reg["engine_encode_ms"])
                     burst_effective_slices.append(b_reg["effective_slice_count"])
                     burst_ids.extend(client.wrap_vision_ids(b_reg["ids"], chunk_counts=b_reg.get("chunk_counts") or None))
@@ -2666,6 +2977,7 @@ def run_pipe_suite(
                 sha256_client_ms=sha256_client_ms,
                 sha256_rgb_ms=sha256_rgb_ms,
                 ipc_tempfile_ms=ipc_tempfile_ms,
+                shm_publish_ms=shm_publish_ms,
                 pil_bicubic_resize_slice_norm_ms=prof_st["pil_bicubic_resize_slice_norm_ms"],
                 patchify_hwc_ms=prof_st["patchify_hwc_ms"],
                 index_upload_ms=prof_st["index_upload_ms"],
@@ -2705,6 +3017,7 @@ def run_pipe_suite(
                 "model_label": model_label,
                 "arch": client.arch,
                 "vision_framing": client.vision_framing or None,
+                "transport": transport_label,
                 "variant": variant,
                 "resolution_id": case.case_id,
                 "width": case.width,
@@ -2749,7 +3062,7 @@ def run_pipe_suite(
             video = generate_test_video(video_frames, video_size, video_size, workdir=workdir)
             try:
                 video_runs.append(run_video_case(client, model_label, video, max_tokens=max_tokens, variant=variant,
-                                                 max_slice_nums=ms))
+                                                 max_slice_nums=ms, use_shm=use_shm))
             finally:
                 for path in (*video.frame_rgb_paths, video.concat_rgb_path):
                     try:
@@ -2764,6 +3077,7 @@ def run_pipe_suite(
         "model_label": model_label,
         "arch": client.arch,
         "vision_framing": client.vision_framing or None,
+        "transport": transport_label,
         "variant": variant,
         "requested_max_slice_nums": ms,
         "capabilities": client.capabilities,
@@ -2961,6 +3275,7 @@ def run_http_suite(
             sha256_client_ms=sha256_client_ms,
             sha256_rgb_ms=srv_timers.get("sha256_rgb_ms"),
             ipc_tempfile_ms=srv_timers.get("ipc_tempfile_ms"),
+            shm_publish_ms=srv_timers.get("shm_publish_ms"),
             pil_bicubic_resize_slice_norm_ms=srv_timers.get("pil_bicubic_resize_slice_norm_ms"),
             patchify_hwc_ms=srv_timers.get("patchify_hwc_ms"),
             index_upload_ms=srv_timers.get("index_upload_ms"),
@@ -3173,8 +3488,8 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             "",
             "### E2E Stage-Timer Breakdown (ms)",
             "",
-            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok | arrival->DONE |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | shm_pub | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok | arrival->DONE |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for r in staged_runs:
             st = r["stage_timers"]
@@ -3182,6 +3497,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                 f"| {r.get('model_label', '-')} | {r.get('resolution_id', '-')} | "
                 f"{_fmt_ms(st.get('decode_ms'))} | {_fmt_ms(st.get('sha256_client_ms'))} | "
                 f"{_fmt_ms(st.get('sha256_rgb_ms'))} | {_fmt_ms(st.get('ipc_tempfile_ms'))} | "
+                f"{_fmt_ms(st.get('shm_publish_ms'))} | "
                 f"{_fmt_ms(st.get('pil_bicubic_resize_slice_norm_ms'))} | {_fmt_ms(st.get('patchify_hwc_ms'))} | "
                 f"{_fmt_ms(st.get('index_upload_ms'))} | {_fmt_ms(st.get('vit_gpu_ms'))} | "
                 f"{_fmt_ms(st.get('d2h_h2d_handoff_ms'))} | {_fmt_ms(st.get('registration_ms'))} | "
@@ -3305,14 +3621,21 @@ class _InMemoryMiniCpmOPipeTransport:
         *,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
         advertise_max_slice_nums: bool = True,
+        advertise_shm_ring: bool = False,
         emit_chunks: bool = True,
+        ignore_wire_max_slices: bool = False,
+        override_chunks_for_test: list[int] | None = None,
     ) -> None:
         self.max_slice_nums = max_slice_nums
         self.advertise_max_slice_nums = advertise_max_slice_nums
+        self.advertise_shm_ring = advertise_shm_ring
         self.emit_chunks = emit_chunks
+        self.ignore_wire_max_slices = ignore_wire_max_slices
+        self.override_chunks_for_test = list(override_chunks_for_test) if override_chunks_for_test is not None else None
         cap_line = (
             "@@CAP g2=1 sampling=1 host_cache=0 vision=1 video=1 wide_mask=0 slot_chunk=0 lookup=0"
             + (" max_slice_nums=1" if advertise_max_slice_nums else "")
+            + (" shm_ring=1" if advertise_shm_ring else "")
             + "\n"
         )
         self._out: deque[bytes] = deque([
@@ -3322,12 +3645,23 @@ class _InMemoryMiniCpmOPipeTransport:
         self.stderr_lines: list[str] = []
         self._seen: set[int] = set()
         self._last_visual = "I"
+        self._shm_attached = False
+        self._shm_name = ""
+        self._shm_slots = 0
+        self._shm_slot_bytes = 0
         self.fed_prompts: list[list[int]] = []
         self.all_commands: list[str] = []
         self.img_commands: list[list[str]] = []
+        self.sr_commands: list[list[str]] = []
+        self.sr_close_commands: list[list[str]] = []
         self.closed = False
 
     def _chunk_counts_for(self, w: int, h: int, effective_max_slices: int) -> list[int]:
+        if self.override_chunks_for_test is not None:
+            return list(self.override_chunks_for_test)
+        if effective_max_slices <= 1:
+            # MiniCPM-o max_slice_nums=1: best_grid returns {0, 0} -> strictly 1 overview chunk, 0 refined slices!
+            return [64] if (w == h) else [63]
         if (w, h) == (448, 448):
             return [64]
         if (w, h) == (896, 672):
@@ -3340,10 +3674,39 @@ class _InMemoryMiniCpmOPipeTransport:
             n_slices = min(6, effective_max_slices)
             return [63] * (1 + n_slices)
         if (w, h) == (1920, 1080):
-            n_slices = min(9, effective_max_slices)
+            n_slices = min(8, effective_max_slices)
             return [63] * (1 + n_slices)
         n_slices = 0 if (w * h <= 512 * 512) else min(4, effective_max_slices)
         return [64] * (1 + n_slices)
+
+    def _emit_img_reply(self, key: int, w: int, h: int, raw_len: int, wire_ms: int) -> None:
+        cached = key in self._seen
+        self._seen.add(key)
+        eff_ms = self.max_slice_nums if self.ignore_wire_max_slices else wire_ms
+        chunks = self._chunk_counts_for(w, h, eff_ms)
+        rows = sum(chunks)
+        n_chunks = len(chunks)
+        if not cached:
+            resize_us = 950.0 * n_chunks
+            patch_us = 280.0 * n_chunks
+            idx_us = 120.0 * n_chunks
+            vit_us = 19800.0 * n_chunks
+            handoff_us = 410.0 * n_chunks
+            reg_us = 180.0 * n_chunks
+            self.stderr_lines.extend([
+                f"[B70_PROF:minicpmo_vision] pil_bicubic_resize_slice_norm bytes={raw_len} cpu_us={resize_us:.3f}",
+                f"[B70_PROF:minicpmo_vision] patchify_hwc bytes={rows * 592 * 4} cpu_us={patch_us:.3f}",
+                f"[B70_PROF:minicpmo_vision] index_upload bytes={rows * 16} gpu_us={idx_us:.3f}",
+                f"[B70_PROF:minicpmo_vision] vit_gpu bytes={rows * 2048 * 4} gpu_us={vit_us:.3f}",
+                f"[B70_PROF:minicpmo_vision] d2h_h2d_handoff bytes={rows * 2048 * 4} gpu_us={handoff_us:.3f}",
+                f"[B70_PROF:minicpmo_vision] registration bytes={rows * 2048 * 4} cpu_us={reg_us:.3f}",
+            ])
+        sec = 0.001 if cached else round(0.022 * n_chunks, 4)
+        chunks_tail = (" chunks=" + ",".join(str(c) for c in chunks)) if self.emit_chunks else ""
+        self._last_visual = "I"
+        self._out.append(
+            f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''}{chunks_tail}\n".encode("ascii")
+        )
 
     def write(self, data: bytes) -> None:
         for raw_line in data.decode("utf-8").splitlines():
@@ -3355,7 +3718,22 @@ class _InMemoryMiniCpmOPipeTransport:
             cmd = parts[0]
             if cmd == "Q":
                 self._out.append(b"@@BYE\n")
-            elif cmd in ("I", "IS"):
+            elif cmd == "SR":
+                self.sr_commands.append(parts)
+                if not self.advertise_shm_ring or len(parts) != 4:
+                    self._out.append(b"@@ERR bad_sr\n")
+                    continue
+                self._shm_name = parts[1]
+                self._shm_slots = int(parts[2])
+                self._shm_slot_bytes = int(parts[3])
+                self._shm_attached = True
+                self._out.append(
+                    f"@@SHM_OK {self._shm_name} {self._shm_slots} {self._shm_slot_bytes}\n".encode("ascii")
+                )
+            elif cmd == "SR_CLOSE":
+                self.sr_close_commands.append(parts)
+                self._shm_attached = False
+            elif cmd == "I":
                 self.img_commands.append(parts)
                 key, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
                 wire_ms = self.max_slice_nums
@@ -3365,32 +3743,26 @@ class _InMemoryMiniCpmOPipeTransport:
                 raw = Path(path).read_bytes()
                 if len(raw) != w * h * 3:
                     raise AssertionError(f"bad rgb size {len(raw)} != {w * h * 3}")
-                cached = key in self._seen
-                self._seen.add(key)
-                chunks = self._chunk_counts_for(w, h, wire_ms)
-                rows = sum(chunks)
-                n_chunks = len(chunks)
-                if not cached:
-                    resize_us = 950.0 * n_chunks
-                    patch_us = 280.0 * n_chunks
-                    idx_us = 120.0 * n_chunks
-                    vit_us = 19800.0 * n_chunks
-                    handoff_us = 410.0 * n_chunks
-                    reg_us = 180.0 * n_chunks
-                    self.stderr_lines.extend([
-                        f"[B70_PROF:minicpmo_vision] pil_bicubic_resize_slice_norm bytes={len(raw)} cpu_us={resize_us:.3f}",
-                        f"[B70_PROF:minicpmo_vision] patchify_hwc bytes={rows * 592 * 4} cpu_us={patch_us:.3f}",
-                        f"[B70_PROF:minicpmo_vision] index_upload bytes={rows * 16} gpu_us={idx_us:.3f}",
-                        f"[B70_PROF:minicpmo_vision] vit_gpu bytes={rows * 2048 * 4} gpu_us={vit_us:.3f}",
-                        f"[B70_PROF:minicpmo_vision] d2h_h2d_handoff bytes={rows * 2048 * 4} gpu_us={handoff_us:.3f}",
-                        f"[B70_PROF:minicpmo_vision] registration bytes={rows * 2048 * 4} cpu_us={reg_us:.3f}",
-                    ])
-                sec = 0.001 if cached else round(0.022 * n_chunks, 4)
-                chunks_tail = (" chunks=" + ",".join(str(c) for c in chunks)) if self.emit_chunks else ""
-                self._last_visual = "I"
-                self._out.append(
-                    f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''}{chunks_tail}\n".encode("ascii")
-                )
+                self._emit_img_reply(key, w, h, len(raw), wire_ms)
+            elif cmd == "IS":
+                # Strict real SHM contract: IS <key> <slot_idx> <seq> <width> <height> <byte_len> [max_slices=N]
+                if not self._shm_attached or len(parts) not in (7, 8):
+                    raise AssertionError(f"Invalid IS command (expected SR attach + 7/8 fields, never file path): {parts!r}")
+                self.img_commands.append(parts)
+                key = int(parts[1])
+                slot_idx = int(parts[2])
+                seq = int(parts[3])
+                w = int(parts[4])
+                h = int(parts[5])
+                byte_len = int(parts[6])
+                if not (0 <= slot_idx < self._shm_slots) or seq < 0 or byte_len != w * h * 3 or byte_len > self._shm_slot_bytes:
+                    raise AssertionError(f"Invalid IS geometry/slot: {parts!r}")
+                wire_ms = self.max_slice_nums
+                if len(parts) == 8:
+                    if not parts[7].startswith("max_slices="):
+                        raise AssertionError(f"Invalid IS trailing field: {parts!r}")
+                    wire_ms = int(parts[7][len("max_slices="):])
+                self._emit_img_reply(key, w, h, byte_len, wire_ms)
             elif cmd == "V":
                 key, n, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), parts[5]
                 raw = Path(path).read_bytes()
@@ -3453,12 +3825,61 @@ class _InMemoryMiniCpmOPipeTransport:
         self.closed = True
 
 
+class _InMemoryShmRing:
+    """Zero-OS-SHM, zero-subprocess in-memory stand-in for `VisionShmRing` inside `--self-test`."""
+
+    def __init__(self, *, slot_count: int = 3, slot_payload_bytes: int = 1920 * 1080 * 3,
+                 name: str = "arcane_inmem_ring_0") -> None:
+        self.name = name
+        self.slot_count = slot_count
+        self.slot_payload_bytes = slot_payload_bytes
+        self._vshm = _load_vision_shm_ring_module()
+        self._seq = 0
+        self.acked_seqs: list[int] = []
+        self.aborted_seqs: list[int] = []
+        self.published_payloads: list[bytes] = []
+        self.closed = False
+
+    def publish(self, rgb_bytes: bytes | bytearray | memoryview, width: int, height: int, *,
+                frame_key: int, max_slice_nums: int = 9, timestamp_us: int = 0) -> Any:
+        raw = bytes(rgb_bytes)
+        if len(raw) != width * height * 3 or len(raw) > self.slot_payload_bytes:
+            raise ValueError(f"bad SHM payload size {len(raw)}")
+        self._seq += 1
+        slot_idx = (self._seq - 1) % self.slot_count
+        self.published_payloads.append(raw)
+        return self._vshm.ShmRingSlotLease(
+            ring_name=self.name,
+            slot_index=slot_idx,
+            seq=self._seq,
+            owner=self._vshm.SLOT_READY,
+            pixel_format=self._vshm.PIXEL_FMT_RGB24,
+            width=width,
+            height=height,
+            byte_len=len(raw),
+            frame_key=frame_key,
+            timestamp_us=timestamp_us,
+            max_slice_nums=max_slice_nums,
+            payload=memoryview(raw),
+        )
+
+    def host_ack_after_wire_reply(self, seq: int) -> None:
+        self.acked_seqs.append(seq)
+
+    def abort_in_flight(self, seq: int) -> None:
+        self.aborted_seqs.append(seq)
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def _make_in_memory_http_post(
     *,
     captured_payloads: list[dict[str, Any]] | None = None,
     reject_http_400_on_lt_9: bool = False,
     expose_cache_and_slices: bool = False,
     expose_decode_ms: float | None = None,
+    override_effective_chunks: list[int] | None = None,
 ) -> Callable[[str, dict[str, Any], float], tuple[dict[str, Any], float]]:
     """Zero-socket in-memory HTTP `/v1/chat/completions` fake for `--self-test`."""
     seen_hashes: set[str] = set()
@@ -3491,7 +3912,12 @@ def _make_in_memory_http_post(
         }
         if expose_cache_and_slices:
             resp["cached"] = not is_cold
-            resp["effective_chunks"] = [63] * (1 + min(4, int(req_ms)))
+            if override_effective_chunks is not None:
+                resp["effective_chunks"] = list(override_effective_chunks)
+            elif int(req_ms) == 1:
+                resp["effective_chunks"] = [63]
+            else:
+                resp["effective_chunks"] = [63] * (1 + min(4, int(req_ms)))
         if expose_decode_ms is not None:
             resp["decode_ms"] = expose_decode_ms
         return resp, elapsed_ms
@@ -3628,12 +4054,17 @@ def run_self_test(workdir: Path | None = None) -> int:
                    and p_896.count(248003) == 4 and p_896.count(248004) == 4,
                    "vis_896 must have 1 <image>...</image> and 4 <slice>...</slice> blocks")
 
-            # Verify all 14 E2E stage timers populated and reconciled on every MiniCPM-o run
+            # Verify all E2E stage timers populated and reconciled on every MiniCPM-o legacy-file run
             for r in pipe_res["runs"]:
                 st = r["stage_timers"]
                 for k in STAGE_TIMER_KEYS:
-                    _check(isinstance(st[k], (int, float)) and st[k] >= 0.0,
-                           f"stage timer {k} missing/invalid on {r['resolution_id']}: {st[k]}")
+                    if k == "shm_publish_ms":
+                        _check(st[k] is None, f"legacy_file run must keep shm_publish_ms=None on {r['resolution_id']}: {st[k]}")
+                    else:
+                        _check(isinstance(st[k], (int, float)) and st[k] >= 0.0,
+                               f"stage timer {k} missing/invalid on {r['resolution_id']}: {st[k]}")
+                _check(st["ipc_tempfile_ms"] is not None and st["ipc_tempfile_ms"] >= 0.0 and st["shm_publish_ms"] is None,
+                       f"legacy_file must populate ipc_tempfile_ms and leave shm_publish_ms=None: {st}")
                 _check(isinstance(st["thinker_prefill_chunk_list_ms"], list)
                        and len(st["thinker_prefill_chunk_list_ms"]) == 2,
                        f"missing per-chunk prefill list on {r['resolution_id']}")
@@ -3679,6 +4110,8 @@ def run_self_test(workdir: Path | None = None) -> int:
                 tr_ms = cap_tr[0]
                 run0 = ms_res["runs"][0]
                 _check(len(tr_ms.img_commands) == 4, f"expected 4 I cmds (cold+warm+2 burst), got {len(tr_ms.img_commands)}")
+                # Ordinary pipe MUST emit ONLY `I` (never fake file-path `IS`)
+                _check(all(c[0] == "I" for c in tr_ms.img_commands), f"ordinary pipe must emit only I: {tr_ms.img_commands}")
                 if ms_val == 9:
                     _check(all(len(c) == 5 for c in tr_ms.img_commands),
                            f"max_slice_nums=9 must emit legacy 5-field I cmds: {tr_ms.img_commands}")
@@ -3686,13 +4119,223 @@ def run_self_test(workdir: Path | None = None) -> int:
                     _check(all(len(c) == 6 and c[5] == f"max_slices={ms_val}" for c in tr_ms.img_commands),
                            f"max_slice_nums={ms_val} must emit max_slices={ms_val} on cold/warm/burst: {tr_ms.img_commands}")
                 _check(run0["requested_max_slice_nums"] == ms_val, f"bad requested_max_slice_nums: {run0}")
-                _check(run0["effective_slice_count"] == min(4, ms_val),
-                       f"bad effective_slice_count for vis_896 ms={ms_val}: {run0['effective_slice_count']}")
+                expected_eff_slices = 0 if ms_val == 1 else min(4, ms_val)
+                _check(run0["effective_slice_count"] == expected_eff_slices
+                       and run0["effective_chunks"] == [63] * (1 + expected_eff_slices),
+                       f"bad effective slices/chunks for vis_896 ms={ms_val}: {run0['effective_slice_count']} / {run0['effective_chunks']}")
                 _check(run0["frame_scope"] == expected_scope, f"bad scope for ms={ms_val} adapt={is_adapt}: {run0['frame_scope']}")
                 if not is_adapt:
                     pipe_keys_by_ms[ms_val] = int(tr_ms.img_commands[0][1])
             _check(len(set(pipe_keys_by_ms.values())) == 3,
                    f"cache keys for max_slice_nums in {{1,4,9}} must be distinct: {pipe_keys_by_ms}")
+
+            # 4b-bis. Wave CS/CV: verify real SHM `SR` -> `@@SHM_OK` + `IS <key> <slot> <seq> <w> <h> <bytes> [max_slices=N]` + `SR_CLOSE`
+            _check(parse_args([]).shm is False, "default --shm must be False")
+            _check(parse_args(["--shm"]).shm is True, "--shm flag failed to parse")
+            _check(pipe_res["transport"] == "legacy_file" and all(r["transport"] == "legacy_file" for r in pipe_res["runs"]),
+                   "default pipe suite must record transport='legacy_file'")
+
+            # --shm on worker WITHOUT @@CAP shm_ring=1 -> fail closed BEFORE creating SHM or sending SR/IS!
+            noshm_trs: list[_InMemoryMiniCpmOPipeTransport] = []
+            noshm_rings_created: list[Any] = []
+
+            def _noshm_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                               vision_framing: str = "") -> EnginePipeClient:
+                tr = _InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, advertise_shm_ring=False)
+                noshm_trs.append(tr)
+                return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                        vision_framing="minicpmo5", transport=tr)
+
+            def _record_ring_factory(**kw: Any) -> _InMemoryShmRing:
+                r = _InMemoryShmRing(**kw)
+                noshm_rings_created.append(r)
+                return r
+
+            noshm_failed = False
+            try:
+                run_pipe_suite(
+                    ["in-memory-noshm"], "NoShm-Worker", vis896_case,
+                    workdir=tmp_dir, seq_burst=1, vision_framing="minicpmo5",
+                    max_slice_nums=9, use_shm=True, shm_ring_factory=_record_ring_factory,
+                    client_factory=_noshm_factory,
+                )
+            except RuntimeError as exc:
+                noshm_failed = "shm_ring=1" in str(exc)
+            _check(noshm_failed, "--shm on worker lacking shm_ring=1 must fail closed")
+            _check(len(noshm_rings_created) == 0, "must allocate 0 SHM rings when worker lacks shm_ring=1")
+            _check(len(noshm_trs[0].sr_commands) == 0 and len(noshm_trs[0].img_commands) == 0,
+                   "must send 0 SR/IS commands when worker lacks shm_ring=1")
+
+            # --shm full wire grammar capture across max_slice_nums in {1, 4, 9} with ZERO tempfiles created!
+            for shm_ms in (1, 4, 9):
+                shm_trs: list[_InMemoryMiniCpmOPipeTransport] = []
+                shm_rings: list[_InMemoryShmRing] = []
+
+                def _shm_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                                 vision_framing: str = "") -> EnginePipeClient:
+                    tr = _InMemoryMiniCpmOPipeTransport(
+                        max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True
+                    )
+                    shm_trs.append(tr)
+                    return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                            vision_framing="minicpmo5", transport=tr)
+
+                def _mk_inmem_ring(**kw: Any) -> _InMemoryShmRing:
+                    r = _InMemoryShmRing(**kw)
+                    shm_rings.append(r)
+                    return r
+
+                with mock.patch.object(tempfile, "mkstemp", side_effect=AssertionError("0 tempfiles allowed in --shm mode")):
+                    shm_res = run_pipe_suite(
+                        ["in-memory-shm"], f"MiniCPM-o SHM ms={shm_ms}", vis896_case,
+                        workdir=tmp_dir, seq_burst=2, vision_framing="minicpmo5",
+                        max_slice_nums=shm_ms, use_shm=True, shm_slot_count=3,
+                        shm_ring_factory=_mk_inmem_ring, client_factory=_shm_factory,
+                    )
+                tr_s = shm_trs[0]
+                rg_s = shm_rings[0]
+                _check(shm_res["transport"] == "shm" and shm_res["runs"][0]["transport"] == "shm",
+                       f"--shm must record transport='shm' (ms={shm_ms})")
+                shm_st = shm_res["runs"][0]["stage_timers"]
+                _check(isinstance(shm_st["shm_publish_ms"], (int, float)) and shm_st["shm_publish_ms"] >= 0.0
+                       and shm_st["ipc_tempfile_ms"] is None,
+                       f"--shm run must populate shm_publish_ms and leave ipc_tempfile_ms=None (ms={shm_ms}): {shm_st}")
+                exp_shm_slices = 0 if shm_ms == 1 else min(4, shm_ms)
+                _check(shm_res["runs"][0]["effective_chunks"] == [63] * (1 + exp_shm_slices)
+                       and shm_res["runs"][0]["effective_slice_count"] == exp_shm_slices,
+                       f"--shm vis_896 cap={shm_ms} chunks mismatch: {shm_res['runs'][0]['effective_chunks']}")
+                _check(len(tr_s.sr_commands) == 1 and tr_s.sr_commands[0][0] == "SR" and tr_s.sr_commands[0][1] == rg_s.name,
+                       f"expected 1 SR attach command: {tr_s.sr_commands}")
+                # 1 cold + 1 warm + 2 seq_burst = 4 IS commands (and ZERO I commands!)
+                _check(len(tr_s.img_commands) == 4 and all(c[0] == "IS" for c in tr_s.img_commands),
+                       f"expected 4 IS commands (0 I): {tr_s.img_commands}")
+                byte_str = str(vis896_case[0].width * vis896_case[0].height * 3)
+                for seq_i, icmd in enumerate(tr_s.img_commands, start=1):
+                    _check(icmd[2] == str((seq_i - 1) % 3) and icmd[3] == str(seq_i)
+                           and icmd[4] == "896" and icmd[5] == "672" and icmd[6] == byte_str,
+                           f"IS wire grammar mismatch at seq {seq_i}: {icmd}")
+                    if shm_ms == 9:
+                        _check(len(icmd) == 7, f"IS at ms=9 must have 7 fields: {icmd}")
+                    else:
+                        _check(len(icmd) == 8 and icmd[7] == f"max_slices={shm_ms}",
+                               f"IS at ms={shm_ms} must have trailing max_slices={shm_ms}: {icmd}")
+                _check(rg_s.acked_seqs == [1, 2, 3, 4], f"expected monotonic host ACKs [1,2,3,4], got {rg_s.acked_seqs}")
+                _check(len(tr_s.sr_close_commands) == 1 and tr_s.sr_close_commands[0] == ["SR_CLOSE", rg_s.name],
+                       f"expected clean SR_CLOSE teardown: {tr_s.sr_close_commands}")
+                _check(rg_s.closed is True, "SHM ring must be closed on teardown")
+
+            tr_shm = _InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, advertise_shm_ring=True)
+            cli_shm = EnginePipeClient(["in-memory-shm"], vision_framing="minicpmo5", transport=tr_shm)
+            try:
+                unattached_failed = False
+                try:
+                    cli_shm.register_shm_image(7, 0, 1, 896, 672, 896 * 672 * 3, max_slice_nums=2)
+                except RuntimeError:
+                    unattached_failed = True
+                _check(unattached_failed and len(tr_shm.img_commands) == 0,
+                       "IS before SR -> @@SHM_OK attach must fail closed with 0 commands")
+                cli_shm.attach_shm_ring("arcane-test-ring", 4, 896 * 672 * 3)
+                shm_reg = cli_shm.register_shm_image(7, 0, 1, 896, 672, 896 * 672 * 3, max_slice_nums=2)
+                _check(tr_shm.img_commands[0] == ["IS", "7", "0", "1", "896", "672", str(896 * 672 * 3), "max_slices=2"],
+                       f"unexpected real SHM IS command: {tr_shm.img_commands[0]}")
+                _check(shm_reg["effective_slice_count"] == 2 and shm_reg["effective_chunks"] == [63, 63, 63],
+                       f"unexpected SHM reply metadata: {shm_reg}")
+            finally:
+                cli_shm.close()
+
+            # 4b-ter. Wave CS/CX: contradictory @@IMG replies MUST fail closed across BOTH legacy I and SHM IS!
+            # Including cap=1 returning 2 chunks ([63, 63] -> 1 refined slice > 0 allowed for cap=1 overview-only)!
+            for bad_chunks_case, ignore_wire, label in (
+                (None, True, "cap=1 returning 5 chunks"),
+                ([63, 63], False, "cap=1 returning 2 chunks (must be overview-only 1 chunk)"),
+            ):
+                # Legacy I pipe rejection
+                tr_contra = _InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=bad_chunks_case,
+                )
+                cli_contra = EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
+                try:
+                    contra_failed = False
+                    try:
+                        cli_contra.register_image(88, vis896_case[0].width, vis896_case[0].height, vis896_case[0].rgb_path,
+                                                  max_slice_nums=1)
+                    except RuntimeError as exc:
+                        contra_failed = "Contradictory @@IMG reply" in str(exc)
+                    _check(contra_failed, f"legacy I {label} must fail closed")
+                finally:
+                    cli_contra.close()
+
+                # SHM IS pipe rejection (both register_shm_rgb and register_shm_image)
+                tr_shm_contra = _InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=bad_chunks_case,
+                )
+                cli_shm_contra = EnginePipeClient(["in-memory-shm-contra"], vision_framing="minicpmo5", transport=tr_shm_contra)
+                ring_contra: list[_InMemoryShmRing] = []
+                try:
+                    def _mk_contra_ring(**kw: Any) -> _InMemoryShmRing:
+                        r = _InMemoryShmRing(**kw)
+                        ring_contra.append(r)
+                        return r
+                    cli_shm_contra.open_shm_ring(
+                        slot_payload_bytes=vis896_case[0].width * vis896_case[0].height * 3,
+                        slot_count=2, ring_factory=_mk_contra_ring,
+                    )
+                    shm_contra_failed = False
+                    try:
+                        cli_shm_contra.register_shm_rgb(
+                            89, vis896_case[0].width, vis896_case[0].height,
+                            vis896_case[0].rgb_path.read_bytes(), max_slice_nums=1,
+                        )
+                    except RuntimeError as exc:
+                        shm_contra_failed = "Contradictory @@IMG reply" in str(exc)
+                    _check(shm_contra_failed and ring_contra[0].aborted_seqs == [1],
+                           f"SHM IS register_shm_rgb {label} must fail closed and abort slot")
+                finally:
+                    cli_shm_contra.close()
+
+            # 4b-quater. Wave CS/CX: cap=1 returning 2 chunks ([64, 64]) or 5 chunks, or cap<9 missing slice evidence -> MUST classify as 'unqualified'
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[64], effective_slice_count=0) == "reduced_slice",
+                "cap=1 with strictly 1 overview chunk ([64]) must classify as reduced_slice",
+            )
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[64, 64], effective_slice_count=1) == "unqualified",
+                "cap=1 with 2 chunks ([64, 64]) must classify as unqualified, NEVER reduced_slice",
+            )
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4) == "unqualified",
+                "cap=1 with 5 chunks (4 refined slices) must classify as unqualified, never reduced_slice",
+            )
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=4, effective_chunks=None, effective_slice_count=None) == "unqualified",
+                "cap=4 with missing effective slice evidence must classify as unqualified, never reduced_slice",
+            )
+            # HTTP path with cap=1 returning 2 chunks [64, 64] -> unqualified + rejected by validate_no_scope_mixing
+            http_cap1_bad = run_http_suite(
+                "http://in-memory.invalid:8000", "Mock-HTTP-Cap1-2Chunks", legacy_cases[:1],
+                concurrency=1, helper_probe=False, workdir=tmp_dir, max_slice_nums=1,
+                http_post_fn=_make_in_memory_http_post(expose_cache_and_slices=True, override_effective_chunks=[64, 64]),
+            )
+            _check(http_cap1_bad["runs"][0]["frame_scope"] == "unqualified",
+                   f"HTTP cap=1 with [64, 64] must be unqualified: {http_cap1_bad['runs'][0]}")
+            for bad_reduced in (
+                {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                 "adaptive": False, "effective_chunks": [64, 64], "effective_slice_count": 1, "frame_scope": "reduced_slice"},
+                http_cap1_bad["runs"][0],
+                {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                 "adaptive": False, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4, "frame_scope": "reduced_slice"},
+                {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 4, "max_slice_nums": 4,
+                 "adaptive": False, "effective_chunks": None, "effective_slice_count": None, "frame_scope": "reduced_slice"},
+            ):
+                for req_sc in ("reduced_slice", "fresh_full_detail"):
+                    threw_sc = False
+                    try:
+                        validate_no_scope_mixing([bad_reduced], required_scope=req_sc)
+                    except ValueError:
+                        threw_sc = True
+                    _check(threw_sc, f"validate_no_scope_mixing must reject {bad_reduced} for {req_sc}")
 
             # 4c. Issue #795: unsupported @@CAP (no max_slice_nums=1) with max_slice_nums < 9 -> fail closed with 0 commands sent!
             incap_tr: list[_InMemoryMiniCpmOPipeTransport] = []
@@ -3747,7 +4390,7 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check(pst["registration_ms"] == 0.5, f"registration mismatch: {pst}")
             _check(pst["thinker_prefill_chunks_ms"] == 24.7 and pst["thinker_prefill_chunk_list_ms"] == [18.5, 6.2],
                    f"thinker_prefill_chunks mismatch: {pst}")
-            _check(pst["decode_ms"] is None and pst["ipc_tempfile_ms"] is None,
+            _check(pst["decode_ms"] is None and pst["ipc_tempfile_ms"] is None and pst["shm_publish_ms"] is None,
                    "unobserved stages must stay None (never fabricated)")
 
             # 6. Issue #790/#795 scope contamination + tri-state cached + 4-way FPS separation checks
@@ -3776,10 +4419,10 @@ def run_self_test(workdir: Path | None = None) -> int:
                 ("unknown_cached_none", {"cached": None, "frame_scope": "unqualified"}),
                 ("unknown_cached_claiming_fresh", {"cached": None, "frame_scope": "fresh_full_detail"}),
                 ("missing_slice_evidence_claiming_fresh", {"effective_chunks": None, "effective_slice_count": None, "frame_scope": "fresh_full_detail"}),
-                ("reduced_slice", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "reduced_slice"}),
+                ("reduced_slice", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4, "frame_scope": "reduced_slice"}),
                 ("adaptive", {"adaptive": True, "frame_scope": "adaptive"}),
                 ("mislabeled_cached", {"cached": True, "frame_scope": "fresh_full_detail"}),
-                ("mislabeled_reduced", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "fresh_full_detail"}),
+                ("mislabeled_reduced", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4, "frame_scope": "fresh_full_detail"}),
             ):
                 bad_run = {**base_fresh, **overrides}
                 raised = False
@@ -3792,7 +4435,7 @@ def run_self_test(workdir: Path | None = None) -> int:
             mixed_runs = [
                 base_fresh,
                 {**base_fresh, "cached": True, "frame_scope": "cached"},
-                {**base_fresh, "requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "reduced_slice"},
+                {**base_fresh, "requested_max_slice_nums": 4, "max_slice_nums": 4, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4, "frame_scope": "reduced_slice"},
                 {**base_fresh, "adaptive": True, "frame_scope": "adaptive"},
                 {**base_fresh, "cached": None, "frame_scope": "unqualified"},
             ]
@@ -3911,11 +4554,13 @@ def run_dry_run(
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
     fixture_preset: str | None = None,
+    use_shm: bool = False,
 ) -> int:
     if fixture_preset is not None:
         cases = generate_fixture_test_suite(fixture_preset, cases=selected_cases, workdir=workdir)
     else:
         cases = generate_test_suite(workdir=workdir, cases=selected_cases)
+    transport_label = "shm" if use_shm else "legacy_file"
     frame_scope = (
         "adaptive" if adaptive
         else ("reduced_slice" if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS else "fresh_full_detail")
@@ -3936,6 +4581,7 @@ def run_dry_run(
             "label": cfg["label"],
             "arch": cfg["arch"],
             "vision_framing": cfg.get("vision_framing"),
+            "transport": transport_label,
             "kv": cfg.get("kv"),
             "mode": cfg.get("mode") or "lossless",
             "max_slice_nums": int(max_slice_nums),
@@ -3950,6 +4596,7 @@ def run_dry_run(
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": "dry-run",
+        "transport": transport_label,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "engine_bin": str(engine_bin),
         "engine_exists": engine_bin.exists(),
@@ -4026,6 +4673,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.set_defaults(max_slice_nums_explicit=False)
     ap.add_argument("--adaptive", action="store_true",
                     help="mark run as #790 adaptive scope (never mixed into fresh_full_detail summary)")
+    ap.add_argument("--shm", action="store_true", default=False,
+                    help="opt-in zero-tempfile SHM raw-RGB24 ring transport (SR/IS/SR_CLOSE; requires @@CAP shm_ring=1; default off = legacy file-staged I)")
     ap.add_argument("--label", default="", help="display label for custom model")
     ap.add_argument("--suite", choices=("default", "legacy", "minicpmo", "all"), default=None,
                     help="named resolution suite alias (e.g. --suite minicpmo for all 5 MiniCPM-o 5.5 resolutions)")
@@ -4067,6 +4716,7 @@ def main(argv: list[str] | None = None) -> int:
             max_slice_nums=args.max_slice_nums,
             adaptive=args.adaptive,
             fixture_preset=args.fixture_preset,
+            use_shm=args.shm,
         )
 
     if args.fixture_preset is not None:
@@ -4125,14 +4775,16 @@ def main(argv: list[str] | None = None) -> int:
                     variant="simt", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 xmx_res = run_pipe_suite(
                     cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "1"},
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 comps = compare_xmx_vs_simt(simt_res, xmx_res)
                 suites.extend([simt_res, xmx_res])
@@ -4144,7 +4796,8 @@ def main(argv: list[str] | None = None) -> int:
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
                     video_frames=args.video_frames, video_size=args.video_size,
-                    vision_framing=framing, max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+                    vision_framing=framing, max_slice_nums=args.max_slice_nums,
+                    adaptive=args.adaptive, use_shm=args.shm,
                 )
                 suites.append(res)
                 all_runs.extend(res["runs"])
@@ -4160,9 +4813,11 @@ def main(argv: list[str] | None = None) -> int:
         suites.append(res)
         all_runs.extend(res["runs"])
 
+    transport_label = ("shm" if args.shm else "legacy_file") if args.mode == "pipe" else "http"
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
+        "transport": transport_label,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "host": socket.gethostname(),
         "max_slice_nums": int(args.max_slice_nums),

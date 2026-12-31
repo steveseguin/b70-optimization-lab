@@ -36,7 +36,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "data/arcane-live-benchmarks.json"
-PAGES = ("index.html", "downloads.html", "own-runtime.html", "README.md", "llms.txt")
+PAGES = ("index.html", "downloads.html", "own-runtime.html", "minicpm-o.html", "README.md", "llms.txt")
 RECEIPT = re.compile(r"arcane-(v(\d+)\.(\d+)(?:\.(\d+))?([a-z]*))(?:-.*)?-receipts\.json$")
 ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
 

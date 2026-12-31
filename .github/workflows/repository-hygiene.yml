@@ -69,10 +69,25 @@ jobs:
           bash -n arcane/scripts/make-release.sh
           bash -n scripts/make-b70-runtime-release.sh
           python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
-      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, and CLI #684/#640
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, daemon burst, and CLI #684/#640
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640
+        run: python3 -B -m unittest -v test_b70.TestDaemonControlPlane test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640 test_b70.TestMiniCpmO55LaunchFidelity
+      - name: Test CLI -> daemon -> universal_server.py end-to-end launch contract
+        timeout-minutes: 2
+        run: |
+          python3 -B -m unittest -v cli/test_b70_server_launch_contract.py
+          python3 -B -m unittest -v cli/test_b70_ws_proxy.py
+          python3 -B -m unittest -v cli/test_b70_proxy_headers_and_omni_audio.py
+          python3 -B -m unittest -v arcane/serve/test_replica_sticky_dp_routing.py
+          python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
+          python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
+      - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
+          /tmp/test_dsv41_radix_v212
+          rm -f /tmp/test_dsv41_radix_v212
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1596,6 +1611,15 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime \
             arcane/tests/test_minicpmo_slice_cache_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_minicpmo_vit_w75m5j_oracle_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_vit_w75m5j_oracle_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_vit_w75m5j_oracle_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_minicpmo_w75m5k_moe_plan_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_w75m5k_moe_plan_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_w75m5k_moe_plan_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_minicpmo_w75m5l_slab_snap_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_w75m5l_slab_snap_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_w75m5l_slab_snap_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
@@ -1616,14 +1640,27 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_stream_shm.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_797_cache_id_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_bench_minicpmo_w75m5m_e2e_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_v211_receipt_audit_cpu.py
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY=1 -Iarcane/include/runtime -Iarcane/include/kernels/attention \
+            arcane/tests/test_muse_dpas_hd128_580_cpu.cpp -o "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_lfm_xmx_lossless_794_cpu.cpp -o "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
+          python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py
           python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
           python3 -B -m unittest -v arcane/tests/test_lfm3_nonmoe_xmx_dispatch_794_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_d1_2b_calibration_791_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py
           python3 -B -m unittest -v arcane/tests/test_muse_wave1a_baseline_consistency.py
           python3 -B tools/check_site_theme.py
           python3 -B -m unittest -v tools/test_check_site_theme.py
+          python3 -B -m unittest -v arcane/tests/test_v211_site_sync_readiness_cpu.py
 
   windows-engine-pipe:
     runs-on: windows-latest

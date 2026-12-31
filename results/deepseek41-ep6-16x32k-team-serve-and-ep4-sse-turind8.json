@@ -1,0 +1,634 @@
+{
+  "wave": "b70-dsv41-ep6-16x32k-team-serve-and-ep4-sse-turind8",
+  "generated_utc": "2026-12-30T22:53:34.181135+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "hardware": "6x Intel Arc Pro B70 32 GiB (BMG-G31), AMD EPYC 9015 8-core, 15 GiB RAM",
+  "engine_binary_basename": "b70_engine",
+  "engine_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "git_base_commit": "fb0d5781607f0f5b47784a91ef3538988f01ff16",
+  "zero_compile": true,
+  "part1_ep6_16x32k_team_burst": {
+    "mode": "balanced",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "slots": 16,
+    "ctx": 65536,
+    "kv": "fp4",
+    "tool_dialect": "deepseek_dsml",
+    "spec": "none (plain target; auto-DSpark disabled for slots>1)",
+    "env": {
+      "B70_PROF": "0",
+      "B70_HOST_CACHE_MB": "1024",
+      "B70_DSV41_VRAM_LOG": "1"
+    },
+    "barrier": "threading.Barrier(17) 0ms simultaneous burst",
+    "cli_plan_rc": 0,
+    "cli_plan_output": "6xB70 Xe2 native (cards 0,1,2,3,4,5, EP=6, deepseek41, kv=fp4, slots=16, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)\nBALANCED | FP4 KV | XMX dense prefill (can change tokens) | plain | 6xB70 EP=6\n/usr/bin/python3 <path> --engine-bin <path> --tokhelper native --native-tokenizer-helper <path> --on-card '' --model <path> --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3,4,5 --ctx 65536 --kv fp4 --host 127.0.0.1 --port 8001 --mode balanced --slots 16 --ple <path> --tool-dialect deepseek_dsml\nWARNING: Multi-slot DeepSeek-V4.1 (--slots 16) runs the plain target (auto-DSpark disabled; DSpark requires --slots 1).\n",
+    "same_engine_pid": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "wall_s": 147.257,
+    "http_200_count": 16,
+    "pass_count": 16,
+    "cross_contamination_count": 0,
+    "total_prompt_tokens": 515536,
+    "total_completion_tokens": 719,
+    "e2e_input_goodput_tok_s": 3500.93,
+    "agg_decode_goodput_tok_s": 4.88,
+    "agg_total_goodput_tok_s": 3505.82,
+    "goodput_note": "e2e_input_goodput_tok_s = sum(prompt_tokens) / wall_s (NOT isolated prefill).",
+    "scheduler_telemetry_health_post": {
+      "max_batch_seen": 15,
+      "max_wide_slot_id_seen": 15,
+      "wide_steps": 1108,
+      "wide_tokens": 510671,
+      "wide_prefill_positions": 509952,
+      "wide_decode_positions": 719,
+      "wide_chunk_steps": 1005,
+      "wide_prefill_chunk": 512,
+      "wide_cache_restored_tokens": 5584,
+      "worker_resets": 0,
+      "note": "b70d stdout log does not forward child b70_engine offload=0 stderr lines; zero-offload 6x B70 EP6 residency confirmed by fdinfo 160.819 GiB ready / 161.146 GiB post."
+    },
+    "fdinfo_ready_gib": {
+      "r0": 26.969,
+      "r1": 26.423,
+      "r2": 26.604,
+      "r3": 26.937,
+      "r4": 26.728,
+      "r5": 27.158
+    },
+    "fdinfo_ready_total_gib": 160.819,
+    "fdinfo_post_gib": {
+      "r0": 27.027,
+      "r1": 26.481,
+      "r2": 26.662,
+      "r3": 26.996,
+      "r4": 26.775,
+      "r5": 27.205
+    },
+    "fdinfo_post_total_gib": 161.146,
+    "mem_avail_before_mib": 6530.3,
+    "mem_avail_ready_mib": 3229.3,
+    "mem_avail_min_mib": 1615.8,
+    "mem_avail_after_mib": 7606.6,
+    "orphans_after_exit": [],
+    "requests": [
+      {
+        "request_id": "u00_cfg",
+        "category": "cfg",
+        "user_sha256": "9bed024151aeb2a1ef1ef90d73474536bd100d0dcf9f386fea95b8f9fd248f5b",
+        "http_status": 200,
+        "prompt_tokens": 31714,
+        "completion_tokens": 20,
+        "total_tokens": 31734,
+        "finish_reason": "stop",
+        "latency_ms": 143602.92,
+        "start_offset_ms": 0.43,
+        "end_offset_ms": 143603.35,
+        "content": "SVC=svc-alpha-00 PORT=8100 WORKERS=4 SUM=8104",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u01_cfg",
+        "category": "cfg",
+        "user_sha256": "e71c7b00a9cd6268d19a9d482c7bb242edca0a964c07eac6a769e79d28c47f6d",
+        "http_status": 200,
+        "prompt_tokens": 31958,
+        "completion_tokens": 20,
+        "total_tokens": 31978,
+        "finish_reason": "stop",
+        "latency_ms": 144484.8,
+        "start_offset_ms": 0.37,
+        "end_offset_ms": 144485.16,
+        "content": "SVC=svc-alpha-01 PORT=8113 WORKERS=6 SUM=8119",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u02_cfg",
+        "category": "cfg",
+        "user_sha256": "71b46ee3f2424cf529c5c406069d761450b7112c9063d54999f5999757b92298",
+        "http_status": 200,
+        "prompt_tokens": 31946,
+        "completion_tokens": 20,
+        "total_tokens": 31966,
+        "finish_reason": "stop",
+        "latency_ms": 144822.73,
+        "start_offset_ms": 0.39,
+        "end_offset_ms": 144823.12,
+        "content": "SVC=svc-alpha-02 PORT=8126 WORKERS=8 SUM=8134",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u03_cfg",
+        "category": "cfg",
+        "user_sha256": "b28004c14e3cc9850085341384ac5c8b386afc44b574092a1b9d5baaf4da793e",
+        "http_status": 200,
+        "prompt_tokens": 31924,
+        "completion_tokens": 20,
+        "total_tokens": 31944,
+        "finish_reason": "stop",
+        "latency_ms": 144634.55,
+        "start_offset_ms": 0.21,
+        "end_offset_ms": 144634.77,
+        "content": "SVC=svc-alpha-03 PORT=8139 WORKERS=10 SUM=8149",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u04_cfg",
+        "category": "cfg",
+        "user_sha256": "42445716191c6053e5d028520181b7d0f7a1314c7ef436a2734e3aabfc174d0d",
+        "http_status": 200,
+        "prompt_tokens": 31773,
+        "completion_tokens": 20,
+        "total_tokens": 31793,
+        "finish_reason": "stop",
+        "latency_ms": 144585.17,
+        "start_offset_ms": 0.31,
+        "end_offset_ms": 144585.48,
+        "content": "SVC=svc-alpha-04 PORT=8152 WORKERS=12 SUM=8164",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u05_cfg",
+        "category": "cfg",
+        "user_sha256": "032549d86cbe6a29c690381d2bffe131a70617e9b410b0fb21650f02d4c7ce67",
+        "http_status": 200,
+        "prompt_tokens": 32251,
+        "completion_tokens": 20,
+        "total_tokens": 32271,
+        "finish_reason": "stop",
+        "latency_ms": 144535.22,
+        "start_offset_ms": 0.34,
+        "end_offset_ms": 144535.56,
+        "content": "SVC=svc-alpha-05 PORT=8165 WORKERS=14 SUM=8179",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u06_math",
+        "category": "math",
+        "user_sha256": "0d43c4c7584e57738191e0c98019aed7630d66abff2c890e0499630deb0e5c92",
+        "http_status": 200,
+        "prompt_tokens": 31775,
+        "completion_tokens": 40,
+        "total_tokens": 31815,
+        "finish_reason": "stop",
+        "latency_ms": 145618.52,
+        "start_offset_ms": 0.14,
+        "end_offset_ms": 145618.66,
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=12 stride_a=20 offset_b=50; (12*20)+50=290\nAUDIT_TOTAL=290",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u07_math",
+        "category": "math",
+        "user_sha256": "4714c82869e00685821ee69a76751a70dcb6a43d6c23c4ebb1f0619114b54434",
+        "http_status": 200,
+        "prompt_tokens": 31658,
+        "completion_tokens": 20,
+        "total_tokens": 31678,
+        "finish_reason": "stop",
+        "latency_ms": 144123.08,
+        "start_offset_ms": 0.51,
+        "end_offset_ms": 144123.59,
+        "content": "(15 * 24) + 59 = 419\nAUDIT_TOTAL=419",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u08_math",
+        "category": "math",
+        "user_sha256": "526acd86deb62a19fdafae69a9d037d417d35fec2f115f759f93609f183e4882",
+        "http_status": 200,
+        "prompt_tokens": 31777,
+        "completion_tokens": 50,
+        "total_tokens": 31827,
+        "finish_reason": "stop",
+        "latency_ms": 146041.92,
+        "start_offset_ms": 0.53,
+        "end_offset_ms": 146042.46,
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=18 stride_a=28 offset_b=68\n(18 * 28) + 68 = 504 + 68 = 572\nAUDIT_TOTAL=572",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u09_math",
+        "category": "math",
+        "user_sha256": "88fce2813fc058fab6e22fc9937d525df30c46e1c01560887b5b654c130ca102",
+        "http_status": 200,
+        "prompt_tokens": 31831,
+        "completion_tokens": 40,
+        "total_tokens": 31871,
+        "finish_reason": "stop",
+        "latency_ms": 145698.34,
+        "start_offset_ms": 0.55,
+        "end_offset_ms": 145698.89,
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=21 stride_a=32 offset_b=77; (21*32)+77=749\nAUDIT_TOTAL=749",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u10_math",
+        "category": "math",
+        "user_sha256": "967defe619acca0d366b30f6e7a05e373e82de06cb5a2c2e6bb74d1631b1fbd6",
+        "http_status": 200,
+        "prompt_tokens": 31918,
+        "completion_tokens": 44,
+        "total_tokens": 31962,
+        "finish_reason": "stop",
+        "latency_ms": 145930.22,
+        "start_offset_ms": 0.78,
+        "end_offset_ms": 145931.0,
+        "content": "AUDIT_METRICS [ACTIVE]: batch_a=24 stride_a=36 offset_b=86\n(24 * 36) + 86 = 950\nAUDIT_TOTAL=950",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "has_exact_tag": true,
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u11_tool",
+        "category": "tool",
+        "user_sha256": "5792cf680e160f6e09465d4e74d8885b853f9613a26b42f2584614ec8741a387",
+        "http_status": 200,
+        "prompt_tokens": 33213,
+        "completion_tokens": 81,
+        "total_tokens": 33294,
+        "finish_reason": "tool_calls",
+        "latency_ms": 147256.45,
+        "start_offset_ms": 0.26,
+        "end_offset_ms": 147256.71,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_7d24e2dc809b45dbad04f1767ee17513",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-team-11\",\"priority\":\"P1\",\"summary\":\"slot 11 fp4 team audit alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-team-11",
+            "priority": "P1",
+            "summary": "slot 11 fp4 team audit alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u12_tool",
+        "category": "tool",
+        "user_sha256": "58d339082ee2e750a795f02b4c91dac8f0496e86c8c0cd1a85ced376b2b363a2",
+        "http_status": 200,
+        "prompt_tokens": 32887,
+        "completion_tokens": 81,
+        "total_tokens": 32968,
+        "finish_reason": "tool_calls",
+        "latency_ms": 146920.56,
+        "start_offset_ms": 0.08,
+        "end_offset_ms": 146920.64,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_3ef7f247b6574f03887304b9af9e5133",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-team-12\",\"priority\":\"P2\",\"summary\":\"slot 12 fp4 team audit alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-team-12",
+            "priority": "P2",
+            "summary": "slot 12 fp4 team audit alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u13_tool",
+        "category": "tool",
+        "user_sha256": "21dd6088d48c61b34fb6ec9fa660e590a282872861a7781c0f61034b424c0662",
+        "http_status": 200,
+        "prompt_tokens": 32915,
+        "completion_tokens": 81,
+        "total_tokens": 32996,
+        "finish_reason": "tool_calls",
+        "latency_ms": 147227.82,
+        "start_offset_ms": 0.45,
+        "end_offset_ms": 147228.28,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_4b3dfb270c0e4b64a9da9286c9bdddcf",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-team-13\",\"priority\":\"P1\",\"summary\":\"slot 13 fp4 team audit alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-team-13",
+            "priority": "P1",
+            "summary": "slot 13 fp4 team audit alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u14_tool",
+        "category": "tool",
+        "user_sha256": "4ac68a5cfcd80c4df8e90b77d487d80dc16f0d995378ed5119a3c7b05012495c",
+        "http_status": 200,
+        "prompt_tokens": 32856,
+        "completion_tokens": 81,
+        "total_tokens": 32937,
+        "finish_reason": "tool_calls",
+        "latency_ms": 146825.24,
+        "start_offset_ms": 0.47,
+        "end_offset_ms": 146825.71,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_37ec6ed75f58422885a5553e0c151e3d",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-team-14\",\"priority\":\"P2\",\"summary\":\"slot 14 fp4 team audit alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-team-14",
+            "priority": "P2",
+            "summary": "slot 14 fp4 team audit alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "u15_tool",
+        "category": "tool",
+        "user_sha256": "34f6f671df21c8053c4d2ee9b50262bd87e4d7c547b32dd7abea2f15a469c4ff",
+        "http_status": 200,
+        "prompt_tokens": 33140,
+        "completion_tokens": 81,
+        "total_tokens": 33221,
+        "finish_reason": "tool_calls",
+        "latency_ms": 146856.92,
+        "start_offset_ms": 0.49,
+        "end_offset_ms": 146857.41,
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_bae91b6df46942faa96cb766e6c799ea",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"arc-team-15\",\"priority\":\"P1\",\"summary\":\"slot 15 fp4 team audit alert\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "arc-team-15",
+            "priority": "P1",
+            "summary": "slot 15 fp4 team audit alert"
+          },
+          "cross_contamination": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "error": null
+      }
+    ]
+  },
+  "part2_ep4_managed_64k_sse": {
+    "mode": "balanced",
+    "cards": "0,1,2,3",
+    "ep": 4,
+    "slots": 1,
+    "ctx": 131072,
+    "kv": "fp4",
+    "spec": "dspark",
+    "observed_spec_kind": "dspark",
+    "observed_spec_depth": 5,
+    "draft": "DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "tool_dialect": "deepseek_dsml",
+    "env": {
+      "B70_PROF": "0",
+      "B70_DSV41_VRAM_LOG": "1"
+    },
+    "cli_plan_rc": 0,
+    "cli_plan_output": "4xB70 Xe2 native (cards 0,1,2,3, EP=4, deepseek41, kv=fp4, draft=DeepSeek-V4.1-Flash-1214-DSpark.gguf, spec=5, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)\nBALANCED | FP4 KV | XMX dense prefill (can change tokens) | DSpark k=5 | 4xB70 EP=4\n/usr/bin/python3 <path> --engine-bin <path> --tokhelper native --native-tokenizer-helper <path> --on-card '' --model <path> --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3 --ctx 131072 --kv fp4 --host 127.0.0.1 --port 8001 --mode balanced --ple <path> --draft <path> --spec 5 --tool-dialect deepseek_dsml\nWARNING: EP=4 uses 3-tier expert offload across VRAM, host RAM and NVMe. Set the host RAM budget with --moe-host-gb auto|GiB. Low host RAM for DeepSeek-V4.1 4-card offload (MemTotal=15.2 GiB, MemAvailable=7.6 GiB): --moe-host-gb auto caps Tier-1 host RAM at <= 2 GiB minus per-rank bounce buffers (so Tier-1 can drop to 0 GiB on 4-card offload) and spills experts to NVMe. Avoid large manual --moe-host-gb values on 16 GiB RAM hosts (host OOM risk); prefer --moe-host-gb auto or a small budget.\n",
+    "same_engine_pid": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "r4_r5_idle_confirmed": true,
+    "fdinfo_ready_gib": {
+      "r0": 30.849,
+      "r1": 30.884,
+      "r2": 30.897,
+      "r3": 30.936,
+      "r4": 0.002,
+      "r5": 0.002
+    },
+    "fdinfo_ready_total_gib": 123.57,
+    "fdinfo_post_gib": {
+      "r0": 30.916,
+      "r1": 30.955,
+      "r2": 30.964,
+      "r3": 31.004,
+      "r4": 0.002,
+      "r5": 0.002
+    },
+    "fdinfo_post_total_gib": 123.843,
+    "mem_avail_before_mib": 7813.1,
+    "mem_avail_ready_mib": 5152.9,
+    "mem_avail_min_mib": 2689.2,
+    "mem_avail_after_mib": 7414.2,
+    "orphans_after_exit": [],
+    "http_200_count": 2,
+    "pass_count": 2,
+    "requests": [
+      {
+        "request_id": "sse_64k_code",
+        "user_sha256": "a8d6e7668136f72b7802ae598f2b83eecebef8e030ce798f22eae31f00ece3e6",
+        "http_status": 200,
+        "prompt_tokens": 63317,
+        "completion_tokens": 309,
+        "total_tokens": 63626,
+        "ttft_ms": 32828.45,
+        "decode_span_ms": 6537.2,
+        "total_ms": 39365.65,
+        "sustained_decode_tok_s_excl_first": 47.11,
+        "sustained_decode_tok_s_incl_first": 47.27,
+        "finish_reason": "stop",
+        "functional_pass": true,
+        "pass": true,
+        "decoy_used_in_code": false,
+        "decoys_found_raw": [
+          "9999"
+        ],
+        "checks": {
+          "http_200": true,
+          "ge_200_tok": true,
+          "has_class": true,
+          "has_125": true,
+          "has_4000": true,
+          "has_5": true,
+          "has_15": true,
+          "has_assert": true,
+          "has_policy_sum": true,
+          "zero_decoys_raw": false
+        },
+        "content": "```python\nclass ExponentialBackoff:\n    def __init__(self, base_delay_ms=125, max_delay_ms=4000, max_retries=5, jitter_pct=15):\n        self.base_delay_ms = base_delay_ms\n        self.max_delay_ms = max_delay_ms\n        self.max_retries = max_retries\n        self.jitter_pct = jitter_pct\n\n    def delay_ms(self, attempt):\n        d = self.base_delay_ms * (2 ** attempt)\n        return min(d, self.max_delay_ms)\n\n    def should_retry(self, attempt):\n        return attempt < self.max_retries\n```\n\n```python\nb = ExponentialBackoff()\nassert b.delay_ms(10) == 4000\nassert b.should_retry(4) and not b.should_retry(5)\nassert b.delay_ms(0) == 125\n```\n\n- Active policy: base_delay_ms=125, max_delay_ms=4000, max_retries=5, jitter_pct=15 (the 9999/99 entry is DEPRECATED and ignored).\n- `delay_ms` doubles per attempt from the base and clamps at the 4000 ms cap.\n- `should_retry` cuts off at 5 retries; jitter_pct=15 is stored for optional \u00b115% jitter.\n\nPOLICY_SUM=4145",
+        "errors": []
+      },
+      {
+        "request_id": "sse_64k_tool",
+        "user_sha256": "e6cb2c69cfcd41fe795045a69ef3950bb8a75e2f261a9908505138e3dc4a3f70",
+        "http_status": 200,
+        "prompt_tokens": 64498,
+        "completion_tokens": 123,
+        "total_tokens": 64621,
+        "ttft_ms": 34234.72,
+        "decode_span_ms": 1913.91,
+        "total_ms": 36148.63,
+        "finish_reason": "tool_calls",
+        "parsed_tool_name": "create_ticket",
+        "parsed_tool_args": {
+          "service": "arc-kv-router-06",
+          "priority": "P1",
+          "summary": "fp4 kv cache stall on shard r3"
+        },
+        "pass": true,
+        "decoys_found": [],
+        "checks": {
+          "http_200": true,
+          "finish_tool_calls": true,
+          "tool_name_match": true,
+          "service_match": true,
+          "priority_match": true,
+          "summary_match": true,
+          "zero_decoys": true
+        },
+        "errors": []
+      }
+    ]
+  },
+  "hygiene": {
+    "engine_orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "journalctl_kernel_fault_baseline": 14,
+    "journalctl_kernel_fault_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_kernel_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "read kernel buffer failed: Operation not permitted"
+  }
+}

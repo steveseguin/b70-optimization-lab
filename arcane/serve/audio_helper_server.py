@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 import wave
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -563,6 +563,10 @@ class Handler(BaseHTTPRequestHandler):
                                           "windows": len(segments), "transcribe_s": round(elapsed, 4)}})
         else:
             self._json(200, {"text": text})
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    request_queue_size = 256
 
 
 def make_server(host: str, port: int, state: HelperState, quiet: bool = False) -> ThreadingHTTPServer:

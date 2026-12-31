@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -98,12 +99,27 @@ struct VmmLendingEnvResult {
     std::string raw_param;
 };
 
+inline std::optional<std::string> read_vmm_lend_env_opt(const char* name) {
+#ifdef _WIN32
+    char buf[256];
+    std::size_t required = 0;
+    if (::getenv_s(&required, buf, sizeof(buf), name) != 0 || required == 0 || buf[0] == '\0') {
+        return std::nullopt;
+    }
+    return std::string(buf);
+#else
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return std::nullopt;
+    return std::string(raw);
+#endif
+}
+
 inline VmmLendingEnvResult parse_dsv41_vmm_lending_env() {
     VmmLendingEnvResult res{};
-    const char* raw_on = std::getenv("B70_DSV41_VMM_LEND");
-    if (!raw_on || !*raw_on) return res;
+    const auto raw_on = read_vmm_lend_env_opt("B70_DSV41_VMM_LEND");
+    if (!raw_on.has_value()) return res;
 
-    std::string flag(raw_on);
+    std::string flag = *raw_on;
     for (char& c : flag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     res.raw_flag = flag;
     if (flag == "0" || flag == "false" || flag == "off") return res;
@@ -113,14 +129,14 @@ inline VmmLendingEnvResult parse_dsv41_vmm_lending_env() {
     }
 
     auto parse_u32 = [&](const char* name, uint32_t lo, uint32_t hi, uint32_t def_v) -> uint32_t {
-        const char* raw = std::getenv(name);
-        if (!raw || !*raw) return def_v;
+        const auto raw = read_vmm_lend_env_opt(name);
+        if (!raw.has_value()) return def_v;
         errno = 0;
         char* end = nullptr;
-        const long long v = std::strtoll(raw, &end, 10);
-        if (errno == 0 && end != raw && *end == '\0' && v >= lo && v <= hi) return static_cast<uint32_t>(v);
+        const long long v = std::strtoll(raw->c_str(), &end, 10);
+        if (errno == 0 && end != raw->c_str() && *end == '\0' && v >= lo && v <= hi) return static_cast<uint32_t>(v);
         res.invalid_param = true;
-        res.raw_param = std::string(name) + "=" + raw;
+        res.raw_param = std::string(name) + "=" + *raw;
         return def_v;
     };
 
@@ -143,6 +159,7 @@ struct VmmLendingConfig {
     uint32_t grow_hysteresis_pages = 2;   // Min free headroom above reserve before lending a new slot
     uint32_t pages_per_expert_slot = 5;   // e.g. 5 x 2 MiB = 10 MiB for IQ2_XXS, 6 x 2 MiB for mixed UD-IQ2_XXS
     uint32_t permanent_hot_floor_slots = 4; // Permanent hot experts (Tier-0 floor; NEVER revocable!)
+    bool abort_on_unclean_teardown = true;  // Fail-loud if destructor exits with live mappings & no handler!
 };
 
 // Fake VMM / DMA operations interface for deterministic CPU fault injection.
@@ -152,6 +169,8 @@ struct FakeVmmOps {
     std::function<bool(uint32_t page_id)> zero_page;
     std::function<bool(uint32_t expert_id, uint32_t slot_id, uint32_t page_id)> load_expert_page;
     std::function<bool(uint32_t slot_id, uint64_t va_epoch)> import_handle;
+    std::function<void(uint32_t slot_id, uint64_t va_epoch)> release_handle; // Explicit external handle release on rollback/revocation/teardown!
+    std::function<void(uint32_t remaining_mapped_pages, VmmLendStatus status)> on_unclean_teardown; // Explicit teardown drain violation hook!
     std::function<void(const char* site)> alloc_fault; // Optional deterministic allocation-fault hook
 };
 
@@ -197,6 +216,8 @@ struct VmmGovernorStats {
     uint64_t stale_epoch_rejections = 0;
     uint64_t foreign_handle_rejections = 0;
     uint64_t no_headroom_refusals = 0;
+    uint64_t external_handles_released = 0;
+    uint64_t unclean_teardown_violations = 0;
 };
 
 namespace detail {
@@ -226,6 +247,7 @@ struct LentSlotRecord {
     bool permanent_hot = false;
     bool published = false;
     bool removing = false;
+    bool handle_imported = false; // True iff ops.import_handle succeeded and has not yet been released!
     uint32_t batch_pins = 0;
     uint64_t compute_fence_seq = 0;
     uint64_t bcs_fence_seq = 0;
@@ -364,7 +386,33 @@ public:
         configure(cfg, std::move(ops));
     }
 
-    ~Dsv41VmmLendingGovernor() { (void)shutdown(); }
+    ~Dsv41VmmLendingGovernor() noexcept {
+        const VmmLendStatus st = shutdown();
+        uint32_t remaining_mapped = 0;
+        uint32_t remaining_leases = 0;
+        std::function<void(uint32_t, VmmLendStatus)> cb;
+        bool abort_unclean = true;
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            remaining_mapped = static_cast<uint32_t>(core_->mapped_page_count);
+            remaining_leases = core_->active_batch_leases;
+            if (st == VmmLendStatus::Ok && remaining_mapped == 0 && remaining_leases == 0) {
+                return;
+            }
+            ++core_->stats.unclean_teardown_violations;
+            cb = std::move(core_->ops.on_unclean_teardown); // noexcept move (zero alloc in destructor!)
+            abort_unclean = core_->config.abort_on_unclean_teardown;
+        }
+        // Explicit drain/ownership discipline: NEVER silently drop live device mappings on teardown!
+        if (cb) {
+            try {
+                cb(remaining_mapped, st);
+            } catch (...) {
+            }
+        } else if (abort_unclean) {
+            std::terminate();
+        }
+    }
 
     Dsv41VmmLendingGovernor(const Dsv41VmmLendingGovernor&) = delete;
     Dsv41VmmLendingGovernor& operator=(const Dsv41VmmLendingGovernor&) = delete;
@@ -465,14 +513,24 @@ public:
     }
 
     // Quiescent shutdown: refuses while active batch/leases or incomplete compute/BCS fences exist,
-    // unmaps all Published/Removing pages before clearing, and retains failed-unmap ownership in
-    // Removing + active_map_ledger until retry_removing_pages() + shutdown() succeeds!
+    // releases imported external handles and unmaps all Published/Removing pages before clearing, and
+    // retains failed-unmap ownership in Removing + active_map_ledger until retry_removing_pages() + shutdown() succeeds!
     VmmLendStatus shutdown() noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
         return quiescent_teardown_locked(/*cancel_flag_on_done=*/true);
     }
 
-    // Read-only active map ledger queries for ownership verification.
+    // Explicit teardown drain entry point (nodiscard wrapper over quiescent shutdown).
+    [[nodiscard]] VmmLendStatus drain_for_teardown() noexcept {
+        return shutdown();
+    }
+
+    // Read-only active map ledger & drain-state queries for ownership verification.
+    bool is_drained() const noexcept {
+        std::lock_guard<std::mutex> lk(core_->mu);
+        return core_->mapped_page_count == 0 && core_->active_batch_leases == 0 && !core_->in_active_batch;
+    }
+
     size_t mapped_page_count() const noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
         return core_->mapped_page_count;
@@ -549,44 +607,53 @@ public:
             return res;
         }
 
-        // Compute protected physical non-KV exclusion floor + grow hysteresis BEFORE selecting any pages!
+        // Compute protected physical non-KV exclusion floor + grow hysteresis BEFORE allocating or selecting any pages!
         const uint32_t need = core_->config.pages_per_expert_slot;
         const uint64_t protected_floor =
             physical_non_kv_floor_locked() + uint64_t(core_->config.grow_hysteresis_pages);
 
-        std::vector<uint32_t> free_ids;
-        free_ids.reserve(core_->pages.size());
+        uint64_t free_count = 0;
         for (const auto& p : core_->pages) {
             if (p.state == VmmPageState::Free && !core_->is_page_mapped_locked(p.page_id)) {
-                free_ids.push_back(p.page_id);
+                ++free_count;
             }
         }
-        if (free_ids.size() < protected_floor + need) {
+        if (free_count < protected_floor + need) {
             ++core_->stats.no_headroom_refusals;
             res.status = VmmLendStatus::NoHeadroom;
             return res;
         }
 
-        // Preconstruct ALL potentially allocating objects (chosen, fixed mapped buffer, output tokens,
-        // and unpublished LentSlotRecord inside core_->slots) BEFORE calling map_page() or import_handle()!
-        // Thus:
-        //   - ZERO allocations can occur between map_page() success and ledger/rollback recording!
-        //   - ZERO allocations can occur AFTER import_handle() succeeds (strictly noexcept publication)!
+        // Boundary 1 & Boundary 2:
+        // Preallocate ALL potentially throwing objects (slot page list, fixed rollback array, output tokens,
+        // and unpublished LentSlotRecord node inside core_->slots) BEFORE invoking map_page() or import_handle()!
+        // Guarantees:
+        //   - ZERO heap allocations between map_page() success and ledger/rollback recording (noexcept!),
+        //   - ZERO heap allocations after import_handle() succeeds through final publication (noexcept!),
+        //   - If anything fails/throws after import_handle() succeeds, explicit release_handle() + page unmap
+        //     rollback runs unconditionally so zero imported handles or device mappings can leak!
         if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_prealloc");
         const uint32_t cand_slot = core_->next_lent_slot_id;
         const uint64_t va_ep = ++core_->next_va_epoch;
-        std::vector<uint32_t> chosen(free_ids.begin(), free_ids.begin() + need);
-        std::vector<uint32_t> mapped(need, kInvalidPage);
-        size_t mapped_count = 0;
-        std::vector<VmmPageToken> tokens(need);
 
         detail::LentSlotRecord rec{};
         rec.slot_id = cand_slot;
         rec.expert_id = expert_id;
         rec.va_epoch = va_ep;
         rec.permanent_hot = false;
-        rec.published = false; // stays unpublished until noexcept commit after import_handle()!
-        rec.pages = chosen;
+        rec.published = false; // stays unpublished until strictly noexcept commit after import_handle()!
+        rec.handle_imported = false;
+        rec.pages.reserve(need);
+        for (const auto& p : core_->pages) {
+            if (rec.pages.size() == need) break;
+            if (p.state == VmmPageState::Free && !core_->is_page_mapped_locked(p.page_id)) {
+                rec.pages.push_back(p.page_id);
+            }
+        }
+        std::vector<uint32_t> mapped(need, kInvalidPage);
+        size_t mapped_count = 0;
+        std::vector<VmmPageToken> tokens(need);
+
         if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_slot_prealloc");
         auto [slot_it, slot_inserted] = core_->slots.emplace(cand_slot, std::move(rec));
         if (!slot_inserted) {
@@ -594,16 +661,30 @@ public:
             return res;
         }
 
+        bool handle_imported = false;
         bool committed = false;
         struct LendRollbackGuard {
             Dsv41VmmLendingGovernor* self;
             std::vector<uint32_t>* mapped;
             size_t* mapped_count;
+            uint32_t cand_slot;
             uint64_t va_ep;
             std::unordered_map<uint32_t, detail::LentSlotRecord>::iterator slot_it;
+            bool* handle_imported;
             bool* committed;
             ~LendRollbackGuard() noexcept {
                 if (*committed) return;
+                // Release imported external handle FIRST (if import_handle already succeeded) before unmapping pages!
+                if (*handle_imported) {
+                    *handle_imported = false;
+                    if (self->core_->ops.release_handle) {
+                        try {
+                            self->core_->ops.release_handle(cand_slot, va_ep);
+                        } catch (...) {
+                        }
+                        ++self->core_->stats.external_handles_released;
+                    }
+                }
                 self->core_->slots.erase(slot_it); // noexcept!
                 for (size_t i = 0; i < *mapped_count; ++i) {
                     const uint32_t pid = (*mapped)[i];
@@ -635,10 +716,11 @@ public:
                 ++self->core_->stats.partial_failure_rollbacks;
                 self->refresh_counts_locked();
             }
-        } guard{this, &mapped, &mapped_count, va_ep, slot_it, &committed};
+        } guard{this, &mapped, &mapped_count, cand_slot, va_ep, slot_it, &handle_imported, &committed};
 
-        // Step 1: Free -> Lent (map_page). Immediately record in preallocated rollback array + fixed ledger!
-        for (uint32_t pid : chosen) {
+        // Step 1: Free -> Lent (map_page). Zero allocations from here through final return!
+        // Immediately record in preallocated rollback array + fixed zero-alloc map ledger!
+        for (uint32_t pid : slot_it->second.pages) {
             if (core_->cancel_all.load(std::memory_order_acquire) ||
                 (cancel_flag && cancel_flag->load(std::memory_order_acquire))) {
                 res.status = VmmLendStatus::Cancelled;
@@ -679,10 +761,15 @@ public:
 
         // Step 3: Loaded -> Published (import_handle). Everything AFTER import_handle() is strictly noexcept!
         if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_pre_import");
-        if (core_->ops.import_handle && !core_->ops.import_handle(cand_slot, va_ep)) {
-            res.status = VmmLendStatus::ImportFailed;
-            return res;
+        if (core_->ops.import_handle) {
+            if (!core_->ops.import_handle(cand_slot, va_ep)) {
+                res.status = VmmLendStatus::ImportFailed;
+                return res;
+            }
+            handle_imported = true;
         }
+        // Optional fault-injection hook verifying explicit release_handle rollback if publication ever faults.
+        if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_post_import");
 
         // ---- Strictly noexcept, zero-allocation publication boundary ----
         for (size_t i = 0; i < mapped_count; ++i) {
@@ -692,6 +779,7 @@ public:
             ++p.page_epoch;
             tokens[i] = VmmPageToken{pid, p.page_epoch, p.va_epoch};
         }
+        slot_it->second.handle_imported = handle_imported;
         slot_it->second.published = true;
         slot_it->second.last_used_seq = ++core_->use_clock;
         core_->next_lent_slot_id = cand_slot + 1;
@@ -722,6 +810,7 @@ public:
         std::vector<uint32_t> slot_ids;
         std::vector<VmmPageToken> page_tokens;
         slot_ids.reserve(handles.size());
+        page_tokens.reserve(handles.size() * core_->config.pages_per_expert_slot);
 
         // Validate ALL handles & preconstruct pin lists BEFORE mutating any pin counts!
         for (const auto& h : handles) {
@@ -753,15 +842,17 @@ public:
         }
 
         auto body = std::make_shared<detail::BatchPinBody>(
-            core_, core_->instance_id, core_->generation, slot_ids, page_tokens);
+            core_, core_->instance_id, core_->generation, std::move(slot_ids), std::move(page_tokens));
 
-        // Purely noexcept pin increments!
-        for (uint32_t sid : slot_ids) {
-            auto& s = core_->slots.at(sid);
-            ++s.batch_pins;
-            s.last_used_seq = ++core_->use_clock;
+        // Purely noexcept, zero-allocation pin increments!
+        for (uint32_t sid : body->slot_ids) {
+            auto sit = core_->slots.find(sid);
+            if (sit != core_->slots.end()) {
+                ++sit->second.batch_pins;
+                sit->second.last_used_seq = ++core_->use_clock;
+            }
         }
-        for (const auto& pt : page_tokens) {
+        for (const auto& pt : body->page_tokens) {
             ++core_->pages[pt.page_id].batch_pins;
         }
         ++core_->active_batch_leases;
@@ -925,7 +1016,7 @@ public:
             Dsv41VmmLendingGovernor* self;
             std::vector<uint32_t>* newly_zeroed;
             bool* committed;
-            ~ZeroRollbackGuard() {
+            ~ZeroRollbackGuard() noexcept {
                 if (*committed) return;
                 for (uint32_t zp : *newly_zeroed) {
                     auto& pg = self->core_->pages[zp];
@@ -1142,9 +1233,20 @@ private:
             }
         }
 
-        // Transition Published -> Removing BEFORE unmap calls (prevents any new publication/pin!).
+        // Transition Published -> Removing BEFORE release/unmap calls (prevents any new publication/pin!).
         s.published = false;
         s.removing = true;
+        // Release imported external handle FIRST (exactly once per imported slot) before unmapping backing pages!
+        if (s.handle_imported) {
+            s.handle_imported = false;
+            if (core_->ops.release_handle) {
+                try {
+                    core_->ops.release_handle(s.slot_id, s.va_epoch);
+                } catch (...) {
+                }
+                ++core_->stats.external_handles_released;
+            }
+        }
         bool any_unmap_failed = false;
         for (uint32_t pid : s.pages) {
             auto& p = core_->pages[pid];

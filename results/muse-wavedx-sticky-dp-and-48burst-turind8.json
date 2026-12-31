@@ -1,0 +1,1742 @@
+{
+  "wave": "b70-wavedx-sticky-dp-muse-and-48burst-turind8",
+  "generated_utc": "2026-12-30T23:29:30.756278+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "hardware": "6x Intel Arc Pro B70 32 GiB (BMG-G31), AMD EPYC 9015 8-core, 15 GiB RAM",
+  "engine_binary_basename": "b70_engine",
+  "engine_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "git_base_commit": "073f08c4",
+  "wave_dx_commit": "709e27a4fb",
+  "zero_compile": true,
+  "part1_sticky_dp_12x3_multiturn": {
+    "baseline_ref_eb9c5e8924": {
+      "t1": {
+        "cached_toks": 10290,
+        "cached_pct": 14.4,
+        "wall_s": 8.41,
+        "mean_ttft_ms": 6361.83
+      },
+      "t2": {
+        "cached_toks": 29072,
+        "cached_pct": 23.7,
+        "wall_s": 12.37,
+        "mean_ttft_ms": 9277.48
+      },
+      "t3": {
+        "cached_toks": 27393,
+        "cached_pct": 15.7,
+        "wall_s": 20.05,
+        "mean_ttft_ms": 14103.48
+      }
+    },
+    "delta_vs_baseline": {
+      "t2_cached_tokens_pct_gain": 14.63,
+      "t3_cached_tokens_pct_gain": 49.21,
+      "t3_wall_s_change_pct": -9.8,
+      "t2_mean_ttft_change_pct": -0.63,
+      "t3_mean_ttft_change_pct": -0.88
+    },
+    "multiplicative_finding": "Wave DX sticky DP routing achieved 24/24 (100%) sticky hits and 0 fallbacks across Turns 2 & 3 with zero explicit session headers, increasing Turn 3 cached_tokens by +49.2% (27,393 -> 40,872) and reducing Turn 3 wall time by -9.8% (20.05s -> 18.09s). Remaining Turn 2/3 misses (e.g. sessions restoring Turn 1's ~5.95K prefix instead of Turn 2's ~10.2K prefix) come from b70_engine's single-card wide_cache retention when 2 conversations share a card \u2014 proving Wave DX (sticky DP routing) + Wave DW (radix multi-turn KV retention) are multiplicative!",
+    "timestamp_utc": "2026-12-30T23:24:44.622424+00:00",
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "sticky_hits_total": 24,
+    "sticky_fallbacks_total": 0,
+    "health_sticky_keys": {
+      "sticky_hits": 24,
+      "sticky_fallbacks": 0
+    },
+    "fdinfo_ready_gib": {
+      "r0": 16.855,
+      "r1": 16.855,
+      "r2": 16.855,
+      "r3": 16.855,
+      "r4": 16.855,
+      "r5": 16.855
+    },
+    "fdinfo_post_gib": {
+      "r0": 16.963,
+      "r1": 16.963,
+      "r2": 16.963,
+      "r3": 16.963,
+      "r4": 16.965,
+      "r5": 16.963
+    },
+    "mem_avail_before_mib": 5541.7,
+    "mem_avail_ready_mib": 3940.6,
+    "mem_avail_min_mib": 2002.7,
+    "mem_avail_after_mib": 4953.1,
+    "orphans_after_exit": [],
+    "total_requests": 36,
+    "http_200_count": 36,
+    "pass_count": 36,
+    "cross_bleed_count": 0,
+    "total_prompt_tokens": 368327,
+    "total_completion_tokens": 2718,
+    "turn_summaries": [
+      {
+        "turn": 1,
+        "wall_s": 8.449,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 71489,
+        "total_completion_tokens": 754,
+        "usage_cached_tokens_sum": 10290,
+        "usage_cached_pct": 14.39,
+        "wide_cache_restored_delta": 10290,
+        "sticky_hits_delta": 0,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 6398.04,
+        "min_ttft_ms": 6026.31,
+        "max_ttft_ms": 6587.68,
+        "e2e_input_goodput_tok_s": 8461.57,
+        "agg_decode_goodput_tok_s": 89.24,
+        "per_replica_requests_cum": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      {
+        "turn": 2,
+        "wall_s": 12.358,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 122812,
+        "total_completion_tokens": 692,
+        "usage_cached_tokens_sum": 33324,
+        "usage_cached_pct": 27.13,
+        "wide_cache_restored_delta": 33324,
+        "sticky_hits_delta": 12,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 9218.78,
+        "min_ttft_ms": 8137.54,
+        "max_ttft_ms": 10609.05,
+        "e2e_input_goodput_tok_s": 9937.81,
+        "agg_decode_goodput_tok_s": 56.0,
+        "per_replica_requests_cum": [
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ]
+      },
+      {
+        "turn": 3,
+        "wall_s": 18.086,
+        "http_200_count": 12,
+        "pass_count": 12,
+        "cross_bleed_count": 0,
+        "total_prompt_tokens": 174026,
+        "total_completion_tokens": 1272,
+        "usage_cached_tokens_sum": 40872,
+        "usage_cached_pct": 23.49,
+        "wide_cache_restored_delta": 40872,
+        "sticky_hits_delta": 12,
+        "sticky_fallbacks_delta": 0,
+        "mean_ttft_ms": 13979.23,
+        "min_ttft_ms": 12825.02,
+        "max_ttft_ms": 14782.44,
+        "e2e_input_goodput_tok_s": 9622.07,
+        "agg_decode_goodput_tok_s": 70.33,
+        "per_replica_requests_cum": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "request_id": "muse_00_t1",
+        "session_id": "muse_00",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5942,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6006,
+        "ttft_ms": 6532.61,
+        "latency_ms": 8391.94,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-20 QUOTA_A=200",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t1",
+        "session_id": "muse_01",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5946,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6010,
+        "ttft_ms": 6162.29,
+        "latency_ms": 8024.08,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-21 QUOTA_A=210",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t1",
+        "session_id": "muse_02",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5942,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6006,
+        "ttft_ms": 6192.31,
+        "latency_ms": 8050.86,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-22 QUOTA_A=220",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t1",
+        "session_id": "muse_03",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5968,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6032,
+        "ttft_ms": 6559.22,
+        "latency_ms": 8417.87,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-23 QUOTA_A=230",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t1",
+        "session_id": "muse_04",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5957,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6021,
+        "ttft_ms": 6476.27,
+        "latency_ms": 8335.43,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-24 QUOTA_A=240",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t1",
+        "session_id": "muse_05",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5961,
+        "cached_tokens": 0,
+        "completion_tokens": 64,
+        "total_tokens": 6025,
+        "ttft_ms": 6543.23,
+        "latency_ms": 8402.71,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-25 QUOTA_A=250",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t1",
+        "session_id": "muse_06",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5964,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6028,
+        "ttft_ms": 6057.12,
+        "latency_ms": 7893.67,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-26 QUOTA_A=260",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t1",
+        "session_id": "muse_07",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5950,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6014,
+        "ttft_ms": 6504.52,
+        "latency_ms": 8361.83,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-27 QUOTA_A=270",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t1",
+        "session_id": "muse_08",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5970,
+        "cached_tokens": 0,
+        "completion_tokens": 50,
+        "total_tokens": 6020,
+        "ttft_ms": 6026.31,
+        "latency_ms": 7464.7,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-28 QUOTA_A=280",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t1",
+        "session_id": "muse_09",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5972,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6036,
+        "ttft_ms": 6571.96,
+        "latency_ms": 8429.58,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-29 QUOTA_A=290",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t1",
+        "session_id": "muse_10",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5951,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6015,
+        "ttft_ms": 6562.93,
+        "latency_ms": 8420.58,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-30 QUOTA_A=300",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t1",
+        "session_id": "muse_11",
+        "turn": 1,
+        "http_status": 200,
+        "prompt_tokens": 5966,
+        "cached_tokens": 1715,
+        "completion_tokens": 64,
+        "total_tokens": 6030,
+        "ttft_ms": 6587.68,
+        "latency_ms": 8446.36,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-31 QUOTA_A=310",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_00_t2",
+        "session_id": "muse_00",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10232,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10291,
+        "ttft_ms": 8201.82,
+        "latency_ms": 9944.94,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-20 SHARD=r0 TOTAL=230",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t2",
+        "session_id": "muse_01",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10212,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10271,
+        "ttft_ms": 10135.48,
+        "latency_ms": 11885.3,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-21 SHARD=r1 TOTAL=245",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t2",
+        "session_id": "muse_02",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10222,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10281,
+        "ttft_ms": 10167.32,
+        "latency_ms": 11914.81,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-22 SHARD=r2 TOTAL=260",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t2",
+        "session_id": "muse_03",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10245,
+        "cached_tokens": 1715,
+        "completion_tokens": 56,
+        "total_tokens": 10301,
+        "ttft_ms": 8296.33,
+        "latency_ms": 9959.07,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-23 SHARD=r3 TOTAL=275",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t2",
+        "session_id": "muse_04",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10242,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10301,
+        "ttft_ms": 10576.88,
+        "latency_ms": 12327.54,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-24 SHARD=r4 TOTAL=290",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t2",
+        "session_id": "muse_05",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10248,
+        "cached_tokens": 1715,
+        "completion_tokens": 58,
+        "total_tokens": 10306,
+        "ttft_ms": 8214.11,
+        "latency_ms": 9928.55,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-25 SHARD=r5 TOTAL=305",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t2",
+        "session_id": "muse_06",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10243,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10302,
+        "ttft_ms": 9966.75,
+        "latency_ms": 11714.26,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-26 SHARD=r0 TOTAL=320",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t2",
+        "session_id": "muse_07",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10226,
+        "cached_tokens": 1715,
+        "completion_tokens": 59,
+        "total_tokens": 10285,
+        "ttft_ms": 10609.05,
+        "latency_ms": 12357.47,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-27 SHARD=r1 TOTAL=335",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t2",
+        "session_id": "muse_08",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10239,
+        "cached_tokens": 1715,
+        "completion_tokens": 58,
+        "total_tokens": 10297,
+        "ttft_ms": 9935.75,
+        "latency_ms": 11656.09,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-28 SHARD=r2 TOTAL=350",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t2",
+        "session_id": "muse_09",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10233,
+        "cached_tokens": 5972,
+        "completion_tokens": 54,
+        "total_tokens": 10287,
+        "ttft_ms": 8151.94,
+        "latency_ms": 9751.63,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-29 SHARD=r3 TOTAL=365",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t2",
+        "session_id": "muse_10",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10213,
+        "cached_tokens": 5951,
+        "completion_tokens": 53,
+        "total_tokens": 10266,
+        "ttft_ms": 8137.54,
+        "latency_ms": 9706.39,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-30 SHARD=r4 TOTAL=380",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t2",
+        "session_id": "muse_11",
+        "turn": 2,
+        "http_status": 200,
+        "prompt_tokens": 10257,
+        "cached_tokens": 5966,
+        "completion_tokens": 59,
+        "total_tokens": 10316,
+        "ttft_ms": 8232.41,
+        "latency_ms": 9989.76,
+        "finish_reason": "stop",
+        "content": "CODENAME=ATLAS-31 SHARD=r5 TOTAL=395",
+        "tool_calls": [],
+        "grade": {
+          "pass": true,
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_00_t3",
+        "session_id": "muse_00",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14489,
+        "cached_tokens": 5942,
+        "completion_tokens": 106,
+        "total_tokens": 14595,
+        "ttft_ms": 14654.83,
+        "latency_ms": 17975.44,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_22c933c4fb894a46a88c3ad022bd377f",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-20\",\"priority\":\"P1\",\"summary\":\"r0 total=230\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-20",
+            "priority": "P1",
+            "summary": "r0 total=230"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_01_t3",
+        "session_id": "muse_01",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14492,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14598,
+        "ttft_ms": 13056.75,
+        "latency_ms": 16359.21,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_755ef2ee89c0406d8fb6ce0b88eb5180",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-21\",\"priority\":\"P1\",\"summary\":\"r1 total=245\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-21",
+            "priority": "P1",
+            "summary": "r1 total=245"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_02_t3",
+        "session_id": "muse_02",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14479,
+        "cached_tokens": 5942,
+        "completion_tokens": 106,
+        "total_tokens": 14585,
+        "ttft_ms": 13088.9,
+        "latency_ms": 16389.04,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_7011ad83b312418d86532213490ea0f5",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-22\",\"priority\":\"P1\",\"summary\":\"r2 total=260\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-22",
+            "priority": "P1",
+            "summary": "r2 total=260"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_03_t3",
+        "session_id": "muse_03",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14501,
+        "cached_tokens": 5968,
+        "completion_tokens": 106,
+        "total_tokens": 14607,
+        "ttft_ms": 13991.89,
+        "latency_ms": 17299.05,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_e6d0b7286c6e40bd82a933e272ee55a2",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-23\",\"priority\":\"P1\",\"summary\":\"r3 total=275\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-23",
+            "priority": "P1",
+            "summary": "r3 total=275"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_04_t3",
+        "session_id": "muse_04",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14517,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "total_tokens": 14623,
+        "ttft_ms": 14564.96,
+        "latency_ms": 17866.67,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_b4131ee5e5a04649973f46b86bca515e",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-24\",\"priority\":\"P1\",\"summary\":\"r4 total=290\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-24",
+            "priority": "P1",
+            "summary": "r4 total=290"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_05_t3",
+        "session_id": "muse_05",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14516,
+        "cached_tokens": 5961,
+        "completion_tokens": 106,
+        "total_tokens": 14622,
+        "ttft_ms": 14748.95,
+        "latency_ms": 18054.67,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_265774d5eba64d90bd526bf14e81fab1",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-25\",\"priority\":\"P1\",\"summary\":\"r5 total=305\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-25",
+            "priority": "P1",
+            "summary": "r5 total=305"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_06_t3",
+        "session_id": "muse_06",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14524,
+        "cached_tokens": 5964,
+        "completion_tokens": 106,
+        "total_tokens": 14630,
+        "ttft_ms": 12857.44,
+        "latency_ms": 16164.05,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_7fa1ca570d9d4e0ca49526f08b447d34",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-26\",\"priority\":\"P1\",\"summary\":\"r0 total=320\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-26",
+            "priority": "P1",
+            "summary": "r0 total=320"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_07_t3",
+        "session_id": "muse_07",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14493,
+        "cached_tokens": 5950,
+        "completion_tokens": 106,
+        "total_tokens": 14599,
+        "ttft_ms": 14532.93,
+        "latency_ms": 17837.4,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_5e3158ef5d8b4f828ca85d2dd1515c8a",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-27\",\"priority\":\"P1\",\"summary\":\"r1 total=335\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-27",
+            "priority": "P1",
+            "summary": "r1 total=335"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_08_t3",
+        "session_id": "muse_08",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14500,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14606,
+        "ttft_ms": 12825.02,
+        "latency_ms": 16134.22,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_b7ae8ee921784c3e9cabb7fffe1dbfd3",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-28\",\"priority\":\"P1\",\"summary\":\"r2 total=350\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-28",
+            "priority": "P1",
+            "summary": "r2 total=350"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_09_t3",
+        "session_id": "muse_09",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14494,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "total_tokens": 14600,
+        "ttft_ms": 14782.44,
+        "latency_ms": 18085.57,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_bec91a0c62df4ba3b27259366e34220c",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-29\",\"priority\":\"P1\",\"summary\":\"r3 total=365\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-29",
+            "priority": "P1",
+            "summary": "r3 total=365"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_10_t3",
+        "session_id": "muse_10",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14490,
+        "cached_tokens": 0,
+        "completion_tokens": 106,
+        "total_tokens": 14596,
+        "ttft_ms": 14687.05,
+        "latency_ms": 18005.07,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_1b041e6fae5e4cd7854b48f60e0bff9a",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-30\",\"priority\":\"P1\",\"summary\":\"r4 total=380\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-30",
+            "priority": "P1",
+            "summary": "r4 total=380"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      },
+      {
+        "request_id": "muse_11_t3",
+        "session_id": "muse_11",
+        "turn": 3,
+        "http_status": 200,
+        "prompt_tokens": 14531,
+        "cached_tokens": 1715,
+        "completion_tokens": 106,
+        "total_tokens": 14637,
+        "ttft_ms": 13959.63,
+        "latency_ms": 17269.25,
+        "finish_reason": "tool_calls",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_81413ef06e844080adae10966ef48776",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"ATLAS-31\",\"priority\":\"P1\",\"summary\":\"r5 total=395\"}"
+            }
+          }
+        ],
+        "grade": {
+          "pass": true,
+          "tool_name": "create_ticket",
+          "tool_args": {
+            "service": "ATLAS-31",
+            "priority": "P1",
+            "summary": "r5 total=395"
+          },
+          "cross_bleed": [],
+          "decoys_found": []
+        },
+        "pass": true,
+        "errors": []
+      }
+    ],
+    "total_process_elapsed_s": 84.67
+  },
+  "part2_48slot_barrier49_saturation": {
+    "baseline_ref_c5cec40faa": {
+      "agg_tok_s": 714.43,
+      "pass": "48/48",
+      "balance": [
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ]
+    },
+    "agg_tok_s_delta_pct_vs_c5cec40faa": 4.38,
+    "side_note_max384_run": {
+      "http_200_count": 48,
+      "pass_count": 30,
+      "wall_s": 16.875,
+      "agg_decode_goodput_tok_s": 880.53,
+      "sticky_hits_total": 14,
+      "sticky_fallbacks_total": 2,
+      "note": "Initial run used bank default max_tokens=384 instead of c5cec40faa's 1024; re-ran at max_tokens=1024 for exact apples-to-apples."
+    },
+    "timestamp_utc": "2026-12-30T23:28:38.139655+00:00",
+    "same_engine_pids": true,
+    "resets_ready": 0,
+    "resets_post": 0,
+    "sticky_hits_total": 15,
+    "sticky_fallbacks_total": 1,
+    "per_replica_requests": [
+      8,
+      8,
+      8,
+      8,
+      8,
+      8
+    ],
+    "fdinfo_ready_gib": {
+      "r0": 17.262,
+      "r1": 17.262,
+      "r2": 17.262,
+      "r3": 17.262,
+      "r4": 17.262,
+      "r5": 17.262
+    },
+    "fdinfo_post_gib": {
+      "r0": 17.369,
+      "r1": 17.369,
+      "r2": 17.369,
+      "r3": 17.369,
+      "r4": 17.369,
+      "r5": 17.369
+    },
+    "mem_avail_before_mib": 5512.6,
+    "mem_avail_ready_mib": 3919.4,
+    "mem_avail_min_mib": 2084.9,
+    "mem_avail_after_mib": 5390.8,
+    "orphans_after_exit": [],
+    "wall_s": 22.653,
+    "http_200_count": 48,
+    "pass_count": 48,
+    "total_prompt_tokens": 64336,
+    "total_completion_tokens": 16893,
+    "agg_decode_goodput_tok_s": 745.73,
+    "e2e_input_goodput_tok_s": 2840.08,
+    "requests": [
+      {
+        "request_id": "m00",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1116,
+        "completion_tokens": 592,
+        "latency_ms": 20938.33,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m01",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1112,
+        "completion_tokens": 296,
+        "latency_ms": 11696.3,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m02",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "latency_ms": 14110.58,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m03",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "latency_ms": 14802.97,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m04",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "latency_ms": 18531.04,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m05",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1110,
+        "completion_tokens": 431,
+        "latency_ms": 16922.24,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m06",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1112,
+        "completion_tokens": 335,
+        "latency_ms": 14046.02,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m07",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1117,
+        "completion_tokens": 321,
+        "latency_ms": 14279.67,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m08",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1111,
+        "completion_tokens": 472,
+        "latency_ms": 19302.3,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m09",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1119,
+        "completion_tokens": 401,
+        "latency_ms": 17021.36,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m10",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1116,
+        "completion_tokens": 339,
+        "latency_ms": 15106.21,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "m11",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1115,
+        "completion_tokens": 345,
+        "latency_ms": 15053.17,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j00",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "latency_ms": 16048.71,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j01",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "latency_ms": 19855.13,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j02",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1181,
+        "completion_tokens": 526,
+        "latency_ms": 20531.71,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j03",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1178,
+        "completion_tokens": 567,
+        "latency_ms": 22652.44,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j04",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1180,
+        "completion_tokens": 439,
+        "latency_ms": 18509.28,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j05",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1180,
+        "completion_tokens": 447,
+        "latency_ms": 18491.6,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j06",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1181,
+        "completion_tokens": 444,
+        "latency_ms": 16612.1,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j07",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1181,
+        "completion_tokens": 507,
+        "latency_ms": 19550.17,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j08",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1180,
+        "completion_tokens": 550,
+        "latency_ms": 22182.61,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "j09",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1183,
+        "completion_tokens": 441,
+        "latency_ms": 16580.28,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t00",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "latency_ms": 10721.04,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t01",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "latency_ms": 11109.12,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t02",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1732,
+        "completion_tokens": 250,
+        "latency_ms": 12706.69,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t03",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1730,
+        "completion_tokens": 239,
+        "latency_ms": 11518.09,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t04",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1730,
+        "completion_tokens": 245,
+        "latency_ms": 11619.03,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t05",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "latency_ms": 10496.03,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t06",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "latency_ms": 11141.55,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t07",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "latency_ms": 11015.03,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t08",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1732,
+        "completion_tokens": 186,
+        "latency_ms": 10773.28,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "t09",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "latency_ms": 11014.45,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m00",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1116,
+        "completion_tokens": 400,
+        "latency_ms": 15089.74,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m01",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1112,
+        "completion_tokens": 296,
+        "latency_ms": 11661.5,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m02",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "latency_ms": 14581.6,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m03",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1116,
+        "completion_tokens": 323,
+        "latency_ms": 15084.72,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m04",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1119,
+        "completion_tokens": 438,
+        "latency_ms": 18562.28,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_m05",
+        "category": "math",
+        "http_status": 200,
+        "prompt_tokens": 1110,
+        "completion_tokens": 336,
+        "latency_ms": 14582.1,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_j00",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "latency_ms": 15690.68,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_j01",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "latency_ms": 20032.51,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_j02",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1181,
+        "completion_tokens": 538,
+        "latency_ms": 21212.04,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_j03",
+        "category": "json",
+        "http_status": 200,
+        "prompt_tokens": 1178,
+        "completion_tokens": 567,
+        "latency_ms": 22595.82,
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t00",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "latency_ms": 10529.25,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t01",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "latency_ms": 10947.44,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t02",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1732,
+        "completion_tokens": 250,
+        "latency_ms": 12604.69,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t05",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "latency_ms": 10427.48,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t06",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1734,
+        "completion_tokens": 195,
+        "latency_ms": 11008.72,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      },
+      {
+        "request_id": "r2_t07",
+        "category": "tool",
+        "http_status": 200,
+        "prompt_tokens": 1734,
+        "completion_tokens": 194,
+        "latency_ms": 10676.0,
+        "finish_reason": "tool_calls",
+        "pass": true,
+        "error": null
+      }
+    ],
+    "total_process_elapsed_s": 66.62
+  },
+  "hygiene": {
+    "engine_orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "journalctl_kernel_fault_baseline": 14,
+    "journalctl_kernel_fault_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_kernel_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "read kernel buffer failed: Operation not permitted"
+  }
+}

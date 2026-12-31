@@ -1,0 +1,2381 @@
+#!/usr/bin/env python3
+"""Wave 8 / post-v2.10 receipt cross-validator and release-notes staging auditor.
+
+Audits post-v2.10 receipt JSON files in `results/` with strictly read-only checks:
+  (a) Strict JSON parsing rejecting NaN / Infinity / -Infinity (and allow_nan=False output).
+  (b) Zero absolute local user or mount path leaks (/home/, /mnt/, /Users/, /root/, C:\\Users\\, etc.).
+  (c) Independent arithmetic recomputation on per-request arrays where present
+      (sum(completion_tokens) / wall_s, pass counts, HTTP 200 counts, error counts).
+  (d) #790 / #795 vision cohort non-mixing and stage-FPS separation checks
+      (vit_only/image_encode vs raw_frame_e2e_fed vs committed_turn_done; never mixing
+       fresh_full_detail vs exact_slice_cache vs adaptive).
+  (e) Clean `--summary-md` staging report ready for Wave 8 `arcane-v2.11-universal`
+      release notes (stdout or `--out`, refusing to overwrite site HTML or existing receipts).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BASE_REF = "arcane-v2.10-universal"
+
+# Match local absolute user/mount/home paths across POSIX and Windows.
+_PATH_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "posix_home",
+        re.compile(r"(?<![A-Za-z0-9_.-])/home/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]*)?"),
+    ),
+    (
+        "posix_users",
+        re.compile(r"(?<![A-Za-z0-9_.-])/Users/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]*)?"),
+    ),
+    (
+        "posix_mnt",
+        re.compile(r"(?<![A-Za-z0-9_.-])/mnt/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]*)?"),
+    ),
+    (
+        "posix_root",
+        re.compile(r"(?<![A-Za-z0-9_.-])/root/[^\s\"'`<>|]+"),
+    ),
+    (
+        "windows_user_path",
+        re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)Users(?:\\|/)[A-Za-z0-9._ -]+(?:(?:\\|/)[^\s\"'`<>|]*)?", re.IGNORECASE),
+    ),
+    (
+        "windows_local_root",
+        re.compile(
+            r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)(?:models|code|work|scratch|Program Files)(?:\\|/)[^\s\"'`<>|]*",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_FORBIDDEN_OVERWRITE_SUFFIXES = (".html", ".htm")
+_FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
+    "data/arcane-live-benchmarks.json",
+})
+
+# Category rules in priority order for Wave 8 release-notes grouping.
+_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("#580 DPAS & Attention", ("attn-580", "580-")),
+    ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
+    ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
+    ("4x B70 EP4", ("ep4",)),
+    ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41", "dsv41")),
+    ("Muse 1.5 48-slot & 128K Lossless", ("muse-",)),
+    ("MiniCPM-o Stage 5A-5F Speech", ("stage5a", "stage5b", "stage5c", "stage5d", "stage5e", "stage5f")),
+    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "vision", "waveeb-waveec")),
+    ("Win11 & Multi-Vendor IKC", ("ikc-", "win11-", "windows-", "xelpg-")),
+)
+
+
+@dataclass
+class AuditFinding:
+    check: str  # "strict_json" | "path_leak" | "arithmetic" | "vision_cohort"
+    severity: str  # "error" | "warning"
+    location: str
+    message: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check": self.check,
+            "severity": self.severity,
+            "location": self.location,
+            "message": self.message,
+            "details": self.details,
+        }
+
+
+@dataclass
+class FileAuditResult:
+    rel_path: str
+    category: str
+    strict_json_ok: bool
+    path_leaks: list[AuditFinding] = field(default_factory=list)
+    arithmetic_checks: int = 0
+    arithmetic_passed: int = 0
+    arithmetic_findings: list[AuditFinding] = field(default_factory=list)
+    verified_metrics: list[dict[str, Any]] = field(default_factory=list)
+    vision_checked: bool = False
+    vision_checks: int = 0
+    vision_findings: list[AuditFinding] = field(default_factory=list)
+    json_findings: list[AuditFinding] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def arithmetic_status(self) -> str:
+        if self.arithmetic_findings:
+            return "FAIL"
+        if self.arithmetic_checks == 0:
+            return "UNVERIFIED_SCHEMA"
+        return "PASS"
+
+    @property
+    def all_findings(self) -> list[AuditFinding]:
+        return (
+            self.json_findings
+            + self.path_leaks
+            + self.arithmetic_findings
+            + self.vision_findings
+        )
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for f in self.all_findings if f.severity == "error")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for f in self.all_findings if f.severity == "warning")
+
+    @property
+    def passed(self) -> bool:
+        return self.error_count == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "category": self.category,
+            "passed": self.passed,
+            "strict_json_ok": self.strict_json_ok,
+            "path_leak_count": len(self.path_leaks),
+            "arithmetic_status": self.arithmetic_status,
+            "arithmetic_checks": self.arithmetic_checks,
+            "arithmetic_passed": self.arithmetic_passed,
+            "arithmetic_discrepancy_count": len(self.arithmetic_findings),
+            "verified_metrics": self.verified_metrics,
+            "vision_checked": self.vision_checked,
+            "vision_checks": self.vision_checks,
+            "vision_violation_count": len(self.vision_findings),
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
+            "metadata": self.metadata,
+            "findings": [f.to_dict() for f in self.all_findings],
+        }
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def parse_json_strict(raw_text: str) -> Any:
+    """Parse JSON rejecting NaN, Infinity, and -Infinity."""
+    data = json.loads(raw_text, parse_constant=_reject_non_finite_constant)
+    _verify_all_floats_finite(data, "$")
+    return data
+
+
+def _verify_all_floats_finite(obj: Any, loc: str) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float at {loc}: {obj!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _verify_all_floats_finite(v, f"{loc}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _verify_all_floats_finite(item, f"{loc}[{idx}]")
+
+
+def classify_receipt(rel_path: str) -> str:
+    name = Path(rel_path).name.lower()
+    for category, tokens in _CATEGORY_RULES:
+        if any(tok in name for tok in tokens):
+            return category
+    return "Other Post-v2.10 Receipts"
+
+
+def _redact_snippet(text: str, max_len: int = 120) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= max_len:
+        return flat
+    return flat[: max_len - 3] + "..."
+
+
+def scan_path_leaks(obj: Any, loc: str = "$") -> list[AuditFinding]:
+    """Recursively scan JSON strings and keys for absolute local user/mount paths."""
+    findings: list[AuditFinding] = []
+
+    def _check_str(val: str, where: str) -> None:
+        for leak_kind, pattern in _PATH_LEAK_PATTERNS:
+            m = pattern.search(val)
+            if m:
+                findings.append(
+                    AuditFinding(
+                        check="path_leak",
+                        severity="error",
+                        location=where,
+                        message=f"Local absolute path leak ({leak_kind}): {m.group(0)}",
+                        details={"leak_kind": leak_kind, "match": m.group(0), "sample": _redact_snippet(val)},
+                    )
+                )
+                return
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, str):
+            _check_str(node, path)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    _check_str(k, f"{path}.<key:{k[:40]}>")
+                _walk(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk(item, f"{path}[{i}]")
+
+    _walk(obj, loc)
+    return findings
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _extract_req_completion_tokens(rec: dict[str, Any]) -> int | None:
+    for key in ("completion_tokens", "ct", "out_tokens", "output_tokens", "gen_tokens"):
+        val = rec.get(key)
+        if _is_int(val) and val >= 0:
+            return int(val)
+    usage = rec.get("usage")
+    if isinstance(usage, dict):
+        val = usage.get("completion_tokens")
+        if _is_int(val) and val >= 0:
+            return int(val)
+    return None
+
+
+def _extract_req_prompt_tokens(rec: dict[str, Any]) -> int | None:
+    for key in ("prompt_tokens", "pt", "in_tokens", "input_tokens"):
+        val = rec.get(key)
+        if _is_int(val) and val >= 0:
+            return int(val)
+    usage = rec.get("usage")
+    if isinstance(usage, dict):
+        val = usage.get("prompt_tokens")
+        if _is_int(val) and val >= 0:
+            return int(val)
+    return None
+
+
+def _extract_req_passed(rec: dict[str, Any]) -> bool | None:
+    for key in ("passed", "pass", "ok", "graded_pass"):
+        val = rec.get(key)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _extract_req_http_status(rec: dict[str, Any]) -> int | None:
+    for key in ("http_status", "status_code", "http"):
+        val = rec.get(key)
+        if _is_int(val):
+            return int(val)
+    return None
+
+
+def _extract_req_has_error(rec: dict[str, Any]) -> bool | None:
+    if "error" in rec:
+        err = rec["error"]
+        if err is None or err == "" or err is False:
+            return False
+        return True
+    if "fail_reason" in rec:
+        fr = rec["fail_reason"]
+        if fr is None or fr == "":
+            return False
+        return True
+    return None
+
+
+def _first_present_num(container: dict[str, Any], keys: tuple[str, ...]) -> tuple[str, float] | None:
+    for key in keys:
+        if key in container and _is_num(container[key]):
+            return key, float(container[key])
+    return None
+
+
+def _all_present_nums(container: dict[str, Any], keys: tuple[str, ...]) -> list[tuple[str, float]]:
+    out: list[tuple[str, float]] = []
+    for key in keys:
+        if key in container and _is_num(container[key]):
+            out.append((key, float(container[key])))
+    return out
+
+
+def _all_present_ints(container: dict[str, Any], keys: tuple[str, ...]) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for key in keys:
+        if key in container and _is_int(container[key]):
+            out.append((key, int(container[key])))
+    return out
+
+
+_TOTAL_REQ_KEYS = ("total_count", "total_reqs", "total_requests", "n_requests")
+_CT_SUM_KEYS = ("total_completion_tokens", "sum_completion_tokens", "completion_tokens_total", "total_ct")
+_PT_SUM_KEYS = ("total_prompt_tokens", "sum_prompt_tokens", "prompt_tokens_total", "total_pt")
+_WALL_S_KEYS = ("burst_wall_s", "wall_s", "elapsed_s", "total_wall_s")
+_COMPLETION_RATE_KEYS = (
+    "aggregate_tok_s",
+    "aggregate_completion_tok_s",
+    "agg_completion_tok_s",
+    "agg_decode_goodput_tok_s",
+    "agg_tok_s",
+    "goodput_tok_s",
+    "completion_goodput_tok_s",
+    "aggregate_usage_tok_s",
+    "completion_tok_s",
+)
+# Note: prompt aggregate rate = sum(prompt_tokens) / wall_s (end-to-end input goodput, NOT isolated prefill rate).
+_PROMPT_RATE_KEYS = (
+    "agg_prompt_tok_s",
+    "aggregate_prompt_tok_s",
+    "prompt_goodput_tok_s",
+    "e2e_input_goodput_tok_s",
+)
+_PASS_COUNT_KEYS = ("pass_count", "passed_count", "ok_count", "graded_pass_count")
+_HTTP_200_KEYS = ("http_200_count", "http_ok_count")
+_ERROR_COUNT_KEYS = ("error_count", "failed_count", "client_errors")
+
+
+def _check_duplicate_aliases_consistent(
+    matches: list[tuple[str, float]] | list[tuple[str, int]],
+    loc: str,
+    label: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    *,
+    is_float: bool = False,
+) -> None:
+    """Reject contradictory duplicate aliases on the same container (#799)."""
+    if len(matches) < 2:
+        return
+    k0, v0 = matches[0]
+    for k_i, v_i in matches[1:]:
+        stats["checks"] += 1
+        if is_float:
+            tol = max(0.05, 0.005 * max(abs(float(v0)), abs(float(v_i))))
+            ok = abs(float(v_i) - float(v0)) <= tol
+        else:
+            ok = int(v_i) == int(v0)
+        if ok:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k_i}",
+                    message=f"Contradictory duplicate {label} aliases: {k0}={v0} vs {k_i}={v_i}",
+                    details={"first_key": k0, "first_value": v0, "other_key": k_i, "other_value": v_i},
+                )
+            )
+
+
+def _check_rate_aliases(
+    container: dict[str, Any],
+    rate_keys: tuple[str, ...],
+    wall_matches: list[tuple[str, float]],
+    token_sum: int,
+    loc: str,
+    metric_label: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify EVERY present rate alias against token_sum / wall_s; fail invalid/missing wall if rate asserted."""
+    rate_matches = _all_present_nums(container, rate_keys)
+    if not rate_matches:
+        return
+    _check_duplicate_aliases_consistent(rate_matches, loc, metric_label, stats, findings, is_float=True)
+
+    # Check whether wall denominator is missing or non-positive when a rate is asserted (#799).
+    valid_walls = [(wk, wv) for wk, wv in wall_matches if wv > 0.0]
+    if not valid_walls:
+        for rk, rv in rate_matches:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{rk}",
+                    message=(
+                        f"Asserted {metric_label} ({rk}={rv}) has missing or non-positive wall denominator "
+                        f"(observed walls={wall_matches})"
+                    ),
+                    details={"reported": rv, "walls": wall_matches},
+                )
+            )
+        return
+
+    wall_key, wall_s = valid_walls[0]
+    recomputed = token_sum / wall_s
+    for rk, reported in rate_matches:
+        tol = max(0.05, 0.005 * abs(reported))
+        stats["checks"] += 1
+        if abs(recomputed - reported) <= tol:
+            stats["passed"] += 1
+            verified.append({
+                "location": f"{loc}.{rk}",
+                "metric": metric_label,
+                "reported": reported,
+                "recomputed": round(recomputed, 4),
+            })
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{rk}",
+                    message=(
+                        f"{metric_label} mismatch: reported {reported:.4f} != "
+                        f"{token_sum}/{wall_key} ({wall_s:.4f}s) = {recomputed:.4f}"
+                    ),
+                    details={
+                        "reported": reported,
+                        "recomputed": round(recomputed, 6),
+                        "token_sum": token_sum,
+                        "wall_s": wall_s,
+                        "tolerance": round(tol, 6),
+                    },
+                )
+            )
+
+
+def _derive_summary_prefixes(top_container_key: str) -> list[str]:
+    """Derive matching top-level `$.summary` prefixes for a top-level raw container key (#799)."""
+    if top_container_key == "raw":
+        return [""]
+    prefixes: list[str] = []
+    # Strip common raw/hash/qualifier suffixes cleanly.
+    candidates = [top_container_key]
+    for suffix in ("_raw", "_unstaggered"):
+        if top_container_key.endswith(suffix):
+            candidates.append(top_container_key[: -len(suffix)])
+    # Also strip trailing `_<8-hex>` commit suffix (e.g. pre_fix_15ms_staggered_bf705ae6 -> pre_fix_15ms_staggered)
+    m_hex = re.match(r"^(.+)_[0-9a-f]{7,12}$", top_container_key)
+    if m_hex:
+        candidates.append(m_hex.group(1))
+    for c in candidates:
+        pref = c if c.endswith("_") else f"{c}_"
+        if pref not in prefixes:
+            prefixes.append(pref)
+    return prefixes
+
+
+def _extract_prefixed_summary_view(top_summary: dict[str, Any], prefixes: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build a normalized dict of matching summary keys plus map normalized_key -> original summary key."""
+    view: dict[str, Any] = {}
+    orig_key_map: dict[str, str] = {}
+    all_target_keys = (
+        _TOTAL_REQ_KEYS
+        + _CT_SUM_KEYS
+        + _PT_SUM_KEYS
+        + _WALL_S_KEYS
+        + _COMPLETION_RATE_KEYS
+        + _PROMPT_RATE_KEYS
+        + _PASS_COUNT_KEYS
+        + _HTTP_200_KEYS
+        + _ERROR_COUNT_KEYS
+        + ("pass",)
+    )
+    for pref in prefixes:
+        for base_k in all_target_keys:
+            full_k = f"{pref}{base_k}"
+            if full_k in top_summary and base_k not in view:
+                view[base_k] = top_summary[full_k]
+                orig_key_map[base_k] = full_k
+    return view, orig_key_map
+
+
+def _recompute_container_vs_records(
+    container: dict[str, Any],
+    records: list[dict[str, Any]],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+    extra_summary: dict[str, Any] | None = None,
+    summary_key_map: dict[str, str] | None = None,
+    summary_loc: str = "$.summary",
+) -> None:
+    """Recompute totals, pass/HTTP/error counts, and ALL completion & prompt aggregate rate aliases."""
+    if not records:
+        return
+    has_req_signal = any(
+        _extract_req_completion_tokens(r) is not None
+        or _extract_req_prompt_tokens(r) is not None
+        or _extract_req_passed(r) is not None
+        or _extract_req_http_status(r) is not None
+        for r in records
+    )
+    if not has_req_signal:
+        return
+
+    n = len(records)
+    # 1. Total count checks (all present aliases)
+    total_matches = _all_present_ints(container, _TOTAL_REQ_KEYS)
+    _check_duplicate_aliases_consistent(total_matches, loc, "total_reqs", stats, findings)
+    for k, reported_total in total_matches:
+        stats["checks"] += 1
+        if reported_total == n:
+            stats["passed"] += 1
+            verified.append({"location": f"{loc}.{k}", "metric": "total_reqs", "reported": reported_total, "recomputed": n})
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=f"Total count mismatch: reported {reported_total} != len(records) {n}",
+                    details={"reported": reported_total, "recomputed": n},
+                )
+            )
+
+    # Wall denominators (check all aliases + consistency with burst_wall_ms when both present)
+    wall_matches = _all_present_nums(container, _WALL_S_KEYS)
+    _check_duplicate_aliases_consistent(wall_matches, loc, "wall_s", stats, findings, is_float=True)
+    if wall_matches and "burst_wall_ms" in container and _is_num(container["burst_wall_ms"]):
+        w_ms = float(container["burst_wall_ms"]) / 1000.0
+        _check_duplicate_aliases_consistent(
+            [wall_matches[0], ("burst_wall_ms/1000", w_ms)], loc, "wall_s", stats, findings, is_float=True
+        )
+
+    # 2. Completion token sum + ALL completion rate aliases (fail closed if numeric metrics asserted with incomplete raw counts!)
+    cts = [_extract_req_completion_tokens(r) for r in records]
+    missing_ct_indices = [idx for idx, v in enumerate(cts) if v is None]
+    sum_ct: int | None = sum(int(v) for v in cts if v is not None) if not missing_ct_indices else None
+    ct_matches = _all_present_ints(container, _CT_SUM_KEYS)
+    ct_rate_matches = _all_present_nums(container, _COMPLETION_RATE_KEYS)
+    if sum_ct is not None:
+        _check_duplicate_aliases_consistent(ct_matches, loc, "total_completion_tokens", stats, findings)
+        for k, reported_ct in ct_matches:
+            stats["checks"] += 1
+            if reported_ct == sum_ct:
+                stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "total_completion_tokens", "reported": reported_ct, "recomputed": sum_ct})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"Completion token sum mismatch: reported {reported_ct} != sum(ct) {sum_ct}",
+                        details={"reported": reported_ct, "recomputed": sum_ct},
+                    )
+                )
+        _check_rate_aliases(
+            container,
+            _COMPLETION_RATE_KEYS,
+            wall_matches,
+            sum_ct,
+            loc,
+            "aggregate_completion_tok_s",
+            stats,
+            findings,
+            verified,
+        )
+    else:
+        for k, rep_val in (*ct_matches, *ct_rate_matches):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=(
+                        f"Asserted numeric completion metric {k}={rep_val} cannot be verified: "
+                        f"{len(missing_ct_indices)}/{n} request record(s) have missing/null/malformed completion_tokens"
+                    ),
+                    details={"reported": rep_val, "missing_indices": missing_ct_indices[:8], "total_records": n},
+                )
+            )
+
+    # 2b. Prompt token sum + ALL prompt end-to-end input goodput rate aliases (NOT isolated prefill!)
+    pts = [_extract_req_prompt_tokens(r) for r in records]
+    missing_pt_indices = [idx for idx, v in enumerate(pts) if v is None]
+    sum_pt: int | None = sum(int(v) for v in pts if v is not None) if not missing_pt_indices else None
+    pt_matches = _all_present_ints(container, _PT_SUM_KEYS)
+    pt_rate_matches = _all_present_nums(container, _PROMPT_RATE_KEYS)
+    if sum_pt is not None:
+        _check_duplicate_aliases_consistent(pt_matches, loc, "total_prompt_tokens", stats, findings)
+        for k, reported_pt in pt_matches:
+            stats["checks"] += 1
+            if reported_pt == sum_pt:
+                stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "total_prompt_tokens", "reported": reported_pt, "recomputed": sum_pt})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"Prompt token sum mismatch: reported {reported_pt} != sum(pt) {sum_pt}",
+                        details={"reported": reported_pt, "recomputed": sum_pt},
+                    )
+                )
+        _check_rate_aliases(
+            container,
+            _PROMPT_RATE_KEYS,
+            wall_matches,
+            sum_pt,
+            loc,
+            "e2e_input_goodput_tok_s",
+            stats,
+            findings,
+            verified,
+        )
+    else:
+        for k, rep_val in (*pt_matches, *pt_rate_matches):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=(
+                        f"Asserted numeric prompt metric {k}={rep_val} cannot be verified: "
+                        f"{len(missing_pt_indices)}/{n} request record(s) have missing/null/malformed prompt_tokens"
+                    ),
+                    details={"reported": rep_val, "missing_indices": missing_pt_indices[:8], "total_records": n},
+                )
+            )
+
+    # 3. Pass count checks (all present aliases)
+    passes = [_extract_req_passed(r) for r in records]
+    recomputed_pass: int | None = sum(1 for v in passes if v is True) if all(v is not None for v in passes) else None
+    if recomputed_pass is not None:
+        pass_matches = _all_present_ints(container, _PASS_COUNT_KEYS)
+        _check_duplicate_aliases_consistent(pass_matches, loc, "pass_count", stats, findings)
+        for k, reported_pass in pass_matches:
+            stats["checks"] += 1
+            if reported_pass == recomputed_pass:
+                stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "pass_count", "reported": reported_pass, "recomputed": recomputed_pass})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"Pass count mismatch: reported {reported_pass} != recomputed {recomputed_pass}",
+                        details={"reported": reported_pass, "recomputed": recomputed_pass},
+                    )
+                )
+
+    # 4. HTTP 200 count checks
+    statuses = [_extract_req_http_status(r) for r in records]
+    recomputed_200: int | None = sum(1 for v in statuses if v == 200) if all(v is not None for v in statuses) else None
+    if recomputed_200 is not None:
+        http_matches = _all_present_ints(container, _HTTP_200_KEYS)
+        _check_duplicate_aliases_consistent(http_matches, loc, "http_200_count", stats, findings)
+        for k, reported_200 in http_matches:
+            stats["checks"] += 1
+            if reported_200 == recomputed_200:
+                stats["passed"] += 1
+                verified.append({"location": f"{loc}.{k}", "metric": "http_200_count", "reported": reported_200, "recomputed": recomputed_200})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"HTTP 200 count mismatch: reported {reported_200} != recomputed {recomputed_200}",
+                        details={"reported": reported_200, "recomputed": recomputed_200},
+                    )
+                )
+
+    # 5. Error count checks
+    errs = [_extract_req_has_error(r) for r in records]
+    recomputed_err: int | None = sum(1 for v in errs if v is True) if all(v is not None for v in errs) else None
+    if recomputed_err is not None:
+        err_matches = _all_present_ints(container, _ERROR_COUNT_KEYS)
+        _check_duplicate_aliases_consistent(err_matches, loc, "error_count", stats, findings)
+        for k, reported_err in err_matches:
+            stats["checks"] += 1
+            if reported_err == recomputed_err:
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{k}",
+                        message=f"Error count mismatch: reported {reported_err} != recomputed {recomputed_err}",
+                        details={"reported": reported_err, "recomputed": recomputed_err},
+                    )
+                )
+
+    # 6. Cross-check paired summary block (top-level prefixed/unprefixed `$.summary` OR sibling `burst_summary`)
+    if isinstance(extra_summary, dict) and extra_summary:
+        kmap = summary_key_map or {}
+
+        def _s_loc(norm_k: str) -> str:
+            return f"{summary_loc}.{kmap.get(norm_k, norm_k)}"
+
+        sum_wall_matches = _all_present_nums(extra_summary, _WALL_S_KEYS)
+        _check_duplicate_aliases_consistent(sum_wall_matches, summary_loc, "summary_wall_s", stats, findings, is_float=True)
+        # If BOTH summary wall and container wall exist, they MUST agree!
+        if sum_wall_matches and wall_matches:
+            swk, swv = sum_wall_matches[0]
+            cwk, cwv = wall_matches[0]
+            stats["checks"] += 1
+            if abs(swv - cwv) <= max(0.01, 0.002 * max(abs(swv), abs(cwv))):
+                stats["passed"] += 1
+                verified.append({"location": _s_loc(swk), "metric": "summary_wall_s", "reported": swv, "recomputed": cwv})
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(swk),
+                        message=f"Summary wall_s contradicts {loc}.{cwk}: summary={swv} vs raw={cwv}",
+                        details={"summary": swv, "raw": cwv},
+                    )
+                )
+
+        eff_walls = sum_wall_matches if sum_wall_matches else wall_matches
+
+        sum_ct_ints = _all_present_ints(extra_summary, _CT_SUM_KEYS)
+        sum_ct_rates = _all_present_nums(extra_summary, _COMPLETION_RATE_KEYS)
+        if sum_ct is not None:
+            for k, rep_ct in sum_ct_ints:
+                stats["checks"] += 1
+                if rep_ct == sum_ct:
+                    stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_completion_tokens", "reported": rep_ct, "recomputed": sum_ct})
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=_s_loc(k),
+                            message=f"Summary completion token sum mismatch: reported {rep_ct} != sum(ct) {sum_ct}",
+                            details={"reported": rep_ct, "recomputed": sum_ct},
+                        )
+                    )
+            if sum_ct_rates:
+                # Re-map keys so findings/verified cite exact summary field names!
+                remapped = {kmap.get(k, k): v for k, v in sum_ct_rates}
+                _check_rate_aliases(
+                    remapped,
+                    tuple(remapped.keys()),
+                    eff_walls,
+                    sum_ct,
+                    summary_loc,
+                    "summary_aggregate_completion_tok_s",
+                    stats,
+                    findings,
+                    verified,
+                )
+        else:
+            for k, rep_val in (*sum_ct_ints, *sum_ct_rates):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(k),
+                        message=(
+                            f"Asserted summary completion metric {_s_loc(k)}={rep_val} cannot be verified: "
+                            f"{len(missing_ct_indices)}/{n} request record(s) have missing/null/malformed completion_tokens"
+                        ),
+                        details={"reported": rep_val, "missing_indices": missing_ct_indices[:8], "total_records": n},
+                    )
+                )
+
+        sum_pt_ints = _all_present_ints(extra_summary, _PT_SUM_KEYS)
+        sum_pt_rates = _all_present_nums(extra_summary, _PROMPT_RATE_KEYS)
+        if sum_pt is not None:
+            for k, rep_pt in sum_pt_ints:
+                stats["checks"] += 1
+                if rep_pt == sum_pt:
+                    stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_prompt_tokens", "reported": rep_pt, "recomputed": sum_pt})
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=_s_loc(k),
+                            message=f"Summary prompt token sum mismatch: reported {rep_pt} != sum(pt) {sum_pt}",
+                            details={"reported": rep_pt, "recomputed": sum_pt},
+                        )
+                    )
+            if sum_pt_rates:
+                remapped_p = {kmap.get(k, k): v for k, v in sum_pt_rates}
+                _check_rate_aliases(
+                    remapped_p,
+                    tuple(remapped_p.keys()),
+                    eff_walls,
+                    sum_pt,
+                    summary_loc,
+                    "summary_e2e_input_goodput_tok_s",
+                    stats,
+                    findings,
+                    verified,
+                )
+        else:
+            for k, rep_val in (*sum_pt_ints, *sum_pt_rates):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(k),
+                        message=(
+                            f"Asserted summary prompt metric {_s_loc(k)}={rep_val} cannot be verified: "
+                            f"{len(missing_pt_indices)}/{n} request record(s) have missing/null/malformed prompt_tokens"
+                        ),
+                        details={"reported": rep_val, "missing_indices": missing_pt_indices[:8], "total_records": n},
+                    )
+                )
+
+        if recomputed_pass is not None:
+            for k, rep_pass in _all_present_ints(extra_summary, _PASS_COUNT_KEYS):
+                stats["checks"] += 1
+                if rep_pass == recomputed_pass:
+                    stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_pass_count", "reported": rep_pass, "recomputed": recomputed_pass})
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=_s_loc(k),
+                            message=f"Summary pass count mismatch: reported {rep_pass} != recomputed {recomputed_pass}",
+                            details={"reported": rep_pass, "recomputed": recomputed_pass},
+                        )
+                    )
+            # Check string `"K/N"` summary pass ratio (e.g. `part2_dp6_pass = "6/6"`, `post_fix_barrier48_pass = "48/48"`)
+            if isinstance(extra_summary.get("pass"), str):
+                m_ratio = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", extra_summary["pass"])
+                if m_ratio:
+                    rep_p, rep_n = int(m_ratio.group(1)), int(m_ratio.group(2))
+                    stats["checks"] += 1
+                    if rep_p == recomputed_pass and rep_n == n:
+                        stats["passed"] += 1
+                        verified.append({
+                            "location": _s_loc("pass"),
+                            "metric": "summary_pass_ratio",
+                            "reported": extra_summary["pass"],
+                            "recomputed": f"{recomputed_pass}/{n}",
+                        })
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=_s_loc("pass"),
+                                message=f"Summary pass ratio mismatch: reported {extra_summary['pass']!r} != {recomputed_pass}/{n}",
+                                details={"reported": extra_summary["pass"], "recomputed": f"{recomputed_pass}/{n}"},
+                            )
+                        )
+
+        if recomputed_200 is not None:
+            for k, rep_200 in _all_present_ints(extra_summary, _HTTP_200_KEYS):
+                stats["checks"] += 1
+                if rep_200 == recomputed_200:
+                    stats["passed"] += 1
+                    verified.append({"location": _s_loc(k), "metric": "summary_http_200_count", "reported": rep_200, "recomputed": recomputed_200})
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=_s_loc(k),
+                            message=f"Summary HTTP 200 count mismatch: reported {rep_200} != recomputed {recomputed_200}",
+                            details={"reported": rep_200, "recomputed": recomputed_200},
+                        )
+                    )
+
+
+def _verify_close(
+    reported: float,
+    recomputed: float,
+    tol: float,
+    loc: str,
+    metric: str,
+    detail_msg: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    stats["checks"] += 1
+    if abs(recomputed - reported) <= tol:
+        stats["passed"] += 1
+        verified.append({
+            "location": loc,
+            "metric": metric,
+            "reported": reported,
+            "recomputed": round(recomputed, 4),
+        })
+    else:
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=loc,
+                message=f"{metric} mismatch: {detail_msg} (reported {reported:.4f} != recomputed {recomputed:.4f})",
+                details={
+                    "reported": reported,
+                    "recomputed": round(recomputed, 6),
+                    "tolerance": round(tol, 6),
+                },
+            )
+        )
+
+
+def _check_multiturn_agent_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify multi-turn agent receipts (`turns`, `ttft_speedups_vs_t1_cold`, `ttft_speedups_vs_projected_cold`)."""
+    turns = node.get("turns")
+    if not (isinstance(turns, list) and turns and all(isinstance(t, dict) for t in turns)):
+        return
+
+    turn_by_num: dict[int, dict[str, Any]] = {}
+    for idx, t in enumerate(turns):
+        tloc = f"{loc}.turns[{idx}]"
+        tnum = t.get("turn") if _is_int(t.get("turn")) else idx + 1
+        turn_by_num[int(tnum)] = t
+
+        ttft_ms = t.get("ttft_ms")
+        dec_ms = t.get("decode_span_ms")
+        total_ms = t.get("total_ms")
+        if _is_num(ttft_ms) and _is_num(dec_ms) and _is_num(total_ms):
+            recomp_total = float(ttft_ms) + float(dec_ms)
+            _verify_close(
+                float(total_ms),
+                recomp_total,
+                max(1.0, 0.01 * abs(float(total_ms))),
+                f"{tloc}.total_ms",
+                "turn_total_ms",
+                "ttft_ms + decode_span_ms",
+                stats,
+                findings,
+                verified,
+            )
+
+        if "sustained_decode_tok_s_excl_first" in t and _is_num(t["sustained_decode_tok_s_excl_first"]):
+            rep_dec = float(t["sustained_decode_tok_s_excl_first"])
+            ct = _extract_req_completion_tokens(t)
+            if ct is None or ct <= 1 or not _is_num(dec_ms) or float(dec_ms) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.sustained_decode_tok_s_excl_first",
+                        message=(
+                            f"Asserted sustained_decode_tok_s_excl_first={rep_dec} has invalid "
+                            f"completion_tokens ({ct}) or decode_span_ms ({dec_ms})"
+                        ),
+                        details={"reported": rep_dec, "completion_tokens": ct, "decode_span_ms": dec_ms},
+                    )
+                )
+            else:
+                recomp_dec = (ct - 1) / (float(dec_ms) / 1000.0)
+                _verify_close(
+                    rep_dec,
+                    recomp_dec,
+                    max(0.1, 0.005 * abs(rep_dec)),
+                    f"{tloc}.sustained_decode_tok_s_excl_first",
+                    "turn_sustained_decode_tok_s",
+                    f"({ct}-1)/({float(dec_ms):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        if "cached_pct" in t and _is_num(t["cached_pct"]):
+            rep_cp = float(t["cached_pct"])
+            pt = _extract_req_prompt_tokens(t)
+            ctok = t.get("cached_tokens")
+            if pt is None or pt <= 0 or not _is_int(ctok) or int(ctok) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.cached_pct",
+                        message=f"Asserted cached_pct={rep_cp} has invalid prompt_tokens ({pt}) or cached_tokens ({ctok})",
+                    )
+                )
+            else:
+                recomp_cp = 100.0 * int(ctok) / pt
+                _verify_close(
+                    rep_cp,
+                    recomp_cp,
+                    0.15,
+                    f"{tloc}.cached_pct",
+                    "turn_cached_pct",
+                    f"100*{ctok}/{pt}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    # ttft_speedups_vs_t1_cold (e.g., Wave EC 64K/252K/EP4 & Wave EE 504K)
+    sp_cold = node.get("ttft_speedups_vs_t1_cold")
+    if isinstance(sp_cold, dict):
+        t1 = turn_by_num.get(1)
+        t1_ttft = float(t1["ttft_ms"]) if isinstance(t1, dict) and _is_num(t1.get("ttft_ms")) else None
+        for sk, sval in sp_cold.items():
+            m = re.fullmatch(r"t(\d+)_speedup_vs_t1_cold", str(sk))
+            if not m or not _is_num(sval):
+                continue
+            tk_num = int(m.group(1))
+            tk = turn_by_num.get(tk_num)
+            tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
+            if t1_ttft is None or t1_ttft <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.ttft_speedups_vs_t1_cold.{sk}",
+                        message=f"Asserted {sk}={sval} has invalid T1 ({t1_ttft}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                    )
+                )
+            else:
+                recomp_sp = t1_ttft / tk_ttft
+                _verify_close(
+                    float(sval),
+                    recomp_sp,
+                    max(0.05, 0.005 * abs(float(sval))),
+                    f"{loc}.ttft_speedups_vs_t1_cold.{sk}",
+                    "ttft_speedup_vs_t1_cold",
+                    f"T1({t1_ttft:.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    # ttft_speedups_vs_projected_cold (e.g., Wave EB/EC unified 4-header session cache)
+    sp_proj = node.get("ttft_speedups_vs_projected_cold")
+    if isinstance(sp_proj, dict):
+        t1 = turn_by_num.get(1)
+        if isinstance(t1, dict) and _is_num(sp_proj.get("t1_ms_per_prompt_tok")):
+            t1_ttft = t1.get("ttft_ms")
+            t1_pt = _extract_req_prompt_tokens(t1)
+            if _is_num(t1_ttft) and t1_pt and t1_pt > 0:
+                _verify_close(
+                    float(sp_proj["t1_ms_per_prompt_tok"]),
+                    float(t1_ttft) / t1_pt,
+                    0.005,
+                    f"{loc}.ttft_speedups_vs_projected_cold.t1_ms_per_prompt_tok",
+                    "t1_ms_per_prompt_tok",
+                    f"{float(t1_ttft):.2f}/{t1_pt}",
+                    stats,
+                    findings,
+                    verified,
+                )
+        for sk, sval in sp_proj.items():
+            m = re.fullmatch(r"t(\d+)_speedup_vs_projected_cold", str(sk))
+            if not m or not _is_num(sval):
+                continue
+            tk_num = int(m.group(1))
+            proj_ms = sp_proj.get(f"t{tk_num}_projected_cold_ttft_ms")
+            tk = turn_by_num.get(tk_num)
+            tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
+            if not _is_num(proj_ms) or float(proj_ms) <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
+                        message=f"Asserted {sk}={sval} has invalid projected ({proj_ms}) or T{tk_num} ({tk_ttft}) ttft_ms",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(sval),
+                    float(proj_ms) / tk_ttft,
+                    max(0.05, 0.005 * abs(float(sval))),
+                    f"{loc}.ttft_speedups_vs_projected_cold.{sk}",
+                    "ttft_speedup_vs_projected_cold",
+                    f"proj({float(proj_ms):.2f}ms)/T{tk_num}({tk_ttft:.2f}ms)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def _check_baseline_speedups_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify baseline-vs-current speedup/delta ratios (e.g., Wave EC 6x Muse 2.55x, Wave DX 48-slot +4.38%)."""
+    baselines: dict[str, dict[str, Any]] = {}
+    for k, v in node.items():
+        if isinstance(v, dict):
+            m = re.fullmatch(r"(?:pre_ec_baseline|baseline_ref)_([A-Za-z0-9_]+)", str(k))
+            if m:
+                baselines[m.group(1)] = v
+
+    if not baselines:
+        return
+
+    # Case A: turn_summaries + speedups vs baseline
+    ts_list = node.get("turn_summaries")
+    speedups = node.get("speedups")
+    if isinstance(ts_list, list) and isinstance(speedups, dict):
+        turn_map = {int(t["turn"]): t for t in ts_list if isinstance(t, dict) and _is_int(t.get("turn"))}
+        for sk, sval in speedups.items():
+            if not _is_num(sval):
+                continue
+            m_ttft = re.fullmatch(r"t(\d+)_vs_([A-Za-z0-9_]+)_ttft_speedup", str(sk))
+            if m_ttft and m_ttft.group(2) in baselines:
+                tnum = int(m_ttft.group(1))
+                b_turn = baselines[m_ttft.group(2)].get(f"t{tnum}")
+                c_turn = turn_map.get(tnum)
+                b_ms = b_turn.get("mean_ttft_ms") if isinstance(b_turn, dict) else None
+                c_ms = c_turn.get("mean_ttft_ms") if isinstance(c_turn, dict) else None
+                if not _is_num(b_ms) or not _is_num(c_ms) or float(c_ms) <= 0.0:
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.speedups.{sk}",
+                            message=f"Asserted {sk}={sval} has invalid baseline ({b_ms}) or current ({c_ms}) mean_ttft_ms",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(sval),
+                        float(b_ms) / float(c_ms),
+                        max(0.02, 0.005 * abs(float(sval))),
+                        f"{loc}.speedups.{sk}",
+                        "ttft_speedup_vs_baseline",
+                        f"base_t{tnum}({float(b_ms):.2f}ms)/cur_t{tnum}({float(c_ms):.2f}ms)",
+                        stats,
+                        findings,
+                        verified,
+                    )
+                continue
+
+            m_wall = re.fullmatch(r"t(\d+)_vs_([A-Za-z0-9_]+)_wall_reduction_pct", str(sk))
+            if m_wall and m_wall.group(2) in baselines:
+                tnum = int(m_wall.group(1))
+                b_turn = baselines[m_wall.group(2)].get(f"t{tnum}")
+                c_turn = turn_map.get(tnum)
+                b_w = b_turn.get("wall_s") if isinstance(b_turn, dict) else None
+                c_w = c_turn.get("wall_s") if isinstance(c_turn, dict) else None
+                if not _is_num(b_w) or float(b_w) <= 0.0 or not _is_num(c_w):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.speedups.{sk}",
+                            message=f"Asserted {sk}={sval} has invalid baseline ({b_w}) or current ({c_w}) wall_s",
+                        )
+                    )
+                else:
+                    recomp_red = (1.0 - float(c_w) / float(b_w)) * 100.0
+                    _verify_close(
+                        float(sval),
+                        recomp_red,
+                        0.15,
+                        f"{loc}.speedups.{sk}",
+                        "wall_reduction_pct_vs_baseline",
+                        f"(1 - {float(c_w):.3f}/{float(b_w):.3f})*100",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+    # Case B: agg_tok_s_delta_pct_vs_<ref> vs baseline_ref_<ref>.agg_tok_s
+    cur_rate = _first_present_num(node, _COMPLETION_RATE_KEYS)
+    for k, v in node.items():
+        m_delta = re.fullmatch(r"agg_tok_s_delta_pct_vs_([A-Za-z0-9_]+)", str(k))
+        if not m_delta or not _is_num(v) or m_delta.group(1) not in baselines:
+            continue
+        base_agg = baselines[m_delta.group(1)].get("agg_tok_s")
+        if cur_rate is None or not _is_num(base_agg) or float(base_agg) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=f"Asserted {k}={v} has invalid current rate ({cur_rate}) or baseline agg_tok_s ({base_agg})",
+                )
+            )
+        else:
+            recomp_pct = ((cur_rate[1] - float(base_agg)) / float(base_agg)) * 100.0
+            _verify_close(
+                float(v),
+                recomp_pct,
+                0.15,
+                f"{loc}.{k}",
+                "agg_tok_s_delta_pct_vs_baseline",
+                f"({cur_rate[1]:.2f}-{float(base_agg):.2f})/{float(base_agg):.2f}*100",
+                stats,
+                findings,
+                verified,
+            )
+
+
+def _check_vision_abba_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify Wave 3 / Wave 4 ABBA vision summaries against raw ABBA legs and speedup ratios."""
+    legs = node.get("legs")
+    summ = node.get("summary")
+    if isinstance(legs, list) and legs and isinstance(summ, dict):
+        if all(isinstance(lg, dict) and isinstance(lg.get("cases"), dict) for lg in legs):
+            for res, row in summ.items():
+                if not isinstance(row, dict):
+                    continue
+                rloc = f"{loc}.summary.{res}"
+                b_cold: list[float] = []
+                n_cold: list[float] = []
+                b_seq: list[float] = []
+                n_seq: list[float] = []
+                for lg in legs:
+                    lbl = str(lg.get("label") or lg.get("leg") or "").lower()
+                    case = lg["cases"].get(res)
+                    if not isinstance(case, dict):
+                        continue
+                    if lbl.startswith("base"):
+                        if _is_num(case.get("encode_cold_ms")):
+                            b_cold.append(float(case["encode_cold_ms"]))
+                        if _is_num(case.get("seq_burst_reuse_avg_ms")):
+                            b_seq.append(float(case["seq_burst_reuse_avg_ms"]))
+                    elif lbl.startswith("new"):
+                        if _is_num(case.get("encode_cold_ms")):
+                            n_cold.append(float(case["encode_cold_ms"]))
+                        if _is_num(case.get("seq_burst_reuse_avg_ms")):
+                            n_seq.append(float(case["seq_burst_reuse_avg_ms"]))
+
+                for rep_key, vals, metric_name in (
+                    ("base_encode_cold_ms", b_cold, "abba_base_encode_cold_ms"),
+                    ("new_encode_cold_ms", n_cold, "abba_new_encode_cold_ms"),
+                    ("base_seq_avg_ms", b_seq, "abba_base_seq_avg_ms"),
+                    ("new_seq_avg_ms", n_seq, "abba_new_seq_avg_ms"),
+                ):
+                    if rep_key in row and _is_num(row[rep_key]):
+                        if not vals:
+                            stats["checks"] += 1
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=f"{rloc}.{rep_key}",
+                                    message=f"Asserted {rep_key}={row[rep_key]} has no matching raw ABBA leg values",
+                                )
+                            )
+                        else:
+                            mean_v = sum(vals) / len(vals)
+                            _verify_close(
+                                float(row[rep_key]),
+                                mean_v,
+                                max(0.05, 0.005 * abs(mean_v)),
+                                f"{rloc}.{rep_key}",
+                                metric_name,
+                                f"mean({vals})",
+                                stats,
+                                findings,
+                                verified,
+                            )
+
+                # Verify cold_speedup_x and seq_speedup_x / seq_avg_speedup_x
+                if "cold_speedup_x" in row and _is_num(row["cold_speedup_x"]):
+                    b_v = row.get("base_encode_cold_ms")
+                    n_v = row.get("new_encode_cold_ms")
+                    if not _is_num(b_v) or not _is_num(n_v) or float(n_v) <= 0.0:
+                        stats["checks"] += 1
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{rloc}.cold_speedup_x",
+                                message=f"Asserted cold_speedup_x={row['cold_speedup_x']} has invalid base ({b_v}) or new ({n_v}) encode_cold_ms",
+                            )
+                        )
+                    else:
+                        _verify_close(
+                            float(row["cold_speedup_x"]),
+                            float(b_v) / float(n_v),
+                            max(0.005, 0.003 * abs(float(row["cold_speedup_x"]))),
+                            f"{rloc}.cold_speedup_x",
+                            "abba_cold_speedup_x",
+                            f"{float(b_v):.3f}/{float(n_v):.3f}",
+                            stats,
+                            findings,
+                            verified,
+                        )
+
+                for seq_sp_key in ("seq_speedup_x", "seq_avg_speedup_x"):
+                    if seq_sp_key in row and _is_num(row[seq_sp_key]):
+                        b_v = row.get("base_seq_avg_ms")
+                        n_v = row.get("new_seq_avg_ms")
+                        if not _is_num(b_v) or not _is_num(n_v) or float(n_v) <= 0.0:
+                            stats["checks"] += 1
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=f"{rloc}.{seq_sp_key}",
+                                    message=f"Asserted {seq_sp_key}={row[seq_sp_key]} has invalid base ({b_v}) or new ({n_v}) seq_avg_ms",
+                                )
+                            )
+                        else:
+                            _verify_close(
+                                float(row[seq_sp_key]),
+                                float(b_v) / float(n_v),
+                                max(0.005, 0.003 * abs(float(row[seq_sp_key]))),
+                                f"{rloc}.{seq_sp_key}",
+                                "abba_seq_speedup_x",
+                                f"{float(b_v):.3f}/{float(n_v):.3f}",
+                                stats,
+                                findings,
+                                verified,
+                            )
+
+    # Also verify lossless anchor token count & digest consistency if present
+    if (
+        isinstance(node.get("raw_token_ids"), list)
+        and _is_int(node.get("tokens_checked"))
+    ):
+        stats["checks"] += 1
+        actual_len = len(node["raw_token_ids"])
+        if actual_len == int(node["tokens_checked"]):
+            stats["passed"] += 1
+            verified.append({
+                "location": f"{loc}.tokens_checked",
+                "metric": "anchor_tokens_checked",
+                "reported": int(node["tokens_checked"]),
+                "recomputed": actual_len,
+            })
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.tokens_checked",
+                    message=f"Anchor tokens_checked mismatch: reported {node['tokens_checked']} != len(raw_token_ids) {actual_len}",
+                )
+            )
+    if (
+        isinstance(node.get("expected"), str)
+        and isinstance(node.get("actual"), str)
+        and isinstance(node.get("exact_match"), bool)
+    ):
+        stats["checks"] += 1
+        expected_bool = node["expected"] == node["actual"]
+        if expected_bool == node["exact_match"]:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.exact_match",
+                    message=f"Anchor exact_match={node['exact_match']} contradicts expected==actual ({expected_bool})",
+                )
+            )
+
+
+def _check_dspark_spec_pair_row(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify paired s0 vs s5 DSpark rows and single-arm run rows (504K / 1M 50.66 tok/s / EP4)."""
+    # Single-arm raw run check (prefill_ms -> prefill_tok_s, decode_ms -> decode_tok_s)
+    pt = node.get("prompt_tokens")
+    gc = node.get("generated_count")
+    if "prefill_tok_s" in node and _is_num(node["prefill_tok_s"]) and "prefill_ms" in node and "prompt_tokens" in node:
+        ms_v = node.get("prefill_ms")
+        if not _is_int(pt) or int(pt) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.prefill_tok_s",
+                    message=f"Asserted prefill_tok_s={node['prefill_tok_s']} has invalid prompt_tokens ({pt}) or prefill_ms ({ms_v})",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["prefill_tok_s"]),
+                int(pt) / (float(ms_v) / 1000.0),
+                max(0.5, 0.005 * abs(float(node["prefill_tok_s"]))),
+                f"{loc}.prefill_tok_s",
+                "arm_prefill_tok_s",
+                f"{pt}/({float(ms_v):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+    if "decode_tok_s" in node and _is_num(node["decode_tok_s"]) and "decode_ms" in node and "generated_count" in node:
+        ms_v = node.get("decode_ms")
+        if not _is_int(gc) or int(gc) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.decode_tok_s",
+                    message=f"Asserted decode_tok_s={node['decode_tok_s']} has invalid generated_count ({gc}) or decode_ms ({ms_v})",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["decode_tok_s"]),
+                int(gc) / (float(ms_v) / 1000.0),
+                max(0.05, 0.005 * abs(float(node["decode_tok_s"]))),
+                f"{loc}.decode_tok_s",
+                "arm_decode_tok_s",
+                f"{gc}/({float(ms_v):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+
+    has_pair = (
+        "s0_decode_tok_s" in node
+        or "s5_decode_tok_s" in node
+        or "s0_prefill_tok_s" in node
+        or "s5_prefill_tok_s" in node
+    )
+    if not has_pair:
+        return
+
+    for prefix in ("s0", "s5"):
+        pf_rate_k = f"{prefix}_prefill_tok_s"
+        pf_ms_k = f"{prefix}_prefill_ms"
+        if pf_rate_k in node and _is_num(node[pf_rate_k]) and pf_ms_k in node:
+            ms_v = node.get(pf_ms_k)
+            if not _is_int(pt) or int(pt) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{pf_rate_k}",
+                        message=f"Asserted {pf_rate_k}={node[pf_rate_k]} has invalid prompt_tokens ({pt}) or {pf_ms_k} ({ms_v})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[pf_rate_k]),
+                    int(pt) / (float(ms_v) / 1000.0),
+                    max(0.5, 0.005 * abs(float(node[pf_rate_k]))),
+                    f"{loc}.{pf_rate_k}",
+                    f"dspark_{prefix}_prefill_tok_s",
+                    f"{pt}/({float(ms_v):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+        dec_rate_k = f"{prefix}_decode_tok_s"
+        dec_ms_k = f"{prefix}_decode_ms"
+        if dec_rate_k in node and _is_num(node[dec_rate_k]) and dec_ms_k in node:
+            ms_v = node.get(dec_ms_k)
+            if not _is_int(gc) or int(gc) <= 0 or not _is_num(ms_v) or float(ms_v) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{dec_rate_k}",
+                        message=f"Asserted {dec_rate_k}={node[dec_rate_k]} has invalid generated_count ({gc}) or {dec_ms_k} ({ms_v})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[dec_rate_k]),
+                    int(gc) / (float(ms_v) / 1000.0),
+                    max(0.05, 0.005 * abs(float(node[dec_rate_k]))),
+                    f"{loc}.{dec_rate_k}",
+                    f"dspark_{prefix}_decode_tok_s",
+                    f"{gc}/({float(ms_v):.2f}ms/1000)",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    if "decode_speedup" in node and _is_num(node["decode_speedup"]):
+        d0 = node.get("s0_decode_tok_s")
+        d5 = node.get("s5_decode_tok_s")
+        if not _is_num(d0) or float(d0) <= 0.0 or not _is_num(d5) or float(d5) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.decode_speedup",
+                    message=f"Asserted decode_speedup={node['decode_speedup']} has invalid s0 ({d0}) or s5 ({d5}) decode_tok_s",
+                )
+            )
+        else:
+            _verify_close(
+                float(node["decode_speedup"]),
+                float(d5) / float(d0),
+                max(0.02, 0.008 * abs(float(node["decode_speedup"]))),
+                f"{loc}.decode_speedup",
+                "dspark_decode_speedup",
+                f"{float(d5):.2f}/{float(d0):.2f}",
+                stats,
+                findings,
+                verified,
+            )
+
+    if (
+        isinstance(node.get("sha256_s0"), str)
+        and isinstance(node.get("sha256_s5"), str)
+        and isinstance(node.get("bit_exact_s5_eq_s0"), bool)
+    ):
+        stats["checks"] += 1
+        eq = node["sha256_s0"] == node["sha256_s5"]
+        if eq == node["bit_exact_s5_eq_s0"]:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.bit_exact_s5_eq_s0",
+                    message=f"bit_exact_s5_eq_s0={node['bit_exact_s5_eq_s0']} contradicts sha256_s0==sha256_s5 ({eq})",
+                )
+            )
+
+    ds = node.get("dspark_stats")
+    if isinstance(ds, dict):
+        drafted = ds.get("drafted")
+        accepted = ds.get("accepted")
+        steps = ds.get("verify_steps")
+        if "accept_pct" in ds and _is_num(ds["accept_pct"]):
+            if not _is_int(drafted) or int(drafted) <= 0 or not _is_int(accepted) or int(accepted) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.dspark_stats.accept_pct",
+                        message=f"Asserted accept_pct={ds['accept_pct']} has invalid accepted ({accepted}) or drafted ({drafted})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(ds["accept_pct"]),
+                    100.0 * int(accepted) / int(drafted),
+                    0.15,
+                    f"{loc}.dspark_stats.accept_pct",
+                    "dspark_accept_pct",
+                    f"100*{accepted}/{drafted}",
+                    stats,
+                    findings,
+                    verified,
+                )
+        if "tok_per_step" in ds and _is_num(ds["tok_per_step"]):
+            if not _is_int(steps) or int(steps) <= 0 or not _is_int(accepted) or int(accepted) < 0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.dspark_stats.tok_per_step",
+                        message=f"Asserted tok_per_step={ds['tok_per_step']} has invalid accepted ({accepted}) or verify_steps ({steps})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(ds["tok_per_step"]),
+                    (int(accepted) + int(steps)) / int(steps),
+                    0.05,
+                    f"{loc}.dspark_stats.tok_per_step",
+                    "dspark_tok_per_step",
+                    f"({accepted}+{steps})/{steps}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def _check_tp2_parity_row(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Verify TP2-vs-TP1 prefill & decode speedup rows (e.g., Muse TP2 128K anchor)."""
+    for kind, k1, k2, ksp in (
+        ("tp2_vs_tp1_pf_speedup", "tp1_pf_tok_s", "tp2_pf_tok_s", "tp2_vs_tp1_pf_speedup"),
+        ("tp2_vs_tp1_dec_speedup", "tp1_dec_tok_s", "tp2_dec_tok_s", "tp2_vs_tp1_dec_speedup"),
+    ):
+        if ksp in node and _is_num(node[ksp]):
+            v1 = node.get(k1)
+            v2 = node.get(k2)
+            if not _is_num(v1) or float(v1) <= 0.0 or not _is_num(v2) or float(v2) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.{ksp}",
+                        message=f"Asserted {ksp}={node[ksp]} has invalid {k1} ({v1}) or {k2} ({v2})",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(node[ksp]),
+                    float(v2) / float(v1),
+                    max(0.01, 0.005 * abs(float(node[ksp]))),
+                    f"{loc}.{ksp}",
+                    kind,
+                    f"{float(v2):.2f}/{float(v1):.2f}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
+    """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
+    stats = {"checks": 0, "passed": 0}
+    findings: list[AuditFinding] = []
+    verified: list[dict[str, Any]] = []
+
+    top_summary = data.get("summary") if isinstance(data, dict) and isinstance(data.get("summary"), dict) else None
+
+    def _walk(node: Any, loc: str) -> None:
+        if isinstance(node, dict):
+            sibling_summary = (
+                node.get("burst_summary")
+                if isinstance(node.get("burst_summary"), dict)
+                else (node.get("summary") if isinstance(node.get("summary"), dict) and loc != "$" else None)
+            )
+            for list_key in (
+                "requests",
+                "burst_requests",
+                "records",
+                "per_req",
+                "results",
+                "runs",
+                "trials",
+                "items",
+                "samples",
+                "raw",
+                "turns",
+            ):
+                val = node.get(list_key)
+                if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                    extra: dict[str, Any] | None = None
+                    s_map: dict[str, str] | None = None
+                    s_loc = f"{loc}.burst_summary" if isinstance(node.get("burst_summary"), dict) else f"{loc}.summary"
+                    if sibling_summary is not None:
+                        extra = sibling_summary
+                    elif top_summary is not None and loc == "$":
+                        extra = top_summary
+                        s_loc = "$.summary"
+                    elif top_summary is not None and loc.startswith("$.") and loc.count(".") == 1:
+                        top_key = loc[2:]
+                        prefixes = _derive_summary_prefixes(top_key)
+                        view, orig_map = _extract_prefixed_summary_view(top_summary, prefixes)
+                        if view:
+                            extra = view
+                            s_map = orig_map
+                            s_loc = "$.summary"
+                    _recompute_container_vs_records(
+                        node,
+                        val,
+                        loc,
+                        stats,
+                        findings,
+                        verified,
+                        extra_summary=extra,
+                        summary_key_map=s_map,
+                        summary_loc=s_loc,
+                    )
+            _check_multiturn_agent_block(node, loc, stats, findings, verified)
+            _check_baseline_speedups_block(node, loc, stats, findings, verified)
+            _check_vision_abba_block(node, loc, stats, findings, verified)
+            _check_dspark_spec_pair_row(node, loc, stats, findings, verified)
+            _check_tp2_parity_row(node, loc, stats, findings, verified)
+            for k, v in node.items():
+                _walk(v, f"{loc}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk(item, f"{loc}[{i}]")
+
+    _walk(data, "$")
+    return stats["checks"], stats["passed"], findings, verified
+
+
+def _is_vision_receipt(rel_path: str, data: Any) -> bool:
+    low = Path(rel_path).name.lower()
+    if any(tok in low for tok in ("vision", "w75m5g", "w75m5m", "w75m5gh")):
+        return True
+    if not isinstance(data, dict):
+        return False
+    # Check for explicit vision FPS/scope keys anywhere in top 2 levels.
+    vision_keys = {
+        "scope_summary",
+        "vit_only_fps",
+        "vit_gpu_fps",
+        "raw_frame_e2e_fps",
+        "raw_frame_e2e_fed_fps",
+        "committed_turn_fps",
+        "committed_turn_done_fps",
+        "frame_scope",
+    }
+    stack = [data]
+    seen = 0
+    while stack and seen < 200:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, dict):
+            if vision_keys.intersection(cur.keys()):
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur[:8]:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
+
+
+_FRESH_FULL_SCOPES = frozenset({"fresh_full_detail", "full", "full_detail"})
+_CACHE_SCOPES = frozenset({"exact_slice_cache", "slice_cache", "warm_cache", "warm_cached"})
+_ADAPTIVE_SCOPES = frozenset({"adaptive", "reduced_slice", "reduced_slices", "adaptive_reduced"})
+
+
+def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[AuditFinding]]:
+    """Enforce #790/#795 FPS stage separation and cohort non-mixing on vision receipts."""
+    if not _is_vision_receipt(rel_path, data):
+        return False, 0, []
+
+    checks = 0
+    findings: list[AuditFinding] = []
+
+    def _walk(node: Any, loc: str) -> None:
+        nonlocal checks
+        if isinstance(node, dict):
+            # 1. Explicit `scope_summary` contamination check (bench_vision.py contract)
+            if "scope_summary" in node and isinstance(node["scope_summary"], dict):
+                ss = node["scope_summary"]
+                checks += 1
+                if ss.get("contaminated") is True:
+                    findings.append(
+                        AuditFinding(
+                            check="vision_cohort",
+                            severity="error",
+                            location=f"{loc}.scope_summary.contaminated",
+                            message="#790/#795 scope_summary reports contaminated=True",
+                            details={"scope_summary": ss},
+                        )
+                    )
+                buckets = ss.get("buckets")
+                if isinstance(buckets, dict):
+                    checks += 1
+                    mixed_keys = [
+                        k for k in buckets
+                        if ("full" in k.lower() and ("adaptive" in k.lower() or "cache" in k.lower()))
+                    ]
+                    if mixed_keys:
+                        findings.append(
+                            AuditFinding(
+                                check="vision_cohort",
+                                severity="error",
+                                location=f"{loc}.scope_summary.buckets",
+                                message=f"#790/#795 mixed cohort bucket key(s): {mixed_keys}",
+                                details={"mixed_keys": mixed_keys},
+                            )
+                        )
+
+            # 2. Explicit `cohorts` container check: never mix full / exact_slice_cache / adaptive
+            if "cohorts" in node and isinstance(node["cohorts"], dict):
+                cohorts = node["cohorts"]
+                for cname, cval in cohorts.items():
+                    checks += 1
+                    clow = str(cname).lower()
+                    if isinstance(cval, dict):
+                        scopes_seen = set()
+                        runs = cval.get("runs") or cval.get("records") or cval.get("items")
+                        if isinstance(runs, list):
+                            for r in runs:
+                                if isinstance(r, dict):
+                                    sc = str(r.get("frame_scope") or r.get("cohort") or "").lower()
+                                    if sc:
+                                        scopes_seen.add(sc)
+                        if len(scopes_seen) > 1:
+                            findings.append(
+                                AuditFinding(
+                                    check="vision_cohort",
+                                    severity="error",
+                                    location=f"{loc}.cohorts.{cname}",
+                                    message=f"#790/#795 cohort {cname!r} mixes multiple scopes: {sorted(scopes_seen)}",
+                                    details={"cohort": cname, "scopes_seen": sorted(scopes_seen)},
+                                )
+                            )
+                        # Check bucket label vs contents
+                        if clow in _FRESH_FULL_SCOPES and scopes_seen.intersection(_CACHE_SCOPES | _ADAPTIVE_SCOPES):
+                            findings.append(
+                                AuditFinding(
+                                    check="vision_cohort",
+                                    severity="error",
+                                    location=f"{loc}.cohorts.{cname}",
+                                    message=f"#790/#795 fresh/full cohort {cname!r} contains cache/adaptive runs: {sorted(scopes_seen)}",
+                                    details={"cohort": cname, "scopes_seen": sorted(scopes_seen)},
+                                )
+                            )
+
+            # 3. Single run/record frame_scope consistency (adaptive / reduced / slice_cache != fresh_full_detail)
+            scope_val = node.get("frame_scope") or node.get("cohort")
+            if isinstance(scope_val, str) and scope_val.lower() in _FRESH_FULL_SCOPES:
+                checks += 1
+                is_adaptive = node.get("adaptive") is True
+                is_cache_hit = node.get("slice_cache_hit") is True or node.get("cache_hit") is True
+                eff_cap = node.get("effective_max_slice_nums")
+                if not _is_int(eff_cap):
+                    eff_cap = node.get("requested_max_slice_nums")
+                if is_adaptive:
+                    findings.append(
+                        AuditFinding(
+                            check="vision_cohort",
+                            severity="error",
+                            location=f"{loc}.frame_scope",
+                            message=f"#790/#795 run labeled {scope_val!r} has adaptive=True",
+                            details={"frame_scope": scope_val, "adaptive": True},
+                        )
+                    )
+                if is_cache_hit:
+                    findings.append(
+                        AuditFinding(
+                            check="vision_cohort",
+                            severity="error",
+                            location=f"{loc}.frame_scope",
+                            message=f"#790/#795 run labeled {scope_val!r} has slice/cache hit=True",
+                            details={"frame_scope": scope_val, "cache_hit": True},
+                        )
+                    )
+                if _is_int(eff_cap) and eff_cap < 9 and "minicpmo" in (rel_path.lower() + loc.lower()):
+                    findings.append(
+                        AuditFinding(
+                            check="vision_cohort",
+                            severity="error",
+                            location=f"{loc}.frame_scope",
+                            message=f"#790/#795 MiniCPM-o run labeled {scope_val!r} has reduced slice cap={eff_cap} (<9)",
+                            details={"frame_scope": scope_val, "cap": eff_cap},
+                        )
+                    )
+
+            # 4. Stage-FPS separation & monotonic ordering check:
+            #    committed_turn_done_fps <= raw_frame_e2e_fed_fps <= vit_only_fps (or image_encode_fps)
+            vit_fps = _first_present_num(node, ("vit_only_fps", "vit_gpu_fps", "image_encode_fps"))
+            fed_fps = _first_present_num(node, ("raw_frame_e2e_fed_fps", "raw_frame_e2e_fps"))
+            done_fps = _first_present_num(node, ("committed_turn_done_fps", "committed_turn_fps"))
+
+            fps_present = [x for x in (vit_fps, fed_fps, done_fps) if x is not None]
+            if len(fps_present) >= 2:
+                checks += 1
+                for k, v in fps_present:
+                    if v <= 0:
+                        findings.append(
+                            AuditFinding(
+                                check="vision_cohort",
+                                severity="error",
+                                location=f"{loc}.{k}",
+                                message=f"#790/#795 non-positive FPS value: {k}={v}",
+                                details={"key": k, "value": v},
+                            )
+                        )
+                if fed_fps is not None and done_fps is not None:
+                    # Committed turn includes decode after @@FED, so done_fps must not exceed fed_fps.
+                    if done_fps[1] > fed_fps[1] * 1.02 + 1e-6:
+                        findings.append(
+                            AuditFinding(
+                                check="vision_cohort",
+                                severity="error",
+                                location=loc,
+                                message=(
+                                    f"#790/#795 stage-FPS inversion: {done_fps[0]} ({done_fps[1]:.4f}) > "
+                                    f"{fed_fps[0]} ({fed_fps[1]:.4f})"
+                                ),
+                                details={"done_fps": done_fps[1], "fed_fps": fed_fps[1]},
+                            )
+                        )
+                if vit_fps is not None and fed_fps is not None:
+                    # Raw-frame E2E includes encode/ViT + prefill/IPC, so fed_fps must not exceed vit/encode FPS.
+                    if fed_fps[1] > vit_fps[1] * 1.02 + 1e-6:
+                        findings.append(
+                            AuditFinding(
+                                check="vision_cohort",
+                                severity="error",
+                                location=loc,
+                                message=(
+                                    f"#790/#795 stage-FPS inversion: {fed_fps[0]} ({fed_fps[1]:.4f}) > "
+                                    f"{vit_fps[0]} ({vit_fps[1]:.4f})"
+                                ),
+                                details={"fed_fps": fed_fps[1], "vit_fps": vit_fps[1]},
+                            )
+                        )
+
+            # Reject conflated generic single `fps` key alongside vision cases when no separated FPS exists.
+            if "fps" in node and _is_num(node["fps"]) and not fps_present and any(
+                k in node for k in ("frame_scope", "vit_gpu_ms", "arrival_to_fed_ms", "arrival_to_done_ms")
+            ):
+                checks += 1
+                findings.append(
+                    AuditFinding(
+                        check="vision_cohort",
+                        severity="error",
+                        location=f"{loc}.fps",
+                        message="#790/#795 conflated generic 'fps' without separated stage FPS keys",
+                        details={"fps": node["fps"]},
+                    )
+                )
+
+            for k, v in node.items():
+                _walk(v, f"{loc}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk(item, f"{loc}[{i}]")
+
+    _walk(data, "$")
+    return True, checks, findings
+
+
+def _extract_receipt_metadata(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    meta: dict[str, Any] = {}
+    for key in ("host", "host_label", "wave", "lane", "issue", "verdict", "passed", "timestamp_utc", "date_utc", "date"):
+        if key in data and isinstance(data[key], (str, bool, int)):
+            meta[key] = data[key]
+    return meta
+
+
+def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResult:
+    rel = rel_path or path.as_posix()
+    category = classify_receipt(rel)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        res = FileAuditResult(rel_path=rel, category=category, strict_json_ok=False)
+        res.json_findings.append(
+            AuditFinding(
+                check="strict_json",
+                severity="error",
+                location="$",
+                message=f"Failed to read UTF-8 file: {exc}",
+            )
+        )
+        return res
+
+    try:
+        data = parse_json_strict(raw_text)
+    except Exception as exc:
+        res = FileAuditResult(rel_path=rel, category=category, strict_json_ok=False)
+        res.json_findings.append(
+            AuditFinding(
+                check="strict_json",
+                severity="error",
+                location="$",
+                message=f"Strict JSON parse failed: {exc}",
+            )
+        )
+        return res
+
+    path_leaks = scan_path_leaks(data)
+    arith_checks, arith_passed, arith_findings, verified_metrics = check_arithmetic(data)
+    vision_checked, vision_checks, vision_findings = check_vision_cohorts(rel, data)
+
+    return FileAuditResult(
+        rel_path=rel,
+        category=category,
+        strict_json_ok=True,
+        path_leaks=path_leaks,
+        arithmetic_checks=arith_checks,
+        arithmetic_passed=arith_passed,
+        arithmetic_findings=arith_findings,
+        verified_metrics=verified_metrics,
+        vision_checked=vision_checked,
+        vision_checks=vision_checks,
+        vision_findings=vision_findings,
+        metadata=_extract_receipt_metadata(data),
+    )
+
+
+def discover_post_v210_receipts(
+    repo_root: Path = REPO_ROOT,
+    base_ref: str = DEFAULT_BASE_REF,
+    results_dir: Path | None = None,
+    explicit_files: list[Path] | None = None,
+) -> tuple[list[tuple[Path, str]], str]:
+    """Return sorted list of (abs_path, rel_path) pairs and discovery source description."""
+    if explicit_files:
+        pairs: list[tuple[Path, str]] = []
+        for p in explicit_files:
+            ap = p.resolve()
+            try:
+                rel = ap.relative_to(repo_root.resolve()).as_posix()
+            except ValueError:
+                rel = ap.name
+            pairs.append((ap, rel))
+        return sorted(pairs, key=lambda x: x[1]), "explicit --files"
+
+    if results_dir is not None:
+        rd = results_dir.resolve()
+        pairs = []
+        for p in sorted(rd.rglob("*.json")):
+            if p.is_file():
+                rel = p.relative_to(rd).as_posix()
+                pairs.append((p, rel))
+        return pairs, f"directory scan ({rd.name})"
+
+    # Default: git diff against arcane-v2.10-universal tag
+    try:
+        out = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "diff",
+                "--name-only",
+                "--diff-filter=ACMR",
+                f"{base_ref}..HEAD",
+                "--",
+                "results/*.json",
+                "results/**/*.json",
+            ],
+            text=True,
+            encoding="utf-8",
+            stderr=subprocess.PIPE,
+        )
+        pairs = []
+        for line in out.splitlines():
+            rel = line.strip()
+            if not rel:
+                continue
+            ap = repo_root / rel
+            if ap.is_file():
+                pairs.append((ap, rel))
+        return sorted(pairs, key=lambda x: x[1]), f"git diff {base_ref}..HEAD"
+    except Exception:
+        # Fallback if tag or git is unavailable (e.g., shallow export)
+        rd = repo_root / "results"
+        pairs = []
+        if rd.is_dir():
+            for p in sorted(rd.rglob("*.json")):
+                if p.is_file():
+                    rel = p.relative_to(repo_root).as_posix()
+                    pairs.append((p, rel))
+        return pairs, "fallback results/ scan"
+
+
+def run_audit(
+    file_pairs: list[tuple[Path, str]],
+    discovery_source: str,
+) -> dict[str, Any]:
+    file_results = [audit_receipt_file(ap, rel) for ap, rel in file_pairs]
+
+    total_files = len(file_results)
+    strict_json_pass = sum(1 for r in file_results if r.strict_json_ok)
+    strict_json_fail = total_files - strict_json_pass
+    path_leak_files = [r for r in file_results if r.path_leaks]
+    total_path_leaks = sum(len(r.path_leaks) for r in file_results)
+    total_arith_checks = sum(r.arithmetic_checks for r in file_results)
+    total_arith_passed = sum(r.arithmetic_passed for r in file_results)
+    arith_verified_files = [r for r in file_results if r.arithmetic_status == "PASS"]
+    arith_unverified_files = [r for r in file_results if r.arithmetic_status == "UNVERIFIED_SCHEMA"]
+    arith_fail_files = [r for r in file_results if r.arithmetic_findings]
+    total_arith_discrepancies = sum(len(r.arithmetic_findings) for r in file_results)
+    vision_files = [r for r in file_results if r.vision_checked]
+    total_vision_checks = sum(r.vision_checks for r in file_results)
+    vision_fail_files = [r for r in file_results if r.vision_findings]
+    total_vision_violations = sum(len(r.vision_findings) for r in file_results)
+    total_errors = sum(r.error_count for r in file_results)
+
+    categories: dict[str, dict[str, Any]] = {}
+    for r in file_results:
+        cat = categories.setdefault(
+            r.category,
+            {
+                "files": 0,
+                "passed": 0,
+                "path_leak_files": 0,
+                "arith_verified_files": 0,
+                "arith_unverified_files": 0,
+                "arith_checks": 0,
+                "arith_discrepancies": 0,
+                "vision_files": 0,
+                "vision_violations": 0,
+                "receipts": [],
+            },
+        )
+        cat["files"] += 1
+        if r.passed:
+            cat["passed"] += 1
+        if r.path_leaks:
+            cat["path_leak_files"] += 1
+        if r.arithmetic_status == "PASS":
+            cat["arith_verified_files"] += 1
+        elif r.arithmetic_status == "UNVERIFIED_SCHEMA":
+            cat["arith_unverified_files"] += 1
+        cat["arith_checks"] += r.arithmetic_checks
+        cat["arith_discrepancies"] += len(r.arithmetic_findings)
+        if r.vision_checked:
+            cat["vision_files"] += 1
+        cat["vision_violations"] += len(r.vision_findings)
+        cat["receipts"].append(r.rel_path)
+
+    return {
+        "schema": "arcane-v211-receipt-audit/v1",
+        "discovery_source": discovery_source,
+        "summary": {
+            "total_files": total_files,
+            "files_clean": sum(1 for r in file_results if r.passed),
+            "files_with_errors": sum(1 for r in file_results if not r.passed),
+            "strict_json_pass": strict_json_pass,
+            "strict_json_fail": strict_json_fail,
+            "path_leak_file_count": len(path_leak_files),
+            "path_leak_total_hits": total_path_leaks,
+            "arithmetic_verified_files": len(arith_verified_files),
+            "arithmetic_unverified_files": len(arith_unverified_files),
+            "arithmetic_checks": total_arith_checks,
+            "arithmetic_passed": total_arith_passed,
+            "arithmetic_discrepancy_files": len(arith_fail_files),
+            "arithmetic_discrepancies": total_arith_discrepancies,
+            "vision_files_checked": len(vision_files),
+            "vision_checks": total_vision_checks,
+            "vision_violation_files": len(vision_fail_files),
+            "vision_violations": total_vision_violations,
+            "total_errors": total_errors,
+            "all_clean": total_errors == 0 and total_files > 0,
+        },
+        "categories": categories,
+        "files": [r.to_dict() for r in file_results],
+    }
+
+
+def render_summary_markdown(report: dict[str, Any]) -> str:
+    """Render a paste-ready Wave 8 `arcane-v2.11-universal` release-notes staging report."""
+    s = report["summary"]
+    arith_gate_status = (
+        "FAIL"
+        if s["arithmetic_discrepancies"] > 0
+        else ("PASS" if s["arithmetic_checks"] > 0 else "UNVERIFIED")
+    )
+    vision_gate_status = (
+        "FAIL"
+        if s["vision_violations"] > 0
+        else ("PASS" if s["vision_checks"] > 0 else "UNVERIFIED")
+    )
+    lines: list[str] = [
+        "# Arcane v2.11 Receipt Cross-Validation Staging Report",
+        "",
+        f"- **Discovery source:** `{report['discovery_source']}`",
+        f"- **Receipts audited:** `{s['total_files']}` (`{s['files_clean']}` clean, `{s['files_with_errors']}` with findings)",
+        f"- **Arithmetic coverage:** `{s['arithmetic_verified_files']}` files verified (`{s['arithmetic_checks']}` checks), `{s['arithmetic_unverified_files']}` unverified schema (no per-request array)",
+        f"- **Overall audit status:** `{'PASS (all clean)' if s['all_clean'] else 'FINDINGS DETECTED'}`",
+        "",
+        "## Automated Auditor Gate Summary",
+        "",
+        "| Gate | Checked | Passed | Findings | Status |",
+        "|---|---:|---:|---:|---|",
+        f"| (a) Strict JSON (no NaN/Infinity) | {s['total_files']} files | {s['strict_json_pass']} | {s['strict_json_fail']} | {'PASS' if s['strict_json_fail'] == 0 else 'FAIL'} |",
+        f"| (b) Zero local path leaks (`/home/`, `/mnt/`, `C:\\Users\\`, ...) | {s['total_files']} files | {s['total_files'] - s['path_leak_file_count']} | {s['path_leak_total_hits']} hits in {s['path_leak_file_count']} files | {'PASS' if s['path_leak_total_hits'] == 0 else 'FAIL'} |",
+        f"| (c) Per-request arithmetic recomputation (`sum(ct)/wall`, `sum(pt)/wall` e2e input goodput, counts, summary copies) | {s['arithmetic_checks']} checks ({s['arithmetic_verified_files']} verified / {s['arithmetic_unverified_files']} unverified files) | {s['arithmetic_passed']} | {s['arithmetic_discrepancies']} | {arith_gate_status} |",
+        f"| (d) `#790`/`#795` Vision FPS separation & cohort non-mixing | {s['vision_checks']} checks ({s['vision_files_checked']} files) | {s['vision_checks'] - s['vision_violations']} | {s['vision_violations']} | {vision_gate_status} |",
+        "",
+        "## Coverage by Wave 8 Release Category",
+        "",
+        "| Category | Receipts | Clean | Path-Leak Files | Arith Verified / Unverified | Arith Checks | Arith Discrep. | Vision Files | Vision Viol. |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for cat_name, c in report["categories"].items():
+        lines.append(
+            f"| {cat_name} | {c['files']} | {c['passed']} | {c['path_leak_files']} | "
+            f"{c['arith_verified_files']} / {c['arith_unverified_files']} | "
+            f"{c['arith_checks']} | {c['arith_discrepancies']} | {c['vision_files']} | {c['vision_violations']} |"
+        )
+
+    # Verified release-facing headline rates, pass counts, ABBA speedups, DSpark decode, & multi-turn TTFT speedups
+    _HEADLINE_METRICS = frozenset({
+        "aggregate_completion_tok_s",
+        "ttft_speedup_vs_t1_cold",
+        "ttft_speedup_vs_projected_cold",
+        "ttft_speedup_vs_baseline",
+        "wall_reduction_pct_vs_baseline",
+        "agg_tok_s_delta_pct_vs_baseline",
+        "abba_new_seq_avg_ms",
+        "abba_cold_speedup_x",
+        "abba_seq_speedup_x",
+        "dspark_s5_decode_tok_s",
+        "dspark_decode_speedup",
+        "tp2_vs_tp1_pf_speedup",
+        "tp2_vs_tp1_dec_speedup",
+    })
+    headline_rows: list[tuple[str, str, str, Any, Any]] = []
+    for f in report["files"]:
+        for vm in f.get("verified_metrics") or []:
+            loc_s = str(vm.get("location", ""))
+            met_s = str(vm.get("metric", ""))
+            if loc_s.startswith("$.summary.") or met_s in _HEADLINE_METRICS:
+                # Keep aggregate_completion_tok_s scoped to non-summary containers that lack a $.summary copy
+                if met_s == "aggregate_completion_tok_s" and not loc_s.endswith(".agg_decode_goodput_tok_s"):
+                    continue
+                headline_rows.append((f["rel_path"], loc_s, met_s, vm["reported"], vm["recomputed"]))
+    if headline_rows:
+        lines.extend([
+            "",
+            "## Verified Release-Facing Headlines (Cross-Checked Against Raw Requests, Legs, Arms & Turns)",
+            "",
+            "| Receipt | Field | Metric | Reported | Recomputed |",
+            "|---|---|---|---:|---:|",
+        ])
+        for rel_p, loc_s, met_s, rep_v, rec_v in headline_rows:
+            lines.append(f"| `{rel_p}` | `{loc_s}` | `{met_s}` | `{rep_v}` | `{rec_v}` |")
+
+    flagged = [f for f in report["files"] if f["error_count"] > 0]
+    lines.append("")
+    lines.append("## Detailed Findings & Pre-Release Residuals")
+    lines.append("")
+    if not flagged:
+        lines.append("Zero findings across all audited receipts.")
+    else:
+        for f in flagged:
+            lines.append(f"### `{f['rel_path']}` ({f['category']}, {f['error_count']} finding(s))")
+            # Group repetitive path leaks compactly while showing exact first 3 locations
+            by_check: dict[str, list[dict[str, Any]]] = {}
+            for item in f["findings"]:
+                by_check.setdefault(item["check"], []).append(item)
+            for chk, items in by_check.items():
+                lines.append(f"- **{chk}** ({len(items)} hit(s)):")
+                for sample in items[:3]:
+                    lines.append(f"  - `{sample['location']}`: {sample['message']}")
+                if len(items) > 3:
+                    lines.append(f"  - *(+{len(items) - 3} additional `{chk}` finding(s) in this file)*")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _validate_safe_out_path(out_path: Path, repo_root: Path = REPO_ROOT) -> None:
+    """Refuse to overwrite site HTML, live benchmark JSON, or existing results/*.json."""
+    resolved = out_path.resolve()
+    if resolved.suffix.lower() in _FORBIDDEN_OVERWRITE_SUFFIXES:
+        raise ValueError(f"Refusing to write staging report to HTML file: {out_path}")
+    try:
+        rel = resolved.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return
+    if rel in _FORBIDDEN_OVERWRITE_RELPATHS:
+        raise ValueError(f"Refusing to overwrite protected site data file: {rel}")
+    if rel.startswith("results/") and resolved.suffix.lower() == ".json" and resolved.exists():
+        raise ValueError(f"Refusing to overwrite existing receipt JSON: {rel}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Post-v2.10 / Wave 8 receipt cross-validator and release-notes staging auditor.",
+    )
+    ap.add_argument(
+        "--base-ref",
+        default=DEFAULT_BASE_REF,
+        help=f"Git base ref for post-release receipt discovery (default: {DEFAULT_BASE_REF})",
+    )
+    ap.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        help="Audit all *.json files under this directory instead of git diff discovery",
+    )
+    ap.add_argument(
+        "--files",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Explicit receipt JSON files to audit",
+    )
+    ap.add_argument(
+        "--summary-md",
+        action="store_true",
+        help="Emit clean Wave 8 release-notes staging Markdown report (default if no --json-out)",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write Markdown staging report to this file (refuses site HTML / existing receipts)",
+    )
+    ap.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write strict JSON audit report (allow_nan=False) to this file",
+    )
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any receipt has strict-JSON, path-leak, arithmetic, or cohort findings",
+    )
+    args = ap.parse_args(argv)
+
+    pairs, source = discover_post_v210_receipts(
+        repo_root=REPO_ROOT,
+        base_ref=args.base_ref,
+        results_dir=args.results_dir,
+        explicit_files=args.files,
+    )
+    report = run_audit(pairs, source)
+
+    if args.json_out is not None:
+        _validate_safe_out_path(args.json_out)
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    md = render_summary_markdown(report)
+    if args.out is not None:
+        _validate_safe_out_path(args.out)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(md, encoding="utf-8")
+    elif args.summary_md or args.json_out is None:
+        sys.stdout.write(md)
+
+    if args.strict and not report["summary"]["all_clean"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

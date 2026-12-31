@@ -54,9 +54,29 @@ from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from .ws_stdlib import StopEvent, WebSocket, WsClosed, ws_connect, ws_upgrade
+    from .ws_stdlib import (
+        MAX_FRAME_BYTES,
+        MAX_MESSAGE_BYTES,
+        VIDEO_MAX_FRAME_BYTES,
+        VIDEO_MAX_MESSAGE_BYTES,
+        StopEvent,
+        WebSocket,
+        WsClosed,
+        ws_connect,
+        ws_upgrade,
+    )
 else:
-    from ws_stdlib import StopEvent, WebSocket, WsClosed, ws_connect, ws_upgrade
+    from ws_stdlib import (
+        MAX_FRAME_BYTES,
+        MAX_MESSAGE_BYTES,
+        VIDEO_MAX_FRAME_BYTES,
+        VIDEO_MAX_MESSAGE_BYTES,
+        StopEvent,
+        WebSocket,
+        WsClosed,
+        ws_connect,
+        ws_upgrade,
+    )
 
 TTS_RATE = 24000
 AUDIO_CHUNK_BYTES = 12 * 1024  # 256 ms of PCM; 16 KiB once base64-encoded
@@ -548,6 +568,11 @@ class _Turn:
     vad_hold_ms: float | None = None
     language: str = ""
     status: str = "in_progress"
+    spec: _ResponseSpec = field(default_factory=_ResponseSpec)
+    source_items: tuple[_Item, ...] = ()
+    committed_text: list[Clause] = field(default_factory=list)
+    text_sealed: bool = False
+    text_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def clauses(self) -> list[Clause]:
@@ -573,16 +598,70 @@ def _omni_vision_module() -> Any:
     return importlib.import_module("omni_vision_policy")
 
 
+def _resolve_video_callbacks(
+    ov: Any,
+    session_id: str,
+    *,
+    video_pipeline_factory: Callable[[str], Any] | None = None,
+    video_encoder_fn: Callable[..., Any] | None = None,
+    video_prefill_fn: Callable[..., Any] | None = None,
+) -> Any:
+    """Resolve and validate session-bound native encoder + prefill callbacks (#796).
+
+    Returns an ``OmniVideoCallbacks`` instance only when BOTH real encoder and prefill callbacks are
+    explicitly wired for ``session_id``; returns ``None`` (fail-closed) otherwise.
+    """
+    if callable(video_pipeline_factory):
+        bound = video_pipeline_factory(session_id)
+        if bound is None:
+            return None
+        if isinstance(bound, ov.OmniVideoCallbacks):
+            return bound if bound.is_valid(session_id) else None
+        if isinstance(bound, dict):
+            enc = bound.get("encode_slices") or bound.get("encoder_fn")
+            pre = bound.get("prefill_chunk") or bound.get("prefill_fn")
+            enc_f = bound.get("encode_frame")
+            pre_f = bound.get("prefill_frame")
+            sid = bound.get("session_id", session_id)
+            has_slice_pair = callable(enc) and callable(pre)
+            has_frame_pair = callable(enc_f) and callable(pre_f)
+            if (has_slice_pair or has_frame_pair) and (not sid or sid == session_id):
+                return ov.OmniVideoCallbacks(
+                    encode_slices=enc if has_slice_pair else None,
+                    prefill_chunk=pre if has_slice_pair else None,
+                    encode_frame=enc_f if has_frame_pair else None,
+                    prefill_frame=pre_f if has_frame_pair else None,
+                    session_id=session_id,
+                    on_reset=bound.get("on_reset") if callable(bound.get("on_reset")) else None,
+                    on_close=bound.get("on_close") if callable(bound.get("on_close")) else None,
+                )
+            return None
+        if isinstance(bound, (tuple, list)) and len(bound) == 2 and callable(bound[0]) and callable(bound[1]):
+            return ov.OmniVideoCallbacks(encode_slices=bound[0], prefill_chunk=bound[1], session_id=session_id)
+        return None
+    if callable(video_encoder_fn) and callable(video_prefill_fn):
+        return ov.OmniVideoCallbacks(
+            encode_slices=video_encoder_fn,
+            prefill_chunk=video_prefill_fn,
+            session_id=session_id,
+        )
+    return None
+
+
 class RealtimeSession:
     """One voice conversation. run() blocks until the client leaves or the socket's stop event is set."""
 
-    def __init__(self, ws: WebSocket, *, stt_factory: Callable[[Callable[[dict], None]], Any], llm: Any, tts: Any,
+    def __init__(self, ws: WebSocket, *, stt_factory: Callable[[Callable[[dict], None]], Any] | None, llm: Any,
+                 tts: Any = None,
                  model: str = "arcane", instructions: str = "", voice: str = "af_heart", max_tokens: int = 512,
                  starts_in_think: bool = False, final_timeout_s: float = 5.0, idle_s: float = 30.0,
                  join_timeout_s: float = 10.0, reset_timeout_s: float = 10.0,
                  wire_protocol: str = "p3a", supports_video: bool = False, video_policy: str = "full",
                  video_session_config: dict[str, Any] | None = None,
-                 video_frame_handler: Callable[[Any, Any], Any] | None = None) -> None:
+                 video_frame_handler: Callable[[Any, Any], Any] | None = None,
+                 video_pipeline_factory: Callable[[str], Any] | None = None,
+                 video_encoder_fn: Callable[..., Any] | None = None,
+                 video_prefill_fn: Callable[..., Any] | None = None) -> None:
         proto = wire_protocol.strip().lower() if isinstance(wire_protocol, str) else ""
         if proto not in ("p3a", "beta", "ga"):
             raise ValueError(f"wire_protocol must be 'p3a', 'beta', or 'ga', got {wire_protocol!r}")
@@ -592,20 +671,31 @@ class RealtimeSession:
         self._ga = proto == "ga"
         self._speed: float | None = None
         self.config: dict[str, Any] = {
-            "id": _id("sess"), "object": "realtime.session", "model": model, "modalities": ["audio", "text"],
+            "id": _id("sess"), "object": "realtime.session", "model": model,
+            "modalities": ["audio", "text"] if tts is not None else ["text"],
             "instructions": instructions, "voice": voice, "input_audio_format": "pcm16",
             "output_audio_format": "pcm16", "input_audio_sample_rate": TTS_RATE, "temperature": None,
             "max_response_output_tokens": max_tokens,
-            "turn_detection": dict(_VAD_DEFAULTS)}
-        self._supports_video = bool(supports_video)
+            "turn_detection": dict(_VAD_DEFAULTS) if stt_factory is not None else None}
+        # Issue #796: fail closed unless BOTH real session-bound encoder + prefill callbacks are wired.
+        self._supports_video = False
         self._video_session: Any = None
         self._video_frame_handler = video_frame_handler
-        if self._supports_video:
+        if bool(supports_video):
             ov = _omni_vision_module()
-            raw_video_cfg = dict(video_session_config) if video_session_config is not None else {}
-            raw_video_cfg.setdefault("policy", video_policy)
-            vcfg = ov.OmniVideoPolicyConfig.from_dict(raw_video_cfg, param_prefix="video_session_config")
-            self._video_session = ov.OmniVideoStreamSession(self.config["id"], vcfg)
+            callbacks = _resolve_video_callbacks(
+                ov,
+                self.config["id"],
+                video_pipeline_factory=video_pipeline_factory,
+                video_encoder_fn=video_encoder_fn,
+                video_prefill_fn=video_prefill_fn,
+            )
+            if callbacks is not None:
+                raw_video_cfg = dict(video_session_config) if video_session_config is not None else {}
+                raw_video_cfg.setdefault("policy", video_policy)
+                vcfg = ov.OmniVideoPolicyConfig.from_dict(raw_video_cfg, param_prefix="video_session_config")
+                self._video_session = ov.OmniVideoStreamSession(self.config["id"], vcfg, callbacks=callbacks)
+                self._supports_video = True
         self._lock = threading.RLock()  # guards all state below; held only for non-blocking work
         self._depth, self._post = 0, []
         self.turn_epoch = 0
@@ -706,23 +796,24 @@ class RealtimeSession:
         try:
             if self.ws.closing:
                 return
-            try:
-                stt = self._stt_factory(self._on_stt_event)
-                with self._lock:
-                    if not self._closed:
-                        self._stt, stt = stt, None  # from here on close() closes it
-                if stt is not None:
-                    stt.close()
+            if self._stt_factory is not None:
+                try:
+                    stt = self._stt_factory(self._on_stt_event)
+                    with self._lock:
+                        if not self._closed:
+                            self._stt, stt = stt, None  # from here on close() closes it
+                    if stt is not None:
+                        stt.close()
+                        return
+                    initial_stt_config = self._stt_config(self.config)
+                    self._stt.configure(**initial_stt_config)
+                    if initial_stt_config.get("language"):
+                        with self._section():
+                            self._stt_language_sent = True
+                except Exception as exc:
+                    self._error(f"speech recognition is unavailable: {exc}", "stt_unavailable", kind="server_error")
+                    code, reason = 1011, "speech recognition unavailable"
                     return
-                initial_stt_config = self._stt_config(self.config)
-                self._stt.configure(**initial_stt_config)
-                if initial_stt_config.get("language"):
-                    with self._section():
-                        self._stt_language_sent = True
-            except Exception as exc:
-                self._error(f"speech recognition is unavailable: {exc}", "stt_unavailable", kind="server_error")
-                code, reason = 1011, "speech recognition unavailable"
-                return
             self._emit("session.created", session=self._session_payload())
             while True:
                 try:
@@ -851,8 +942,7 @@ class RealtimeSession:
     def _is_number(value: Any, low: float, high: float) -> bool:
         return type(value) in (int, float) and low <= value <= high
 
-    @staticmethod
-    def _validate_modalities(value: Any, param: str) -> list[str]:
+    def _validate_modalities(self, value: Any, param: str) -> list[str]:
         if (not isinstance(value, list) or not value
                 or any(not isinstance(m, str) for m in value)
                 or len(set(value)) != len(value)):
@@ -860,6 +950,13 @@ class RealtimeSession:
         unknown = [m for m in value if m not in ("audio", "text")]
         if unknown:
             raise RealtimeError(f"{param} contains unsupported modality {unknown[0]!r}", "unsupported_value", param)
+        if self._tts is None:
+            if "audio" in value:
+                raise RealtimeError(
+                    'Audio output over /v1/realtime requires --voice-server http://HOST:PORT '
+                    '(use modalities=["text"] for native omni text/video sessions)',
+                    "voice_server_required", param)
+            return list(value)
         if "audio" not in value:
             raise RealtimeError(f'{param} must include "audio" (text-only output is not supported)',
                                 "unsupported_value", param)
@@ -1156,7 +1253,7 @@ class RealtimeSession:
                 self._speed = new_speed
             if old_lang != new_lang:
                 self._pending_audio_items.clear()
-            if stt_config != old_stt:
+            if self._stt is not None and stt_config != old_stt:
                 prev_stt_keys = self._snapshot_stt_keys(prev_config)
                 new_stt_keys = self._snapshot_stt_keys(next_config)
                 seq = self._reset_input()  # a new config drops the audio STT has buffered
@@ -1245,6 +1342,9 @@ class RealtimeSession:
         return self._reset_seq
 
     def _on_append(self, event: dict) -> None:
+        if self._stt is None:
+            raise RealtimeError("Audio input streaming over /v1/realtime requires --voice-server http://HOST:PORT",
+                                "voice_server_required", "audio")
         try:
             pcm = base64.b64decode(event.get("audio"), validate=True)
         except (TypeError, ValueError, binascii.Error):
@@ -1265,6 +1365,9 @@ class RealtimeSession:
             self._stt.append(pcm)
 
     def _on_commit(self, event: dict) -> None:
+        if self._stt is None:
+            raise RealtimeError("Audio input streaming over /v1/realtime requires --voice-server http://HOST:PORT",
+                                "voice_server_required")
         with self._section():
             # With VAD on, only speech is buffered: outside of it STT has nothing to commit and would send no final.
             if not self._listening:
@@ -1273,6 +1376,11 @@ class RealtimeSession:
         self._stt.commit()
 
     def _on_clear(self, event: dict) -> None:
+        if self._stt is None:
+            with self._section():
+                self._reset_input()
+                self._emit("input_audio_buffer.cleared")
+            return
         with self._section():
             seq = self._reset_input()
         try:
@@ -1428,8 +1536,21 @@ class RealtimeSession:
             item = next((i for i in self.items if i.id == item_id and i.role == "assistant"), None)
             if item is None:
                 raise RealtimeError("No such assistant item", "item_not_found", "item_id")
+            old_text = item.text
             item.cut(end_ms)
             self._emit("conversation.item.truncated", item_id=item_id, content_index=0, audio_end_ms=end_ms)
+            # Issue #784: late truncate vs VAD auto-response race. If the next turn already snapshotted this
+            # assistant item before the client's receiver-playout cutoff arrived and has not spoken yet,
+            # refresh its queued prompt in-place (before LLM start) or supersede the silent pre-audio turn.
+            active = self._turn
+            if active is not None and item.text != old_text and item in active.source_items and not active.clauses:
+                if not active.llm_running:
+                    active.messages = self._messages(
+                        active.spec.instructions, active.spec.input_messages,
+                        active.spec.conversation, items=active.source_items)
+                else:
+                    self._respond, self._respond_spec = True, active.spec
+                    self._end_turn(active, "cancelled", reason="item_truncated")
 
     def _on_video_append(self, event: dict) -> None:
         if not self._supports_video or self._video_session is None:
@@ -1469,6 +1590,8 @@ class RealtimeSession:
                 "input_video_buffer.appended",
                 frame_seq=receipt.frame_seq,
                 timestamp_ms=receipt.timestamp_ms,
+                status=receipt.status,
+                pipeline_stages=list(receipt.pipeline_stages),
                 policy=receipt.decision.policy,
                 scope_label=receipt.decision.scope_label,
                 max_slice_nums=receipt.decision.max_slice_nums,
@@ -1498,6 +1621,13 @@ class RealtimeSession:
             epoch = self._video_session.cancel(reason="client_cleared")
             self._emit("input_video_buffer.cleared", cancel_epoch=epoch)
 
+    def _on_video_reset(self, event: dict) -> None:
+        if not self._supports_video or self._video_session is None:
+            raise RealtimeError("Video input is not enabled for this session", "unsupported_value", "type")
+        with self._section():
+            epoch = self._video_session.reset(reason="client_reset")
+            self._emit("input_video_buffer.reset", cancel_epoch=epoch)
+
     _HANDLERS: dict[str, Callable[[RealtimeSession, dict], None]] = {
         "session.update": _on_session_update,
         "input_audio_buffer.append": _on_append,
@@ -1506,6 +1636,7 @@ class RealtimeSession:
         "input_video_buffer.append": _on_video_append,
         "input_video_buffer.request_hd": _on_video_request_hd,
         "input_video_buffer.clear": _on_video_clear,
+        "input_video_buffer.reset": _on_video_reset,
         "response.create": _on_response_create,
         "response.cancel": _on_response_cancel,
         "conversation.item.create": _on_item_create,
@@ -1804,9 +1935,10 @@ class RealtimeSession:
         else:
             t_commit, t_stt_done = now, None
             vad_hold_ms, language = None, ""
+        source_items = () if (spec.input_messages is not None or not store) else tuple(self.items)
         turn = self._turn = _Turn(
             self.turn_epoch, _id("resp"), item,
-            self._messages(spec.instructions, spec.input_messages, spec.conversation),
+            self._messages(spec.instructions, spec.input_messages, spec.conversation, items=source_items),
             ga=self._ga,
             voice=spec.voice if spec.voice is not None else self.config["voice"],
             speed=spec.speed if spec.speed is not None else self._speed,
@@ -1814,6 +1946,7 @@ class RealtimeSession:
             max_tokens=spec.max_tokens if spec.max_tokens is not None else self.config["max_response_output_tokens"],
             store_in_conversation=store,
             t_commit=t_commit, t_stt_done=t_stt_done, vad_hold_ms=vad_hold_ms, language=language,
+            spec=spec, source_items=source_items,
         )
         if store:
             self._add_item(item)  # now, so that what the user says during the turn comes after it
@@ -1835,6 +1968,10 @@ class RealtimeSession:
         self.turn_epoch += 1
         turn.llm_cancel_ev.set()
         self.ws.drop_queued(turn.tag)
+        # Total order with ws._writer's on_dequeue() under ws._cond: every delta popped before
+        # drop_queued() is already in turn.committed_text; sealing here prevents any late append (#803).
+        with turn.text_lock:
+            turn.text_sealed = True
         call, tx, turn.tx = turn.tts_call, turn.tx, None
         if call is not None:
             self._post.append(call.abort)
@@ -1857,20 +1994,34 @@ class RealtimeSession:
         if self._video_session is not None:
             self._video_session.audio_gate.set_audio_busy(False)
         turn.status = status
-        heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
+        if self._tts is None:
+            with turn.text_lock:
+                turn.text_sealed = True
+                turn.clauses[:] = list(turn.committed_text)
+            heard_ms = float("inf")
+        else:
+            heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
         turn.item.cut(heard_ms if truncate_ms is None else min(heard_ms, truncate_ms))
         if not turn.clauses and turn.store_in_conversation:  # the client has never heard of this item
             self.items = [item for item in self.items if item is not turn.item]
         text, output = turn.item.text, []
         if turn.clauses:
-            transcript_done = "response.output_audio_transcript.done" if turn.ga else "response.audio_transcript.done"
-            audio_done = "response.output_audio.done" if turn.ga else "response.audio.done"
-            content_type = "output_audio" if turn.ga else "audio"
-            self._emit(transcript_done, transcript=text, **turn.ref)
-            self._emit(audio_done, **turn.ref)
-            output.append({"id": turn.item.id, "object": "realtime.item", "type": "message", "role": "assistant",
-                           "status": "completed" if status == "completed" else "incomplete",
-                           "content": [{"type": content_type, "transcript": text}]})
+            if self._tts is None:
+                text_done = "response.output_text.done" if turn.ga else "response.text.done"
+                content_type = "output_text" if turn.ga else "text"
+                self._emit(text_done, text=text, **turn.ref)
+                output.append({"id": turn.item.id, "object": "realtime.item", "type": "message", "role": "assistant",
+                               "status": "completed" if status == "completed" else "incomplete",
+                               "content": [{"type": content_type, "text": text}]})
+            else:
+                transcript_done = "response.output_audio_transcript.done" if turn.ga else "response.audio_transcript.done"
+                audio_done = "response.output_audio.done" if turn.ga else "response.audio.done"
+                content_type = "output_audio" if turn.ga else "audio"
+                self._emit(transcript_done, transcript=text, **turn.ref)
+                self._emit(audio_done, **turn.ref)
+                output.append({"id": turn.item.id, "object": "realtime.item", "type": "message", "role": "assistant",
+                               "status": "completed" if status == "completed" else "incomplete",
+                               "content": [{"type": content_type, "transcript": text}]})
         details = None
         if status == "cancelled":
             details = {"type": "cancelled", "reason": reason}
@@ -1910,15 +2061,26 @@ class RealtimeSession:
 
     def _messages(self, instructions: str | None,
                   inline_messages: tuple[dict[str, str], ...] | None = None,
-                  conversation: str = "auto") -> list[dict]:
+                  conversation: str = "auto",
+                  items: tuple[_Item, ...] | None = None) -> list[dict]:
         instructions = self.config["instructions"] if instructions is None else instructions
         messages = [{"role": "system", "content": instructions}] if instructions else []
+        if self._supports_video and self._video_session is not None and conversation != "none":
+            video_ctx = self._video_session.format_turn_context()
+            if video_ctx is not None:
+                ctx_text, ctx_frames = video_ctx
+                if messages and messages[0]["role"] == "system":
+                    messages[0]["content"] = (messages[0]["content"] + "\n" + ctx_text).strip()
+                    messages[0]["video_frames"] = ctx_frames
+                else:
+                    messages.insert(0, {"role": "system", "content": ctx_text, "video_frames": ctx_frames})
         if inline_messages is not None:
             source = inline_messages
         elif conversation == "none":
             source = ()
         else:
-            source = ({"role": item.role, "content": item.text} for item in self.items if item.text)
+            pool = self.items if items is None else items
+            source = ({"role": item.role, "content": item.text} for item in pool if item.text)
         for msg in source:
             text = msg["content"]
             if not text:
@@ -1942,7 +2104,7 @@ class RealtimeSession:
                 if self._turn is not turn:
                     continue
                 turn.llm_running = True
-                temperature, limit = turn.temperature, turn.max_tokens
+                messages, temperature, limit = list(turn.messages), turn.temperature, turn.max_tokens
             think, split = ThinkStripper(self._starts_in_think), ClauseSplitter()
 
             def on_text(text: str, turn: _Turn = turn, think: ThinkStripper = think,
@@ -1963,7 +2125,7 @@ class RealtimeSession:
             error = None
             try:
                 # sampling=None is greedy, and the only mode in which KP keeps the live prefix (restore_ms=0.0).
-                self._llm.run_turn(turn.messages, on_text=on_text, cancel_event=turn.llm_cancel_ev,
+                self._llm.run_turn(messages, on_text=on_text, cancel_event=turn.llm_cancel_ev,
                                    on_tx_id=lambda tx_id, cancel, turn=turn: self._on_tx_id(turn, tx_id, cancel),
                                    sampling={"temperature": temperature} if temperature else None,
                                    max_tokens=_MAX_OUTPUT_TOKENS if limit == "inf" else limit)
@@ -2002,6 +2164,9 @@ class RealtimeSession:
                 if self._turn is not turn:
                     continue
                 voice, speed = turn.voice, turn.speed
+            if self._tts is None:
+                self._emit_text(turn, text)
+                continue
             try:
                 call = (self._tts.open(text.strip(), voice=voice) if speed is None
                         else self._tts.open(text.strip(), voice=voice, speed=speed))
@@ -2035,6 +2200,37 @@ class RealtimeSession:
             except Exception as exc:
                 with self._section():
                     self._end_turn(turn, "failed", exc)
+
+    def _emit_text(self, turn: _Turn, text: str) -> bool:
+        """Emit text-only streaming delta when running /v1/realtime without external --voice-server TTS.
+
+        Commits the text clause at the WebSocket writer dequeue boundary (via ``on_dequeue``) rather
+        than before queueing, so a cancelled turn never resurrects a dropped delta into ``response.*.done``
+        or subsequent conversation history (#803). Uses leaf lock ``turn.text_lock`` (never acquires
+        ``self._lock``) to preserve strict ``ws._cond -> turn.text_lock`` lock ordering.
+        """
+        text_delta = "response.output_text.delta" if turn.ga else "response.text.delta"
+        with self._section():
+            if turn.halted or self._turn is not turn:
+                return False
+            message = json.dumps({"type": text_delta, "event_id": _id("event"), **turn.ref, "delta": text})
+
+        def on_dequeue(t: _Turn = turn, txt: str = text) -> None:
+            # Writer-wins boundary (#803): once ws._writer pops an already-queued frame under
+            # ws._cond, sending it on the wire is irreversible even if _halt() has just set
+            # turn.halted=True before acquiring ws._cond inside drop_queued(). Gate only on
+            # turn.text_sealed (which _halt() sets strictly AFTER drop_queued() returns), while
+            # send()'s guard=not turn.halted blocks any new enqueues.
+            with t.text_lock:
+                if not t.text_sealed:
+                    t.committed_text.append(Clause(txt, 0, 0, 0))
+
+        return self.ws.send(
+            message,
+            tag=turn.tag,
+            guard=lambda: self.turn_epoch == turn.epoch and not turn.halted,
+            on_dequeue=on_dequeue,
+        )
 
     def _speak(self, turn: _Turn, text: str, pcm: bytes, *, first: bool = True) -> bool:
         ref = turn.ref
@@ -2090,40 +2286,59 @@ class RealtimeSession:
                 continue
             try:
                 processed = session.process_frame(frame)
-                if self._video_frame_handler is not None and not processed.cancelled:
+                if not processed.committed or processed.cancelled or processed.commit_receipt is None:
+                    continue
+                if self._video_frame_handler is not None:
                     override = self._video_frame_handler(frame, processed)
-                    if override is not None and hasattr(override, "decision") and hasattr(override, "cancelled"):
+                    if (override is not None and hasattr(override, "decision")
+                            and hasattr(override, "committed") and hasattr(override, "commit_receipt")):
                         processed = override
-                if not processed.cancelled:
+                if processed.committed and not processed.cancelled and processed.commit_receipt is not None:
+                    receipt_dict = processed.commit_receipt.to_dict()
+                    payload = {
+                        "frame_seq": processed.frame_seq,
+                        "frame_id": processed.commit_receipt.frame_id,
+                        "image_id": processed.commit_receipt.image_id,
+                        "session_id": processed.commit_receipt.session_id,
+                        "timestamp_ms": processed.timestamp_ms,
+                        "status": processed.status,
+                        "pipeline_stages": list(processed.pipeline_stages),
+                        "committed": True,
+                        "committed_tokens": processed.committed_tokens,
+                        "commit_receipt": receipt_dict,
+                        "policy": processed.decision.policy,
+                        "scope_label": processed.decision.scope_label,
+                        "max_slice_nums": processed.decision.max_slice_nums,
+                        "is_fresh_full_detail": processed.decision.is_fresh_full_detail,
+                        "is_hd_frame": processed.decision.is_hd_frame,
+                        "hd_reason": processed.decision.hd_reason,
+                        "cached_slices": processed.cached_slices,
+                        "total_slices": processed.total_slices,
+                        "vit_batch_yields": processed.vit_batch_yields,
+                        "prefill_chunk_yields": processed.prefill_chunk_yields,
+                    }
                     with self._section():
-                        if not self._closed:
-                            self._emit(
-                                "input_video_buffer.processed",
-                                frame_seq=processed.frame_seq,
-                                timestamp_ms=processed.timestamp_ms,
-                                policy=processed.decision.policy,
-                                scope_label=processed.decision.scope_label,
-                                max_slice_nums=processed.decision.max_slice_nums,
-                                is_fresh_full_detail=processed.decision.is_fresh_full_detail,
-                                is_hd_frame=processed.decision.is_hd_frame,
-                                hd_reason=processed.decision.hd_reason,
-                                cached_slices=processed.cached_slices,
-                                total_slices=processed.total_slices,
-                                vit_batch_yields=processed.vit_batch_yields,
-                                prefill_chunk_yields=processed.prefill_chunk_yields,
-                            )
+                        if (
+                            not self._closed
+                            and session.cancel_epoch == processed.commit_receipt.cancel_epoch
+                            and session.session_reset_epoch == processed.commit_receipt.session_reset_epoch
+                            and session.is_receipt_current(processed.commit_receipt)
+                        ):
+                            self._emit("input_video_buffer.committed", **payload)
+                            self._emit("input_video_buffer.processed", **payload)
             except Exception as exc:
+                err_code = exc.code if isinstance(getattr(exc, "code", None), str) else "video_processing_failed"
                 with self._section():
-                    if not self._closed:
-                        self._error(f"video frame processing failed: {exc}", "video_processing_failed",
-                                    kind="server_error")
+                    if not self._closed and session.cancel_epoch == frame.cancel_epoch:
+                        self._error(f"video frame processing failed: {exc}", err_code, kind="server_error")
 
 
-def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str | None = None,
+def serve_realtime(handler: Any, *, llm: Any, voice_url: str | None = None, voice_token: str | None = None,
                    authorize: Callable[[str | None], bool] | None = None,
                    allow_origin: Callable[[str], bool] | None = None, stop_event: StopEvent | None = None,
+                   max_frame_bytes: int | None = None, max_message_bytes: int | None = None,
                    **session_options: Any) -> None:
-    """Serve GET /v1/realtime on an http.server handler, with STT and TTS from `arcane-voice --serve` at voice_url."""
+    """Serve GET /v1/realtime on an http.server handler, with optional STT/TTS from `arcane-voice --serve`."""
     if "wire_protocol" not in session_options:
         query = parse_qs(urlsplit(getattr(handler, "path", "") or "").query)
         raw_protocol = (query.get("protocol") or [""])[0].strip().lower()
@@ -2144,11 +2359,28 @@ def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str |
                                     + body)
                 return
             session_options["wire_protocol"] = raw_proto
+    video_enabled = bool(session_options.get("supports_video", False))
+    ws_max_frame = (
+        (VIDEO_MAX_FRAME_BYTES if video_enabled else MAX_FRAME_BYTES)
+        if max_frame_bytes is None else max_frame_bytes
+    )
+    ws_max_message = (
+        (VIDEO_MAX_MESSAGE_BYTES if video_enabled else MAX_MESSAGE_BYTES)
+        if max_message_bytes is None else max_message_bytes
+    )
     ws = ws_upgrade(handler, protocols=("realtime",), authorize=authorize, allow_origin=allow_origin,
-                    stop_event=stop_event)
+                    stop_event=stop_event, max_frame_bytes=ws_max_frame, max_message_bytes=ws_max_message)
     if ws is None:
         return
-    stt_url = "ws://" + urlsplit(voice_url).netloc + "/v1/audio/transcriptions/stream"
-    headers = {"Authorization": f"Bearer {voice_token}"} if voice_token else {}
-    RealtimeSession(ws, stt_factory=lambda on_event: WsStt(stt_url, on_event, headers=headers), llm=llm,
-                    tts=HttpTts(voice_url, headers=headers), **session_options).run()
+    clean_voice_url = (voice_url or "").strip()
+    if clean_voice_url:
+        stt_url = "ws://" + urlsplit(clean_voice_url).netloc + "/v1/audio/transcriptions/stream"
+        headers = {"Authorization": f"Bearer {voice_token}"} if voice_token else {}
+        stt_factory: Callable[[Callable[[dict], None]], Any] | None = (
+            lambda on_event: WsStt(stt_url, on_event, headers=headers)
+        )
+        tts: Any = HttpTts(clean_voice_url, headers=headers)
+    else:
+        stt_factory = None
+        tts = None
+    RealtimeSession(ws, stt_factory=stt_factory, llm=llm, tts=tts, **session_options).run()
