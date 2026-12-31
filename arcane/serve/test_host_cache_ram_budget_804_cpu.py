@@ -390,6 +390,143 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertEqual(plan0.host_cache_budget["status"], "disabled")
         self.assertIsNone(plan0.quality_warning)
 
+    def test_wave_em_prefill_stall_timeout_scaling_and_daemon_parity(self) -> None:
+        # Standard contexts (<= 128K) keep 300s default so real hangs fail promptly.
+        for ctx in (8192, 32768, 65536, 131072):
+            self.assertEqual(us.default_prefill_stall_timeout(ctx), 300.0)
+        # Ultra-long contexts scale cleanly: 256K -> 600s, >=512K (512K/1M/2M) -> 1200s.
+        self.assertEqual(us.default_prefill_stall_timeout(262144), 600.0)
+        self.assertEqual(us.default_prefill_stall_timeout(393216), 600.0)
+        for ctx in (524288, 1048576, 2097152):
+            self.assertEqual(us.default_prefill_stall_timeout(ctx), 1200.0)
+        # Tight explicit stall_timeout (<300s, e.g. unit tests) is preserved verbatim.
+        self.assertEqual(us.default_prefill_stall_timeout(1048576, 0.15), 0.15)
+        self.assertIsNone(us.default_prefill_stall_timeout(1048576, None))
+
+        # EngineWorker._effective_prefill_stall_timeout uses context scaling when unset, explicit when set.
+        worker = object.__new__(us.EngineWorker)
+        worker.ctx = 1048576
+        worker._stall_timeout = 300.0
+        worker._prefill_stall_timeout = None
+        self.assertEqual(worker._effective_prefill_stall_timeout(), 1200.0)
+        worker._prefill_stall_timeout = 1800.0
+        self.assertEqual(worker._effective_prefill_stall_timeout(), 1800.0)
+        worker.ctx = 65536
+        worker._prefill_stall_timeout = None
+        self.assertEqual(worker._effective_prefill_stall_timeout(), 300.0)
+
+        # b70d upstream read timeout stays 600s for <512K, >=1260s for >=512K, and honors explicit env override + 60s.
+        base_plan = b70_planner.LaunchPlan(
+            model_id="deepseek-v4.1-flash", model_path="dsv41.gguf", backend="b70-universal",
+            tier=1, effective_quality="balanced", requested_quality="balanced", fidelity_badge="BALANCED",
+            quality_warning=None, profile="single", cards=[0, 1, 2, 3, 4, 5], topology_label="6xB70 EP=6",
+            ctx=131072, concurrency=1, host="127.0.0.1", port=8001, command=["python3", "universal_server.py"],
+            env={}, cwd=".",
+        )
+        self.assertEqual(b70_daemon._upstream_read_timeout(base_plan, environ={}), 600.0)
+        plan_1m = b70_planner.LaunchPlan(**{**base_plan.__dict__, "ctx": 1048576, "env": {}})
+        self.assertGreaterEqual(b70_daemon._upstream_read_timeout(plan_1m, environ={}), 1260.0)
+        plan_override = b70_planner.LaunchPlan(**{**base_plan.__dict__, "ctx": 1048576, "env": {"B70_PREFILL_STALL_TIMEOUT": "1800"}})
+        self.assertEqual(b70_daemon._upstream_read_timeout(plan_override, environ={}), 1860.0)
+        self.assertEqual(
+            b70_daemon._upstream_read_timeout(base_plan, environ={"B70_PREFILL_STALL_TIMEOUT": "900"}),
+            960.0,
+        )
+
+    def test_wave_em_deepseek41_1m_fp4_snapshot_geometry_and_host_cache_sizing(self) -> None:
+        # Exact DeepSeek-V4.1 MLA KV snapshot bytes: EP=6 FP4 = 1,602 B/tok, F16 = 5,760 B/tok, EP=4 FP4 = 890 B/tok.
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 503808, ep_ranks=6), 503808 * 1602)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 998945, ep_ranks=6), 998945 * 1602)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1048576, ep_ranks=6), 1048576 * 1602)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("f16", 1048576, ep_ranks=6), 1048576 * 5760)
+        self.assertEqual(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 1048576, ep_ranks=4), 1048576 * 890)
+        self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("q8_0", 1048576, ep_ranks=6))
+        self.assertIsNone(hr.estimate_deepseek41_kv_snapshot_bytes("fp4", 0, ep_ranks=6))
+
+        # Ample MemAvailable (5,941 MiB, TurinD8 1M start): safely auto-sizes B70_HOST_CACHE_MB=2048!
+        plan_ok, auto_ok = hr.plan_deepseek41_host_cache_sizing(
+            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=5941, mem_total_mib=15360,
+        )
+        self.assertEqual(auto_ok, {"B70_HOST_CACHE_MB": "2048"})
+        self.assertEqual(plan_ok.per_replica_cap_mib, 2048)
+        self.assertEqual(plan_ok.aggregate_cap_mib, 2048)
+        self.assertEqual(plan_ok.estimated_snapshot_bytes_per_replica, 1048576 * 1602)
+        self.assertTrue(plan_ok.fits)
+        self.assertFalse(plan_ok.unsafe)
+        self.assertIsNone(plan_ok.warning)
+
+        # Tight MemAvailable (2,500 MiB -> usable 1,476 < 2,048): NEVER risks earlyoom; stays at 1024 + advisory!
+        plan_tight, auto_tight = hr.plan_deepseek41_host_cache_sizing(
+            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=2500, mem_total_mib=15360,
+        )
+        self.assertEqual(auto_tight, {})
+        self.assertEqual(plan_tight.per_replica_cap_mib, 1024)
+        self.assertIsNotNone(plan_tight.warning)
+        self.assertIn("B70_HOST_CACHE_MB=2048", plan_tight.warning)
+        self.assertIn("oversize-skip", plan_tight.warning)
+
+        # Unknown MemAvailable: does NOT blindly auto-raise; emits advisory.
+        plan_unk, auto_unk = hr.plan_deepseek41_host_cache_sizing(
+            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=None,
+        )
+        self.assertEqual(auto_unk, {})
+        self.assertEqual(plan_unk.per_replica_cap_mib, 1024)
+        self.assertIsNotNone(plan_unk.warning)
+        self.assertIn("MemAvailable is unknown", plan_unk.warning)
+
+        # Explicit user override (0 or 1024) is preserved verbatim (never auto-sized).
+        plan_zero, auto_zero = hr.plan_deepseek41_host_cache_sizing(
+            {"B70_HOST_CACHE_MB": "0"}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=8192,
+        )
+        self.assertEqual(auto_zero, {})
+        self.assertEqual(plan_zero.status, "disabled")
+        self.assertIsNone(plan_zero.warning)
+
+        # End-to-end _spawn_replicas wires B70_HOST_CACHE_MB=2048 for deepseek41 1M FP4 when MemAvailable is ample.
+        captured_envs: list[dict[str, str]] = []
+
+        class _FakeDsv41Engine:
+            def __init__(self, *args, **kwargs):
+                self.arch = "deepseek41"
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.proc = None
+                self.observed_kv_layout = "fp4"
+                self.observed_kv_scale = None
+                captured_envs.append({**(kwargs.get("extra_env") or {}), **(kwargs.get("env_override") or {})})
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(us, "EngineWorker", _FakeDsv41Engine),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=5941),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.dict(us.os.environ, {}, clear=False),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            us.os.environ.pop("B70_HOST_CACHE_MB", None)
+            us.os.environ.pop("B70_HOST_CACHE", None)
+            pool = us._spawn_replicas(
+                engine_bin="b70_engine",
+                on_card=None,
+                card_groups=["0,1,2,3,4,5"],
+                gguf="dsv41.gguf",
+                ctx=1048576,
+                kv="fp4",
+                mtp=0,
+                slots=1,
+                ple="",
+                mtp_adaptive=False,
+                mtp_tau=None,
+                mtp_tau_cum=None,
+                expected_arch="deepseek41",
+            )
+        self.assertEqual(captured_envs[0].get("B70_HOST_CACHE_MB"), "2048")
+        self.assertEqual(pool.health_summary()["host_cache_budget"]["per_replica_cap_mib"], 2048)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",

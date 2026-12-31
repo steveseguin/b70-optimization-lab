@@ -2237,6 +2237,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "ttft_speedup_vs_baseline",
         "wall_reduction_pct_vs_baseline",
         "agg_tok_s_delta_pct_vs_baseline",
+        "turn_sustained_decode_tok_s",
         "abba_new_seq_avg_ms",
         "abba_cold_speedup_x",
         "abba_seq_speedup_x",

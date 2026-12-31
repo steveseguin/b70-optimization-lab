@@ -306,6 +306,9 @@ def compute_host_ram_plan(mem_available_mib: int, floor_mib: int, warm_ram_budge
 
 DEFAULT_HOST_CACHE_MIB = 1024
 DEFAULT_MULTI_REPLICA_FLOOR_MIB = 1024
+DEEPSEEK41_1M_FP4_HOST_CACHE_MIB = 2048
+_DSV41_FP4_ROW_BYTES = 356
+_DSV41_F16_ROW_BYTES = 1280  # 640 halfs per compressed MLA row
 _DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off", "no"})
 
 
@@ -356,6 +359,190 @@ def estimate_kv_snapshot_bytes(
     else:
         return None
     return kv_bytes + (geometry.df2_bytes_per_token * tokens)
+
+
+def estimate_deepseek41_kv_snapshot_bytes(
+    kv: str,
+    tokens: int,
+    *,
+    ep_ranks: int = 6,
+) -> int | None:
+    """Exact DeepSeek-V4.1 MLA KV snapshot bytes summed across all EP ranks (Wave EM).
+
+    Compressed source ratios (1, 2, 2, 2) = 2.5 rows/token plus 2 mirror ranks for EP=6 (1 for EP=5):
+      - EP=6 FP4: 4.5 * 356  = 1,602 B/token (~770 MiB @ 504K, ~1,526 MiB @ 999K, 1,602 MiB @ 1M).
+      - EP=6 F16: 4.5 * 1280 = 5,760 B/token.
+      - EP<=4 FP4: 2.5 * 356 = 890 B/token.
+    Returns None honestly for unknown KV formats or invalid inputs.
+    """
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0:
+        return None
+    if isinstance(ep_ranks, bool) or not isinstance(ep_ranks, int) or ep_ranks < 1:
+        return None
+    kv_norm = str(kv or "").strip().lower()
+    if kv_norm == "fp4":
+        row_bytes = _DSV41_FP4_ROW_BYTES
+    elif kv_norm in ("f16", "fp16"):
+        row_bytes = _DSV41_F16_ROW_BYTES
+    else:
+        return None
+    mirrors = 2 if ep_ranks >= 6 else (1 if ep_ranks == 5 else 0)
+    # (2.5 + mirrors) * row_bytes * tokens == ((5 + 2 * mirrors) * row_bytes * tokens) // 2
+    return ((5 + 2 * mirrors) * row_bytes * tokens) // 2
+
+
+def plan_deepseek41_host_cache_sizing(
+    environ: Mapping[str, str],
+    *,
+    ctx_tokens: int,
+    kv: str,
+    ep_ranks: int = 6,
+    mem_available_mib: int | None,
+    mem_total_mib: int | None = None,
+    floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    swap_used_mib: int = 0,
+    baseline_swap_mib: int = 0,
+    max_swap_growth_mib: int = 0,
+) -> tuple[MultiReplicaHostCachePlan, dict[str, str]]:
+    """Size/advise B70_HOST_CACHE_MB for DeepSeek-V4.1 ultra-long FP4 contexts via #804 HostRamPlan.
+
+    When `kv == "fp4"` and `ctx_tokens >= 1048576` with `B70_HOST_CACHE_MB` unset:
+      - If live `MemAvailable` safely admits 2048 MiB with headroom, returns `{"B70_HOST_CACHE_MB": "2048"}`
+        so 1M warm KV restore (~1,526 MiB) works out of the box without hitting the 1024 MiB oversize-skip.
+      - If `MemAvailable` is tight or unknown, keeps the safe 1024 MiB default (never risking earlyoom)
+        and emits an explicit advisory warning.
+    Always honors explicit `B70_HOST_CACHE_MB` / `B70_HOST_CACHE` settings verbatim.
+    """
+    est_bytes = estimate_deepseek41_kv_snapshot_bytes(kv, ctx_tokens, ep_ranks=ep_ranks)
+    est_mib = (est_bytes + _MIB - 1) // _MIB if est_bytes is not None else None
+    _, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
+    kv_norm = str(kv or "").strip().lower()
+
+    if not explicit_override and invalid_err is None and kv_norm == "fp4" and ctx_tokens >= 1048576:
+        target_mib = DEEPSEEK41_1M_FP4_HOST_CACHE_MIB
+        probe = plan_multi_replica_host_cache(
+            num_replicas=1,
+            environ={"B70_HOST_CACHE_MB": str(target_mib)},
+            mem_available_mib=mem_available_mib,
+            mem_total_mib=mem_total_mib,
+            floor_mib=floor_mib,
+            swap_used_mib=swap_used_mib,
+            baseline_swap_mib=baseline_swap_mib,
+            max_swap_growth_mib=max_swap_growth_mib,
+        )
+        if mem_available_mib is not None and probe.fits:
+            sized = MultiReplicaHostCachePlan(
+                num_replicas=1,
+                per_replica_cap_mib=target_mib,
+                aggregate_cap_mib=target_mib,
+                explicit_override=False,
+                mem_available_mib=probe.mem_available_mib,
+                mem_total_mib=probe.mem_total_mib,
+                floor_mib=probe.floor_mib,
+                per_replica_worker_overhead_mib=probe.per_replica_worker_overhead_mib,
+                existing_reserved_mib=probe.existing_reserved_mib,
+                resident_cache_mib=probe.resident_cache_mib,
+                uncommitted_cache_mib=probe.uncommitted_cache_mib,
+                usable_mib=probe.usable_mib,
+                headroom_after_cap_mib=probe.headroom_after_cap_mib,
+                recommended_aggregate_cache_mib=probe.recommended_aggregate_cache_mib,
+                recommended_per_replica_cap_mib=probe.recommended_per_replica_cap_mib,
+                fits=True,
+                swap_ok=probe.swap_ok,
+                unsafe=False,
+                status="ok",
+                warning=None,
+                invalid_env_error=None,
+                estimated_snapshot_bytes_per_replica=est_bytes,
+                ram_plan=probe.ram_plan,
+            )
+            return sized, {"B70_HOST_CACHE_MB": str(target_mib)}
+
+        base = plan_multi_replica_host_cache(
+            num_replicas=1,
+            environ=environ,
+            mem_available_mib=mem_available_mib,
+            mem_total_mib=mem_total_mib,
+            floor_mib=floor_mib,
+            swap_used_mib=swap_used_mib,
+            baseline_swap_mib=baseline_swap_mib,
+            max_swap_growth_mib=max_swap_growth_mib,
+        )
+        snap_desc = f"~{est_mib} MiB" if est_mib is not None else "~1,526 MiB"
+        if mem_available_mib is None:
+            reason = "MemAvailable is unknown"
+        else:
+            reason = f"MemAvailable={mem_available_mib} MiB (usable={probe.usable_mib} MiB < {target_mib} MiB needed)"
+        advisory = (
+            f"DeepSeek-V4.1 1M FP4 KV snapshot requires {snap_desc} (EP={ep_ranks}), exceeding the default "
+            f"{base.per_replica_cap_mib} MiB host-cache cap (warm KV restore will oversize-skip); "
+            f"kept safe default without auto-raising to {target_mib} MiB because {reason}. "
+            f"Free host RAM and set B70_HOST_CACHE_MB={target_mib} for 1M warm restore, or B70_HOST_CACHE_MB=0 to serve cold."
+        )
+        combined_warn = f"{base.warning} {advisory}" if base.warning else advisory
+        advised = MultiReplicaHostCachePlan(
+            num_replicas=base.num_replicas,
+            per_replica_cap_mib=base.per_replica_cap_mib,
+            aggregate_cap_mib=base.aggregate_cap_mib,
+            explicit_override=base.explicit_override,
+            mem_available_mib=base.mem_available_mib,
+            mem_total_mib=base.mem_total_mib,
+            floor_mib=base.floor_mib,
+            per_replica_worker_overhead_mib=base.per_replica_worker_overhead_mib,
+            existing_reserved_mib=base.existing_reserved_mib,
+            resident_cache_mib=base.resident_cache_mib,
+            uncommitted_cache_mib=base.uncommitted_cache_mib,
+            usable_mib=base.usable_mib,
+            headroom_after_cap_mib=base.headroom_after_cap_mib,
+            recommended_aggregate_cache_mib=base.recommended_aggregate_cache_mib,
+            recommended_per_replica_cap_mib=base.recommended_per_replica_cap_mib,
+            fits=base.fits,
+            swap_ok=base.swap_ok,
+            unsafe=base.unsafe,
+            status=base.status,
+            warning=combined_warn,
+            invalid_env_error=base.invalid_env_error,
+            estimated_snapshot_bytes_per_replica=est_bytes,
+            ram_plan=base.ram_plan,
+        )
+        return advised, {}
+
+    base = plan_multi_replica_host_cache(
+        num_replicas=1,
+        environ=environ,
+        mem_available_mib=mem_available_mib,
+        mem_total_mib=mem_total_mib,
+        floor_mib=floor_mib,
+        swap_used_mib=swap_used_mib,
+        baseline_swap_mib=baseline_swap_mib,
+        max_swap_growth_mib=max_swap_growth_mib,
+    )
+    enriched = MultiReplicaHostCachePlan(
+        num_replicas=base.num_replicas,
+        per_replica_cap_mib=base.per_replica_cap_mib,
+        aggregate_cap_mib=base.aggregate_cap_mib,
+        explicit_override=base.explicit_override,
+        mem_available_mib=base.mem_available_mib,
+        mem_total_mib=base.mem_total_mib,
+        floor_mib=base.floor_mib,
+        per_replica_worker_overhead_mib=base.per_replica_worker_overhead_mib,
+        existing_reserved_mib=base.existing_reserved_mib,
+        resident_cache_mib=base.resident_cache_mib,
+        uncommitted_cache_mib=base.uncommitted_cache_mib,
+        usable_mib=base.usable_mib,
+        headroom_after_cap_mib=base.headroom_after_cap_mib,
+        recommended_aggregate_cache_mib=base.recommended_aggregate_cache_mib,
+        recommended_per_replica_cap_mib=base.recommended_per_replica_cap_mib,
+        fits=base.fits,
+        swap_ok=base.swap_ok,
+        unsafe=base.unsafe,
+        status=base.status,
+        warning=base.warning,
+        invalid_env_error=base.invalid_env_error,
+        estimated_snapshot_bytes_per_replica=est_bytes,
+        ram_plan=base.ram_plan,
+    )
+    return enriched, {}
 
 
 def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:
