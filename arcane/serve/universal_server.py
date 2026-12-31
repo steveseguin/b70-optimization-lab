@@ -11581,18 +11581,33 @@ def _multi_replica_default_env(
     slots: int,
     environ: Mapping[str, str],
     mem_total_mib: int | None = None,
+    *,
+    mem_available_mib: int | None = None,
+    floor_mib: int = 1024,
 ) -> dict[str, str]:
-    """Scale unset per-replica host-RAM caches on <32 GiB hosts to avoid earlyoom kills."""
-    if num_replicas < 2:
-        return {}
+    """Scale unset per-replica host-RAM caches on low-RAM / tight-headroom hosts to avoid earlyoom kills.
+
+    When `mem_available_mib` is provided, clamps the automatic unset `B70_HOST_CACHE_MB` strictly downward
+    to `min(legacy_default, floor(max(0, mem_available_mib - floor_mib) / num_replicas))` (0 allowed),
+    without ever altering explicit `B70_HOST_CACHE_MB` or `B70_HOST_CACHE` disable overrides (#804).
+    """
+    n_rep = max(1, int(num_replicas))
     total_mib = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
-    if total_mib is None or total_mib >= 32768:
-        return {}
+    low_ram_multi = n_rep >= 2 and total_mib is not None and total_mib < 32768
     out: dict[str, str] = {}
-    if "B70_PLE_CACHE_ROWS" not in environ:
-        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // num_replicas))
-    if "B70_HOST_CACHE_MB" not in environ:
-        out["B70_HOST_CACHE_MB"] = str(min(448, max(256, (total_mib // 5) // num_replicas)))
+    if low_ram_multi and "B70_PLE_CACHE_ROWS" not in environ:
+        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // n_rep))
+    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
+    host_cache_disabled = raw_flag in ("0", "false", "off", "no")
+    if "B70_HOST_CACHE_MB" not in environ and not host_cache_disabled:
+        legacy = min(448, max(256, (total_mib // 5) // n_rep)) if low_ram_multi else 1024
+        if mem_available_mib is not None:
+            remaining = max(0, mem_available_mib - max(0, floor_mib))
+            clamped = min(legacy, remaining // n_rep)
+            if low_ram_multi or clamped < legacy:
+                out["B70_HOST_CACHE_MB"] = str(clamped)
+        elif low_ram_multi:
+            out["B70_HOST_CACHE_MB"] = str(legacy)
     return out
 
 
@@ -11744,7 +11759,15 @@ def _spawn_replicas(
     env_override: Mapping[str, str] | None = None,
 ) -> ReplicaPool:
     environ = {**os.environ, **env_override} if env_override else os.environ
-    default_env = _multi_replica_default_env(len(card_groups), slots, environ)
+    avail_mib = _read_mem_available_mib()
+    total_mib = _read_mem_total_mib()
+    default_env = _multi_replica_default_env(
+        len(card_groups),
+        slots,
+        environ,
+        mem_total_mib=total_mib,
+        mem_available_mib=avail_mib,
+    )
     if default_env:
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
@@ -11756,6 +11779,8 @@ def _spawn_replicas(
     host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),
         effective_cache_env,
+        mem_available_mib=avail_mib,
+        mem_total_mib=total_mib,
         kv=kv,
         ctx=ctx,
         expected_arch=expected_arch,

@@ -580,11 +580,32 @@ def default_multi_replica_host_cache_mib(
     mem_total_mib: int | None,
     *,
     default_unscaled_mib: int = DEFAULT_HOST_CACHE_MIB,
+    mem_available_mib: int | None = None,
+    floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    per_replica_worker_overhead_mib: int = 0,
+    existing_reserved_mib: int = 0,
 ) -> int:
-    """Mirror `_multi_replica_default_env`'s unset cache scaling without changing single-worker defaults."""
+    """Compute safe automatic per-replica host KV cache cap when B70_HOST_CACHE_MB is unset (#804).
+
+    Legacy default scales on <32 GiB hosts with N>=2 replicas (`min(448, max(256, (total//5)//N))`),
+    else `default_unscaled_mib` (1024 MiB). When `mem_available_mib` is known, clamps strictly
+    downward to `min(legacy_default, floor(remaining_prelaunch_headroom / N))` (0 allowed when
+    available RAM is at or below `floor_mib + existing_reserved_mib + N * overhead`). Never raises
+    above the legacy default and never alters explicit user overrides.
+    """
+    if isinstance(num_replicas, bool) or not isinstance(num_replicas, int) or num_replicas < 1:
+        raise ValueError(f"num_replicas must be a positive integer, got {num_replicas!r}")
     if num_replicas >= 2 and mem_total_mib is not None and mem_total_mib < 32768:
-        return min(448, max(256, (mem_total_mib // 5) // num_replicas))
-    return default_unscaled_mib
+        legacy = min(448, max(256, (mem_total_mib // 5) // num_replicas))
+    else:
+        legacy = default_unscaled_mib
+    if mem_available_mib is None:
+        return legacy
+    remaining_prelaunch = max(
+        0,
+        mem_available_mib - floor_mib - existing_reserved_mib - (num_replicas * per_replica_worker_overhead_mib),
+    )
+    return min(legacy, remaining_prelaunch // num_replicas)
 
 
 @dataclass(frozen=True)
@@ -714,9 +735,20 @@ def plan_multi_replica_host_cache(
     elif parsed_mib is not None:
         per_replica_cap = parsed_mib
     else:
-        per_replica_cap = default_multi_replica_host_cache_mib(
+        legacy_default = default_multi_replica_host_cache_mib(
             num_replicas, mem_total_mib, default_unscaled_mib=default_unscaled_per_replica_mib
         )
+        per_replica_cap = default_multi_replica_host_cache_mib(
+            num_replicas,
+            mem_total_mib,
+            default_unscaled_mib=default_unscaled_per_replica_mib,
+            mem_available_mib=mem_available_mib,
+            floor_mib=floor_mib,
+            per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+            existing_reserved_mib=existing_reserved_mib,
+        )
+        if per_replica_cap < legacy_default:
+            cap_source = "planner_auto"
 
     aggregate_cap = num_replicas * per_replica_cap
     # Already-resident cache pages are already subtracted from MemAvailable; only count uncommitted growth.

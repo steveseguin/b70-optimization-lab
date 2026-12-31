@@ -993,6 +993,184 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertEqual(plan.host_cache_budget["per_replica_cap_mib"], 512)
         self.assertEqual(plan.host_cache_budget["aggregate_cap_mib"], 1024)
 
+    def test_wave_ew_auto_cap_clamps_to_prelaunch_headroom_while_preserving_explicit_overrides(self) -> None:
+        # Auditor #804 comment #7 exact TurinD8 6eacd73122 fixture:
+        # 6 replicas, <32 GiB host (legacy default 448), B70_HOST_CACHE_MB unset, startup MemAvailable=3543 MiB.
+        # usable = 3543 - 1024 = 2519 MiB -> floor(2519 / 6) = 419 MiB/rep -> agg = 2514 MiB, headroom = +5 >= 0.
+        self.assertEqual(
+            hr.default_multi_replica_host_cache_mib(6, 15360, mem_available_mib=3543, floor_mib=1024),
+            419,
+        )
+        p_clamped = hr.plan_multi_replica_host_cache(
+            6, {}, mem_available_mib=3543, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertEqual(p_clamped.per_replica_cap_mib, 419)
+        self.assertEqual(p_clamped.aggregate_cap_mib, 2514)
+        self.assertEqual(p_clamped.usable_mib, 2519)
+        self.assertEqual(p_clamped.headroom_after_cap_mib, 5)
+        self.assertEqual(p_clamped.status, "ok")
+        self.assertFalse(p_clamped.unsafe)
+        self.assertTrue(p_clamped.fits)
+        self.assertEqual(p_clamped.cap_source, "planner_auto")
+        self.assertFalse(p_clamped.explicit_override)
+        self.assertIsNone(p_clamped.warning)
+
+        # Accounting for post-load worker overhead (e.g. 196 MiB/rep = 1176 MiB across 6 replicas -> ready ~2367 MiB):
+        # remaining = 3543 - 1024 - 1176 = 1343 -> floor(1343 / 6) = 223 MiB/rep.
+        p_overhead = hr.plan_multi_replica_host_cache(
+            6, {}, mem_available_mib=3543, mem_total_mib=15360, floor_mib=1024,
+            per_replica_worker_overhead_mib=196,
+        )
+        self.assertEqual(p_overhead.per_replica_cap_mib, 223)
+        self.assertEqual(p_overhead.aggregate_cap_mib, 1338)
+        self.assertEqual(p_overhead.headroom_after_cap_mib, 5)
+        self.assertEqual(p_overhead.status, "ok")
+        self.assertEqual(p_overhead.cap_source, "planner_auto")
+
+        # Unknown headroom (mem_available_mib=None): falls back cleanly to legacy default 448 without crashing.
+        p_unknown = hr.plan_multi_replica_host_cache(
+            6, {}, mem_available_mib=None, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertEqual(p_unknown.per_replica_cap_mib, 448)
+        self.assertEqual(p_unknown.status, "unknown_headroom")
+        self.assertEqual(p_unknown.cap_source, "default")
+        self.assertFalse(p_unknown.explicit_override)
+
+        # Floor at or above MemAvailable (zero or negative remaining headroom): automatic cap clamps cleanly to 0!
+        for low_avail in (1024, 900, 0):
+            with self.subTest(low_avail=low_avail):
+                p_zero = hr.plan_multi_replica_host_cache(
+                    6, {}, mem_available_mib=low_avail, mem_total_mib=15360, floor_mib=1024,
+                )
+                self.assertEqual(p_zero.per_replica_cap_mib, 0)
+                self.assertEqual(p_zero.aggregate_cap_mib, 0)
+                self.assertEqual(p_zero.status, "disabled")
+                self.assertFalse(p_zero.unsafe)
+                self.assertEqual(p_zero.cap_source, "planner_auto")
+                self.assertFalse(p_zero.explicit_override)
+
+        # Single-worker N=1 edge case with tight available RAM (1500 MiB): clamps from 1024 -> 476 MiB.
+        p_n1 = hr.plan_multi_replica_host_cache(
+            1, {}, mem_available_mib=1500, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertEqual(p_n1.per_replica_cap_mib, 476)
+        self.assertEqual(p_n1.headroom_after_cap_mib, 0)
+        self.assertEqual(p_n1.status, "ok")
+        self.assertEqual(p_n1.cap_source, "planner_auto")
+
+        # Explicit user override (B70_HOST_CACHE_MB=448) stays 100% invariant with user_explicit + unsafe warning!
+        p_explicit = hr.plan_multi_replica_host_cache(
+            6, {"B70_HOST_CACHE_MB": "448"}, mem_available_mib=3543, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertEqual(p_explicit.per_replica_cap_mib, 448)
+        self.assertEqual(p_explicit.aggregate_cap_mib, 2688)
+        self.assertEqual(p_explicit.headroom_after_cap_mib, -169)
+        self.assertEqual(p_explicit.status, "unsafe")
+        self.assertTrue(p_explicit.unsafe)
+        self.assertEqual(p_explicit.cap_source, "user_explicit")
+        self.assertTrue(p_explicit.explicit_override)
+        self.assertIn("recommended B70_HOST_CACHE_MB<=419", p_explicit.warning or "")
+
+        # DeepSeek-V4.1 1M FP4 remains strictly advisory-only (zero auto-rise above 1024 MiB even with huge RAM!).
+        p_1m, auto_env_1m = hr.plan_deepseek41_host_cache_sizing(
+            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=65536, mem_total_mib=131072,
+        )
+        self.assertEqual(auto_env_1m, {})
+        self.assertEqual(p_1m.per_replica_cap_mib, 1024)
+        self.assertEqual(p_1m.cap_source, "default")
+        self.assertIn("Advisory", p_1m.warning or "")
+
+        # End-to-end _spawn_replicas wiring on TurinD8 3543/6/448: worker receives B70_HOST_CACHE_MB=419 and /health
+        # reports status=ok, headroom=+5, cap_source=planner_auto, explicit_override=False.
+        captured_extra_envs: list[dict[str, str]] = []
+
+        class _CaptureEngine:
+            def __init__(self, *args, **kwargs):
+                captured_extra_envs.append(dict(kwargs.get("extra_env") or {}))
+                self.arch = "muse-glimmer"
+                self.mode = "lossless"
+                self.kv = "f16"
+                self.requested_kv = "f16"
+                self.ctx = 8192
+                self.tp = 1
+                self.p2p = None
+                self.mtp = 0
+                self.mtp_adaptive = False
+                self.mtp_tau = None
+                self.mtp_tau_cum = None
+                self.spec_kind = "none"
+                self.dflash_spec = 0
+                self.draft = ""
+                self.vision = ""
+                self.audio = ""
+                self.tts = ""
+                self.token2wav = ""
+                self.observed_spec_kind = "none"
+                self.observed_spec_depth = 0
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.proc = None
+                self.observed_kv_layout = "f16"
+                self.observed_kv_scale = None
+                self._stall_timeout = us._DEFAULT_STALL_TIMEOUT
+                self._prefill_stall_timeout = None
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(us, "EngineWorker", _CaptureEngine),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=3543),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.object(us, "_replica_load_workers", return_value=1),
+            mock.patch.dict(us.os.environ, {}, clear=False),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            us.os.environ.pop("B70_HOST_CACHE_MB", None)
+            us.os.environ.pop("B70_HOST_CACHE", None)
+            us.os.environ.pop("B70_HOST_CACHE_SOURCE", None)
+            pool_turin = us._spawn_replicas(
+                engine_bin="b70_engine", on_card=None, card_groups=["0", "1", "2", "3", "4", "5"],
+                gguf="muse.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            )
+        self.assertEqual(len(captured_extra_envs), 6)
+        self.assertTrue(all(e.get("B70_HOST_CACHE_MB") == "419" for e in captured_extra_envs))
+        hs = pool_turin.health_summary()["host_cache_budget"]
+        self.assertEqual(hs["per_replica_cap_mib"], 419)
+        self.assertEqual(hs["aggregate_cap_mib"], 2514)
+        self.assertEqual(hs["headroom_after_cap_mib"], 5)
+        self.assertEqual(hs["status"], "ok")
+        self.assertEqual(hs["cap_source"], "planner_auto")
+        self.assertFalse(hs["explicit_override"])
+
+        # Explicit B70_HOST_CACHE_MB=448 in _spawn_replicas stays invariant (not clamped to 419)!
+        captured_extra_envs.clear()
+        with (
+            mock.patch.object(us, "EngineWorker", _CaptureEngine),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=3543),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.object(us, "_replica_load_workers", return_value=1),
+            mock.patch.dict(us.os.environ, {"B70_HOST_CACHE_MB": "448"}, clear=False),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            us.os.environ.pop("B70_HOST_CACHE", None)
+            us.os.environ.pop("B70_HOST_CACHE_SOURCE", None)
+            pool_explicit = us._spawn_replicas(
+                engine_bin="b70_engine", on_card=None, card_groups=["0", "1", "2", "3", "4", "5"],
+                gguf="muse.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            )
+        self.assertTrue(all("B70_HOST_CACHE_MB" not in e for e in captured_extra_envs))
+        hs_exp = pool_explicit.health_summary()["host_cache_budget"]
+        self.assertEqual(hs_exp["per_replica_cap_mib"], 448)
+        self.assertEqual(hs_exp["headroom_after_cap_mib"], -169)
+        self.assertEqual(hs_exp["status"], "unsafe")
+        self.assertEqual(hs_exp["cap_source"], "user_explicit")
+        self.assertTrue(hs_exp["explicit_override"])
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",
