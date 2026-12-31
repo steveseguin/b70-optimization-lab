@@ -356,7 +356,8 @@ struct SameSlotHandle {
     uint64_t arith_id = 0;
     QualityMode quality = QualityMode::Balanced;
     KvQuant kv_quant = KvQuant::FP16;
-    std::string session_id;
+    // Hypothetical trusted same-slot identity when plain HTTP omits explicit session_id (#819 c2).
+    std::string trusted_slot_binding;
     std::array<uintptr_t, kFullPlanes> va_tags{};
     std::array<uint64_t, kFullPlanes> plane_digests{};
     MutableCheckpoint mut{};
@@ -364,6 +365,11 @@ struct SameSlotHandle {
 
 struct PortableFullSnapshot {
     bool valid = false;
+    uint64_t model_id = 0;
+    uint64_t adapter_id = 0;
+    uint64_t arith_id = 0;
+    QualityMode quality = QualityMode::Balanced;
+    KvQuant kv_quant = KvQuant::FP16;
     std::vector<int32_t> tokens;
     std::array<std::vector<uint16_t>, kFullVisits> full_k{};
     std::array<std::vector<uint16_t>, kFullVisits> full_v{};
@@ -372,7 +378,10 @@ struct PortableFullSnapshot {
 };
 
 struct RequestConfig {
-    std::string session_id = "sess-A";
+    // Actual HTTP API `session_id` (universal_server.py:9619): any nonempty value forces `R` BEFORE `KP`.
+    std::string http_session_id{};
+    // Hypothetical trusted same-slot identity for plain HTTP requests without explicit `session_id` (#819 c2).
+    std::string trusted_slot_binding = "slot-A";
     uint64_t model_id = 0x1111222233334444ULL;
     uint64_t adapter_id = 0;
     uint64_t arith_id = 0xABCD0001ULL;
@@ -383,6 +392,11 @@ struct RequestConfig {
     bool explicit_http_r = false;
     bool has_picture = false;
     bool explicit_cache_file_load = false;
+
+    // Derive actual server reset behavior per universal_server.py:9619.
+    bool forces_http_reset() const noexcept {
+        return explicit_http_r || !http_session_id.empty();
+    }
 };
 
 struct PrefillResult {
@@ -428,9 +442,18 @@ struct SimInklingWorker {
     uint64_t full_snap_skipped = 0;
     uint64_t same_slot_captured = 0;
     uint64_t same_slot_skipped_cap = 0;
+    uint64_t capture_oom_rollbacks = 0;
     TraceCounters trace{};
 
     explicit SimInklingWorker(size_t cap = 256) : vmm(cap) {}
+
+    // Combined host memory currently retained across portable full snapshot + same-slot mutable checkpoint (#815/#819 c2).
+    uint64_t retained_host_bytes() const noexcept {
+        uint64_t total = 0;
+        if (full_snap.valid) total += full_snap.total_bytes;
+        if (same_slot.valid) total += same_slot.mut.payload_bytes;
+        return total;
+    }
 
     void invalidate_same_slot(InvalidateReason why) noexcept {
         if (same_slot.valid) {
@@ -541,7 +564,7 @@ struct SimInklingWorker {
             ++trace.miss_disabled_or_file;
             return InvalidateReason::CacheDisabledOrFileOverride;
         }
-        if (req.explicit_http_r) {
+        if (req.forces_http_reset()) {
             ++trace.miss_explicit_r;
             return InvalidateReason::ExplicitResetR;
         }
@@ -564,7 +587,7 @@ struct SimInklingWorker {
         if (!same_slot.valid) {
             return InvalidateReason::AllocGenerationMismatch;
         }
-        if (req.session_id != same_slot.session_id) {
+        if (req.trusted_slot_binding != same_slot.trusted_slot_binding) {
             ++trace.miss_session_or_cfg;
             return InvalidateReason::SessionMismatch;
         }
@@ -622,13 +645,20 @@ struct SimInklingWorker {
     }
 
     // Portable full-snapshot capture (explicit file path or budget-admitted host snap; always retains all 16 full KV planes).
-    PortableFullSnapshot capture_portable_full_snapshot(const std::vector<int32_t>& toks) const {
+    PortableFullSnapshot capture_portable_full_snapshot(const std::vector<int32_t>& toks,
+                                                        const RequestConfig& req,
+                                                        uint64_t acct_pos) const {
         CHECK(usable && checked_rows == 0 && static_cast<size_t>(position) == toks.size());
         PortableFullSnapshot ps{};
         ps.valid = true;
+        ps.model_id = req.model_id;
+        ps.adapter_id = req.adapter_id;
+        ps.arith_id = req.arith_id;
+        ps.quality = req.quality;
+        ps.kv_quant = req.kv_quant;
         ps.tokens = toks;
         ps.mut = {toks, conv_state, swa_tail_digest, taps_digest, committed_next, logits_digest,
-                  mutable_only_bytes(toks.size())};
+                  mutable_only_bytes(acct_pos)};
         for (int v = 0; v < kFullVisits; ++v) {
             const size_t vi = static_cast<size_t>(v);
             ps.full_k[vi].assign(vmm.k_planes[vi].begin(),
@@ -640,22 +670,68 @@ struct SimInklingWorker {
                 }
             }
         }
-        ps.total_bytes = portable_full_snapshot_bytes(toks.size());
+        ps.total_bytes = portable_full_snapshot_bytes(acct_pos);
         return ps;
     }
 
+    // Mirrors Inkling2Graph::restore_state() (inkling2_graph.hpp:3647): resets VMM, maps n rows,
+    // and copies all 16 full-KV planes + mutable state back onto card.
+    bool full_snap_matches(const std::vector<int32_t>& toks, const RequestConfig& req) const noexcept {
+        if (!full_snap.valid || !snapshots_enabled || req.sampling_active || req.json_active ||
+            req.has_picture || req.explicit_cache_file_load || tp_ranks != 1) {
+            return false;
+        }
+        if (full_snap.model_id != req.model_id || full_snap.adapter_id != req.adapter_id ||
+            full_snap.arith_id != req.arith_id || full_snap.quality != req.quality ||
+            full_snap.kv_quant != req.kv_quant) {
+            return false;
+        }
+        const size_t n = full_snap.tokens.size();
+        return n > 0 && toks.size() >= n &&
+               std::equal(full_snap.tokens.begin(), full_snap.tokens.end(), toks.begin());
+    }
+
+    void restore_portable_full_snapshot(const PortableFullSnapshot& ps) {
+        const int n = static_cast<int>(ps.tokens.size());
+        CHECK(n > 0);
+        reset(InvalidateReason::ExplicitResetR);
+        vmm.ensure_committed(n);
+        for (int v = 0; v < kFullVisits; ++v) {
+            const size_t vi = static_cast<size_t>(v);
+            std::copy(ps.full_k[vi].begin(), ps.full_k[vi].end(), vmm.k_planes[vi].begin());
+            for (size_t ch = 0; ch < kSimChannels; ++ch) {
+                for (size_t pos = 0; pos < static_cast<size_t>(n); ++pos) {
+                    vmm.v_planes[vi][ch * vmm.current_pitch + pos] =
+                        ps.full_v[vi][ch * static_cast<size_t>(n) + pos];
+                }
+            }
+        }
+        position = n;
+        checked_rows = 0;
+        live_tokens = ps.tokens;
+        conv_state = ps.mut.conv_state;
+        swa_tail_digest = ps.mut.swa_tail_digest;
+        taps_digest = ps.mut.taps_digest;
+        logits_digest = ps.mut.logits_digest;
+        committed_next = ps.mut.committed_next;
+        usable = true;
+    }
+
     // Full KP request execution (mirrors universal_server.py R/KP + b70_engine.cpp KP + inkling2_tu.cpp prefill).
-    // `logical_pos_scale` lets us simulate 32K/64K/120K byte accounting while running fast small token arrays on CPU.
+    // `logical_pos_for_cap` lets us simulate 20K/32K/64K/120K byte accounting while running fast small token arrays on CPU.
     PrefillResult run_kp(const std::vector<int32_t>& toks,
                          const RequestConfig& req,
                          uint64_t logical_pos_for_cap = 0,
                          bool simulate_prefill_cancel = false,
-                         bool force_post_reset_bug = false) {
+                         bool force_post_reset_bug = false,
+                         bool simulate_capture_oom = false) {
         PrefillResult res{};
         CHECK(!toks.empty());
 
-        // 1. Explicit HTTP R (session_id / json / sampling transition) executes reset() BEFORE KP.
-        if (req.explicit_http_r) {
+        const bool effective_http_r = req.forces_http_reset();
+        // 1. Explicit HTTP R (explicit_http_r OR nonempty http_session_id per universal_server.py:9619)
+        //    executes reset() BEFORE KP.
+        if (effective_http_r) {
             ++trace.miss_explicit_r;
             reset(InvalidateReason::ExplicitResetR);
             res.performed_full_reset = true;
@@ -677,7 +753,7 @@ struct SimInklingWorker {
 
         size_t done = 0;
         // 2. PRE-RESET same-slot prefix handoff seam (#819 c1): evaluated BEFORE reset()!
-        if (!req.explicit_http_r) {
+        if (!effective_http_r) {
             const InvalidateReason why = validate_pre_reset_handoff(toks, req);
             if (why == InvalidateReason::None) {
                 const SameSlotHandle h = same_slot; // copy handle before mutating state
@@ -693,6 +769,14 @@ struct SimInklingWorker {
                 reset(why);
                 res.performed_full_reset = true;
             }
+        }
+
+        // 2b. Existing portable full-host snapshot fallback (after reset(), mirroring NativeInklingEngine::prefill).
+        if (done == 0 && full_snap_matches(toks, req)) {
+            const PortableFullSnapshot ps = full_snap;
+            restore_portable_full_snapshot(ps);
+            done = ps.tokens.size();
+            res.used_full_host_snap = true;
         }
 
         // 3. Evaluate remaining suffix [done, toks.size()).
@@ -714,7 +798,11 @@ struct SimInklingWorker {
         res.next_tok = committed_next;
         res.final_logits_digest = logits_digest;
 
-        // 4. Prompt-end capture policy under INK_SNAP_MAX_MB (1024 MiB default).
+        // 4. Prompt-end capture policy under INK_SNAP_MAX_MB (1024 MiB default) enforcing #815/#819 c2:
+        //    - Portable full_snap and same_slot are MUTUALLY EXCLUSIVE (never double-retain both!).
+        //    - Prefer portable full_snap whenever held_file_bytes + full_want <= snap_cap_bytes.
+        //    - When full_snap exceeds cap, release any superseded full_snap BEFORE admitting same_slot.
+        //    - Simulated capture OOM rolls back cleanly, preserving prior retained state within budget.
         const uint64_t acct_pos = logical_pos_for_cap ? logical_pos_for_cap : static_cast<uint64_t>(toks.size());
         const bool eligible_capture =
             snapshots_enabled && !req.sampling_active && !req.json_active &&
@@ -723,35 +811,55 @@ struct SimInklingWorker {
         if (eligible_capture && done < toks.size()) {
             const uint64_t full_want = portable_full_snapshot_bytes(acct_pos);
             if (full_want <= snap_cap_bytes && held_file_bytes <= snap_cap_bytes - full_want) {
-                full_snap = capture_portable_full_snapshot(toks);
+                if (simulate_capture_oom) {
+                    ++capture_oom_rollbacks;
+                } else {
+                    // Prefer portable full snapshot; release same_slot so combined retention never exceeds cap.
+                    same_slot = {};
+                    full_snap = capture_portable_full_snapshot(toks, req, acct_pos);
+                }
             } else {
                 ++full_snap_skipped;
-            }
-
-            if (same_slot_opt_in) {
-                const uint64_t mut_want = mutable_only_bytes(acct_pos);
-                if (mut_want <= snap_cap_bytes && held_file_bytes <= snap_cap_bytes - mut_want) {
-                    SameSlotHandle h{};
-                    h.valid = true;
-                    h.alloc_generation = vmm.alloc_generation;
-                    h.bound_v_pitch = vmm.current_pitch;
-                    h.prefix_len = toks.size();
-                    h.model_id = req.model_id;
-                    h.adapter_id = req.adapter_id;
-                    h.arith_id = req.arith_id;
-                    h.quality = req.quality;
-                    h.kv_quant = req.kv_quant;
-                    h.session_id = req.session_id;
-                    h.va_tags = vmm.va_tags;
-                    h.plane_digests = vmm.prefix_plane_digests(toks.size());
-                    h.mut = {toks, conv_state, swa_tail_digest, taps_digest, committed_next, logits_digest, mut_want};
-                    same_slot = std::move(h);
-                    ++same_slot_captured;
-                } else {
-                    ++same_slot_skipped_cap;
-                    invalidate_same_slot(InvalidateReason::CapExceeded);
+                if (same_slot_opt_in) {
+                    const uint64_t mut_want = mutable_only_bytes(acct_pos);
+                    if (mut_want <= snap_cap_bytes && held_file_bytes <= snap_cap_bytes - mut_want) {
+                        if (simulate_capture_oom) {
+                            ++capture_oom_rollbacks;
+                        } else {
+                            // Release any superseded full_snap BEFORE admitting same_slot (#819 c2 aggregate cap).
+                            full_snap = {};
+                            SameSlotHandle h{};
+                            h.valid = true;
+                            h.alloc_generation = vmm.alloc_generation;
+                            h.bound_v_pitch = vmm.current_pitch;
+                            h.prefix_len = toks.size();
+                            h.model_id = req.model_id;
+                            h.adapter_id = req.adapter_id;
+                            h.arith_id = req.arith_id;
+                            h.quality = req.quality;
+                            h.kv_quant = req.kv_quant;
+                            h.trusted_slot_binding = req.trusted_slot_binding;
+                            h.va_tags = vmm.va_tags;
+                            h.plane_digests = vmm.prefix_plane_digests(toks.size());
+                            h.mut = {toks, conv_state, swa_tail_digest, taps_digest, committed_next, logits_digest, mut_want};
+                            same_slot = std::move(h);
+                            ++same_slot_captured;
+                        }
+                    } else {
+                        ++same_slot_skipped_cap;
+                        invalidate_same_slot(InvalidateReason::CapExceeded);
+                        if (full_snap.valid &&
+                            (full_snap.total_bytes > snap_cap_bytes ||
+                             held_file_bytes > snap_cap_bytes - full_snap.total_bytes)) {
+                            full_snap = {};
+                        }
+                    }
                 }
             }
+            // Aggregate #815 / #819 c2 invariant: never both retained, and held + retained <= cap.
+            CHECK(!(full_snap.valid && same_slot.valid));
+            CHECK(held_file_bytes <= snap_cap_bytes);
+            CHECK(retained_host_bytes() <= snap_cap_bytes - held_file_bytes);
         }
         return res;
     }
@@ -1022,17 +1130,18 @@ void test_security_isolation_and_explicit_http_r_matrix() {
         CHECK(r2.next_tok == ref2.next_tok);
     }
 
-    // 6b. Session A -> B -> A: B MUST miss & invalidate A, so returning A MUST also miss!
+    // 6b. Hypothetical trusted_slot_binding A -> B -> A (plain HTTP without session_id):
+    //     B MUST miss & invalidate A, so returning A MUST also miss!
     {
         SimInklingWorker w(256);
-        RequestConfig cfg_a{}; cfg_a.session_id = "sess-A";
-        RequestConfig cfg_b{}; cfg_b.session_id = "sess-B";
+        RequestConfig cfg_a{}; cfg_a.trusted_slot_binding = "slot-A";
+        RequestConfig cfg_b{}; cfg_b.trusted_slot_binding = "slot-B";
         (void)w.run_kp(t1, cfg_a, 63740ULL);
-        CHECK(w.same_slot.valid && w.same_slot.session_id == "sess-A");
+        CHECK(w.same_slot.valid && w.same_slot.trusted_slot_binding == "slot-A");
 
         const auto rb = w.run_kp(t2, cfg_b, 63740ULL);
         CHECK(!rb.used_same_slot && rb.performed_full_reset && rb.reason == InvalidateReason::SessionMismatch);
-        CHECK(w.same_slot.valid && w.same_slot.session_id == "sess-B");
+        CHECK(w.same_slot.valid && w.same_slot.trusted_slot_binding == "slot-B");
 
         const auto ra2 = w.run_kp(t2, cfg_a, 63740ULL);
         CHECK(!ra2.used_same_slot && ra2.performed_full_reset && ra2.reason == InvalidateReason::SessionMismatch);
@@ -1227,18 +1336,130 @@ void test_stale_va_corruption_negative_mutation_and_portable_invariance() {
         CHECK(rg.next_tok == rb.next_tok && rg.final_logits_digest == rb.final_logits_digest);
     }
 
-    // 8d. Portable full-snapshot format remains 100% intact (all 8 K + 8 V planes captured when within cap).
+    // 8d. Portable full-snapshot format remains 100% intact (all 8 K + 8 V planes captured when within cap,
+    //     mutually exclusive with same_slot so combined retained bytes never exceed cap).
     {
         SimInklingWorker w(256);
         (void)w.run_kp(t1, {}, /*logical_pos_for_cap=*/36ULL); // 36 pos fits well under 1024 MiB cap
-        CHECK(w.full_snap.valid && w.full_snap.tokens == t1);
+        CHECK(w.full_snap.valid && !w.same_slot.valid && w.full_snap.tokens == t1);
         CHECK(w.full_snap.total_bytes == portable_full_snapshot_bytes(36ULL));
+        CHECK(w.retained_host_bytes() == w.full_snap.total_bytes);
         for (int v = 0; v < kFullVisits; ++v) {
             CHECK(w.full_snap.full_k[static_cast<size_t>(v)].size() == 36U * kSimChannels);
             CHECK(w.full_snap.full_v[static_cast<size_t>(v)].size() == 36U * kSimChannels);
         }
     }
     std::printf("[PASS] stale_va_corruption_negative_mutation_and_portable_invariance\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 9 (#819 c2): Aggregate #815 cap & mutual exclusivity at logical 20K
+//         (full 863.96 MiB + mut 238.96 MiB = 1,102.91 MiB > 1,024 MiB),
+//         actual portable full-host snapshot fallback restore (used_full_host_snap),
+//         small->64K full->mutable transition, held-file cap, capture-OOM rollback,
+//         and actual HTTP session_id auto-forcing R (universal_server.py:9619).
+// ---------------------------------------------------------------------------
+void test_819c2_aggregate_cap_20k_portable_fallback_and_http_session_r() {
+    // 9a. Logical 20,000 positions: each individually fits 1,024 MiB, combined exceeds 1,024 MiB!
+    const uint64_t full_20k = portable_full_snapshot_bytes(20000ULL);
+    const uint64_t mut_20k = mutable_only_bytes(20000ULL);
+    CHECK(full_20k <= kDefaultInkSnapCapBytes);
+    CHECK(mut_20k <= kDefaultInkSnapCapBytes);
+    CHECK(full_20k + mut_20k > kDefaultInkSnapCapBytes); // ~1,102.91 MiB > 1,024 MiB
+
+    const auto t1 = make_seq(36, 700);
+    auto t2 = t1;
+    for (int i = 0; i < 8; ++i) t2.push_back(9300 + i);
+    auto t3 = t2;
+    for (int i = 0; i < 8; ++i) t3.push_back(9400 + i);
+    const auto ref1 = cold_reference(t1);
+    const auto ref2 = cold_reference(t2);
+    const auto ref3 = cold_reference(t3);
+
+    // 9b. Prefer portable full_snap at 20K (mutually exclusive with same_slot) AND actually restore
+    //     from full_snap on T2 (even after explicit HTTP R!), proving real full-host fallback!
+    {
+        SimInklingWorker w(256);
+        const auto r1 = w.run_kp(t1, {}, /*logical_pos_for_cap=*/20000ULL);
+        CHECK(r1.restored == 0 && r1.evaluated == 36 && r1.next_tok == ref1.next_tok);
+        CHECK(w.full_snap.valid && !w.same_slot.valid);
+        CHECK(w.retained_host_bytes() == full_20k && w.retained_host_bytes() <= kDefaultInkSnapCapBytes);
+
+        (void)w.decode_tokens(4);
+
+        // T2 arrives (even with explicit_http_r=true): portable full_snap restores all 16 full KV planes!
+        RequestConfig cfg_r{};
+        cfg_r.explicit_http_r = true;
+        const auto r2 = w.run_kp(t2, cfg_r, /*logical_pos_for_cap=*/20000ULL);
+        CHECK(r2.used_full_host_snap && !r2.used_same_slot);
+        CHECK(r2.restored == 36 && r2.evaluated == 8);
+        CHECK(r2.next_tok == ref2.next_tok && r2.final_logits_digest == ref2.final_logits_digest);
+        CHECK(w.full_snap.valid && !w.same_slot.valid && w.full_snap.tokens == t2);
+
+        // 9c. Small (20K full_snap) -> 64K transition: superseded full_snap MUST be released BEFORE
+        //     admitting same_slot so combined retained bytes NEVER exceed 1,024 MiB!
+        const auto r3 = w.run_kp(t3, {}, /*logical_pos_for_cap=*/63740ULL);
+        // On T3 entry, full_snap (t2, 44 tokens) is still valid and restores 44 tokens!
+        CHECK(r3.used_full_host_snap && !r3.used_same_slot && r3.restored == 44 && r3.evaluated == 8);
+        CHECK(r3.next_tok == ref3.next_tok && r3.final_logits_digest == ref3.final_logits_digest);
+        // At T3 prompt-end (64K > 1 GiB cap), full_snap is released and replaced by same_slot (~239 MiB)!
+        CHECK(!w.full_snap.valid && w.same_slot.valid);
+        CHECK(w.retained_host_bytes() == mutable_only_bytes(63740ULL));
+        CHECK(w.retained_host_bytes() <= kDefaultInkSnapCapBytes);
+
+        // Subsequent 64K warm turn (T4) now hits same_slot directly with bit-exact parity!
+        (void)w.decode_tokens(4);
+        auto t4 = t3;
+        t4.push_back(9500);
+        const auto ref4 = cold_reference(t4);
+        const auto r4 = w.run_kp(t4, {}, /*logical_pos_for_cap=*/63740ULL);
+        CHECK(r4.used_same_slot && !r4.used_full_host_snap && !r4.performed_full_reset);
+        CHECK(r4.restored == t3.size() && r4.evaluated == 1);
+        CHECK(r4.next_tok == ref4.next_tok && r4.final_logits_digest == ref4.final_logits_digest);
+    }
+
+    // 9d. Held-file inclusion (#815): 200 MiB held file leaves 824 MiB free -> 20K full (863.96 MiB)
+    //     does NOT fit, so full_snap is skipped and same_slot (238.96 MiB <= 824 MiB) is cleanly admitted!
+    {
+        SimInklingWorker w(256);
+        w.held_file_bytes = 200ULL * kMiB;
+        (void)w.run_kp(t1, {}, /*logical_pos_for_cap=*/20000ULL);
+        CHECK(!w.full_snap.valid && w.same_slot.valid);
+        CHECK(w.full_snap_skipped == 1 && w.same_slot_captured == 1);
+        CHECK(w.retained_host_bytes() + w.held_file_bytes <= kDefaultInkSnapCapBytes);
+    }
+
+    // 9e. Failed capture OOM rollback: preserves prior valid full_snap without exceeding cap or losing it!
+    {
+        SimInklingWorker w(256);
+        (void)w.run_kp(t1, {}, /*logical_pos_for_cap=*/20000ULL);
+        CHECK(w.full_snap.valid && w.full_snap.tokens == t1);
+        // Attempt 64K capture with simulated OOM: rollback leaves prior full_snap intact & valid!
+        const auto r2 = w.run_kp(t2, {}, /*logical_pos_for_cap=*/63740ULL, false, false, /*simulate_capture_oom=*/true);
+        CHECK(r2.used_full_host_snap && r2.restored == 36 && r2.evaluated == 8);
+        CHECK(r2.next_tok == ref2.next_tok);
+        CHECK(w.capture_oom_rollbacks == 1);
+        CHECK(w.full_snap.valid && !w.same_slot.valid && w.full_snap.tokens == t1);
+        CHECK(w.retained_host_bytes() <= kDefaultInkSnapCapBytes);
+    }
+
+    // 9f. Actual HTTP API `http_session_id` (nonempty, even with explicit_http_r=false) automatically
+    //     forces `R` BEFORE `KP` per universal_server.py:9619 — never aliases same_slot!
+    {
+        SimInklingWorker w(256);
+        (void)w.run_kp(t1, {}, /*logical_pos_for_cap=*/63740ULL);
+        CHECK(w.same_slot.valid);
+
+        RequestConfig api_sess_req{};
+        api_sess_req.http_session_id = "api-session-123";
+        api_sess_req.explicit_http_r = false; // server derives R from nonempty http_session_id!
+        CHECK(api_sess_req.forces_http_reset());
+        const auto r2 = w.run_kp(t2, api_sess_req, /*logical_pos_for_cap=*/63740ULL);
+        CHECK(!r2.used_same_slot && r2.performed_full_reset && r2.reason == InvalidateReason::ExplicitResetR);
+        CHECK(r2.restored == 0 && r2.evaluated == t2.size());
+        CHECK(r2.next_tok == ref2.next_tok && r2.final_logits_digest == ref2.final_logits_digest);
+    }
+    std::printf("[PASS] 819c2_aggregate_cap_20k_portable_fallback_and_http_session_r\n");
 }
 
 } // namespace
@@ -1252,6 +1473,7 @@ int main() {
     test_security_isolation_and_explicit_http_r_matrix();
     test_speculative_unchecked_rows_and_cancellation();
     test_stale_va_corruption_negative_mutation_and_portable_invariance();
+    test_819c2_aggregate_cap_20k_portable_fallback_and_http_session_r();
     std::printf("ALL ISSUE #819 INKLING SAME-SLOT PREFIX REUSE CPU ORACLE CHECKS PASSED (%d checks, 0 failures)\n",
                 g_checks_passed);
     return 0;
