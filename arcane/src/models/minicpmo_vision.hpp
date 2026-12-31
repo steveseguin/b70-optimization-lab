@@ -19,7 +19,7 @@
 //   - mm: concat of 2 x 2 tokens [P / 16][4608] -> LayerNorm -> 4608 -> GELU (erf) -> proj_dim.
 //
 // Wave-75M5H: chunks of one picture with the same size run as one batch of rows. Row-local work (LayerNorm, GEMMs,
-// gathers, merges) is launched once for all of them; full attention is launched per chunk, so no chunk ever attends to
+// gathers, merges) is launched once for all of them; full attention runs inside each chunk, so no chunk ever attends to
 // another and every row keeps the bits of a chunk encoded alone.
 //
 // Wave-75M5I: encode_rgb uploads the 8-bit picture once and resizes, slices, normalizes and patchifies it on the card,
@@ -768,6 +768,34 @@ struct LayerNormKernel : Props {
     }
 };
 
+// LayerNormKernel with the result clamped to the FP16 range and rounded once. y must not overlap x: its rows are half as
+// long, so a row would land on input rows that other work-groups still read.
+struct LayerNormF16Kernel : Props {
+    const float *x, *w, *b;
+    hf* y;
+    int cols;
+    sycl::local_accessor<float, 1> slm;
+    void operator()(sycl::nd_item<1> it) const {
+        const int l = int(it.get_local_id(0));
+        const size_t row = size_t(it.get_group(0)) * size_t(cols);
+        const float* xr = x + row;
+        hf* yr = y + row;
+        float s = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) s = s + xr[i];
+        const float mean = wg_sum(it, s, &slm[0]) / float(cols);
+        float s2 = 0.0f;
+        for (int i = l; i < cols; i += NORM_WG) {
+            const float d = xr[i] - mean;
+            s2 = sycl::fma(d, d, s2);
+        }
+        const float scale = 1.0f / sycl::sqrt(wg_sum(it, s2, &slm[0]) / float(cols) + EPS);
+        for (int i = l; i < cols; i += NORM_WG) {
+            const float v = sycl::clamp(((xr[i] - mean) * scale) * w[i] + b[i], -65504.0f, 65504.0f);
+            yr[i] = hf(v);
+        }
+    }
+};
+
 // y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats. All chunks of a batch share idx [rows]: chunk b writes
 // y rows b * rows + t and reads x rows b * x_rows + idx[t] (x_rows = 0: every chunk reads the same table).
 template <bool Add>
@@ -939,7 +967,7 @@ public:
     std::array<float, 3> image_mean() const { return {mean[0], mean[1], mean[2]}; }
     std::array<float, 3> image_std() const { return {stdv[0], stdv[1], stdv[2]}; }
 
-    // rgb is [h][w][3]. fast_fp16: single-pass GEMMs with activations rounded to FP16; otherwise the exact two-pass ones.
+    // rgb is [h][w][3]. fast_fp16: single-pass GEMMs with activations rounded to FP16; otherwise two-pass ones.
     // max_slice_nums: 0 uses scoped host request setting (default 9 full-detail lossless); explicit 1..9 overrides.
     // timers: optional environment-free stage-timer sink (falls back to scoped host request sink when null; 0 overhead if both null).
     //   d2h_h2d_handoff_ms: RGB8 upload and embedding download; pil_bicubic_resize_slice_norm_ms: filter tables and
@@ -1105,7 +1133,7 @@ private:
     size_t index_slot = 0;   // the slot used last; a miss replaces the other one
 
     int scratch_patches = 0;
-    size_t ff_bytes = 0;
+    size_t ff_bytes = 0, qkv_cap_bytes = 0;   // sizes of d_ff and d_qkv
     float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
     float* d_out = nullptr;
     const int32_t *d_pos_idx = nullptr, *d_win_idx = nullptr, *d_inv_idx = nullptr, *d_ds_idx = nullptr;
@@ -1368,7 +1396,7 @@ private:
         index_slot = 0;
         d_pix = d_x = d_xn = d_att = d_qkv = d_ff = d_out = nullptr;
         d_pos_idx = d_win_idx = d_inv_idx = d_ds_idx = d_final_idx = nullptr;
-        ff_bytes = 0;
+        ff_bytes = qkv_cap_bytes = 0;
         const size_t p = size_t(patches);
         size_t used = 0;
         auto take = [&](size_t bytes) {
@@ -1377,7 +1405,8 @@ private:
             return off;
         };
         const size_t row = p * C * sizeof(float);
-        // [P][FF] also holds [P / 4][DS_FF], [P / 16][CAT] and the packed Q/K/V tiles of the full attention.
+        // [P][FF] also holds [P / 4][DS_FF], [P / 16][CAT] and the packed Q/K/V tiles of launch_attention. [P][3 C] also
+        // holds the packed tiles of matmul_prepacked_qkv and the normalized [P / 4][CAT] and [P / 16][CAT] rows.
         static_assert(FF * WIN >= DS_FF && FF * MERGE * MERGE >= CAT);
         const size_t hidden = p * FF * sizeof(float);
         const size_t pix = take(p * KP_PAD * sizeof(float)), x = take(row), xn = take(row), att = take(row);
@@ -1390,6 +1419,7 @@ private:
         d_out = f32(out);
         for (size_t i = 0; i < idx.size(); ++i) index_slots[i].data = reinterpret_cast<int32_t*>(base + idx[i]);
         ff_bytes = hidden;
+        qkv_cap_bytes = 3 * row;
         scratch_patches = patches;
     }
 
@@ -1568,10 +1598,41 @@ private:
                             detail::LayerNormKernel{{}, x, w.w, w.b, y, cols, slm});
         });
     }
-    // y = act(W x + b), or y += W x + b.
-    void linear(const Linear& w, const float* x, float* y, int n, bool fast, bool add = false,
-                Activation act = Activation::none) {
-        ::b70::vit_xe2::matmul<hf>(q, w.w, x, y, w.b, nullptr, w.rows, w.cols, n, add, act, fast);
+    // The same in FP16, for the single-pass GEMMs.
+    void norm_f16(const float* x, const Norm& w, hf* y, int n, int cols) {
+        const uintptr_t xa = reinterpret_cast<uintptr_t>(x), ya = reinterpret_cast<uintptr_t>(y);
+        const size_t x_bytes = size_t(n) * size_t(cols) * sizeof(float);
+        const size_t y_bytes = size_t(n) * size_t(cols) * sizeof(hf);
+        if (xa < ya + y_bytes && ya < xa + x_bytes)
+            throw std::logic_error("minicpmo vision: FP16 LayerNorm cannot overlap input and output");
+        q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(detail::NORM_WG / detail::SG), hd);
+            hd.parallel_for(sycl::nd_range<1>(size_t(n) * detail::NORM_WG, detail::NORM_WG),
+                            detail::LayerNormF16Kernel{{}, x, w.w, w.b, y, cols, slm});
+        });
+    }
+    // y = W x + b, or y += W x + b. FP32 in and out: single-pass raw XMX when fast; Lossless stays on the untouched
+    // legacy two-pass matmul for bit-exact parity.
+    void linear(const Linear& w, const float* x, float* y, int n, bool fast, bool add = false) {
+        if (fast) ::b70::vit_xe2::matmul_raw_f32_in(q, w.w, x, y, w.b, w.rows, w.cols, n, add, Activation::none);
+        else ::b70::vit_xe2::matmul<hf>(q, w.w, x, y, w.b, nullptr, w.rows, w.cols, n, add, Activation::none, false);
+    }
+    // LayerNorm -> up -> GELU -> down: y = or y +=. normed is a [n][up.cols] temporary other than x; d_ff holds the hidden
+    // rows. fast keeps both in FP16 with fused GELU (tanh or erf); Lossless stays on the untouched legacy two-pass matmul
+    // and exact Gelu kernel for bit-exact parity.
+    void mlp(const Norm& ln, const Linear& up, const Linear& down, const float* x, float* normed, float* y, int n,
+             bool fast, bool add, Activation act) {
+        if (fast) {
+            hf *xn = reinterpret_cast<hf*>(normed), *hidden = reinterpret_cast<hf*>(d_ff);
+            norm_f16(x, ln, xn, n, up.cols);
+            ::b70::vit_xe2::matmul_raw_f16_in(q, up.w, xn, hidden, up.b, up.rows, up.cols, n, false, act);
+            ::b70::vit_xe2::matmul_raw_f16_in(q, down.w, hidden, y, down.b, down.rows, down.cols, n, add,
+                                              Activation::none);
+        } else {
+            norm(x, ln, normed, n, up.cols);
+            ::b70::vit_xe2::matmul<hf>(q, up.w, normed, d_ff, up.b, nullptr, up.rows, up.cols, n, false, act, false);
+            linear(down, d_ff, y, n, false, add);
+        }
     }
     // [batch][rows][C]
     static sycl::nd_range<3> row_range(int batch, int rows) {
@@ -1585,20 +1646,43 @@ private:
     // One pre-LN transformer block, in place on x: `batch` chunks of n_chunk rows. att is a [batch * n_chunk][C] temporary.
     void block(const Block& b, float* x, float* att, int n_chunk, int batch, bool fast) {
         const int n = batch * n_chunk;
-        norm(x, b.ln1, d_xn, n, C);
-        linear(b.qkv, d_xn, d_qkv, n, fast);
-        // One sequence per chunk. The in-order queue lets them take turns with the packed tiles in d_ff; n_chunk is a
-        // multiple of 4 here, so every chunk's rows start on a 64-byte boundary.
-        for (int c = 0; c < batch; ++c) {
-            const size_t row = size_t(c) * size_t(n_chunk);
-            const float* qkv = d_qkv + row * 3 * C;
-            ::b70::vit_xe2::launch_attention<HD>(q, qkv, qkv + C, qkv + 2 * C, att + row * C, n_chunk, NH, 3 * C,
-                                                 attention_scale(), d_ff, ff_bytes);
+        hf* xn16 = reinterpret_cast<hf*>(d_xn);
+        if (fast) norm_f16(x, b.ln1, xn16, n, C);
+        else norm(x, b.ln1, d_xn, n, C);
+
+        // Balanced writes Q/K/V straight into packed FP16 attention tiles ([Q | K | V] per chunk) and runs batched FP16
+        // attention into b.o. Lossless keeps untouched legacy matmul(..., fast=false) -> FP32 d_qkv + launch_attention<HD>
+        // for bit-exact parity (and avoids the 0.528 ms/block slowdown of two-pass prepacked Q/K/V vs raw_2p + legacy att).
+        const size_t q_blocks = size_t(1 + (n_chunk - 1) / 8), k_blocks = size_t(1 + (n_chunk - 1) / 16);
+        constexpr size_t tiles = (HD + 15) / 16;
+        const size_t chunk_q = NH * q_blocks * tiles * 128, chunk_kv = NH * k_blocks * tiles * 256;
+        const size_t chunk_stride = chunk_q + 2 * chunk_kv;
+        if (fast && size_t(batch) * chunk_stride * sizeof(hf) <= qkv_cap_bytes) {
+            hf* pq = reinterpret_cast<hf*>(d_qkv);
+            hf *pk = pq + chunk_q, *pv = pk + chunk_kv;
+            hf* att16 = reinterpret_cast<hf*>(att);   // att holds FP16 rows here
+            ::b70::vit_xe2::matmul_prepacked_qkv<HD>(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk,
+                                                     batch, NH, C, /*two_pass=*/false);
+            ::b70::vit_xe2::launch_attention_prepacked_batched<HD>(q, pq, pk, pv, att16, chunk_stride, n_chunk, batch,
+                                                                   NH, attention_scale());
+            ::b70::vit_xe2::matmul_raw_f16_in(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,
+                                              Activation::none);
+        } else {
+            if (fast)
+                ::b70::vit_xe2::matmul_raw_f16_in(q, b.qkv.w, xn16, d_qkv, b.qkv.b, b.qkv.rows, b.qkv.cols, n, false,
+                                                  Activation::none);
+            else
+                linear(b.qkv, d_xn, d_qkv, n, false);
+            // The in-order queue lets the chunks take turns with the packed tiles in d_ff.
+            const size_t chunk_out = size_t(n_chunk) * C;
+            for (int c = 0; c < batch; ++c) {
+                const float* qkv = d_qkv + size_t(c) * chunk_out * 3;
+                ::b70::vit_xe2::launch_attention<HD>(q, qkv, qkv + C, qkv + 2 * C, att + size_t(c) * chunk_out, n_chunk,
+                                                     NH, 3 * C, attention_scale(), d_ff, ff_bytes);
+            }
+            linear(b.o, att, x, n, fast, true);
         }
-        linear(b.o, att, x, n, fast, true);
-        norm(x, b.ln2, d_xn, n, C);
-        linear(b.up, d_xn, d_ff, n, fast, false, Activation::gelu_tanh);
-        linear(b.down, d_ff, x, n, fast, true);
+        mlp(b.ln2, b.up, b.down, x, d_xn, x, n, fast, true, Activation::gelu_tanh);
     }
     static float attention_scale() { return 1.0f / std::sqrt(float(HD)); }
 
@@ -1626,9 +1710,7 @@ private:
 
         // 2 x 2 merge. The mean goes to tmp, which becomes the token buffer; [n_ds][CAT] fills d_xn exactly.
         q.parallel_for(row_range(batch, n_ds_c), detail::Concat4Kernel<true>{{}, x, d_ds_idx, d_xn, tmp, n_ds_c});
-        norm(d_xn, ds_ln, d_xn, n_ds, CAT);
-        linear(ds_up, d_xn, d_ff, n_ds, fast, false, Activation::gelu_tanh);
-        linear(ds_down, d_ff, tmp, n_ds, fast, true);
+        mlp(ds_ln, ds_up, ds_down, d_xn, d_qkv, tmp, n_ds, fast, true, Activation::gelu_tanh);
         std::swap(x, tmp);
 
         for (int l = MERGER_LAYER + 1; l < NL; ++l) block(blocks[size_t(l)], x, tmp, n_ds_c, batch, fast);
@@ -1636,9 +1718,7 @@ private:
 
         // Second 2 x 2 merge and projection. This GELU is the erf form.
         q.parallel_for(row_range(batch, n_out_c), detail::Concat4Kernel<false>{{}, x, d_final_idx, d_xn, nullptr, n_out_c});
-        norm(d_xn, input_norm, d_xn, n_out, CAT);
-        linear(mm_up, d_xn, d_ff, n_out, fast, false, Activation::gelu_erf);
-        linear(mm_down, d_ff, d_out, n_out, fast);
+        mlp(input_norm, mm_up, mm_down, d_xn, d_qkv, d_out, n_out, fast, false, Activation::gelu_erf);
     }
 };
 
