@@ -2098,5 +2098,166 @@ class InklingSnapMaxMbForwardingTests(unittest.TestCase):
                 self.assertEqual(plan_keep.env.get("INK_SNAP_MAX_MB"), "1536")
 
 
+class InklingSnapshotBudget815Tests(unittest.TestCase):
+    """Wave GF (#815): Inkling snapshot budget estimator, cap/skip reasons, conservative opt-in RAM refusal & doctor."""
+
+    def test_reference_estimator_matches_turind8_receipts(self) -> None:
+        # TurinD8 047e5d5ee9 / d5f7063d7c empirical captures: 31680->1229.0, 63740->2231.0, 119600->3976 MiB.
+        for tok, exp_mib in ((31680, 1229.0), (63740, 2231.0), (119600, 3976.5)):
+            est_b = hr.estimate_inkling_snapshot_bytes(tok, kv="f16")
+            self.assertIsNotNone(est_b)
+            assert est_b is not None
+            self.assertAlmostEqual(est_b / (1024.0 * 1024.0), exp_mib, delta=1.0)
+        self.assertIsNone(hr.estimate_inkling_snapshot_bytes(0, kv="f16"))
+        self.assertIsNone(hr.estimate_inkling_snapshot_bytes(32768, kv="fp4"))
+
+    def test_model_snapshot_budget_exposes_cap_skip_reason_and_held_bytes(self) -> None:
+        # Default 1024 MiB at 32K -> would_exceed_cap=True, cap_skip_reason=estimated_candidate_exceeds_ink_snap_max_mb.
+        p_def = hr.plan_multi_replica_host_cache(
+            1, {}, mem_available_mib=8192, mem_total_mib=15360, kv="f16", ctx_tokens=31680, arch="inkling2",
+        )
+        msb_def = p_def.model_snapshot_budget
+        self.assertIsNotNone(msb_def)
+        assert msb_def is not None
+        self.assertEqual(msb_def["effective_env_var"], "INK_SNAP_MAX_MB")
+        self.assertEqual(msb_def["effective_cap_mib"], 1024)
+        self.assertTrue(msb_def["would_exceed_cap"])
+        self.assertEqual(msb_def["cap_skip_reason"], "estimated_candidate_exceeds_ink_snap_max_mb")
+        self.assertTrue(msb_def["estimated_candidate_is_lower_bound"])
+
+        # Explicit opt-in 2560 MiB at 64K fits (2231 <= 2560), unless a 500 MiB held file pushes it over!
+        p_64k_ok = hr.plan_multi_replica_host_cache(
+            1, {"INK_SNAP_MAX_MB": "2560"}, mem_available_mib=8192, mem_total_mib=15360,
+            kv="f16", ctx_tokens=63740, arch="inkling2",
+        )
+        assert p_64k_ok.model_snapshot_budget is not None
+        self.assertFalse(p_64k_ok.model_snapshot_budget["would_exceed_cap"])
+        self.assertIsNone(p_64k_ok.model_snapshot_budget["cap_skip_reason"])
+
+        p_64k_held = hr.plan_multi_replica_host_cache(
+            1, {"INK_SNAP_MAX_MB": "2560"}, mem_available_mib=8192, mem_total_mib=15360,
+            kv="f16", ctx_tokens=63740, arch="inkling2",
+            held_snapshot_bytes_per_replica=500 * 1024 * 1024,
+        )
+        assert p_64k_held.model_snapshot_budget is not None
+        self.assertTrue(p_64k_held.model_snapshot_budget["would_exceed_cap"])
+        self.assertEqual(
+            p_64k_held.model_snapshot_budget["cap_skip_reason"],
+            "estimated_candidate_plus_held_exceeds_ink_snap_max_mb",
+        )
+
+    def test_opt_in_admission_across_1_2_4_6_replicas_and_low_ram_refusal(self) -> None:
+        # 1. Single replica 32K opt-in 1536 MiB on ample RAM (6,000 MiB avail): admitted cleanly.
+        ok_1x = hr.plan_inkling_opt_in_snapshot_budget(
+            1, 31680, {}, mem_available_mib=6000, mem_total_mib=15360,
+            requested_opt_in_cap_mib=1536,
+        )
+        self.assertTrue(ok_1x["admitted"])
+        self.assertIsNone(ok_1x["refusal_reason"])
+        self.assertTrue(ok_1x["opt_in_applied"])
+        self.assertEqual(ok_1x["transient_copy_mib"], 1229)
+
+        # 2. Same 1x 32K opt-in 1536 MiB on tight RAM (3,000 MiB avail; 1536 + 1229 transient + 1024 floor = 3789 > 3000): REFUSED!
+        low_1x = hr.plan_inkling_opt_in_snapshot_budget(
+            1, 31680, {}, mem_available_mib=3000, mem_total_mib=15360,
+            requested_opt_in_cap_mib=1536,
+        )
+        self.assertFalse(low_1x["admitted"])
+        self.assertEqual(low_1x["refusal_reason"], "insufficient_host_ram_headroom")
+
+        # 3. 2/4/6 replicas with 1536 MiB opt-in on 8,192 MiB RAM: 2x fits (3072+1229+1024=5325 <= 8192),
+        #    4x & 6x REFUSED (7373+1024=8397 > 8192; 10445+1024=11469 > 8192)!
+        for n_rep, exp_admit in ((2, True), (4, False), (6, False)):
+            with self.subTest(replicas=n_rep):
+                res = hr.plan_inkling_opt_in_snapshot_budget(
+                    n_rep, 31680, {}, mem_available_mib=8192, mem_total_mib=15360,
+                    requested_opt_in_cap_mib=1536,
+                )
+                self.assertEqual(res["admitted"], exp_admit)
+                if not exp_admit:
+                    self.assertEqual(res["refusal_reason"], "insufficient_host_ram_headroom")
+
+        # 4. Respect explicit INK_SNAP=0 (never silently raise or enable!)
+        dis = hr.plan_inkling_opt_in_snapshot_budget(
+            1, 31680, {"INK_SNAP": "0"}, mem_available_mib=16384, mem_total_mib=32768,
+            requested_opt_in_cap_mib=2560,
+        )
+        self.assertFalse(dis["admitted"])
+        self.assertFalse(dis["opt_in_applied"])
+        self.assertEqual(dis["refusal_reason"], "snapshots_disabled")
+
+        # 5. No requested_opt_in_cap_mib -> never silently raises default 1024 MiB!
+        no_opt = hr.plan_inkling_opt_in_snapshot_budget(
+            1, 31680, {}, mem_available_mib=16384, mem_total_mib=32768,
+        )
+        self.assertFalse(no_opt["admitted"])
+        self.assertEqual(no_opt["effective_per_replica_cap_mib"], 1024)
+        self.assertEqual(no_opt["refusal_reason"], "estimated_candidate_exceeds_ink_snap_max_mb")
+
+    def test_parse_all_five_inkling_cpp_snapshot_log_formats(self) -> None:
+        held = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] cache: 31680 positions held from /tmp/prefix.ink (1229.0 MiB; 0.412 s) "
+            "held_bytes=1288700000 auto_enabled=1 auto_limit_bytes=2684354560 auto_remaining_bytes=1395654560"
+        )
+        assert held is not None
+        self.assertEqual(held["event"], "held_file")
+        self.assertEqual(held["held_bytes"], 1288700000)
+        self.assertTrue(held["auto_enabled"])
+        self.assertEqual(held["auto_remaining_bytes"], 1395654560)
+
+        kept = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] snapshot: 63740 positions kept (2231.0 MiB, 0.545 s)"
+        )
+        assert kept is not None
+        self.assertEqual(kept["event"], "kept")
+        self.assertEqual(kept["positions"], 63740)
+        self.assertAlmostEqual(kept["candidate_mib"], 2231.0)
+
+        rest = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] snapshot: 63740 of 64003 prompt positions restored in 0.249 s"
+        )
+        assert rest is not None
+        self.assertEqual(rest["event"], "restored")
+        self.assertEqual(rest["restored_positions"], 63740)
+        self.assertEqual(rest["prompt_positions"], 64003)
+
+        skip_cap = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] snapshot: 31680 positions not kept (1229.0 MiB exceeds INK_SNAP_MAX_MB)"
+        )
+        assert skip_cap is not None
+        self.assertEqual(skip_cap["skip_reason"], "exceeds_ink_snap_max_mb")
+        self.assertFalse(skip_cap["with_held_file"])
+
+        skip_held = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] snapshot: 63740 positions not kept (2231.0 MiB with the held cache file exceeds INK_SNAP_MAX_MB)"
+        )
+        assert skip_held is not None
+        self.assertEqual(skip_held["skip_reason"], "exceeds_ink_snap_max_mb_with_held_file")
+        self.assertTrue(skip_held["with_held_file"])
+
+        skip_res = hr.parse_inkling_snapshot_log_line(
+            "[b70_engine] snapshot: skipped (31680 positions, host reservation failed)"
+        )
+        assert skip_res is not None
+        self.assertEqual(skip_res["skip_reason"], "host_reservation_failed")
+
+    def test_doctor_host_cache_env_summary_clarifies_knob(self) -> None:
+        from b70_cli import hardware as b70_hw
+
+        s_def = b70_hw.read_host_cache_env_summary({})
+        self.assertEqual(s_def["inkling_effective_knob"], "INK_SNAP_MAX_MB")
+        self.assertIn("1024 MiB default", s_def["inkling_effective_summary"])
+
+        s_fwd = b70_hw.read_host_cache_env_summary({"B70_HOST_CACHE_MB": "2560"})
+        self.assertIn("2560 MiB (forwarded from B70_HOST_CACHE_MB)", s_fwd["inkling_effective_summary"])
+
+        s_exp = b70_hw.read_host_cache_env_summary({"B70_HOST_CACHE_MB": "2560", "INK_SNAP_MAX_MB": "1536"})
+        self.assertIn("1536 MiB (explicit INK_SNAP_MAX_MB)", s_exp["inkling_effective_summary"])
+
+        s_dis = b70_hw.read_host_cache_env_summary({"INK_SNAP": "0"})
+        self.assertEqual(s_dis["inkling_effective_knob"], "INK_SNAP")
+        self.assertIn("disabled", s_dis["inkling_effective_summary"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

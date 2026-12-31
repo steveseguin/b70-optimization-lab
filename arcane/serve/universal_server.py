@@ -1057,7 +1057,7 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             args = fn[arg_key]
         else:
             schema_props = schemas.get(fn["name"]) if isinstance(schemas, dict) else None
-            extra = {k: v for k, v in fn.items() if k not in ("name", "type", "id", "call_id", "tool_call_id")}
+            extra = {k: v for k, v in fn.items() if k not in ("name", "type", "id", "call_id", "tool_call_id", "index")}
             if (
                 len(extra) == 1
                 and next(iter(extra)) in ("params", "input", "tool_args", "kwargs")
@@ -1067,6 +1067,8 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
                 args = next(iter(extra.values()))
             elif extra and isinstance(schema_props, dict) and schema_props and set(extra).issubset(schema_props):
                 args = extra
+            elif extra:
+                raise ValueError(f"unrecognized tool call argument fields: {sorted(extra)}")
             else:
                 args = {}
         if isinstance(args, str):
@@ -1198,12 +1200,15 @@ class ToolCallParser:
     """
 
     def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
-                 parallel_tool_calls: bool = True):
+                 parallel_tool_calls: bool = True, strict_required: bool = False):
         self.dialect = dialect
         self.parallel_tool_calls = parallel_tool_calls
+        self.strict_required = bool(strict_required)
         self.count = 0
         self.rejected = 0
         self.filtered = 0
+        self.missing_required_calls = 0
+        self.missing_required_details: list[dict[str, Any]] = []
         self.frames = {}
         if dialect == "generic_json":
             self.frames = {"{": "", "[": ""}
@@ -1228,12 +1233,20 @@ class ToolCallParser:
         # Standalone parsing without a tool list has no name restriction.
         self.restrict_names = tools is not None
         self.schemas: dict[str, dict] = {}
+        self.required: dict[str, tuple[str, ...]] = {}
         for tool in tools or []:
             fn = tool.get("function") if isinstance(tool, dict) else None
             if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                 params = fn.get("parameters")
                 props = params.get("properties") if isinstance(params, dict) else None
                 self.schemas[fn["name"]] = props if isinstance(props, dict) else {}
+                req_fields = params.get("required") if isinstance(params, dict) else None
+                if isinstance(req_fields, list):
+                    self.required[fn["name"]] = tuple(
+                        str(k) for k in req_fields if isinstance(k, str) and k
+                    )
+                else:
+                    self.required[fn["name"]] = ()
         # None before the first decoded call; afterwards True while only whitespace followed it.
         self.after_call: bool | None = None
         self.empty_marker = ""
@@ -1418,6 +1431,24 @@ class ToolCallParser:
             if not selected:
                 return [self._content(prefix + body + end)]
             functions = selected
+        checked_missing: list[dict[str, Any]] = []
+        for fn in functions:
+            req_keys = self.required.get(fn["name"], ())
+            if req_keys:
+                try:
+                    parsed_args = json.loads(fn["arguments"])
+                except ValueError:
+                    parsed_args = {}
+                if isinstance(parsed_args, dict):
+                    missing = tuple(k for k in req_keys if k not in parsed_args)
+                    if missing:
+                        checked_missing.append({"name": fn["name"], "missing": missing})
+        if checked_missing:
+            self.missing_required_calls += len(checked_missing)
+            self.missing_required_details.extend(checked_missing)
+            if self.strict_required:
+                self.rejected += 1
+                return [self._content(prefix + body + end)]
         self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
@@ -1838,6 +1869,18 @@ class InklingStreamSplitter:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
         self.tool_calls = tool_calls
         self._buf = ""
+        self._invoke_quoted = False
+        self._invoke_escaped = False
+
+    def _track_invoke_json_quotes(self, text: str) -> None:
+        """Track JSON string quote state inside an invoke body so embedded <|end_message|> doesn't truncate it."""
+        for ch in text:
+            if self._invoke_escaped:
+                self._invoke_escaped = False
+            elif self._invoke_quoted and ch == "\\":
+                self._invoke_escaped = True
+            elif ch == '"':
+                self._invoke_quoted = not self._invoke_quoted
 
     def can_emit_plain_piece(self) -> bool:
         return False  # every piece goes through marker routing
@@ -1878,6 +1921,8 @@ class InklingStreamSplitter:
     def push(self, chunk: str) -> tuple[str, str]:
         rc, txt = [], []
         for text, marker in self._scan(chunk):
+            if self.kind == "invoke" and text:
+                self._track_invoke_json_quotes(text)
             r, t = self._route(text)
             rc.append(r)
             txt.append(t)
@@ -1885,12 +1930,23 @@ class InklingStreamSplitter:
                 break
             if self.tool_calls and marker == "<|content_invoke_tool_json|>":
                 self.kind = "invoke"
+                self._invoke_quoted = False
+                self._invoke_escaped = False
                 txt.append(marker)
-            elif self.kind == "invoke" and marker != "<|end_message|>":
+            elif self.kind == "invoke" and marker == "<|end_message|>" and self._invoke_quoted:
+                txt.append(marker)
+            elif (
+                self.kind == "invoke"
+                and marker != "<|end_message|>"
+                and marker != "<|content_model_end_sampling|>"
+                and not marker.startswith("<|message_")
+            ):
                 txt.append(marker)
             else:
-                if self.kind == "invoke":
+                if self.kind == "invoke" and marker == "<|end_message|>":
                     txt.append(marker)
+                self._invoke_quoted = False
+                self._invoke_escaped = False
                 self._marker(marker)
         return "".join(rc), "".join(txt)
 

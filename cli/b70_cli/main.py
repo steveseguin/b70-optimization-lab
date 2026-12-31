@@ -563,6 +563,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if not WINDOWS:
         print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
+    hc_env = report_to_dict(rep)["host_cache_env"]
+    print(f"Host Cache    : B70_HOST_CACHE_MB={hc_env['b70_host_cache_mb'] or 'default (1024 MiB)'} | Inkling {hc_env['inkling_effective_knob']}: {hc_env['inkling_effective_summary']}")
     if rep.swap_free_gib is None or rep.swap_total_gib is None:
         print("Host swap     : unknown")
     elif not rep.swap_total_gib:
@@ -721,6 +723,18 @@ def cmd_plan(args: argparse.Namespace) -> int:
     try:
         if plan.quality_warning:
             print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        hcb = getattr(plan, "host_cache_budget", None)
+        if isinstance(hcb, dict) and isinstance(hcb.get("model_snapshot_budget"), dict):
+            msb = hcb["model_snapshot_budget"]
+            est_mib = msb.get("estimated_candidate_mib")
+            skip_r = msb.get("cap_skip_reason")
+            est_bit = f" | est_candidate={est_mib} MiB" if est_mib is not None else ""
+            skip_bit = f" | skip_reason={skip_r}" if skip_r else ""
+            print(
+                f"Inkling Snap  : {msb.get('effective_env_var')}={msb.get('effective_cap_mib')} MiB/replica "
+                f"(source={msb.get('source')}, agg={msb.get('aggregate_planned_commitment_mib')} MiB{est_bit}{skip_bit})",
+                file=sys.stderr,
+            )
         print(plan.topology_label)
         print(plan.fidelity_badge)
         print(subprocess.list2cmdline(plan.command) if WINDOWS else shlex.join(plan.command))
@@ -740,6 +754,18 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if plan.quality_warning:
             print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        hcb = getattr(plan, "host_cache_budget", None)
+        if isinstance(hcb, dict) and isinstance(hcb.get("model_snapshot_budget"), dict):
+            msb = hcb["model_snapshot_budget"]
+            est_mib = msb.get("estimated_candidate_mib")
+            skip_r = msb.get("cap_skip_reason")
+            est_bit = f" | est_candidate={est_mib} MiB" if est_mib is not None else ""
+            skip_bit = f" | skip_reason={skip_r}" if skip_r else ""
+            print(
+                f"Inkling Snap  : {msb.get('effective_env_var')}={msb.get('effective_cap_mib')} MiB/replica "
+                f"(source={msb.get('source')}, agg={msb.get('aggregate_planned_commitment_mib')} MiB{est_bit}{skip_bit})",
+                file=sys.stderr,
+            )
         print(
             f"Starting {plan.model_id} [{plan.backend}, Tier {plan.tier}] | {plan.topology_label} | ctx={plan.ctx}",
             file=sys.stderr,

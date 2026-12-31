@@ -319,6 +319,245 @@ _DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off"})
 HOST_CACHE_ENV_KEYS = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
 INKLING_SNAPSHOT_ARCHS = frozenset({"inkling2", "inkling2_loop"})
 _C_ATOI_PREFIX_RE = re.compile(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)")
+# Empirical Inkling-2-Mini reference snapshot geometry calibrated against TurinD8 receipts
+# (d5f7063d7c & 047e5d5ee9: 31,680 tok -> 1,229.0 MiB, 63,740 tok -> 2,231.0 MiB, 119,600 tok -> 3,976 MiB).
+_INKLING2_MINI_F16_BYTES_PER_TOK = 32768  # 32 KiB/token full-attention F16 KV
+_INKLING2_MINI_FIXED_STATE_BYTES = 239 * 1024 * 1024  # SWA/SSM + DFlash-2 tap context base state
+_INK_LOG_HELD_RE = re.compile(
+    r"\[b70_engine\]\s+cache:\s+(?P<positions>\d+)\s+positions\s+held\s+from\s+.+?"
+    r"held_bytes=(?P<held_bytes>\d+)\s+auto_enabled=(?P<auto_enabled>[01])\s+"
+    r"auto_limit_bytes=(?P<auto_limit_bytes>\d+)\s+auto_remaining_bytes=(?P<auto_remaining_bytes>\d+)"
+)
+_INK_LOG_KEPT_RE = re.compile(
+    r"\[b70_engine\]\s+snapshot:\s+(?P<positions>\d+)\s+positions\s+kept\s+\((?P<mib>[0-9]+(?:\.[0-9]+)?)\s+MiB,\s+(?P<sec>[0-9]+(?:\.[0-9]+)?)\s+s\)"
+)
+_INK_LOG_RESTORED_RE = re.compile(
+    r"\[b70_engine\]\s+snapshot:\s+(?P<restored>\d+)\s+of\s+(?P<prompt>\d+)\s+prompt\s+positions\s+restored\s+in\s+(?P<sec>[0-9]+(?:\.[0-9]+)?)\s+s"
+)
+_INK_LOG_SKIP_CAP_RE = re.compile(
+    r"\[b70_engine\]\s+snapshot:\s+(?P<positions>\d+)\s+positions\s+not\s+kept\s+"
+    r"\((?P<mib>[0-9]+(?:\.[0-9]+)?)\s+MiB(?P<with_held>\s+with\s+the\s+held\s+cache\s+file)?\s+exceeds\s+INK_SNAP_MAX_MB\)"
+)
+_INK_LOG_SKIP_RES_RE = re.compile(
+    r"\[b70_engine\]\s+snapshot:\s+skipped\s+\((?P<positions>\d+)\s+positions,\s+host\s+reservation\s+failed\)"
+)
+
+
+def estimate_inkling_snapshot_bytes(
+    ctx_tokens: int,
+    *,
+    kv: str = "f16",
+    include_base_overhead: bool = True,
+) -> int | None:
+    """Conservative reference estimate of one Inkling-2-Mini snapshot in host RAM (#815).
+
+    Calibrated to native `inkling2_tu.cpp` captures on TurinD8 (`32 KiB/tok` F16 KV + `239 MiB`
+    fixed SWA/SSM/DFlash-2 state -> 1,229 MiB @ 31,680 tok, 2,231 MiB @ 63,740 tok, 3,976 MiB @ 119,600 tok).
+    Always treated as a lower-bound planning estimate; native `capture_bytes()` remains authoritative.
+    """
+    if isinstance(ctx_tokens, bool) or not isinstance(ctx_tokens, int) or ctx_tokens <= 0:
+        return None
+    kv_norm = str(kv or "f16").strip().lower()
+    if kv_norm in ("f16", "fp16", ""):
+        per_tok = _INKLING2_MINI_F16_BYTES_PER_TOK
+    elif kv_norm in ("q8_0", "q8"):
+        # Q8_0 stores 34 bytes per 32 elements vs 64 bytes for F16 (~0.53125x).
+        per_tok = (_INKLING2_MINI_F16_BYTES_PER_TOK * 34) // 64
+    else:
+        return None
+    base = _INKLING2_MINI_FIXED_STATE_BYTES if include_base_overhead else 0
+    return base + ctx_tokens * per_tok
+
+
+def parse_inkling_snapshot_log_line(line: str) -> dict[str, Any] | None:
+    """Parse exact `inkling2_tu.cpp` / `inkling2_cache.hpp` stderr telemetry lines (#815)."""
+    if not isinstance(line, str) or "[b70_engine]" not in line:
+        return None
+    m = _INK_LOG_HELD_RE.search(line)
+    if m:
+        return {
+            "event": "held_file",
+            "positions": int(m.group("positions")),
+            "held_bytes": int(m.group("held_bytes")),
+            "auto_enabled": bool(int(m.group("auto_enabled"))),
+            "auto_limit_bytes": int(m.group("auto_limit_bytes")),
+            "auto_remaining_bytes": int(m.group("auto_remaining_bytes")),
+        }
+    m = _INK_LOG_KEPT_RE.search(line)
+    if m:
+        mib = float(m.group("mib"))
+        return {
+            "event": "kept",
+            "positions": int(m.group("positions")),
+            "candidate_mib": mib,
+            "candidate_bytes": int(round(mib * 1024 * 1024)),
+            "keep_s": float(m.group("sec")),
+            "skip_reason": None,
+        }
+    m = _INK_LOG_RESTORED_RE.search(line)
+    if m:
+        return {
+            "event": "restored",
+            "restored_positions": int(m.group("restored")),
+            "prompt_positions": int(m.group("prompt")),
+            "restore_s": float(m.group("sec")),
+        }
+    m = _INK_LOG_SKIP_CAP_RE.search(line)
+    if m:
+        mib = float(m.group("mib"))
+        with_held = bool(m.group("with_held"))
+        return {
+            "event": "skipped",
+            "positions": int(m.group("positions")),
+            "candidate_mib": mib,
+            "candidate_bytes": int(round(mib * 1024 * 1024)),
+            "with_held_file": with_held,
+            "skip_reason": (
+                "exceeds_ink_snap_max_mb_with_held_file" if with_held else "exceeds_ink_snap_max_mb"
+            ),
+        }
+    m = _INK_LOG_SKIP_RES_RE.search(line)
+    if m:
+        return {
+            "event": "skipped",
+            "positions": int(m.group("positions")),
+            "candidate_mib": None,
+            "candidate_bytes": None,
+            "with_held_file": False,
+            "skip_reason": "host_reservation_failed",
+        }
+    return None
+
+
+def plan_inkling_opt_in_snapshot_budget(
+    num_replicas: int,
+    ctx_tokens: int,
+    environ: Mapping[str, str],
+    *,
+    mem_available_mib: int | None,
+    mem_total_mib: int | None = None,
+    kv: str = "f16",
+    held_bytes_per_replica: int = 0,
+    per_replica_worker_overhead_mib: int = 0,
+    existing_reserved_mib: int = 0,
+    floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    swap_used_mib: int = 0,
+    baseline_swap_mib: int = 0,
+    max_swap_growth_mib: int = 0,
+    requested_opt_in_cap_mib: int | None = None,
+) -> dict[str, Any]:
+    """Conservative offline admission planner for opt-in Inkling F16 snapshot retention (#815).
+
+    Accounts for:
+      - `num_replicas` workers (1/2/4/6+)
+      - explicit held snapshot file bytes (`held_bytes_per_replica` per replica)
+      - transient capture/copy allocation (one candidate snapshot buffer during capture)
+      - live `MemAvailable`, host floor (`floor_mib`), worker overhead, and swap growth
+      - respects explicit `INK_SNAP=0` / `INK_SNAP_MAX_MB` / `B70_HOST_CACHE` settings without
+        ever silently raising defaults or launching a worker.
+    """
+    if isinstance(num_replicas, bool) or not isinstance(num_replicas, int) or num_replicas < 1:
+        raise ValueError(f"num_replicas must be a positive integer, got {num_replicas!r}")
+    if isinstance(held_bytes_per_replica, bool) or not isinstance(held_bytes_per_replica, int) or held_bytes_per_replica < 0:
+        raise ValueError(f"held_bytes_per_replica must be a non-negative integer, got {held_bytes_per_replica!r}")
+
+    est_bytes = estimate_inkling_snapshot_bytes(ctx_tokens, kv=kv)
+    est_mib = (est_bytes + (1024 * 1024) - 1) // (1024 * 1024) if est_bytes is not None else None
+    held_mib_per_rep = (held_bytes_per_replica + (1024 * 1024) - 1) // (1024 * 1024)
+
+    eval_env = dict(environ)
+    ink_snap_explicit, ink_max_explicit, has_explicit_max = parse_inkling_snap_env(eval_env)
+    explicit_disabled = (ink_snap_explicit is False) or (
+        not has_explicit_max and is_host_cache_disabled(eval_env)
+    )
+    opt_in_applied = False
+    if requested_opt_in_cap_mib is not None:
+        if isinstance(requested_opt_in_cap_mib, bool) or not isinstance(requested_opt_in_cap_mib, int) or requested_opt_in_cap_mib < 1:
+            raise ValueError(f"requested_opt_in_cap_mib must be a positive integer, got {requested_opt_in_cap_mib!r}")
+        if not explicit_disabled and not has_explicit_max:
+            eval_env["INK_SNAP_MAX_MB"] = str(requested_opt_in_cap_mib)
+            opt_in_applied = True
+
+    base_plan = plan_multi_replica_host_cache(
+        num_replicas=num_replicas,
+        environ=eval_env,
+        mem_available_mib=mem_available_mib,
+        mem_total_mib=mem_total_mib,
+        floor_mib=floor_mib,
+        per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+        existing_reserved_mib=existing_reserved_mib,
+        swap_used_mib=swap_used_mib,
+        baseline_swap_mib=baseline_swap_mib,
+        max_swap_growth_mib=max_swap_growth_mib,
+        kv=kv,
+        ctx_tokens=ctx_tokens,
+        arch="inkling2",
+        held_snapshot_bytes_per_replica=held_bytes_per_replica,
+    )
+    msb = dict(base_plan.model_snapshot_budget or {})
+    cap_mib = base_plan.per_replica_cap_mib
+    # Conservative transient copy allocation: one in-flight candidate snapshot (bounded by cap) per active capture.
+    transient_copy_mib = 0 if cap_mib <= 0 else min(cap_mib, est_mib if est_mib is not None else cap_mib)
+    # Held files are retained independently of automatic snapshot admission (inkling2_tu.cpp:232).
+    aggregate_held_mib = num_replicas * held_mib_per_rep
+    # Per-replica retained state + held file fits within max(cap_mib, held_mib_per_rep) for steady state,
+    # plus transient_copy_mib during capture/replacement.
+    aggregate_steady_mib = num_replicas * max(cap_mib, held_mib_per_rep)
+    aggregate_peak_mib = aggregate_steady_mib + transient_copy_mib
+
+    refusal_reason: str | None = None
+    admitted = False
+    if explicit_disabled or cap_mib == 0:
+        admitted = False
+        refusal_reason = "snapshots_disabled"
+    elif mem_available_mib is None:
+        admitted = False
+        refusal_reason = "unknown_mem_available"
+    else:
+        ram_check = compute_host_ram_plan(
+            mem_available_mib=mem_available_mib,
+            floor_mib=floor_mib,
+            warm_ram_budget_mib=0,
+            prewarm_ram_mib=num_replicas * per_replica_worker_overhead_mib,
+            host_kv_cache_mib=aggregate_peak_mib,
+            swap_used_mib=swap_used_mib,
+            baseline_swap_mib=baseline_swap_mib,
+            max_swap_growth_mib=max_swap_growth_mib,
+            existing_reserved_mib=existing_reserved_mib,
+        )
+        if not ram_check.fits:
+            admitted = False
+            refusal_reason = (
+                "swap_growth_exceeded" if not ram_check.swap_ok else "insufficient_host_ram_headroom"
+            )
+        elif msb.get("would_exceed_cap"):
+            admitted = False
+            refusal_reason = str(msb.get("cap_skip_reason") or "estimated_candidate_exceeds_ink_snap_max_mb")
+        else:
+            admitted = True
+
+    return {
+        "admitted": admitted,
+        "refusal_reason": refusal_reason,
+        "opt_in_applied": opt_in_applied,
+        "explicit_disabled": explicit_disabled,
+        "explicit_ink_snap_max_mib": ink_max_explicit if has_explicit_max else None,
+        "num_replicas": num_replicas,
+        "ctx_tokens": ctx_tokens,
+        "kv": kv,
+        "effective_per_replica_cap_mib": cap_mib,
+        "held_bytes_per_replica": held_bytes_per_replica,
+        "aggregate_held_mib": aggregate_held_mib,
+        "estimated_candidate_bytes": est_bytes,
+        "estimated_candidate_mib": est_mib,
+        "transient_copy_mib": transient_copy_mib,
+        "aggregate_steady_commitment_mib": aggregate_steady_mib,
+        "aggregate_peak_commitment_mib": aggregate_peak_mib,
+        "mem_available_mib": mem_available_mib,
+        "floor_mib": floor_mib,
+        "model_snapshot_budget": msb,
+        "base_plan": base_plan.to_dict(),
+    }
 
 
 def is_inkling_snapshot_arch(arch: str | None) -> bool:
@@ -1028,6 +1267,7 @@ def plan_multi_replica_host_cache(
     ctx_tokens: int = 0,
     default_unscaled_per_replica_mib: int = DEFAULT_HOST_CACHE_MIB,
     arch: str = "",
+    held_snapshot_bytes_per_replica: int = 0,
 ) -> MultiReplicaHostCachePlan:
     """Budget explicit or default per-replica B70_HOST_CACHE_MB across `num_replicas` against live MemAvailable.
 
@@ -1124,6 +1364,46 @@ def plan_multi_replica_host_cache(
                 cap_env_label = "INK_SNAP"
             else:
                 cap_env_label = "INK_SNAP_MAX_MB"
+        if model_snap_budget is not None:
+            held_b = max(0, int(held_snapshot_bytes_per_replica))
+            cap_bytes = max(0, int(per_replica_cap)) * 1024 * 1024
+            ink_est_bytes = estimate_inkling_snapshot_bytes(ctx_tokens, kv=kv or "f16")
+            if not model_snap_budget.get("enabled", True) or cap_bytes == 0:
+                would_exceed = True if ink_est_bytes is not None else False
+                skip_reason: str | None = "disabled_via_ink_snap"
+            elif ink_est_bytes is not None:
+                if ink_est_bytes + held_b > cap_bytes:
+                    would_exceed = True
+                    skip_reason = (
+                        "estimated_candidate_plus_held_exceeds_ink_snap_max_mb"
+                        if held_b > 0
+                        else "estimated_candidate_exceeds_ink_snap_max_mb"
+                    )
+                else:
+                    would_exceed = False
+                    skip_reason = None
+            else:
+                would_exceed = False
+                skip_reason = None
+            held_mib = (held_b + (1024 * 1024) - 1) // (1024 * 1024)
+            model_snap_budget = dict(model_snap_budget)
+            model_snap_budget.update({
+                "effective_cap_bytes": cap_bytes,
+                "held_bytes_per_replica": held_b,
+                "estimated_candidate_bytes": ink_est_bytes,
+                "estimated_candidate_mib": (
+                    round(ink_est_bytes / (1024.0 * 1024.0), 1) if ink_est_bytes is not None else None
+                ),
+                "estimated_candidate_basis": (
+                    f"inkling2_mini_reference_{(kv or 'f16').strip().lower()}_kv_plus_fixed_state"
+                    if ink_est_bytes is not None
+                    else None
+                ),
+                "estimated_candidate_is_lower_bound": bool(ink_est_bytes is not None),
+                "would_exceed_cap": would_exceed,
+                "cap_skip_reason": skip_reason,
+                "aggregate_planned_commitment_mib": num_replicas * max(per_replica_cap, held_mib),
+            })
 
     aggregate_cap = num_replicas * per_replica_cap
     # Already-resident cache pages are already subtracted from MemAvailable; only count uncommitted growth.

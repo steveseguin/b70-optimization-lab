@@ -1061,6 +1061,38 @@ def run_doctor(
     )
 
 
+def read_host_cache_env_summary(environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Summarize active host-cache and Inkling snapshot env knobs for `b70 doctor` (#804 / #815)."""
+    env = os.environ if environ is None else environ
+    b70_flag = env.get("B70_HOST_CACHE")
+    b70_mb = env.get("B70_HOST_CACHE_MB")
+    ink_flag = env.get("INK_SNAP")
+    ink_mb = env.get("INK_SNAP_MAX_MB")
+    b70_disabled = b70_flag is not None and str(b70_flag).lower() in ("0", "false", "off")
+    ink_disabled = False
+    if ink_flag is not None and str(ink_flag) != "":
+        m = re.match(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)", str(ink_flag))
+        ink_disabled = (int(m.group(1)) if m else 0) == 0
+    if ink_disabled:
+        ink_knob, ink_eff = "INK_SNAP", "disabled (INK_SNAP=0)"
+    elif ink_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{ink_mb} MiB (explicit INK_SNAP_MAX_MB)"
+    elif b70_disabled or b70_mb == "0":
+        ink_knob, ink_eff = "INK_SNAP", "disabled (forwarded from B70_HOST_CACHE)"
+    elif b70_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{b70_mb} MiB (forwarded from B70_HOST_CACHE_MB)"
+    else:
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", "1024 MiB default (clamped downward on multi-replica low-RAM hosts)"
+    return {
+        "b70_host_cache": b70_flag if b70_flag not in (None, "") else None,
+        "b70_host_cache_mb": b70_mb if b70_mb not in (None, "") else None,
+        "ink_snap": ink_flag if ink_flag not in (None, "") else None,
+        "ink_snap_max_mb": ink_mb if ink_mb not in (None, "") else None,
+        "inkling_effective_knob": ink_knob,
+        "inkling_effective_summary": ink_eff,
+    }
+
+
 def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
     return {
         "os": rep.os_name,
@@ -1114,6 +1146,7 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         },
         "ram_gib": {"total": rep.ram_total_gib, "available": rep.ram_avail_gib},
         "swap_gib": {"total": rep.swap_total_gib, "free": rep.swap_free_gib},
+        "host_cache_env": read_host_cache_env_summary(),
         "ffmpeg": {"ok": bool(rep.ffmpeg), "path": rep.ffmpeg, "ffprobe": rep.ffprobe},
         "asr_helper": rep.asr_helper,
         "tts_helper": rep.tts_helper,
