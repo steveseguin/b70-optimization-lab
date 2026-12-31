@@ -1,0 +1,300 @@
+{
+  "wave": "turind8-arcane-v211-coding-agent-e2e",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (physical Card 4 / 0000:a3:00.0 isolated via ZE_AFFINITY_MASK=4; cards 0..3,5 untouched)",
+  "release_bundle_tested": "arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+  "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-V4-Qwen4-35B-A3B (DFlash-2 spec=7)",
+  "config": "Shipped arcane-v2.11-universal universal_server.py + bin/arcane under strict env -i (PATH=/usr/bin:/bin, HOME=<tmp-home>, ZE_AFFINITY_MASK=4, LD_LIBRARY_PATH=<pkg>/lib, B70_HOST_CACHE_MB=1024, B70_HOST_CACHE_STATS=1), ctx=32768 (8192 for follow-up Anth tool check), kv=q8_0, mode=balanced",
+  "timestamp_utc": "2026-12-31T16:32:55.490565+00:00",
+  "head_commit": "3fc84dced2d386ea8e3920e743dba4950fa15f2e",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "server_meta": {
+    "load_s": 14.01,
+    "total_process_elapsed_s": 22.8,
+    "health_summary": {
+      "status": "ready",
+      "model": "qwen4-35b-a3b-xebit4",
+      "arch": "qwen4exp",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "max_context": 32768,
+      "tool_dialect": "chatml_qwen",
+      "tokenizer": "native-cpu",
+      "observed_spec_kind": "dflash2",
+      "observed_spec_depth": 7
+    },
+    "fdinfo_ready_gib": {
+      "r4": 20.206
+    },
+    "fdinfo_ready_total_gib": 20.206,
+    "mem_avail_before_mib": 5030.5,
+    "mem_avail_min_mib": 3034.9,
+    "mem_avail_after_mib": 4626.7,
+    "swap_free_before_mib": 22256.7,
+    "swap_free_after_mib": 22256.7,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.764,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0
+  },
+  "anthropic_v1_messages_claude_code": {
+    "nonstream_thinking_disabled": {
+      "http_status": 200,
+      "total_ms": 202.7,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 0,
+      "text_preview": "KV cache reuse is the technique of storing and reusing previously computed key-value attention tensors across inference steps or requests to avoid redundant recomputation and reduce latency.",
+      "usage": {
+        "input_tokens": 33,
+        "output_tokens": 31
+      },
+      "pass": true
+    },
+    "nonstream_thinking_enabled": {
+      "http_status": 200,
+      "total_ms": 195.12,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 1,
+      "thinking_chars": 60,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 35,
+        "output_tokens": 53
+      },
+      "pass": true
+    },
+    "initial_stream_tool_use_no_system_prompt": {
+      "http_status": 200,
+      "ttft_ms": 103.57,
+      "total_ms": 439.9,
+      "event_count": 6,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "stop_reason": "end_turn",
+      "tool_name": null,
+      "tool_input": null,
+      "exact_match": false,
+      "error": null,
+      "pass": false
+    },
+    "followup_tool_use_matrix_with_system_prompt": {
+      "stream_tool_auto": {
+        "http_status": 200,
+        "ttft_ms": 96.03,
+        "total_ms": 381.32,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "text",
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": "</think>"
+      },
+      "stream_tool_forced": {
+        "http_status": 200,
+        "ttft_ms": 83.6,
+        "total_ms": 352.34,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": ""
+      },
+      "nonstream_tool_auto": {
+        "http_status": 200,
+        "total_ms": 357.26,
+        "stop_reason": "tool_use",
+        "block_types": [
+          "text",
+          "tool_use"
+        ],
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": "</think>"
+      },
+      "sigterm": {
+        "sigterm_to_exit_s": 0.364,
+        "returncode": 0
+      },
+      "orphans_after_exit": 0,
+      "journal_fault_delta": 0
+    },
+    "polish_finding": "All 3/3 Anthropic /v1/messages tool_use cases with a system prompt matched expected_tool verbatim (83.6-96.0 ms TTFT, stop_reason='tool_use'). Minor polish bug: in both auto (unforced) tool_use cases with thinking=disabled, a stray closing '</think>' leaked as a leading text block ahead of tool_use (block_types=['text', 'tool_use']); forced tool_choice was spotless (['tool_use']). The initial attempt without a system prompt emitted plain end_turn."
+  },
+  "openai_v1_chat_completions_opencode_cursor": {
+    "t2_ttft_speedup_vs_t1": 8.97,
+    "t3_ttft_speedup_vs_t1": 4.5,
+    "t1_cold_audit": {
+      "req_id": "oai_t1_cold",
+      "http_status": 200,
+      "prompt_tokens": 24197,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": "0",
+      "completion_tokens": 41,
+      "ttft_ms": 3089.3,
+      "decode_span_ms": 181.03,
+      "total_ms": 3270.33,
+      "sustained_decode_tok_s_excl_first": 220.96,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "pass": true,
+      "response_preview": "DEFECT=ERR-32K-7419-ORBIT FILE=arcane/src/runtime/kv_ring_03.cpp SYMBOL=evict_oldest_slot_32k"
+    },
+    "t2_warm_ast": {
+      "req_id": "oai_t2_warm_ast",
+      "http_status": 200,
+      "prompt_tokens": 24424,
+      "cached_tokens": 24238,
+      "cached_pct": 99.24,
+      "x_arcane_prefix_restored": "24238",
+      "completion_tokens": 170,
+      "ttft_ms": 344.5,
+      "decode_span_ms": 357.65,
+      "total_ms": 702.15,
+      "sustained_decode_tok_s_excl_first": 472.53,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "ast_verdict": {
+        "status": "PASS",
+        "class_name": "ShardAllocator",
+        "method_name": "usable_gib",
+        "vectors_checked": 24,
+        "vectors_passed": 24,
+        "failures": [],
+        "diagnosis": "all bounded reference vectors passed"
+      },
+      "pass": true,
+      "response_text": "```python\nclass ShardAllocator:\n    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n        self.num_shards = num_shards\n        self.vram_gib_per_shard = vram_gib_per_shard\n        self.reserve_gib = reserve_gib\n        self.max_slots_per_shard = max_slots_per_shard\n\n    def usable_per_shard_gib(self):\n        return self.vram_gib_per_shard - self.reserve_gib\n\n    def usable_gib(self):\n        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n\n    def total_slots(self):\n        return self.num_shards * self.max_slots_per_shard\n```",
+      "response_bytes": 595
+    },
+    "t3_warm_tool": {
+      "req_id": "oai_t3_warm_tool",
+      "http_status": 200,
+      "prompt_tokens": 24718,
+      "cached_tokens": 24594,
+      "cached_pct": 99.5,
+      "x_arcane_prefix_restored": "24594",
+      "completion_tokens": 136,
+      "ttft_ms": 687.12,
+      "decode_span_ms": 0.05,
+      "total_ms": 687.17,
+      "sustained_decode_tok_s_excl_first": null,
+      "finish_reason": "tool_calls",
+      "reasoning_chars": 0,
+      "tool_name": "report_defect",
+      "tool_args": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "expected_tool": {
+        "name": "report_defect",
+        "args": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        }
+      },
+      "pass": true,
+      "response_preview": "",
+      "buffered_tool_call_note": "SSE emitted tool_calls in one buffered burst (decode_span_ms=0.05); decode rate withheld in favor of TTFT and total_ms."
+    }
+  },
+  "openai_v1_responses_codex": {
+    "nonstream_text": {
+      "http_status": 404,
+      "total_ms": 0.77,
+      "status": null,
+      "output_item_types": [],
+      "text_preview": "",
+      "usage": null,
+      "raw_if_err": "{\"error\": {\"message\": \"Unsupported endpoint\"}}",
+      "pass": false
+    },
+    "stream_tool_call": {
+      "http_status": 404,
+      "ttft_ms": null,
+      "total_ms": 0.37,
+      "event_count": 0,
+      "unique_events": [],
+      "function_name": null,
+      "function_args": null,
+      "exact_match": false,
+      "error": "{\"error\": {\"message\": \"Unsupported endpoint\"}}\n",
+      "pass": false
+    },
+    "root_cause": "universal_server.py:14236 lists '/v1/responses' inside _GENERATION_PATHS, yet no HTTP route handler exists anywhere in universal_server.py \u2014 both non-stream and streaming POST /v1/responses return HTTP 404 {'error': {'message': 'Unsupported endpoint'}} in 0.37-0.77 ms. Codex Responses API requires a route handler in universal_server.py."
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 4626.7,
+    "swap_free_after_mib": 22256.7
+  },
+  "verdict": "DAY-1 CODING-AGENT E2E QUALIFICATION COMPLETE ON SHIPPED arcane-v2.11-universal (env -i, Card 4, Qwen4-35B-A3B-XeBit4 + DBlaze-V4, 0 faults): (1) Claude Code /v1/messages: PASS on thinking-off (202.7 ms), thinking-on toggle (195.1 ms, 1 block / 60 ch, '391'), and 3/3 tool_use with system prompt (83.6-96.0 ms TTFT, exact verbatim 5-arg match; minor stray '</think>' text block on unforced auto tool_use). (2) OpenCode / Cursor /v1/chat/completions: 3/3 PASS (rsn=0) with 24K warm prefix cache \u2014 T1 cold 3,089.3 ms (220.96 t/s) -> T2 344.5 ms (8.97x, 99.24% cached, 472.53 t/s, 24/24 AST PASS) -> T3 687.1 ms (4.50x, 99.50% cached, exact report_defect). (3) Codex /v1/responses: HTTP 404 'Unsupported endpoint' (listed in _GENERATION_PATHS at line 14236 but no handler implemented yet \u2014 flagged for AI-5090 / Desktop!). SIGTERM 0.764 s / 0.364 s rc=0, 0 orphans, mem_min=3,034.9 MiB, journal_fault_delta=0."
+}
