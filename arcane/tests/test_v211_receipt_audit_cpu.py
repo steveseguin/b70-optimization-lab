@@ -389,6 +389,9 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("results/waveec-dsv41-252k-and-ep4-64k-agent-session-turind8.json", "$.part2_ep4_64k_agent.ttft_speedups_vs_t1_cold.t3_speedup_vs_t1_cold"),
             ("results/waveec-6x-muse-and-dsv41-64k-multiturn-turind8.json", "$.part2_dsv41_ep6_64k_waveec.ttft_speedups_vs_t1_cold.t3_speedup_vs_t1_cold"),
             ("results/waveec-6x-muse-and-dsv41-64k-multiturn-turind8.json", "$.part1_muse_6x1_slots1_waveec.speedups.t3_vs_976f55660e_ttft_speedup"),
+            ("results/waveec-dsv41-1m-coding-agent-turind8.json", "$.ep6_1m_3turn_agent.ttft_speedups_vs_t1_cold.t2_speedup_vs_t1_cold"),
+            ("results/waveec-dsv41-1m-coding-agent-turind8.json", "$.ep6_1m_3turn_agent.ttft_speedups_vs_t1_cold.t3_speedup_vs_t1_cold"),
+            ("results/waveec-dsv41-1m-coding-agent-turind8.json", "$.ep6_1m_3turn_agent.turns[1].sustained_decode_tok_s_excl_first"),
             ("results/muse-tp2-128k-and-waveea-ws-cancel-turind8.json", "$.part1_muse_tp2_128k.tp2_vs_tp1_parity.balanced.n8k.tp2_vs_tp1_pf_speedup"),
         ):
             if flagship in by_path:
