@@ -1,0 +1,106 @@
+<!-- SPDX-License-Identifier: MIT-0 -->
+# IKC External Consumer Adoption Kit (< 15 Minutes)
+
+This directory contains zero-dependency, **MIT-0** (public-domain equivalent) consumer examples for external inference engines (`xe-serve`, `b-line`, `llama.cpp`, or custom OpenCL / SYCL / CUDA / ROCm / Vulkan backends) adopting the **Inference Kernel Contract (IKC)**.
+
+None of these files depend on Arcane internals. All you need is:
+
+1. `ikc/ikc.pyz` — single-file Python stdlib zipapp (`python3 -I -S ikc/ikc.pyz ...`).
+2. The two portable C99 layout reference headers in `spec/ikc/reference/`:
+   - `ikc_q8_0_planar.h` (`ikc:layout/q8_0-planar@1`)
+   - `ikc_xetile16.h` (`xetile16_v0`)
+
+---
+
+## Files in this Kit
+
+| File | Purpose | License |
+| --- | --- | --- |
+| `c99/ikc_consumer_example.c` | Standalone C99 packer + numerical oracle runner (passes both `check-layout --cmd` and `check-oracle --cmd`) | `MIT-0` |
+| `opencl/q8_0_planar_gemv.cl` | Portable OpenCL C GEMV kernel reading `ikc:layout/q8_0-planar@1` directly | `MIT-0` |
+| `sycl/xetile16_gemv_ref.cpp` | Portable SYCL 2020 GEMV kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly | `MIT-0` |
+| `github-actions-ikc.yml` | Copy-pasteable ~20-line GitHub Actions CI gate (SARIF spill scan + layout + oracle) | `MIT-0` |
+
+---
+
+## 4-Step Integration Walkthrough
+
+### Step 1 — Compile the Reference Consumer (Linux / WSL / Windows)
+
+Linux / WSL (`gcc` or `clang`):
+```bash
+gcc -std=c99 -O2 -Wall -Wextra -Werror -Ispec/ikc/reference \
+    examples/ikc/c99/ikc_consumer_example.c -o /tmp/ikc_consumer_example
+```
+
+Windows (`cl.exe` in a VS Developer Prompt):
+```powershell
+cl /nologo /TC /W4 /WX /O2 /I spec\ikc\reference `
+   examples\ikc\c99\ikc_consumer_example.c /Fe:ikc_consumer_example.exe
+```
+
+### Step 2 — Audit Compiled Kernels for Register Spills (`ikc scan`)
+
+Point `ikc.pyz scan` at your compiled device binary or compiler verbose build log (zero GPU required in CI):
+
+```bash
+# Intel Xe (ocloc / zeinfo / SYCL ELF)
+python3 -I -S ikc/ikc.pyz scan build/kernel.bin --profile intel-xe --sarif ikc-scan.sarif
+
+# NVIDIA CUDA (nvcc --ptxas-options=-v log)
+python3 -I -S ikc/ikc.pyz scan build/ptxas.log --profile nvidia-cuda --sarif ikc-scan.sarif
+
+# AMD ROCm (amdgpu / hipcc / llvm-objdump log or HSACO)
+python3 -I -S ikc/ikc.pyz scan build/kernel.hsaco --profile amd-rocm --sarif ikc-scan.sarif
+
+# Vulkan (VK_KHR_pipeline_executable_properties JSON or compiler stats)
+python3 -I -S ikc/ikc.pyz scan build/pipeline_stats.json --profile vulkan --sarif ikc-scan.sarif
+```
+
+`ikc scan` exits `0` on clean kernels (`PASS`), `0` with warnings on private/stack usage (`WARN`), and `1` on register spills (`FAIL`).
+
+### Step 3 — Verify Bit-Exact Weight Layout Packing (`ikc check-layout --cmd`)
+
+Verify your engine's weight packer against every built-in golden vector (including NaN/Inf/subnormal scale bit-preservation and multi-tile `32x512` band strides):
+
+```bash
+python3 -I -S ikc/ikc.pyz check-layout q8_0-planar --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-layout xetile16    --cmd /tmp/ikc_consumer_example
+```
+
+Protocol for your own engine CLI:
+```text
+<CMD> pack|unpack <TYPE> <N> <K> <in_path> <out_path>
+```
+
+### Step 4 — Verify Cross-Engine Numerical Parity (`ikc check-oracle --cmd`)
+
+List built-in golden numerical oracles (both `EXACT` 0-ULP and `BOUNDED` FP64-reference + `M=1..8` row-invariance contracts):
+
+```bash
+python3 -I -S ikc/ikc.pyz check-oracle --list
+```
+
+Run your engine harness against each oracle:
+
+```bash
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_exact_v0 --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemv_fp32_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle q8_0_planar_gemm_m1_8_v0  --cmd /tmp/ikc_consumer_example
+python3 -I -S ikc/ikc.pyz check-oracle --oracle xetile16_q4_k_gemv_fp32_v0 --cmd /tmp/ikc_consumer_example
+```
+
+Add `--json` for machine-readable receipts. Protocol for your own engine harness:
+```text
+<CMD> <ORACLE_ID> <M> <N> <K> <packed_weights_path> <activations_f32_path> <output_f32_path>
+```
+
+- `packed_weights_path`: weights packed in the oracle's declared IKC layout (`ikc:layout/q8_0-planar@1` or `xetile16_v0`).
+- `activations_f32_path`: `M * K` little-endian IEEE-754 `float32` values in row-major `[M][K]` order.
+- `output_f32_path`: your runner writes `M * N` little-endian IEEE-754 `float32` values in row-major `[M][N]` order.
+
+---
+
+## Adding to Your Repository CI
+
+Copy `examples/ikc/github-actions-ikc.yml` into your own repository's `.github/workflows/ikc.yml` and point the three commands at your build artifact, layout packer, and kernel runner.

@@ -5,7 +5,7 @@ from importlib import import_module, resources
 import json
 from pathlib import Path
 
-from . import layouts, timing
+from . import layouts, oracles, timing
 
 
 def profiles():
@@ -45,6 +45,7 @@ def build_parser(root=None):
             profile(name).register(sub, root or Path.cwd())
     timing.register(sub)
     layouts.register_check_layout(sub)
+    oracles.register_check_oracle(sub)
 
     def command(name, handler):
         p = sub.add_parser(name, help=handler.__doc__)
@@ -102,6 +103,10 @@ def emit_result(args, code, result):
     if getattr(args, "cmd", None) == "scan" and not getattr(args, "json", False):
         from .offline import format_scan
         print(format_scan(code, result, args.artifact))
+    elif (getattr(args, "cmd", None) == "check-oracle"
+          and not getattr(args, "json", False)
+          and not getattr(args, "list", False)):
+        print(oracles.format_check_oracle(code, result))
     else:
         print(result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
 

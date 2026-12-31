@@ -11,12 +11,11 @@ from importlib import resources
 import json
 from operator import itemgetter
 from pathlib import Path
-import shlex
 import subprocess
 import tempfile
 import threading
 
-from .common import gate, unique_keys
+from .common import gate, split_command, unique_keys
 
 Q8 = "ikc:layout/q8_0-planar@1"
 XETILE16 = "xetile16_v0"
@@ -361,9 +360,7 @@ def cmd_check_layout(args):
     else:
         command = None
         if args.cmd_external is not None:
-            command = shlex.split(args.cmd_external)
-            if not command:
-                raise ValueError("--cmd is empty")
+            command = split_command(args.cmd_external)
         source, rows = "command" if command else "builtin", []
         for v in manifest():
             if v["layout_id"] != layout or args.type not in (None, v["type"]):
