@@ -83,7 +83,7 @@ jobs:
           python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
           python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
           python3 -B -m unittest -v arcane/serve/test_inkling_tool_call_replay_816_cpu.py
-      - name: Test DeepSeek-V4.1 radix prefix cache v2.12, LFM3 think-tail (#817) and host-cache protection (#811) CPU oracles
+      - name: Test DeepSeek-V4.1 radix prefix cache v2.12, LFM3 think-tail (#817), host-cache protection (#811) and Inkling same-slot (#819) CPU oracles
         timeout-minutes: 3
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
@@ -110,6 +110,12 @@ jobs:
           g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -I arcane/include/runtime arcane/tests/test_issue811_host_cache_protection_cpu.cpp -o /tmp/test_hc_811_asan
           /tmp/test_hc_811_asan
           rm -f /tmp/test_hc_811_asan
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_inkling2_same_slot_prefix_reuse_819_cpu.cpp -o /tmp/test_ink_819
+          /tmp/test_ink_819
+          rm -f /tmp/test_ink_819
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all arcane/tests/test_inkling2_same_slot_prefix_reuse_819_cpu.cpp -o /tmp/test_ink_819_asan
+          /tmp/test_ink_819_asan
+          rm -f /tmp/test_ink_819_asan
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
