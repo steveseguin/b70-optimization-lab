@@ -66,6 +66,14 @@ _FORCE_NON_SELECT_PIPES = False
 _SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT) + ((signal.SIGBREAK,) if os.name == "nt" else ())
 
 
+def _ensure_serve_dir_on_sys_path() -> None:
+    """Ensure universal_server.py's directory is importable even under `python3 -I` isolated mode."""
+    if not __package__:
+        serve_dir = str(Path(__file__).resolve().parent)
+        if serve_dir not in sys.path:
+            sys.path.insert(0, serve_dir)
+
+
 def _residency() -> Any:
     """Studio, pairing-token and private-network support, imported on first use.
 
@@ -74,6 +82,7 @@ def _residency() -> Any:
     if __package__:
         from . import residency
     else:
+        _ensure_serve_dir_on_sys_path()
         import residency
     return residency
 
@@ -83,6 +92,7 @@ def _voice_bridge() -> tuple[Any, Any]:
     if __package__:
         from . import realtime_bridge, ws_stdlib
     else:
+        _ensure_serve_dir_on_sys_path()
         import realtime_bridge
         import ws_stdlib
     return ws_stdlib, realtime_bridge
@@ -94,6 +104,7 @@ def _vision_shm_ring_module() -> Any | None:
         if __package__:
             from . import vision_shm_ring
         else:
+            _ensure_serve_dir_on_sys_path()
             import vision_shm_ring
         return vision_shm_ring
     except ImportError:
@@ -106,6 +117,7 @@ def _omni_vision_policy_module() -> Any | None:
         if __package__:
             from . import omni_vision_policy
         else:
+            _ensure_serve_dir_on_sys_path()
             import omni_vision_policy
         return omni_vision_policy
     except ImportError:
@@ -174,7 +186,7 @@ def detect_tool_dialect(template: str, arch: str = "") -> str:
         return "lfm3"
     if "[TOOL_CALLS]" in template or _DEEPSEEK_FRAME[0] in template:
         return "mistral_deepseek"
-    if "<|tool_call>" in template or "<|call>" in template:
+    if "<|tool_call|>" in template or "<|tool_call>" in template or "<|call>" in template:
         return "gemma4"
     if "<tool_call>" in template or ("<|im_start|>" in template and re.search(r"\btools\b", template)):
         return "chatml_qwen"
@@ -642,6 +654,15 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
     if not head:
         raise ValueError("invalid function tag")
     name, pos = head[1], head.end()
+    # Some checkpoints (e.g. MiniCPM-o 5.5) occasionally stutter the identical
+    # opening <function=NAME> header immediately before the first parameter.
+    while True:
+        next_pos = _skip_space(body, pos)
+        dup = _XML_FUNCTION.match(body, next_pos)
+        if dup and dup[1] == name:
+            pos = dup.end()
+            continue
+        break
     params = (schemas or {}).get(name) or {}
     args: dict[str, Any] = {}
     json_args = False
@@ -1268,7 +1289,7 @@ class ToolCallParser:
         if dialect == "mistral_deepseek":
             self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
         if dialect == "gemma4":
-            self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+            self.frames.update([_TOOL_FRAMES[dialect], ("<|tool_call|>", "<|tool_call|>"), ("<|call>", "<call|>")])
         self.stray_close = ""
         self.markdown: MarkdownCodeTracker | None = None
         if dialect == "chatml_qwen":
@@ -1672,9 +1693,17 @@ class ToolCallParser:
                 text = text[boundary.end():]
                 continue
             if end:
-                pos = text.find(end)
+                close_markers = (
+                    ("<|tool_call|>", "<tool_call|>")
+                    if self.dialect == "gemma4" and self.start in ("<|tool_call|>", "<|tool_call>")
+                    else (end,)
+                )
+                pos, matched_end = min(
+                    ((i, m) for m in close_markers if (i := text.find(m)) >= 0),
+                    default=(-1, end),
+                )
                 if pos < 0:
-                    keep = self._suffix(text, (end,))
+                    keep = self._suffix(text, close_markers)
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
@@ -1688,6 +1717,7 @@ class ToolCallParser:
                             continue
                     self.pending = text[len(text) - keep:]
                     break
+                end = matched_end
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
@@ -2139,6 +2169,143 @@ def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
 def split_inkling_output(text: str, tool_calls: bool = False, *, suppress_thinking: bool = False) -> tuple[str, str]:
     """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
     sp = InklingStreamSplitter(tool_calls, suppress_thinking=suppress_thinking)
+    r1, t1 = sp.push(text)
+    r2, t2 = sp.flush()
+    return r1 + r2, t1 + t2
+
+
+class Gemma4StreamSplitter:
+    """Splits Gemma 4 `<|channel>thought\\n...<channel|>` blocks into (reasoning_content, content).
+
+    Empty or whitespace-only `<|channel>thought\\n<channel|>` headers are stripped cleanly without
+    emitting empty reasoning blocks or leaking raw channel markers; non-empty thought content is
+    routed to reasoning_content unless suppress_thinking is set.
+    """
+
+    _OPEN = "<|channel>"
+    _CLOSE = "<channel|>"
+    _THOUGHT = "thought"
+
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        self.suppress_thinking = bool(suppress_thinking)
+        self.kind: str = "text"  # "text" | "header" | "think_lead" | "think"
+        self._buf = ""
+        self._header_buf = ""
+
+    def can_emit_plain_piece(self) -> bool:
+        return False
+
+    @staticmethod
+    def _suffix(text: str, marker: str) -> int:
+        for n in range(min(len(text), len(marker) - 1), 0, -1):
+            if text.endswith(marker[:n]):
+                return n
+        return 0
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        rc_parts: list[str] = []
+        txt_parts: list[str] = []
+        data = self._buf + chunk
+        self._buf = ""
+
+        while data:
+            if self.kind == "text":
+                idx = data.find(self._OPEN)
+                if idx < 0:
+                    keep = self._suffix(data, self._OPEN)
+                    if len(data) > keep:
+                        txt_parts.append(data[:len(data) - keep])
+                    self._buf = data[len(data) - keep:]
+                    break
+                if idx > 0:
+                    txt_parts.append(data[:idx])
+                data = data[idx + len(self._OPEN):]
+                self.kind = "header"
+                self._header_buf = ""
+                continue
+
+            if self.kind == "header":
+                self._header_buf += data
+                data = ""
+                if self._header_buf.startswith(self._THOUGHT):
+                    rest = self._header_buf[len(self._THOUGHT):]
+                    if not rest:
+                        break
+                    if rest.startswith(("\n", "\r", " ", "\t", "<")):
+                        if rest.startswith("\r\n"):
+                            rest = rest[2:]
+                        elif rest.startswith("\n"):
+                            rest = rest[1:]
+                        self._header_buf = ""
+                        self.kind = "think_lead"
+                        data = rest
+                        continue
+                    txt_parts.append(self._OPEN + self._header_buf)
+                    self._header_buf = ""
+                    self.kind = "text"
+                    break
+                if self._THOUGHT.startswith(self._header_buf):
+                    break
+                txt_parts.append(self._OPEN + self._header_buf)
+                self._header_buf = ""
+                self.kind = "text"
+                break
+
+            idx = data.find(self._CLOSE)
+            if idx >= 0:
+                seg = data[:idx]
+                if self.kind == "think_lead":
+                    if seg.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(seg.lstrip("\r\n"))
+                else:
+                    if seg and not self.suppress_thinking:
+                        rc_parts.append(seg)
+                self.kind = "text"
+                data = data[idx + len(self._CLOSE):]
+                continue
+
+            keep = self._suffix(data, self._CLOSE)
+            emit = data[:len(data) - keep]
+            self._buf = data[len(data) - keep:]
+            data = ""
+            if emit:
+                if self.kind == "think_lead":
+                    if emit.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(emit.lstrip("\r\n"))
+                elif not self.suppress_thinking:
+                    rc_parts.append(emit)
+            break
+
+        return "".join(rc_parts), "".join(txt_parts)
+
+    def flush(self) -> tuple[str, str]:
+        rc, txt = "", ""
+        if self.kind == "text":
+            txt = self._buf
+        elif self.kind == "header":
+            if not self._THOUGHT.startswith(self._header_buf) and self._header_buf != self._THOUGHT:
+                txt = self._OPEN + self._header_buf
+            self._header_buf = ""
+        elif self.kind == "think_lead":
+            if self._buf.strip() and not self.suppress_thinking:
+                rc = self._buf.lstrip("\r\n")
+        elif self.kind == "think":
+            if self._buf and not self.suppress_thinking:
+                rc = self._buf
+        self._buf = ""
+        self.kind = "text"
+        return rc, txt
+
+
+def split_gemma4_output(text: str, *, suppress_thinking: bool = False) -> tuple[str, str]:
+    """Non-streaming Gemma 4 channel split: (reasoning_content, content) with thought tags stripped."""
+    sp = Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
     r1, t1 = sp.push(text)
     r2, t2 = sp.flush()
     return r1 + r2, t1 + t2
@@ -15871,6 +16038,7 @@ def make_http_handler(
     def _ensure_voice_bridge() -> tuple[Any, Any] | None:
         nonlocal ws, bridge
         if ws is None or bridge is None:
+            _ensure_serve_dir_on_sys_path()
             try:
                 ws, bridge = _voice_bridge()
             except ImportError:
@@ -17807,6 +17975,7 @@ def make_http_handler(
                 # reasoning delimiter inside a string is ordinary answer content.
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
+                gemma4_chat = is_chat and (eng.arch == "gemma4" or active_dialect == "gemma4") and json_cmd is None
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -17995,14 +18164,15 @@ def make_http_handler(
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
-                if tool_parser is not None or muse_chat:
-                    # Native vocab exports may leave special-token pieces empty. Muse still needs
-                    # recipient markers when tool_choice disables structured calls.
+                if tool_parser is not None or muse_chat or gemma4_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse and Gemma 4
+                    # still need structural markers when tool_choice disables structured calls.
                     markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
                     if muse_chat:
                         markers += ["<|start|>", "<|message|>", "<|eom|>"]
-                    if active_dialect == "gemma4":
-                        markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
+                    if active_dialect == "gemma4" or gemma4_chat:
+                        markers += ['<|"|>', "<|tool_call|>", "<|tool_call>", "<tool_call|>",
+                                    "<|call>", "<call|>", "<|channel>", "<channel|>"]
                     elif active_dialect == "mistral_deepseek":
                         markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
                     elif active_dialect == "deepseek_dsml":
@@ -18151,10 +18321,11 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
-                    suppress_thinking = (muse_chat or inkling_chat) and _thinking_explicitly_disabled(req)
+                    suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                     think_split: Any = (
                         MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
                         InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
+                        Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
                         ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
                     )
                     stream_reasoning_tokens = 0
@@ -18421,7 +18592,7 @@ def make_http_handler(
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
-                        suppress_thinking = (muse_chat or inkling_chat) and _thinking_explicitly_disabled(req)
+                        suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
@@ -18432,13 +18603,17 @@ def make_http_handler(
                             reasoning = "".join(d.get("reasoning_content", "") for d in deltas) + r_tail
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
-                        elif inkling_chat or muse_chat:
+                        elif inkling_chat or muse_chat or gemma4_chat:
                             if muse_chat:
                                 splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                                 reasoning, content = splitter.push(full_text)
                                 r_tail, c_tail = splitter.flush()
                                 reasoning += r_tail
                                 content += c_tail
+                            elif gemma4_chat:
+                                reasoning, content = split_gemma4_output(
+                                    full_text, suppress_thinking=suppress_thinking
+                                )
                             else:
                                 reasoning, content = split_inkling_output(
                                     full_text, tool_parser is not None, suppress_thinking=suppress_thinking
@@ -18490,6 +18665,7 @@ def make_http_handler(
                                 sp: Any = (
                                     MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
                                     InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
+                                    Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
                                     ThinkStreamSplitter(started_in_think)
                                 )
                                 for piece_b in out_pieces:
