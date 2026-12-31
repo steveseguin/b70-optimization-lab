@@ -397,21 +397,25 @@ class _OfflineMiniCpmOPipeTransport:
         ring_registry: dict[str, Any] | None = None,
         token_hint_by_cap: dict[int, str] | None = None,
         shm_max_bytes: int = 16 * 1024 * 1024,
+        enable_exact_slice_cache: bool = False,
     ) -> None:
         self.tok = tok or _OfflineMiniCpmOTokenizer()
         self.ring_registry = ring_registry
         self.token_hint_by_cap = dict(token_hint_by_cap or {})
         self.shm_max_bytes = shm_max_bytes
+        self.enable_exact_slice_cache = bool(enable_exact_slice_cache)
         self.stderr_lines: list[str] = []
+        sc_cap = " exact_slice_cache=1" if self.enable_exact_slice_cache else ""
         self._out_q: deque[bytes] = deque([
             (
                 f"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 "
                 f"max_slice_nums=1 shm_ring=1 shm_ring_slots=4 "
-                f"shm_ring_max_bytes={shm_max_bytes} g2=1\n"
+                f"shm_ring_max_bytes={shm_max_bytes}{sc_cap} g2=1\n"
             ).encode("ascii"),
             f"@@READY arch=qwen35moe ctx=8192 eos={_MCO_ID_IM_END} tok=1 vision_framing=minicpmo5\n".encode("ascii"),
         ])
         self._cache: dict[int, dict[str, Any]] = {}
+        self._slice_hash_cache: set[tuple[int, int, int, str]] = set()
         self._first_id = 300000
         self._kv_tokens: list[int] = []
         self._last_pic_cap: int = 9
@@ -431,7 +435,17 @@ class _OfflineMiniCpmOPipeTransport:
         n_slices = min(cap, max(1, (width * height) // (448 * 448)))
         return [66] + [64] * n_slices
 
-    def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+    def _register_pic(
+        self,
+        key: int,
+        width: int,
+        height: int,
+        cap: int,
+        transport_tag: str,
+        *,
+        slice_cache: bool = False,
+        rgb_bytes: bytes | None = None,
+    ) -> bytes:
         existing = self._cache.get(key)
         if existing is not None:
             if existing["cap"] != cap:
@@ -441,9 +455,13 @@ class _OfflineMiniCpmOPipeTransport:
                     f"(cached {existing['cap']} vs requested {cap})\n"
                 ).encode("ascii")
             chunks_str = ",".join(str(c) for c in existing["chunks"])
+            sc_tail = ""
+            if self.enable_exact_slice_cache and slice_cache:
+                n_sl = len(existing["chunks"])
+                sc_tail = f" slice_hits={n_sl} slice_misses=0 slice_total={n_sl} slice_cache_ms=0.0500"
             return (
                 f"@@IMG {key} {existing['rows']} {existing['first_id']} "
-                f"0.000100 cached chunks={chunks_str}\n"
+                f"0.000100 cached chunks={chunks_str}{sc_tail}\n"
             ).encode("ascii")
 
         chunks = self._chunks_for(width, height, cap)
@@ -454,6 +472,21 @@ class _OfflineMiniCpmOPipeTransport:
         enc_s = {1: 0.000004, 4: 0.000008, 9: 0.000012}.get(cap, 0.000005)
         if transport_tag == "IS":
             enc_s *= 0.95
+        sc_tail = ""
+        if self.enable_exact_slice_cache and slice_cache and rgb_bytes is not None:
+            slices = ovp.slice_rgb_frame(width, height, rgb_bytes, max_slice_nums=cap)
+            s_hits = 0
+            s_misses = 0
+            for sl in slices:
+                skey = (sl.slice_index, sl.width, sl.height, sl.pixel_sha256)
+                if skey in self._slice_hash_cache:
+                    s_hits += 1
+                else:
+                    self._slice_hash_cache.add(skey)
+                    s_misses += 1
+            s_total = len(slices)
+            sc_ms = round(0.02 * s_total, 4)
+            sc_tail = f" slice_hits={s_hits} slice_misses={s_misses} slice_total={s_total} slice_cache_ms={sc_ms:.4f}"
         self._cache[key] = {
             "key": key,
             "cap": cap,
@@ -465,7 +498,7 @@ class _OfflineMiniCpmOPipeTransport:
         }
         chunks_str = ",".join(str(c) for c in chunks)
         return (
-            f"@@IMG {key} {rows} {first_id} {enc_s:.6f} chunks={chunks_str}\n"
+            f"@@IMG {key} {rows} {first_id} {enc_s:.6f} chunks={chunks_str}{sc_tail}\n"
         ).encode("ascii")
 
     def write(self, data: bytes) -> None:
@@ -503,11 +536,19 @@ class _OfflineMiniCpmOPipeTransport:
             elif op == "I":
                 key = int(parts[1])
                 w, h = int(parts[2]), int(parts[3])
+                rgb_path = Path(parts[4]) if len(parts) > 4 else None
                 cap = 9
+                want_sc = False
                 for tok_p in parts[5:]:
                     if tok_p.startswith("max_slices="):
                         cap = int(tok_p.split("=", 1)[1])
-                self._out_q.append(self._register_pic(key, w, h, cap, "I"))
+                    elif tok_p == "slice_cache=1":
+                        want_sc = True
+                raw_rgb = rgb_path.read_bytes() if (want_sc and self.enable_exact_slice_cache and rgb_path and rgb_path.is_file()) else None
+                if want_sc and self.enable_exact_slice_cache:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "I", slice_cache=True, rgb_bytes=raw_rgb))
+                else:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "I"))
             elif op == "IS":
                 if self._attached_ring is None:
                     self._out_q.append(b"@@ERR shm-not-attached\n")
@@ -518,16 +559,24 @@ class _OfflineMiniCpmOPipeTransport:
                 w, h = int(parts[4]), int(parts[5])
                 byte_len = int(parts[6])
                 cap = 9
+                want_sc = False
                 for tok_p in parts[7:]:
                     if tok_p.startswith("max_slices="):
                         cap = int(tok_p.split("=", 1)[1])
+                    elif tok_p == "slice_cache=1":
+                        want_sc = True
+                raw_rgb = None
                 if hasattr(self._attached_ring, "consume_slot"):
                     meta, payload = self._attached_ring.consume_slot(slot_idx, seq)
                     if len(payload) != byte_len or meta.width != w or meta.height != h:
                         self._out_q.append(b"@@ERR shm-meta-mismatch\n")
                         continue
+                    raw_rgb = bytes(payload)
                     self._attached_ring.ack_slot(slot_idx, seq)
-                self._out_q.append(self._register_pic(key, w, h, cap, "IS"))
+                if want_sc and self.enable_exact_slice_cache:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "IS", slice_cache=True, rgb_bytes=raw_rgb))
+                else:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "IS"))
             elif op in ("E", "E0"):
                 txt = bytes.fromhex(parts[1]).decode("utf-8") if len(parts) > 1 else ""
                 ids = self.tok.encode(txt, parse_special=(op == "E"))
@@ -1763,13 +1812,43 @@ def _run_suite_c_live_engine(
             full_records.append(full_rec)
             full_ref_by_frame[f_idx] = full_rec
 
-            # 2. `exact_slice_cache` cohort (cap=9, matched key/input to exercise real native cache!)
+            # 2. `exact_slice_cache` cohort (cap=9, opt-in Wave 7 lossless temporal slice cache)
+            # Probe per-slice counters on frame 0 with a distinct key when engine advertises exact_slice_cache=1;
+            # if the worker emits per-slice `slice_hits=`, run ALL frames on distinct keys to prove true per-slice
+            # temporal reuse (zero whole-image shortcut!). Otherwise fall back honestly to matched-key repeat.
             t1 = time.perf_counter()
-            img_cached = client.register_image(full_key, fx.width, fx.height, rgb_path, max_slice_nums=9)
+            if has_native_slice_cache:
+                sc_probe_key = _derive_cap_key(fx.sha256, 9, salt=8000 + f_idx * 20 + 9)
+                if f_idx == 0:
+                    img_probe = client.register_image(
+                        sc_probe_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+                    if isinstance(img_probe.get("slice_hits"), int):
+                        use_per_slice_keys = True
+                        img_cached = img_probe
+                    else:
+                        use_per_slice_keys = False
+                        img_cached = client.register_image(
+                            full_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                        )
+                elif use_per_slice_keys:
+                    img_cached = client.register_image(
+                        sc_probe_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+                else:
+                    img_cached = client.register_image(
+                        full_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+            else:
+                use_per_slice_keys = False
+                img_cached = client.register_image(full_key, fx.width, fx.height, rgb_path, max_slice_nums=9)
             prompt_cached = _wrap_minicpmo_prompt_ids(client, img_cached, f"Describe frame {f_idx} changes.")
             gen_cached = _pipe_fed_and_gen(client, prompt_cached, max_tokens=max_tokens, reset_first=True)
             wall_cached = round((time.perf_counter() - t1) * 1000.0, 4)
             is_hit = bool(img_cached.get("cached", False))
+            rec_slice_hits = img_cached.get("slice_hits") if isinstance(img_cached.get("slice_hits"), int) else None
+            rec_slice_misses = img_cached.get("slice_misses") if isinstance(img_cached.get("slice_misses"), int) else None
+            rec_slice_cache_ms = img_cached.get("slice_cache_ms")
             parity_match = (
                 img_cached["rows"] == img_full["rows"]
                 and list(img_cached.get("chunk_counts") or []) == list(img_full.get("chunk_counts") or [])
@@ -1787,6 +1866,9 @@ def _run_suite_c_live_engine(
                 "lossless_full_detail": True,
                 "max_slice_nums": 9,
                 "cached": is_hit,
+                "slice_hits": rec_slice_hits,
+                "slice_misses": rec_slice_misses,
+                "slice_cache_ms": rec_slice_cache_ms,
                 "rows": img_cached["rows"],
                 "chunks": img_cached["chunk_counts"],
                 "parity_vs_full": parity_match,
@@ -1796,10 +1878,14 @@ def _run_suite_c_live_engine(
                 "prediction_excerpt": gen_cached["text"][:160],
             })
 
-            # 3. `adaptive_overview` cohort (cap=4, cold)
-            adap_key = _derive_cap_key(fx.sha256, 4, salt=7000 + f_idx * 20 + 4)
+            # 3. `adaptive_overview` cohort (opt-in: max_slice_nums=1 overview + periodic cap=9 keyframes + on-demand HD)
+            is_periodic_kf = (f_idx % 4 == 0)
+            is_ondemand_hd = (n_frames >= 3 and f_idx == min(6, n_frames - 1) and not is_periodic_kf)
+            adap_cap = 9 if (is_periodic_kf or is_ondemand_hd) else 1
+            adap_hd_reason = "periodic_keyframe" if is_periodic_kf else ("on_demand_hd" if is_ondemand_hd else "")
+            adap_key = _derive_cap_key(fx.sha256, adap_cap, salt=7000 + f_idx * 20 + adap_cap)
             t2 = time.perf_counter()
-            img_adap = client.register_image(adap_key, fx.width, fx.height, rgb_path, max_slice_nums=4)
+            img_adap = client.register_image(adap_key, fx.width, fx.height, rgb_path, max_slice_nums=adap_cap)
             prompt_adap = _wrap_minicpmo_prompt_ids(client, img_adap, f"Describe frame {f_idx} changes.")
             gen_adap = _pipe_fed_and_gen(client, prompt_adap, max_tokens=max_tokens, reset_first=True)
             wall_adap = round((time.perf_counter() - t2) * 1000.0, 4)
@@ -1813,7 +1899,9 @@ def _run_suite_c_live_engine(
                 "scope": "adaptive",
                 "opt_in_non_default": True,
                 "lossless_full_detail": False,
-                "max_slice_nums": 4,
+                "max_slice_nums": adap_cap,
+                "is_hd_frame": bool(adap_cap == 9),
+                "hd_reason": adap_hd_reason,
                 "cached": bool(img_adap.get("cached", False)),
                 "rows": img_adap["rows"],
                 "chunks": img_adap["chunk_counts"],
@@ -1824,8 +1912,20 @@ def _run_suite_c_live_engine(
             })
 
     full_hits = sum(1 for r in full_records if r["cached"])
-    exact_hits = sum(1 for r in exact_cache_records if r["cached"])
-    exact_misses = len(exact_cache_records) - exact_hits
+    per_slice_counters_seen = bool(exact_cache_records) and all(
+        isinstance(r.get("slice_hits"), int) for r in exact_cache_records
+    )
+    if per_slice_counters_seen:
+        exact_hits = sum(int(r["slice_hits"]) for r in exact_cache_records)
+        exact_misses = sum(
+            int(r["slice_misses"]) if isinstance(r.get("slice_misses"), int) else 0
+            for r in exact_cache_records
+        )
+        cache_granularity = "per_slice_temporal"
+    else:
+        exact_hits = sum(1 for r in exact_cache_records if r["cached"])
+        exact_misses = len(exact_cache_records) - exact_hits
+        cache_granularity = "whole_image_key_repeat"
     exact_parity_all = bool(exact_cache_records) and all(r["parity_vs_full"] for r in exact_cache_records)
     adap_hits = sum(1 for r in adaptive_records if r["cached"])
 
@@ -1851,13 +1951,13 @@ def _run_suite_c_live_engine(
         "scope": "cached",
         "opt_in_non_default": True,
         "lossless_full_detail": True,
-        "cache_granularity": "whole_image_key_repeat",
+        "cache_granularity": cache_granularity,
         "parity_basis": "rows_chunks_token_ids",
         "summary": {
             "n_frames": len(exact_cache_records),
             "total_cache_hits": exact_hits,
             "total_cache_misses": exact_misses,
-            "steady_state_hit_rate": round(exact_hits / max(1, len(exact_cache_records)), 4),
+            "steady_state_hit_rate": round(exact_hits / max(1, exact_hits + exact_misses), 4),
             "memcmp_parity_vs_full_all_frames": None,
             "rows_chunks_token_parity_vs_full": exact_parity_all if exact_hits > 0 else False,
             "mean_frame_ms": round(statistics.mean(r["wall_ms"] for r in exact_cache_records), 4),
@@ -1872,6 +1972,8 @@ def _run_suite_c_live_engine(
         "lossless_full_detail": False,
         "summary": {
             "n_frames": len(adaptive_records),
+            "overview_frames": sum(1 for r in adaptive_records if r["max_slice_nums"] == 1),
+            "hd_keyframe_frames": sum(1 for r in adaptive_records if r["max_slice_nums"] == 9),
             "total_cache_hits": adap_hits,
             "total_cache_misses": len(adaptive_records) - adap_hits,
             "steady_state_hit_rate": round(adap_hits / max(1, len(adaptive_records)), 4),
@@ -1888,6 +1990,7 @@ def _run_suite_c_live_engine(
         and exact_parity_all
         and full_hits == 0
     )
+    per_slice_cache_verified = bool(native_slice_cache_verified and per_slice_counters_seen)
     unsupported_reason = None
     if not has_native_slice_cache:
         unsupported_reason = (
@@ -1911,12 +2014,13 @@ def _run_suite_c_live_engine(
         "suite": "C_w75m5m_video_3policy_matrix",
         "mode": "live_engine",
         "uses_synthetic_mock": False,
-        "cache_granularity": "whole_image_key_repeat",
+        "cache_granularity": cache_granularity,
         "parity_basis": "rows_chunks_token_ids",
-        "per_slice_cache_verified": False,
+        "per_slice_cache_verified": per_slice_cache_verified,
         "native_slice_cache_supported": has_native_slice_cache,
         "native_slice_cache_verified": native_slice_cache_verified,
         "exact_cache_measured_hits": exact_hits,
+        "exact_cache_measured_misses": exact_misses,
         "exact_cache_parity_ok": exact_parity_all,
         "unsupported_reason": unsupported_reason,
         "ok": bool(sep_check["ok"] and len(cohorts) == 3 and native_slice_cache_verified),

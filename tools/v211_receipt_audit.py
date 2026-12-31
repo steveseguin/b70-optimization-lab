@@ -1945,6 +1945,79 @@ def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[Audi
                                 )
                             )
 
+            # 2b. List-formatted `cohorts` container check (e.g. bench_minicpmo_w75m5m_e2e.py Suite B/C receipts)
+            if "cohorts" in node and isinstance(node["cohorts"], list):
+                seen_cids: set[str] = set()
+                for cidx, cval in enumerate(node["cohorts"]):
+                    if not isinstance(cval, dict):
+                        continue
+                    checks += 1
+                    cloc = f"{loc}.cohorts[{cidx}]"
+                    cid = str(cval.get("cohort_id") or f"cohort_{cidx}")
+                    if cid in seen_cids:
+                        findings.append(
+                            AuditFinding(
+                                check="vision_cohort",
+                                severity="error",
+                                location=cloc,
+                                message=f"#790/#795 duplicate cohort_id {cid!r} in list cohorts",
+                            )
+                        )
+                    seen_cids.add(cid)
+                    c_scope = str(cval.get("scope") or cval.get("frame_scope") or "").lower()
+                    c_policy = str(cval.get("policy") or "").lower()
+                    runs = cval.get("records") or cval.get("runs") or cval.get("items")
+                    if isinstance(runs, list):
+                        scopes_seen: set[str] = set()
+                        policies_seen: set[str] = set()
+                        for r in runs:
+                            if not isinstance(r, dict):
+                                continue
+                            rs = str(r.get("scope") or r.get("frame_scope") or "").lower()
+                            rp = str(r.get("policy") or "").lower()
+                            if rs:
+                                scopes_seen.add(rs)
+                            if rp:
+                                policies_seen.add(rp)
+                            if c_scope in _FRESH_FULL_SCOPES:
+                                r_cap = r.get("max_slice_nums")
+                                if r.get("cached") is True or (isinstance(r.get("slice_hits"), int) and r["slice_hits"] > 0):
+                                    findings.append(
+                                        AuditFinding(
+                                            check="vision_cohort",
+                                            severity="error",
+                                            location=cloc,
+                                            message=f"#790/#795 fresh_full_detail cohort {cid!r} contains cached record",
+                                        )
+                                    )
+                                if _is_int(r_cap) and r_cap < 9:
+                                    findings.append(
+                                        AuditFinding(
+                                            check="vision_cohort",
+                                            severity="error",
+                                            location=cloc,
+                                            message=f"#790/#795 fresh_full_detail cohort {cid!r} contains reduced cap={r_cap} (<9)",
+                                        )
+                                    )
+                        if len(scopes_seen) > 1 or (c_scope and scopes_seen and scopes_seen != {c_scope}):
+                            findings.append(
+                                AuditFinding(
+                                    check="vision_cohort",
+                                    severity="error",
+                                    location=cloc,
+                                    message=f"#790/#795 list cohort {cid!r} mixes scopes {sorted(scopes_seen)} (declared {c_scope!r})",
+                                )
+                            )
+                        if len(policies_seen) > 1 or (c_policy and policies_seen and policies_seen != {c_policy}):
+                            findings.append(
+                                AuditFinding(
+                                    check="vision_cohort",
+                                    severity="error",
+                                    location=cloc,
+                                    message=f"#790/#795 list cohort {cid!r} mixes policies {sorted(policies_seen)} (declared {c_policy!r})",
+                                )
+                            )
+
             # 3. Single run/record frame_scope consistency (adaptive / reduced / slice_cache != fresh_full_detail)
             scope_val = node.get("frame_scope") or node.get("cohort")
             if isinstance(scope_val, str) and scope_val.lower() in _FRESH_FULL_SCOPES:

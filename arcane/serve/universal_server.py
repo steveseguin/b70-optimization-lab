@@ -4684,10 +4684,12 @@ class MiniCpmOEngineVideoAdapter:
         expected_reset_epoch: int,
         expected_owner: Mapping[str, Any] | None = None,
         locked: bool = False,
+        slice_cache: bool = False,
     ) -> tuple[_RegisteredPicture, str, dict[str, Any]]:
         transport = "legacy_i"
         pic: _RegisteredPicture | None = None
         worker_ident: dict[str, Any] = {}
+        use_slice_cache = bool(slice_cache and _worker_supports_exact_slice_cache(self.engine))
         lock_ctx = nullcontext() if locked else self._wire_lock
         with lock_ctx:
             with self._lock:
@@ -4702,22 +4704,32 @@ class MiniCpmOEngineVideoAdapter:
                 )
             if _worker_supports_shm_ring(self.engine):
                 shm_pic = _register_image_via_shm_ring(
-                    self.engine, key, width, height, pixels, max_slice_nums=max_slice_nums, locked=True
+                    self.engine,
+                    key,
+                    width,
+                    height,
+                    pixels,
+                    max_slice_nums=max_slice_nums,
+                    locked=True,
+                    slice_cache=use_slice_cache,
                 )
                 if shm_pic is not None:
                     pic = shm_pic
                     transport = "shm"
             if pic is None:
-                wire = (
-                    (lambda name: f"I {key} {width} {height} {name}\n")
-                    if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS
-                    else (lambda name: f"I {key} {width} {height} {name} max_slices={max_slice_nums}\n")
-                )
+                def _wire_cmd(name: str) -> str:
+                    parts = [f"I {key} {width} {height} {name}"]
+                    if max_slice_nums != MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+                        parts.append(f"max_slices={max_slice_nums}")
+                    if use_slice_cache:
+                        parts.append("slice_cache=1")
+                    return " ".join(parts) + "\n"
+
                 pic = _stage_rgb_picture(
                     self.engine,
                     pixels,
                     "arcane-omni-img-",
-                    wire,
+                    _wire_cmd,
                     key=key,
                     what="picture",
                     max_slice_nums=max_slice_nums,
@@ -4743,6 +4755,8 @@ class MiniCpmOEngineVideoAdapter:
                 "(never silently drop slices)"
             )
 
+        want_slice_cache = str(getattr(decision, "policy", "") or "").strip().lower() == "exact_slice_cache"
+        engine_slice_cache_supported = _worker_supports_exact_slice_cache(self.engine)
         width, height, pixels = int(frame.width), int(frame.height), bytes(frame.rgb_bytes)
         # Distinct session + frame + slice-cap key: reduced-slice frames never collide with full-detail
         # frames, another session's frames, or stateless single-image HTTP keys (#795/#796/#797).
@@ -4758,6 +4772,7 @@ class MiniCpmOEngineVideoAdapter:
             pixels=pixels,
             max_slice_nums=ms,
             expected_reset_epoch=start_reset_epoch,
+            slice_cache=want_slice_cache,
         )
 
         chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
@@ -4777,6 +4792,11 @@ class MiniCpmOEngineVideoAdapter:
             "chunks": chunks,
             "cached": bool(getattr(pic, "cached", False)),
             "encode_seconds": getattr(pic, "encode_seconds", None),
+            "slice_hits": getattr(pic, "slice_hits", None),
+            "slice_misses": getattr(pic, "slice_misses", None),
+            "slice_total": getattr(pic, "slice_total", None),
+            "slice_cache_ms": getattr(pic, "slice_cache_ms", None),
+            "engine_slice_cache_supported": engine_slice_cache_supported,
             "transport": transport,
             "max_slice_nums": ms,
             "pic": pic,
@@ -4835,6 +4855,11 @@ class MiniCpmOEngineVideoAdapter:
             "chunks": list(chunks),
             "effective_slice_count": max(0, len(chunks) - 1) if chunks else 0,
             "cached": cached,
+            "slice_hits": encoded_pic.get("slice_hits"),
+            "slice_misses": encoded_pic.get("slice_misses"),
+            "slice_total": encoded_pic.get("slice_total"),
+            "slice_cache_ms": encoded_pic.get("slice_cache_ms"),
+            "engine_slice_cache_supported": encoded_pic.get("engine_slice_cache_supported"),
             "transport": transport,
             "max_slice_nums": ms,
             "wrapped_token_ids": list(wrapped_ids),
@@ -6762,8 +6787,16 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     )
 
 
+def _worker_supports_exact_slice_cache(engine: Any) -> bool:
+    """True when the engine explicitly advertises native Wave 7 per-slice temporal cache support."""
+    caps = getattr(engine, "capabilities", None)
+    if not isinstance(caps, Mapping):
+        return False
+    return caps.get("exact_slice_cache") == "1" or caps.get("video_slice_cache") == "1"
+
+
 class _RegisteredPicture(list):
-    """Registered vision token IDs carrying optional chunk/timing metadata from ``@@IMG ...``."""
+    """Registered vision token IDs carrying optional chunk/timing/slice-cache metadata from ``@@IMG ...``."""
 
     def __init__(
         self,
@@ -6775,6 +6808,11 @@ class _RegisteredPicture(list):
         vit_gpu_ms: float | None = None,
         key: int = 0,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        slice_hits: int | None = None,
+        slice_misses: int | None = None,
+        slice_total: int | None = None,
+        slice_cache_ms: float | None = None,
+        slice_cache_supported: bool | None = None,
     ) -> None:
         super().__init__(iterable)
         self.chunks: tuple[int, ...] = tuple(chunks)
@@ -6783,6 +6821,11 @@ class _RegisteredPicture(list):
         self.vit_gpu_ms: float | None = vit_gpu_ms
         self.key: int = int(key)
         self.max_slice_nums: int = int(max_slice_nums)
+        self.slice_hits: int | None = slice_hits
+        self.slice_misses: int | None = slice_misses
+        self.slice_total: int | None = slice_total
+        self.slice_cache_ms: float | None = slice_cache_ms
+        self.slice_cache_supported: bool | None = slice_cache_supported
 
 
 def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
@@ -6868,6 +6911,7 @@ def _register_image_via_shm_ring(
     *,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     locked: bool = False,
+    slice_cache: bool = False,
 ) -> list[int] | None:
     """Publish raw RGB24 through a negotiated SHM ring atomically under worker.lock, or return None to fall back to ``I``."""
     mod = _vision_shm_ring_module()
@@ -6891,7 +6935,7 @@ def _register_image_via_shm_ring(
             )
         except (mod.ShmRingFullError, mod.ShmRingClosedError):
             return None
-        wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
+        wire_cmd = mod.format_shm_image_command(lease, slice_cache=bool(slice_cache)).encode("ascii")
         return _exchange_picture_registration(
             engine,
             wire_cmd,
@@ -6981,6 +7025,10 @@ def _picture_ids(
     chunks: tuple[int, ...] = ()
     seen_chunks = False
     vit_gpu_ms: float | None = None
+    slice_hits: int | None = None
+    slice_misses: int | None = None
+    slice_total: int | None = None
+    slice_cache_ms: float | None = None
     for token in reply[4:]:
         if token == b"cached":
             cached = True
@@ -6992,6 +7040,26 @@ def _picture_ids(
                     vit_gpu_ms = vms
             except (ValueError, UnicodeDecodeError):
                 vit_gpu_ms = None
+        elif token.startswith(b"slice_hits="):
+            raw_sh = token.split(b"=", 1)[1]
+            if raw_sh.isascii() and raw_sh.isdigit():
+                slice_hits = int(raw_sh)
+        elif token.startswith(b"slice_misses="):
+            raw_sm = token.split(b"=", 1)[1]
+            if raw_sm.isascii() and raw_sm.isdigit():
+                slice_misses = int(raw_sm)
+        elif token.startswith(b"slice_total="):
+            raw_st = token.split(b"=", 1)[1]
+            if raw_st.isascii() and raw_st.isdigit() and int(raw_st) > 0:
+                slice_total = int(raw_st)
+        elif token.startswith(b"slice_cache_ms="):
+            raw_scms = token.split(b"=", 1)[1]
+            try:
+                scms = float(raw_scms.decode("ascii"))
+                if math.isfinite(scms) and scms >= 0.0:
+                    slice_cache_ms = scms
+            except (ValueError, UnicodeDecodeError):
+                slice_cache_ms = None
         elif token.startswith(b"chunks="):
             if seen_chunks:
                 raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
@@ -7025,6 +7093,11 @@ def _picture_ids(
         vit_gpu_ms=vit_gpu_ms,
         key=key,
         max_slice_nums=max_slice_nums,
+        slice_hits=slice_hits,
+        slice_misses=slice_misses,
+        slice_total=slice_total,
+        slice_cache_ms=slice_cache_ms,
+        slice_cache_supported=_worker_supports_exact_slice_cache(engine),
     )
 
 
@@ -7042,6 +7115,9 @@ def _build_http_vision_telemetry(
     per_image: list[dict[str, Any]] = []
     enc_ms_vals: list[float] = []
     vit_ms_vals: list[float] = []
+    slice_hits_vals: list[int] = []
+    slice_misses_vals: list[int] = []
+    slice_cache_ms_vals: list[float] = []
     for p in pics:
         enc_ms = (
             round(float(p.encode_seconds) * 1000.0, 4)
@@ -7063,6 +7139,22 @@ def _build_http_vision_telemetry(
             enc_ms_vals.append(enc_ms)
         if vit_ms is not None:
             vit_ms_vals.append(vit_ms)
+        sh = p.slice_hits if type(p.slice_hits) is int and p.slice_hits >= 0 else None
+        sm = p.slice_misses if type(p.slice_misses) is int and p.slice_misses >= 0 else None
+        scms = (
+            round(float(p.slice_cache_ms), 4)
+            if isinstance(p.slice_cache_ms, (int, float))
+            and not isinstance(p.slice_cache_ms, bool)
+            and math.isfinite(float(p.slice_cache_ms))
+            and float(p.slice_cache_ms) >= 0.0
+            else None
+        )
+        if sh is not None:
+            slice_hits_vals.append(sh)
+        if sm is not None:
+            slice_misses_vals.append(sm)
+        if scms is not None:
+            slice_cache_ms_vals.append(scms)
         per_image.append({
             "key": int(p.key),
             "effective_max_slice_nums": int(p.max_slice_nums),
@@ -7071,27 +7163,50 @@ def _build_http_vision_telemetry(
             "cached": bool(p.cached),
             "vision_encode_ms": enc_ms,
             "vit_gpu_ms": vit_ms,
+            "slice_hits": sh,
+            "slice_misses": sm,
+            "slice_cache_ms": scms,
         })
 
     total_rows = sum(len(p) for p in pics)
     all_cached = all(bool(p.cached) for p in pics)
     total_enc_ms = round(sum(enc_ms_vals), 4) if len(enc_ms_vals) == len(pics) else None
     total_vit_ms = round(sum(vit_ms_vals), 4) if len(vit_ms_vals) == len(pics) else None
+    total_slice_hits = sum(slice_hits_vals) if slice_hits_vals else None
+    total_slice_misses = sum(slice_misses_vals) if slice_misses_vals else None
+    total_slice_cache_ms = round(sum(slice_cache_ms_vals), 4) if slice_cache_ms_vals else None
     single_chunks = list(pics[0].chunks) if len(pics) == 1 and pics[0].chunks else None
     eff_cap = int(pics[0].max_slice_nums) if len(pics) == 1 else max(int(p.max_slice_nums) for p in pics)
 
+    # Truthful policy & #790 scope classification (never mislabel reduced or cached frames as fresh full-detail)
+    if total_slice_hits is not None and total_slice_hits > 0:
+        vision_policy = "exact_slice_cache"
+        scope_label = "exact_slice_cache_lossless"
+    elif eff_cap < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        vision_policy = "adaptive_overview" if eff_cap == 1 else "reduced_slice"
+        scope_label = "overview_ms1" if eff_cap == 1 else "reduced_slice"
+    else:
+        vision_policy = "full"
+        scope_label = "cached" if all_cached else "fresh_full_detail"
+
     vision_meta: dict[str, Any] = {
         "image_count": len(pics),
+        "vision_policy": vision_policy,
+        "scope_label": scope_label,
         "effective_max_slice_nums": eff_cap,
         "rows": total_rows,
         "chunks": single_chunks,
         "cached": all_cached,
         "vision_encode_ms": total_enc_ms,
         "vit_gpu_ms": total_vit_ms,
+        "slice_cache_hits": total_slice_hits,
+        "slice_cache_misses": total_slice_misses,
+        "slice_cache_ms": total_slice_cache_ms,
         "images": per_image,
     }
     headers: dict[str, str] = {
         "X-Arcane-Max-Slice-Nums": str(eff_cap),
+        "X-Arcane-Vision-Policy": vision_policy,
         "X-Arcane-Vision-Rows": str(total_rows),
         "X-Arcane-Vision-Cached": "1" if all_cached else "0",
     }
@@ -7101,6 +7216,10 @@ def _build_http_vision_telemetry(
         headers["X-Arcane-Vision-Encode-Ms"] = f"{total_enc_ms:.4f}"
     if total_vit_ms is not None:
         headers["X-Arcane-Vision-Vit-Ms"] = f"{total_vit_ms:.4f}"
+    if total_slice_hits is not None:
+        headers["X-Arcane-Vision-Slice-Hits"] = str(total_slice_hits)
+    if total_slice_misses is not None:
+        headers["X-Arcane-Vision-Slice-Misses"] = str(total_slice_misses)
     return vision_meta, headers
 
 

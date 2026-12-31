@@ -2295,6 +2295,7 @@ class RealtimeSession:
                         processed = override
                 if processed.committed and not processed.cancelled and processed.commit_receipt is not None:
                     receipt_dict = processed.commit_receipt.to_dict()
+                    rcpt_meta = processed.commit_receipt.metadata or {}
                     payload = {
                         "frame_seq": processed.frame_seq,
                         "frame_id": processed.commit_receipt.frame_id,
@@ -2314,6 +2315,10 @@ class RealtimeSession:
                         "hd_reason": processed.decision.hd_reason,
                         "cached_slices": processed.cached_slices,
                         "total_slices": processed.total_slices,
+                        "engine_slice_cache_supported": rcpt_meta.get("engine_slice_cache_supported"),
+                        "engine_slice_hits": rcpt_meta.get("slice_hits"),
+                        "engine_slice_misses": rcpt_meta.get("slice_misses"),
+                        "engine_slice_cache_ms": rcpt_meta.get("slice_cache_ms"),
                         "vit_batch_yields": processed.vit_batch_yields,
                         "prefill_chunk_yields": processed.prefill_chunk_yields,
                     }
@@ -2339,8 +2344,8 @@ def serve_realtime(handler: Any, *, llm: Any, voice_url: str | None = None, voic
                    max_frame_bytes: int | None = None, max_message_bytes: int | None = None,
                    **session_options: Any) -> None:
     """Serve GET /v1/realtime on an http.server handler, with optional STT/TTS from `arcane-voice --serve`."""
+    query = parse_qs(urlsplit(getattr(handler, "path", "") or "").query)
     if "wire_protocol" not in session_options:
-        query = parse_qs(urlsplit(getattr(handler, "path", "") or "").query)
         raw_protocol = (query.get("protocol") or [""])[0].strip().lower()
         raw_wire = (query.get("wire") or [""])[0].strip().lower()
         if raw_protocol and raw_wire and raw_protocol != raw_wire:
@@ -2360,6 +2365,20 @@ def serve_realtime(handler: Any, *, llm: Any, voice_url: str | None = None, voic
                 return
             session_options["wire_protocol"] = raw_proto
     video_enabled = bool(session_options.get("supports_video", False))
+    if video_enabled and "video_policy" not in session_options:
+        raw_vp = (query.get("video_policy") or [""])[0].strip().lower()
+        if raw_vp:
+            ov = _omni_vision_module()
+            try:
+                ov.OmniVideoPolicyConfig(policy=raw_vp)
+            except ov.OmniVideoError as exc:
+                body = str(exc).encode("utf-8")
+                handler.close_connection = True
+                handler.wfile.write((f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode("ascii")
+                                    + body)
+                return
+            session_options["video_policy"] = raw_vp
     ws_max_frame = (
         (VIDEO_MAX_FRAME_BYTES if video_enabled else MAX_FRAME_BYTES)
         if max_frame_bytes is None else max_frame_bytes
