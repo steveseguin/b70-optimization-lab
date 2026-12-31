@@ -1,0 +1,691 @@
+{
+  "wave": "b70-745-live-muse-tp1-slots8-turind8",
+  "timestamp_utc": "2026-12-30T20:37:49.424569+00:00",
+  "host": "steve-TURIND8-2L2T",
+  "cli_commit": "586913a29086879225d6ff8e124f8441c5277000",
+  "gpu": {
+    "card_index": 4,
+    "pci_bdf": "0000:a3:00.0",
+    "mode": "TP1"
+  },
+  "hygiene": {
+    "journalctl_after_cursor": "s=6bd30a0fa64c403f890aac797e458158;i=7bd14d;b=b687bd06aa244071a66781c6ee32399a;m=16445069b4;t=663de5b91d68d;x=4c9f37bbb965b37e",
+    "journalctl_baseline_fault_count": 14,
+    "journalctl_post_cursor_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "restricted: Operation not permitted",
+    "orphans_after_exit": 0,
+    "local_lab_dirty_files": 0,
+    "engine_or_cli_or_server_edits": 0,
+    "cpp_compiles": 0
+  },
+  "summary": {
+    "planner_explicit_worker_cap": 16,
+    "planner_explicit_worker_xe_lpg": false,
+    "planner_explicit_server_cap": 16,
+    "installed_bundle_untouched": true,
+    "installed_bundle_worker_cap": 0,
+    "installed_bundle_server_cap": 1,
+    "positive_plan_rc": 0,
+    "neg_tp2_slots8_rc": 1,
+    "neg_tp1_slots17_rc": 1,
+    "health_status": "ready",
+    "health_replica0_ready": true,
+    "health_slots": 8,
+    "health_max_concurrent_generations": 8,
+    "health_tool_dialect": "muse_atem",
+    "health_replica0_wide_cache": true,
+    "http_200": "8/8",
+    "clean_finish": "8/8",
+    "pass": "8/8",
+    "burst_wall_s": 20.195,
+    "total_prompt_tokens": 10914,
+    "total_completion_tokens": 2541,
+    "goodput_tok_s": 125.82,
+    "max_batch_seen": 8,
+    "wide_cache_restored_tokens": 7754,
+    "active_slots_post_burst": 0,
+    "worker_resets_post_burst": 0,
+    "same_engine_pid": true
+  },
+  "planner_classification": {
+    "planner_source": "cli/b70_cli/planner.py",
+    "installed_bundle": {
+      "bundle_basename": "b70-runtime-v0.4-win57-bmg_g31-ubuntu2404-x86_64",
+      "engine_bin_basename": "b70_engine",
+      "engine_bin_sha256": "45b3f2347cf93204984a0607b1f10b72dc80cc4cdea799e8495790aec547fce5",
+      "worker_effective_cap": 0,
+      "worker_observed_binary_cap": null,
+      "worker_xe_lpg": false,
+      "server_effective_cap": 1,
+      "server_observed_script_cap": 1,
+      "untouched_present": true
+    },
+    "explicit_engine": {
+      "engine_bin_rel": "arcane/build/b70_engine",
+      "engine_bin_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+      "resolved_server_root_basename": "arcane",
+      "resolved_server_script_rel": "arcane/serve/universal_server.py",
+      "resolved_server_sha256": "3e07465ef794d27087d46dd308395cc989d42eea72f0c20b442e35ff309e0643",
+      "worker_effective_cap": 16,
+      "worker_observed_binary_cap": 16,
+      "worker_xe_lpg": false,
+      "worker_conflict": null,
+      "worker_error": null,
+      "server_effective_cap": 16,
+      "server_observed_script_cap": 16,
+      "server_conflict": null,
+      "server_error": null,
+      "validate_slots_8_ok": true,
+      "validate_slots_17_error": "This Muse Glimmer worker (<path>) supports --slots 1..16 (got 17); select a matching Arcane bundle (both worker and universal_server.py) or use --replicas for concurrent requests. Run 'b70 update' with an updated CLI or rebuild Arcane from main and select the matching bundle with B70_UNIVERSAL_ENGINE_DIR or --engine arcane/build/b70_engine."
+    }
+  },
+  "plan_checks": {
+    "tp1_cards4_slots8_novision_positive": {
+      "rc": 0,
+      "expected_rc": 0,
+      "passed": true,
+      "output": "1xB70 Xe2 native (card 4, muse-glimmer, kv=f16, slots=8)\nBALANCED | FP16 KV | Arcane Xe2\n/usr/bin/python3 <path> --engine-bin <path> --tokhelper native --native-tokenizer-helper <path> --on-card '' --model <path> --model-name muse-glimmer-1.5-30b-int4-q4-k --card 4 --ctx 8192 --kv f16 --host 127.0.0.1 --port 8001 --mode balanced --slots 8 --tool-dialect muse_atem"
+    },
+    "tp2_cards01_slots8_novision_negative": {
+      "rc": 1,
+      "expected_rc": 1,
+      "passed": true,
+      "output": "b70 error: Muse Glimmer --slots > 1 requires 1 card per replica"
+    },
+    "tp1_cards4_slots17_novision_negative": {
+      "rc": 1,
+      "expected_rc": 1,
+      "passed": true,
+      "output": "b70 error: This Muse Glimmer worker (<path>) supports --slots 1..16 (got 17); select a matching Arcane bundle (both worker and universal_server.py) or use --replicas for concurrent requests. Run 'b70 update' with an updated CLI or rebuild Arcane from main and select the matching bundle with B70_UNIVERSAL_ENGINE_DIR or --engine arcane/build/b70_engine."
+    }
+  },
+  "live_cli_serve": {
+    "error": null,
+    "ready_s": 8.67,
+    "health_ready": {
+      "status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      },
+      "model": "muse-glimmer-1.5-30b-int4-q4-k",
+      "version": "0.5.0-arcane",
+      "arch": "muse-glimmer",
+      "mode": "balanced",
+      "kv": "f16",
+      "requested_kv": "f16",
+      "kv_layout": "f16",
+      "kv_scale": null,
+      "effective_kv": "f16",
+      "max_context": 8192,
+      "card": 4,
+      "cards": "4",
+      "tp": 1,
+      "p2p": "auto",
+      "mtp": 0,
+      "mtp_adaptive": false,
+      "mtp_tau": null,
+      "mtp_tau_cum": null,
+      "spec": "none",
+      "dflash_spec": 0,
+      "draft": null,
+      "vision": null,
+      "observed_spec_kind": "none",
+      "observed_spec_depth": 0,
+      "slots": 8,
+      "tokenizer": "native-cpu",
+      "tool_dialect": "muse_atem",
+      "qwen35_chat_framing": null,
+      "vision_helper": false,
+      "audio_helper": false,
+      "audio_transcription": false,
+      "audio_live_input": false,
+      "features": {
+        "audio_transcription": false,
+        "audio_live_input": false
+      },
+      "tts_helper": false,
+      "tts": {
+        "enabled": false
+      },
+      "prefix_checkpoint": {
+        "enabled": false,
+        "dir_configured": false,
+        "max_bytes": 536870912
+      },
+      "video_audio": false,
+      "native_video": false,
+      "multimodal_apis": [
+        "openai",
+        "anthropic",
+        "ollama"
+      ],
+      "capabilities": {
+        "g2": true,
+        "sampling": false,
+        "host_cache": false,
+        "vision": false,
+        "wide_mask": "1",
+        "slot_chunk": "1",
+        "wide_cache": "1",
+        "lookup": false,
+        "video": false,
+        "json_schema": false,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": true,
+        "wide_sampling": "1",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "pci_bdfs": "0000:a3:00.0"
+      },
+      "replicas": 1,
+      "ready_replicas": 1,
+      "total_slots": 8,
+      "in_flight": 0,
+      "continuous_batching": true,
+      "wide_mtp": false,
+      "wide_mtp_steps": 0,
+      "wide_mtp_rows": 0,
+      "wide_mtp_tokens": 0,
+      "replica_status": [
+        {
+          "index": 0,
+          "cards": "4",
+          "ready": true,
+          "capabilities": {
+            "g2": true,
+            "sampling": false,
+            "host_cache": false,
+            "vision": false,
+            "wide_mask": "1",
+            "slot_chunk": "1",
+            "wide_cache": "1",
+            "lookup": false,
+            "video": false,
+            "json_schema": false,
+            "prefix_ckpt": false,
+            "wide_cone": "0",
+            "cancel": true,
+            "wide_sampling": "1",
+            "fork_kv": false,
+            "park": "0",
+            "audio": "0",
+            "tts": "0",
+            "token2wav": "0",
+            "duplex": "0",
+            "kv_layout": true,
+            "pci_bdfs": "0000:a3:00.0"
+          },
+          "kv_layout": "f16",
+          "kv_scale": null,
+          "slots": 8,
+          "in_flight": 0,
+          "requests_total": 0,
+          "tokens_generated": 0,
+          "continuous_batching": true,
+          "active_slots": 0,
+          "waiting_requests": 0,
+          "wide_steps": 0,
+          "wide_tokens": 0,
+          "wide_prefill_positions": 0,
+          "wide_decode_positions": 0,
+          "wide_output_tokens": 0,
+          "wide_mtp": false,
+          "wide_mtp_steps": 0,
+          "wide_mtp_rows": 0,
+          "wide_mtp_tokens": 0,
+          "wide_chunk_steps": 0,
+          "wide_chunk_tokens": 0,
+          "wide_prefill_chunk": 256,
+          "wide_prefill_burst_chunk": 256,
+          "wide_cache": true,
+          "wide_cache_restored_tokens": 0,
+          "wide_mask": true,
+          "max_batch_seen": 0,
+          "wide_slot_packing": false,
+          "max_wide_slot_id_seen": -1
+        }
+      ],
+      "max_concurrent_generations": 8,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": true,
+        "vision": false,
+        "audio_input": false,
+        "json_schema": false,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      }
+    },
+    "health_post_burst": {
+      "status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      },
+      "model": "muse-glimmer-1.5-30b-int4-q4-k",
+      "version": "0.5.0-arcane",
+      "arch": "muse-glimmer",
+      "mode": "balanced",
+      "kv": "f16",
+      "requested_kv": "f16",
+      "kv_layout": "f16",
+      "kv_scale": null,
+      "effective_kv": "f16",
+      "max_context": 8192,
+      "card": 4,
+      "cards": "4",
+      "tp": 1,
+      "p2p": "auto",
+      "mtp": 0,
+      "mtp_adaptive": false,
+      "mtp_tau": null,
+      "mtp_tau_cum": null,
+      "spec": "none",
+      "dflash_spec": 0,
+      "draft": null,
+      "vision": null,
+      "observed_spec_kind": "none",
+      "observed_spec_depth": 0,
+      "slots": 8,
+      "tokenizer": "native-cpu",
+      "tool_dialect": "muse_atem",
+      "qwen35_chat_framing": null,
+      "vision_helper": false,
+      "audio_helper": false,
+      "audio_transcription": false,
+      "audio_live_input": false,
+      "features": {
+        "audio_transcription": false,
+        "audio_live_input": false
+      },
+      "tts_helper": false,
+      "tts": {
+        "enabled": false
+      },
+      "prefix_checkpoint": {
+        "enabled": false,
+        "dir_configured": false,
+        "max_bytes": 536870912
+      },
+      "video_audio": false,
+      "native_video": false,
+      "multimodal_apis": [
+        "openai",
+        "anthropic",
+        "ollama"
+      ],
+      "capabilities": {
+        "g2": true,
+        "sampling": false,
+        "host_cache": false,
+        "vision": false,
+        "wide_mask": "1",
+        "slot_chunk": "1",
+        "wide_cache": "1",
+        "lookup": false,
+        "video": false,
+        "json_schema": false,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": true,
+        "wide_sampling": "1",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "pci_bdfs": "0000:a3:00.0"
+      },
+      "replicas": 1,
+      "ready_replicas": 1,
+      "total_slots": 8,
+      "in_flight": 0,
+      "continuous_batching": true,
+      "wide_mtp": false,
+      "wide_mtp_steps": 0,
+      "wide_mtp_rows": 0,
+      "wide_mtp_tokens": 0,
+      "replica_status": [
+        {
+          "index": 0,
+          "cards": "4",
+          "ready": true,
+          "capabilities": {
+            "g2": true,
+            "sampling": false,
+            "host_cache": false,
+            "vision": false,
+            "wide_mask": "1",
+            "slot_chunk": "1",
+            "wide_cache": "1",
+            "lookup": false,
+            "video": false,
+            "json_schema": false,
+            "prefix_ckpt": false,
+            "wide_cone": "0",
+            "cancel": true,
+            "wide_sampling": "1",
+            "fork_kv": false,
+            "park": "0",
+            "audio": "0",
+            "tts": "0",
+            "token2wav": "0",
+            "duplex": "0",
+            "kv_layout": true,
+            "pci_bdfs": "0000:a3:00.0"
+          },
+          "kv_layout": "f16",
+          "kv_scale": null,
+          "slots": 8,
+          "in_flight": 0,
+          "requests_total": 8,
+          "tokens_generated": 2541,
+          "continuous_batching": true,
+          "active_slots": 0,
+          "waiting_requests": 0,
+          "wide_steps": 590,
+          "wide_tokens": 5701,
+          "wide_prefill_positions": 3160,
+          "wide_decode_positions": 2541,
+          "wide_output_tokens": 2541,
+          "wide_mtp": false,
+          "wide_mtp_steps": 0,
+          "wide_mtp_rows": 0,
+          "wide_mtp_tokens": 0,
+          "wide_chunk_steps": 22,
+          "wide_chunk_tokens": 3160,
+          "wide_prefill_chunk": 256,
+          "wide_prefill_burst_chunk": 256,
+          "wide_cache": true,
+          "wide_cache_restored_tokens": 7754,
+          "wide_mask": true,
+          "max_batch_seen": 8,
+          "wide_slot_packing": false,
+          "max_wide_slot_id_seen": 7
+        }
+      ],
+      "max_concurrent_generations": 8,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": true,
+        "vision": false,
+        "audio_input": false,
+        "json_schema": false,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      }
+    },
+    "engine_pids_ready": [
+      1214553
+    ],
+    "engine_pids_post_burst": [
+      1214553
+    ],
+    "same_engine_pid": true,
+    "fdinfo_ready_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 17.252,
+      "r5": 0.002
+    },
+    "fdinfo_peak_gib": {
+      "r0": 0.002,
+      "r1": 0.002,
+      "r2": 0.002,
+      "r3": 0.002,
+      "r4": 17.359,
+      "r5": 0.002
+    },
+    "burst_wall_s": 20.195,
+    "total_prompt_tokens": 10914,
+    "total_completion_tokens": 2541,
+    "goodput_tok_s": 125.82,
+    "http_200_count": 8,
+    "clean_finish_count": 8,
+    "pass_count": 8,
+    "total_reqs": 8,
+    "requests": [
+      {
+        "req_id": "j00",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 14490.8,
+        "finish_reason": "stop",
+        "prompt_tokens": 1180,
+        "completion_tokens": 354,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4101",
+            "service": "edge-proxy",
+            "severity": "P1",
+            "minutes": 18
+          }
+        },
+        "content_preview": "{\"id\":\"INC-4101\",\"service\":\"edge-proxy\",\"severity\":\"P1\",\"minutes\":18}",
+        "tool_calls": null
+      },
+      {
+        "req_id": "j01",
+        "kind": "json",
+        "http_status": 200,
+        "elapsed_ms": 20191.16,
+        "finish_reason": "stop",
+        "prompt_tokens": 1183,
+        "completion_tokens": 553,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "json_valid": true,
+          "ok_fields": true,
+          "parsed": {
+            "id": "INC-4102",
+            "service": "ledger-db",
+            "severity": "P2",
+            "minutes": 42
+          }
+        },
+        "content_preview": "{\"id\": \"INC-4102\", \"service\": \"ledger-db\", \"severity\": \"P2\", \"minutes\": 42}",
+        "tool_calls": null
+      },
+      {
+        "req_id": "m00",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 15811.79,
+        "finish_reason": "stop",
+        "prompt_tokens": 1116,
+        "completion_tokens": 400,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        },
+        "content_preview": "17*23=391; 14*9=126; 391+126=517; ANSWER=517",
+        "tool_calls": null
+      },
+      {
+        "req_id": "m01",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 12994.32,
+        "finish_reason": "stop",
+        "prompt_tokens": 1112,
+        "completion_tokens": 320,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        },
+        "content_preview": "ANSWER=206",
+        "tool_calls": null
+      },
+      {
+        "req_id": "m02",
+        "kind": "math",
+        "http_status": 200,
+        "elapsed_ms": 13560.54,
+        "finish_reason": "stop",
+        "prompt_tokens": 1125,
+        "completion_tokens": 335,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_ans": true,
+          "exact_tag": true
+        },
+        "content_preview": "ANSWER=164",
+        "tool_calls": null
+      },
+      {
+        "req_id": "t00",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9383.01,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 195,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-east-1",
+            "metric": "p99_latency_ms"
+          },
+          "tool_call_count": 1
+        },
+        "content_preview": "",
+        "tool_calls": [
+          {
+            "id": "call_22dea7e514d147fcbeef6d7ae35a3edf",
+            "type": "function",
+            "function": {
+              "name": "lookup_metric",
+              "arguments": "{\"cluster\":\"prod-east-1\",\"metric\":\"p99_latency_ms\"}"
+            }
+          }
+        ]
+      },
+      {
+        "req_id": "t01",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9482.43,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1732,
+        "completion_tokens": 193,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "lookup_metric",
+          "parsed_args": {
+            "cluster": "prod-west-2",
+            "metric": "gpu_util_pct"
+          },
+          "tool_call_count": 1
+        },
+        "content_preview": "",
+        "tool_calls": [
+          {
+            "id": "call_d9d1178170984034a06a285113b4ecb7",
+            "type": "function",
+            "function": {
+              "name": "lookup_metric",
+              "arguments": "{\"cluster\":\"prod-west-2\",\"metric\":\"gpu_util_pct\"}"
+            }
+          }
+        ]
+      },
+      {
+        "req_id": "t05",
+        "kind": "tool",
+        "http_status": 200,
+        "elapsed_ms": 9281.72,
+        "finish_reason": "tool_calls",
+        "prompt_tokens": 1733,
+        "completion_tokens": 191,
+        "pass": true,
+        "grade": {
+          "pass": true,
+          "ok_fin": true,
+          "ok_name": true,
+          "ok_args": true,
+          "parsed_name": "create_ticket",
+          "parsed_args": {
+            "service": "edge-proxy",
+            "priority": "P1",
+            "summary": "TLS cert expired"
+          },
+          "tool_call_count": 1
+        },
+        "content_preview": "",
+        "tool_calls": [
+          {
+            "id": "call_de2b4b2040de4052b967a0ced8ad88c1",
+            "type": "function",
+            "function": {
+              "name": "create_ticket",
+              "arguments": "{\"service\":\"edge-proxy\",\"priority\":\"P1\",\"summary\":\"TLS cert expired\"}"
+            }
+          }
+        ]
+      }
+    ],
+    "mem_avail_before_mib": 7371.1,
+    "mem_avail_min_mib": 5933.1,
+    "mem_avail_after_mib": 7311.4,
+    "orphans_after_exit": [],
+    "worker_resets_post_burst": 0,
+    "active_slots_post_burst": 0,
+    "max_batch_seen": 8,
+    "wide_cache_restored_tokens": 7754,
+    "tokens_generated_health": 2541
+  }
+}

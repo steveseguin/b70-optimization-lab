@@ -397,7 +397,7 @@ class FixtureTests(unittest.TestCase):
         return result
 
     def test_write_check_and_idempotency_all_surfaces(self):
-        for name, selector in zip(sync.PAGES, ("", " release", " version", " /release/version", " wave")):
+        for name, selector in zip(sync.PAGES, ("", " release", " version", " version", " /release/version", " wave")):
             (self.root / name).write_bytes(f"α\r\n{START}{selector} -->\r\nstale\r\n{END}\r\nΩ".encode())
         self.run_cli(SYNC, "--check", code=1)
         self.assertFalse(self.manifest.exists())

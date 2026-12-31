@@ -376,9 +376,20 @@ def find_installed_universal_engine() -> Path | None:
         binary = Path(os.path.abspath(os.path.expanduser(override)))
         if not binary.is_file():
             raise FileNotFoundError(f"Arcane --engine binary not found: {binary}")
-        # A source checkout uses build/ instead of bin/. A separately installed
-        # binary can also use the launcher shipped alongside this source CLI.
-        for root in (binary.parent.parent, Path(__file__).resolve().parents[2] / "arcane"):
+        # A source checkout uses build/ (or build/<preset>/) instead of bin/. A separately installed
+        # binary (or symlink to a build tree) can also use the launcher shipped alongside this source CLI.
+        resolved = binary.resolve()
+        candidate_roots: list[Path] = []
+        for cand in (
+            binary.parent.parent,
+            binary.parent.parent.parent,
+            resolved.parent.parent,
+            resolved.parent.parent.parent,
+            Path(__file__).resolve().parents[2] / "arcane",
+        ):
+            if cand not in candidate_roots:
+                candidate_roots.append(cand)
+        for root in candidate_roots:
             if (root / "serve" / "universal_server.py").is_file():
                 return root
         raise FileNotFoundError(f"No serve/universal_server.py for {binary}. Select a complete Arcane bundle.")

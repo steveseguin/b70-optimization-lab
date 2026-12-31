@@ -50,7 +50,7 @@ import sys
 import threading
 import time
 import zlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 from urllib.parse import urlsplit
@@ -1497,6 +1497,10 @@ class Handler(BaseHTTPRequestHandler):
             if worker.is_alive():
                 _log("stream producer still running after 300 s; leaving it to finish its segment")
             state.stream_finished.set()
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    request_queue_size = 256
 
 
 def make_server(host: str, port: int, state: TtsState, quiet: bool = False) -> ThreadingHTTPServer:

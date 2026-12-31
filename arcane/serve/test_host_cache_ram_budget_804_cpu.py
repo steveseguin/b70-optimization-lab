@@ -1,0 +1,405 @@
+"""CPU-only tests for #804: multi-replica host KV cache budgeting, warnings, and admission.
+
+Stdlib unittest only; cross-platform (Win11 & WSL/Linux), zero sleeps, no GPU or real OOM.
+"""
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SERVE_DIR = str(_REPO_ROOT / "arcane" / "serve")
+_CLI_DIR = str(_REPO_ROOT / "cli")
+for _d in (_SERVE_DIR, _CLI_DIR):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+
+import host_ram as hr  # noqa: E402
+import universal_server as us  # noqa: E402
+from b70_cli import daemon as b70_daemon  # noqa: E402
+from b70_cli import planner as b70_planner  # noqa: E402
+
+
+class MultiReplicaHostCachePlanTests(unittest.TestCase):
+    """Offline simulations for #804 acceptance scenarios."""
+
+    def test_6x1024_on_4282_mib_turind8_warns_without_silently_overriding(self) -> None:
+        env = {"B70_HOST_CACHE_MB": "1024"}
+        plan = hr.plan_multi_replica_host_cache(
+            num_replicas=6,
+            environ=env,
+            mem_available_mib=4282,
+            mem_total_mib=15360,
+            floor_mib=1024,
+        )
+        self.assertEqual(plan.num_replicas, 6)
+        self.assertEqual(plan.per_replica_cap_mib, 1024)
+        self.assertEqual(plan.aggregate_cap_mib, 6144)
+        self.assertTrue(plan.explicit_override)
+        self.assertEqual(plan.usable_mib, 3258)
+        self.assertEqual(plan.headroom_after_cap_mib, 4282 - 1024 - 6144)
+        self.assertFalse(plan.fits)
+        self.assertTrue(plan.unsafe)
+        self.assertEqual(plan.status, "unsafe")
+        self.assertEqual(plan.recommended_aggregate_cache_mib, 3258)
+        self.assertEqual(plan.recommended_per_replica_cap_mib, 3258 // 6)
+        self.assertIsNotNone(plan.warning)
+        self.assertIn("6 replica(s) x 1024 MiB = 6144 MiB", plan.warning)
+        self.assertIn("not silently overridden", plan.warning)
+        # Input env must remain untouched (never silently mutated).
+        self.assertEqual(env["B70_HOST_CACHE_MB"], "1024")
+        json.dumps(plan.to_dict(), allow_nan=False)
+
+    def test_6x960_varied_headroom_and_worker_overhead(self) -> None:
+        env = {"B70_HOST_CACHE_MB": "960"}
+        # Low headroom (4,282 MiB): unsafe.
+        low = hr.plan_multi_replica_host_cache(
+            6, env, mem_available_mib=4282, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertEqual(low.aggregate_cap_mib, 5760)
+        self.assertTrue(low.unsafe)
+        self.assertFalse(low.fits)
+
+        # Replay headroom (6,901 MiB, 0 extra overhead): fits tightly (117 MiB headroom).
+        tight = hr.plan_multi_replica_host_cache(
+            6, env, mem_available_mib=6901, mem_total_mib=15360, floor_mib=1024,
+        )
+        self.assertTrue(tight.fits)
+        self.assertFalse(tight.unsafe)
+        self.assertEqual(tight.headroom_after_cap_mib, 6901 - 1024 - 5760)
+        self.assertIsNone(tight.warning)
+
+        # Same 6,901 MiB with 100 MiB/replica uncommitted worker overhead (600 MiB total): unsafe!
+        with_overhead = hr.plan_multi_replica_host_cache(
+            6, env, mem_available_mib=6901, mem_total_mib=15360, floor_mib=1024,
+            per_replica_worker_overhead_mib=100,
+        )
+        self.assertFalse(with_overhead.fits)
+        self.assertTrue(with_overhead.unsafe)
+        self.assertEqual(with_overhead.recommended_aggregate_cache_mib, 6901 - 1024 - 600)
+        self.assertEqual(with_overhead.recommended_per_replica_cap_mib, (6901 - 1024 - 600) // 6)
+
+        # Ample headroom (12,000 MiB): cleanly ok.
+        ample = hr.plan_multi_replica_host_cache(
+            6, env, mem_available_mib=12000, mem_total_mib=32768, floor_mib=1024,
+        )
+        self.assertTrue(ample.fits)
+        self.assertEqual(ample.status, "ok")
+        self.assertIsNone(ample.warning)
+
+    def test_1_2_4_6_replicas_unset_defaults_and_override_precedence(self) -> None:
+        # <32 GiB host (15,360 MiB): single worker keeps 1024 MiB default; >=2 scales like _multi_replica_default_env.
+        expected_unset = {1: 1024, 2: 448, 4: 448, 6: 448}
+        for n_rep, exp_per in expected_unset.items():
+            with self.subTest(replicas=n_rep):
+                p = hr.plan_multi_replica_host_cache(
+                    n_rep, {}, mem_available_mib=10000, mem_total_mib=15360, floor_mib=1024,
+                )
+                self.assertFalse(p.explicit_override)
+                self.assertEqual(p.per_replica_cap_mib, exp_per)
+                self.assertEqual(p.aggregate_cap_mib, n_rep * exp_per)
+                self.assertTrue(p.fits)
+                self.assertIsNone(p.warning)
+
+        # Explicit override beats low-RAM default on 2/4/6 replicas.
+        for n_rep in (1, 2, 4, 6):
+            p = hr.plan_multi_replica_host_cache(
+                n_rep, {"B70_HOST_CACHE_MB": "512"}, mem_available_mib=10000, mem_total_mib=15360,
+            )
+            self.assertTrue(p.explicit_override)
+            self.assertEqual(p.per_replica_cap_mib, 512)
+            self.assertEqual(p.aggregate_cap_mib, 512 * n_rep)
+
+    def test_explicit_zero_invalid_inputs_and_unknown_mem_available(self) -> None:
+        # Explicit 0 via B70_HOST_CACHE_MB=0 or B70_HOST_CACHE=0/false/off/no -> disabled cleanly.
+        for env in (
+            {"B70_HOST_CACHE_MB": "0"},
+            {"B70_HOST_CACHE": "0", "B70_HOST_CACHE_MB": "2048"},
+            {"B70_HOST_CACHE": "off"},
+            {"B70_HOST_CACHE": "false"},
+        ):
+            with self.subTest(env=env):
+                p = hr.plan_multi_replica_host_cache(6, env, mem_available_mib=2048, mem_total_mib=15360)
+                self.assertEqual(p.status, "disabled")
+                self.assertEqual(p.aggregate_cap_mib, 0)
+                self.assertFalse(p.unsafe)
+                self.assertIsNone(p.warning)
+
+        # Malformed B70_HOST_CACHE_MB values flagged as invalid_config and conservatively budgeted at 1024 MiB.
+        for bad in ("-1", "abc", "1_024", "1024.5", "1024M"):
+            with self.subTest(bad=bad):
+                p = hr.plan_multi_replica_host_cache(
+                    6, {"B70_HOST_CACHE_MB": bad}, mem_available_mib=4282, mem_total_mib=15360,
+                )
+                self.assertEqual(p.status, "invalid_config")
+                self.assertTrue(p.unsafe)
+                self.assertIsNotNone(p.invalid_env_error)
+                self.assertEqual(p.per_replica_cap_mib, hr.DEFAULT_HOST_CACHE_MIB)
+                self.assertEqual(p.aggregate_cap_mib, 6 * hr.DEFAULT_HOST_CACHE_MIB)
+
+        # Invalid numeric API arguments raise ValueError.
+        for bad_kwargs in (
+            {"num_replicas": 0},
+            {"num_replicas": -2},
+            {"num_replicas": True},
+            {"floor_mib": -1},
+            {"mem_available_mib": -5},
+            {"resident_cache_mib": -1},
+        ):
+            base = dict(num_replicas=2, environ={}, mem_available_mib=4096)
+            base.update(bad_kwargs)
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    hr.plan_multi_replica_host_cache(**base)
+
+        # Unknown MemAvailable: honest None fields; unset stays quiet, explicit multi-replica warns.
+        unk_unset = hr.plan_multi_replica_host_cache(6, {}, mem_available_mib=None, mem_total_mib=None)
+        self.assertEqual(unk_unset.status, "unknown_headroom")
+        self.assertIsNone(unk_unset.usable_mib)
+        self.assertIsNone(unk_unset.fits)
+        self.assertIsNone(unk_unset.recommended_per_replica_cap_mib)
+        self.assertIsNone(unk_unset.warning)
+
+        unk_explicit = hr.plan_multi_replica_host_cache(
+            6, {"B70_HOST_CACHE_MB": "1024"}, mem_available_mib=None, mem_total_mib=None,
+        )
+        self.assertEqual(unk_explicit.status, "unknown_headroom")
+        self.assertIsNotNone(unk_explicit.warning)
+        self.assertIn("MemAvailable is unknown", unk_explicit.warning)
+
+    def test_resident_cache_not_double_counted_and_swap_alarm(self) -> None:
+        # Aggregate cap 4096 MiB, 2000 MiB ALREADY resident (already deducted from MemAvailable=3200).
+        # Uncommitted growth is only 2096 MiB <= usable (3200 - 1024 = 2176) -> fits!
+        p = hr.plan_multi_replica_host_cache(
+            4,
+            {"B70_HOST_CACHE_MB": "1024"},
+            mem_available_mib=3200,
+            floor_mib=1024,
+            resident_cache_mib=2000,
+        )
+        self.assertEqual(p.aggregate_cap_mib, 4096)
+        self.assertEqual(p.uncommitted_cache_mib, 2096)
+        self.assertTrue(p.fits)
+        self.assertFalse(p.unsafe)
+
+        # Swap growth alarm forces fits=False and recommended=0 even when MemAvailable looks large.
+        swap_bad = hr.plan_multi_replica_host_cache(
+            4,
+            {"B70_HOST_CACHE_MB": "1024"},
+            mem_available_mib=16384,
+            floor_mib=1024,
+            swap_used_mib=1600,
+            baseline_swap_mib=1000,
+            max_swap_growth_mib=256,
+        )
+        self.assertFalse(swap_bad.swap_ok)
+        self.assertFalse(swap_bad.fits)
+        self.assertTrue(swap_bad.unsafe)
+        self.assertEqual(swap_bad.recommended_aggregate_cache_mib, 0)
+        self.assertEqual(swap_bad.recommended_per_replica_cap_mib, 0)
+
+    def test_model_specific_snapshot_bytes_exact_and_unknown_honest(self) -> None:
+        # Exact SWA + full-attention F16 and Q8_0 calculations.
+        geom = hr.KvSnapshotGeometry(n_full_layers=14, kv_dim=1024, n_swa_layers=34, swa_window=1024)
+        b_f16 = hr.estimate_kv_snapshot_bytes(geom, "f16", 8192)
+        expected_f16 = (14 * 8192 * 1024 + 34 * 1024 * 1024) * 4
+        self.assertEqual(b_f16, expected_f16)
+
+        b_q8 = hr.estimate_kv_snapshot_bytes(geom, "q8_0", 8192)
+        elems = 14 * 8192 * 1024 + 34 * 1024 * 1024
+        self.assertEqual(b_q8, ((elems + 31) // 32) * 34 * 2)
+
+        # Unknown geometry or unknown KV layout returns None honestly.
+        self.assertIsNone(hr.estimate_kv_snapshot_bytes(None, "f16", 8192))
+        self.assertIsNone(hr.estimate_kv_snapshot_bytes(geom, "unknown_kv", 8192))
+        self.assertIsNone(hr.estimate_kv_snapshot_bytes(geom, "f16", 0))
+
+
+class HostCacheAdmissionTrackerTests(unittest.TestCase):
+    """Parallel save, copy-on-write replacement, lifecycle release, and serve-cold pressure guard."""
+
+    def test_parallel_saves_bound_admission_and_serve_cold_under_pressure(self) -> None:
+        mib = 1024 * 1024
+        tracker = hr.HostCacheAdmissionTracker(
+            per_replica_cap_bytes=1024 * mib,
+            aggregate_cap_bytes=6144 * mib,
+            floor_mib=1024,
+        )
+        # MemAvailable=3072 -> usable=2048 MiB -> at most 3 concurrent 600 MiB saves fit (1800 <= 2048 < 2400).
+        def _attempt(i: int) -> hr.CacheAdmissionDecision:
+            return tracker.try_admit_save(f"r{i}", 600 * mib, mem_available_mib=3072)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            decisions = list(ex.map(_attempt, range(6)))
+
+        admitted = [d for d in decisions if d.admitted]
+        rejected = [d for d in decisions if not d.admitted]
+        self.assertEqual(len(admitted), 3)
+        self.assertEqual(len(rejected), 3)
+        self.assertTrue(all(d.reason == "insufficient_mem_available" for d in rejected))
+        snap = tracker.snapshot()
+        self.assertEqual(snap["uncommitted_bytes"], 3 * 600 * mib)
+        self.assertEqual(snap["resident_bytes"], 0)
+
+        # Commit 2 saves, abort 1 save -> uncommitted drops to 0, resident=1200 MiB.
+        tracker.commit_save(admitted[0].reservation_id, 600 * mib)
+        tracker.commit_save(admitted[1].reservation_id, 600 * mib)
+        tracker.release_save(admitted[2].reservation_id)
+        snap2 = tracker.snapshot()
+        self.assertEqual(snap2["uncommitted_bytes"], 0)
+        self.assertEqual(snap2["resident_bytes"], 1200 * mib)
+
+        # Copy-on-write replacement on admitted[0]'s replica: 700 MiB replacing 600 MiB stays under 1024 MiB cap
+        # (post-replica = 700 MiB), while checking transient 700 MiB growth against live MemAvailable.
+        rep_id = admitted[0].replica_id
+        d_rep = tracker.try_admit_save(
+            rep_id, 700 * mib, replace_existing_bytes=600 * mib, copy_on_write=True, mem_available_mib=2048,
+        )
+        self.assertTrue(d_rep.admitted)
+        tracker.commit_save(d_rep.reservation_id, 700 * mib, replaced_bytes=600 * mib)
+        self.assertEqual(tracker.snapshot()["resident_by_replica"][rep_id], 700 * mib)
+
+        # Replica lifecycle release clears resident and any pending reservations cleanly.
+        d_pend = tracker.try_admit_save(rep_id, 200 * mib, mem_available_mib=4096)
+        self.assertTrue(d_pend.admitted)
+        tracker.release_replica(rep_id)
+        snap3 = tracker.snapshot()
+        self.assertNotIn(rep_id, snap3["resident_by_replica"])
+        self.assertEqual(snap3["uncommitted_bytes"], 0)
+        self.assertEqual(snap3["resident_bytes"], 600 * mib)
+
+        # Unknown MemAvailable or swap alarm fails closed (serve cold rather than OOM).
+        self.assertFalse(tracker.try_admit_save("r9", 64 * mib, mem_available_mib=None).admitted)
+        d_swap = tracker.try_admit_save(
+            "r9", 64 * mib, mem_available_mib=8192,
+            swap_used_mib=1024, baseline_swap_mib=0, max_swap_growth_mib=128,
+        )
+        self.assertFalse(d_swap.admitted)
+        self.assertEqual(d_swap.reason, "swap_growth_exceeded")
+
+
+class ServerAndCliWiringTests(unittest.TestCase):
+    """Verify universal_server.py, cli/planner.py, and cli/daemon.py expose aggregate budget & warnings."""
+
+    def test_universal_server_spawn_replicas_warns_preserves_override_and_exposes_health(self) -> None:
+        captured_envs: list[dict[str, str]] = []
+
+        class _FakeEngine:
+            def __init__(self, *args, **kwargs):
+                self.arch = "muse-glimmer"
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.proc = None
+                self.observed_kv_layout = "f16"
+                self.observed_kv_scale = None
+                env_ov = kwargs.get("env_override") or {}
+                extra = kwargs.get("extra_env") or {}
+                merged = {**extra, **env_ov}
+                captured_envs.append(merged)
+
+            def close(self):
+                pass
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(us, "EngineWorker", _FakeEngine),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=4282),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.object(us, "_replica_load_workers", return_value=1),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            pool = us._spawn_replicas(
+                engine_bin="b70_engine",
+                on_card=None,
+                card_groups=["0", "1", "2", "3", "4", "5"],
+                gguf="muse.gguf",
+                ctx=32768,
+                kv="f16",
+                mtp=0,
+                slots=1,
+                ple="",
+                mtp_adaptive=False,
+                mtp_tau=None,
+                mtp_tau_cum=None,
+                env_override={"B70_HOST_CACHE_MB": "1024"},
+            )
+
+        # Explicit cap preserved verbatim on all 6 replicas (not silently reduced).
+        self.assertEqual(len(captured_envs), 6)
+        self.assertTrue(all(e.get("B70_HOST_CACHE_MB") == "1024" for e in captured_envs))
+        # Clear warning emitted to stderr.
+        err_text = stderr_buf.getvalue()
+        self.assertIn("WARNING:", err_text)
+        self.assertIn("6 replica(s) x 1024 MiB = 6144 MiB", err_text)
+        # /health summary exposes structured host_cache_budget.
+        hs = pool.health_summary()
+        self.assertIn("host_cache_budget", hs)
+        hcb = hs["host_cache_budget"]
+        self.assertEqual(hcb["num_replicas"], 6)
+        self.assertEqual(hcb["per_replica_cap_mib"], 1024)
+        self.assertEqual(hcb["aggregate_cap_mib"], 6144)
+        self.assertTrue(hcb["unsafe"])
+        self.assertEqual(hcb["recommended_per_replica_cap_mib"], 543)
+
+    def test_cli_planner_and_daemon_override_surface_aggregate_budget_and_warning(self) -> None:
+        plan = b70_planner.LaunchPlan(
+            model_id="muse-glimmer-1.5-30b",
+            model_path="muse.gguf",
+            backend="b70-universal",
+            tier=1,
+            effective_quality="balanced",
+            requested_quality="balanced",
+            fidelity_badge="BALANCED",
+            quality_warning=None,
+            profile="concurrent",
+            cards=[0, 1, 2, 3, 4, 5],
+            topology_label="6xB70 DP replicas",
+            ctx=32768,
+            concurrency=6,
+            host="127.0.0.1",
+            port=8001,
+            command=["python3", "universal_server.py", "--kv", "f16", "--replicas", "6", "--replica-cards", "0;1;2;3;4;5"],
+            env={},
+            cwd=".",
+        )
+        # Simulate 15 GiB host with ~4,282 MiB available (4.18164 GiB) + explicit dashboard host_cache_mb=1024.
+        with mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 4282.0 / 1024.0)):
+            b70_daemon._configure_dashboard_launch(plan, {"host_cache_mb": 1024}, "muse-glimmer")
+
+        self.assertEqual(plan.env["B70_HOST_CACHE_MB"], "1024")
+        self.assertIsNotNone(plan.host_cache_budget)
+        self.assertEqual(plan.host_cache_budget["aggregate_cap_mib"], 6144)
+        self.assertTrue(plan.host_cache_budget["unsafe"])
+        self.assertIsNotNone(plan.quality_warning)
+        self.assertIn("6 replica(s) x 1024 MiB = 6144 MiB", plan.quality_warning)
+
+        # Explicit 0 override clears risk on a fresh plan.
+        plan0 = b70_planner.LaunchPlan(**{**plan.__dict__, "env": {}, "quality_warning": None, "host_cache_budget": None})
+        with mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 4282.0 / 1024.0)):
+            b70_daemon._configure_dashboard_launch(plan0, {"host_cache_mb": 0}, "muse-glimmer")
+        self.assertEqual(plan0.env["B70_HOST_CACHE_MB"], "0")
+        self.assertEqual(plan0.host_cache_budget["status"], "disabled")
+        self.assertIsNone(plan0.quality_warning)
+
+    def test_static_zero_sleep_hygiene(self) -> None:
+        for path in (
+            _REPO_ROOT / "arcane" / "serve" / "host_ram.py",
+            Path(__file__).resolve(),
+        ):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep":
+                    self.fail(f"{path.name}: forbidden .sleep() call at line {node.lineno}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

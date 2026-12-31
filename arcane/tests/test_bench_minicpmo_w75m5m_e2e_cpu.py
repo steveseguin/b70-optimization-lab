@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""Wave DH offline regression tests for arcane/benchmarks/bench_minicpmo_w75m5m_e2e.py.
+
+100% offline, pure stdlib, zero GPU, zero model files, zero time.sleep.
+Verifies Suites A (#797), B (#795 + #790), C (Wave 7 3-policy video matrix),
+D (#796 real in-process WebSocket /v1/realtime MiniCpmOEngineVideoAdapter),
+strict allow_nan=False JSON, path sanitization, and CLI --self-test on Win11 & WSL.
+"""
+from __future__ import annotations
+
+import ast
+import http.server
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SERVE_DIR = REPO_ROOT / "arcane" / "serve"
+BENCH_DIR = REPO_ROOT / "arcane" / "benchmarks"
+for _p in (str(REPO_ROOT), str(SERVE_DIR), str(BENCH_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from arcane.benchmarks import bench_minicpmo_w75m5m_e2e as harness  # noqa: E402
+from arcane.benchmarks import bench_vision as bv  # noqa: E402
+from arcane.benchmarks import vision_fixtures as vf  # noqa: E402
+from arcane.serve import omni_vision_policy as ovp  # noqa: E402
+from arcane.serve import universal_server as us  # noqa: E402
+
+
+class TestBenchMiniCpmOW75M5ME2E(unittest.TestCase):
+    def test_suite_a_797_forward_reverse_collisions_distinct_caps_and_multiturn(self) -> None:
+        ring_reg: dict[str, bv._InMemoryShmRing] = {}
+
+        def _ring_factory(*, slot_count: int, slot_payload_bytes: int) -> bv._InMemoryShmRing:
+            r = bv._InMemoryShmRing(slot_count=slot_count, slot_payload_bytes=slot_payload_bytes)
+            ring_reg[r.name] = r
+            return r
+
+        transport = harness._OfflineMiniCpmOPipeTransport(ring_registry=ring_reg)
+        client = bv.EnginePipeClient(["stub"], transport=transport, vision_framing="minicpmo5")
+        try:
+            res = harness.run_suite_a_797_protocol(client, ring_factory=_ring_factory)
+        finally:
+            client.close()
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(set(res["transports"].keys()), {"pipe_I", "pipe_IS"})
+        for tr_name, row in res["transports"].items():
+            with self.subTest(transport=tr_name):
+                self.assertTrue(row["ok"], row)
+                self.assertTrue(row["forward_9_to_1"]["rejected"])
+                self.assertIn("image-id-collision", row["forward_9_to_1"]["error"])
+                self.assertTrue(row["reverse_1_to_9"]["rejected"])
+                self.assertIn("image-id-collision", row["reverse_1_to_9"]["error"])
+                self.assertEqual(row["distinct_caps"]["cap1"]["observed_rows"], 66)
+                self.assertEqual(row["distinct_caps"]["cap4"]["observed_rows"], 246)
+                self.assertEqual(row["distinct_caps"]["cap9"]["observed_rows"], 578)
+                for cap_key in ("cap1", "cap4", "cap9"):
+                    c = row["distinct_caps"][cap_key]
+                    self.assertTrue(c["rows_exact"])
+                    self.assertTrue(c["same_cap_cached_hit"])
+                    self.assertTrue(c["multiturn_continuation_ok"])
+                    self.assertGreater(c["turn1_tokens"], 0)
+                    self.assertGreater(c["turn2_tokens"], 0)
+
+        # Negative test: buggy worker silently allowing reverse 1->9 collision MUST fail Suite A!
+        class _BuggyNoReverseCollisionTransport(harness._OfflineMiniCpmOPipeTransport):
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                existing = self._cache.get(key)
+                if existing is not None and existing["cap"] == 1 and cap == 9:
+                    chunks_str = ",".join(str(c) for c in existing["chunks"])
+                    return (
+                        f"@@IMG {key} {existing['rows']} {existing['first_id']} "
+                        f"0.000100 cached chunks={chunks_str}\n"
+                    ).encode("ascii")
+                return super()._register_pic(key, width, height, cap, transport_tag)
+
+        bad_transport = _BuggyNoReverseCollisionTransport(ring_registry=ring_reg)
+        bad_client = bv.EnginePipeClient(["stub"], transport=bad_transport, vision_framing="minicpmo5")
+        try:
+            bad_res = harness.run_suite_a_797_protocol(bad_client, ring_factory=_ring_factory)
+        finally:
+            bad_client.close()
+        self.assertFalse(bad_res["ok"])
+        self.assertFalse(bad_res["transports"]["pipe_I"]["reverse_1_to_9"]["rejected"])
+
+    def test_suite_b_795_dual_ocr_and_790_cohort_separation(self) -> None:
+        # Dual OCR scorer distinguishes case-sensitive exact vs ws+CI recall
+        dual = harness.score_ocr_dual("alpha-01   beta_02", ["ALPHA-01", "BETA_02", "GAMMA-03"])
+        self.assertEqual(dual["strict_exact_recall"], 0.0)
+        self.assertFalse(dual["strict_exact_match"])
+        self.assertAlmostEqual(dual["ws_ci_recall"], 2.0 / 3.0, places=4)
+        self.assertFalse(dual["ws_ci_exact_match"])
+
+        dual_exact = harness.score_ocr_dual("ALPHA-01 BETA_02", ["ALPHA-01", "BETA_02"])
+        self.assertEqual(dual_exact["strict_exact_recall"], 1.0)
+        self.assertTrue(dual_exact["strict_exact_match"])
+        self.assertEqual(dual_exact["ws_ci_recall"], 1.0)
+
+        # Cohort separation guard rejects mixed scopes, mixed caps, mixed transports, and duplicate IDs
+        good_rec_a = {"transport": "pipe_I", "cap": 9, "scope": "fresh_full_detail"}
+        good_rec_b = {"transport": "pipe_IS", "cap": 9, "scope": "fresh_full_detail"}
+        good_rec_c = {"transport": "pipe_I", "cap": 4, "scope": "reduced_slice"}
+        for bad_cohorts in (
+            [{"cohort_id": "c1", "transport": "pipe_I", "cap": 9, "scope": "fresh_full_detail", "records": [good_rec_a, good_rec_b]}],
+            [{"cohort_id": "c2", "transport": "pipe_I", "cap": 9, "scope": "fresh_full_detail", "records": [good_rec_a, good_rec_c]}],
+            [
+                {"cohort_id": "dup", "transport": "pipe_I", "cap": 9, "scope": "fresh_full_detail", "records": [good_rec_a]},
+                {"cohort_id": "dup", "transport": "pipe_I", "cap": 9, "scope": "fresh_full_detail", "records": [good_rec_a]},
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                harness.verify_cohort_separation(bad_cohorts)
+
+    def test_suite_c_w75m5m_video_3policy_matrix_and_memcmp_parity(self) -> None:
+        res = harness.run_suite_c_w75m5m_video_matrix(n_frames=8, width=1920, height=1080)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["mixed_scope_conflation_rejected"])
+        self.assertEqual(len(res["cohorts"]), 3)
+        by_policy = {c["policy"]: c for c in res["cohorts"]}
+        self.assertEqual(set(by_policy.keys()), {"full", "exact_slice_cache", "adaptive_overview"})
+        self.assertFalse(by_policy["full"]["opt_in_non_default"])
+        self.assertTrue(by_policy["full"]["lossless_full_detail"])
+        self.assertTrue(by_policy["exact_slice_cache"]["opt_in_non_default"])
+        self.assertTrue(by_policy["exact_slice_cache"]["lossless_full_detail"])
+        self.assertEqual(by_policy["exact_slice_cache"]["summary"]["total_cache_hits"], 42)
+        self.assertTrue(by_policy["exact_slice_cache"]["summary"]["memcmp_parity_vs_full_all_frames"])
+        self.assertTrue(by_policy["adaptive_overview"]["opt_in_non_default"])
+        self.assertFalse(by_policy["adaptive_overview"]["lossless_full_detail"])
+        for c in res["cohorts"]:
+            self.assertEqual(len(c["records"]), 8)
+
+    def test_suite_d_796_realtime_ws_adapter_end_to_end(self) -> None:
+        res = harness.run_suite_d_796_realtime_ws(server_url=None)
+        self.assertTrue(res["ok"], res)
+        expected_checks = {
+            "ordered_frames_and_real_adapter_prefill",
+            "drop_stale_frame_backpressure",
+            "audio_tts_priority_yield",
+            "session_reset_epoch_isolation",
+            "worker_eviction_recovery",
+        }
+        self.assertEqual(set(res["checks"].keys()), expected_checks)
+        for name, row in res["checks"].items():
+            with self.subTest(check=name):
+                self.assertTrue(row["ok"], row)
+        self.assertTrue(res["checks"]["ordered_frames_and_real_adapter_prefill"]["zero_placeholder_embeddings"])
+        self.assertEqual(res["checks"]["worker_eviction_recovery"]["evicted_row_id_violations"], 0)
+        self.assertGreater(
+            res["checks"]["session_reset_epoch_isolation"]["post_reset_epoch"],
+            res["checks"]["session_reset_epoch_isolation"]["pre_reset_epoch"],
+        )
+
+    def test_hygiene_strict_json_path_sanitization_and_cli_self_test(self) -> None:
+        for bad_val in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaises(ValueError):
+                harness.dumps_strict_json({"bad": bad_val})
+
+        dirty = {
+            "win": r"C:\Users\Alice\code\model.gguf",
+            "wsl": "/mnt/c/Users/Alice/code/model.gguf",
+            "linux": "/home/alice/models/a.gguf",
+            "tmp": "/tmp/secret_frame.rgb",
+        }
+        clean_json = harness.dumps_strict_json(dirty)
+        leak_re = re.compile(r"(?i)(?:C:\\Users|/mnt/[a-z]/Users|/home/|/Users/|/tmp/|AppData)")
+        self.assertEqual(leak_re.findall(clean_json), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_json = Path(tmpdir) / "w75m5m_self_test.json"
+            out_md = Path(tmpdir) / "w75m5m_self_test.md"
+            rc = harness.main(["--self-test", "--out-json", str(out_json), "--out-md", str(out_md)])
+            self.assertEqual(rc, 0)
+            json_txt = out_json.read_text(encoding="utf-8")
+            md_txt = out_md.read_text(encoding="utf-8")
+            self.assertEqual(leak_re.findall(json_txt), [])
+            self.assertEqual(leak_re.findall(md_txt), [])
+            doc = json.loads(json_txt)
+            self.assertTrue(doc["ok"])
+            self.assertEqual(set(doc["suites"].keys()), {"A", "B", "C", "D"})
+            self.assertEqual(len(doc["suites"]["B"]["cohorts"]), 18)
+            for heading in ("## Suite A", "## Suite B", "## Suite C", "## Suite D"):
+                self.assertIn(heading, md_txt)
+
+    def test_static_zero_sleep_hygiene(self) -> None:
+        for path in (
+            BENCH_DIR / "bench_minicpmo_w75m5m_e2e.py",
+            Path(__file__).resolve(),
+        ):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "sleep":
+                    self.fail(f"{path.name}: forbidden .sleep() call at line {node.lineno}")
+
+
+class TestEnginePipeClientCrossPlatform(unittest.TestCase):
+    """Cross-platform subprocess pipe framing, timeout, EOF, and close hygiene (Win32 & POSIX)."""
+
+    _STUB_SCRIPT = (
+        "import sys\n"
+        "out = sys.stdout.buffer\n"
+        "inp = sys.stdin.buffer\n"
+        "out.write(b'@@CAP vision=1 shm_ring=0 g2=1\\n@@READY arch=lfm2 ctx=4096 eos=7 tok=1\\n')\n"
+        "out.flush()\n"
+        "for raw in inp:\n"
+        "    ln = raw.decode('utf-8', 'replace').strip()\n"
+        "    if ln == 'BURST':\n"
+        "        out.write(b'@@TOK 11\\r\\n@@TOK 22\\n@@DONE 2 0.001\\n')\n"
+        "        out.flush()\n"
+        "    elif ln == 'SPLIT':\n"
+        "        out.write(b'@@PART1_')\n"
+        "        out.flush()\n"
+        "        out.write(b'PART2\\n')\n"
+        "        out.flush()\n"
+        "    elif ln == 'HANG':\n"
+        "        pass\n"
+        "    elif ln == 'TRAIL_EOF':\n"
+        "        out.write(b'@@TRAILING_NO_NL')\n"
+        "        out.flush()\n"
+        "        break\n"
+        "    elif ln == 'Q':\n"
+        "        out.write(b'@@BYE\\n')\n"
+        "        out.flush()\n"
+        "        break\n"
+    )
+
+    def _modes(self) -> tuple[bool, ...]:
+        # On Win32, default is already threaded; on POSIX, test BOTH selectors (False) AND threaded (True).
+        return (False,) if sys.platform == "win32" else (False, True)
+
+    def test_multiline_burst_split_framing_and_clean_close(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=10.0, _force_threaded_stdout=force_threaded)
+                try:
+                    self.assertEqual(cli.arch, "lfm2")
+                    self.assertEqual(cli.capabilities.get("vision"), "1")
+                    if sys.platform == "win32" or force_threaded:
+                        self.assertIsNotNone(cli._stdout_queue)
+                        self.assertIsNotNone(cli._stdout_thread)
+                    cli._write_all(b"BURST\n")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@TOK 11")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@TOK 22")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@DONE 2 0.001")
+                    cli._write_all(b"SPLIT\n")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@PART1_PART2")
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+                if cli._stderr_thread is not None:
+                    self.assertFalse(cli._stderr_thread.is_alive())
+
+    def test_timeout_expiration_raises_timeout_error_cleanly(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=5.0, _force_threaded_stdout=force_threaded)
+                try:
+                    cli._write_all(b"HANG\n")
+                    with self.assertRaises(TimeoutError):
+                        cli._readline_bytes(timeout_s=0.12)
+                    # Client remains usable after timeout for clean Q -> @@BYE shutdown
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+
+    def test_unterminated_trailing_bytes_and_eof_error(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=5.0, _force_threaded_stdout=force_threaded)
+                try:
+                    cli._write_all(b"TRAIL_EOF\n")
+                    self.assertEqual(cli._readline_bytes(timeout_s=5.0), b"@@TRAILING_NO_NL")
+                    self.assertEqual(cli._readline_bytes(timeout_s=5.0), b"")
+                    with self.assertRaises(EOFError):
+                        cli._readline_str(timeout_s=5.0)
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+
+
+def _start_minimal_http_json_server(responder) -> tuple[us.ThreadingHTTPServer, threading.Thread, str]:
+    """Tiny pure-stdlib HTTP server returning custom JSON responses for #795 negative fixtures."""
+    class _H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            status, body_obj, extra_hdrs = responder(req)
+            body = json.dumps(body_obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            for k, v in (extra_hdrs or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    httpd = us.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    httpd.daemon_threads = True
+    th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    th.start()
+    return httpd, th, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+class TestWaveDLFailClosedSeals(unittest.TestCase):
+    """Negative fail-closed regressions sealing #797, #795, #796, and CLI traps (Wave DL)."""
+
+    def test_cli_empty_suites_and_missing_live_args_fail_closed(self) -> None:
+        # Empty --suites "" or commas-only must NEVER silently pass with all([]) == True
+        for bad_suites in ("", "   ", ",,,", " , "):
+            with self.subTest(bad_suites=bad_suites):
+                with self.assertRaises(ValueError):
+                    harness.main(["--suites", bad_suites])
+
+        # Live Suite C must refuse to run without --model/--vision (never fall back to SHA mock)
+        with self.assertRaises(ValueError):
+            harness.main(["--suites", "C"])
+
+        # Live Suite D must refuse to run without --server-url (never fall back to offline stub)
+        with self.assertRaises(ValueError):
+            harness.main(["--suites", "D"])
+
+    def test_797_suite_a_rejects_arbitrary_runtime_error_and_requires_exact_collision(self) -> None:
+        # 1. Arbitrary RuntimeError (e.g. parse-error) must NOT pass as a #797 collision rejection!
+        class _ArbitraryErrorTransport(harness._OfflineMiniCpmOPipeTransport):
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                existing = self._cache.get(key)
+                if existing is not None and existing["cap"] != cap:
+                    return b"@@ERR generic-parse-failure\n"
+                return super()._register_pic(key, width, height, cap, transport_tag)
+
+        cli = bv.EnginePipeClient(["stub"], transport=_ArbitraryErrorTransport(), vision_framing="minicpmo5")
+        try:
+            res = harness.run_suite_a_797_protocol(cli, require_shm=False)
+        finally:
+            cli.close()
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["transports"]["pipe_I"]["forward_9_to_1"]["exact_collision_error"])
+        self.assertFalse(res["transports"]["pipe_I"]["forward_9_to_1"]["rejected"])
+        self.assertFalse(res["transports"]["pipe_I"]["reverse_1_to_9"]["exact_collision_error"])
+        self.assertFalse(res["transports"]["pipe_I"]["reverse_1_to_9"]["rejected"])
+
+        # 2. Wrong-direction max_slice_nums collision message must also fail exact match
+        self.assertFalse(
+            harness._is_exact_797_collision_error(
+                "image-id-collision: key 1 holds another max_slice_nums (cached 1 vs requested 9)",
+                cached_cap=9,
+                requested_cap=1,
+            )
+        )
+        self.assertTrue(
+            harness._is_exact_797_collision_error(
+                "image-id-collision: key 1 holds another max_slice_nums (cached 9 vs requested 1)",
+                cached_cap=9,
+                requested_cap=1,
+            )
+        )
+
+        # 3. require_shm=True fails closed when worker advertises shm_ring=0
+        class _NoShmTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 shm_ring=0 g2=1\n"
+                )
+
+        cli_no_shm = bv.EnginePipeClient(["stub"], transport=_NoShmTransport(), vision_framing="minicpmo5")
+        try:
+            res_no_shm = harness.run_suite_a_797_protocol(cli_no_shm, require_shm=True)
+        finally:
+            cli_no_shm.close()
+        self.assertFalse(res_no_shm["shm_qualified"])
+        self.assertFalse(res_no_shm["ok"])
+
+    def test_795_suite_b_negative_missing_timings_empty_content_wrong_cap_and_cache_mismatch(self) -> None:
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        good_text = " ".join(ocr_fx.expected_tokens + photo_fx.expected_tokens)
+        hints = {9: good_text, 4: good_text, 1: good_text}
+
+        # Case 1: HTTP 200 with empty text, NO timings, NO usage -> zero fabricated FPS/rows, FAIL closed!
+        def _empty_no_timings(_req):
+            return 200, {"choices": [{"message": {"content": ""}}]}, {}
+
+        httpd, th, url = _start_minimal_http_json_server(_empty_no_timings)
+        cli = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb = harness.run_suite_b_795_per_cap(cli, server_url=url, caps=(9,), stream_http=False)
+        finally:
+            cli.close()
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+
+        self.assertFalse(sb["ok"])
+        http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+        self.assertEqual(len(http_recs), 2)
+        for r in http_recs:
+            self.assertIsNone(r["vit_only_fps"])
+            self.assertIsNone(r["engine_encode_fps"])
+            self.assertIsNone(r["raw_frame_e2e_fed_fps"])
+            self.assertIsNone(r["ttft_ms"])
+            self.assertIsNone(r["rows"])
+            self.assertIsNone(r["chunks"])
+            self.assertFalse(r["gates"]["quality_ok"])
+            self.assertFalse(r["gates"]["telemetry_ok"])
+            self.assertFalse(r["gates"]["record_ok"])
+
+        # Pipe without vit_gpu_ms must emit vit_only_fps=None and finite engine_encode_fps (never mislabeled!)
+        pipe_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "pipe_I"]
+        self.assertTrue(all(r["vit_only_fps"] is None and r["engine_encode_fps"] is not None for r in pipe_recs))
+
+        # Case 2: HTTP 200 reporting wrong effective_max_slice_nums (9 when 1 requested) -> FAIL closed!
+        def _wrong_cap(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "usage": {"prompt_tokens": 600, "completion_tokens": 20},
+                "vision_meta": {"effective_max_slice_nums": 9, "rows": 578, "cached": False},
+            }, {}
+
+        httpd2, th2, url2 = _start_minimal_http_json_server(_wrong_cap)
+        cli2 = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb2 = harness.run_suite_b_795_per_cap(cli2, server_url=url2, caps=(1,), stream_http=False)
+        finally:
+            cli2.close()
+            httpd2.shutdown()
+            th2.join(timeout=3.0)
+            httpd2.server_close()
+
+        self.assertFalse(sb2["ok"])
+        for c in sb2["cohorts"]:
+            if c["transport"] == "http":
+                r = c["records"][0]
+                self.assertEqual(r["observed_effective_cap"], 9)
+                self.assertFalse(r["gates"]["cap_match_ok"])
+                self.assertFalse(r["gates"]["record_ok"])
+
+        # Case 3: Pipe unexpectedly returning cached=True on fresh probe -> scope becomes "cached", FAIL closed!
+        class _AlwaysCachedPipeTransport(harness._OfflineMiniCpmOPipeTransport):
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                raw = super()._register_pic(key, width, height, cap, transport_tag).decode("ascii")
+                if " cached " not in raw:
+                    raw = raw.replace(" chunks=", " cached chunks=")
+                return raw.encode("ascii")
+
+        def _good_http(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "usage": {"prompt_tokens": 600, "completion_tokens": 20},
+                "vision_meta": {"effective_max_slice_nums": 9, "rows": 578, "cached": False},
+            }, {}
+
+        httpd3, th3, url3 = _start_minimal_http_json_server(_good_http)
+        cli3 = bv.EnginePipeClient(["stub"], transport=_AlwaysCachedPipeTransport(token_hint_by_cap=hints), vision_framing="minicpmo5")
+        try:
+            sb3 = harness.run_suite_b_795_per_cap(cli3, server_url=url3, caps=(9,), stream_http=False)
+        finally:
+            cli3.close()
+            httpd3.shutdown()
+            th3.join(timeout=3.0)
+            httpd3.server_close()
+
+        self.assertFalse(sb3["ok"])
+        pipe_cached = [c["records"][0] for c in sb3["cohorts"] if c["transport"] == "pipe_I"]
+        self.assertTrue(all(r["scope"] == "cached" and not r["gates"]["cache_match_ok"] for r in pipe_cached))
+
+    def test_796_suite_c_live_refuses_synthetic_sha_and_fails_closed_without_native_cache(self) -> None:
+        # 1. Calling Suite C with allow_synthetic_mock=False and no client raises ValueError
+        with self.assertRaises(ValueError):
+            harness.run_suite_c_w75m5m_video_matrix(n_frames=2, width=448, height=448, client=None, allow_synthetic_mock=False)
+
+        # 2. Live client lacking native exact_slice_cache executes real engine calls and FAILS CLOSED (never SHA mock!)
+        cli = bv.EnginePipeClient(["stub"], transport=harness._OfflineMiniCpmOPipeTransport(), vision_framing="minicpmo5")
+        try:
+            res_live = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli, allow_synthetic_mock=False
+            )
+        finally:
+            cli.close()
+        self.assertEqual(res_live["mode"], "live_engine")
+        self.assertFalse(res_live["uses_synthetic_mock"])
+        self.assertFalse(res_live["native_slice_cache_supported"])
+        self.assertFalse(res_live["ok"])
+        self.assertIn("exact_slice_cache", res_live["unsupported_reason"])
+
+        # 3. Offline policy mock explicitly marks uses_synthetic_mock=True
+        res_mock = harness.run_suite_c_w75m5m_video_matrix(n_frames=2, width=448, height=448, allow_synthetic_mock=True)
+        self.assertTrue(res_mock["uses_synthetic_mock"])
+        self.assertEqual(res_mock["mode"], "offline_policy_mock")
+
+    def test_796_suite_d_live_remote_multiframe_ws_protocol_end_to_end(self) -> None:
+        # 1. Refuses offline stub when allow_offline_stub=False
+        with self.assertRaises(ValueError):
+            harness.run_suite_d_796_realtime_ws(server_url=None, allow_offline_stub=False)
+
+        # 2. Exercise the FULL live remote WS client against real in-process universal_server.py
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-w75m5m-live-ws-0",
+            pid=9301,
+            tok=tok,
+            max_cache_pictures=16,  # holds active multi-frame session window cleanly
+        )
+
+        def _adapter_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            return us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok).as_callbacks()
+
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
+            eng, omni_video_pipeline_factory=_adapter_factory
+        )
+        try:
+            res = harness.run_suite_d_796_realtime_ws(
+                server_url=f"http://{addr}",
+                allow_offline_stub=False,
+                engine_inspector=eng,
+            )
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+        self.assertEqual(res["mode"], "live_remote")
+        self.assertFalse(res["uses_synthetic_mock"])
+        self.assertTrue(res["cancel_verified"], res)
+        self.assertTrue(res["reset_isolation_verified"], res)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            res["checks"]["response_cancellation_and_recovery"]["cancel_turn_status"],
+            "cancelled",
+        )
+        self.assertTrue(res["checks"]["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"])
+        self.assertTrue(res["checks"]["session_reset_epoch_isolation"]["reset_event_received"])
+        self.assertTrue(res["checks"]["session_reset_epoch_isolation"]["negative_leakage_ok"])
+        self.assertEqual(
+            set(res["checks"].keys()),
+            {
+                "ordered_frames_and_real_adapter_prefill",
+                "drop_stale_frame_backpressure",
+                "response_cancellation_and_recovery",
+                "session_reset_epoch_isolation",
+                "audio_interleave_and_cache_turnover",
+            },
+        )
+        for name, row in res["checks"].items():
+            with self.subTest(check=name):
+                self.assertTrue(row["ok"], row)
+
+    def test_795_wave_dm_real_universal_server_http_and_sse_vision_telemetry(self) -> None:
+        """End-to-end Suite B + headers/vision_meta/timings against real local universal_server.py."""
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        all_toks = ocr_fx.expected_tokens + photo_fx.expected_tokens
+        token_hints = {
+            9: " ".join(all_toks),
+            4: " ".join(all_toks).lower(),
+            1: " ".join(all_toks).lower(),
+        }
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-wave-dm-http-0",
+            pid=9401,
+            tok=tok,
+            token_hint_by_cap=token_hints,
+            max_cache_pictures=32,
+        )
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(eng)
+        server_url = f"http://{addr}"
+
+        try:
+            # 1. Run Suite B with require_http_stage_telemetry=True in BOTH SSE and non-SSE modes!
+            for stream_http in (True, False):
+                with self.subTest(stream_http=stream_http):
+                    # Fresh worker cache per mode so fresh-probe cache check stays clean
+                    eng._host_cache.clear()
+                    eng._host_cache_bytes = 0
+                    cli = bv.EnginePipeClient(
+                        ["stub"],
+                        transport=harness._OfflineMiniCpmOPipeTransport(tok=tok, token_hint_by_cap=token_hints),
+                        vision_framing="minicpmo5",
+                    )
+                    try:
+                        sb = harness.run_suite_b_795_per_cap(
+                            cli,
+                            server_url=server_url,
+                            caps=(1, 4, 9),
+                            require_http_stage_telemetry=True,
+                            stream_http=stream_http,
+                        )
+                    finally:
+                        cli.close()
+
+                    self.assertTrue(sb["ok"], sb)
+                    self.assertTrue(sb["all_records_ok"])
+                    self.assertTrue(sb["http_cap_scaling_ok"])
+                    http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+                    self.assertEqual(len(http_recs), 6)  # 3 caps x 2 fixtures
+                    by_cap: dict[int, list[dict]] = {1: [], 4: [], 9: []}
+                    for r in http_recs:
+                        by_cap[r["cap"]].append(r)
+                        self.assertEqual(r["observed_effective_cap"], r["cap"])
+                        self.assertEqual(r["rows"], harness.EXPECTED_1080P_CAP_ROWS[r["cap"]])
+                        self.assertEqual(r["chunks"], harness.EXPECTED_1080P_CAP_CHUNKS[r["cap"]])
+                        self.assertIs(r["cached"], False)
+                        # Worker did not emit vit_ms= -> vit_only_fps MUST remain None (zero guessing!)
+                        self.assertIsNone(r["vit_gpu_ms"])
+                        self.assertIsNone(r["vit_only_fps"])
+                        # Real worker-measured encode, fed, ttft, and done timings MUST be populated!
+                        self.assertIsNotNone(r["engine_encode_ms"])
+                        self.assertIsNotNone(r["engine_encode_fps"])
+                        self.assertIsNotNone(r["arrival_to_fed_ms"])
+                        self.assertIsNotNone(r["raw_frame_e2e_fed_fps"])
+                        self.assertIsNotNone(r["ttft_ms"])
+                        self.assertIsNotNone(r["committed_turn_done_fps"])
+                        self.assertTrue(r["gates"]["record_ok"], r["gates"])
+                    # Verify prompt_tokens strictly grow with cap (66 < 246 < 578)
+                    self.assertLess(by_cap[1][0]["prompt_tokens"], by_cap[4][0]["prompt_tokens"])
+                    self.assertLess(by_cap[4][0]["prompt_tokens"], by_cap[9][0]["prompt_tokens"])
+
+            # 2. Verify X-Arcane-Vision-* headers & cached=True propagation on repeat request
+            data_url = harness._encode_minimal_ppm_data_url(ocr_fx.width, ocr_fx.height, ocr_fx.rgb_bytes)
+            r_warm = harness._http_chat_vision_request(
+                server_url,
+                image_data_url=data_url,
+                prompt="Repeat cached check",
+                max_slice_nums=4,
+                max_tokens=16,
+                stream=True,
+            )
+            self.assertEqual(r_warm["headers"].get("x-arcane-max-slice-nums"), "4")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-rows"), "246")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-chunks"), "66,60,60,60")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-cached"), "1")
+            self.assertIn("x-arcane-vision-encode-ms", r_warm["headers"])
+            self.assertNotIn("x-arcane-vision-vit-ms", r_warm["headers"])
+            self.assertIs(r_warm["vision_meta"].get("cached"), True)
+            self.assertEqual(r_warm["vision_meta"].get("rows"), 246)
+            self.assertIsNone(r_warm["vision_meta"].get("vit_gpu_ms"))
+
+            # 3. Verify optional worker vit_ms= propagation when worker explicitly emits it
+            orig_exchange = eng.exchange
+
+            def _exchange_with_vit(cmd_bytes: bytes) -> bytes:
+                out = orig_exchange(cmd_bytes)
+                if out.startswith(b"@@IMG ") and b"vit_ms=" not in out:
+                    out = out.rstrip(b"\n") + b" vit_ms=0.002\n"
+                return out
+
+            eng._host_cache.clear()
+            eng._host_cache_bytes = 0
+            eng.exchange = _exchange_with_vit  # type: ignore[method-assign]
+            try:
+                r_vit = harness._http_chat_vision_request(
+                    server_url,
+                    image_data_url=data_url,
+                    prompt="Vit timer check",
+                    max_slice_nums=1,
+                    max_tokens=16,
+                    stream=False,
+                )
+            finally:
+                eng.exchange = orig_exchange  # type: ignore[method-assign]
+            self.assertEqual(r_vit["vision_meta"].get("vit_gpu_ms"), 0.002)
+            self.assertEqual(r_vit["timings"].get("vit_gpu_ms"), 0.002)
+            self.assertEqual(r_vit["headers"].get("x-arcane-vision-vit-ms"), "0.0020")
+
+            # 4. Text-only OpenAI /v1/chat/completions must NOT emit vision_meta or X-Arcane-Vision-*
+            import http.client as _hc
+            conn = _hc.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10.0)
+            try:
+                body = json.dumps({
+                    "model": "MiniCPM-o-5.5",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "Hello text only"}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                txt_doc = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn("vision_meta", txt_doc)
+            self.assertNotIn("timings", txt_doc)
+            self.assertFalse(any(k.startswith("x-arcane-vision-") for k in hdrs))
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+    def test_wave_dq_797_default_require_shm_pipe_only_labeling_and_per_cap_continuation(self) -> None:
+        """#797 residual: default require_shm=True fails closed without SHM; pipe-only labels IS/SR unqualified."""
+        class _NoShmTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__(token_hint_by_cap={1: "cap1_body", 4: "cap4_body", 9: "cap9_body"})
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 shm_ring=0 g2=1\n"
+                )
+
+        for mode, kwargs, expect_ok in (
+            ("default", {}, False),
+            ("pipe_only", {"require_shm": False, "expected_continuation_by_cap": {1: "cap1_body", 4: "cap4_body", 9: "cap9_body"}}, True),
+            ("wrong_cont", {"require_shm": False, "expected_continuation_by_cap": {1: "MISSING_EXPECTED_TOKEN"}}, False),
+        ):
+            cli = bv.EnginePipeClient(["stub"], transport=_NoShmTransport(), vision_framing="minicpmo5")
+            try:
+                res = harness.run_suite_a_797_protocol(cli, **kwargs)
+            finally:
+                cli.close()
+            if mode == "default":
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["shm_qualified"])
+                self.assertEqual(res["qualification_level"], "pipe_only")
+                self.assertEqual(res["shm_is_sr_status"], "unqualified_missing_shm")
+            elif mode == "pipe_only":
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["qualification_level"], "pipe_only")
+                self.assertEqual(res["shm_is_sr_status"], "unqualified_missing_shm")
+            else:
+                self.assertFalse(res["ok"])
+
+    def test_wave_dq_795_isolated_nonempty_good_content_with_partial_telemetry_fails_closed(self) -> None:
+        """#795 residual: nonempty valid-OCR response with partial timings (only prompt_ms) MUST fail closed."""
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        good_text = " ".join(ocr_fx.expected_tokens + photo_fx.expected_tokens)
+        hints = {9: good_text, 4: good_text, 1: good_text}
+
+        # Valid nonempty OCR text + wall_ms + partial timings (`prompt_ms` ONLY — no arrival_to_fed_ms,
+        # no vision_encode_ms, no cap/chunks/rows/cached, no usage.prompt_tokens!)
+        def _partial_telemetry_good_text(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "timings": {"prompt_ms": 12.5},
+            }, {}
+
+        httpd, th, url = _start_minimal_http_json_server(_partial_telemetry_good_text)
+        cli = bv.EnginePipeClient(
+            ["stub"],
+            transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints),
+            vision_framing="minicpmo5",
+        )
+        try:
+            sb = harness.run_suite_b_795_per_cap(cli, server_url=url, caps=(1, 9), stream_http=False)
+        finally:
+            cli.close()
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+
+        self.assertFalse(sb["ok"])
+        self.assertFalse(sb["http_stage_telemetry_qualified"])
+        self.assertFalse(sb["http_cap_scaling_ok"])
+        http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+        self.assertEqual(len(http_recs), 4)
+        for r in http_recs:
+            self.assertTrue(r["gates"]["quality_ok"])  # Isolated: content quality PASSED!
+            self.assertIsNone(r["arrival_to_fed_ms"])  # prompt_ms MUST NOT substitute for arrival_to_fed_ms!
+            self.assertIsNone(r["cached"])
+            self.assertFalse(r["gates"]["cache_match_ok"])  # Unknown cached=None MUST FAIL!
+            self.assertFalse(r["gates"]["cap_match_ok"])
+            self.assertFalse(r["gates"]["telemetry_ok"])
+            self.assertFalse(r["gates"]["record_ok"])
+
+    def test_wave_dq_796_suite_c_marker_present_with_zero_cache_ops_fails_closed(self) -> None:
+        """#796 residual: engine advertising exact_slice_cache=1 without real cache hits MUST fail closed."""
+        class _FakeMarkerNoCacheTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 "
+                    b"shm_ring=1 exact_slice_cache=1 g2=1\n"
+                )
+
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                # Never cache: always drop existing entry so cached flag is never emitted!
+                self._cache.pop(key, None)
+                return super()._register_pic(key, width, height, cap, transport_tag)
+
+        class _RealMarkerAndCacheTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 "
+                    b"shm_ring=1 exact_slice_cache=1 g2=1\n"
+                )
+
+        cli_fake = bv.EnginePipeClient(["stub"], transport=_FakeMarkerNoCacheTransport(), vision_framing="minicpmo5")
+        try:
+            res_fake = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli_fake, allow_synthetic_mock=False
+            )
+        finally:
+            cli_fake.close()
+
+        self.assertTrue(res_fake["native_slice_cache_supported"])
+        self.assertFalse(res_fake["native_slice_cache_verified"])
+        self.assertEqual(res_fake["exact_cache_measured_hits"], 0)
+        self.assertEqual(len(res_fake["cohorts"]), 3)
+        self.assertFalse(res_fake["ok"])
+        self.assertIn("0 measured cache hits", res_fake["unsupported_reason"])
+
+        cli_real = bv.EnginePipeClient(["stub"], transport=_RealMarkerAndCacheTransport(), vision_framing="minicpmo5")
+        try:
+            res_real = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli_real, allow_synthetic_mock=False
+            )
+        finally:
+            cli_real.close()
+
+        self.assertTrue(res_real["native_slice_cache_supported"])
+        self.assertTrue(res_real["native_slice_cache_verified"])
+        self.assertFalse(res_real["per_slice_cache_verified"])
+        self.assertEqual(res_real["cache_granularity"], "whole_image_key_repeat")
+        self.assertEqual(res_real["parity_basis"], "rows_chunks_token_ids")
+        self.assertIsNone(res_real["cohorts"][1]["summary"]["memcmp_parity_vs_full_all_frames"])
+        self.assertTrue(res_real["cohorts"][1]["summary"]["rows_chunks_token_parity_vs_full"])
+        self.assertEqual(res_real["exact_cache_measured_hits"], 2)
+        self.assertTrue(res_real["exact_cache_parity_ok"])
+        self.assertEqual(len(res_real["cohorts"]), 3)
+        self.assertTrue(res_real["ok"])
+
+    def test_wave_dt_796_suite_d_absent_inspector_reports_unknown_and_not_proven(self) -> None:
+        """#796 residual: live Suite D without engine_inspector reports unknown/unverified prompt-ID proof."""
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-w75m5m-live-ws-no-insp",
+            pid=9302,
+            tok=tok,
+            max_cache_pictures=16,
+        )
+
+        def _adapter_factory(sid: str) -> ovp.OmniVideoCallbacks:
+            return us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok).as_callbacks()
+
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(
+            eng, omni_video_pipeline_factory=_adapter_factory
+        )
+        try:
+            res = harness.run_suite_d_796_realtime_ws(
+                server_url=f"http://{addr}",
+                allow_offline_stub=False,
+                engine_inspector=None,
+            )
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+        self.assertTrue(res["cancel_verified"])
+        self.assertTrue(res["reset_isolation_verified"])
+        self.assertFalse(res["prompt_id_proof_verified"])
+        self.assertIsNone(res["checks"]["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"])
+        self.assertIsNone(res["checks"]["session_reset_epoch_isolation"]["negative_leakage_ok"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

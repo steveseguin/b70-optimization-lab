@@ -326,7 +326,7 @@ if [[ -f "$ENG_ROOT/serve/tts_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/tts_helper_server.py" "$STAGE/serve/tts_helper_server.py"
   chmod 0755 "$STAGE/serve/tts_helper_server.py"
 fi
-for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py; do
   if [[ -f "$ENG_ROOT/serve/$helper_mod" ]]; then
     cp -p "$ENG_ROOT/serve/$helper_mod" "$STAGE/serve/$helper_mod"
     chmod 0644 "$STAGE/serve/$helper_mod"
@@ -433,7 +433,7 @@ import importlib, sys
 from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"):
     if (serve_dir / f"{mod_name}.py").is_file():
         importlib.import_module(mod_name)
 PY
@@ -537,6 +537,8 @@ manifest = {
     "arcane_voice": (stage / "bin" / "arcane-voice").is_file(),
     "studio_residency": (stage / "serve" / "residency.py").is_file(),
     "realtime_bridge": (stage / "serve" / "realtime_bridge.py").is_file(),
+    "vision_shm_ring": (stage / "serve" / "vision_shm_ring.py").is_file(),
+    "omni_vision_policy": (stage / "serve" / "omni_vision_policy.py").is_file(),
     "ltx25": (stage / "bin" / "arcane_ltx25").is_file(),
     "minimax_h3": (stage / "bin" / "arcane_minimax_h3").is_file(),
     "tensor_parallel": [1, 2, 4, 6],
@@ -550,7 +552,10 @@ manifest = {
     "gguf_architectures": [
         "qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe",
         "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe",
-        "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"
+        "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "nemochonk"
+    ],
+    "vision_architectures": [
+        "muse-glimmer", "qwen4exp", "qwen35", "qwen35moe", "gemma4", "inkling2", "lfm2", "minicpm5"
     ],
     "supported_quants": [
         "XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q3_K", "Q2_K", "Q2_0",
@@ -579,6 +584,8 @@ manifest = {
         **({"residency": finfo("serve/residency.py")} if (stage / "serve/residency.py").is_file() else {}),
         **({"ws_stdlib": finfo("serve/ws_stdlib.py")} if (stage / "serve/ws_stdlib.py").is_file() else {}),
         **({"realtime_bridge": finfo("serve/realtime_bridge.py")} if (stage / "serve/realtime_bridge.py").is_file() else {}),
+        **({"vision_shm_ring": finfo("serve/vision_shm_ring.py")} if (stage / "serve/vision_shm_ring.py").is_file() else {}),
+        **({"omni_vision_policy": finfo("serve/omni_vision_policy.py")} if (stage / "serve/omni_vision_policy.py").is_file() else {}),
         **({"tts_browser_demo": finfo("serve/examples/tts_browser_demo.html")} if (stage / "serve/examples/tts_browser_demo.html").is_file() else {}),
         **({"studio_config_example": finfo("serve/examples/arcane-studio.example.json")} if (stage / "serve/examples/arcane-studio.example.json").is_file() else {}),
         **({"studio_phase3_example": finfo("serve/examples/arcane-studio.phase3.example.json")} if (stage / "serve/examples/arcane-studio.phase3.example.json").is_file() else {}),
@@ -623,7 +630,7 @@ fi
 if [[ -f "$UNP/serve/tts_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/tts_helper_server.py"
 fi
-for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py; do
   if [[ -f "$UNP/serve/$helper_mod" ]]; then
     python3 -m py_compile "$UNP/serve/$helper_mod"
   fi
@@ -634,7 +641,7 @@ from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
 loaded = {}
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"):
     if (serve_dir / f"{mod_name}.py").is_file():
         loaded[mod_name] = importlib.import_module(mod_name)
 ex_dir = serve_dir / "examples"

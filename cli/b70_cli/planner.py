@@ -146,6 +146,8 @@ class LaunchOptions:
     port: int = 8001
     use_drafter: bool = True
     use_vision: bool | str = False  # CLI and daemon opt into "auto".
+    use_omni: bool = False          # Native omni towers (e.g. MiniCPM-o 5.5 vision + audio + tts + token2wav)
+    max_slice_nums: int | None = None  # MiniCPM-o 5.5 vision slice cap 1..9 (None = quality-first default 9)
     ctxkeeper: bool = False
     ctxkeeper_port: int | None = None
     ctxkeeper_budget: int = 24576
@@ -572,6 +574,19 @@ _MUSE_MULTISLOT_POLICY_CAP = 16            # Hard policy ceiling for Muse Glimme
 # Observed worker capability markers embedded in b70_engine usage/error strings:
 # Wave-2AN embeds "2..8"; Wave-P1A embeds "2..16".
 _MUSE_MULTISLOT_MARKERS = {b"--slots 2..8 and no --draft": 8, b"--slots 2..16 and no --draft": 16}
+# Exact strings compiled ONLY under #ifdef B70_XE_LPG in arcane/tools/b70_engine.cpp.
+# Universal Xe2 B70 binaries unconditionally contain unrelated env/device strings such as
+# "B70_XE_LPG_FULL_TILES", "B70_XE_LPG_Q8_R4", and "Xe-LPG" (#745), so never match bare xe-lpg/xe_lpg.
+_XE_LPG_WORKER_MARKERS = (
+    b"Arcane Xe-LPG SIMD worker",
+    b"muse-glimmer (text; --slots 1)",
+    b"Xe-LPG worker does not support",
+    b"Xe-LPG does not support --dflash or MTP",
+    b"Xe-LPG gemma4 runs one sequence",
+    b"B70_MUSE_GLOBAL_KV_FP4=1 is not available on Xe-LPG",
+    b"No MoE, MTP or --dflash directories on Xe-LPG.",
+    b"No MoE GGUFs and no speculative drafters (--draft, --dflash, --mtp, --spec) on Xe-LPG.",
+)
 _MUSE_SERVER_SLOTS_MSG_RE = re.compile(r"--slots\s+2\.\.(\d+)")
 
 
@@ -749,13 +764,12 @@ def _muse_worker_capability(engine_bin: Path, worker_root: Path | None) -> _Muse
                 tail = b""
                 while chunk := fh.read(1024 * 1024):
                     data = tail + chunk
-                    low = data.lower()
-                    if b"xe-lpg" in low or b"xe_lpg" in low:
+                    if any(marker in data for marker in _XE_LPG_WORKER_MARKERS):
                         return _MuseWorkerCapability(effective_cap=0, xe_lpg=True)
                     for marker, slots in _MUSE_MULTISLOT_MARKERS.items():
                         if marker in data:
                             observed_markers.add(slots)
-                    tail = data[-64:]
+                    tail = data[-128:]
     except OSError as exc:
         return _MuseWorkerCapability(effective_cap=0, error=f"cannot inspect worker binary {engine_bin}: {exc}")
 
@@ -956,6 +970,25 @@ def _muse_server_capability(server_py: Path, server_root: Path | None) -> _MuseS
     )
 
 
+def _resolve_server_root_for_binary(engine_bin: Path, fallback: Path) -> Path:
+    """Locate the matching Arcane bundle/checkout root containing serve/universal_server.py for a direct binary path."""
+    resolved = engine_bin.resolve()
+    candidates: list[Path] = []
+    for cand in (
+        engine_bin.parent.parent,
+        engine_bin.parent.parent.parent,
+        resolved.parent.parent,
+        resolved.parent.parent.parent,
+        Path(__file__).resolve().parents[2] / "arcane",
+    ):
+        if cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        if (cand / "serve" / "universal_server.py").is_file():
+            return cand
+    return fallback
+
+
 def _muse_multislot_pair_capabilities(
     engine_root: Path | None,
 ) -> tuple[_MuseWorkerCapability, _MuseServerCapability, Path | None, Path | None]:
@@ -963,12 +996,19 @@ def _muse_multislot_pair_capabilities(
     if engine_root is None:
         return _MuseWorkerCapability(effective_cap=0), _MuseServerCapability(effective_cap=0), None, None
     engine_root = Path(engine_root)
-    engine_bin = universal_engine_binary(engine_root)
-    worker_root = _muse_worker_root(engine_root, engine_bin)
-    server_py = engine_root / "serve" / "universal_server.py"
+    if engine_root.is_file():
+        # Callers may pass an explicit worker binary path (e.g. arcane/build/b70_engine) directly.
+        engine_bin = engine_root.expanduser().absolute()
+        worker_root = engine_bin.parent.parent if engine_bin.parent.name in ("bin", "build") else engine_bin.parent
+        server_root = _resolve_server_root_for_binary(engine_bin, worker_root)
+    else:
+        engine_bin = universal_engine_binary(engine_root)
+        worker_root = _muse_worker_root(engine_root, engine_bin)
+        server_root = engine_root
+    server_py = server_root / "serve" / "universal_server.py"
     return (
         _muse_worker_capability(engine_bin, worker_root),
-        _muse_server_capability(server_py, engine_root),
+        _muse_server_capability(server_py, server_root),
         engine_bin,
         server_py,
     )
@@ -1129,19 +1169,53 @@ def _server_supports_tool_dialect(server_py: Path, dialect: str) -> tuple[bool, 
     )
 
 
-def _server_supports_flag(server_py: Path, flag: str) -> bool:
+_SERVER_FLAG_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
+def _server_declared_flags(server_py: Path) -> frozenset[str]:
     if not server_py.is_file():
-        return False
+        return frozenset()
     try:
-        tree = ast.parse(server_py.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeError):
-        return False
-    return _server_supports_flag_ast(tree, flag)
+        text = server_py.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return frozenset()
+    key = (str(server_py), len(text), hash(text))
+    cached = _SERVER_FLAG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return frozenset()
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            options = {arg.value for arg in node.args
+                       if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+            flags.update(options)
+            if any(
+                kw.arg == "action" and (
+                    isinstance(kw.value, ast.Attribute) and kw.value.attr == "BooleanOptionalAction"
+                    or isinstance(kw.value, ast.Name) and kw.value.id == "BooleanOptionalAction"
+                ) for kw in node.keywords
+            ):
+                for opt in list(options):
+                    if opt.startswith("--") and not opt.startswith("--no-"):
+                        flags.add("--no-" + opt[2:])
+    result = frozenset(flags)
+    if len(_SERVER_FLAG_CACHE) > 64:
+        _SERVER_FLAG_CACHE.clear()
+    _SERVER_FLAG_CACHE[key] = result
+    return result
+
+
+def _server_supports_flag(server_py: Path, flag: str) -> bool:
+    return flag in _server_declared_flags(server_py)
 
 
 def _preflight_universal_bundle(
     entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool, draft: bool = False,
-    muse_tp: bool = False,
+    muse_tp: bool = False, omni: bool = False,
 ) -> None:
     """Probe the selected bundle, which can be older than the catalog or a local build."""
     arch = entry.architecture.lower()
@@ -1175,6 +1249,10 @@ def _preflight_universal_bundle(
     if muse_tp and arch == "muse-glimmer":
         engine["Muse tensor parallel"] = (b"muse-glimmer-tp",)
         server["Muse tensor parallel"] = "Muse Glimmer needs 1, 2 or 4 cards per replica"
+    if omni:
+        engine["MiniCPM-o audio (--audio)"] = (b"B70_QWEN35_AUDIO_PATH", b"--audio")
+        engine["MiniCPM-o TTS (--tts)"] = (b"B70_QWEN35_TTS_PATH", b"--tts")
+        engine["MiniCPM-o token2wav (--token2wav)"] = (b"B70_QWEN35_TOKEN2WAV_DIR", b"--token2wav")
     if not engine and not server:
         return
 
@@ -1184,7 +1262,7 @@ def _preflight_universal_bundle(
         check_server = arch == "muse-glimmer" and (draft or muse_tp)
         if engine_bin.is_file() and engine_bin.stat().st_size:
             with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
-                if image[:4] == b"\x7fELF":
+                if image[:4] == b"\x7fELF" or image[:2] == b"MZ":
                     check_server = True
                     for name, markers in engine.items():
                         if not any(image.find(marker) >= 0 for marker in markers):
@@ -1735,7 +1813,84 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
     return root, unified, unified is not None and inkling_native_serve_supported(root)
 
 
+def _is_minicpmo55_entry(entry: ModelEntry) -> bool:
+    """Identify MiniCPM-o 5.5 (4-tower Qwen3.5-MoE omni stack, 16-bit KV default in Balanced)."""
+    arch_low = str(getattr(entry, "architecture", "") or "").lower()
+    if arch_low == "minicpmo55":
+        return True
+    if getattr(entry, "modality", "") == "omni" and arch_low in ("qwen35", "qwen35moe"):
+        return True
+    for raw in (
+        getattr(entry, "id", "") or "",
+        getattr(entry, "name", "") or "",
+        getattr(entry, "local_path", "") or "",
+        getattr(entry, "vision_path", "") or "",
+    ):
+        low = str(raw).lower()
+        if "minicpm-o" in low or "minicpmo" in low:
+            return True
+    return False
+
+
+def _minicpmo55_omni_sidecars(entry: ModelEntry) -> dict[str, Path | None]:
+    """Locate canonical MiniCPM-o 5.5 omni tower files (audio, tts, tts_projector, token2wav dir) on Linux & Windows."""
+    out: dict[str, Path | None] = {"audio": None, "tts": None, "tts_projector": None, "token2wav": None}
+    if not entry.local_path:
+        return out
+    model_dir = Path(entry.local_path).expanduser().resolve().parent
+    files = list(getattr(entry, "files", None) or ())
+
+    def _find_exact_role_file(
+        role: str,
+        canonical_names: tuple[str, ...],
+        fallback_subdir: str,
+        *,
+        exclude_substrings: tuple[str, ...] = (),
+        require_substrings: tuple[str, ...] = (),
+    ) -> Path | None:
+        matched_specs = []
+        for spec in files:
+            if spec.role != role:
+                continue
+            low = spec.filename.lower()
+            if exclude_substrings and any(sub in low for sub in exclude_substrings):
+                continue
+            if require_substrings and not all(sub in low for sub in require_substrings):
+                continue
+            matched_specs.append(spec)
+        for spec in matched_specs:
+            for cand in (
+                (model_dir / spec.hf_subdir / spec.filename) if spec.hf_subdir else None,
+                model_dir / spec.filename,
+            ):
+                if cand is not None and cand.is_file():
+                    return cand.resolve()
+        for name in canonical_names:
+            for cand in (model_dir / fallback_subdir / name, model_dir / name):
+                if cand.is_file():
+                    return cand.resolve()
+        return None
+
+    out["audio"] = _find_exact_role_file(
+        "audio", ("MiniCPM-o-5_5-audio-F16.gguf",), "audio", exclude_substrings=("projector",),
+    )
+    out["tts"] = _find_exact_role_file(
+        "tts", ("MiniCPM-o-5_5-tts-F16.gguf",), "tts", exclude_substrings=("projector",),
+    )
+    out["tts_projector"] = _find_exact_role_file(
+        "tts", ("MiniCPM-o-5_5-projector-F16.gguf",), "tts", require_substrings=("projector",),
+    )
+
+    t2w_required = ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf")
+    for cand_dir in (model_dir / "token2wav-gguf", model_dir):
+        if cand_dir.is_dir() and all((cand_dir / fname).is_file() for fname in t2w_required):
+            out["token2wav"] = cand_dir.resolve()
+            break
+    return out
+
+
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
+    is_minicpmo55 = _is_minicpmo55_entry(entry)
     if opts.kv is not None:
         if entry.architecture.lower() == DEEPSEEK41_ARCH:
             if opts.kv not in ("f16", "fp4"):
@@ -1745,8 +1900,25 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
                 raise ValueError("--kv for muse-glimmer must be f16 or q8_0")
             if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
                 raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
+        elif is_minicpmo55:
+            if opts.kv not in ("f16", "q8", "q8_0"):
+                raise ValueError("--kv for minicpm-o-5.5 must be f16 or q8_0")
+            if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
+                raise ValueError("minicpm-o-5.5 --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         elif _select_adapter(entry).name != "inkling2":
             raise ValueError("--kv overrides are supported for Inkling-2 only")
+    if type(opts.use_omni) is not bool:
+        raise ValueError("Invalid use_omni setting")
+    if opts.use_omni:
+        if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
+            raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
+        if opts.use_vision is False:
+            raise ValueError("--omni cannot be combined with --no-vision")
+    if opts.max_slice_nums is not None:
+        if type(opts.max_slice_nums) is not int or not 1 <= opts.max_slice_nums <= 9:
+            raise ValueError(f"--max-slice-nums must be an integer from 1 to 9 (got {opts.max_slice_nums!r})")
+        if not is_minicpmo55:
+            raise ValueError(f"--max-slice-nums is supported for MiniCPM-o 5.5 only (got '{entry.id}')")
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
         raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
     if (opts.xeh is not None or opts.prefill_borrow is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
@@ -1895,6 +2067,7 @@ class LaunchPlan:
     ctxkeeper_command: list[str] | None = None
     ctxkeeper_port: int | None = None
     vision_helper_card: int | None = None
+    host_cache_budget: dict[str, Any] | None = None
 
     def cleanup_temp_files(self) -> None:
         for filename in self.temp_files:
@@ -1919,6 +2092,13 @@ class WorkerHandle:
     observed_spec_kind: str | None = None
     observed_spec_depth: int | None = None
     confirmed_fidelity_badge: str | None = None
+    observed_vision: str | None = None
+    observed_audio: str | None = None
+    observed_tts: str | None = None
+    observed_token2wav: str | None = None
+    observed_max_slice_nums: int | None = None
+    observed_omni_video_streaming: bool | None = None
+    observed_native_omni: bool | None = None
 
     @property
     def alive(self) -> bool:
@@ -1932,6 +2112,56 @@ class WorkerHandle:
         if not self.plan.ctxkeeper_port:
             return None
         return f"http://127.0.0.1:{self.plan.ctxkeeper_port}"
+
+
+def _load_host_ram_module() -> Any:
+    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804)."""
+    serve_dir = Path(__file__).resolve().parents[2] / "arcane" / "serve"
+    if serve_dir.is_dir() and str(serve_dir) not in sys.path:
+        sys.path.append(str(serve_dir))
+    try:
+        import host_ram as _hr  # type: ignore
+        return _hr
+    except ImportError:
+        return None
+
+
+def evaluate_plan_host_cache_budget(
+    num_replicas: int,
+    plan_env: dict[str, str],
+    *,
+    kv: str = "",
+    ctx: int = 0,
+    environ: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Compute aggregate multi-replica host KV cache budget & optional warning for LaunchPlan (#804)."""
+    hr = _load_host_ram_module()
+    if hr is None:
+        return None, None
+    merged_env = dict(os.environ if environ is None else environ)
+    merged_env.update(plan_env)
+    mem_total_gib, mem_avail_gib = read_mem_gib()
+    total_mib = int(round(mem_total_gib * 1024)) if mem_total_gib > 0 else None
+    avail_mib = int(round(mem_avail_gib * 1024)) if mem_avail_gib > 0 else None
+    budget = hr.plan_multi_replica_host_cache(
+        num_replicas=max(1, num_replicas),
+        environ=merged_env,
+        mem_available_mib=avail_mib,
+        mem_total_mib=total_mib,
+        kv=kv,
+        ctx_tokens=ctx,
+    )
+    return budget.to_dict(), budget.warning
+
+
+def _append_warning(existing: str | None, extra: str | None) -> str | None:
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    if extra in existing:
+        return existing
+    return f"{existing}; {extra}"
 
 
 def select_cards(
@@ -2488,6 +2718,13 @@ class Inkling2Adapter:
             )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            max(1, len(cards)) if opts.profile == "concurrent" else 1,
+            env,
+            kv="q8_0" if mode.wide_q8 else "f16",
+            ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
             model_id=entry.id,
@@ -2511,6 +2748,7 @@ class Inkling2Adapter:
             temp_files=[],
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
 
@@ -2662,19 +2900,32 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--dflash-spec"):
                 raise ValueError("Installed Arcane bundle does not support --dflash-spec; update the B70 runtime release.")
 
+        is_minicpmo55 = _is_minicpmo55_entry(entry)
         quality_warning: str | None = None
-        if arch_low == "muse-glimmer":
+        if arch_low == "muse-glimmer" or is_minicpmo55:
+            kv_label = "muse-glimmer" if arch_low == "muse-glimmer" else "minicpm-o-5.5"
             if opts.kv not in (None, "f16", "q8", "q8_0"):
-                raise ValueError(f"--kv for muse-glimmer must be f16 or q8_0 (got {opts.kv!r})")
+                raise ValueError(f"--kv for {kv_label} must be f16 or q8_0 (got {opts.kv!r})")
             if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
-                raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
+                raise ValueError(f"{kv_label} --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         if opts.quality == "lossless":
             kv_arg = "f16"
             mode_arg = "lossless"
             effective_quality = "lossless"
             fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
-        elif arch_low == "muse-glimmer":
-            mode_arg = effective_quality = opts.quality
+        elif arch_low == "muse-glimmer" or is_minicpmo55:
+            if opts.quality == "speed" and is_minicpmo55:
+                if opts.strict_quality:
+                    raise ValueError(
+                        "Engine 'b70-universal' supports lossless (FP16 KV) and balanced (FP16 KV default) "
+                        "for minicpm-o-5.5; speed tier is qwen4exp-only (--strict-quality set)."
+                    )
+                mode_arg = effective_quality = "balanced"
+                quality_warning = (
+                    "minicpm-o-5.5 runs 'balanced' with FP16 KV by default for --quality speed."
+                )
+            else:
+                mode_arg = effective_quality = opts.quality
             if opts.kv in ("q8", "q8_0"):
                 kv_arg = "q8_0"
                 fidelity_badge = f"{mode_arg.upper()} | Q8_0 KV | Arcane Xe2"
@@ -2906,14 +3157,35 @@ class B70UniversalAdapter:
                 if not _server_supports_flag(server_py, "--spec"):
                     raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
                 cmd.extend(["--spec", str(muse_depth)])
+        if opts.use_omni:
+            if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
+                raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
+            if opts.use_vision is False:
+                raise ValueError("--omni cannot be combined with --no-vision")
+            if eff_slots != 1:
+                raise ValueError(
+                    f"--omni runs one sequence per replica (--slots 1); got {eff_slots} slots. "
+                    "Use --profile single/long-ctx, or --slots 1."
+                )
+            omni_widths = [len(g.split(",")) for g in replica_groups] if replica_groups else [len(cards)]
+            if any(w > 1 for w in omni_widths):
+                raise ValueError(
+                    "--omni runs on one card per replica (--card N); multi-card TP is not supported with --tts/--token2wav"
+                )
+            if (draft_path is not None or eff_dflash is not None or opts.dflash_spec is not None
+                    or (eff_mtp is not None and eff_mtp > 0) or (opts.lookup is not None and opts.lookup > 0)):
+                raise ValueError(
+                    "--omni cannot be combined with --draft, --dflash, --dflash-spec, --mtp > 0 or --lookup > 0"
+                )
         native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
-        if opts.use_vision is True and not native_vision:
+        eff_vision_opts = replace(opts, use_vision=True) if opts.use_omni else opts
+        if eff_vision_opts.use_vision is True and not native_vision:
             raise ValueError(
                 "--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, "
                 "LFM2-VL or muse-glimmer); "
                 f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
             )
-        projector = _vision_projector(entry, opts, eligible=native_vision and eff_slots == 1)
+        projector = _vision_projector(entry, eff_vision_opts, eligible=native_vision and eff_slots == 1)
         if projector:
             if eff_slots != 1:
                 raise ValueError(
@@ -2922,11 +3194,40 @@ class B70UniversalAdapter:
                 )
             if _server_supports_flag(server_py, "--vision"):
                 cmd.extend(["--vision", str(projector.resolve())])
-            elif opts.use_vision is True:
+            elif eff_vision_opts.use_vision is True:
                 raise ValueError(f"Installed Arcane bundle does not support --vision. {BUNDLE_UPGRADE}")
+        if is_minicpmo55 and "--vision" in cmd:
+            target_slices = 9 if opts.max_slice_nums is None else opts.max_slice_nums
+            if _server_supports_flag(server_py, "--max-slice-nums"):
+                cmd.extend(["--max-slice-nums", str(target_slices)])
+            elif opts.max_slice_nums is not None:
+                raise ValueError(
+                    f"Installed universal_server.py does not support --max-slice-nums. {BUNDLE_UPGRADE}"
+                )
+        elif opts.max_slice_nums is not None:
+            raise ValueError("--max-slice-nums requires MiniCPM-o 5.5 with native --vision enabled")
+
+        omni_attached = False
+        if opts.use_omni:
+            sidecars = _minicpmo55_omni_sidecars(entry)
+            missing_towers = [k for k in ("audio", "tts", "tts_projector", "token2wav") if sidecars[k] is None]
+            if missing_towers:
+                raise ValueError(
+                    f"--omni for '{entry.id}' requires local {', '.join(missing_towers)} sidecars; "
+                    f"run: b70 pull {entry.id} --omni"
+                )
+            for flag, key in (("--audio", "audio"), ("--tts", "tts"), ("--token2wav", "token2wav")):
+                tower_path = sidecars[key]
+                if tower_path is not None:
+                    if not _server_supports_flag(server_py, flag):
+                        raise ValueError(
+                            f"Installed universal_server.py does not support {flag} for --omni. {BUNDLE_UPGRADE}"
+                        )
+                    cmd.extend([flag, str(tower_path)])
+            omni_attached = True
         _preflight_universal_bundle(
             entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
-            draft=draft_path is not None, muse_tp=muse_tp,
+            draft=draft_path is not None, muse_tp=muse_tp, omni=omni_attached,
         )
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
@@ -2973,6 +3274,10 @@ class B70UniversalAdapter:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
             extra_lbl.append(f"lookup={opts.lookup}")
+        if omni_attached:
+            extra_lbl.append("omni")
+        if is_minicpmo55 and "--vision" in cmd:
+            extra_lbl.append(f"max_slice_nums={9 if opts.max_slice_nums is None else opts.max_slice_nums}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
 
         num_replicas = max(1, len(replica_groups))
@@ -2982,6 +3287,10 @@ class B70UniversalAdapter:
             topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
             topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            num_replicas, env, kv=kv_arg, ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
         return LaunchPlan(
@@ -3005,6 +3314,7 @@ class B70UniversalAdapter:
             cwd=str(engine_dir),
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
     @staticmethod
@@ -3391,6 +3701,10 @@ class B70UniversalAdapter:
                     f"{extra})")
         if warnings:
             quality_warning = " ".join(warnings)
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            1, env, kv=kv_value, ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
             model_id=entry.id,
@@ -3413,6 +3727,7 @@ class B70UniversalAdapter:
             cwd=str(engine_dir),
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
 
@@ -4593,6 +4908,19 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
     obs_depth = data.get("observed_spec_depth") if type(data.get("observed_spec_depth")) is int else None
     handle.observed_spec_kind = obs_kind
     handle.observed_spec_depth = obs_depth
+    handle.observed_vision = data.get("vision") if isinstance(data.get("vision"), str) and data.get("vision") else None
+    audio_val = data.get("native_audio") if isinstance(data.get("native_audio"), str) else data.get("audio")
+    handle.observed_audio = audio_val if isinstance(audio_val, str) and audio_val else None
+    tts_val = data.get("native_tts") if isinstance(data.get("native_tts"), str) else None
+    handle.observed_tts = tts_val if isinstance(tts_val, str) and tts_val else None
+    t2w_val = data.get("native_token2wav") if isinstance(data.get("native_token2wav"), str) else data.get("token2wav")
+    handle.observed_token2wav = t2w_val if isinstance(t2w_val, str) and t2w_val else None
+    ms_default = data.get("vision_max_slice_nums_default")
+    handle.observed_max_slice_nums = ms_default if type(ms_default) is int else None
+    ovs = data.get("omni_video_streaming")
+    handle.observed_omni_video_streaming = ovs if type(ovs) is bool else None
+    nomni = data.get("native_omni")
+    handle.observed_native_omni = nomni if type(nomni) is bool else None
     cmd = handle.plan.command
     req_lookup = None
     if "--lookup" in cmd:

@@ -2754,7 +2754,8 @@ inline void launch_gqa_attn_impl(
     if (launch_gqa_splitk_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
-            split_scratch, split_scratch_floats, plan.splitk, ::b70::prof_emit, plan.splitk_esimd)) {
+            split_scratch, split_scratch_floats, plan.splitk, ::b70::prof_emit, plan.splitk_esimd,
+            plan.splitk_esimd && plan.splitk_dpas)) {
         return;
     }
 #endif

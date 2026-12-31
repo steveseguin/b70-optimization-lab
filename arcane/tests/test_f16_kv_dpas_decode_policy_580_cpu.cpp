@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -35,8 +36,8 @@ void test_default_off_and_invariance_gates() {
     check(parse_f16_kv_dpas_env("1"), "#580: env 1 -> ON");
     check(parse_f16_kv_dpas_env("yes"), "#580: env yes -> ON");
 
-    // Default-OFF rejects even ideal Muse global HD=128 G=8 shape.
-    DecodeShape muse_global{16, 2, 128, 1, 65536, 0, QualityLane::Balanced, KvDtype::Fp16};
+    // Default-OFF rejects even ideal Muse global HD=128 TP1 32Q/2KV (G=16) shape.
+    DecodeShape muse_global{32, 2, 128, 1, 65536, 0, QualityLane::Balanced, KvDtype::Fp16};
     const auto r_off = select_direct_f16_kv_dpas(muse_global, def);
     check(!r_off.use_direct_f16_dpas && r_off.reason == RejectReason::DisabledByPolicy,
           "#580: default-OFF rejects ideal shape cleanly");
@@ -53,24 +54,51 @@ void test_default_off_and_invariance_gates() {
     check(select_direct_f16_kv_dpas(q8_s, on).reason == RejectReason::NonFp16KvForbidden,
           "#580: FP4 KV rejected fail-closed");
 
-    // Strict Lossless gate: 1-plane DPAS forbidden in Lossless by default; explicit 2-plane opt-in sets uses_two_plane_q.
+    // Strict Lossless gate: unconditionally rejected until an actual compiled 0-ULP kernel is wired.
     DecodeShape ll_s = muse_global;
     ll_s.quality = QualityLane::Lossless;
-    check(select_direct_f16_kv_dpas(ll_s, on).reason == RejectReason::LosslessExactGuard,
-          "#580: Lossless forbids 1-plane direct F16 DPAS by default");
-    PolicyConfig on_ll2 = on;
-    on_ll2.allow_lossless_2plane = true;
-    const auto r_ll2 = select_direct_f16_kv_dpas(ll_s, on_ll2);
-    check(r_ll2.use_direct_f16_dpas && r_ll2.uses_two_plane_q,
-          "#580: explicit 2-plane Lossless contract admitted with uses_two_plane_q=true");
+    check(!select_direct_f16_kv_dpas(ll_s, on).use_direct_f16_dpas &&
+              select_direct_f16_kv_dpas(ll_s, on).reason == RejectReason::LosslessExactGuard,
+          "#580: Lossless unconditionally rejected fail-closed");
 
-    // Invalid shapes (non-divisible GQA, zero/negative dims) rejected fail-closed!
+    // Invalid shapes (non-divisible GQA, zero/negative dims, active_m > 16, overflow) rejected fail-closed!
     check(select_direct_f16_kv_dpas(DecodeShape{15, 4, 128, 1, 16384, 0, QualityLane::Balanced, KvDtype::Fp16}, on)
               .reason == RejectReason::InvalidShape,
           "#580: non-divisible n_heads/n_kv_heads rejected");
-    check(select_direct_f16_kv_dpas(DecodeShape{16, 2, 128, 0, 16384, 0, QualityLane::Balanced, KvDtype::Fp16}, on)
+    check(select_direct_f16_kv_dpas(DecodeShape{32, 2, 128, 0, 16384, 0, QualityLane::Balanced, KvDtype::Fp16}, on)
               .reason == RejectReason::InvalidShape,
           "#580: active_m=0 rejected");
+    check(select_direct_f16_kv_dpas(DecodeShape{32, 2, 128, -1, 16384, 0, QualityLane::Balanced, KvDtype::Fp16}, on)
+              .reason == RejectReason::InvalidShape,
+          "#580: active_m=-1 rejected");
+    check(select_direct_f16_kv_dpas(DecodeShape{32, 2, 128, 17, 16384, 0, QualityLane::Balanced, KvDtype::Fp16}, on)
+              .reason == RejectReason::InvalidShape,
+          "#580: active_m=17 rejected (> kMaxActiveM=16)");
+    check(select_direct_f16_kv_dpas(DecodeShape{32, 2, 128, std::numeric_limits<int>::max(), 16384, 0,
+                                                QualityLane::Balanced, KvDtype::Fp16}, on)
+              .reason == RejectReason::InvalidShape,
+          "#580: active_m=INT_MAX rejected without overflow");
+    check(select_direct_f16_kv_dpas(DecodeShape{std::numeric_limits<int>::max(), 1, 128, 16, 16384, 0,
+                                                QualityLane::Balanced, KvDtype::Fp16}, on)
+              .reason == RejectReason::InvalidShape,
+          "#580: n_heads=INT_MAX * M=16 rejected without overflow");
+
+    // Explicit SWA/windowed rejection (even when swa_window >= 4096 / >= 32768!).
+    const auto swa_2k = select_direct_f16_kv_dpas(
+        DecodeShape{32, 2, 128, 1, 131072, 2048, QualityLane::Balanced, KvDtype::Fp16}, on);
+    check(!swa_2k.use_direct_f16_dpas && swa_2k.effective_kv_len == 2048 &&
+              swa_2k.reason == RejectReason::WindowedAttentionForbidden,
+          "#580: SWA-2048 explicitly rejected (WindowedAttentionForbidden)");
+    const auto swa_4k = select_direct_f16_kv_dpas(
+        DecodeShape{32, 2, 128, 1, 131072, 4096, QualityLane::Balanced, KvDtype::Fp16}, on);
+    check(!swa_4k.use_direct_f16_dpas && swa_4k.effective_kv_len == 4096 &&
+              swa_4k.reason == RejectReason::WindowedAttentionForbidden,
+          "#580: SWA-4096 explicitly rejected (not admitted via min_kv_len_hd128)");
+    const auto swa_64k = select_direct_f16_kv_dpas(
+        DecodeShape{32, 2, 128, 1, 131072, 65536, QualityLane::Balanced, KvDtype::Fp16}, on);
+    check(!swa_64k.use_direct_f16_dpas && swa_64k.effective_kv_len == 65536 &&
+              swa_64k.reason == RejectReason::WindowedAttentionForbidden,
+          "#580: SWA-65536 explicitly rejected (global attention only)");
 }
 
 void test_arcane_model_shape_matrix() {
@@ -81,25 +109,42 @@ void test_arcane_model_shape_matrix() {
     PolicyConfig cfg_hd256 = cfg_hd128;
     cfg_hd256.allow_hd256_tiled = true;
 
-    // 1. Muse global layers (16Q/2KV -> G=8, HD=128): 100% DPAS utilization at M=1!
+    // 1. Muse global layers: TP1 32Q/2KV (G=16) and TP2 16Q/1KV (G=16), HD=128 -> 2 DPAS tiles @ M=1, 100% util!
     const auto muse_m1_short = select_direct_f16_kv_dpas(
-        DecodeShape{16, 2, 128, 1, 2048, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
+        DecodeShape{32, 2, 128, 1, 2048, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
     check(!muse_m1_short.use_direct_f16_dpas && muse_m1_short.reason == RejectReason::BelowContextCrossover,
-          "#580 Muse HD=128: short 2K ctx stays on SIMT split-K");
+          "#580 Muse TP1 HD=128: short 2K ctx stays on SIMT split-K");
 
     const auto muse_m1_swa = select_direct_f16_kv_dpas(
-        DecodeShape{16, 2, 128, 1, 131072, 2048, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
+        DecodeShape{32, 2, 128, 1, 131072, 2048, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
     check(!muse_m1_swa.use_direct_f16_dpas && muse_m1_swa.effective_kv_len == 2048 &&
-              muse_m1_swa.reason == RejectReason::BelowContextCrossover,
-          "#580 Muse SWA-2048: effective_kv_len capped by SWA window -> stays on SIMT");
+              muse_m1_swa.reason == RejectReason::WindowedAttentionForbidden,
+          "#580 Muse TP1 SWA-2048: explicitly rejected as windowed");
 
-    const auto muse_m1_deep = select_direct_f16_kv_dpas(
-        DecodeShape{16, 2, 128, 1, 131072, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
-    check(muse_m1_deep.use_direct_f16_dpas && muse_m1_deep.gqa_ratio == 8 &&
-              muse_m1_deep.aggregate_q_heads == 8 && muse_m1_deep.dpas_tiles_per_kv_head == 1 &&
-              std::fabs(muse_m1_deep.dpas_utilization - 1.0) < 1e-12 &&
-              std::fabs(muse_m1_deep.padding_waste) < 1e-12,
-          "#580 Muse global 131K M=1: 100% XMX utilization (0% waste), admitted!");
+    const auto muse_tp1_deep = select_direct_f16_kv_dpas(
+        DecodeShape{32, 2, 128, 1, 131072, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
+    check(muse_tp1_deep.use_direct_f16_dpas && muse_tp1_deep.gqa_ratio == 16 &&
+              muse_tp1_deep.aggregate_q_heads == 16 && muse_tp1_deep.dpas_tiles_per_kv_head == 2 &&
+              muse_tp1_deep.padded_q_rows == 16 &&
+              std::fabs(muse_tp1_deep.dpas_utilization - 1.0) < 1e-12 &&
+              std::fabs(muse_tp1_deep.padding_waste) < 1e-12,
+          "#580 Muse TP1 (32/2, G=16) 131K M=1: 2 DPAS tiles, 100% XMX util (0% waste), admitted!");
+
+    const auto muse_tp2_deep = select_direct_f16_kv_dpas(
+        DecodeShape{16, 1, 128, 1, 131072, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
+    check(muse_tp2_deep.use_direct_f16_dpas && muse_tp2_deep.gqa_ratio == 16 &&
+              muse_tp2_deep.aggregate_q_heads == 16 && muse_tp2_deep.dpas_tiles_per_kv_head == 2 &&
+              muse_tp2_deep.padded_q_rows == 16 &&
+              std::fabs(muse_tp2_deep.dpas_utilization - 1.0) < 1e-12 &&
+              std::fabs(muse_tp2_deep.padding_waste) < 1e-12,
+          "#580 Muse TP2 (16/1, G=16) 131K M=1: 2 DPAS tiles, 100% XMX util (0% waste), admitted!");
+
+    const auto muse_tp1_m16 = select_direct_f16_kv_dpas(
+        DecodeShape{32, 2, 128, 16, 131072, 0, QualityLane::Balanced, KvDtype::Fp16}, cfg_hd128);
+    check(muse_tp1_m16.use_direct_f16_dpas && muse_tp1_m16.aggregate_q_heads == 256 &&
+              muse_tp1_m16.dpas_tiles_per_kv_head == 32 &&
+              std::fabs(muse_tp1_m16.dpas_utilization - 1.0) < 1e-12,
+          "#580 Muse TP1 M=16 (upper bound): admitted with Q_eff=256, 32 DPAS tiles");
 
     // Muse 16/4 (G=4, HD=128): at 8K M=1 Q_eff=4 < 6 (rejected), at 64K M=1 Q_eff=4 >= 4 (admitted at 50% util),
     // and at 8K M=2 Q_eff=8 -> 100% util (admitted!).

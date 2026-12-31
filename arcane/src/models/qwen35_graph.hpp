@@ -3810,12 +3810,14 @@ private:
         uint64_t projector_id = 0;
         uint64_t used = 0;
         std::vector<int> chunk_counts;   // MiniCPM-o pictures: rows of the overview, then of each slice
+        int max_slice_nums = 9;   // matches minicpmo_vision::MAX_SLICES (literal for isolated struct Pic CI test)
         minicpmo_canvas::CanvasImageSpec canvas_spec;   // MiniCPM-o pictures: their Canvas M-RoPE layout
     };
     // Replaces the Qwen3-VL add_picture path; attach_minicpmo_vision sets it.
     std::function<void(int key, int w, int h, const std::string& path, std::string& reply)> picture_handler_;
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
     std::unique_ptr<minicpmo_vision::MiniCpmOVisionEncoder> minicpmo_vision_;   // instead of vision_; charges devs[0]
+    static_assert(minicpmo_vision::MAX_SLICES == 9);
     std::unique_ptr<minicpmo_audio::MiniCpmOAudioEncoder> minicpmo_audio_;      // charges devs[0]
     // Speech output. Device memory of devs[0]'s context (devs is declared earlier, destroyed later).
     std::unique_ptr<minicpmo_tts::TtsTalker> tts_;
@@ -3914,6 +3916,9 @@ private:
         return spec;
     }
     void add_minicpmo_picture(int key, int w, int h, const std::string& path, std::string& reply) {
+        // Read the request's settings once: the lookup, the encode and the stored entry must agree on the slice cap.
+        const int eff_max_slices = minicpmo_vision::validate_max_slice_nums(::b70::minicpmo_vision_active_max_slices());
+        auto* host_timers = ::b70::minicpmo_vision_active_stage_timers();
         constexpr int max_side = minicpmo_vision::MAX_IMAGE_SIDE;
         if (key < 0 || uint64_t(key) >= picture_span)
             throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
@@ -3924,7 +3929,9 @@ private:
             throw std::invalid_argument("picture RGB buffer exceeds 256 MiB host limit");
         const bool fast = ::b70::vit_fast_fp16_enabled();
         Pic pic;
-        const auto rgb = q35_vision::read_rgb(path, size_t(w) * size_t(h) * 3, 0, 1, w, h, pic.raw_content);
+        pic.max_slice_nums = eff_max_slices;
+        const auto rgb = q35_vision::read_rgb(path, size_t(w) * size_t(h) * 3, 0, 1, w, h, pic.raw_content,
+                                              host_timers ? &host_timers->sha256_rgb_ms : nullptr);
         pic.projector_id = minicpmo_identity(kMiniCpmOVisionId, fast);
         const uint32_t ukey = uint32_t(key);
         const Pic* held = find_host_rows(ukey, pic, /*is_audio=*/false);
@@ -3932,7 +3939,7 @@ private:
         double seconds = 0.0;
         if (!cached) {
             const auto t0 = std::chrono::steady_clock::now();
-            const auto enc = minicpmo_vision_->encode_rgb(rgb.data(), w, h, fast, false);
+            const auto enc = minicpmo_vision_->encode_rgb(rgb.data(), w, h, fast, false, eff_max_slices);
             seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             size_t total_elems = 0;
             for (const auto& chunk : enc.chunks) total_elems += chunk.embd.size();
@@ -3955,7 +3962,7 @@ private:
         reply = std::move(out);
     }
     // The rows this key holds in want's precision, or nullptr when they must be encoded. As in add_video, a key never
-    // changes its content (raw_content also covers the picture's width and height).
+    // changes its content (raw_content also covers the picture's width and height) nor a picture's slice cap.
     const Pic* find_host_rows(uint32_t key, const Pic& want, bool is_audio) {
         auto& store = is_audio ? auds_ : pics_;
         const auto it = store.find(key);
@@ -3963,6 +3970,10 @@ private:
         if (it->second.raw_content != want.raw_content)
             throw std::invalid_argument((is_audio ? "audio-id-collision: key " : "image-id-collision: key ") +
                                         std::to_string(key) + (is_audio ? " holds another clip" : " holds another picture"));
+        if (!is_audio && it->second.max_slice_nums != want.max_slice_nums)
+            throw std::invalid_argument("image-id-collision: key " + std::to_string(key) +
+                                        " holds another max_slice_nums (cached " + std::to_string(it->second.max_slice_nums) +
+                                        " vs requested " + std::to_string(want.max_slice_nums) + ")");
         if (it->second.projector_id != want.projector_id) return nullptr;
         it->second.used = ++picture_clock_;
         return &it->second;

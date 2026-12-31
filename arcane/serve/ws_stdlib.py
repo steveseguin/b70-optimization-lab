@@ -26,6 +26,8 @@ GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 CONT, TEXT, BINARY, CLOSE, PING, PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 MAX_FRAME_BYTES = 256 * 1024
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+VIDEO_MAX_FRAME_BYTES = 12 * 1024 * 1024
+VIDEO_MAX_MESSAGE_BYTES = 12 * 1024 * 1024
 MAX_FRAGMENTS = 4096  # per message: empty ones cost memory without counting as bytes
 TOKEN_PREFIXES = ("openai-insecure-api-key.", "arcane-token.")
 _MAX_HEAD_BYTES = 64 * 1024
@@ -105,6 +107,8 @@ class FrameParser:
 
     def __init__(self, *, require_mask: bool, max_frame_bytes: int = MAX_FRAME_BYTES,
                  max_message_bytes: int = MAX_MESSAGE_BYTES) -> None:
+        if max_frame_bytes <= 0 or max_message_bytes <= 0:
+            raise ValueError("max_frame_bytes and max_message_bytes must be positive")
         self._require_mask, self._max_frame, self._max_message = require_mask, max_frame_bytes, max_message_bytes
         self._buf = bytearray()
         self._opcode = 0  # of the unfinished message, 0 if none
@@ -201,11 +205,17 @@ class WebSocket:
                  max_queue: int = 8, send_timeout: float = 5.0, stop_event: StopEvent | None = None) -> None:
         if stop_event is not None and not hasattr(stop_event, "add_callback"):
             raise TypeError("stop_event must be a ws_stdlib.StopEvent: a plain Event cannot wake a blocked socket")
+        if max_frame_bytes <= 0 or max_message_bytes <= 0:
+            raise ValueError("max_frame_bytes and max_message_bytes must be positive")
         self.protocol, self.max_queue, self.send_timeout = protocol, max_queue, send_timeout
+        self.max_frame_bytes, self.max_message_bytes = max_frame_bytes, max_message_bytes
         self.close_code: int | None = None
         self.close_reason = ""
         self.last_rx = time.monotonic()
-        self._sock, self._client, self._max_frame = sock, client, max_frame_bytes
+        # Servers raising inbound max_frame_bytes (e.g. 12 MiB video) still keep outbound frames <= 256 KiB
+        # so default-limit clients can always read server events cleanly.
+        self._sock, self._client = sock, client
+        self._max_frame = max_frame_bytes if client else min(max_frame_bytes, MAX_FRAME_BYTES)
         self._parser = FrameParser(require_mask=not client, max_frame_bytes=max_frame_bytes,
                                    max_message_bytes=max_message_bytes)
         self._parser.feed(initial)
