@@ -753,7 +753,7 @@ b70 ui</pre>
     <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds, and so did those from December 30. The LFM2.5 24B and Muse rows without a draft, and the four-card DeepSeek row, ran on builds from just before v2.11. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
     </details>
     <details class="result-drawer" id="lab-results">
-      <summary>Many chats at once</summary>
+      <summary id="many-chats">Many chats at once</summary>
     <p>Tokens per second for all chats together. Prefill with a shared prompt counts the part that Arcane had already read.</p>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Speeds with many chats">
       <table class="dl-table" aria-label="Arcane speeds with many chats at once">
@@ -810,11 +810,32 @@ b70 ui</pre>
             <td>16-bit KV, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2an.md">Test</a></td>
           </tr>
           <tr>
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 + DBlaze-V4 · one copy per card, short coding tasks</small></th>
+            <td>1 to 6</td>
+            <td>—</td>
+            <td><strong>881.4</strong> (1 card)<br><strong>1,691.1</strong> (2 cards)<br><strong>3,055.9</strong> (4 cards)<br><strong>5,192.7</strong> (6 cards)</td>
+            <td>Finished answers, prompt reading included. Balanced, 8-bit KV, 16 tasks per card, 8 at a time. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-35b-a3b-xebit4-1x-2x-4x-6x-scaling-turind8.md">Test</a></td>
+          </tr>
+          <tr>
+            <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2 · one copy per card, short coding tasks</small></th>
+            <td>1 to 6</td>
+            <td>—</td>
+            <td><strong>401.6</strong> (1 card)<br><strong>772.1</strong> (2 cards)<br><strong>1,478.6</strong> (4 cards)<br><strong>2,182.7</strong> (6 cards)</td>
+            <td>As above, 16 at a time. The report doesn’t name the KV. One of 208 answers hit the length limit. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-1x-2x-4x-6x-scaling-turind8.md">Test</a></td>
+          </tr>
+          <tr>
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K, no draft · one copy per card, short coding tasks</small></th>
+            <td>1 to 6</td>
+            <td>—</td>
+            <td><strong>202.8</strong> (1 card)<br><strong>381.7</strong> (2 cards)<br><strong>763.7</strong> (4 cards)<br><strong>1,195.0</strong> (6 cards)</td>
+            <td>As above, 16-bit KV, 8 at a time. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.md">Test</a></td>
+          </tr>
+          <tr>
             <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K · one copy per card</small></th>
             <td>1 to 6</td>
             <td>—</td>
             <td><strong>125.8</strong> (1 card, 8 chats)<br><strong>236.5</strong> (2 cards, 16 chats)<br><strong>523.3</strong> (4 cards, 32 chats)<br><strong>714.4</strong> (6 cards, 48 chats)</td>
-            <td>Finished answers per second, prompt reading included, so lower than decode speed. Balanced, 16-bit KV, no draft, on a build from just before v2.11. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-multislot-scaling-turind8.md">1 to 4 cards</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-48burst-unstaggered-turind8.md">6 cards</a></td>
+            <td>Prompts of about 1.4K tokens. Finished answers per second, prompt reading included, so lower than decode speed. Balanced, 16-bit KV, no draft, on a build from just before v2.11. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-multislot-scaling-turind8.md">1 to 4 cards</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-48burst-unstaggered-turind8.md">6 cards</a></td>
           </tr>
           <tr>
             <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card</small></th>
@@ -868,6 +889,40 @@ b70 ui</pre>
       </table>
     </div>
     <p><strong>Follow-up questions are fast.</strong> With one chat at a time, the server keeps what it has read. On six cards the first word came after 18.5 seconds at 64K, and after 0.16 to 0.23 seconds for the next two questions. At 503K it was 181 seconds, then 0.48 to 0.88. At 999K it was 447 seconds, then 0.80 to 0.86, with two settings raised as the test lists. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveec-6x-muse-and-dsv41-64k-multiturn-turind8.md">64K</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveee-ws-video-and-504k-agent-turind8.md">503K</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveec-dsv41-1m-coding-agent-turind8.md">999K</a></p>
+    <h3 id="one-card-long">Long chats on one card</h3>
+    <p>How long until the first word, for a new prompt and then for the next question in the same chat. Balanced mode, one chat, on a source build from just before v2.11, tested December 30 and 31. Each prompt ran once. Qwen4 and Muse kept what they had read with <code>B70_HOST_CACHE_MB=2048</code>.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Long chats on one card">
+      <table class="dl-table" aria-label="Time to the first word on one card">
+        <thead><tr><th scope="col">Model</th><th scope="col">Prompt</th><th scope="col">New prompt</th><th scope="col">Next question</th><th scope="col">Setup</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen4 35B-A3B</td><td>32K</td><td>4.2 s</td><td><strong>0.4 to 0.7 s</strong></td><td>XeBit4, DBlaze-V4 draft, 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-35b-a3b-xebit4-1x-longctx-coding-ladder-turind8.md">Test</a></td></tr>
+          <tr><td>Qwen4 35B-A3B</td><td>120K</td><td>18.8 s</td><td><strong>1.2 s</strong></td><td>Same</td></tr>
+          <tr><td>Muse Glimmer 1.5 30B</td><td>32K</td><td>19.8 s</td><td><strong>0.5 s</strong></td><td>INT4 Q4_K, no draft, 16-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-longctx-coding-ladder-turind8.md">Test</a></td></tr>
+          <tr><td>Muse Glimmer 1.5 30B</td><td>122K</td><td>101 s</td><td><strong>1.3 s</strong></td><td>Same, with <code>B70_HOST_CACHE_MB=3600</code>. At 2048 it read everything again</td></tr>
+          <tr><td>Inkling-2-Mini</td><td>64K</td><td>62.3 s</td><td><strong>1.4 s</strong></td><td>UD-IQ4_XS, DFlash-2 draft, 16-bit KV, with <code>INK_SNAP_MAX_MB=2560</code>. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-card4-warm-snap-805-turind8.md">Test</a></td></tr>
+          <tr><td>Inkling-2-Mini</td><td>120K</td><td>141 s</td><td>141 s</td><td>Same, with that setting at its default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-card4-longctx-805-turind8.md">Test</a></td></tr>
+          <tr><td>LFM2.5 24B-A2B</td><td>55K</td><td>26.8 s</td><td>27 s</td><td>Q8_0, no draft, 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">Test</a></td></tr>
+        </tbody>
+    </table>
+    </div>
+    <ul>
+      <li><strong>LFM2.5 24B:</strong> leave the DSpark draft off for long prompts. With it, the 55K prompt took <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-longctx-805-turind8.md">132 seconds</a>, and writing was slower too.</li>
+      <li><strong>Gemma 4 26B-A4B:</strong> UD-Q8_K_XL ran out of memory on one card with a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Two cards read <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-gemma4-26b-tp2-coding-turind8.md">26K tokens</a> in 20.7 seconds, and the next question started in 0.7 to 0.9.</li>
+      <li><strong>MiniCPM-o 5.5:</strong> it read a 24K chat <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-minicpm-o55-realtime-turind8.md">again from the start</a> for each question, about 5.9 seconds every time.</li>
+    </ul>
+    </details>
+    <details class="result-drawer" id="coding-agents">
+      <summary>Coding agents: what works with v2.11</summary>
+    <p>We sent the kind of requests that Claude Code, OpenCode, Cursor and Codex send, to the v2.11 engine. We didn’t run the apps themselves.</p>
+    <ul>
+      <li><strong>Claude Code’s API and OpenAI chat:</strong> Qwen4 passed on one card with the v2.11 download, tool calls included. A stray <code>&lt;/think&gt;</code> can show before a tool call. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-coding-agent-e2e-turind8.md">Test</a></li>
+      <li><strong>Codex:</strong> not in v2.11. Its API, <code>/v1/responses</code>, returns an error there. The code on GitHub has it now, and Qwen4 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-codex-responses-live-turind8.md">passed with it</a>.</li>
+      <li><strong>Inkling-2-Mini:</strong> tool calls work, but v2.11 keeps thinking even when the app turns that off. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-inkling2-mini-coding-turind8.md">Test</a></li>
+      <li><strong>Qwen3.8 27B:</strong> tool calls came back empty unless the request forced the tool. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen38-27b-coding-turind8.md">Test</a></li>
+      <li><strong>LFM2.5 24B:</strong> the server didn’t recognize its tool calls. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">Test</a></li>
+    </ul>
+    <p><strong>Fixed on GitHub, not in a download yet:</strong> tool calls for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hf1-reverify-turind8.md">Gemma 4 and MiniCPM-o</a>, and turning thinking off for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hd-reverify-turind8.md">Muse and Inkling</a>. With that newer server, DeepSeek V4.1 on six cards passed <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-deepseek-v41-6x-coding-turind8.md">13 of 13 checks</a> in all three APIs.</p>
+    <p><strong>Muse Glimmer with its draft:</strong> in Balanced mode, add <code>--spec 7</code> to <code>b70 serve</code>. Without it, the v2.11 server stops at startup with INT4 Q4_K. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-muse-glimmer-15-coding-turind8.md">Test</a></p>
     </details>
   </section>
 
@@ -1045,7 +1100,7 @@ print(reply.choices[0].message.content)`);
     } else if (client === 'webui') {
       snippet('Open WebUI · Base URL', `On the same host network, add an OpenAI connection with this URL. Select ${id} and use your server key if configured.`, base + '/v1');
     } else if (client === 'claude') {
-      snippet('Claude Code · Shell', 'Try the local Messages endpoint. Tool support varies by model and full Claude Code compatibility is unverified.',
+      snippet('Claude Code · Shell', 'Qwen4 passed our tool-call tests with v2.11. Other models vary, and we have not tested the full app. See “Coding agents” below.',
 `ANTHROPIC_BASE_URL=${base} \\
 ANTHROPIC_AUTH_TOKEN="\${B70_API_KEY:-local}" \\
 claude --model ${id}`);
@@ -1053,7 +1108,7 @@ claude --model ${id}`);
   }
 
   // b70 serve and the standalone engine use different flags and drafter formats.
-  function drafting(model, family, direct, override, copies) {
+  function drafting(model, family, direct, override, copies, quality) {
     if (model === 'qwen4') {
       if (override) return ['1207 MTP · depth 3', '--mtp 3 --mtp-weights "$HOME/models/Qwen4-35B-A3B-MTP-1207"'];
       if (direct) return ['DFlash-2 + DDTree when eligible', '--dflash "$HOME/models/Qwen4-35B-A3B-Dflash2" --spec 7'];
@@ -1068,8 +1123,10 @@ claude --model ${id}`);
     const pulled = '${B70_HOME:-$HOME/.local/share/b70}/models/';
     if (model === 'muse') {
       const drafter = 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf';
-      return ['DFlash-2', direct ? `--draft "$HOME/models/${drafter}"`
-        : `--draft "${pulled}meta-models--Muse-Glimmer-1.5-30B-GGUF/${drafter}"`];
+      if (direct) return ['DFlash-2', `--draft "$HOME/models/${drafter}"`];
+      // The v2.11 server stops at startup if the engine picks a depth above 7, as it does in Balanced.
+      const depth = quality === 'lossless' ? '' : ' --spec 7';
+      return [depth ? 'DFlash-2 · depth 7' : 'DFlash-2', `--draft "${pulled}meta-models--Muse-Glimmer-1.5-30B-GGUF/${drafter}"${depth}`];
     }
     if (model === 'qwen38' && !direct) return ['MTP · depth 3', `--draft "${pulled}unsloth--Qwen3.8-27B-GGUF/${family.draft}" --mtp 3`];
     if (model === 'ornith') return ['Embedded MTP · depth 2', '--mtp 2'];
@@ -1083,7 +1140,7 @@ claude --model ${id}`);
 
   function showCommand(model, family, weight, quant, client, quality, ranks, copies, override) {
     const direct = client === 'arcane';
-    const [method, flags] = drafting(model, family, direct, override, copies);
+    const [method, flags] = drafting(model, family, direct, override, copies, quality);
     set('draft', method);
     const needs = [];
     const local = `"$HOME/models/${weight.file}"`;

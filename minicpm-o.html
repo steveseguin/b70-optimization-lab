@@ -318,6 +318,9 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
       <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. The v2.11 tests ran on December 30, on the builds that added each speedup. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5a-tts-talker.md">talker, before</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">after</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5e-token2mel.md">Token2Mel</a></figcaption>
     </figure>
 
+    <p><strong>In short:</strong> in Balanced mode, v2.11 takes in a 1080p picture in about 0.16 seconds. Four seconds of sound take under 0.02 seconds. Each speech step runs at least 36 times faster than real time.</p>
+    <details>
+      <summary>Every step, with timings</summary>
     <div class="scroller wide" tabindex="0" role="region" aria-label="Time for each picture, audio and speech step"><table class="data">
       <thead><tr><th scope="col">Step</th><th scope="col">Work done</th><th scope="col">Time</th><th scope="col">Compared with real time</th></tr></thead>
       <tbody>
@@ -330,6 +333,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
         <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>15.0 ms</strong> in v2.11<br>122.1 ms in v2.10</td><td>about 211× faster<br>26× faster</td></tr>
       </tbody>
     </table></div>
+    </details>
     <p><strong>For screen sharing</strong>, v2.11 has an optional cache that skips the parts of a frame that didn’t change. In an eight-frame 1080p test it cut the picture step from 94.4 to 51.3 ms per frame in Balanced and from 177.4 to 83.7 ms in Lossless, with the same replies. That is one step only: with the reply included, each frame was about 3% faster. It is off by default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Test</a></p>
     <p><strong>With the whole model loaded</strong>, v2.11 made the codes for about one second of speech in 34.6 ms. Turning 3.16 seconds of codes into a saved WAV took 62.8 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5j-vit-xmx-steve-b70s.md">Newest picture test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Newest speech test</a></p>
   </section>
@@ -380,7 +384,14 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 
   <section id="checks">
     <h2>Does it match the original?</h2>
-    <p>We compared every part with <a href="https://github.com/OpenBMB/llama.cpp-omni">OpenBMB’s llama.cpp-omni</a> (<code>0f7114f0</code>). Cosine similarity (cos) shows how close two sets of numbers are, and 1 means they point the same way. These runs added no GPU faults.</p>
+    <p><strong>Mostly yes.</strong> In Lossless mode, all 224 tokens we compared on pictures and audio matched <a href="https://github.com/OpenBMB/llama.cpp-omni">OpenBMB’s llama.cpp-omni</a>. Finished speech is nearly identical when it starts from the same codes.</p>
+    <ul>
+      <li><strong>Still fails:</strong> a stricter check of the numbers behind the words, when there is audio. The original differs from itself by about as much, so we <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-785-cosine-isolation-turind8.md">don’t think our code is wrong</a>.</li>
+      <li><strong>Passes a lowered limit:</strong> one text chat out of 14 checks missed the limit that we first set.</li>
+    </ul>
+    <details>
+      <summary>Every check, with scores and proof</summary>
+    <p>We compared every part with llama.cpp-omni at <code>0f7114f0</code>. Cosine similarity (cos) shows how close two sets of numbers are, and 1 means they point the same way. These runs added no GPU faults.</p>
     <div class="scroller wide" tabindex="0" role="region" aria-label="Accuracy checks against llama.cpp-omni"><table class="data">
       <thead><tr><th scope="col">Part</th><th scope="col">Result</th><th scope="col">Proof</th></tr></thead>
       <tbody>
@@ -397,6 +408,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
         <tr><th scope="row">GPU code</th><td>The new MiniCPM-o kernels have <strong>no register spills</strong>, private memory or thread buffers (<code>0/0/0</code>)</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">4A</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3b-abba.md">3B</a></td></tr>
       </tbody>
     </table></div>
+    </details>
     <p>The picture, audio and speech tests used an 8K context. At 131K we checked that everything loads and makes a working sound file. The Thinker speeds come from the Stage 3C build, before we added the other parts.</p>
   </section>
 

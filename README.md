@@ -28,13 +28,13 @@ Newest first. We ran every setup in this table on real B70 cards.
 | **[MiniCPM-o 5.5](https://neural.download/minicpm-o.html)** | Chat, images, live video, audio in, speech out | Q4_K_M: **1 card** | Needs v2.10. Live video and faster speech need v2.11. Audio and speech use the `bin/arcane` engine, not `b70`, for now | Deep | [Results](results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md) |
 | **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Needs v2.8 or newer, about 45 GiB of system RAM and the `bin/arcane` engine, not `b70` | Tuned | [Results](results/nemochonk-1x-wave7.md) |
 | **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](results/muse-glimmer-1x-3quant-scorecard.md) |
-| **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. On four cards it matched no-draft replies in every December 30 test. With fewer than six cards, experts stream from system RAM or NVMe, and Lossless DSpark is still [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--no-drafter` unless you are testing the draft | Deep | [Results](results/deepseek41-wave33.md) |
+| **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft. On fewer than six cards, the Lossless draft is [on hold](results/2026-12-19-glimmer-deepseek.md#checks): add `--no-drafter` | Deep | [Results](results/deepseek41-wave33.md) |
 | **Qwen4 35B-A3B** | Chat, images, video input | XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: **1, 2 or 4 cards**<br>BF16: **4 cards** | DFlash-2 or MTP draft. Also tested as six one-card copies | Deep | [Results](results/wave63-minimax-vae-bf16-dblaze-v4.md) |
 | **Inkling-2-Mini** | Chat, images | UD-IQ4_XS with NVFP4 experts: **1, 2 or 4 cards**<br>GSQ-RCO-IQ2_S: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](results/code-swarm-wave26b.md) |
 | **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B-A2B can also use a DSpark draft in the `bin/arcane` engine (v2.8 or newer) | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](#speeds-for-every-model) |
-| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft | Tuned | [Results](#speeds-for-every-model) |
+| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft. Use two cards for long prompts | Tuned | [Results](#speeds-for-every-model) |
 | **Gemma 4 12B** | Chat, images | Q8_0: **1 card** | Bring your own GGUF file | Tuned | [Results](docs/release-notes/arcane-v1.6-universal.md) |
 | **Qwen3.8 27B** | Chat, images, video input | Q4_K_M: **1, 2 or 4 cards**<br>Q8_0: **1 or 2 cards** | MTP draft | Tuned | [Results](#speeds-for-every-model) |
 | **GLM-4.7-Flash 30B-A3B** | Chat, code | UD-Q4_K_XL: **1, 2 or 4 cards** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
@@ -154,6 +154,7 @@ These URLs assume both programs share the host network.
 | Speech to text | `http://127.0.0.1:8001/v1` | Choose OpenAI transcription with an [audio helper](arcane/README.md#audio-on-the-main-port) on the current server. |
 
 OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streamed as `delta.tool_calls`. Check `tool_dialect` at `/health`.
+Codex needs `/v1/responses`, which is on `main` but not in v2.11. [What works with coding agents](https://neural.download/downloads.html#coding-agents)
 
 ### Multimodal inputs
 
@@ -240,12 +241,19 @@ with 16-bit KV and no draft. The report doesn't give the prompt length. [Test de
 | UD-Q5_K_XL | 112.9 | 195.2 |
 | UD-Q4_K_XL | 107.9 | 273.6 |
 
-With one INT4 Q4_K copy per card and eight chats on each, `b70 serve` finished answers at 125.8, 236.5, 523.3 and 714.4 tokens/s on one,
-two, four and six cards. That counts prompt reading, so it is lower than decode speed. Balanced, 16-bit KV, on a source build from just before v2.11.
-Tests: [one to four cards](results/muse-dp-multislot-scaling-turind8.md), [six cards](results/muse-dp-48burst-unstaggered-turind8.md)
-
 Each copy of the model needs its own card. Drafts, prompt lookup and images don't work in this mode, and `b70` always picks the
 most likely word.
+
+**Many coding requests at once.** One copy of the model per card, 16 short tasks for each, Balanced mode. Finished answers in tokens/s,
+prompt reading included, on a source build from just before v2.11. [More settings](https://neural.download/downloads.html#many-chats)
+
+| Model | 1 card | 2 cards | 4 cards | 6 cards | Test |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Qwen4 35B-A3B XeBit4 + DBlaze-V4 | 881 | 1,691 | 3,056 | 5,193 | [Dec 31](results/qwen4-35b-a3b-xebit4-1x-2x-4x-6x-scaling-turind8.md) |
+| Inkling-2-Mini UD-IQ4_XS + DFlash-2 | 402 | 772 | 1,479 | 2,183 | [Dec 31](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-1x-2x-4x-6x-scaling-turind8.md) |
+| Muse Glimmer 1.5 INT4 Q4_K, no draft | 203 | 382 | 764 | 1,195 | [Dec 31](results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.md) |
+
+Prompts of about 1.4K tokens are slower: Muse finished [126 on one card](results/muse-dp-multislot-scaling-turind8.md) and [714 on six](results/muse-dp-48burst-unstaggered-turind8.md).
 
 **DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
 five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from separate builds: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
