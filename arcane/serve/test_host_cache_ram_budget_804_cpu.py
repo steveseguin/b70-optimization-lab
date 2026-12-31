@@ -10,7 +10,10 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -118,9 +121,11 @@ class MultiReplicaHostCachePlanTests(unittest.TestCase):
             self.assertEqual(p.aggregate_cap_mib, 512 * n_rep)
 
     def test_explicit_zero_invalid_inputs_and_unknown_mem_available(self) -> None:
-        # Explicit 0 via B70_HOST_CACHE_MB=0 or B70_HOST_CACHE=0/false/off/no -> disabled cleanly.
+        # Explicit 0 / negative via B70_HOST_CACHE_MB<=0 or B70_HOST_CACHE=0/false/off -> disabled cleanly
+        # (matching native xe2_host_cache.hpp:parse_host_cache_env() `if (mb <= 0 || !want_enable)`).
         for env in (
             {"B70_HOST_CACHE_MB": "0"},
+            {"B70_HOST_CACHE_MB": "-1"},
             {"B70_HOST_CACHE": "0", "B70_HOST_CACHE_MB": "2048"},
             {"B70_HOST_CACHE": "off"},
             {"B70_HOST_CACHE": "false"},
@@ -132,8 +137,8 @@ class MultiReplicaHostCachePlanTests(unittest.TestCase):
                 self.assertFalse(p.unsafe)
                 self.assertIsNone(p.warning)
 
-        # Malformed B70_HOST_CACHE_MB values flagged as invalid_config and conservatively budgeted at 1024 MiB.
-        for bad in ("-1", "abc", "1_024", "1024.5", "1024M"):
+        # Malformed or 64-bit-overflowing B70_HOST_CACHE_MB values flagged as invalid_config (1024 MiB fallback).
+        for bad in ("abc", "1_024", "1024.5", "1024M", "9223372036854775808", "-9223372036854775809"):
             with self.subTest(bad=bad):
                 p = hr.plan_multi_replica_host_cache(
                     6, {"B70_HOST_CACHE_MB": bad}, mem_available_mib=4282, mem_total_mib=15360,
@@ -1350,10 +1355,10 @@ class ServerAndCliWiringTests(unittest.TestCase):
                 self.assertEqual(p.per_replica_cap_mib, 419)
                 self.assertEqual(p.cap_source, "planner_auto")
 
-        #    - B70_HOST_CACHE_MB exact empty "" == unset; whitespace-only "   " & trailing/leading space "448 "/" 448" == invalid (1024 fallback).
+        #    - B70_HOST_CACHE_MB exact empty "" == unset; whitespace-only "   " & trailing space "448 " == invalid (1024 fallback).
         self.assertEqual(hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": ""}), (None, False, None))
         self.assertEqual(hr.detect_host_cache_cap_source({"B70_HOST_CACHE_MB": ""}), "default")
-        for bad_ws in ("   ", "448 ", " 448", "\t448"):
+        for bad_ws in ("   ", "448 ", "448\t", "448\n", "\u00a0448"):
             with self.subTest(bad_ws=bad_ws):
                 val, is_exp, err = hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": bad_ws})
                 self.assertIsNone(val)
@@ -1574,6 +1579,195 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertEqual(hcb_ov_empty["per_replica_cap_mib"], 419)
         self.assertEqual(hcb_ov_empty["cap_source"], "planner_auto")
         self.assertTrue(all(ce.get("B70_HOST_CACHE_MB") == "419" and ce.get("B70_HOST_CACHE_SOURCE") == "planner_auto" for ce in envs_ov_empty))
+
+        # 3g (#804 comment #11): Single canonical effective env mapping shared between /health and worker spawn!
+        # Bare inherited B70_HOST_CACHE_SOURCE=planner_auto (NO B70_HOST_CACHE_PLANNER_MB) + B70_HOST_CACHE_MB=256
+        # on 1-replica launch (default=1024) MUST yield cap_source=="user_explicit" in /health AND scrub
+        # B70_HOST_CACHE_SOURCE from the spawned child env so child env lockstep also classifies user_explicit!
+        envs_4b_lock, hcb_4b_lock = _spawn_and_capture_real_child_envs(
+            ["4"],
+            os_env_patch={
+                "B70_HOST_CACHE_MB": "256",
+                "B70_HOST_CACHE_SOURCE": "planner_auto",
+            },
+            mem_avail=3911,
+            mem_total=15360,
+        )
+        self.assertEqual(len(envs_4b_lock), 1)
+        self.assertEqual(hcb_4b_lock["per_replica_cap_mib"], 256)
+        self.assertEqual(hcb_4b_lock["cap_source"], "user_explicit")
+        self.assertTrue(hcb_4b_lock["explicit_override"])
+        self.assertEqual(envs_4b_lock[0].get("B70_HOST_CACHE_MB"), "256")
+        self.assertNotIn("B70_HOST_CACHE_SOURCE", envs_4b_lock[0])
+        self.assertNotIn("B70_HOST_CACHE_PLANNER_MB", envs_4b_lock[0])
+        self.assertEqual(hr.detect_host_cache_cap_source(envs_4b_lock[0]), "user_explicit")
+
+        # 3h (#804 comment #11): Leading-whitespace/+448, negative -1, and LLONG overflow lockstep through spawn!
+        envs_plus, hcb_plus = _spawn_and_capture_real_child_envs(
+            ["0"],
+            os_env_patch={"B70_HOST_CACHE_MB": " +448", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+            mem_avail=8192,
+            mem_total=15360,
+        )
+        self.assertEqual(hcb_plus["per_replica_cap_mib"], 448)
+        self.assertEqual(hcb_plus["cap_source"], "user_explicit")
+        self.assertEqual(hcb_plus["status"], "ok")
+        self.assertEqual(envs_plus[0].get("B70_HOST_CACHE_MB"), " +448")
+        self.assertNotIn("B70_HOST_CACHE_SOURCE", envs_plus[0])
+
+        envs_neg, hcb_neg = _spawn_and_capture_real_child_envs(
+            ["0"],
+            os_env_patch={"B70_HOST_CACHE_MB": "-1", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+            mem_avail=8192,
+            mem_total=15360,
+        )
+        self.assertEqual(hcb_neg["status"], "disabled")
+        self.assertEqual(hcb_neg["per_replica_cap_mib"], 0)
+        self.assertEqual(hcb_neg["cap_source"], "user_explicit")
+        self.assertEqual(envs_neg[0].get("B70_HOST_CACHE_MB"), "-1")
+        self.assertNotIn("B70_HOST_CACHE_SOURCE", envs_neg[0])
+
+        envs_ovf, hcb_ovf = _spawn_and_capture_real_child_envs(
+            ["0"],
+            os_env_patch={"B70_HOST_CACHE_MB": "9223372036854775808"},
+            mem_avail=8192,
+            mem_total=15360,
+        )
+        self.assertEqual(hcb_ovf["status"], "invalid_config")
+        self.assertEqual(hcb_ovf["per_replica_cap_mib"], 1024)
+        self.assertEqual(envs_ovf[0].get("B70_HOST_CACHE_MB"), "9223372036854775808")
+
+    def test_wave_fg_804_comment11_exact_cpp_strtoll_parity(self) -> None:
+        """#804 comment #11: verbatim parity with compiled C++ xe2_host_cache.hpp:parse_host_cache_env()."""
+        # (flag, mb, expect_enabled, expect_mib_or_none_if_unset, expect_invalid_mb)
+        cases: list[tuple[str | None, str | None, bool, int | None, bool]] = [
+            (None, None, True, None, False),
+            (None, "", True, None, False),
+            (None, "448", True, 448, False),
+            (None, " 448", True, 448, False),
+            (None, "\t448", True, 448, False),
+            (None, "\n\x0b\x0c\r +448", True, 448, False),
+            (None, "+448", True, 448, False),
+            (None, "00448", True, 448, False),
+            (None, "0" * 5000 + "448", True, 448, False),
+            (None, "0", False, 0, False),
+            (None, "+0", False, 0, False),
+            (None, "-0", False, 0, False),
+            (None, " 0", False, 0, False),
+            (None, "-1", False, 0, False),
+            (None, " -1", False, 0, False),
+            (None, "-9223372036854775808", False, 0, False),  # LLONG_MIN disables cleanly
+            (None, "9223372036854775807", True, 9223372036854775807, False),  # LLONG_MAX valid positive
+            (None, "9223372036854775808", True, 1024, True),  # LLONG_MAX + 1 -> ERANGE -> 1024
+            (None, "-9223372036854775809", True, 1024, True),  # LLONG_MIN - 1 -> ERANGE -> 1024
+            (None, "99999999999999999999", True, 1024, True),  # overflow -> 1024
+            (None, "9" * 5000, True, 1024, True),  # huge overflow without int_max_str_digits crash
+            (None, "   ", True, 1024, True),
+            (None, "448 ", True, 1024, True),
+            (None, "448\n", True, 1024, True),
+            (None, "+", True, 1024, True),
+            (None, "-", True, 1024, True),
+            (None, "+ 448", True, 1024, True),
+            (None, "abc", True, 1024, True),
+            (None, "1_024", True, 1024, True),
+            (None, "1024.5", True, 1024, True),
+            (None, "1024M", True, 1024, True),
+            (None, "0x10", True, 1024, True),
+            ("0", "448", False, 0, False),
+            ("false", "448", False, 0, False),
+            ("off", "448", False, 0, False),
+            ("no", "448", True, 448, False),
+            ("off ", "448", True, 448, False),
+            (" 0", "448", True, 448, False),
+        ]
+
+        # 1) Python parser assertions across all cases (including Unicode NBSP not valid in C locale).
+        for flag, mb, exp_enabled, exp_mib, exp_invalid in cases:
+            env: dict[str, str] = {}
+            if flag is not None:
+                env["B70_HOST_CACHE"] = flag
+            if mb is not None:
+                env["B70_HOST_CACHE_MB"] = mb
+            with self.subTest(py_flag=flag, py_mb=(mb[:24] if mb else mb)):
+                parsed_mib, _, invalid_err = hr.parse_host_cache_env_mib(env)
+                plan = hr.plan_multi_replica_host_cache(1, env, mem_available_mib=8192, mem_total_mib=15360)
+                if exp_invalid:
+                    self.assertIsNone(parsed_mib)
+                    self.assertIsNotNone(invalid_err)
+                    self.assertEqual(plan.status, "invalid_config")
+                    self.assertEqual(plan.per_replica_cap_mib, 1024)
+                elif not exp_enabled:
+                    self.assertIsNone(invalid_err)
+                    self.assertEqual(parsed_mib, 0)
+                    self.assertEqual(plan.status, "disabled")
+                    self.assertEqual(plan.per_replica_cap_mib, 0)
+                elif exp_mib is None:
+                    self.assertIsNone(invalid_err)
+                    self.assertIsNone(parsed_mib)
+                    self.assertEqual(plan.per_replica_cap_mib, 1024)
+                else:
+                    self.assertIsNone(invalid_err)
+                    self.assertEqual(parsed_mib, exp_mib)
+                    self.assertEqual(plan.per_replica_cap_mib, exp_mib)
+                    self.assertNotEqual(plan.status, "invalid_config")
+                    self.assertNotEqual(plan.status, "disabled")
+
+        # Non-ASCII whitespace (\u00a0) is NOT C-locale isspace -> invalid_config.
+        self.assertIsNotNone(hr.parse_host_cache_env_mib({"B70_HOST_CACHE_MB": "\u00a0448"})[2])
+
+        # 2) Live compiled C++ parity check directly against xe2_host_cache.hpp:parse_host_cache_env()!
+        cxx = shutil.which("g++") or shutil.which("clang++")
+        header = _REPO_ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
+        if cxx and header.is_file():
+            harness = (
+                "#include <cstdint>\n"
+                "#include <iostream>\n"
+                "#include <limits>\n"
+                '#include "runtime/xe2_host_cache.hpp"\n'
+                "int main() {\n"
+                "  auto cfg = b70::parse_host_cache_env(1, true);\n"
+                '  std::cout << (cfg.enabled ? 1 : 0) << " " << cfg.max_bytes << " "'
+                " << (cfg.invalid_mb_flag ? 1 : 0) << '\\n';\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "probe.cpp"
+                exe = Path(td) / ("probe.exe" if sys.platform == "win32" else "probe")
+                src.write_text(harness, encoding="utf-8")
+                comp = subprocess.run(
+                    [cxx, "-std=c++20", "-I", str(_REPO_ROOT / "arcane" / "include"), str(src), "-o", str(exe)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(comp.returncode, 0, f"C++ probe compile failed:\n{comp.stderr}")
+                size_t_max = (1 << 64) - 1
+                mib_bytes = 1024 * 1024
+                for flag, mb, exp_enabled, exp_mib, exp_invalid in cases:
+                    run_env = {k: v for k, v in us.os.environ.items() if not k.startswith("B70_HOST_CACHE")}
+                    if flag is not None:
+                        run_env["B70_HOST_CACHE"] = flag
+                    if mb is not None:
+                        run_env["B70_HOST_CACHE_MB"] = mb
+                    proc = subprocess.run([str(exe)], env=run_env, capture_output=True, text=True, check=True)
+                    c_en_s, c_bytes_s, c_inv_s = proc.stdout.strip().split()
+                    c_en, c_bytes, c_inv = bool(int(c_en_s)), int(c_bytes_s), bool(int(c_inv_s))
+                    py_env: dict[str, str] = {}
+                    if flag is not None:
+                        py_env["B70_HOST_CACHE"] = flag
+                    if mb is not None:
+                        py_env["B70_HOST_CACHE_MB"] = mb
+                    plan = hr.plan_multi_replica_host_cache(1, py_env, mem_available_mib=8192, mem_total_mib=15360)
+                    py_enabled = plan.status != "disabled"
+                    py_invalid = plan.status == "invalid_config"
+                    py_bytes = 0 if not py_enabled else min(size_t_max, plan.per_replica_cap_mib * mib_bytes)
+                    with self.subTest(cpp_flag=flag, cpp_mb=(mb[:24] if mb else mb)):
+                        self.assertEqual(c_en, py_enabled)
+                        self.assertEqual(c_inv, py_invalid)
+                        self.assertEqual(c_bytes, py_bytes)
+                        self.assertEqual(c_en, exp_enabled)
+                        self.assertEqual(c_inv, exp_invalid)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

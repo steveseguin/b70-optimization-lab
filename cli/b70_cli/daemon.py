@@ -1091,12 +1091,10 @@ class DaemonController:
                         self._mutating_models.pop(mk, None)
                     active_new_keys = {k for k in (slot_name, plan.model_id, entry.id) if k}
                     self._unloaded_models.difference_update(active_new_keys)
-                    # Any retired alias/model_id not replaced by this new slot stays marked unloaded.
+                    # Any retired alias/model_id not replaced by this new slot stays tombstoned (#810).
                     still_retired = retired_keys_this_call - active_new_keys
-                    if still_retired and self.slots:
+                    if still_retired:
                         self._unloaded_models.update(still_retired)
-                    elif not keep_existing:
-                        self._unloaded_models.clear()
                     mutating_keys_this_call.clear()
                     if self.primary_slot is None or not keep_existing:
                         self.primary_slot = slot_name
@@ -1109,9 +1107,19 @@ class DaemonController:
                         self._reserved_slots.discard(slot_name)
                     for mk in mutating_keys_this_call:
                         self._mutating_models.pop(mk, None)
-                    # Retired slots whose replacement failed must not silently route to an unrelated survivor (#810).
-                    if retired_keys_this_call and self.slots:
-                        self._unloaded_models.update(retired_keys_this_call)
+                    # Tombstone both retired slots and failed first-loads so a sole unrelated survivor
+                    # (now or loaded later) never silently absorbs requests for this failed target (#810).
+                    active_keys = {
+                        k for s in self.slots.values()
+                        for k in (s.name, s.handle.plan.model_id) if k
+                    }
+                    failed_keys = (
+                        mutating_keys_this_call
+                        | retired_keys_this_call
+                        | {k for k in (slot_name, entry.id) if k}
+                    ) - active_keys
+                    if failed_keys:
+                        self._unloaded_models.update(failed_keys)
                     if self.primary_slot not in self.slots:
                         self.primary_slot = next(iter(self.slots), None)
                 if handle is not None:
@@ -1160,10 +1168,10 @@ class DaemonController:
                 with self.lock:
                     for k in unloading_keys:
                         self._mutating_models.pop(k, None)
-                    if self.slots:
+                    # Keep tombstones across unload_all so a subsequent unrelated sole slot
+                    # cannot reopen previously retired aliases (#810).
+                    if unloading_keys:
                         self._unloaded_models.update(unloading_keys)
-                    else:
-                        self._unloaded_models.clear()
         return self.status()
 
     def shutdown(self) -> None:
@@ -1436,12 +1444,27 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     )
                     return
 
-            # Optional auto-switch when requested model isn't currently loaded
+            # Optional auto-switch when requested model isn't currently loaded (may intentionally
+            # reload an explicitly unloaded model, but never interrupts an active mutation, #810).
             if is_completion and req_model and slot is None and ctrl.auto_switch:
                 req_base = req_model.removesuffix(":latest" if ollama else "-chat")
                 try:
                     entry = resolve_model(req_base)
                     if entry.local_path:
+                        mut_state_id = ctrl.mutating_state(entry.id, ollama=ollama) if hasattr(ctrl, "mutating_state") else None
+                        if mut_state_id is not None:
+                            self._send_json(
+                                503,
+                                {
+                                    "error": {
+                                        "message": f"Model '{req_model}' is currently {mut_state_id}; retry shortly.",
+                                        "type": "service_unavailable",
+                                        "code": f"model_{mut_state_id}",
+                                    }
+                                },
+                                extra_headers={"Retry-After": "2"},
+                            )
+                            return
                         slot = ctrl.route_slot(entry.id)
                         if slot is None:
                             ctrl.load_model({"model": entry.id})

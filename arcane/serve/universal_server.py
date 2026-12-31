@@ -7735,6 +7735,7 @@ class EngineWorker:
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         prefill_stall_timeout: float | None = None,
         env_override: Mapping[str, str] | None = None,
+        canonical_env: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
@@ -7836,6 +7837,7 @@ class EngineWorker:
             os.environ,
             extra_env=extra_env,
             env_override=env_override,
+            canonical_env=canonical_env,
             mtp_adaptive=mtp_adaptive,
             mtp_tau=mtp_tau,
             mtp_tau_cum=mtp_tau_cum,
@@ -11705,6 +11707,8 @@ def _build_worker_proc_env(
     *,
     extra_env: Mapping[str, str] | None = None,
     env_override: Mapping[str, str] | None = None,
+    canonical_env: Mapping[str, str] | None = None,
+    expected_auto_caps: tuple[int, ...] | None = None,
     mtp_adaptive: bool = False,
     mtp_tau: float | None = None,
     mtp_tau_cum: float | None = None,
@@ -11713,39 +11717,52 @@ def _build_worker_proc_env(
 ) -> dict[str, str]:
     """Build a child engine process environment with atomic host-cache env normalization (#804).
 
-    Applies `env_override` onto `base_env` first to obtain the caller's effective environment,
-    fills non-host-cache defaults from `extra_env`, and atomically normalizes the three host-cache
-    keys (`B70_HOST_CACHE_MB`, `B70_HOST_CACHE_SOURCE`, `B70_HOST_CACHE_PLANNER_MB`) so stale
-    inherited markers or empty `B70_HOST_CACHE_MB=""` never leak into spawned children.
+    When `canonical_env` is supplied (as by `_spawn_replicas`), uses that single pre-normalized
+    effective mapping verbatim for all host-cache keys so `/health` and every spawned child worker
+    are guaranteed 100% in lockstep (including bare inherited `planner_auto` overrides). Otherwise,
+    applies `env_override` onto `base_env`, fills non-host-cache defaults from `extra_env`, and
+    atomically normalizes `B70_HOST_CACHE_MB`, `B70_HOST_CACHE_SOURCE`, and
+    `B70_HOST_CACHE_PLANNER_MB` via `host_ram.normalize_host_cache_env()`.
     """
-    proc_env = dict(base_env)
-    if env_override:
-        proc_env.update(env_override)
-
     hc_keys = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
-    auto_cap_mib: int | None = None
-    if extra_env:
-        for k, v in extra_env.items():
-            if k not in hc_keys:
-                proc_env.setdefault(k, v)
-        extra_mb = extra_env.get("B70_HOST_CACHE_MB")
-        extra_src = str(extra_env.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
-        if extra_mb is not None and extra_src in ("auto", "planner_auto", "default_auto"):
-            try:
-                auto_cap_mib = int(str(extra_mb))
-            except ValueError:
-                auto_cap_mib = None
-        elif extra_mb is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
-            # Direct non-planner caller supplying an explicit extra_env default when unset/empty.
-            proc_env["B70_HOST_CACHE_MB"] = str(extra_mb)
+    if canonical_env is not None:
+        proc_env = dict(canonical_env)
+        if extra_env:
+            for k, v in extra_env.items():
+                if k not in hc_keys:
+                    proc_env.setdefault(k, v)
+    else:
+        proc_env = dict(base_env)
+        if env_override:
+            proc_env.update(env_override)
 
-    _hr = _import_host_ram_module()
-    if _hr is not None:
-        proc_env = _hr.normalize_host_cache_env(proc_env, auto_cap_mib=auto_cap_mib)
-    elif auto_cap_mib is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
-        proc_env["B70_HOST_CACHE_MB"] = str(auto_cap_mib)
-        proc_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
-        proc_env["B70_HOST_CACHE_PLANNER_MB"] = str(auto_cap_mib)
+        auto_cap_mib: int | None = None
+        if extra_env:
+            for k, v in extra_env.items():
+                if k not in hc_keys:
+                    proc_env.setdefault(k, v)
+            extra_mb = extra_env.get("B70_HOST_CACHE_MB")
+            extra_src = str(extra_env.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+            if extra_mb is not None and extra_src in ("auto", "planner_auto", "default_auto"):
+                try:
+                    auto_cap_mib = int(str(extra_mb))
+                except ValueError:
+                    auto_cap_mib = None
+            elif extra_mb is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+                # Direct non-planner caller supplying an explicit extra_env default when unset/empty.
+                proc_env["B70_HOST_CACHE_MB"] = str(extra_mb)
+
+        _hr = _import_host_ram_module()
+        if _hr is not None:
+            proc_env = _hr.normalize_host_cache_env(
+                proc_env,
+                auto_cap_mib=auto_cap_mib,
+                expected_auto_caps=expected_auto_caps,
+            )
+        elif auto_cap_mib is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+            proc_env["B70_HOST_CACHE_MB"] = str(auto_cap_mib)
+            proc_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+            proc_env["B70_HOST_CACHE_PLANNER_MB"] = str(auto_cap_mib)
 
     # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
     if mtp_adaptive:
@@ -12046,6 +12063,7 @@ def _spawn_replicas(
             prefill_stall_timeout=prefill_stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
             **({"env_override": env_override} if env_override else {}),
+            canonical_env=effective_cache_env,
         )
         try:
             # The GGUF determined the FP16 KV and draft options before

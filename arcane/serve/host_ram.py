@@ -18,6 +18,9 @@ _MIB = 1024 * 1024
 _MEM_BLOCK_RE = re.compile(r"memory([0-9]+)\Z")
 _EDAC_MC_RE = re.compile(r"mc([0-9]+)\Z")
 _UINT_RE = re.compile(r"[0-9]+")
+_LLONG_MIN = -(1 << 63)
+_LLONG_MAX = (1 << 63) - 1
+_C_STRTOLL_BASE10_RE = re.compile(r"[ \t\n\x0b\x0c\r]*([+-]?)([0-9]+)")
 _BLOCK_SIZE_HEX_RE = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
 _MEMMAP_PAIR = r"(?:0[xX][0-9a-fA-F]+|[0-9]+[KMGkmg]?)\\?\$(?:0[xX])?[0-9a-fA-F]+"
 _MEMMAP_FENCE_RE = re.compile(rf"memmap={_MEMMAP_PAIR}(?:,{_MEMMAP_PAIR})*")
@@ -577,6 +580,28 @@ def _is_planner_auto_env(
     return True
 
 
+def _parse_c_strtoll_base10(raw: str) -> tuple[int | None, str | None]:
+    """Parse a non-empty string identically to C++ `std::strtoll(raw, &end, 10)` (`errno == 0 && *end == '\\0'`).
+
+    Accepts leading C-locale ASCII whitespace (`' '`, `'\\t'`, `'\\n'`, `'\\v'`, `'\\f'`, `'\\r'`)
+    and optional `'+'`/`'-'` sign; rejects trailing whitespace/characters and signed 64-bit overflow
+    outside `[-(2**63), 2**63 - 1]` without tripping Python's `int_max_str_digits` limit (#804).
+    """
+    m = _C_STRTOLL_BASE10_RE.fullmatch(raw)
+    if m is None:
+        return None, "syntax"
+    sign, digits = m.group(1), m.group(2)
+    stripped = digits.lstrip("0") or "0"
+    if len(stripped) > 20:
+        return None, "overflow"
+    val = int(stripped)
+    if sign == "-":
+        val = -val
+    if val < _LLONG_MIN or val > _LLONG_MAX:
+        return None, "overflow"
+    return val, None
+
+
 def detect_host_cache_cap_source(
     environ: Mapping[str, str],
     *,
@@ -584,11 +609,13 @@ def detect_host_cache_cap_source(
 ) -> str:
     """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'.
 
-    Matches native `xe2_host_cache.hpp:parse_host_cache_env()` parsing strictly:
+    Matches native `xe2_host_cache.hpp:parse_host_cache_env()` parsing verbatim (#804):
       - `B70_HOST_CACHE` disables only on exact lowercased `"0"`, `"false"`, `"off"` (no strip).
       - `B70_HOST_CACHE_MB` unset or exact `""` is `'default'`.
-      - Non-empty `B70_HOST_CACHE_MB` with trailing/embedded/only spaces or non-digits is
-        `'user_explicit'` (invalid_config; native falls back to 1024 MiB).
+      - Non-empty `B70_HOST_CACHE_MB` is parsed via exact C++ `std::strtoll(..., 10)` rules;
+        planner-emitted caps are canonical unsigned decimal strings matching `B70_HOST_CACHE_PLANNER_MB`
+        (or `expected_auto_caps` when untagged). Signed/leading-whitespace/negative/invalid/overflow
+        values always resolve to `'user_explicit'`.
       - Setting `B70_HOST_CACHE_SOURCE="user_explicit"` or changing `B70_HOST_CACHE_MB` away from
         `B70_HOST_CACHE_PLANNER_MB` resolves immediately to `'user_explicit'`.
     """
@@ -598,7 +625,8 @@ def detect_host_cache_cap_source(
     if raw_mb_val is None or str(raw_mb_val) == "":
         return "default"
     raw_mb = str(raw_mb_val)
-    if _UINT_RE.fullmatch(raw_mb) is None:
+    parsed, err = _parse_c_strtoll_base10(raw_mb)
+    if err is not None or parsed is None or parsed < 0 or _UINT_RE.fullmatch(raw_mb) is None:
         return EXPLICIT_HOST_CACHE_SOURCE
     return (
         "planner_auto"
@@ -617,11 +645,16 @@ def parse_host_cache_env_mib(
     Returns `(per_replica_mib_or_none, explicit_override, invalid_error)`.
     - Exact `B70_HOST_CACHE` in `{"0", "false", "off"}` (case-insensitive, no strip) returns `(0, True, None)`.
     - Absent or exact empty `B70_HOST_CACHE_MB=""` returns `(None, False, None)` (treated as unset).
-    - Whitespace-only (`"   "`), trailing-space (`"448 "`), leading-space (`" 448"`), negative, or
-      non-digit `B70_HOST_CACHE_MB` returns `(None, True, error_message)` (native falls back to 1024 MiB).
-    - When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a valid
-      `B70_HOST_CACHE_MB` reports `explicit_override=False` only while it matches the recorded
-      `B70_HOST_CACHE_PLANNER_MB` (or expected automatic default when untagged).
+    - Valid base-10 64-bit signed `strtoll` inputs (accepting leading ASCII C-whitespace and optional
+      `+`/`-` sign, rejecting trailing spaces/garbage and `long long` overflow) match native C++:
+      * `parsed <= 0` (including `0`, `+0`, `-0`, `-1`, `-9223372036854775808`) disables caching `(0, ...)`.
+      * `parsed > 0` (up to `LLONG_MAX = 9223372036854775807`) returns `(parsed, ...)`.
+    - Syntax errors (`"   "`, `"448 "`, `"abc"`, `"1_024"`, `"1024M"`, Unicode spaces) and signed
+      64-bit `long long` overflow (`9223372036854775808`, `-9223372036854775809`) return
+      `(None, True, error_message)` (native workers fall back to 1024 MiB).
+    - When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a canonical
+      unsigned `B70_HOST_CACHE_MB` reports `explicit_override=False` only while it matches
+      `B70_HOST_CACHE_PLANNER_MB` (or `expected_auto_caps` when untagged).
     """
     if is_host_cache_disabled(environ):
         return 0, True, None
@@ -630,10 +663,22 @@ def parse_host_cache_env_mib(
     raw_mb = str(environ["B70_HOST_CACHE_MB"])
     if raw_mb == "":
         return None, False, None
-    if _UINT_RE.fullmatch(raw_mb) is None:
-        return None, True, f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected non-negative integer MiB (native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)"
-    is_explicit = not _is_planner_auto_env(environ, raw_mb, expected_auto_caps=expected_auto_caps)
-    return int(raw_mb), is_explicit, None
+    parsed, err = _parse_c_strtoll_base10(raw_mb)
+    if err is not None or parsed is None:
+        return (
+            None,
+            True,
+            f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected 64-bit base-10 integer MiB "
+            f"(native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)",
+        )
+    is_canonical_auto = (
+        parsed >= 0
+        and _UINT_RE.fullmatch(raw_mb) is not None
+        and _is_planner_auto_env(environ, raw_mb, expected_auto_caps=expected_auto_caps)
+    )
+    if parsed <= 0:
+        return 0, (not is_canonical_auto), None
+    return parsed, (not is_canonical_auto), None
 
 
 def normalize_host_cache_env(

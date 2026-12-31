@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import signal
@@ -723,6 +724,220 @@ class TestHotSwapLockDecoupling810(unittest.TestCase):
         ctrl.finish_request("omni", 1, 1, 1.0, 10.0, 0.01, False, 200, slot=omni_slot)
         self.assertEqual(stopped_on_busy, [dead_h])
         self.assertNotIn("dead", ctrl.slots)
+
+    def test_wave_fg_810_comment3_first_load_failure_unload_all_and_auto_switch(self) -> None:
+        """#810 comment #3: first-load failure + sole survivor, unload_all tombstone persistence,
+        explicit auto_switch reload after unload, and legacy one-slot fallback for truly unknown requests."""
+        omni_hits: list[str] = []
+        muse_hits: list[str] = []
+
+        class _OmniHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n) if n else b"{}"
+                model_req = json.loads(raw.decode("utf-8")).get("model", "")
+                omni_hits.append(model_req)
+                body = json.dumps({"id": "cmpl-omni", "choices": [{"message": {"content": "omni_ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        class _MuseHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n) if n else b"{}"
+                model_req = json.loads(raw.decode("utf-8")).get("model", "")
+                muse_hits.append(model_req)
+                body = json.dumps({"id": "cmpl-muse", "choices": [{"message": {"content": "muse_ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        omni_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OmniHandler)
+        muse_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MuseHandler)
+        for srv in (omni_srv, muse_srv):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        omni_port = omni_srv.server_port
+        muse_port = muse_srv.server_port
+
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=0, auto_switch=False)
+        omni_slot = daemon.ManagedSlot(
+            name="omni",
+            handle=_make_fake_handle("minicpm-o-5.5", omni_port, [4], pid=6101),
+        )
+        ctrl.slots["omni"] = omni_slot
+        ctrl.primary_slot = "omni"
+
+        httpd = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl, ""))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        d_port = httpd.server_port
+
+        def _post_chat(model_name: str) -> tuple[int, dict[str, str], dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", d_port, timeout=3.0)
+            try:
+                payload = json.dumps({"model": model_name, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, json.loads(raw.decode("utf-8"))
+            finally:
+                conn.close()
+
+        fake_doc = SimpleNamespace(
+            b70_count=6, free_b70_cards=[0, 1, 2, 3, 5], free_supported_arc_cards=[0, 1, 2, 3, 5],
+            gpus=[{"index": i, "busy": i == 4} for i in range(6)], sycl_runtime={"ok": True},
+        )
+        fake_report = {
+            "b70_count": 6, "free_b70_cards": [0, 1, 2, 3, 5],
+            "gpus": [{"index": i, "busy": False} for i in range(6)], "sycl_runtime": {"ok": True},
+        }
+        muse_plan = _make_fake_handle("muse-glimmer-1.5-30b", muse_port, [5], pid=6202).plan
+        omni_plan = _make_fake_handle("minicpm-o-5.5", omni_port, [4], pid=6102).plan
+
+        def _resolve(name: str):
+            if name in ("muse", "muse-glimmer-1.5-30b"):
+                return self._mock_entry("muse-glimmer-1.5-30b")
+            if name in ("omni", "minicpm-o-5.5"):
+                return self._mock_entry("minicpm-o-5.5")
+            raise ValueError(f"Unknown model {name!r}")
+
+        def _build_plan(entry, opts, free_cards=None):
+            return muse_plan if entry.id == "muse-glimmer-1.5-30b" else omni_plan
+
+        # --- Lane 1: First-load failure of brand-new `muse` with sole survivor `omni` ---
+        # Must return 503 while loading, then 404 after startup failure (NEVER fall back to `omni`),
+        # while a truly unknown model still keeps legacy single-slot fallback!
+        fail_entered = threading.Event()
+        fail_release = threading.Event()
+        fail_err: list[BaseException] = []
+
+        def _failing_start(plan, wait_ready_s=300.0, check_cancelled=None):
+            fail_entered.set()
+            fail_release.wait(timeout=5.0)
+            raise RuntimeError("synthetic first-load startup failure")
+
+        with (
+            mock.patch.object(daemon, "resolve_model", side_effect=_resolve),
+            mock.patch.object(daemon, "serving_flags", return_value=[]),
+            mock.patch.object(daemon, "run_doctor", return_value=fake_doc),
+            mock.patch.object(daemon, "report_to_dict", return_value=fake_report),
+            mock.patch.object(daemon, "build_launch_plan", side_effect=_build_plan),
+            mock.patch.object(daemon, "start_worker", side_effect=_failing_start),
+        ):
+            th = threading.Thread(
+                target=lambda: self._capture_exc(
+                    fail_err,
+                    lambda: ctrl.load_model({"model": "muse-glimmer-1.5-30b", "slot": "muse", "keep_existing": True, "cards": [5]}),
+                ),
+                daemon=True,
+            )
+            th.start()
+            self.assertTrue(fail_entered.wait(timeout=3.0))
+
+            st_ld, hdr_ld, body_ld = _post_chat("muse")
+            self.assertEqual(st_ld, 503)
+            self.assertEqual(hdr_ld.get("retry-after"), "2")
+            self.assertEqual(body_ld["error"]["code"], "model_loading")
+
+            fail_release.set()
+            th.join(timeout=5.0)
+
+        self.assertEqual(len(fail_err), 1)
+        self.assertEqual(ctrl._mutating_models, {})
+        for failed_name in ("muse", "muse-chat", "muse-glimmer-1.5-30b"):
+            st_fail, _, body_fail = _post_chat(failed_name)
+            self.assertEqual(st_fail, 404, f"failed first-load {failed_name} must NOT route to sole survivor omni")
+            self.assertEqual(body_fail["error"]["code"], "model_not_found")
+        self.assertEqual(omni_hits, [])
+
+        # Truly unknown model preserves legacy single-slot fallback when auto_switch=False.
+        st_unk, _, body_unk = _post_chat("legacy-generic-model")
+        self.assertEqual(st_unk, 200)
+        self.assertEqual(body_unk["choices"][0]["message"]["content"], "omni_ok")
+        self.assertEqual(len(omni_hits), 1)
+
+        # --- Lane 2: unload_all -> load unrelated sole slot `omni` -> retired `muse` stays 404,
+        #             then explicit reload of `muse` restores routing ---
+        ctrl.slots["muse"] = daemon.ManagedSlot(
+            name="muse",
+            handle=_make_fake_handle("muse-glimmer-1.5-30b", muse_port, [5], pid=6201),
+        )
+        ctrl._unloaded_models.clear()
+        with (
+            mock.patch.object(daemon, "resolve_model", side_effect=_resolve),
+            mock.patch.object(daemon, "serving_flags", return_value=[]),
+            mock.patch.object(daemon, "run_doctor", return_value=fake_doc),
+            mock.patch.object(daemon, "report_to_dict", return_value=fake_report),
+            mock.patch.object(daemon, "build_launch_plan", side_effect=_build_plan),
+            mock.patch.object(daemon, "stop_worker"),
+            mock.patch.object(
+                daemon,
+                "start_worker",
+                side_effect=lambda plan, **kw: _make_fake_handle(plan.model_id, plan.port, plan.cards, pid=6300),
+            ),
+        ):
+            ctrl.unload_model(unload_all=True)
+            self.assertEqual(ctrl.slots, {})
+            # Load ONLY unrelated sole slot `omni` (both keep_existing=False and subsequent state).
+            ctrl.load_model({"model": "minicpm-o-5.5", "slot": "omni", "keep_existing": False, "cards": [4]})
+            self.assertEqual(list(ctrl.slots), ["omni"])
+
+            # Previously retired `muse` MUST NOT reopen via sole-slot fallback to `omni`!
+            for retired_name in ("muse", "muse-glimmer-1.5-30b"):
+                st_ret, _, body_ret = _post_chat(retired_name)
+                self.assertEqual(st_ret, 404, f"unload_all must not reopen {retired_name} on unrelated sole slot")
+                self.assertEqual(body_ret["error"]["code"], "model_not_found")
+            self.assertEqual(len(omni_hits), 1)
+
+            # Truly unknown model still preserves one-slot fallback to `omni`.
+            st_unk2, _, _ = _post_chat("truly-unknown-alias")
+            self.assertEqual(st_unk2, 200)
+            self.assertEqual(len(omni_hits), 2)
+
+            # --- Lane 3: Explicit auto_switch=True intentionally reloads unloaded `muse` (never hits `omni`)! ---
+            ctrl.auto_switch = True
+            st_as, _, body_as = _post_chat("muse-glimmer-1.5-30b")
+            self.assertEqual(st_as, 200)
+            self.assertEqual(body_as["choices"][0]["message"]["content"], "muse_ok")
+            self.assertEqual(len(muse_hits), 1)
+            self.assertEqual(len(omni_hits), 2)
+
+            # Unload `muse` again, load `omni`, keep `auto_switch=True`, and verify alias `muse` also auto-reloads cleanly
+            # while unknown model returns 404 without falling back to `omni`.
+            ctrl.unload_model(unload_all=True)
+            ctrl.load_model({"model": "minicpm-o-5.5", "slot": "omni", "keep_existing": False, "cards": [4]})
+            st_as_unk, _, _ = _post_chat("never-installed-model")
+            self.assertEqual(st_as_unk, 404)
+            self.assertEqual(len(omni_hits), 2)
+
+            st_as_alias, _, body_as_alias = _post_chat("muse")
+            self.assertEqual(st_as_alias, 200)
+            self.assertEqual(body_as_alias["choices"][0]["message"]["content"], "muse_ok")
+            self.assertEqual(len(muse_hits), 2)
+            self.assertEqual(len(omni_hits), 2)
+
+            # Explicit reload back to `muse` under alias `slot="muse"` with `auto_switch=False` clears tombstone cleanly.
+            ctrl.auto_switch = False
+            ctrl.load_model({"model": "muse-glimmer-1.5-30b", "slot": "muse", "keep_existing": False, "cards": [5]})
+            st_reloaded, _, body_reloaded = _post_chat("muse")
+            self.assertEqual(st_reloaded, 200)
+            self.assertEqual(body_reloaded["choices"][0]["message"]["content"], "muse_ok")
+            self.assertEqual(len(muse_hits), 3)
+            self.assertEqual(len(omni_hits), 2)
 
     @staticmethod
     def _capture_exc(out: list[BaseException], fn) -> None:
