@@ -4177,13 +4177,18 @@ def _check_qwen4_dp_scaling_ladder_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile Qwen4+DBlaze-V4 matched 1x->2x->4x->6x DP scaling ladder, fdinfo totals, and speedup/efficiency arithmetic."""
-    ladder = node.get("scaling_ladder_summary")
-    if not (isinstance(ladder, list) and isinstance(node.get("rung_1x_meta"), dict)):
+    """Reconcile matched 1x->2x->4x->6x TP1 DP scaling ladders (Qwen4+DBlaze-V4 & Muse-Glimmer-1.5), fdinfo totals, and speedup/efficiency arithmetic."""
+    ladder_key = (
+        "scaling_ladder_summary"
+        if isinstance(node.get("scaling_ladder_summary"), list)
+        else ("muse_scaling_ladder_summary" if isinstance(node.get("muse_scaling_ladder_summary"), list) else None)
+    )
+    if ladder_key is None or not isinstance(node.get("rung_1x_meta"), dict):
         return
+    ladder = node[ladder_key]
     if not ladder:
         stats["checks"] += 1
-        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.scaling_ladder_summary", message="Empty scaling_ladder_summary[]"))
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.{ladder_key}", message=f"Empty {ladder_key}[]"))
         return
 
     for meta_k in ("rung_1x_meta", "rung_2x_meta", "rung_4x_meta"):
@@ -4196,9 +4201,10 @@ def _check_qwen4_dp_scaling_ladder_block(
         if isinstance(bv, dict):
             _check_burst_requests_extra(bv, f"{loc}.{bk}", stats, findings, verified)
 
-    ref6 = node.get("ref_6x_burst96_ast_8d462803d")
-    if isinstance(ref6, dict):
-        rloc = f"{loc}.ref_6x_burst96_ast_8d462803d"
+    ref6_key = next((k for k, v in node.items() if k.startswith("ref_6x_burst96_ast_") and isinstance(v, dict)), None)
+    ref6 = node.get(ref6_key) if ref6_key else None
+    if isinstance(ref6, dict) and ref6_key:
+        rloc = f"{loc}.{ref6_key}"
         w6 = ref6.get("wall_s")
         ct6 = ref6.get("total_completion_tokens")
         agg6 = ref6.get("agg_decode_goodput_tok_s")
@@ -4217,25 +4223,28 @@ def _check_qwen4_dp_scaling_ladder_block(
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.per_replica_requests_delta", message=f"sum(per_replica_requests_delta)={sum(int(x) for x in rep6)} != total_requests={ref6['total_requests']}"))
 
     src_by_cards: dict[int, tuple[str, dict[str, Any]]] = {}
-    for c_n, key_n in ((1, "burst16_ast"), (2, "burst32_ast"), (4, "burst64_ast"), (6, "ref_6x_burst96_ast_8d462803d")):
+    for c_n, key_n in ((1, "burst16_ast"), (2, "burst32_ast"), (4, "burst64_ast")):
         bv = node.get(key_n)
         if isinstance(bv, dict):
             src_by_cards[c_n] = (key_n, bv)
+    if ref6_key and isinstance(ref6, dict):
+        src_by_cards[6] = (ref6_key, ref6)
 
     b1 = node.get("burst16_ast")
     base_1x_agg = float(b1["agg_decode_goodput_tok_s"]) if isinstance(b1, dict) and _is_num(b1.get("agg_decode_goodput_tok_s")) and float(b1["agg_decode_goodput_tok_s"]) > 0.0 else None
     seen_cards: set[int] = set()
+    metric_prefix = "muse_dp" if ladder_key == "muse_scaling_ladder_summary" else "qwen4_dp"
 
     for idx, row in enumerate(ladder):
-        rloc = f"{loc}.scaling_ladder_summary[{idx}]"
+        rloc = f"{loc}.{ladder_key}[{idx}]"
         if not isinstance(row, dict) or not _is_int(row.get("cards")) or int(row["cards"]) <= 0:
             stats["checks"] += 1
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Malformed scaling_ladder_summary row: {row!r}"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Malformed {ladder_key} row: {row!r}"))
             continue
         cards = int(row["cards"])
         stats["checks"] += 1
         if cards in seen_cards:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cards", message=f"Duplicate cards={cards} in scaling_ladder_summary"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cards", message=f"Duplicate cards={cards} in {ladder_key}"))
             continue
         seen_cards.add(cards)
         stats["passed"] += 1
@@ -4266,9 +4275,9 @@ def _check_qwen4_dp_scaling_ladder_block(
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.rsn0", message=f"rsn0={row['rsn0']!r} != {src_k} {exp_rsn!r}"))
 
         for row_k, src_fk, tol, mname in (
-            ("agg_tok_s", "agg_decode_goodput_tok_s", 0.05, "qwen4_dp_rung_agg_tok_s"),
-            ("tasks_per_s", "pass_only_tasks_per_s", 0.005, "qwen4_dp_rung_tasks_per_s"),
-            ("usr_p50_tok_s", "per_user_decode_p50_tok_s", 0.05, "qwen4_dp_rung_usr_p50"),
+            ("agg_tok_s", "agg_decode_goodput_tok_s", 0.05, f"{metric_prefix}_rung_agg_tok_s"),
+            ("tasks_per_s", "pass_only_tasks_per_s", 0.005, f"{metric_prefix}_rung_tasks_per_s"),
+            ("usr_p50_tok_s", "per_user_decode_p50_tok_s", 0.05, f"{metric_prefix}_rung_usr_p50"),
         ):
             rv, sv = row.get(row_k), src_b.get(src_fk)
             if rv is not None and sv is not None:
@@ -4288,14 +4297,14 @@ def _check_qwen4_dp_scaling_ladder_block(
                     stats["checks"] += 1
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.speedup_vs_1x", message=f"Non-numeric speedup_vs_1x={sp_v!r}"))
                 else:
-                    _verify_close(float(sp_v), recomp_sp, 0.02, f"{rloc}.speedup_vs_1x", "qwen4_dp_scaling_speedup_vs_1x", f"{rung_agg:.2f}/{base_1x_agg:.2f}", stats, findings, verified)
+                    _verify_close(float(sp_v), recomp_sp, 0.02, f"{rloc}.speedup_vs_1x", f"{metric_prefix}_scaling_speedup_vs_1x", f"{rung_agg:.2f}/{base_1x_agg:.2f}", stats, findings, verified)
             eff_v = row.get("efficiency_pct")
             if eff_v is not None:
                 if not _is_num(eff_v):
                     stats["checks"] += 1
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.efficiency_pct", message=f"Non-numeric efficiency_pct={eff_v!r}"))
                 else:
-                    _verify_close(float(eff_v), recomp_eff, 0.25, f"{rloc}.efficiency_pct", "qwen4_dp_scaling_efficiency_pct", f"100*({rung_agg:.2f}/{base_1x_agg:.2f})/{cards}", stats, findings, verified)
+                    _verify_close(float(eff_v), recomp_eff, 0.25, f"{rloc}.efficiency_pct", f"{metric_prefix}_scaling_efficiency_pct", f"100*({rung_agg:.2f}/{base_1x_agg:.2f})/{cards}", stats, findings, verified)
 
 
 def _check_qwen4_longctx_coding_ladder_block(
@@ -5230,15 +5239,35 @@ def _check_release_env_i_smoke_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile Wave 8C strict env -i release tarball smoke receipt (e.g. 49d0c16ead turind8)."""
+    """Reconcile Wave 8C strict env -i release tarball smoke receipt fail-closed (#799 c19)."""
     sha = node.get("sha256_verification")
     off = node.get("env_i_offline_smoke")
     imp = node.get("env_i_serve_module_imports")
     live = node.get("live_card4_env_i_smoke")
-    if not (isinstance(sha, dict) and isinstance(off, dict) and isinstance(imp, dict) and isinstance(live, dict)):
+    if not any(isinstance(x, dict) for x in (sha, off, imp, live)):
+        return
+    if not (
+        isinstance(sha, dict)
+        and isinstance(off, dict)
+        and isinstance(imp, dict)
+        and isinstance(live, dict)
+    ):
+        # Require all 4 sections whenever any release env-i smoke section is present (fail closed on partial evidence).
+        if any(k in node for k in ("sha256_verification", "env_i_offline_smoke", "env_i_serve_module_imports", "live_card4_env_i_smoke")):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=loc,
+                    message="Incomplete release env -i smoke receipt: requires sha256_verification, env_i_offline_smoke, env_i_serve_module_imports, and live_card4_env_i_smoke dicts",
+                )
+            )
         return
 
-    # 1. SHA-256 verification flags & file counts
+    is_pinned_v211 = node.get("release_archive") == "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+
+    # 1. SHA-256 verification flags, digests & positive expected file inventory (all required, fail closed if omitted)
     for k in (
         "release_root_checksums_pass",
         "internal_checksums_pass",
@@ -5246,87 +5275,170 @@ def _check_release_env_i_smoke_block(
         "manifest_matches_expected",
         "bin_arcane_matches_expected",
     ):
-        if k in sha:
-            stats["checks"] += 1
-            if sha[k] is True:
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Release SHA-256 check {k}={sha[k]!r} must be True"))
+        stats["checks"] += 1
+        if sha.get(k) is True:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Release SHA-256 check {k}={sha.get(k)!r} must be True"))
     for k in ("tarball_sha256", "manifest_sha256", "bin_arcane_sha256"):
         v = sha.get(k)
-        if isinstance(v, str):
-            stats["checks"] += 1
-            if re.fullmatch(r"[0-9a-f]{64}", v):
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Invalid SHA-256 hex digest: {v!r}"))
-
-    # 2. Offline env -i smoke & zero oneAPI leaks
-    for k, want in (("smoke_test_sh_rc", 0), ("ldd_oneapi_leaks_with_bundled_lib", 0), ("ldd_missing_with_bundled_lib", 0)):
-        if k in off:
-            stats["checks"] += 1
-            if off[k] == want:
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.{k}", message=f"Offline env -i smoke {k}={off[k]!r} != {want}"))
-
-    # 3. serve/*.py import parity
-    mods = imp.get("modules")
-    if isinstance(mods, list) and _is_int(imp.get("modules_checked")) and _is_int(imp.get("modules_passed")):
         stats["checks"] += 1
-        if imp["modules_checked"] == len(mods) and imp["modules_passed"] == len(mods):
+        if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v):
             stats["passed"] += 1
-            verified.append({"location": f"{loc}.env_i_serve_module_imports", "metric": "serve_module_imports", "reported": imp["modules_passed"], "recomputed": len(mods)})
         else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports", message=f"modules_passed={imp['modules_passed']} / modules_checked={imp['modules_checked']} != len(modules)={len(mods)}"))
-        if isinstance(imp.get("all_passed"), bool):
-            stats["checks"] += 1
-            if imp["all_passed"] == (imp["modules_passed"] == imp["modules_checked"] == len(mods)):
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports.all_passed", message=f"all_passed={imp['all_passed']!r} contradicts module counts"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Missing or invalid SHA-256 hex digest: {v!r}"))
+    root_n = sha.get("release_root_files_checked")
+    int_n = sha.get("internal_files_checked")
+    stats["checks"] += 1
+    if _is_int(root_n) and ((root_n == 2) if is_pinned_v211 else (root_n >= 2)):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.release_root_files_checked", message=f"release_root_files_checked={root_n!r} must be {'2' if is_pinned_v211 else '>=2'}"))
+    stats["checks"] += 1
+    if _is_int(int_n) and ((int_n == 29) if is_pinned_v211 else (int_n > 0)):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.internal_files_checked", message=f"internal_files_checked={int_n!r} must be {'29' if is_pinned_v211 else '>0'}"))
 
-    # 4. Live Card-4 fdinfo sum, chat_completion rate & byte length, SIGTERM & hygiene parity
+    # 2. Offline env -i smoke, zero oneAPI leaks, and unique ELF inventory (all required)
+    for k, want in (("smoke_test_sh_rc", 0), ("ldd_oneapi_leaks_with_bundled_lib", 0), ("ldd_missing_with_bundled_lib", 0)):
+        stats["checks"] += 1
+        if _is_int(off.get(k)) and off[k] == want:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.{k}", message=f"Offline env -i smoke {k}={off.get(k)!r} != {want}"))
+    elfs = off.get("elf_binaries_scanned")
+    stats["checks"] += 1
+    if (
+        isinstance(elfs, list)
+        and elfs
+        and all(isinstance(x, str) and x.strip() for x in elfs)
+        and len(set(elfs)) == len(elfs)
+        and (len(elfs) >= 4 if is_pinned_v211 else len(elfs) >= 1)
+    ):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.elf_binaries_scanned", message=f"elf_binaries_scanned must be a non-empty unique list ({'>=4' if is_pinned_v211 else '>=1'}): {elfs!r}"))
+    lib_cnt = off.get("bundled_lib_so_count")
+    stats["checks"] += 1
+    if _is_int(lib_cnt) and lib_cnt > 0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.bundled_lib_so_count", message=f"bundled_lib_so_count={lib_cnt!r} must be a positive int"))
+
+    # 3. serve/*.py import parity (positive unique module inventory; exact 9 for pinned v2.11 archive)
+    mods = imp.get("modules")
+    mc = imp.get("modules_checked")
+    mp = imp.get("modules_passed")
+    unique_mods = (
+        isinstance(mods, list)
+        and len(mods) > 0
+        and all(isinstance(m, str) and m.strip() for m in mods)
+        and len(set(mods)) == len(mods)
+    )
+    stats["checks"] += 1
+    if unique_mods and _is_int(mc) and _is_int(mp) and mc == len(mods) and mp == len(mods) and ((len(mods) == 9) if is_pinned_v211 else (len(mods) > 0)):
+        stats["passed"] += 1
+        verified.append({"location": f"{loc}.env_i_serve_module_imports", "metric": "serve_module_imports", "reported": mp, "recomputed": len(mods)})
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports", message=f"Invalid/incomplete serve module inventory: modules_passed={mp!r}, modules_checked={mc!r}, unique_len={len(set(mods)) if isinstance(mods, list) else None!r}, raw_len={len(mods) if isinstance(mods, list) else None!r}"))
+    stats["checks"] += 1
+    if imp.get("all_passed") is True and unique_mods and mp == mc == len(mods):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports.all_passed", message=f"all_passed={imp.get('all_passed')!r} must be True with complete unique module imports"))
+
+    # 4. Live Card-4 health, fdinfo sum, chat_completion success/rate/bytes, SIGTERM, and independent zero faults/orphans
+    stats["checks"] += 1
+    if _is_int(live.get("health_http_status")) and live["health_http_status"] == 200 and live.get("health_status_field") == "ready":
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.health_http_status", message=f"Live /health gate failed: status={live.get('health_http_status')!r}, field={live.get('health_status_field')!r} (expected 200/'ready')"))
+
     _check_fdinfo_total(live, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.live_card4_env_i_smoke", stats, findings, verified)
+    stats["checks"] += 1
+    if _is_num(live.get("fdinfo_ready_total_gib")) and float(live["fdinfo_ready_total_gib"]) > 0.0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.fdinfo_ready_total_gib", message=f"Missing or non-positive fdinfo_ready_total_gib={live.get('fdinfo_ready_total_gib')!r}"))
 
     chat = live.get("chat_completion")
-    if isinstance(chat, dict):
+    if not isinstance(chat, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion", message="Missing chat_completion dict"))
+    else:
+        stats["checks"] += 1
+        if (
+            _is_int(chat.get("http_status"))
+            and chat["http_status"] == 200
+            and chat.get("finish_reason") == "stop"
+            and chat.get("non_empty_valid") is True
+            and _is_int(chat.get("prompt_tokens"))
+            and chat["prompt_tokens"] > 0
+            and _is_int(chat.get("completion_tokens"))
+            and chat["completion_tokens"] > 0
+            and _is_num(chat.get("total_ms"))
+            and float(chat["total_ms"]) > 0.0
+        ):
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.live_card4_env_i_smoke.chat_completion",
+                    message=(
+                        f"Live chat_completion failed success contract: http_status={chat.get('http_status')!r}, "
+                        f"finish_reason={chat.get('finish_reason')!r}, non_empty_valid={chat.get('non_empty_valid')!r}, "
+                        f"pt={chat.get('prompt_tokens')!r}, ct={chat.get('completion_tokens')!r}, total_ms={chat.get('total_ms')!r}"
+                    ),
+                )
+            )
         ct = chat.get("completion_tokens")
         tot_ms = chat.get("total_ms")
         rep_tps = chat.get("e2e_completion_tok_s")
-        if _is_int(ct) and _is_num(tot_ms) and float(tot_ms) > 0.0 and _is_num(rep_tps):
+        stats["checks"] += 1
+        if _is_int(ct) and ct > 0 and _is_num(tot_ms) and float(tot_ms) > 0.0 and _is_num(rep_tps):
             recomp = float(ct) / (float(tot_ms) / 1000.0)
-            stats["checks"] += 1
             if abs(float(rep_tps) - recomp) <= max(0.05, 0.005 * max(abs(float(rep_tps)), abs(recomp))):
                 stats["passed"] += 1
                 verified.append({"location": f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", "metric": "env_i_chat_e2e_tok_s", "reported": float(rep_tps), "recomputed": round(recomp, 4)})
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", message=f"e2e_completion_tok_s={rep_tps} != {ct}/({tot_ms}/1000)={recomp:.4f}"))
-        if isinstance(chat.get("response_text"), str) and _is_int(chat.get("response_bytes")):
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", message=f"Missing/invalid completion rate inputs: ct={ct!r}, total_ms={tot_ms!r}, e2e_completion_tok_s={rep_tps!r}"))
+
+        stats["checks"] += 1
+        if isinstance(chat.get("response_text"), str) and chat["response_text"].strip() and _is_int(chat.get("response_bytes")):
             exp_b = len(chat["response_text"].encode("utf-8"))
-            stats["checks"] += 1
-            if chat["response_bytes"] == exp_b:
+            if chat["response_bytes"] == exp_b and exp_b > 0:
                 stats["passed"] += 1
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.response_bytes", message=f"response_bytes={chat['response_bytes']} != utf8_len(response_text)={exp_b}"))
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.response_bytes", message="Missing non-empty response_text or integer response_bytes"))
 
     sig = live.get("sigterm")
-    if isinstance(sig, dict) and _is_int(sig.get("returncode")):
-        stats["checks"] += 1
-        if sig["returncode"] == 0 and sig.get("forced_sigkill") is False:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.sigterm", message=f"SIGTERM not clean: rc={sig.get('returncode')!r}, forced_sigkill={sig.get('forced_sigkill')!r}"))
+    stats["checks"] += 1
+    if isinstance(sig, dict) and _is_int(sig.get("returncode")) and sig["returncode"] == 0 and sig.get("forced_sigkill") is False and _is_num(sig.get("sigterm_to_exit_s")) and float(sig["sigterm_to_exit_s"]) >= 0.0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.sigterm", message=f"SIGTERM missing or unclean: {sig!r}"))
 
     hyg = node.get("hygiene")
-    if isinstance(hyg, dict):
+    if not isinstance(hyg, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene", message="Missing hygiene dict"))
+    else:
+        # #799 c19: require BOTH live and hygiene journal_fault_delta == 0 and orphans_after_exit == 0 independently
+        # (matched nonzero faults/orphans MUST fail closed; keep dmesg_fault_delta=null honestly unknown).
         for k in ("journal_fault_delta", "orphans_after_exit"):
-            if _is_int(live.get(k)) and _is_int(hyg.get(k)):
-                stats["checks"] += 1
-                if live[k] == hyg[k]:
-                    stats["passed"] += 1
-                else:
-                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene.{k}", message=f"hygiene.{k}={hyg[k]} != live_card4_env_i_smoke.{k}={live[k]}"))
+            lv, hv = live.get(k), hyg.get(k)
+            stats["checks"] += 1
+            if _is_int(lv) and lv == 0 and _is_int(hv) and hv == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene.{k}", message=f"Zero-fault/zero-orphan gate failed: live.{k}={lv!r}, hygiene.{k}={hv!r} (both must be 0)"))
 
 
 def _check_w75m5kl_abba_duplex_slab_block(
@@ -8166,7 +8278,11 @@ def extract_wave8_highlights(
         })
 
     # 4b-iv. 6x B70 Pure-AST Verified Goodput Table (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)
-    if not isinstance(data.get("terse_burst24_suite_meta"), dict) and not isinstance(data.get("scaling_ladder_summary"), list):
+    if (
+        not isinstance(data.get("terse_burst24_suite_meta"), dict)
+        and not isinstance(data.get("scaling_ladder_summary"), list)
+        and not isinstance(data.get("muse_scaling_ladder_summary"), list)
+    ):
         ast_bursts = [
             (k, v)
             for k, v in data.items()
@@ -8377,15 +8493,22 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts),
         })
 
-    # 4b-vi. Qwen4+DBlaze-V4 matched 1x->2x->4x->6x TP1 DP scaling ladder
-    if isinstance(data.get("scaling_ladder_summary"), list) and data["scaling_ladder_summary"] and isinstance(data.get("rung_1x_meta"), dict):
-        ladder = [r for r in data["scaling_ladder_summary"] if isinstance(r, dict)]
+    # 4b-vi. Matched 1x->2x->4x->6x TP1 DP scaling ladders (Qwen4+DBlaze-V4 & Muse-Glimmer-1.5)
+    ladder_hl_key = (
+        "scaling_ladder_summary"
+        if isinstance(data.get("scaling_ladder_summary"), list) and data["scaling_ladder_summary"]
+        else ("muse_scaling_ladder_summary" if isinstance(data.get("muse_scaling_ladder_summary"), list) and data["muse_scaling_ladder_summary"] else None)
+    )
+    if ladder_hl_key is not None and isinstance(data.get("rung_1x_meta"), dict):
+        is_muse_ladder = ladder_hl_key == "muse_scaling_ladder_summary"
+        ladder = [r for r in data[ladder_hl_key] if isinstance(r, dict)]
         rung_parts: list[str] = []
         tot_reqs_l = 0
         tot_ast_l = 0
         tot_rsn0_l = 0
         rsn0_known_l = True
         usr_p50s: list[float] = []
+        tasks_ps: list[float] = []
         for r in ladder:
             cards_n = r.get("cards")
             agg_s = _fmt_num(r.get("agg_tok_s"))
@@ -8408,6 +8531,8 @@ def extract_wave8_highlights(
                 rsn0_known_l = False
             if _is_num(r.get("usr_p50_tok_s")):
                 usr_p50s.append(float(r["usr_p50_tok_s"]))
+            if _is_num(r.get("tasks_per_s")):
+                tasks_ps.append(float(r["tasks_per_s"]))
             tag = "6x ref" if cards_n == 6 else f"{cards_n}x"
             rung_parts.append(f"{tag}={agg_s} tok/s ({sp_s}, {eff_s}, {ast_str} ast_ok)")
         sig_l = [
@@ -8419,25 +8544,39 @@ def extract_wave8_highlights(
         faults_l = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
         usr_range = f"{min(usr_p50s):.2f}-{max(usr_p50s):.2f} tok/s" if usr_p50s else "unknown"
         rsn0_l_s = f"{tot_rsn0_l}/{tot_reqs_l}" if rsn0_known_l else f"unknown/{tot_reqs_l}"
+        tasks_bit = f", tasks/s={tasks_ps[0]:.3f}->{tasks_ps[-1]:.3f}" if len(tasks_ps) >= 2 else ""
         s_parts_l = [
             " -> ".join(rung_parts),
-            f"total={tot_ast_l}/{tot_reqs_l} ast_ok (112 new + 96 ref 6x), rsn0={rsn0_l_s}, usr_p50={usr_range}"
+            f"total={tot_ast_l}/{tot_reqs_l} ast_ok (112 new + 96 ref 6x), rsn0={rsn0_l_s}, usr_p50={usr_range}{tasks_bit}"
             + (f", SIGTERM={'/'.join(sig_l)}" if sig_l else "")
             + f", faults={faults_l}",
         ]
         r4_meta = data.get("rung_4x_meta") if isinstance(data.get("rung_4x_meta"), dict) else {}
         r4_mem = f"{float(r4_meta['mem_avail_min_mib']):,.1f} MiB" if _is_num(r4_meta.get("mem_avail_min_mib")) else "unknown"
-        cav_parts_l = [
-            "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; different prompt suite from prior heuristic/capped runs)",
-            f"6x rung references sibling receipt qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json (ref 8d462803d); 4x rung efficiency dip coincided with transient host RAM pressure (mem_min={r4_mem})",
-        ]
-        highlights.append({
-            "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
-            "rel_path": rel_path,
-            "label": "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (DBlaze-V4)",
-            "summary": "; ".join(s_parts_l),
-            "caveat": "; ".join(cav_parts_l),
-        })
+        if is_muse_ladder:
+            cav_parts_l = [
+                "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; near-linear aggregate scaling under similar load, not strict matched-output ABBA)",
+                "Muse ATEM maps reasoning-off to 'low' (0/208 strict rsn0, 0 leaked <think> tags); 6x ref (58e717d41) ran earlier with HC=256 vs HC=0 on 1x/2x/4x; journal_fault_delta=0 is host-scoped (dmesg unavailable)",
+            ]
+            highlights.append({
+                "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+                "rel_path": rel_path,
+                "label": "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)",
+                "summary": "; ".join(s_parts_l),
+                "caveat": "; ".join(cav_parts_l),
+            })
+        else:
+            cav_parts_l = [
+                "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; different prompt suite from prior heuristic/capped runs)",
+                f"6x rung references sibling receipt qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json (ref 8d462803d); 4x rung efficiency dip coincided with transient host RAM pressure (mem_min={r4_mem})",
+            ]
+            highlights.append({
+                "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+                "rel_path": rel_path,
+                "label": "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (DBlaze-V4)",
+                "summary": "; ".join(s_parts_l),
+                "caveat": "; ".join(cav_parts_l),
+            })
 
     # 4b-vii. 1x Card-4 Long-Context #805 Coding-Agent Ladder (Qwen4 / Inkling-2-Mini 32K/64K/120K)
     if (
@@ -9065,22 +9204,56 @@ def extract_wave8_highlights(
         off_s = data["env_i_offline_smoke"]
         imp_s = data["env_i_serve_module_imports"]
         live_s = data["live_card4_env_i_smoke"]
+        hyg_s = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
         chat_s = live_s.get("chat_completion") if isinstance(live_s.get("chat_completion"), dict) else {}
         sig_s = live_s.get("sigterm") if isinstance(live_s.get("sigterm"), dict) else {}
+        mods_s = imp_s.get("modules") if isinstance(imp_s.get("modules"), list) else []
+        sha_ok = (
+            all(sha_s.get(k) is True for k in ("release_root_checksums_pass", "internal_checksums_pass", "tarball_matches_expected", "manifest_matches_expected", "bin_arcane_matches_expected"))
+            and _is_int(sha_s.get("release_root_files_checked")) and sha_s["release_root_files_checked"] >= 2
+            and _is_int(sha_s.get("internal_files_checked")) and sha_s["internal_files_checked"] > 0
+        )
+        off_ok = off_s.get("smoke_test_sh_rc") == 0 and off_s.get("ldd_oneapi_leaks_with_bundled_lib") == 0 and off_s.get("ldd_missing_with_bundled_lib") == 0
+        imp_ok = (
+            imp_s.get("all_passed") is True
+            and len(mods_s) > 0
+            and len(set(mods_s)) == len(mods_s)
+            and imp_s.get("modules_passed") == imp_s.get("modules_checked") == len(mods_s)
+        )
+        live_ok = (
+            live_s.get("health_http_status") == 200
+            and live_s.get("health_status_field") == "ready"
+            and chat_s.get("http_status") == 200
+            and chat_s.get("finish_reason") == "stop"
+            and chat_s.get("non_empty_valid") is True
+            and sig_s.get("returncode") == 0
+            and sig_s.get("forced_sigkill") is False
+            and live_s.get("journal_fault_delta") == 0
+            and hyg_s.get("journal_fault_delta") == 0
+            and live_s.get("orphans_after_exit") == 0
+            and hyg_s.get("orphans_after_exit") == 0
+        )
+        sha_lbl = "OK" if sha_ok else "FAIL"
+        gate_lbl = "PASS" if (sha_ok and off_ok and imp_ok and live_ok) else "FAIL/INCOMPLETE"
         s_parts_e = [
-            f"SHA256 {sha_s.get('release_root_files_checked')}/{sha_s.get('release_root_files_checked')} root + {sha_s.get('internal_files_checked')}/{sha_s.get('internal_files_checked')} internal OK",
+            f"gate={gate_lbl}",
+            f"SHA256 {sha_s.get('release_root_files_checked')}/{sha_s.get('release_root_files_checked')} root + {sha_s.get('internal_files_checked')}/{sha_s.get('internal_files_checked')} internal {sha_lbl}",
             f"env -i smoke-test.sh rc={off_s.get('smoke_test_sh_rc')}, {off_s.get('ldd_oneapi_leaks_with_bundled_lib')} oneAPI leaks",
             f"{imp_s.get('modules_passed')}/{imp_s.get('modules_checked')} serve/*.py imports",
-            f"live Card-4 {live_s.get('model')} HTTP {chat_s.get('http_status')} {_fmt_num(chat_s.get('e2e_completion_tok_s'))} t/s (load={_fmt_num(live_s.get('load_s'))}s, VRAM={_fmt_num(live_s.get('fdinfo_ready_total_gib'), 3)} GiB)",
-            f"SIGTERM={_fmt_num(sig_s.get('sigterm_to_exit_s'), 3)}s rc={sig_s.get('returncode')}, faults={live_s.get('journal_fault_delta')}",
+            f"live Card-4 {live_s.get('model')} health={live_s.get('health_http_status')} chat HTTP {chat_s.get('http_status')} {_fmt_num(chat_s.get('e2e_completion_tok_s'))} t/s (load={_fmt_num(live_s.get('load_s'))}s, VRAM={_fmt_num(live_s.get('fdinfo_ready_total_gib'), 3)} GiB)",
+            f"SIGTERM={_fmt_num(sig_s.get('sigterm_to_exit_s'), 3)}s rc={sig_s.get('returncode')}, faults={live_s.get('journal_fault_delta')}, orphans={live_s.get('orphans_after_exit')}",
         ]
-        cav_e = _sanitize_md_text(str(off_s.get("non_blocking_polish_note") or ""), 240)
+        cav_bits_e = []
+        if isinstance(off_s.get("non_blocking_polish_note"), str) and off_s["non_blocking_polish_note"].strip():
+            cav_bits_e.append(_sanitize_md_text(off_s["non_blocking_polish_note"], 200))
+        if hyg_s.get("dmesg_fault_delta") is None:
+            cav_bits_e.append("dmesg_fault_delta=null (unprivileged; host journalctl cursor delta used)")
         highlights.append({
             "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
             "rel_path": rel_path,
             "label": f"Wave 8C {data.get('release_archive') or 'v2.11'} env -i Card-4 Smoke",
             "summary": "; ".join(s_parts_e),
-            "caveat": cav_e,
+            "caveat": "; ".join(cav_bits_e),
         })
 
     return highlights

@@ -3190,21 +3190,23 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 self.assertGreater(len(fm), 0, f"d1f6aaec84 mutation {label} must fail closed")
 
     def test_wave8d_turind8_env_i_smoke_receipt_and_tampers(self) -> None:
-        """Wave 8D: verify TurinD8 49d0c16ead env -i Card-4 smoke receipt arithmetic, highlight & tampers."""
+        """Wave 8D + #799 c19: verify TurinD8 49d0c16ead env -i Card-4 smoke receipt, strict fail-closed gates & renderer."""
         p_smk = REPO_ROOT / "results/arcane-v2.11-universal-env-i-smoke-turind8.json"
         if not p_smk.is_file():
             self.skipTest("49d0c16ead TurinD8 env -i smoke receipt not present")
         rep = audit.run_audit([(p_smk, "results/arcane-v2.11-universal-env-i-smoke-turind8.json")], "wave8d-env-i-smoke")
         self.assertTrue(rep["summary"]["all_clean"], f"Wave 8C env -i smoke must audit cleanly: {rep['files']}")
-        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 15)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 24)
         md = audit.render_summary_markdown(rep)
         for tok in (
             "`results/arcane-v2.11-universal-env-i-smoke-turind8.json`",
+            "gate=PASS",
             "SHA256 2/2 root + 29/29 internal OK",
             "env -i smoke-test.sh rc=0, 0 oneAPI leaks",
             "9/9 serve/*.py imports",
-            "HTTP 200 60.61 t/s",
-            "SIGTERM=0.414s rc=0, faults=0",
+            "chat HTTP 200 60.61 t/s",
+            "SIGTERM=0.414s rc=0, faults=0, orphans=0",
+            "dmesg_fault_delta=null",
         ):
             self.assertIn(tok, md, f"Wave 8C summary missing {tok!r}\n{md}")
 
@@ -3215,6 +3217,19 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("e2e_tps_lie", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("e2e_completion_tok_s", 199.9)),
             ("response_bytes_mismatch", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("response_bytes", 999)),
             ("fault_delta_mismatch", lambda d: d["hygiene"].__setitem__("journal_fault_delta", 1)),
+            ("matched_nonzero_faults_799c19", lambda d: (d["live_card4_env_i_smoke"].__setitem__("journal_fault_delta", 1), d["hygiene"].__setitem__("journal_fault_delta", 1))),
+            ("matched_nonzero_orphans_799c19", lambda d: (d["live_card4_env_i_smoke"].__setitem__("orphans_after_exit", 1), d["hygiene"].__setitem__("orphans_after_exit", 1))),
+            ("health_http_500_799c19", lambda d: d["live_card4_env_i_smoke"].__setitem__("health_http_status", 500)),
+            ("health_not_ready_799c19", lambda d: d["live_card4_env_i_smoke"].__setitem__("health_status_field", "degraded")),
+            ("chat_http_500_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("http_status", 500)),
+            ("chat_non_empty_false_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("non_empty_valid", False)),
+            ("chat_finish_length_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("finish_reason", "length")),
+            ("omitted_sha_flag_799c19", lambda d: d["sha256_verification"].pop("tarball_matches_expected", None)),
+            ("omitted_smoke_rc_799c19", lambda d: d["env_i_offline_smoke"].pop("smoke_test_sh_rc", None)),
+            ("zero_module_inventory_799c19", lambda d: (d["env_i_serve_module_imports"].__setitem__("modules", []), d["env_i_serve_module_imports"].__setitem__("modules_checked", 0), d["env_i_serve_module_imports"].__setitem__("modules_passed", 0))),
+            ("duplicate_module_inventory_799c19", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(8, d["env_i_serve_module_imports"]["modules"][0])),
+            ("wrong_root_file_count_799c19", lambda d: d["sha256_verification"].__setitem__("release_root_files_checked", 0)),
+            ("omitted_section_799c19", lambda d: d.pop("env_i_offline_smoke", None)),
             ("bad_tarball_sha", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "not-a-sha")),
         ):
             with self.subTest(wave8c_mutation=label):
@@ -3222,6 +3237,66 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 mutate(mut)
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave 8C mutation {label} must fail closed")
+
+        # Verify renderer reports FAIL/INCOMPLETE rather than OK when a gate fails (#799 c19).
+        bad_gate = json.loads(json.dumps(base))
+        bad_gate["live_card4_env_i_smoke"]["health_http_status"] = 500
+        bad_gate["sha256_verification"]["release_root_checksums_pass"] = False
+        with tempfile.TemporaryDirectory() as td:
+            p_bad = Path(td) / "env-i-bad.json"
+            p_bad.write_text(json.dumps(bad_gate), encoding="utf-8")
+            rep_bad = audit.run_audit([(p_bad, "results/env-i-bad.json")], "wave8c-bad-render")
+            self.assertFalse(rep_bad["summary"]["all_clean"])
+            md_bad = audit.render_summary_markdown(rep_bad)
+            self.assertIn("gate=FAIL/INCOMPLETE", md_bad)
+            self.assertIn("internal FAIL", md_bad)
+            self.assertNotIn("gate=PASS", md_bad)
+
+    def test_wave_gp_muse_1x_to_6x_dp_scaling_ladder_audit_and_tampers(self) -> None:
+        """Wave GP: verify TurinD8 1971d811de Muse-Glimmer-1.5 1x->2x->4x->6x DP scaling ladder + tampers."""
+        p_muse = REPO_ROOT / "results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json"
+        if not p_muse.is_file():
+            self.skipTest("1971d811de Muse 1x->6x scaling ladder receipt not present")
+        rep = audit.run_audit([(p_muse, "results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json")], "wave-gp-muse-ladder")
+        self.assertTrue(rep["summary"]["all_clean"], f"Muse 1x->6x scaling ladder must audit cleanly: {rep['files']}")
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 750)
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "`results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json`",
+            "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)",
+            "1x=202.83 tok/s (1.00x, 100.0%, 16/16 ast_ok)",
+            "2x=381.70 tok/s (1.88x, 94.1%, 32/32 ast_ok)",
+            "4x=763.72 tok/s (3.77x, 94.1%, 64/64 ast_ok)",
+            "6x ref=1,195.00 tok/s (5.89x, 98.2%, 96/96 ast_ok)",
+            "total=208/208 ast_ok (112 new + 96 ref 6x), rsn0=0/208",
+            "ATEM maps reasoning-off to 'low'",
+        ):
+            self.assertIn(tok, md, f"Muse scaling summary missing {tok!r}\n{md}")
+        muse_hl_rows = [
+            ln for ln in md.splitlines()
+            if ln.startswith("| `results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json` |")
+            and "Matched 1x->2x->4x->6x" in ln
+        ]
+        self.assertEqual(len(muse_hl_rows), 1, f"Expected exactly 1 Muse scaling highlight row: {muse_hl_rows}")
+        self.assertEqual(muse_hl_rows[0].count("|"), 5, f"Broken Markdown pipe: {muse_hl_rows[0]}")
+        self.assertNotIn("6x TP1 Pure-AST Verified Goodput (s8, kv=f16)", md)
+
+        base = json.loads(p_muse.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("muse_speedup_lie", lambda d: d["muse_scaling_ladder_summary"][3].__setitem__("speedup_vs_1x", 7.5)),
+            ("muse_efficiency_lie", lambda d: d["muse_scaling_ladder_summary"][2].__setitem__("efficiency_pct", 110.0)),
+            ("muse_agg_mismatch", lambda d: d["muse_scaling_ladder_summary"][1].__setitem__("agg_tok_s", 500.0)),
+            ("muse_ast_pass_lie", lambda d: d["muse_scaling_ladder_summary"][0].__setitem__("ast_pass", "15/16")),
+            ("muse_rsn0_lie", lambda d: d["muse_scaling_ladder_summary"][0].__setitem__("rsn0", "16/16")),
+            ("muse_ref6_delta_sum", lambda d: d["ref_6x_burst96_ast_58e717d41"]["per_replica_requests_delta"].__setitem__(0, 20)),
+            ("muse_fdinfo_sum_lie", lambda d: d["rung_4x_meta"].__setitem__("fdinfo_ready_total_gib", 99.0)),
+        ):
+            with self.subTest(muse_ladder_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Muse scaling mutation {label} must fail closed")
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
