@@ -4319,6 +4319,20 @@ def _check_qwen4_longctx_coding_ladder_block(
     ):
         return
 
+    if smeta.get("ink_snap_max_mb") is not None:
+        stats["checks"] += 1
+        if _is_int(smeta["ink_snap_max_mb"]) and int(smeta["ink_snap_max_mb"]) > 0:
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.server_meta.ink_snap_max_mb",
+                    message=f"Invalid ink_snap_max_mb={smeta['ink_snap_max_mb']!r} (expected positive integer MiB)",
+                )
+            )
+
     _check_fdinfo_total(smeta, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.server_meta", stats, findings, verified)
     _check_fdinfo_total(smeta, "fdinfo_post_gib", "fdinfo_post_total_gib", f"{loc}.server_meta", stats, findings, verified)
     if smeta.get("vram_drift_gib") is not None and _is_num(smeta.get("fdinfo_ready_total_gib")) and _is_num(smeta.get("fdinfo_post_total_gib")):
@@ -4450,6 +4464,81 @@ def _check_qwen4_longctx_coding_ladder_block(
                 else:
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tool_args", message=f"Tool call mismatch: got ({tv.get('finish_reason')!r}, {tv.get('tool_name')!r}, {tv.get('tool_args')!r}) != expected {exp_tool!r}"))
 
+            raw_tcs = tv.get("raw_tool_calls_snippet")
+            tc_cnt = tv.get("tool_calls_count")
+            if isinstance(raw_tcs, list):
+                if tc_cnt is not None:
+                    stats["checks"] += 1
+                    if _is_int(tc_cnt) and int(tc_cnt) == len(raw_tcs):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tool_calls_count", message=f"tool_calls_count={tc_cnt!r} != len(raw_tool_calls_snippet)={len(raw_tcs)}"))
+
+                def _parse_tc_fn(tc_item: Any) -> tuple[str | None, Any]:
+                    if not isinstance(tc_item, dict):
+                        return None, None
+                    if isinstance(tc_item.get("function"), dict):
+                        fn_obj = tc_item["function"]
+                        fn_name = fn_obj.get("name")
+                        raw_args = fn_obj.get("arguments")
+                    else:
+                        fn_name = tc_item.get("name")
+                        raw_args = tc_item.get("raw_arguments", tc_item.get("arguments"))
+                    if isinstance(raw_args, str):
+                        try:
+                            return fn_name, json.loads(raw_args)
+                        except ValueError:
+                            return fn_name, raw_args
+                    return fn_name, raw_args
+
+                first_phantom = tv.get("first_tool_call_args_phantom_empty")
+                if first_phantom is not None and raw_tcs:
+                    _, first_args = _parse_tc_fn(raw_tcs[0])
+                    stats["checks"] += 1
+                    if isinstance(first_phantom, bool):
+                        ok_p = first_phantom == (first_args == {})
+                    elif isinstance(first_phantom, dict):
+                        ok_p = (first_phantom == {}) and (first_args == first_phantom)
+                    else:
+                        ok_p = False
+                    if ok_p:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{tloc}.first_tool_call_args_phantom_empty",
+                                message=f"first_tool_call_args_phantom_empty={first_phantom!r} contradicts raw_tool_calls_snippet[0] args={first_args!r}",
+                            )
+                        )
+                second_exact = tv.get("second_tool_call_args_exact_match")
+                if second_exact is not None:
+                    if len(raw_tcs) >= 2:
+                        sec_name, sec_args = _parse_tc_fn(raw_tcs[1])
+                    else:
+                        sec_name, sec_args = None, None
+                    stats["checks"] += 1
+                    if isinstance(second_exact, bool) and isinstance(exp_tool, dict):
+                        ok_s = second_exact == (sec_name == exp_tool.get("name") and sec_args == exp_tool.get("args"))
+                    elif isinstance(second_exact, dict) and bool(second_exact):
+                        ok_s = (len(raw_tcs) >= 2 and sec_args == second_exact)
+                        if isinstance(exp_tool, dict) and isinstance(exp_tool.get("args"), dict):
+                            ok_s = ok_s and (sec_name == exp_tool.get("name") and sec_args == exp_tool.get("args"))
+                    else:
+                        ok_s = False
+                    if ok_s:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{tloc}.second_tool_call_args_exact_match",
+                                message=f"second_tool_call_args_exact_match={second_exact!r} contradicts raw_tool_calls_snippet[1]=({sec_name!r}, {sec_args!r})",
+                            )
+                        )
+
         t1, t2, t3 = rv.get("t1"), rv.get("t2"), rv.get("t3")
         t1_ttft = t1.get("ttft_ms") if isinstance(t1, dict) else None
         for sk, target_t in (("t2_ttft_speedup_vs_t1", t2), ("t3_ttft_speedup_vs_t1", t3)):
@@ -4462,6 +4551,16 @@ def _check_qwen4_longctx_coding_ladder_block(
                 else:
                     recomp_sp = float(t1_ttft) / float(tgt_ttft)
                     _verify_close(float(sv), recomp_sp, max(0.05, 0.005 * abs(recomp_sp)), f"{rloc}.{sk}", "ttft_speedup_vs_t1_cold", f"{float(t1_ttft):.2f}/{float(tgt_ttft):.2f}", stats, findings, verified)
+
+    prior_top = node.get("prior_d5f7063d7_cold_comparison")
+    if isinstance(prior_top, dict) and prior_top:
+        ploc = f"{loc}.prior_d5f7063d7_cold_comparison"
+        for pk, pv in prior_top.items():
+            stats["checks"] += 1
+            if _is_num(pv) and float(pv) > 0.0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{ploc}.{pk}", message=f"Invalid prior_d5f7063d7_cold_comparison.{pk}={pv!r} (expected positive ms)"))
 
 
 def _check_w75m5m_e2e_block(
@@ -4488,6 +4587,13 @@ def _check_w75m5m_e2e_block(
     else:
         findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.ok", message=f"W75M5M top-level ok={node.get('ok')!r} disagrees with suites ok={ {k: (v.get('ok') if isinstance(v, dict) else None) for k, v in suites.items()} }"))
 
+    fqc_claimed = node.get("full_qualification_complete") is True
+    _req_ev_classes = frozenset({
+        "suite_a_pipe_and_shm",
+        "suite_b_http_stage_telemetry",
+        "suite_c_native_exact_cache",
+        "suite_d_realtime_cancel_and_reset",
+    })
     if "full_qualification_complete" in node:
         fqc = node["full_qualification_complete"]
         ev_cls = node.get("evidence_classes") if isinstance(node.get("evidence_classes"), dict) else {}
@@ -4495,9 +4601,12 @@ def _check_w75m5m_e2e_block(
             node.get("mode") == "live"
             and set(suites.keys()) >= {"A", "B", "C", "D"}
             and all(suite_oks)
-            and all(isinstance(sv, dict) and not sv.get("uses_synthetic_mock", False) for sv in suites.values())
-            and bool(ev_cls)
-            and all(v is True for v in ev_cls.values())
+            and all(
+                isinstance(suites.get(sk), dict) and suites[sk].get("uses_synthetic_mock") is False
+                for sk in ("A", "B", "C", "D")
+            )
+            and set(ev_cls.keys()) >= _req_ev_classes
+            and all(ev_cls.get(ek) is True for ek in _req_ev_classes)
         )
         stats["checks"] += 1
         if isinstance(fqc, bool) and (not fqc or expected_fqc):
@@ -4514,12 +4623,27 @@ def _check_w75m5m_e2e_block(
             stats["checks"] += 1
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.transports", message="Suite A missing non-empty transports"))
         else:
+            if fqc_claimed or sa.get("shm_qualified") is True:
+                stats["checks"] += 1
+                if {"pipe_I", "pipe_IS"}.issubset(set(transports.keys())) and sa.get("shm_qualified") is True:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.transports", message=f"Suite A full/SHM qualification requires pipe_I and pipe_IS with shm_qualified=True (got {sorted(transports.keys())}, shm_qualified={sa.get('shm_qualified')!r})"))
+            elif sa.get("ok") is True:
+                stats["checks"] += 1
+                if "pipe_I" in transports:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.transports", message=f"Suite A ok=True requires at least pipe_I transport (got {sorted(transports.keys())})"))
             is_1080p = sa.get("resolution") == "1920x1080"
             exp_1080p = {"cap1": 66, "cap4": 246, "cap9": 578}
             for tr_k, tr_v in transports.items():
                 if not isinstance(tr_v, dict):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.transports.{tr_k}", message="Non-dict Suite A transport entry"))
                     continue
                 tloc = f"{aloc}.transports.{tr_k}"
+                require_tr_fields = fqc_claimed or sa.get("ok") is True or tr_v.get("ok") is True
                 for col_k in ("forward_9_to_1", "reverse_1_to_9"):
                     cv = tr_v.get(col_k)
                     if isinstance(cv, dict):
@@ -4528,8 +4652,17 @@ def _check_w75m5m_e2e_block(
                             stats["passed"] += 1
                         else:
                             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.{col_k}", message=f"Suite A {col_k} contradicts transport ok={tr_v.get('ok')!r}: {cv!r}"))
+                    elif require_tr_fields:
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.{col_k}", message=f"Suite A transport {tr_k!r} missing required {col_k} collision proof"))
                 dc = tr_v.get("distinct_caps")
                 if isinstance(dc, dict):
+                    if require_tr_fields:
+                        stats["checks"] += 1
+                        if {"cap1", "cap4", "cap9"}.issubset(set(dc.keys())):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.distinct_caps", message=f"Suite A transport {tr_k!r} missing required caps cap1/cap4/cap9 (got {sorted(dc.keys())})"))
                     for ck, cv in dc.items():
                         if not isinstance(cv, dict):
                             continue
@@ -4542,6 +4675,9 @@ def _check_w75m5m_e2e_block(
                                 stats["passed"] += 1
                             else:
                                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.observed_rows", message=f"{ck} observed_rows={obs_r} != expected {exp_r}"))
+                        elif require_tr_fields:
+                            stats["checks"] += 1
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message=f"Suite A {ck} missing integer observed_rows/expected_rows"))
                         obs_ch = cv.get("observed_chunks")
                         if isinstance(obs_ch, list) and obs_ch and all(_is_int(x) for x in obs_ch) and _is_int(obs_r):
                             stats["checks"] += 1
@@ -4549,6 +4685,9 @@ def _check_w75m5m_e2e_block(
                                 stats["passed"] += 1
                             else:
                                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.observed_chunks", message=f"sum(observed_chunks)={sum(int(x) for x in obs_ch)} != observed_rows={obs_r}"))
+                elif require_tr_fields:
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.distinct_caps", message=f"Suite A transport {tr_k!r} missing required distinct_caps"))
 
     # Suite B: #795 per-cap I/IS/HTTP + content scores + #790 non-mixed FPS timing cohorts
     sb = suites.get("B")
@@ -4587,6 +4726,22 @@ def _check_w75m5m_e2e_block(
                     continue
                 for ri, r in enumerate(recs):
                     rloc = f"{cloc}.records[{ri}]"
+                    if fqc_claimed or sb.get("ok") is True:
+                        has_typed_meta = (
+                            isinstance(r.get("scope"), str) and bool(r["scope"].strip())
+                            and isinstance(r.get("transport"), str) and bool(r["transport"].strip())
+                            and _is_int(r.get("cap")) and int(r["cap"]) > 0
+                            and _is_int(r.get("rows")) and int(r["rows"]) > 0
+                        )
+                        has_timing_metric = any(
+                            _is_num(r.get(mk))
+                            for mk in ("raw_frame_e2e_fed_fps", "committed_turn_done_fps", "arrival_to_fed_ms", "arrival_to_done_ms")
+                        )
+                        stats["checks"] += 1
+                        if has_typed_meta and has_timing_metric:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message="Suite B record missing required typed scope/transport/cap/rows or timing/FPS evidence"))
                     for fk in ("scope", "transport", "cap"):
                         if coh.get(fk) is not None and r.get(fk) != coh.get(fk):
                             stats["checks"] += 1
@@ -4685,18 +4840,24 @@ def _check_w75m5m_e2e_block(
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message="Non-dict cohort in Suite C"))
                     continue
                 pol = str(coh.get("policy") or "")
-                by_policy[pol] = coh
-                if pol in policy_contracts:
-                    exp_scope, exp_opt_in, exp_lossless = policy_contracts[pol]
+                if pol not in policy_contracts:
                     stats["checks"] += 1
-                    if (
-                        coh.get("scope") == exp_scope
-                        and coh.get("opt_in_non_default") is exp_opt_in
-                        and coh.get("lossless_full_detail") is exp_lossless
-                    ):
-                        stats["passed"] += 1
-                    else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message=f"Suite C policy {pol!r} contract violation: scope={coh.get('scope')!r}, opt_in={coh.get('opt_in_non_default')!r}, lossless={coh.get('lossless_full_detail')!r}"))
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.policy", message=f"Suite C unknown/unsupported policy={pol!r} (expected one of {sorted(policy_contracts)})"))
+                    continue
+                if pol in by_policy:
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.policy", message=f"Suite C duplicate policy={pol!r}"))
+                by_policy[pol] = coh
+                exp_scope, exp_opt_in, exp_lossless = policy_contracts[pol]
+                stats["checks"] += 1
+                if (
+                    coh.get("scope") == exp_scope
+                    and coh.get("opt_in_non_default") is exp_opt_in
+                    and coh.get("lossless_full_detail") is exp_lossless
+                ):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=cloc, message=f"Suite C policy {pol!r} contract violation: scope={coh.get('scope')!r}, opt_in={coh.get('opt_in_non_default')!r}, lossless={coh.get('lossless_full_detail')!r}"))
                 recs = coh.get("records")
                 summ = coh.get("summary")
                 if not isinstance(recs, list) or not recs or any(not isinstance(r, dict) for r in recs) or not isinstance(summ, dict):
@@ -4742,10 +4903,18 @@ def _check_w75m5m_e2e_block(
                     _verify_close(float(summ["mean_frame_ms"]), recomp_w, max(0.05, 0.005 * abs(recomp_w)), f"{cloc}.summary.mean_frame_ms", "w75m5m_suite_c_mean_frame_ms", f"mean({len(walls)} frames)", stats, findings, verified)
 
                 # Reconcile total_cache_hits, total_cache_misses, steady_state_hit_rate across all 3 Suite C modes
-                if all(_is_int(r.get("slice_hits")) for r in recs):
-                    recomp_hits = sum(int(r["slice_hits"]) for r in recs)
-                    recomp_misses = sum(int(r["slice_misses"]) if _is_int(r.get("slice_misses")) else 0 for r in recs)
-                    recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                any_slice_key = any(("slice_hits" in r or "slice_misses" in r) for r in recs)
+                if any_slice_key:
+                    if all(_is_int(r.get("slice_hits")) and _is_int(r.get("slice_misses")) for r in recs):
+                        recomp_hits = sum(int(r["slice_hits"]) for r in recs)
+                        recomp_misses = sum(int(r["slice_misses"]) for r in recs)
+                        recomp_rate = recomp_hits / max(1, recomp_hits + recomp_misses)
+                    else:
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.records", message="Suite C per-slice records must provide explicit integer slice_hits AND slice_misses (missing counter is not coerced to 0)"))
+                        recomp_hits = None
+                        recomp_misses = None
+                        recomp_rate = None
                 elif all(_is_int(r.get("cache_hits")) and _is_int(r.get("cache_misses")) for r in recs):
                     recomp_hits = sum(int(r["cache_hits"]) for r in recs)
                     recomp_misses = sum(int(r["cache_misses"]) for r in recs)
@@ -4780,6 +4949,13 @@ def _check_w75m5m_e2e_block(
                     else:
                         _verify_close(float(summ["steady_state_hit_rate"]), recomp_rate, 0.002, f"{cloc}.summary.steady_state_hit_rate", "w75m5m_suite_c_hit_rate", f"recomp_rate={recomp_rate:.4f}", stats, findings, verified)
 
+            if fqc_claimed or sc.get("ok") is True:
+                stats["checks"] += 1
+                if set(policy_contracts.keys()).issubset(set(by_policy.keys())):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.cohorts", message=f"Suite C requires all 3 policies {sorted(policy_contracts.keys())} (got {sorted(by_policy.keys())})"))
+
             # Live-mode Suite C top-level reconciliation
             if sc.get("mode") == "live_engine" and "exact_slice_cache" in by_policy:
                 ex_c = by_policy["exact_slice_cache"]
@@ -4812,12 +4988,14 @@ def _check_w75m5m_e2e_block(
                         sc.get("native_slice_cache_supported") is True
                         and _is_int(sc.get("exact_cache_measured_hits"))
                         and int(sc["exact_cache_measured_hits"]) > 0
+                        and _is_int(sc.get("exact_cache_measured_misses"))
                         and recomp_par
-                        and int(full_s.get("total_cache_hits") or 0) == 0
+                        and _is_int(full_s.get("total_cache_hits"))
+                        and int(full_s["total_cache_hits"]) == 0
                     ):
                         stats["passed"] += 1
                     else:
-                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True contradicts measured hits/parity/full-cold evidence"))
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc_root}.native_slice_cache_verified", message="native_slice_cache_verified=True requires explicit measured hits/misses, parity, and full.total_cache_hits==0"))
 
     # Suite D: #796 / Wave 7 /v1/realtime WebSocket MiniCpmOEngineVideoAdapter gate
     sd = suites.get("D")
@@ -4834,7 +5012,17 @@ def _check_w75m5m_e2e_block(
                 stats["passed"] += 1
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.ok", message=f"Suite D ok={sd.get('ok')!r} != all(checks.ok)={all_d_ok}"))
-            if sd.get("mode") == "live_remote":
+            if sd.get("mode") == "live_remote" or fqc_claimed:
+                req_d_checks = (
+                    "ordered_frames_and_real_adapter_prefill",
+                    "response_cancellation_and_recovery",
+                    "session_reset_epoch_isolation",
+                )
+                stats["checks"] += 1
+                if all(isinstance(dchecks.get(ck), dict) and dchecks[ck].get("ok") is True for ck in req_d_checks):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.checks", message=f"Suite D live/full qualification requires passing checks {list(req_d_checks)} (got {sorted(dchecks.keys())})"))
                 for fld, chk_k in (
                     ("cancel_verified", "response_cancellation_and_recovery"),
                     ("reset_isolation_verified", "session_reset_epoch_isolation"),
@@ -6927,14 +7115,22 @@ def extract_wave8_highlights(
             s_parts_w.append(f"Suite A #797={'PASS' if sa_w.get('ok') else 'FAIL'} ({'/'.join(trs)}, qual={sa_w.get('qualification_level')})")
         sb_w = suites_w.get("B") if isinstance(suites_w.get("B"), dict) else {}
         if sb_w and isinstance(sb_w.get("cohorts"), list):
-            fresh_c = [c for c in sb_w["cohorts"] if isinstance(c, dict) and c.get("scope") == "fresh_full_detail" and isinstance(c.get("summary"), dict)]
-            fed_vals = [float(c["summary"]["raw_frame_e2e_fed_fps"]) for c in fresh_c if _is_num(c["summary"].get("raw_frame_e2e_fed_fps"))]
-            done_vals = [float(c["summary"]["committed_turn_done_fps"]) for c in fresh_c if _is_num(c["summary"].get("committed_turn_done_fps"))]
-            fps_bit = (
-                f", fresh_full_detail cap9 raw_e2e={min(fed_vals):.2f}-{max(fed_vals):.2f} FPS / committed={min(done_vals):.2f}-{max(done_vals):.2f} FPS"
-                if fed_vals and done_vals
-                else ""
-            )
+            by_cap_fresh: dict[int | None, list[dict[str, Any]]] = {}
+            for c in sb_w["cohorts"]:
+                if isinstance(c, dict) and c.get("scope") == "fresh_full_detail" and isinstance(c.get("summary"), dict):
+                    cap_k = int(c["cap"]) if _is_int(c.get("cap")) else None
+                    by_cap_fresh.setdefault(cap_k, []).append(c)
+            cap_bits: list[str] = []
+            for cap_k in sorted(by_cap_fresh.keys(), key=lambda x: (x is None, -(x or 0))):
+                grp_c = by_cap_fresh[cap_k]
+                fed_vals = [float(c["summary"]["raw_frame_e2e_fed_fps"]) for c in grp_c if _is_num(c["summary"].get("raw_frame_e2e_fed_fps"))]
+                done_vals = [float(c["summary"]["committed_turn_done_fps"]) for c in grp_c if _is_num(c["summary"].get("committed_turn_done_fps"))]
+                if fed_vals and done_vals:
+                    cap_lbl = f"cap{cap_k}" if cap_k is not None else "cap=unknown"
+                    cap_bits.append(
+                        f"fresh_full_detail {cap_lbl} raw_e2e={min(fed_vals):.2f}-{max(fed_vals):.2f} FPS / committed={min(done_vals):.2f}-{max(done_vals):.2f} FPS"
+                    )
+            fps_bit = (", " + "; ".join(cap_bits)) if cap_bits else ""
             s_parts_w.append(f"Suite B #795={'PASS' if sb_w.get('ok') else 'FAIL'} ({len(sb_w['cohorts'])} non-mixed cohorts{fps_bit})")
         sc_w = suites_w.get("C") if isinstance(suites_w.get("C"), dict) else {}
         if sc_w and isinstance(sc_w.get("cohorts"), list):
@@ -7969,8 +8165,12 @@ def extract_wave8_highlights(
             else "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
         )
         hc_mb = smeta.get("host_cache_mb")
+        ink_snap_mb = smeta.get("ink_snap_max_mb")
         hc_tag = f"HC={hc_mb}" if _is_int(hc_mb) else "HC=unknown"
+        if _is_int(ink_snap_mb):
+            hc_tag = f"{hc_tag}, INK_SNAP_MAX_MB={int(ink_snap_mb)}"
         rung_bits: list[str] = []
+        present_rungs: list[str] = []
         pass_turns = 0
         total_turns = 0
         t3_buffered_null = False
@@ -7979,6 +8179,7 @@ def extract_wave8_highlights(
             rv = rungs_d.get(rk)
             if not isinstance(rv, dict):
                 continue
+            present_rungs.append(rk.upper())
             t1, t2, t3 = rv.get("t1") or {}, rv.get("t2") or {}, rv.get("t3") or {}
             for tv in (t1, t2, t3):
                 if isinstance(tv, dict):
@@ -7990,11 +8191,24 @@ def extract_wave8_highlights(
             if isinstance(t3, dict) and t3.get("sustained_decode_tok_s_excl_first") is None:
                 t3_buffered_null = True
             ast_v = t2.get("ast_verdict") if isinstance(t2.get("ast_verdict"), dict) else {}
-            t3_verdict = (
-                f"{t3.get('tool_name')} CONTRACT_PASS"
-                if t3.get("pass") is True
-                else f"{t3.get('tool_name')} FAIL (tool_args={t3.get('tool_args')})"
+            has_dual_phantom = (
+                (t3.get("first_tool_call_args_phantom_empty") is True or t3.get("first_tool_call_args_phantom_empty") == {})
+                and (
+                    t3.get("second_tool_call_args_exact_match") is True
+                    or (isinstance(t3.get("second_tool_call_args_exact_match"), dict) and bool(t3.get("second_tool_call_args_exact_match")))
+                )
             )
+            if t3.get("pass") is True:
+                t3_verdict = f"{t3.get('tool_name')} CONTRACT_PASS"
+            elif has_dual_phantom:
+                n_keys = (
+                    len(t3["second_tool_call_args_exact_match"])
+                    if isinstance(t3.get("second_tool_call_args_exact_match"), dict)
+                    else 5
+                )
+                t3_verdict = f"{t3.get('tool_name')} FAIL (dual-call: tcalls[0]={{}} phantom empty, tcalls[1] exact {n_keys}-arg match)"
+            else:
+                t3_verdict = f"{t3.get('tool_name')} FAIL (tool_args={t3.get('tool_args')})"
             rung_bits.append(
                 f"{rk.upper()}: T1={_fmt_num(t1.get('ttft_ms'), 1)}ms -> T2={_fmt_num(t2.get('ttft_ms'), 1)}ms "
                 f"({_fmt_num(rv.get('t2_ttft_speedup_vs_t1'))}x, {_fmt_num(t2.get('cached_pct'))}% cached, "
@@ -8002,12 +8216,20 @@ def extract_wave8_highlights(
                 f"T3={_fmt_num(t3.get('ttft_ms'), 1)}ms ({_fmt_num(rv.get('t3_ttft_speedup_vs_t1'))}x, {t3_verdict})"
             )
         sig_m = smeta.get("sigterm") if isinstance(smeta.get("sigterm"), dict) else {}
-        faults_m = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
+        sig_s = (
+            float(sig_m["sigterm_to_exit_s"])
+            if _is_num(sig_m.get("sigterm_to_exit_s"))
+            else (float(smeta["sigterm_to_exit_s"]) if _is_num(smeta.get("sigterm_to_exit_s")) else None)
+        )
+        faults_val = hyg.get("journal_fault_delta")
+        if not _is_int(faults_val) and _is_int(smeta.get("journal_fault_delta")):
+            faults_val = smeta.get("journal_fault_delta")
+        faults_m = str(int(faults_val)) if _is_int(faults_val) else "unknown"
         s_parts_m = [
             f"{pass_turns}/{total_turns} #805 PASS (rsn=0)",
             "; ".join(rung_bits),
             f"vram_drift={_fmt_num(smeta.get('vram_drift_gib'), 3)} GiB"
-            + (f", SIGTERM={float(sig_m['sigterm_to_exit_s']):.3f}s" if _is_num(sig_m.get("sigterm_to_exit_s")) else "")
+            + (f", SIGTERM={sig_s:.3f}s" if sig_s is not None else "")
             + f", faults={faults_m}",
         ]
         cav_parts_m: list[str] = []
@@ -8020,11 +8242,25 @@ def extract_wave8_highlights(
         if isinstance(data.get("host_cache_disclosure"), str) and data["host_cache_disclosure"].strip():
             cav_parts_m.append(_sanitize_md_text(data["host_cache_disclosure"], 260))
         elif all_zero_cached:
-            cav_parts_m.append(f"0% warm prefix cache hits across 32K/64K/120K ({hc_tag}; kv=f16 snapshots exceeded cap)")
+            cav_parts_m.append(f"0% warm prefix cache hits across {'/'.join(present_rungs) or '32K/64K/120K'} ({hc_tag}; kv=f16 snapshots exceeded cap)")
+        if isinstance(data.get("skipped_rungs"), dict) and data["skipped_rungs"]:
+            sk_str = ", ".join(f"{str(k).upper()} skipped" for k in data["skipped_rungs"].keys())
+            mem_min = smeta.get("mem_avail_min_mib")
+            mem_bit = f" (MemAvailable min={float(mem_min):.1f} MiB)" if _is_num(mem_min) else ""
+            cav_parts_m.append(f"{sk_str} for host RAM safety{mem_bit}")
+        elif "120k" not in rungs_d and "120k skipped" in str(data.get("config") or "").lower():
+            mem_min = smeta.get("mem_avail_min_mib")
+            mem_bit = f" (MemAvailable min={float(mem_min):.1f} MiB)" if _is_num(mem_min) else ""
+            cav_parts_m.append(f"120K skipped for host RAM safety{mem_bit}")
+        if isinstance(data.get("t3_32k_root_cause_finding"), str) and data["t3_32k_root_cause_finding"].strip():
+            cav_parts_m.append(_sanitize_md_text(data["t3_32k_root_cause_finding"], 260))
+        if isinstance(data.get("ink_snap_max_mb_independence_proof"), dict) and _is_int(ink_snap_mb):
+            cav_parts_m.append(f"Requires explicit INK_SNAP_MAX_MB={int(ink_snap_mb)} (inkling2_tu.cpp default 1024 MiB ignores B70_HOST_CACHE_MB)")
+        rung_lbl = "/".join(present_rungs) or "32K/64K/120K"
         highlights.append({
             "group": grp_l,
             "rel_path": rel_path,
-            "label": f"1x Card-4 Long-Context #805 Coding Ladder (32K/64K/120K, {hc_tag})",
+            "label": f"1x Card-4 Long-Context #805 Coding Ladder ({rung_lbl}, {hc_tag})",
             "summary": "; ".join(s_parts_m),
             "caveat": "; ".join(cav_parts_m),
         })

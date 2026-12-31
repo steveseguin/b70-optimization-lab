@@ -2183,8 +2183,18 @@ def evaluate_plan_host_cache_budget(
         mem_total_mib=total_mib,
         kv=kv,
         ctx_tokens=ctx,
+        arch=arch,
     )
-    return budget.to_dict(), budget.warning, {}
+    snap_fwd: dict[str, str] = {}
+    if hasattr(hr, "resolve_model_snapshot_env_forwarding"):
+        snap_fwd, _ = hr.resolve_model_snapshot_env_forwarding(
+            merged_env,
+            arch=arch,
+            resolved_per_replica_mib=(None if budget.invalid_env_error is not None else budget.per_replica_cap_mib),
+            host_cache_disabled=(budget.status == "disabled"),
+            cap_source=budget.cap_source,
+        )
+    return budget.to_dict(), budget.warning, snap_fwd
 
 
 def _append_warning(existing: str | None, extra: str | None) -> str | None:
@@ -2751,12 +2761,16 @@ class Inkling2Adapter:
             )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
-        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
             max(1, len(cards)) if opts.profile == "concurrent" else 1,
             env,
+            arch=entry.architecture or "inkling2",
             kv="q8_0" if mode.wide_q8 else "f16",
             ctx=eff_ctx,
         )
+        for sk, sv in hc_snap_env.items():
+            if env.get(sk, "") == "":
+                env[sk] = sv
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
@@ -3352,9 +3366,12 @@ class B70UniversalAdapter:
             topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
             topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
-        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
             num_replicas, env, arch=entry.architecture, kv=kv_arg, ctx=eff_ctx,
         )
+        for sk, sv in hc_snap_env.items():
+            if env.get(sk, "") == "":
+                env[sk] = sv
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 

@@ -317,6 +317,174 @@ _DSV41_F16_ROW_BYTES = 1280  # 640 halfs per compressed MLA row
 # exact lowercased "0" | "false" | "off" (no whitespace stripping and no "no" alias).
 _DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off"})
 HOST_CACHE_ENV_KEYS = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
+INKLING_SNAPSHOT_ARCHS = frozenset({"inkling2", "inkling2_loop"})
+_C_ATOI_PREFIX_RE = re.compile(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)")
+
+
+def is_inkling_snapshot_arch(arch: str | None) -> bool:
+    """Return True when `arch` uses native Inkling INK_SNAP / INK_SNAP_MAX_MB budgeting."""
+    return str(arch or "").strip().lower() in INKLING_SNAPSHOT_ARCHS
+
+
+def _parse_c_atoi(raw: str) -> int:
+    """Match C++ `std::atoi(raw)` prefix parsing (leading C ASCII whitespace, optional sign, base-10 digits)."""
+    m = _C_ATOI_PREFIX_RE.match(raw)
+    if m is None:
+        return 0
+    return int(m.group(1))
+
+
+def parse_inkling_snap_env(
+    environ: Mapping[str, str],
+) -> tuple[bool | None, int | None, bool]:
+    """Inspect explicit Inkling snapshot env vars (`INK_SNAP`, `INK_SNAP_MAX_MB`) verbatim with C++.
+
+    Matches `arcane/src/models/inkling2_cache.hpp:620` and `arcane/src/models/inkling2_tu.cpp:233,395`:
+      - `INK_SNAP` unset or `""` -> `ink_snap_explicit = None` (default enabled).
+      - `INK_SNAP` non-empty with `std::atoi(v) == 0` -> `ink_snap_explicit = False` (explicitly disabled).
+      - `INK_SNAP` non-empty with `std::atoi(v) != 0` -> `ink_snap_explicit = True` (explicitly enabled).
+      - `INK_SNAP_MAX_MB` unset or `""` -> `ink_max_mib = None`, `has_explicit_max = False`.
+      - `INK_SNAP_MAX_MB` non-empty -> `ink_max_mib = max(1, std::atoi(v))`, `has_explicit_max = True`.
+    """
+    raw_on = environ.get("INK_SNAP")
+    ink_snap_explicit: bool | None = None
+    if raw_on is not None and str(raw_on) != "":
+        ink_snap_explicit = _parse_c_atoi(str(raw_on)) != 0
+
+    raw_max = environ.get("INK_SNAP_MAX_MB")
+    if raw_max is None or str(raw_max) == "":
+        return ink_snap_explicit, None, False
+    return ink_snap_explicit, max(1, _parse_c_atoi(str(raw_max))), True
+
+
+def resolve_model_snapshot_env_forwarding(
+    environ: Mapping[str, str],
+    *,
+    arch: str = "",
+    resolved_per_replica_mib: int | None = None,
+    host_cache_disabled: bool | None = None,
+    cap_source: str | None = None,
+    expected_auto_caps: tuple[int, ...] | None = None,
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    """Forward resolved/clamped `#804` `B70_HOST_CACHE_MB` into model-specific `*_SNAP_MAX_MB` env vars.
+
+    Currently only Inkling (`inkling2`, `inkling2_loop`) uses a separate snapshot cap env var
+    (`INK_SNAP_MAX_MB` / `INK_SNAP` in `arcane/src/models/inkling2_tu.cpp` and `inkling2_cache.hpp`).
+
+    Invariants:
+      - Non-Inkling architectures return `({}, None)` and never touch `INK_SNAP*`.
+      - Explicit user `INK_SNAP_MAX_MB` or explicit disabling `INK_SNAP=0` is NEVER overwritten.
+      - Never silently raises defaults above `DEFAULT_HOST_CACHE_MIB` (1024 MiB) when both
+        `B70_HOST_CACHE_MB` and `INK_SNAP_MAX_MB` are unset and no `#804` clamp applies.
+      - When `B70_HOST_CACHE_MB` is explicitly set (or `#804` auto-clamps downward on multi-replica /
+        tight-RAM hosts), forwards `INK_SNAP_MAX_MB=<mib>` (or `INK_SNAP=0` when disabled/clamped to 0,
+        because C++ `inkling2_tu.cpp` clamps `INK_SNAP_MAX_MB` with `std::max(1, ...)`).
+    """
+    arch_norm = str(arch or "").strip().lower()
+    if arch_norm not in INKLING_SNAPSHOT_ARCHS:
+        return {}, None
+
+    ink_snap_explicit, ink_max_mib, has_explicit_max = parse_inkling_snap_env(environ)
+    if ink_snap_explicit is False:
+        return {}, {
+            "arch": arch_norm,
+            "effective_env_var": "INK_SNAP",
+            "enabled": False,
+            "effective_cap_mib": 0,
+            "source": "explicit_ink_snap_disabled",
+            "forwarded": False,
+        }
+    if has_explicit_max and ink_max_mib is not None:
+        return {}, {
+            "arch": arch_norm,
+            "effective_env_var": "INK_SNAP_MAX_MB",
+            "enabled": True,
+            "effective_cap_mib": ink_max_mib,
+            "source": "explicit_ink_snap_max_mb",
+            "forwarded": False,
+        }
+
+    # INK_SNAP_MAX_MB is unset/empty and INK_SNAP is not explicitly disabling.
+    hc_disabled = is_host_cache_disabled(environ) if host_cache_disabled is None else bool(host_cache_disabled)
+    parsed_mib, explicit_hc, invalid_err = parse_host_cache_env_mib(
+        environ, expected_auto_caps=expected_auto_caps
+    )
+    if invalid_err is not None and resolved_per_replica_mib is None:
+        return {}, {
+            "arch": arch_norm,
+            "effective_env_var": "INK_SNAP_MAX_MB",
+            "enabled": True,
+            "effective_cap_mib": DEFAULT_HOST_CACHE_MIB,
+            "source": "default",
+            "forwarded": False,
+        }
+
+    src = cap_source or detect_host_cache_cap_source(environ, expected_auto_caps=expected_auto_caps)
+    if hc_disabled:
+        eff_mib: int | None = 0
+        should_forward = True
+    elif resolved_per_replica_mib is not None:
+        eff_mib = int(resolved_per_replica_mib)
+        should_forward = (
+            explicit_hc
+            or src in ("planner_auto", EXPLICIT_HOST_CACHE_SOURCE)
+            or eff_mib != DEFAULT_HOST_CACHE_MIB
+        )
+    elif parsed_mib is not None:
+        eff_mib = int(parsed_mib)
+        should_forward = True
+    else:
+        eff_mib = None
+        should_forward = False
+
+    if not should_forward or eff_mib is None:
+        return {}, {
+            "arch": arch_norm,
+            "effective_env_var": "INK_SNAP_MAX_MB",
+            "enabled": True,
+            "effective_cap_mib": DEFAULT_HOST_CACHE_MIB,
+            "source": "default",
+            "forwarded": False,
+        }
+
+    if eff_mib <= 0:
+        if ink_snap_explicit is True:
+            # User explicitly forced INK_SNAP=1; do not clobber explicit INK_SNAP with 0.
+            return {}, {
+                "arch": arch_norm,
+                "effective_env_var": "INK_SNAP",
+                "enabled": True,
+                "effective_cap_mib": DEFAULT_HOST_CACHE_MIB,
+                "source": "explicit_ink_snap_enabled",
+                "forwarded": False,
+            }
+        fwd_src = (
+            "forwarded_from_planner_auto_zero"
+            if src == "planner_auto" and not explicit_hc and not is_host_cache_disabled(environ)
+            else "forwarded_from_b70_host_cache_disabled"
+        )
+        return {"INK_SNAP": "0"}, {
+            "arch": arch_norm,
+            "effective_env_var": "INK_SNAP",
+            "enabled": False,
+            "effective_cap_mib": 0,
+            "source": fwd_src,
+            "forwarded": True,
+        }
+
+    fwd_src = (
+        "forwarded_from_planner_auto"
+        if src == "planner_auto" and not explicit_hc
+        else "forwarded_from_b70_host_cache_mb"
+    )
+    return {"INK_SNAP_MAX_MB": str(eff_mib)}, {
+        "arch": arch_norm,
+        "effective_env_var": "INK_SNAP_MAX_MB",
+        "enabled": True,
+        "effective_cap_mib": eff_mib,
+        "source": fwd_src,
+        "forwarded": True,
+    }
 
 
 @dataclass(frozen=True)
@@ -804,9 +972,10 @@ class MultiReplicaHostCachePlan:
     evaluated_at_utc: str = ""
     cap_source: str = "default"
     ram_plan: HostRamPlan | None = None
+    model_snapshot_budget: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "budget_scope": self.budget_scope,
             "evaluated_at_utc": self.evaluated_at_utc,
             "cap_source": self.cap_source,
@@ -836,6 +1005,9 @@ class MultiReplicaHostCachePlan:
             "estimated_snapshot_is_lower_bound": self.estimated_snapshot_is_lower_bound,
             "ram_plan": self.ram_plan.to_dict() if self.ram_plan is not None else None,
         }
+        if self.model_snapshot_budget is not None:
+            out["model_snapshot_budget"] = dict(self.model_snapshot_budget)
+        return out
 
 
 def plan_multi_replica_host_cache(
@@ -855,6 +1027,7 @@ def plan_multi_replica_host_cache(
     kv: str = "",
     ctx_tokens: int = 0,
     default_unscaled_per_replica_mib: int = DEFAULT_HOST_CACHE_MIB,
+    arch: str = "",
 ) -> MultiReplicaHostCachePlan:
     """Budget explicit or default per-replica B70_HOST_CACHE_MB across `num_replicas` against live MemAvailable.
 
@@ -912,6 +1085,46 @@ def plan_multi_replica_host_cache(
         if per_replica_cap < legacy_default:
             cap_source = "planner_auto"
 
+    model_snap_budget: dict[str, Any] | None = None
+    cap_env_label = "B70_HOST_CACHE_MB"
+    if is_inkling_snapshot_arch(arch):
+        ink_snap_explicit, ink_max_mib, has_explicit_max = parse_inkling_snap_env(environ)
+        if ink_snap_explicit is False:
+            per_replica_cap = 0
+            explicit_override = True
+            cap_source = EXPLICIT_HOST_CACHE_SOURCE
+            invalid_err = None
+            cap_env_label = "INK_SNAP"
+            _, model_snap_budget = resolve_model_snapshot_env_forwarding(
+                environ, arch=arch, expected_auto_caps=expected_auto_caps,
+            )
+        elif has_explicit_max and ink_max_mib is not None:
+            per_replica_cap = ink_max_mib
+            explicit_override = True
+            cap_source = EXPLICIT_HOST_CACHE_SOURCE
+            invalid_err = None
+            cap_env_label = "INK_SNAP_MAX_MB"
+            _, model_snap_budget = resolve_model_snapshot_env_forwarding(
+                environ, arch=arch, expected_auto_caps=expected_auto_caps,
+            )
+        else:
+            hc_disabled_eff = invalid_err is None and per_replica_cap == 0
+            _, model_snap_budget = resolve_model_snapshot_env_forwarding(
+                environ,
+                arch=arch,
+                resolved_per_replica_mib=(None if invalid_err is not None else per_replica_cap),
+                host_cache_disabled=hc_disabled_eff,
+                cap_source=cap_source,
+                expected_auto_caps=expected_auto_caps,
+            )
+            if model_snap_budget is not None and model_snap_budget.get("source") == "explicit_ink_snap_enabled":
+                per_replica_cap = default_unscaled_per_replica_mib
+                explicit_override = True
+                cap_source = EXPLICIT_HOST_CACHE_SOURCE
+                cap_env_label = "INK_SNAP"
+            else:
+                cap_env_label = "INK_SNAP_MAX_MB"
+
     aggregate_cap = num_replicas * per_replica_cap
     # Already-resident cache pages are already subtracted from MemAvailable; only count uncommitted growth.
     uncommitted_cache = max(0, aggregate_cap - resident_cache_mib)
@@ -951,6 +1164,7 @@ def plan_multi_replica_host_cache(
             evaluated_at_utc=evaluated_at_utc,
             cap_source=cap_source,
             ram_plan=None,
+            model_snapshot_budget=model_snap_budget,
         )
 
     ram_plan: HostRamPlan | None = None
@@ -999,14 +1213,14 @@ def plan_multi_replica_host_cache(
         if explicit_override and num_replicas >= 2 and invalid_err is None:
             warnings.append(
                 f"Multi-replica host KV cache cap is {num_replicas}x{per_replica_cap} = {aggregate_cap} MiB "
-                f"(explicit B70_HOST_CACHE_MB={per_replica_cap}), but MemAvailable is unknown; "
+                f"(explicit {cap_env_label}={per_replica_cap}), but MemAvailable is unknown; "
                 "cannot verify host-RAM headroom before launch."
             )
     elif not fits:
         status = "invalid_config" if invalid_err is not None else "unsafe"
         unsafe = True
         src_note = (
-            f"explicit B70_HOST_CACHE_MB={per_replica_cap} (not silently overridden)"
+            f"explicit {cap_env_label}={per_replica_cap} (not silently overridden)"
             if explicit_override and invalid_err is None
             else f"effective per-replica cap={per_replica_cap} MiB"
         )
@@ -1015,13 +1229,14 @@ def plan_multi_replica_host_cache(
             if ram_plan is not None and not ram_plan.swap_ok
             else ""
         )
+        disable_hint = "INK_SNAP=0" if is_inkling_snapshot_arch(arch) else "B70_HOST_CACHE_MB=0"
         warnings.append(
             f"Host KV cache budget exceeds available RAM: {num_replicas} replica(s) x {per_replica_cap} MiB "
             f"= {aggregate_cap} MiB aggregate cap ({src_note}; uncommitted growth={uncommitted_cache} MiB, "
             f"resident={resident_cache_mib} MiB) vs MemAvailable={mem_available_mib} MiB "
             f"(floor={floor_mib} MiB, usable={usable_mib} MiB, headroom={headroom_after_cap} MiB{swap_note}). "
-            f"Risk of earlyoom/OOM under multi-turn caching; recommended B70_HOST_CACHE_MB<={rec_per_rep} "
-            f"(aggregate<={rec_agg} MiB) or B70_HOST_CACHE_MB=0 to serve cold."
+            f"Risk of earlyoom/OOM under multi-turn caching; recommended {cap_env_label}<={rec_per_rep} "
+            f"(aggregate<={rec_agg} MiB) or {disable_hint} to serve cold."
         )
     else:
         status = "invalid_config" if invalid_err is not None else "ok"
@@ -1054,6 +1269,7 @@ def plan_multi_replica_host_cache(
         evaluated_at_utc=evaluated_at_utc,
         cap_source=cap_source,
         ram_plan=ram_plan,
+        model_snapshot_budget=model_snap_budget,
     )
 
 

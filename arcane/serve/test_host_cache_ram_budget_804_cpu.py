@@ -1780,5 +1780,323 @@ class ServerAndCliWiringTests(unittest.TestCase):
                     self.fail(f"{path.name}: forbidden .sleep() call at line {node.lineno}")
 
 
+class InklingSnapMaxMbForwardingTests(unittest.TestCase):
+    """Wave GE: forward #804 B70_HOST_CACHE_MB budget into INK_SNAP_MAX_MB / INK_SNAP=0 for Inkling only."""
+
+    def test_explicit_b70_host_cache_mb_forwards_to_ink_snap_max_mb_on_inkling(self) -> None:
+        for arch in ("inkling2", "inkling2_loop", "INKLING2"):
+            with self.subTest(arch=arch):
+                fwd, info = hr.resolve_model_snapshot_env_forwarding(
+                    {"B70_HOST_CACHE_MB": "2560"}, arch=arch,
+                )
+                self.assertEqual(fwd, {"INK_SNAP_MAX_MB": "2560"})
+                self.assertIsNotNone(info)
+                assert info is not None
+                self.assertEqual(info["effective_env_var"], "INK_SNAP_MAX_MB")
+                self.assertEqual(info["effective_cap_mib"], 2560)
+                self.assertTrue(info["enabled"])
+                self.assertTrue(info["forwarded"])
+                self.assertEqual(info["source"], "forwarded_from_b70_host_cache_mb")
+
+                proc_env = us._build_worker_proc_env(
+                    {"B70_HOST_CACHE_MB": "2560"}, expected_arch=arch,
+                )
+                self.assertEqual(proc_env.get("B70_HOST_CACHE_MB"), "2560")
+                self.assertEqual(proc_env.get("INK_SNAP_MAX_MB"), "2560")
+                self.assertNotIn("INK_SNAP", proc_env)
+
+    def test_non_inkling_arches_never_receive_ink_snap_env(self) -> None:
+        for arch in ("", "qwen4exp", "gemma4", "deepseek41", "muse-glimmer", "llama"):
+            with self.subTest(arch=arch):
+                fwd, info = hr.resolve_model_snapshot_env_forwarding(
+                    {"B70_HOST_CACHE_MB": "2560"}, arch=arch,
+                )
+                self.assertEqual(fwd, {})
+                self.assertIsNone(info)
+                proc_env = us._build_worker_proc_env(
+                    {"B70_HOST_CACHE_MB": "2560"}, expected_arch=arch,
+                )
+                self.assertNotIn("INK_SNAP_MAX_MB", proc_env)
+                self.assertNotIn("INK_SNAP", proc_env)
+
+    def test_explicit_ink_snap_overrides_never_clobbered(self) -> None:
+        # 1. Explicit INK_SNAP_MAX_MB wins over B70_HOST_CACHE_MB and over #804 planner auto-clamp.
+        fwd, info = hr.resolve_model_snapshot_env_forwarding(
+            {"B70_HOST_CACHE_MB": "2560", "INK_SNAP_MAX_MB": "1536"},
+            arch="inkling2",
+            resolved_per_replica_mib=448,
+            cap_source="planner_auto",
+        )
+        self.assertEqual(fwd, {})
+        assert info is not None
+        self.assertEqual(info["effective_cap_mib"], 1536)
+        self.assertEqual(info["source"], "explicit_ink_snap_max_mb")
+        self.assertFalse(info["forwarded"])
+
+        proc_env = us._build_worker_proc_env(
+            {"B70_HOST_CACHE_MB": "2560", "INK_SNAP_MAX_MB": "1536"},
+            expected_arch="inkling2",
+        )
+        self.assertEqual(proc_env.get("INK_SNAP_MAX_MB"), "1536")
+
+        # 2. Explicit INK_SNAP_MAX_MB also wins over B70_HOST_CACHE=0 (never silently injects INK_SNAP=0).
+        fwd_keep, info_keep = hr.resolve_model_snapshot_env_forwarding(
+            {"B70_HOST_CACHE": "0", "INK_SNAP_MAX_MB": "2560"},
+            arch="inkling2",
+        )
+        self.assertEqual(fwd_keep, {})
+        assert info_keep is not None
+        self.assertTrue(info_keep["enabled"])
+        self.assertEqual(info_keep["effective_cap_mib"], 2560)
+
+        # 3. Explicit INK_SNAP=0 disables snapshots even when B70_HOST_CACHE_MB=2560 is set.
+        fwd_dis, info_dis = hr.resolve_model_snapshot_env_forwarding(
+            {"B70_HOST_CACHE_MB": "2560", "INK_SNAP": "0"},
+            arch="inkling2",
+        )
+        self.assertEqual(fwd_dis, {})
+        assert info_dis is not None
+        self.assertFalse(info_dis["enabled"])
+        self.assertEqual(info_dis["effective_cap_mib"], 0)
+        self.assertEqual(info_dis["source"], "explicit_ink_snap_disabled")
+
+        # 4. Explicit INK_SNAP=1 is not clobbered with INK_SNAP=0 when B70_HOST_CACHE_MB=0.
+        fwd_en, info_en = hr.resolve_model_snapshot_env_forwarding(
+            {"B70_HOST_CACHE_MB": "0", "INK_SNAP": "1"},
+            arch="inkling2",
+        )
+        self.assertEqual(fwd_en, {})
+        assert info_en is not None
+        self.assertTrue(info_en["enabled"])
+        self.assertEqual(info_en["source"], "explicit_ink_snap_enabled")
+
+    def test_disabled_or_zero_budget_forwards_ink_snap_zero_not_max_mb_zero(self) -> None:
+        # C++ inkling2_tu.cpp clamps INK_SNAP_MAX_MB with std::max(1, ...), so 0 budget MUST emit INK_SNAP=0!
+        for env in (
+            {"B70_HOST_CACHE_MB": "0"},
+            {"B70_HOST_CACHE": "0"},
+            {"B70_HOST_CACHE": "false"},
+            {"B70_HOST_CACHE": "off"},
+        ):
+            with self.subTest(env=env):
+                fwd, info = hr.resolve_model_snapshot_env_forwarding(env, arch="inkling2")
+                self.assertEqual(fwd, {"INK_SNAP": "0"})
+                assert info is not None
+                self.assertFalse(info["enabled"])
+                self.assertEqual(info["effective_cap_mib"], 0)
+                self.assertTrue(info["forwarded"])
+
+                proc_env = us._build_worker_proc_env(env, expected_arch="inkling2")
+                self.assertEqual(proc_env.get("INK_SNAP"), "0")
+                self.assertNotIn("INK_SNAP_MAX_MB", proc_env)
+
+    def test_804_multi_replica_auto_clamp_forwards_clamped_cap_and_zero_on_oom_pressure(self) -> None:
+        # 1. Single replica with ample RAM and unset B70_HOST_CACHE_MB -> {} forwarded (never raises default!).
+        plan_1x = hr.plan_multi_replica_host_cache(
+            1, {}, mem_available_mib=8192, mem_total_mib=15360, arch="inkling2",
+        )
+        self.assertEqual(plan_1x.per_replica_cap_mib, 1024)
+        self.assertIsNotNone(plan_1x.model_snapshot_budget)
+        assert plan_1x.model_snapshot_budget is not None
+        self.assertFalse(plan_1x.model_snapshot_budget["forwarded"])
+        fwd_1x, _ = hr.resolve_model_snapshot_env_forwarding(
+            {}, arch="inkling2", resolved_per_replica_mib=plan_1x.per_replica_cap_mib,
+            host_cache_disabled=(plan_1x.status == "disabled"), cap_source=plan_1x.cap_source,
+        )
+        self.assertEqual(fwd_1x, {})
+
+        # 2. 4x replicas on 15 GiB host -> #804 clamps to 448 MiB -> forwards INK_SNAP_MAX_MB=448!
+        plan_4x = hr.plan_multi_replica_host_cache(
+            4, {}, mem_available_mib=6000, mem_total_mib=15360, arch="inkling2",
+        )
+        self.assertEqual(plan_4x.per_replica_cap_mib, 448)
+        fwd_4x, info_4x = hr.resolve_model_snapshot_env_forwarding(
+            {}, arch="inkling2", resolved_per_replica_mib=plan_4x.per_replica_cap_mib,
+            host_cache_disabled=(plan_4x.status == "disabled"), cap_source=plan_4x.cap_source,
+        )
+        self.assertEqual(fwd_4x, {"INK_SNAP_MAX_MB": "448"})
+        assert info_4x is not None
+        self.assertTrue(info_4x["forwarded"])
+
+        # 3. 6x replicas under extreme RAM pressure (MemAvailable=1000 <= floor 1024) -> #804 clamps to 0 -> INK_SNAP=0!
+        plan_6x_oom = hr.plan_multi_replica_host_cache(
+            6, {}, mem_available_mib=1000, mem_total_mib=15360, arch="inkling2",
+        )
+        self.assertEqual(plan_6x_oom.per_replica_cap_mib, 0)
+        self.assertEqual(plan_6x_oom.status, "disabled")
+        fwd_6x_oom, info_6x_oom = hr.resolve_model_snapshot_env_forwarding(
+            {}, arch="inkling2", resolved_per_replica_mib=plan_6x_oom.per_replica_cap_mib,
+            host_cache_disabled=(plan_6x_oom.status == "disabled"), cap_source=plan_6x_oom.cap_source,
+        )
+        self.assertEqual(fwd_6x_oom, {"INK_SNAP": "0"})
+        assert info_6x_oom is not None
+        self.assertEqual(info_6x_oom["source"], "forwarded_from_planner_auto_zero")
+
+        # 4. #815 observability: explicit INK_SNAP_MAX_MB=2560 on 6x replicas with 4282 MiB RAM warns loudly!
+        plan_6x_warn = hr.plan_multi_replica_host_cache(
+            6, {"INK_SNAP_MAX_MB": "2560"}, mem_available_mib=4282, mem_total_mib=15360, arch="inkling2",
+        )
+        self.assertTrue(plan_6x_warn.unsafe)
+        self.assertEqual(plan_6x_warn.per_replica_cap_mib, 2560)
+        self.assertEqual(plan_6x_warn.aggregate_cap_mib, 15360)
+        self.assertIsNotNone(plan_6x_warn.warning)
+        assert plan_6x_warn.warning is not None
+        self.assertIn("INK_SNAP_MAX_MB=2560", plan_6x_warn.warning)
+        self.assertIn("INK_SNAP=0", plan_6x_warn.warning)
+
+    def test_spawn_replicas_planner_and_daemon_forward_ink_snap_max_mb(self) -> None:
+        # 1. universal_server._spawn_replicas passes forwarded INK_SNAP_MAX_MB to EngineWorker canonical_env.
+        captured_envs: list[dict[str, str]] = []
+
+        class _StubWorker:
+            def __init__(self, *args, **kwargs) -> None:
+                self.arch = "inkling2"
+                self.slots = 1
+                captured_envs.append(dict(kwargs.get("canonical_env") or {}))
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(us, "EngineWorker", _StubWorker), \
+             mock.patch.object(us, "_read_mem_available_mib", return_value=4282), \
+             mock.patch.object(us, "_read_mem_total_mib", return_value=15360):
+            # Case A: 4x replicas, unset env -> #804 auto-clamps to 448 MiB -> INK_SNAP_MAX_MB=448!
+            captured_envs.clear()
+            pool_auto = us._spawn_replicas(
+                engine_bin="/fake/b70_engine",
+                on_card=None,
+                card_groups=["0", "1", "2", "3"],
+                gguf="/fake/inkling.gguf",
+                ctx=32768,
+                kv="f16",
+                mtp=0,
+                slots=1,
+                ple="",
+                mtp_adaptive=False,
+                mtp_tau=None,
+                mtp_tau_cum=None,
+                expected_arch="inkling2",
+                env_override={"B70_HOST_CACHE_MB": "", "INK_SNAP_MAX_MB": "", "INK_SNAP": ""},
+            )
+            self.assertEqual(len(captured_envs), 4)
+            for cenv in captured_envs:
+                self.assertEqual(cenv.get("B70_HOST_CACHE_MB"), "448")
+                self.assertEqual(cenv.get("INK_SNAP_MAX_MB"), "448")
+            self.assertIsNotNone(pool_auto.host_cache_budget)
+
+            # Case B: explicit B70_HOST_CACHE_MB=2560, unset INK_SNAP_MAX_MB -> INK_SNAP_MAX_MB=2560!
+            captured_envs.clear()
+            us._spawn_replicas(
+                engine_bin="/fake/b70_engine",
+                on_card=None,
+                card_groups=["0"],
+                gguf="/fake/inkling.gguf",
+                ctx=65536,
+                kv="f16",
+                mtp=0,
+                slots=1,
+                ple="",
+                mtp_adaptive=False,
+                mtp_tau=None,
+                mtp_tau_cum=None,
+                expected_arch="inkling2",
+                env_override={"B70_HOST_CACHE_MB": "2560", "INK_SNAP_MAX_MB": "", "INK_SNAP": ""},
+            )
+            self.assertEqual(len(captured_envs), 1)
+            self.assertEqual(captured_envs[0].get("INK_SNAP_MAX_MB"), "2560")
+
+            # Case C: explicit INK_SNAP_MAX_MB=1536 preserved verbatim!
+            captured_envs.clear()
+            us._spawn_replicas(
+                engine_bin="/fake/b70_engine",
+                on_card=None,
+                card_groups=["0"],
+                gguf="/fake/inkling.gguf",
+                ctx=65536,
+                kv="f16",
+                mtp=0,
+                slots=1,
+                ple="",
+                mtp_adaptive=False,
+                mtp_tau=None,
+                mtp_tau_cum=None,
+                expected_arch="inkling2",
+                env_override={"B70_HOST_CACHE_MB": "2560", "INK_SNAP_MAX_MB": "1536", "INK_SNAP": ""},
+            )
+            self.assertEqual(captured_envs[0].get("INK_SNAP_MAX_MB"), "1536")
+
+        # 2. cli planner.evaluate_plan_host_cache_budget forwards INK_SNAP_MAX_MB for inkling2 only.
+        with mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 8.0)):
+            b_ink, _, snap_ink = b70_planner.evaluate_plan_host_cache_budget(
+                1, {"B70_HOST_CACHE_MB": "2560"}, arch="inkling2", kv="f16", ctx=65536, environ={},
+            )
+            self.assertIsNotNone(b_ink)
+            self.assertEqual(snap_ink, {"INK_SNAP_MAX_MB": "2560"})
+
+            _, _, snap_q4 = b70_planner.evaluate_plan_host_cache_budget(
+                1, {"B70_HOST_CACHE_MB": "2560"}, arch="qwen4exp", kv="f16", ctx=65536, environ={},
+            )
+            self.assertEqual(snap_q4, {})
+
+        # 3. cli daemon._configure_dashboard_launch forwards dashboard host_cache_mb to INK_SNAP_MAX_MB / INK_SNAP=0.
+        plan = b70_planner.LaunchPlan(
+            model_id="inkling-2-mini",
+            model_path="/fake/inkling.gguf",
+            backend="inkling2",
+            tier=1,
+            effective_quality="balanced",
+            requested_quality="balanced",
+            fidelity_badge="BALANCED",
+            quality_warning=None,
+            profile="single",
+            cards=[0],
+            topology_label="1xB70",
+            ctx=65536,
+            concurrency=1,
+            host="127.0.0.1",
+            port=8001,
+            command=["python3", "universal_server.py", "--kv", "f16"],
+            env={},
+            cwd=".",
+        )
+        with mock.patch.dict("os.environ", {"INK_SNAP_MAX_MB": "", "INK_SNAP": ""}, clear=False), \
+             mock.patch.object(b70_planner, "read_mem_gib", return_value=(15.0, 8.0)):
+            b70_daemon._configure_dashboard_launch(plan, {"host_cache_mb": 2560}, "inkling2")
+            self.assertEqual(plan.env.get("B70_HOST_CACHE_MB"), "2560")
+            self.assertEqual(plan.env.get("INK_SNAP_MAX_MB"), "2560")
+            self.assertNotIn("INK_SNAP", plan.env)
+
+            # Switching dashboard host_cache_mb to 0 clears planner-forwarded INK_SNAP_MAX_MB and sets INK_SNAP=0!
+            b70_daemon._configure_dashboard_launch(plan, {"host_cache_mb": 0}, "inkling2")
+            self.assertEqual(plan.env.get("B70_HOST_CACHE_MB"), "0")
+            self.assertNotIn("INK_SNAP_MAX_MB", plan.env)
+            self.assertEqual(plan.env.get("INK_SNAP"), "0")
+
+            # Explicit process env INK_SNAP_MAX_MB=1536 is never overwritten by dashboard host_cache_mb!
+            plan_keep = b70_planner.LaunchPlan(
+                model_id="inkling-2-mini",
+                model_path="/fake/inkling.gguf",
+                backend="inkling2",
+                tier=1,
+                effective_quality="balanced",
+                requested_quality="balanced",
+                fidelity_badge="BALANCED",
+                quality_warning=None,
+                profile="single",
+                cards=[0],
+                topology_label="1xB70",
+                ctx=65536,
+                concurrency=1,
+                host="127.0.0.1",
+                port=8001,
+                command=["python3", "universal_server.py", "--kv", "f16"],
+                env={"INK_SNAP_MAX_MB": "1536"},
+                cwd=".",
+            )
+            with mock.patch.dict("os.environ", {"INK_SNAP_MAX_MB": "1536"}, clear=False):
+                b70_daemon._configure_dashboard_launch(plan_keep, {"host_cache_mb": 2560}, "inkling2")
+                self.assertEqual(plan_keep.env.get("INK_SNAP_MAX_MB"), "1536")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

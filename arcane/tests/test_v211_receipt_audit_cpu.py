@@ -2617,6 +2617,9 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             "suite_d_realtime_cancel_and_reset": True,
         }
         live_rep["full_qualification_complete"] = True
+        live_rep["suites"]["A"]["uses_synthetic_mock"] = False
+        live_rep["suites"]["A"]["shm_qualified"] = True
+        live_rep["suites"]["B"]["uses_synthetic_mock"] = False
         live_rep["suites"]["C"] = {
             "suite": "C_w75m5m_video_3policy_matrix",
             "mode": "live_engine",
@@ -2851,6 +2854,153 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 mutate(mut)
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"W75M5L mutation {label} must fail closed")
+
+    def test_wave_ge_inkling_warm_snap_047e5d5_audit_tampers_and_799_c14_w75m5m_hardening(self) -> None:
+        """Wave GE: wire TurinD8 047e5d5ee9 warm-snap receipt & tampers, and seal #799 c14 W75M5M audit hardening."""
+        # 1. Live TurinD8 047e5d5ee9 receipt (32K 30.12x / 64K 46.01x, INK_SNAP_MAX_MB=2560, 32k_T3 dual-call)
+        p_warm = REPO_ROOT / "results/inkling-2-mini-card4-warm-snap-805-turind8.json"
+        if p_warm.is_file():
+            rep_w = audit.run_audit([(p_warm, "results/inkling-2-mini-card4-warm-snap-805-turind8.json")], "wave-ge-ink-warm")
+            self.assertTrue(rep_w["summary"]["all_clean"], f"Live 047e5d5ee9 receipt must audit cleanly: {rep_w['files']}")
+            self.assertGreaterEqual(rep_w["summary"]["arithmetic_checks"], 40)
+            md_w = audit.render_summary_markdown(rep_w)
+            for tok in (
+                "`results/inkling-2-mini-card4-warm-snap-805-turind8.json`",
+                "1x Card-4 Long-Context #805 Coding Ladder (32K/64K, HC=2560, INK_SNAP_MAX_MB=2560)",
+                "5/6 #805 PASS (rsn=0)",
+                "30.12x, 99.17% cached, 192.00 tok/s, AST 24/24",
+                "46.01x, 99.59% cached, 167.69 tok/s, AST 24/24",
+                "report_defect FAIL (dual-call: tcalls[0]={} phantom empty, tcalls[1] exact 5-arg match)",
+                "report_defect CONTRACT_PASS",
+                "120K skipped for host RAM safety",
+                "SIGTERM=1.065s, faults=0",
+            ):
+                self.assertIn(tok, md_w, f"047e5d5ee9 summary missing {tok!r}\n{md_w}")
+            hl_rows = [
+                line for line in md_w.splitlines()
+                if line.startswith("| `results/inkling-2-mini-card4-warm-snap-805-turind8.json` |")
+                and "1x Card-4 Long-Context #805 Coding Ladder" in line
+            ]
+            self.assertEqual(len(hl_rows), 1)
+            self.assertEqual(hl_rows[0].count("|"), 5, f"Broken Markdown table pipe: {hl_rows[0]}")
+
+            warm_base = json.loads(p_warm.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("bad_ink_snap_max_mb", lambda d: d["server_meta"].__setitem__("ink_snap_max_mb", 0)),
+                ("bad_phantom_empty_nonempty_dict", lambda d: d["rungs"]["32k"]["t3"].__setitem__("first_tool_call_args_phantom_empty", {"x": 1})),
+                ("bad_phantom_raw_mismatch", lambda d: d["rungs"]["32k"]["t3"]["raw_tool_calls_snippet"][0].__setitem__("raw_arguments", "{\"x\":1}")),
+                ("bad_second_call_exact_mismatch", lambda d: d["rungs"]["32k"]["t3"]["second_tool_call_args_exact_match"].__setitem__("severity", "P0")),
+                ("bad_prior_cold_zero_ms", lambda d: d["prior_d5f7063d7_cold_comparison"].__setitem__("64k_t2_ttft_ms_default_1024mb", 0)),
+                ("bad_64k_t2_speedup", lambda d: d["rungs"]["64k"].__setitem__("t2_ttft_speedup_vs_t1", 99.0)),
+            ):
+                with self.subTest(warm_mutation=label):
+                    mut = json.loads(json.dumps(warm_base))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"047e5d5ee9 mutation {label} must fail closed")
+
+        # 2. #799 c14 exact adversarial false-full-qualification W75M5M counterexample MUST fail closed!
+        fake_fqc = {
+            "schema": "arcane-minicpmo-w75m5m-e2e/v1",
+            "mode": "live",
+            "ok": True,
+            "full_qualification_complete": True,
+            "evidence_classes": {"irrelevant": True},
+            "suites": {
+                "A": {"ok": True, "transports": {"irrelevant": {}}},
+                "B": {"ok": True, "cohorts": [{"cohort_id": "x", "records": [{}]}]},
+                "C": {"ok": True, "cohorts": [{"policy": "unknown", "records": [{"policy": "unknown"}], "summary": {}}]},
+                "D": {"ok": True, "checks": {"irrelevant": {"ok": True}}},
+            },
+        }
+        _, _, fm_fqc, _ = audit.check_arithmetic(fake_fqc)
+        self.assertGreaterEqual(
+            len(fm_fqc), 6,
+            f"#799 c14 false-full-qualification counterexample must fail closed on every suite (got {len(fm_fqc)}): {fm_fqc}",
+        )
+
+        # 3. #799 c14 targeted W75M5M edge tampers: missing slice_misses, missing full.total_cache_hits, unknown policy
+        partial_slice = {
+            "schema": "arcane-minicpmo-w75m5m-e2e/v1",
+            "mode": "live",
+            "ok": True,
+            "suites": {
+                "C": {
+                    "mode": "live_engine",
+                    "uses_synthetic_mock": False,
+                    "native_slice_cache_supported": True,
+                    "native_slice_cache_verified": True,
+                    "exact_cache_measured_hits": 5,
+                    "exact_cache_measured_misses": 0,
+                    "exact_cache_parity_ok": True,
+                    "ok": True,
+                    "cohorts": [
+                        {
+                            "policy": "full", "scope": "fresh_full_detail",
+                            "opt_in_non_default": False, "lossless_full_detail": True,
+                            "summary": {"n_frames": 1, "mean_frame_ms": 100.0},  # missing total_cache_hits!
+                            "records": [{"policy": "full", "scope": "fresh_full_detail", "cached": False, "wall_ms": 100.0}],
+                        },
+                        {
+                            "policy": "exact_slice_cache", "scope": "cached",
+                            "opt_in_non_default": True, "lossless_full_detail": True,
+                            "summary": {"n_frames": 1, "total_cache_hits": 5, "total_cache_misses": 0, "mean_frame_ms": 50.0},
+                            "records": [{"policy": "exact_slice_cache", "scope": "cached", "slice_hits": 5, "parity_vs_full": True, "wall_ms": 50.0}],  # missing slice_misses!
+                        },
+                        {
+                            "policy": "adaptive_overview", "scope": "adaptive",
+                            "opt_in_non_default": True, "lossless_full_detail": False,
+                            "summary": {"n_frames": 1, "total_cache_hits": 0, "total_cache_misses": 1, "mean_frame_ms": 30.0},
+                            "records": [{"policy": "adaptive_overview", "scope": "adaptive", "cached": False, "wall_ms": 30.0}],
+                        },
+                    ],
+                },
+            },
+        }
+        _, _, fm_ps, _ = audit.check_arithmetic(partial_slice)
+        msgs_ps = " | ".join(f.message for f in fm_ps)
+        self.assertIn("slice_misses", msgs_ps)
+        self.assertIn("full.total_cache_hits==0", msgs_ps)
+
+        # 4. #799 c14 renderer cap separation: fresh_full_detail cap1/cap4/cap9 with markedly different FPS MUST NOT merge into cap9!
+        cap_sep_doc = {
+            "schema": "arcane-minicpmo-w75m5m-e2e/v1",
+            "mode": "live",
+            "ok": True,
+            "suites": {
+                "B": {
+                    "ok": True,
+                    "uses_synthetic_mock": False,
+                    "cohorts": [
+                        {
+                            "cohort_id": "pipe_I:cap9:fresh_full_detail",
+                            "scope": "fresh_full_detail", "transport": "pipe_I", "cap": 9,
+                            "summary": {"raw_frame_e2e_fed_fps": 10.0, "committed_turn_done_fps": 8.0},
+                            "records": [{"scope": "fresh_full_detail", "transport": "pipe_I", "cap": 9, "rows": 578, "arrival_to_fed_ms": 100.0, "raw_frame_e2e_fed_fps": 10.0, "arrival_to_done_ms": 125.0, "committed_turn_done_fps": 8.0}],
+                        },
+                        {
+                            "cohort_id": "pipe_I:cap4:fresh_full_detail",
+                            "scope": "fresh_full_detail", "transport": "pipe_I", "cap": 4,
+                            "summary": {"raw_frame_e2e_fed_fps": 25.0, "committed_turn_done_fps": 20.0},
+                            "records": [{"scope": "fresh_full_detail", "transport": "pipe_I", "cap": 4, "rows": 246, "arrival_to_fed_ms": 40.0, "raw_frame_e2e_fed_fps": 25.0, "arrival_to_done_ms": 50.0, "committed_turn_done_fps": 20.0}],
+                        },
+                        {
+                            "cohort_id": "pipe_I:cap1:fresh_full_detail",
+                            "scope": "fresh_full_detail", "transport": "pipe_I", "cap": 1,
+                            "summary": {"raw_frame_e2e_fed_fps": 80.0, "committed_turn_done_fps": 60.0},
+                            "records": [{"scope": "fresh_full_detail", "transport": "pipe_I", "cap": 1, "rows": 66, "arrival_to_fed_ms": 12.5, "raw_frame_e2e_fed_fps": 80.0, "arrival_to_done_ms": 16.67, "committed_turn_done_fps": 60.0}],
+                        },
+                    ],
+                },
+            },
+        }
+        hl_caps = audit.extract_wave8_highlights("results/w75m5m-cap-sep.json", cap_sep_doc, [])
+        self.assertEqual(len(hl_caps), 1)
+        summ_caps = hl_caps[0]["summary"]
+        self.assertIn("fresh_full_detail cap9 raw_e2e=10.00-10.00 FPS / committed=8.00-8.00 FPS", summ_caps)
+        self.assertIn("fresh_full_detail cap4 raw_e2e=25.00-25.00 FPS / committed=20.00-20.00 FPS", summ_caps)
+        self.assertIn("fresh_full_detail cap1 raw_e2e=80.00-80.00 FPS / committed=60.00-60.00 FPS", summ_caps)
+        self.assertNotIn("cap9 raw_e2e=10.00-80.00", summ_caps)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

@@ -7923,6 +7923,7 @@ class EngineWorker:
             mtp_tau_cum=mtp_tau_cum,
             p2p=p2p,
             engine_bin=engine_bin,
+            expected_arch=gguf_architecture(gguf),
         )
 
         self.cmd = cmd
@@ -11794,6 +11795,7 @@ def _build_worker_proc_env(
     mtp_tau_cum: float | None = None,
     p2p: str | None = None,
     engine_bin: str = "",
+    expected_arch: str = "",
 ) -> dict[str, str]:
     """Build a child engine process environment with atomic host-cache env normalization (#804).
 
@@ -11843,6 +11845,20 @@ def _build_worker_proc_env(
             proc_env["B70_HOST_CACHE_MB"] = str(auto_cap_mib)
             proc_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
             proc_env["B70_HOST_CACHE_PLANNER_MB"] = str(auto_cap_mib)
+
+    # Forward resolved/clamped #804 B70_HOST_CACHE_MB into Inkling INK_SNAP_MAX_MB / INK_SNAP=0
+    # ONLY when launching an Inkling arch and the user did not explicitly set INK_SNAP_MAX_MB / INK_SNAP.
+    if str(expected_arch or "").strip().lower() in INKLING2_ARCHS:
+        _hr_snap = _import_host_ram_module()
+        if _hr_snap is not None and hasattr(_hr_snap, "resolve_model_snapshot_env_forwarding"):
+            snap_fwd, _ = _hr_snap.resolve_model_snapshot_env_forwarding(
+                proc_env,
+                arch=expected_arch,
+                expected_auto_caps=expected_auto_caps,
+            )
+            for sk, sv in snap_fwd.items():
+                if proc_env.get(sk, "") == "":
+                    proc_env[sk] = sv
 
     # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
     if mtp_adaptive:
@@ -11969,6 +11985,7 @@ def _plan_server_host_cache_budget(
         mem_total_mib=total,
         kv=kv,
         ctx_tokens=ctx,
+        arch=expected_arch,
     ), {}
 
 
@@ -12081,6 +12098,7 @@ def _spawn_replicas(
         )
     else:
         effective_cache_env = {**environ, **default_env} if auto_cap_mib is not None else dict(environ)
+    eff_arch = expected_arch or gguf_architecture(gguf)
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
     host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),
@@ -12089,9 +12107,39 @@ def _spawn_replicas(
         mem_total_mib=total_mib,
         kv=kv,
         ctx=ctx,
-        expected_arch=expected_arch,
+        expected_arch=eff_arch,
         ep_ranks=ep_ranks,
     )
+    if _hr is not None and hasattr(_hr, "resolve_model_snapshot_env_forwarding") and eff_arch in INKLING2_ARCHS:
+        hc_cap_mib = (
+            None
+            if host_cache_budget is None or host_cache_budget.invalid_env_error is not None
+            else host_cache_budget.per_replica_cap_mib
+        )
+        hc_disabled_flag = (
+            None
+            if host_cache_budget is None
+            else (host_cache_budget.status == "disabled")
+        )
+        snap_fwd, _ = _hr.resolve_model_snapshot_env_forwarding(
+            effective_cache_env,
+            arch=eff_arch,
+            resolved_per_replica_mib=hc_cap_mib,
+            host_cache_disabled=hc_disabled_flag,
+            cap_source=(host_cache_budget.cap_source if host_cache_budget is not None else None),
+            expected_auto_caps=exp_caps,
+        )
+        if snap_fwd:
+            effective_cache_env = dict(effective_cache_env)
+            for sk, sv in snap_fwd.items():
+                if effective_cache_env.get(sk, "") == "":
+                    effective_cache_env[sk] = sv
+            fwd_summary = " ".join(f"{k}={v}" for k, v in sorted(snap_fwd.items()))
+            print(
+                f"[universal_server] Inkling snapshot budget forwarded from #804 host cache: {fwd_summary}",
+                file=sys.stderr,
+                flush=True,
+            )
     if host_cache_budget is not None and host_cache_budget.warning:
         print(f"[universal_server] WARNING: {host_cache_budget.warning}", file=sys.stderr, flush=True)
     wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)

@@ -356,6 +356,12 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         plan.env["B70_HOST_CACHE_MB"] = str(mb)
         plan.env["B70_HOST_CACHE_SOURCE"] = "user_explicit"
         plan.env.pop("B70_HOST_CACHE_PLANNER_MB", None)
+        eff_arch = arch or ("inkling2" if plan.backend == "inkling2" else "")
+        if plan.backend == "inkling2" or str(eff_arch).strip().lower() in ("inkling2", "inkling2_loop"):
+            if os.environ.get("INK_SNAP_MAX_MB", "") == "":
+                plan.env.pop("INK_SNAP_MAX_MB", None)
+            if os.environ.get("INK_SNAP", "") == "":
+                plan.env.pop("INK_SNAP", None)
         cmd = plan.command
         if "--replica-cards" in cmd:
             n_rep = max(1, len([g for g in cmd[cmd.index("--replica-cards") + 1].split(";") if g.strip()]))
@@ -368,14 +374,17 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
             n_rep = 1
         kv_val = cmd[cmd.index("--kv") + 1] if "--kv" in cmd and cmd.index("--kv") + 1 < len(cmd) else ""
         from .planner import _append_warning, evaluate_plan_host_cache_budget
-        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
             n_rep,
             plan.env,
-            arch=arch,
+            arch=eff_arch,
             kv=kv_val,
             ctx=getattr(plan, "ctx", 0),
             ep_ranks=max(1, len(getattr(plan, "cards", ()) or ())),
         )
+        for sk, sv in hc_snap_env.items():
+            if plan.env.get(sk, "") == "":
+                plan.env[sk] = sv
         if hc_budget is not None and hasattr(plan, "host_cache_budget"):
             plan.host_cache_budget = hc_budget
         if hasattr(plan, "quality_warning"):
