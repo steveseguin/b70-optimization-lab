@@ -11373,6 +11373,11 @@ class ReplicaPool:
                        if all(caps.get(k) == v for caps in live_caps[1:])} if live_caps else {}
         primary_eng = self.replicas[0].engine if self.replicas else None
         prefill_timeout_s = _worker_prefill_stall_timeout_s(primary_eng) if primary_eng is not None else None
+        live_mem_available_mib = _read_mem_available_mib()
+        host_cache_budget_payload: dict[str, Any] | None = None
+        if getattr(self, "host_cache_budget", None) is not None:
+            host_cache_budget_payload = self.host_cache_budget.to_dict()
+            host_cache_budget_payload["live_mem_available_mib"] = live_mem_available_mib
         return {
             "capabilities": _health_capabilities(common_caps),
             "replicas": len(self.replicas),
@@ -11388,8 +11393,9 @@ class ReplicaPool:
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
             "prefill_stall_timeout_s": prefill_timeout_s,
-            **({"host_cache_budget": self.host_cache_budget.to_dict()}
-               if getattr(self, "host_cache_budget", None) is not None else {}),
+            "live_mem_available_mib": live_mem_available_mib,
+            **({"host_cache_budget": host_cache_budget_payload}
+               if host_cache_budget_payload is not None else {}),
         }
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:

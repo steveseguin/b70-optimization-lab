@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import os
 import re
 import sys
@@ -514,12 +515,33 @@ def plan_deepseek41_host_cache_sizing(
         estimated_snapshot_bytes_per_replica=est_bytes,
         estimated_snapshot_basis=est_basis,
         estimated_snapshot_is_lower_bound=est_bytes is not None,
+        budget_scope=base.budget_scope,
+        evaluated_at_utc=base.evaluated_at_utc,
+        cap_source=base.cap_source,
         ram_plan=base.ram_plan,
     )
     return enriched, {}
 
 
 _AUTO_HOST_CACHE_SOURCES = frozenset({"auto", "planner_auto", "default_auto"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def detect_host_cache_cap_source(environ: Mapping[str, str]) -> str:
+    """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'."""
+    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
+    if raw_flag in _DISABLE_HOST_CACHE_VALUES:
+        return "user_explicit"
+    raw_mb = str(environ.get("B70_HOST_CACHE_MB", "")).strip()
+    if raw_mb == "":
+        return "default"
+    if _UINT_RE.fullmatch(raw_mb) is None:
+        return "user_explicit"
+    raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+    return "planner_auto" if raw_source in _AUTO_HOST_CACHE_SOURCES else "user_explicit"
 
 
 def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:
@@ -594,10 +616,16 @@ class MultiReplicaHostCachePlan:
     estimated_snapshot_bytes_per_replica: int | None = None
     estimated_snapshot_basis: str | None = None
     estimated_snapshot_is_lower_bound: bool = False
+    budget_scope: str = "startup_plan"
+    evaluated_at_utc: str = ""
+    cap_source: str = "default"
     ram_plan: HostRamPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "budget_scope": self.budget_scope,
+            "evaluated_at_utc": self.evaluated_at_utc,
+            "cap_source": self.cap_source,
             "num_replicas": self.num_replicas,
             "per_replica_cap_mib": self.per_replica_cap_mib,
             "aggregate_cap_mib": self.aggregate_cap_mib,
@@ -672,6 +700,8 @@ def plan_multi_replica_host_cache(
     ):
         raise ValueError(f"mem_total_mib must be None or a non-negative integer, got {mem_total_mib!r}")
 
+    evaluated_at_utc = _utc_now_iso()
+    cap_source = detect_host_cache_cap_source(environ)
     parsed_mib, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
     if invalid_err is not None:
         # Native C++ workers fall back to DEFAULT_HOST_CACHE_MIB (1024 MiB) when B70_HOST_CACHE_MB is invalid.
@@ -718,6 +748,9 @@ def plan_multi_replica_host_cache(
             warning=None,
             invalid_env_error=None,
             estimated_snapshot_bytes_per_replica=est_snap_bytes,
+            budget_scope="startup_plan",
+            evaluated_at_utc=evaluated_at_utc,
+            cap_source=cap_source,
             ram_plan=None,
         )
 
@@ -818,6 +851,9 @@ def plan_multi_replica_host_cache(
         warning=" ".join(warnings) if warnings else None,
         invalid_env_error=invalid_err,
         estimated_snapshot_bytes_per_replica=est_snap_bytes,
+        budget_scope="startup_plan",
+        evaluated_at_utc=evaluated_at_utc,
+        cap_source=cap_source,
         ram_plan=ram_plan,
     )
 

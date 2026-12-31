@@ -774,6 +774,115 @@ class ServerAndCliWiringTests(unittest.TestCase):
                     srv.server_close()
                     th.join(timeout=2)
 
+    def test_wave_er_startup_plan_scope_cap_source_and_live_mem_available_separation(self) -> None:
+        from http.server import ThreadingHTTPServer
+        import re
+        import threading
+        import urllib.request
+
+        iso_utc_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        # 1) cap_source classification: default vs planner_auto vs user_explicit (incl. disabled & invalid).
+        p_default = hr.plan_multi_replica_host_cache(6, {}, mem_available_mib=6000, mem_total_mib=15360)
+        self.assertEqual(p_default.budget_scope, "startup_plan")
+        self.assertRegex(p_default.evaluated_at_utc, iso_utc_re)
+        self.assertEqual(p_default.cap_source, "default")
+        self.assertFalse(p_default.explicit_override)
+
+        p_auto = hr.plan_multi_replica_host_cache(
+            6, {"B70_HOST_CACHE_MB": "448", "B70_HOST_CACHE_SOURCE": "planner_auto"},
+            mem_available_mib=6000, mem_total_mib=15360,
+        )
+        self.assertEqual(p_auto.budget_scope, "startup_plan")
+        self.assertRegex(p_auto.evaluated_at_utc, iso_utc_re)
+        self.assertEqual(p_auto.cap_source, "planner_auto")
+        self.assertFalse(p_auto.explicit_override)
+
+        for user_env in (
+            {"B70_HOST_CACHE_MB": "1024"},
+            {"B70_HOST_CACHE_MB": "0"},
+            {"B70_HOST_CACHE": "0"},
+            {"B70_HOST_CACHE_MB": "bad"},
+        ):
+            with self.subTest(user_env=user_env):
+                p_user = hr.plan_multi_replica_host_cache(6, user_env, mem_available_mib=6000, mem_total_mib=15360)
+                self.assertEqual(p_user.budget_scope, "startup_plan")
+                self.assertRegex(p_user.evaluated_at_utc, iso_utc_re)
+                self.assertEqual(p_user.cap_source, "user_explicit")
+                self.assertTrue(p_user.explicit_override)
+
+        # DeepSeek-V4.1 1M advisory plan preserves startup_plan scope, timestamp, and cap_source='default'.
+        p_dsv, _ = hr.plan_deepseek41_host_cache_sizing(
+            {}, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=5941, mem_total_mib=15360,
+        )
+        d_dsv = p_dsv.to_dict()
+        self.assertEqual(d_dsv["budget_scope"], "startup_plan")
+        self.assertRegex(d_dsv["evaluated_at_utc"], iso_utc_re)
+        self.assertEqual(d_dsv["cap_source"], "default")
+
+        # 2) Loopback HTTP GET /health preserves startup_plan mem_available_mib while refreshing live_mem_available_mib.
+        class _FakeHealthEngine:
+            arch = "deepseek41"
+            mode = "balanced"
+            kv = "fp4"
+            requested_kv = "fp4"
+            ctx = 1048576
+            tp = 1
+            p2p = None
+            ep_p2p = "auto"
+            mtp = 0
+            mtp_adaptive = False
+            mtp_tau = None
+            mtp_tau_cum = None
+            spec_kind = "none"
+            dflash_spec = 0
+            draft = ""
+            vision = ""
+            audio = ""
+            tts = ""
+            token2wav = ""
+            observed_spec_kind = "none"
+            observed_spec_depth = 0
+            slots = 1
+            capabilities = {"host_cache": "1"}
+            ready = True
+            broken = False
+            proc = None
+            observed_kv_layout = "fp4"
+            observed_kv_scale = None
+            _stall_timeout = 300.0
+            _prefill_stall_timeout = None
+
+            def _effective_prefill_stall_timeout(self):
+                return us.default_prefill_stall_timeout(self.ctx, self._stall_timeout)
+
+        pool = us.ReplicaPool([us.ReplicaWorker(index=0, card_spec="0,1,2,3,4,5", engine=_FakeHealthEngine(), scheduler=None)])
+        pool.host_cache_budget = p_dsv
+        handler_cls = us.make_http_handler(
+            pool, tok=None, tok_mode="native", model_name="dsv41",
+            card_groups=["0,1,2,3,4,5"], default_card=0,
+        )
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            for live_sample in (2385, 1202, None):
+                with mock.patch.object(us, "_read_mem_available_mib", return_value=live_sample):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["live_mem_available_mib"], live_sample)
+                hcb = body["host_cache_budget"]
+                self.assertEqual(hcb["budget_scope"], "startup_plan")
+                self.assertEqual(hcb["evaluated_at_utc"], p_dsv.evaluated_at_utc)
+                self.assertEqual(hcb["cap_source"], "default")
+                self.assertEqual(hcb["mem_available_mib"], 5941)
+                self.assertEqual(hcb["live_mem_available_mib"], live_sample)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",
