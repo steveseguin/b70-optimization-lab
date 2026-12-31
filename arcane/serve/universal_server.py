@@ -7467,6 +7467,31 @@ def _check_startup(cancel: threading.Event | None) -> None:
 
 _DEFAULT_DRAIN_TIMEOUT = 30.0
 _DEFAULT_STALL_TIMEOUT = 300.0
+_DEFAULT_PREFILL_STALL_256K = 600.0
+_DEFAULT_PREFILL_STALL_512K_PLUS = 1200.0
+
+
+def default_prefill_stall_timeout(
+    ctx: int | None,
+    stall_timeout: float | None = _DEFAULT_STALL_TIMEOUT,
+) -> float | None:
+    """Context-aware single-slot prefill stall budget without relaxing decode/write stall protection.
+
+    Standard contexts (ctx <= 131072) keep the caller's stall_timeout (300s default) so hangs fail promptly.
+    Ultra-long contexts scale cleanly when using the default stall budget (>=600s for 262K..511K,
+    >=1200s for >=512K, covering ~447s 1M cold prefill) while preserving tighter explicit stall_timeouts.
+    """
+    if stall_timeout is None:
+        return None
+    base = float(stall_timeout)
+    if base < _DEFAULT_STALL_TIMEOUT:
+        return base
+    c = int(ctx) if isinstance(ctx, int) and not isinstance(ctx, bool) else 0
+    if c >= 524288:
+        return max(base, _DEFAULT_PREFILL_STALL_512K_PLUS)
+    if c >= 262144:
+        return max(base, _DEFAULT_PREFILL_STALL_256K)
+    return base
 _CANCEL_POLL_INTERVAL_S = 0.015
 _CANCEL_DRAIN_CAP_S = 5.0
 # "@@FED <rows> <next token or -1> <ms> ..." and "@@DONE [<tokens> <ms>] [key=value ...]", as b70_engine prints them.
@@ -8020,10 +8045,12 @@ class EngineWorker:
             self._close_pipes(reaped=self.proc.poll() is not None, tx_timeout=self._tx_close_wait)
 
     def _effective_prefill_stall_timeout(self) -> float | None:
-        """Separate single-slot prefill stall budget (#568); inherits _stall_timeout when unset."""
+        """Separate single-slot prefill stall budget (#568); scales cleanly for >=256K contexts when unset."""
         if self._stall_timeout is None:
             return None
-        return self._stall_timeout if self._prefill_stall_timeout is None else self._prefill_stall_timeout
+        if self._prefill_stall_timeout is not None:
+            return self._prefill_stall_timeout
+        return default_prefill_stall_timeout(getattr(self, "ctx", 0), self._stall_timeout)
 
     @staticmethod
     def _wire_command_label(data: bytes) -> str:
@@ -11563,17 +11590,28 @@ def _plan_server_host_cache_budget(
     mem_total_mib: int | None = None,
     kv: str = "",
     ctx: int = 0,
-) -> Any:
-    """Evaluate aggregate host KV cache budget via arcane/serve/host_ram.py (#804)."""
+    expected_arch: str = "",
+    ep_ranks: int = 6,
+) -> tuple[Any, dict[str, str]]:
+    """Evaluate aggregate host KV cache budget (and safe DSV4.1 1M FP4 auto-sizing) via host_ram.py."""
     try:
         if __package__:
             from . import host_ram as _hr
         else:
             import host_ram as _hr  # type: ignore
     except ImportError:
-        return None
+        return None, {}
     avail = _read_mem_available_mib() if mem_available_mib is None else mem_available_mib
     total = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
+    if num_replicas == 1 and str(expected_arch or "").strip().lower() == "deepseek41":
+        return _hr.plan_deepseek41_host_cache_sizing(
+            environ=environ,
+            ctx_tokens=ctx,
+            kv=kv,
+            ep_ranks=max(1, ep_ranks),
+            mem_available_mib=avail,
+            mem_total_mib=total,
+        )
     return _hr.plan_multi_replica_host_cache(
         num_replicas=max(1, num_replicas),
         environ=environ,
@@ -11581,7 +11619,7 @@ def _plan_server_host_cache_budget(
         mem_total_mib=total,
         kv=kv,
         ctx_tokens=ctx,
-    )
+    ), {}
 
 
 def _read_mem_available_gib() -> float | None:
@@ -11669,9 +11707,20 @@ def _spawn_replicas(
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
     effective_cache_env = {**default_env, **environ}
-    host_cache_budget = _plan_server_host_cache_budget(
-        len(card_groups), effective_cache_env, kv=kv, ctx=ctx,
+    ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
+    host_cache_budget, dsv41_cache_env = _plan_server_host_cache_budget(
+        len(card_groups),
+        effective_cache_env,
+        kv=kv,
+        ctx=ctx,
+        expected_arch=expected_arch,
+        ep_ranks=ep_ranks,
     )
+    if dsv41_cache_env:
+        default_env.update(dsv41_cache_env)
+        summary = " ".join(f"{k}={v}" for k, v in sorted(dsv41_cache_env.items()))
+        print(f"[universal_server] DeepSeek-V4.1 ultra-long host-cache sizing: {summary} (ctx={ctx}, kv={kv})",
+              file=sys.stderr, flush=True)
     if host_cache_budget is not None and host_cache_budget.warning:
         print(f"[universal_server] WARNING: {host_cache_budget.warning}", file=sys.stderr, flush=True)
     wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)

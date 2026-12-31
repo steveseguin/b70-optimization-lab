@@ -366,7 +366,9 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
             n_rep = 1
         kv_val = cmd[cmd.index("--kv") + 1] if "--kv" in cmd and cmd.index("--kv") + 1 < len(cmd) else ""
         from .planner import _append_warning, evaluate_plan_host_cache_budget
-        hc_budget, hc_warn = evaluate_plan_host_cache_budget(n_rep, plan.env, kv=kv_val, ctx=plan.ctx)
+        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
+            n_rep, plan.env, arch=arch, kv=kv_val, ctx=plan.ctx, ep_ranks=max(1, len(plan.cards)),
+        )
         if hc_budget is not None:
             plan.host_cache_budget = hc_budget
         plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
@@ -1017,6 +1019,30 @@ def _request_intent(body: bytes | None, header_val: str | None, *, ollama: bool 
     return want_ck, body, req_model, stream
 
 
+def _upstream_read_timeout(plan: LaunchPlan, environ: dict[str, str] | None = None) -> float:
+    """Match b70d upstream HTTP read timeout to universal_server's context-aware prefill stall budget.
+
+    Keeps the existing 600s default for standard contexts (<512K) and scales >= 1260s for >=512K
+    contexts (or explicit B70_PREFILL_STALL_TIMEOUT + 60s) so b70d never cuts off healthy 1M prefills.
+    """
+    timeout = 600.0
+    ctx = getattr(plan, "ctx", 0)
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx >= 524288:
+        timeout = max(timeout, 1260.0)
+    env_src = os.environ if environ is None else environ
+    plan_env = getattr(plan, "env", None) or {}
+    for key in ("B70_PREFILL_STALL_TIMEOUT", "B70_SERVER_PREFILL_STALL_TIMEOUT"):
+        raw = plan_env.get(key) or env_src.get(key)
+        if raw:
+            try:
+                val = float(str(raw).strip())
+                if val > 0 and val == val and val != float("inf"):
+                    timeout = max(timeout, val + 60.0)
+            except ValueError:
+                pass
+    return timeout
+
+
 def _watch_stream(client: socket.socket, upstream: socket.socket, done: threading.Event) -> None:
     """Wake getresponse/read1 on downstream EOF, even during a silent prefill or PCM pause."""
     while not done.wait(0.05):
@@ -1286,7 +1312,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             watch_done = None
             headers_sent = False
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", upstream_port, timeout=_upstream_read_timeout(worker.plan),
+                )
                 drop = _HOP_BY_HOP_HEADERS | {"host", "expect", "content-length", "x-b70-ctxkeeper"}
                 for value in self.headers.get_all("Connection", []):
                     drop.update(name.strip().lower() for name in value.split(","))
