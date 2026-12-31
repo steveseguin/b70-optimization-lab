@@ -21,6 +21,7 @@ None of these files depend on Arcane internals. All you need is:
 | `vulkan/q8_0_planar_gemv.comp` | Portable Vulkan GLSL 450 compute shader reading `ikc:layout/q8_0-planar@1` directly (zero vendor extensions) | `MIT-0` |
 | `sycl/xetile16_gemv_ref.cpp` | Portable SYCL 2020 GEMV kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly | `MIT-0` |
 | `cuda/xetile16_q4_k_gemv.cu` | Portable CUDA / HIP kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly (zero framework deps) | `MIT-0` |
+| `metal/q8_0_planar_gemv.metal` | Portable Apple Metal (MSL 2.4+) GEMV kernel reading `ikc:layout/q8_0-planar@1` directly w/ `simd_sum` | `MIT-0` |
 | `github-actions-ikc.yml` | Copy-pasteable ~20-line GitHub Actions CI gate (SARIF spill scan + layout + oracle) | `MIT-0` |
 
 ---
@@ -88,6 +89,9 @@ hipcc -O2 -c examples/ikc/cuda/xetile16_q4_k_gemv.cu -o /tmp/xetile16_q4_k_gemv.
 
 # Vulkan GLSL 450 compute shader (core GLSL 450, zero vendor extensions)
 glslc -fshader-stage=compute examples/ikc/vulkan/q8_0_planar_gemv.comp -o /tmp/q8_0_planar_gemv.spv
+
+# Apple Metal (MSL 2.4+, macOS / iOS)
+xcrun -sdk macosx metal -std=metal2.4 -c examples/ikc/metal/q8_0_planar_gemv.metal -o /tmp/q8_0_planar_gemv.air
 ```
 
 ### Step 3 — One-Command Full Verification (`ikc verify --cmd`)

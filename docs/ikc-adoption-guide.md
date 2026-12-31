@@ -12,7 +12,7 @@ Everything you need lives in three vendor-neutral paths:
 
 - `ikc/ikc.pyz` — standalone single-file CLI (`python3 -I -S ikc/ikc.pyz ...`)
 - `spec/ikc/reference/` — MIT-0 / Apache-2.0 C99 headers (`ikc_q8_0_planar.h`, `ikc_xetile16.h`)
-- `examples/ikc/` — MIT-0 copy-paste consumer kit (`c99/ikc_consumer_example.c`, `opencl/q8_0_planar_gemv.cl`, `vulkan/q8_0_planar_gemv.comp`, `sycl/xetile16_gemv_ref.cpp`, `cuda/xetile16_q4_k_gemv.cu`, `github-actions-ikc.yml`)
+- `examples/ikc/` — MIT-0 copy-paste consumer kit across all 6 backends (`c99/ikc_consumer_example.c`, `opencl/q8_0_planar_gemv.cl`, `vulkan/q8_0_planar_gemv.comp`, `sycl/xetile16_gemv_ref.cpp`, `cuda/xetile16_q4_k_gemv.cu`, `metal/q8_0_planar_gemv.metal`, `github-actions-ikc.yml`)
 
 ### Step 1 — Compile the Reference C99 Consumer (GCC, Clang, or MSVC)
 
@@ -77,6 +77,7 @@ python3 -I -S ikc/ikc.pyz check-oracle xetile16_iq4_xs_gemv_fp32_v0 --cmd /tmp/i
 
 - **Vulkan (`examples/ikc/vulkan/q8_0_planar_gemv.comp`)**: Core GLSL 450 compute shader reading `ikc:layout/q8_0-planar@1` directly via `unpackHalf2x16` + `bitfieldExtract` (zero vendor extensions).
 - **CUDA / HIP (`examples/ikc/cuda/xetile16_q4_k_gemv.cu`)**: Portable CUDA/HIP kernel reading coalesced `xetile16_v0` `Q4_K` tiles directly (zero framework dependencies; `nvcc --ptxas-options=-v` verified `0` spills under `ikc scan --profile nvidia-cuda`).
+- **Apple Metal (`examples/ikc/metal/q8_0_planar_gemv.metal`)**: MSL 2.4+ kernel reading `ikc:layout/q8_0-planar@1` directly with `simd_sum` reduction (zero framework dependencies).
 - **OpenCL C (`examples/ikc/opencl/q8_0_planar_gemv.cl`)** & **SYCL 2020 (`examples/ikc/sycl/xetile16_gemv_ref.cpp`)**: Portable Intel Xe / cross-vendor GPU reference kernels.
 
 ---

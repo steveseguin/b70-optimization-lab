@@ -210,6 +210,7 @@ class TestIkcExamplesKit(unittest.TestCase):
             EXAMPLES / "vulkan" / "q8_0_planar_gemv.comp",
             EXAMPLES / "sycl" / "xetile16_gemv_ref.cpp",
             EXAMPLES / "cuda" / "xetile16_q4_k_gemv.cu",
+            EXAMPLES / "metal" / "q8_0_planar_gemv.metal",
             EXAMPLES / "c99" / "ikc_consumer_example.c",
             EXAMPLES / "github-actions-ikc.yml",
         )
@@ -226,6 +227,14 @@ class TestIkcExamplesKit(unittest.TestCase):
         cu_src = (EXAMPLES / "cuda" / "xetile16_q4_k_gemv.cu").read_text(encoding="utf-8")
         self.assertIn("__global__ void ikc_xetile16_q4_k_gemv_f32", cu_src)
         self.assertIn("__HIP_PLATFORM_AMD__", cu_src)
+        metal_src = (EXAMPLES / "metal" / "q8_0_planar_gemv.metal").read_text(encoding="utf-8")
+        self.assertIn("#include <metal_stdlib>", metal_src)
+        self.assertIn("kernel void ikc_q8_0_planar_gemv_f32", metal_src)
+        self.assertIn("simd_sum(", metal_src)
+        self.assertIn("uint(params.K) >> 5", metal_src)
+        self.assertIn("qs + ulong(row) * ulong(params.K)", metal_src)
+        self.assertIn("scales + ulong(row) * ulong(blocks_per_row)", metal_src)
+        self.assertEqual(metal_src.count("{"), metal_src.count("}"))
 
     def test_c99_consumer_live_check_layout_and_check_oracle(self):
         with tempfile.TemporaryDirectory(prefix="ikc-c99-e2e-") as tmp:
