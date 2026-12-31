@@ -103,7 +103,7 @@ All five flagship models were tested on multi-turn long-context coding-agent lad
 | `serve/vision_shm_ring.py` SHA-256 | `f1d262e5d1a20774e4b1ea631434bd99f61df00d918e4f11ec9857aca7c1bde7` (`69,480` bytes, new in v2.11) |
 | `serve/omni_vision_policy.py` SHA-256 | `756b2b0cca0a7abf1ad11333ac44dad50db2202ab772e7f5f61ff260c1d30e7a` (`104,633` bytes, new in v2.11) |
 | Release page / checksums / manifest | [Tag page](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.11-universal) · [SHA256SUMS.txt](https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.11-universal/SHA256SUMS.txt) · [manifest.json](https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.11-universal/manifest.json) |
-| Machine-readable receipts | [`arcane-v2.11-universal-release-receipts.json`](arcane-v2.11-universal-release-receipts.json) |
+| Machine-readable receipts | [`arcane-v2.11-universal-env-i-smoke-turind8.json`](../../results/arcane-v2.11-universal-env-i-smoke-turind8.json) · [`minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.json`](../../results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.json) |
 
 ## Verification
 
