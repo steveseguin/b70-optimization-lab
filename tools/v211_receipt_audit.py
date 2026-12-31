@@ -80,7 +80,7 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("DeepSeek-V4.1 64-slot & Multi-slot", ("deepseek41", "dsv41")),
     ("Muse 1.5 48-slot & 128K Lossless", ("muse-",)),
     ("MiniCPM-o Stage 5A-5F Speech", ("stage5a", "stage5b", "stage5c", "stage5d", "stage5e", "stage5f")),
-    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "w75m5m", "vision", "waveeb-waveec")),
+    ("MiniCPM-o Stage 5G-5M & Vision", ("minicpmo55", "w75m5g", "w75m5i", "w75m5j", "w75m5k", "w75m5l", "w75m5m", "vision", "waveeb-waveec")),
     ("Win11 & Multi-Vendor IKC", ("ikc-", "win11-", "windows-", "xelpg-")),
 )
 
@@ -4847,6 +4847,156 @@ def _check_w75m5m_e2e_block(
                             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.{fld}", message=f"{fld}={sd[fld]} != checks.{chk_k}.ok={dchecks[chk_k].get('ok')!r}"))
 
 
+def _check_w75m5kl_abba_duplex_slab_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile Wave 5/6 (W75M5K / W75M5L) results.abba.modes summaries, duplex SNAP/REWIND exactness, and slab/packing blocks."""
+    results_obj = node.get("results")
+    if not isinstance(results_obj, dict):
+        return
+
+    # 1. results.abba.modes.<mode>.summary.<res> FPS, speedup & hash-parity checks
+    abba = results_obj.get("abba")
+    modes = abba.get("modes") if isinstance(abba, dict) else None
+    if isinstance(modes, dict):
+        for mode_k, mobj in modes.items():
+            summ = mobj.get("summary") if isinstance(mobj, dict) else None
+            if not isinstance(summ, dict):
+                continue
+            for res_k, row in summ.items():
+                if not isinstance(row, dict):
+                    continue
+                rloc = f"{loc}.results.abba.modes.{mode_k}.summary.{res_k}"
+                for ms_k, fps_k, mname in (
+                    ("base_encode_cold_ms", "base_image_encode_fps", "w75m5kl_base_encode_fps"),
+                    ("new_encode_cold_ms", "new_image_encode_fps", "w75m5kl_new_encode_fps"),
+                    ("base_arrival_to_fed_ms", "base_raw_frame_e2e_fps", "w75m5kl_base_raw_e2e_fps"),
+                    ("new_arrival_to_fed_ms", "new_raw_frame_e2e_fps", "w75m5kl_new_raw_e2e_fps"),
+                    ("base_cold_image_ttft_wall_ms", "base_ttft_fps", "w75m5kl_base_ttft_fps"),
+                    ("new_cold_image_ttft_wall_ms", "new_ttft_fps", "w75m5kl_new_ttft_fps"),
+                ):
+                    mv, fv = row.get(ms_k), row.get(fps_k)
+                    if mv is not None and fv is not None:
+                        if not (_is_num(mv) and float(mv) > 0.0 and _is_num(fv)):
+                            stats["checks"] += 1
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{fps_k}", message=f"Invalid {fps_k}={fv!r} vs {ms_k}={mv!r}"))
+                        else:
+                            recomp = 1000.0 / float(mv)
+                            _verify_close(float(fv), recomp, max(0.05, 0.005 * abs(recomp)), f"{rloc}.{fps_k}", mname, f"1000/{float(mv):.3f}ms", stats, findings, verified)
+                b_cold, n_cold, sp_cold = row.get("base_encode_cold_ms"), row.get("new_encode_cold_ms"), row.get("cold_speedup_x")
+                if sp_cold is not None and _is_num(b_cold) and _is_num(n_cold) and float(n_cold) > 0.0:
+                    if not _is_num(sp_cold):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cold_speedup_x", message=f"Non-numeric cold_speedup_x={sp_cold!r}"))
+                    else:
+                        _verify_close(float(sp_cold), float(b_cold) / float(n_cold), 0.01, f"{rloc}.cold_speedup_x", "abba_cold_speedup_x", f"{float(b_cold):.3f}/{float(n_cold):.3f}", stats, findings, verified)
+                b_fed, n_fed, sp_fed = row.get("base_arrival_to_fed_ms"), row.get("new_arrival_to_fed_ms"), row.get("fed_speedup_x")
+                if sp_fed is not None and _is_num(b_fed) and _is_num(n_fed) and float(n_fed) > 0.0:
+                    if not _is_num(sp_fed):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.fed_speedup_x", message=f"Non-numeric fed_speedup_x={sp_fed!r}"))
+                    else:
+                        _verify_close(float(sp_fed), float(b_fed) / float(n_fed), 0.01, f"{rloc}.fed_speedup_x", "w75m5kl_fed_speedup_x", f"{float(b_fed):.3f}/{float(n_fed):.3f}", stats, findings, verified)
+                b_sha, n_sha, bex = row.get("base_generated_ids_sha256"), row.get("new_generated_ids_sha256"), row.get("bit_exact_all_4_legs")
+                if isinstance(bex, bool) and isinstance(b_sha, str) and isinstance(n_sha, str):
+                    stats["checks"] += 1
+                    if not bex or b_sha == n_sha:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.bit_exact_all_4_legs", message=f"bit_exact_all_4_legs=True contradicts sha256 mismatch ({b_sha[:12]} != {n_sha[:12]})"))
+
+    # 2. results.anchors.duplex_snap_rewind (W75M5K / W75M5L VRAM duplex SNAP/REWIND exactness & speedups)
+    anchors = results_obj.get("anchors")
+    dsr = anchors.get("duplex_snap_rewind") if isinstance(anchors, dict) else None
+    if isinstance(dsr, dict):
+        dloc = f"{loc}.results.anchors.duplex_snap_rewind"
+        runs = dsr.get("runs")
+        if isinstance(runs, dict):
+            for rk, rv in runs.items():
+                if not isinstance(rv, dict):
+                    continue
+                rloc = f"{dloc}.runs.{rk}"
+                snap_line = rv.get("snap")
+                if isinstance(snap_line, str) and snap_line.startswith("@@SNAP "):
+                    sparts = snap_line.split()
+                    if len(sparts) >= 4 and sparts[2].isdigit() and sparts[3].isdigit():
+                        if rv.get("snap_pos") is not None:
+                            stats["checks"] += 1
+                            if _is_int(rv["snap_pos"]) and int(rv["snap_pos"]) == int(sparts[2]):
+                                stats["passed"] += 1
+                            else:
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.snap_pos", message=f"snap_pos={rv['snap_pos']!r} != @@SNAP pos {sparts[2]}"))
+                        if rv.get("snap_bytes") is not None:
+                            stats["checks"] += 1
+                            if _is_int(rv["snap_bytes"]) and int(rv["snap_bytes"]) == int(sparts[3]):
+                                stats["passed"] += 1
+                            else:
+                                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.snap_bytes", message=f"snap_bytes={rv['snap_bytes']!r} != @@SNAP bytes {sparts[3]}"))
+                for ms_k in ("snap_ms", "rw1_ms", "rw2_ms"):
+                    if rv.get(ms_k) is not None:
+                        stats["checks"] += 1
+                        if _is_num(rv[ms_k]) and float(rv[ms_k]) >= 0.0:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{ms_k}", message=f"Invalid {ms_k}={rv[ms_k]!r}"))
+                pre_t, p1_t, p2_t = rv.get("pre_tokens"), rv.get("post1_tokens"), rv.get("post2_tokens")
+                if isinstance(pre_t, list) and isinstance(p1_t, list):
+                    tok_eq = (pre_t == p1_t) and (not isinstance(p2_t, list) or pre_t == p2_t)
+                    if isinstance(rv.get("exact"), bool):
+                        stats["checks"] += 1
+                        if rv["exact"] == tok_eq:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.exact", message=f"duplex exact={rv['exact']} contradicts token list equality ({tok_eq})"))
+                    elif dsr.get("passed") is True:
+                        stats["checks"] += 1
+                        if tok_eq:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message="duplex_snap_rewind.passed=True but pre_tokens != post1/post2_tokens"))
+        # Optional W75M5L base-vs-new SNAP/REWIND speedup summary checks
+        summ_d = dsr.get("summary")
+        if isinstance(summ_d, dict):
+            for sp_k, b_k, n_k, mname in (
+                ("snap_speedup_x", "base_snap_ms", "new_snap_ms", "w75m5l_snap_speedup_x"),
+                ("rw1_speedup_x", "base_rw1_ms", "new_rw1_ms", "w75m5l_rw1_speedup_x"),
+                ("rw2_speedup_x", "base_rw2_ms", "new_rw2_ms", "w75m5l_rw2_speedup_x"),
+                ("rewind_speedup_x", "base_rewind_ms", "new_rewind_ms", "w75m5l_rewind_speedup_x"),
+            ):
+                spv, bv_m, nv_m = summ_d.get(sp_k), summ_d.get(b_k), summ_d.get(n_k)
+                if spv is not None and _is_num(bv_m) and _is_num(nv_m) and float(nv_m) > 0.0:
+                    if not _is_num(spv):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{dloc}.summary.{sp_k}", message=f"Non-numeric {sp_k}={spv!r}"))
+                    else:
+                        recomp_sp = float(bv_m) / float(nv_m)
+                        _verify_close(float(spv), recomp_sp, max(0.05, 0.01 * abs(recomp_sp)), f"{dloc}.summary.{sp_k}", mname, f"{float(bv_m):.3f}/{float(nv_m):.3f}", stats, findings, verified)
+
+    # 3. Optional W75M5L picture_slab / frame_packing blocks (D2D copy & single-forward packing parity)
+    for sub_k in ("picture_slab", "slab", "frame_packing", "packing"):
+        sub = results_obj.get(sub_k)
+        if not isinstance(sub, dict):
+            continue
+        sloc = f"{loc}.results.{sub_k}"
+        if sub.get("scratch_alias_count") is not None and sub.get("passed") is True:
+            stats["checks"] += 1
+            if _is_int(sub["scratch_alias_count"]) and int(sub["scratch_alias_count"]) == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{sloc}.scratch_alias_count", message=f"passed=True but scratch_alias_count={sub['scratch_alias_count']!r} != 0"))
+        if _is_num(sub.get("base_ms")) and _is_num(sub.get("new_ms")) and float(sub["new_ms"]) > 0.0 and sub.get("speedup_x") is not None:
+            if not _is_num(sub["speedup_x"]):
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{sloc}.speedup_x", message=f"Non-numeric speedup_x={sub['speedup_x']!r}"))
+            else:
+                recomp_sp = float(sub["base_ms"]) / float(sub["new_ms"])
+                _verify_close(float(sub["speedup_x"]), recomp_sp, max(0.02, 0.01 * abs(recomp_sp)), f"{sloc}.speedup_x", f"w75m5l_{sub_k}_speedup_x", f"{float(sub['base_ms']):.3f}/{float(sub['new_ms']):.3f}", stats, findings, verified)
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -4921,6 +5071,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_qwen4_dp_scaling_ladder_block(node, loc, stats, findings, verified)
             _check_qwen4_longctx_coding_ladder_block(node, loc, stats, findings, verified)
             _check_w75m5m_e2e_block(node, loc, stats, findings, verified)
+            _check_w75m5kl_abba_duplex_slab_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")

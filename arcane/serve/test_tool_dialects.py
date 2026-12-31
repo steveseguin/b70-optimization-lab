@@ -129,3 +129,75 @@ class ToolDialectTests(unittest.TestCase):
         self.assertEqual(event["tool_calls"][0]["function"], {"name": "f", "arguments": "{}"})
         self.assertEqual(parser.finish(), [])
 
+    def test_inkling2_tool_args_aliases_flat_schema_and_empty_preservation(self):
+        """Wave GD: avoid silently dropping Inkling tool args under alias wrappers or flat schema keys."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "report_defect",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "error_code": {"type": "string"},
+                            "severity": {"type": "string"},
+                            "summary": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "summarize",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"input": {"type": "string"}},
+                    },
+                },
+            },
+        ]
+        expected = {
+            "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+            "symbol": "evict_oldest_slot_32k",
+            "error_code": "ERR-32K-7419-ORBIT",
+            "severity": "P1",
+            "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+        }
+
+        def parse_with_tools(text, width=7):
+            parser = ToolCallParser("inkling2", tools=tools)
+            events = [ev for i in range(0, len(text), width) for ev in parser.feed(text[i:i + width])]
+            events.extend(parser.finish())
+            return [call for ev in events for call in ev.get("tool_calls", [])]
+
+        for label, payload in (
+            ("standard_args", {"name": "report_defect", "args": expected}),
+            ("alias_params", {"name": "report_defect", "params": expected}),
+            ("alias_input", {"name": "report_defect", "input": expected}),
+            ("alias_tool_args", {"name": "report_defect", "tool_args": expected}),
+            ("alias_kwargs_json_str", {"name": "report_defect", "kwargs": json.dumps(expected)}),
+            ("flat_schema_keys", {"name": "report_defect", **expected}),
+        ):
+            frame = f"<|content_invoke_tool_json|>{json.dumps(payload)}<|end_message|>"
+            for width in (1, 7, 999):
+                with self.subTest(case=label, width=width):
+                    calls = parse_with_tools(frame, width=width)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0]["function"]["name"], "report_defect")
+                    self.assertEqual(json.loads(calls[0]["function"]["arguments"]), expected)
+
+        # Declared parameter literally named "input" must NOT be unwrapped as an alias wrapper.
+        sum_frame = '<|content_invoke_tool_json|>{"name":"summarize","input":"hello"}<|end_message|>'
+        sum_calls = parse_with_tools(sum_frame)
+        self.assertEqual(len(sum_calls), 1)
+        self.assertEqual(json.loads(sum_calls[0]["function"]["arguments"]), {"input": "hello"})
+
+        # Genuine empty-arg call or unknown metadata key still yields {} cleanly.
+        for empty_payload in ({"name": "report_defect"}, {"name": "report_defect", "index": 0}):
+            calls = parse_with_tools(f"<|content_invoke_tool_json|>{json.dumps(empty_payload)}<|end_message|>")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {})
+

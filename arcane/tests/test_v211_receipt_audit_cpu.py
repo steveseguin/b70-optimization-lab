@@ -2750,6 +2750,108 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"W75M5M mutation {label} must fail closed")
 
+    def test_wave_gd_w75m5kl_abba_duplex_slab_audit_and_tampers(self) -> None:
+        """Wave GD: W75M5K/W75M5L classification, results.abba.modes, duplex SNAP/REWIND, and picture_slab/packing checks."""
+        self.assertEqual(audit.classify_receipt("results/w75m5l-slab-snap-steve-b70s.json"), "MiniCPM-o Stage 5G-5M & Vision")
+        self.assertEqual(audit.classify_receipt("results/minicpmo55-w75m5l-slab-snap-steve-b70s.json"), "MiniCPM-o Stage 5G-5M & Vision")
+
+        p_5k = REPO_ROOT / "results/minicpmo55-w75m5k-thinker-prefill-steve-b70s.json"
+        if p_5k.is_file():
+            r_5k = audit.audit_receipt_file(p_5k, "results/minicpmo55-w75m5k-thinker-prefill-steve-b70s.json")
+            self.assertEqual(r_5k.error_count, 0, f"W75M5K must pass cleanly: {r_5k.all_findings}")
+            self.assertGreaterEqual(r_5k.arithmetic_checks, 60)
+
+        w75m5l_doc = {
+            "wave": "b70-w75m5l-slab-snap",
+            "passed": True,
+            "results": {
+                "abba": {
+                    "modes": {
+                        "balanced": {
+                            "summary": {
+                                "minicpmo_1080p": {
+                                    "base_encode_cold_ms": 159.0,
+                                    "new_encode_cold_ms": 158.0,
+                                    "cold_speedup_x": 1.0063,
+                                    "base_image_encode_fps": 6.2893,
+                                    "new_image_encode_fps": 6.3291,
+                                    "base_arrival_to_fed_ms": 404.4,
+                                    "new_arrival_to_fed_ms": 380.0,
+                                    "fed_speedup_x": 1.0642,
+                                    "base_raw_frame_e2e_fps": 2.4728,
+                                    "new_raw_frame_e2e_fps": 2.6316,
+                                    "base_cold_image_ttft_wall_ms": 404.5,
+                                    "new_cold_image_ttft_wall_ms": 380.1,
+                                    "base_ttft_fps": 2.4722,
+                                    "new_ttft_fps": 2.6309,
+                                    "bit_exact_all_4_legs": True,
+                                    "base_generated_ids_sha256": "aaa111",
+                                    "new_generated_ids_sha256": "aaa111",
+                                }
+                            }
+                        }
+                    }
+                },
+                "anchors": {
+                    "duplex_snap_rewind": {
+                        "passed": True,
+                        "runs": {
+                            "new_balanced": {
+                                "mode": "balanced",
+                                "snap": "@@SNAP 0 88 65863680",
+                                "snap_pos": 88,
+                                "snap_bytes": 65863680,
+                                "snap_ms": 0.42,
+                                "rw1_ms": 0.38,
+                                "rw2_ms": 0.35,
+                                "pre_tokens": [10, 20, 30],
+                                "post1_tokens": [10, 20, 30],
+                                "post2_tokens": [10, 20, 30],
+                                "exact": True,
+                            }
+                        },
+                        "summary": {
+                            "base_snap_ms": 21.99,
+                            "new_snap_ms": 0.42,
+                            "snap_speedup_x": 52.36,
+                            "base_rw1_ms": 9.055,
+                            "new_rw1_ms": 0.38,
+                            "rw1_speedup_x": 23.83,
+                        },
+                    }
+                },
+                "picture_slab": {
+                    "passed": True,
+                    "scratch_alias_count": 0,
+                    "base_ms": 4.2,
+                    "new_ms": 0.35,
+                    "speedup_x": 12.0,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pl = Path(td) / "w75m5l-slab-snap-steve-b70s.json"
+            pl.write_text(json.dumps(w75m5l_doc), encoding="utf-8")
+            rep_l = audit.run_audit([(pl, "results/w75m5l-slab-snap-steve-b70s.json")], "wave-gd-w75m5l")
+            self.assertTrue(rep_l["summary"]["all_clean"], f"Clean W75M5L fixture must pass: {rep_l['files']}")
+            self.assertGreaterEqual(rep_l["summary"]["arithmetic_checks"], 15)
+
+        for label, mutate in (
+            ("abba_fps_mismatch", lambda d: d["results"]["abba"]["modes"]["balanced"]["summary"]["minicpmo_1080p"].__setitem__("new_raw_frame_e2e_fps", 9.9)),
+            ("abba_cold_speedup_mismatch", lambda d: d["results"]["abba"]["modes"]["balanced"]["summary"]["minicpmo_1080p"].__setitem__("cold_speedup_x", 2.5)),
+            ("abba_sha_mismatch_bit_exact", lambda d: d["results"]["abba"]["modes"]["balanced"]["summary"]["minicpmo_1080p"].__setitem__("new_generated_ids_sha256", "bbb222")),
+            ("duplex_snap_bytes_mismatch", lambda d: d["results"]["anchors"]["duplex_snap_rewind"]["runs"]["new_balanced"].__setitem__("snap_bytes", 1234)),
+            ("duplex_tokens_mismatch", lambda d: d["results"]["anchors"]["duplex_snap_rewind"]["runs"]["new_balanced"].__setitem__("post1_tokens", [10, 99, 30])),
+            ("duplex_snap_speedup_mismatch", lambda d: d["results"]["anchors"]["duplex_snap_rewind"]["summary"].__setitem__("snap_speedup_x", 10.0)),
+            ("slab_scratch_alias_nonzero", lambda d: d["results"]["picture_slab"].__setitem__("scratch_alias_count", 1)),
+            ("slab_speedup_mismatch", lambda d: d["results"]["picture_slab"].__setitem__("speedup_x", 2.0)),
+        ):
+            with self.subTest(w75m5l_mutation=label):
+                mut = json.loads(json.dumps(w75m5l_doc))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"W75M5L mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

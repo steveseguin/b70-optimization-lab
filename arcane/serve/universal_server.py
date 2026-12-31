@@ -1049,8 +1049,26 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
         fn = item.get("function", item) if isinstance(item, dict) else None
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
             raise ValueError("tool call needs a function name")
-        # Hermes/Llama-style JSON calls name the object "arguments", "args" or "parameters".
-        args = next((fn[key] for key in ("arguments", "args", "parameters") if key in fn), {})
+        # Hermes/Llama/Inkling JSON calls usually nest args under "arguments", "args", or "parameters".
+        # Avoid silently dropping arguments to {} when a model uses an alias wrapper ("params", "input",
+        # "tool_args", "kwargs") or flat schema-declared argument keys alongside "name".
+        arg_key = next((key for key in ("arguments", "args", "parameters") if key in fn), None)
+        if arg_key is not None:
+            args = fn[arg_key]
+        else:
+            schema_props = schemas.get(fn["name"]) if isinstance(schemas, dict) else None
+            extra = {k: v for k, v in fn.items() if k not in ("name", "type", "id", "call_id", "tool_call_id")}
+            if (
+                len(extra) == 1
+                and next(iter(extra)) in ("params", "input", "tool_args", "kwargs")
+                and (not schema_props or next(iter(extra)) not in schema_props)
+                and isinstance(next(iter(extra.values())), (dict, str))
+            ):
+                args = next(iter(extra.values()))
+            elif extra and isinstance(schema_props, dict) and schema_props and set(extra).issubset(schema_props):
+                args = extra
+            else:
+                args = {}
         if isinstance(args, str):
             args = json.loads(args)
         if not isinstance(args, dict):
