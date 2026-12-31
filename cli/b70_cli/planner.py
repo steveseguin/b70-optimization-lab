@@ -5027,6 +5027,98 @@ def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled:
     )
 
 
+def _read_proc_stat_identity(pid: int) -> tuple[int, int, str] | None:
+    """Return (ppid, starttime_ticks, state) for a live Linux PID, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    rest = raw[rparen + 2 :].split()
+    # Field 3 is state (rest[0]), field 4 is ppid (rest[1]), field 22 is starttime (rest[19]).
+    if len(rest) <= 19:
+        return None
+    try:
+        return int(rest[1]), int(rest[19]), rest[0]
+    except ValueError:
+        return None
+
+
+def _collect_descendant_identities(root_pid: int) -> dict[int, int]:
+    """Snapshot {pid: starttime_ticks} for all current Linux descendants of root_pid (excluding root_pid)."""
+    if WINDOWS or isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0 or not Path("/proc").is_dir():
+        return {}
+    children_by_ppid: dict[int, list[tuple[int, int]]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        ident = _read_proc_stat_identity(pid)
+        if ident is None:
+            continue
+        ppid, starttime, state = ident
+        if state == "Z":
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, starttime))
+    descendants: dict[int, int] = {}
+    stack = list(children_by_ppid.get(root_pid, ()))
+    while stack:
+        pid, starttime = stack.pop()
+        if pid == root_pid or pid in descendants:
+            continue
+        descendants[pid] = starttime
+        for child in children_by_ppid.get(pid, ()):
+            if child[0] not in descendants:
+                stack.append(child)
+    return descendants
+
+
+def _alive_owned_pids(owned: dict[int, int]) -> list[int]:
+    """Return PIDs from `owned` still alive with the exact matching kernel starttime (PID-reuse safe)."""
+    alive: list[int] = []
+    for pid, expected_start in owned.items():
+        ident = _read_proc_stat_identity(pid)
+        if ident is None:
+            continue
+        _ppid, actual_start, state = ident
+        if actual_start == expected_start and state != "Z":
+            alive.append(pid)
+    return alive
+
+
+def _sweep_owned_descendants(owned: dict[int, int], *, grace_s: float = 1.0) -> None:
+    """Terminate verified owned descendants (including detached start_new_session children, #807)."""
+    alive = _alive_owned_pids(owned)
+    if not alive:
+        return
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + max(0.05, grace_s)
+    while time.time() < deadline:
+        alive = _alive_owned_pids(owned)
+        if not alive:
+            return
+        time.sleep(0.05)
+    still = _alive_owned_pids(owned)
+    for pid in still:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    kill_deadline = time.time() + 0.5
+    while time.time() < kill_deadline and _alive_owned_pids(owned):
+        time.sleep(0.02)
+
+
 def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -5054,6 +5146,7 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
         pgid = os.getpgid(proc.pid)
     except OSError:
         pass
+    owned_descendants = _collect_descendant_identities(proc.pid)
     try:
         proc.terminate()
     except OSError:
@@ -5065,24 +5158,30 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
                 try:
                     os.killpg(pgid, 0)
                 except OSError:
+                    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                     return
                 try:
                     os.killpg(pgid, signal.SIGTERM)
                 except OSError:
+                    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                     return
                 sweep_deadline = time.time() + 1.0
                 while time.time() < sweep_deadline:
                     try:
                         os.killpg(pgid, 0)
                     except OSError:
+                        _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                         return
                     time.sleep(0.05)
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except OSError:
                     pass
+            _sweep_owned_descendants(owned_descendants, grace_s=1.0)
             return
         time.sleep(0.1)
+    for pid, starttime in _collect_descendant_identities(proc.pid).items():
+        owned_descendants.setdefault(pid, starttime)
     try:
         if pgid is not None:
             os.killpg(pgid, signal.SIGTERM)
@@ -5099,6 +5198,7 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
         proc.wait(timeout=3.0)
     except Exception:
         pass
+    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
 
 
 def stop_worker(handle: WorkerHandle) -> None:
