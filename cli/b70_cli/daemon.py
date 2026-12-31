@@ -354,6 +354,14 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         if type(mb) is not int or mb < 0:
             raise ValueError("host_cache_mb must be a nonnegative integer")
         plan.env["B70_HOST_CACHE_MB"] = str(mb)
+        plan.env["B70_HOST_CACHE_SOURCE"] = "user_explicit"
+        plan.env.pop("B70_HOST_CACHE_PLANNER_MB", None)
+        eff_arch = arch or ("inkling2" if plan.backend == "inkling2" else "")
+        if plan.backend == "inkling2" or str(eff_arch).strip().lower() in ("inkling2", "inkling2_loop"):
+            if os.environ.get("INK_SNAP_MAX_MB", "") == "":
+                plan.env.pop("INK_SNAP_MAX_MB", None)
+            if os.environ.get("INK_SNAP", "") == "":
+                plan.env.pop("INK_SNAP", None)
         cmd = plan.command
         if "--replica-cards" in cmd:
             n_rep = max(1, len([g for g in cmd[cmd.index("--replica-cards") + 1].split(";") if g.strip()]))
@@ -366,12 +374,21 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
             n_rep = 1
         kv_val = cmd[cmd.index("--kv") + 1] if "--kv" in cmd and cmd.index("--kv") + 1 < len(cmd) else ""
         from .planner import _append_warning, evaluate_plan_host_cache_budget
-        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
-            n_rep, plan.env, arch=arch, kv=kv_val, ctx=plan.ctx, ep_ranks=max(1, len(plan.cards)),
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
+            n_rep,
+            plan.env,
+            arch=eff_arch,
+            kv=kv_val,
+            ctx=getattr(plan, "ctx", 0),
+            ep_ranks=max(1, len(getattr(plan, "cards", ()) or ())),
         )
-        if hc_budget is not None:
+        for sk, sv in hc_snap_env.items():
+            if plan.env.get(sk, "") == "":
+                plan.env[sk] = sv
+        if hc_budget is not None and hasattr(plan, "host_cache_budget"):
             plan.host_cache_budget = hc_budget
-        plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
+        if hasattr(plan, "quality_warning"):
+            plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
 
     path = payload.get("dflash")
     depth = payload.get("dflash_spec")
@@ -438,9 +455,19 @@ class DaemonController:
         self.port = port
         self.auto_switch = auto_switch
         self.max_in_flight = max_in_flight
+        # Lock order: _mutation_lock (slow admin load/unload/shutdown) -> lock (short route/slot registry) -> metrics_lock.
+        # Route lookups, admission, /v1/models, /admin/status, and unaffected WS/HTTP requests ONLY take `lock`,
+        # never `_mutation_lock`, so slow worker start/stop never stalls live unaffected routes (#810).
+        self._mutation_lock = threading.RLock()
         self.lock = threading.RLock()
         self.closing = threading.Event()
         self.slots: dict[str, ManagedSlot] = {}
+        self._reserved_cards: dict[int, str] = {}
+        self._reserved_slots: set[str] = set()
+        # Aliases & model IDs currently being unloaded/reloaded/loaded (phase -> str) or explicitly retired (#810).
+        self._mutating_models: dict[str, str] = {}
+        self._unloaded_models: set[str] = set()
+        self._mutation_gen = 0
         self.primary_slot: str | None = None
         self.started_at = time.time()
 
@@ -460,12 +487,20 @@ class DaemonController:
         if self.closing.is_set():
             raise DaemonClosingError("Daemon is shutting down")
 
-    def _prune_dead_locked(self) -> None:
-        dead = [k for k, s in self.slots.items() if not s.handle.alive]
-        for k in dead:
-            stop_worker(self.slots.pop(k).handle)
+    def _pop_dead_locked(self) -> list[WorkerHandle]:
+        dead = [self.slots.pop(k).handle for k in list(self.slots) if not self.slots[k].handle.alive]
         if self.primary_slot not in self.slots:
             self.primary_slot = next(iter(self.slots), None)
+        return dead
+
+    @staticmethod
+    def _stop_handles(handles: list[WorkerHandle]) -> None:
+        for h in handles:
+            stop_worker(h)
+
+    def _prune_dead_locked(self) -> None:
+        dead = self._pop_dead_locked()
+        self._stop_handles(dead)
 
     def _slot_dict(self, s: ManagedSlot) -> dict[str, Any]:
         w = s.handle
@@ -585,11 +620,14 @@ class DaemonController:
 
     def status(self, *, telemetry: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         with self.lock:
-            self._prune_dead_locked()
+            dead = self._pop_dead_locked()
             slots_list = [self._slot_dict(s) for s in self.slots.values()]
             owners = {card: slot.name for slot in self.slots.values()
                       for card in slot.handle.plan.reserved_cards}
+            for card, res_slot in self._reserved_cards.items():
+                owners.setdefault(card, res_slot)
             active = self._slot_dict(self.slots[self.primary_slot]) if (self.primary_slot and self.primary_slot in self.slots) else None
+        self._stop_handles(dead)
 
         doc = report_to_dict(run_doctor())
         # Native workers can own a slot without holding a legacy card lock.
@@ -616,6 +654,7 @@ class DaemonController:
                 "free_b70_cards": [c for c in doc["free_b70_cards"] if c not in owners],
                 "gpus": gpus,
                 "sycl_ok": doc["sycl_runtime"]["ok"],
+                "sycl_runtime": doc["sycl_runtime"],
             },
         }
 
@@ -629,42 +668,92 @@ class DaemonController:
         st["timestamp"] = time.time()
         return st
 
+    def _matches_mutating_locked(self, requested_model: str | None, *, ollama: bool = False) -> str | None:
+        """Return active mutation phase ('loading'|'reloading'|'unloading') if requested_model is mutating."""
+        if not requested_model or not self._mutating_models:
+            return None
+        req = requested_model.strip()
+        if not req:
+            return None
+        req_base = req if ollama else req.removesuffix("-chat")
+        for key in (req, req_base):
+            if key in self._mutating_models:
+                return self._mutating_models[key]
+        if ollama:
+            base = req.removesuffix(":latest")
+            for k, phase in self._mutating_models.items():
+                if k.removesuffix(":latest") == base:
+                    return phase
+        return None
+
+    def _matches_unloaded_locked(self, requested_model: str | None, *, ollama: bool = False) -> bool:
+        """Return True if requested_model explicitly names a retired/unloaded alias or model_id."""
+        if not requested_model or not self._unloaded_models:
+            return False
+        req = requested_model.strip()
+        if not req:
+            return False
+        req_base = req if ollama else req.removesuffix("-chat")
+        if req in self._unloaded_models or req_base in self._unloaded_models:
+            return True
+        if ollama:
+            base = req.removesuffix(":latest")
+            return any(k.removesuffix(":latest") == base for k in self._unloaded_models)
+        return False
+
+    def mutating_state(self, requested_model: str | None, *, ollama: bool = False) -> str | None:
+        """Thread-safe lookup of active load/reload/unload phase for an explicit model request (#810)."""
+        with self.lock:
+            return self._matches_mutating_locked(requested_model, ollama=ollama)
+
     def route_slot(self, requested_model: str | None, *, ollama: bool = False,
                    allow_fallback: bool = True) -> ManagedSlot | None:
         """Select best loaded slot by exact slot/model match (least-busy tie-break), else primary slot."""
+        chosen: ManagedSlot | None = None
         with self.lock:
-            self._prune_dead_locked()
-            if not self.slots:
-                return None
-            if not requested_model:
-                return self.slots.get(self.primary_slot) if self.primary_slot else next(iter(self.slots.values()))
-
-            req = requested_model.strip()
-            req_base = req if ollama else req.removesuffix("-chat")
-            # 1. Exact slot name match
-            if req in self.slots:
-                return self.slots[req]
-            if req_base in self.slots:
-                return self.slots[req_base]
-            # 2. Match by loaded model_id (least-busy across replicas!)
-            cands = [
-                s for s in self.slots.values()
-                if s.handle.plan.model_id in (req, req_base)
-            ]
-            if cands:
-                return min(cands, key=lambda s: s.in_flight)
-            if ollama:
-                base = req.removesuffix(":latest")
-                for slot in self.slots.values():
-                    if slot.name.removesuffix(":latest") == base:
-                        return slot
-                cands = [s for s in self.slots.values() if s.handle.plan.model_id.removesuffix(":latest") == base]
-                if cands:
-                    return min(cands, key=lambda s: s.in_flight)
-            # Leave an explicit miss for the auto-switch path to resolve.
-            if allow_fallback and len(self.slots) == 1 and not self.auto_switch:
-                return next(iter(self.slots.values()))
-            return None
+            dead = self._pop_dead_locked()
+            if self.slots:
+                if not requested_model:
+                    chosen = self.slots.get(self.primary_slot) if self.primary_slot else next(iter(self.slots.values()))
+                else:
+                    req = requested_model.strip()
+                    req_base = req if ollama else req.removesuffix("-chat")
+                    # 1. Exact slot name match
+                    if req in self.slots:
+                        chosen = self.slots[req]
+                    elif req_base in self.slots:
+                        chosen = self.slots[req_base]
+                    else:
+                        # 2. Match by loaded model_id (least-busy across replicas!)
+                        cands = [
+                            s for s in self.slots.values()
+                            if s.handle.plan.model_id in (req, req_base)
+                        ]
+                        if cands:
+                            chosen = min(cands, key=lambda s: s.in_flight)
+                        elif ollama:
+                            base = req.removesuffix(":latest")
+                            for slot in self.slots.values():
+                                if slot.name.removesuffix(":latest") == base:
+                                    chosen = slot
+                                    break
+                            if chosen is None:
+                                cands = [s for s in self.slots.values() if s.handle.plan.model_id.removesuffix(":latest") == base]
+                                if cands:
+                                    chosen = min(cands, key=lambda s: s.in_flight)
+                        # Never fall back to a sole unrelated worker when the target model is actively
+                        # loading/reloading/unloading or was explicitly unloaded (#810).
+                        if (
+                            chosen is None
+                            and allow_fallback
+                            and len(self.slots) == 1
+                            and not self.auto_switch
+                            and self._matches_mutating_locked(req, ollama=ollama) is None
+                            and not self._matches_unloaded_locked(req, ollama=ollama)
+                        ):
+                            chosen = next(iter(self.slots.values()))
+        self._stop_handles(dead)
+        return chosen
 
     def openai_models_list(self) -> dict[str, Any]:
         """Return OpenAI /v1/models listing all loaded slots (+ -chat and +ctx variants)."""
@@ -672,7 +761,7 @@ class DaemonController:
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         with self.lock:
-            self._prune_dead_locked()
+            dead = self._pop_dead_locked()
             for s in self.slots.values():
                 p = s.handle.plan
                 names = [s.name]
@@ -694,13 +783,15 @@ class DaemonController:
                         "created": now,
                         "owned_by": f"b70:{p.backend}",
                     })
+        self._stop_handles(dead)
         return {"object": "list", "data": items}
 
     def ollama_tags(self) -> dict[str, Any]:
         """List each Ollama-capable worker under its model ID and public slot alias."""
         with self.lock:
-            self._prune_dead_locked()
+            dead = self._pop_dead_locked()
             slots = list(self.slots.values())
+        self._stop_handles(dead)
         models = {}
         for slot in slots:
             conn = http.client.HTTPConnection("127.0.0.1", slot.handle.plan.port, timeout=3)
@@ -719,13 +810,30 @@ class DaemonController:
                 conn.close()
         return {"models": list(models.values())}
 
+    def ensure_model_for_autoswitch(
+        self, model_id: str, *, ollama: bool = False
+    ) -> tuple[ManagedSlot | None, str | None]:
+        """Serialize auto-switch admission so concurrent misses for the same target re-check
+        ready/mutating state under `_mutation_lock` and reuse the just-published worker (#810)."""
+        with self._mutation_lock:
+            self._ensure_open()
+            mut_state = self.mutating_state(model_id, ollama=ollama)
+            if mut_state is not None:
+                return None, mut_state
+            existing = self.route_slot(model_id)
+            if existing is not None:
+                return existing, None
+            self.load_model({"model": model_id})
+            return self.route_slot(model_id), None
+
     def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_open()
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
             raise ValueError("Missing 'model' field")
-        if payload.get("spec") is not None:
-            raise ValueError("Explicit spec is not forwarded through the b70 daemon. Use 'b70 run' to set --spec.")
+        spec_raw = payload.get("spec")
+        if spec_raw is not None and (type(spec_raw) is not int or not 0 <= spec_raw <= 15):
+            raise ValueError("spec must be an integer from 0 to 15")
         max_in_flight = payload.get("max_in_flight", self.max_in_flight)
         if type(max_in_flight) is not int or max_in_flight < 0:
             raise ValueError("max_in_flight must be a nonnegative integer")
@@ -800,8 +908,13 @@ class DaemonController:
             if raw_dflash:
                 payload = {**payload, "dflash": raw_dflash}
         depth = payload.get("dflash_spec")
-        if lookup_raw and (raw_dflash or depth is not None):
-            raise ValueError("lookup (prompt lookup) cannot be combined with dflash or dflash_spec")
+        allow_deepseek_spec0_lookup = (
+            spec_raw == 0
+            and (entry.architecture or "").lower() == "deepseek41"
+            and raw_draft is None
+        )
+        if lookup_raw and (raw_dflash or depth is not None or (spec_raw is not None and not allow_deepseek_spec0_lookup)):
+            raise ValueError("lookup (prompt lookup) cannot be combined with dflash, dflash_spec or spec")
         if isinstance(raw_dflash, str) and qwen4_dflash_key(raw_dflash, allow_cwd_path=False):
             if (entry.architecture or "").lower() != "qwen4exp":
                 raise ValueError("Named --dflash choices require a Qwen4 (qwen4exp) target model")
@@ -862,6 +975,7 @@ class DaemonController:
             draft=raw_draft,
             dflash=None if dashboard_dflash else raw_dflash,
             dflash_spec=None if dashboard_dflash else depth,
+            spec=spec_raw,
             lookup=lookup_raw,
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,
@@ -891,23 +1005,40 @@ class DaemonController:
             raise ValueError("audio_helper must be a string")
         if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
             raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
-        with self.lock:
+        # Serialize admin load/unload/shutdown mutations on _mutation_lock while keeping the
+        # route/admission registry lock (`self.lock`) short-held so unaffected live routes stay
+        # responsive throughout slow stop_worker / start_worker I/O (#810).
+        with self._mutation_lock:
             self._ensure_open()
             serving_flags(entry, opts)  # Validate the replacement before stopping a loaded model.
             if opts.mtp_weights is not None:
                 preflight_mtp_weights_bundle(entry)
-            self._prune_dead_locked()
-            replacing = [s for s in self.slots.values() if not keep_existing or s.name == slot_name]
-            busy = [s.name for s in replacing if s.in_flight]
-            if busy:
-                raise SlotBusyError(f"Wait for active requests to drain on: {', '.join(busy)}")
-            released_cards = {c for s in replacing for c in s.handle.plan.reserved_cards}
-            retained_cards = {c for s in self.slots.values() if keep_existing and s.name != slot_name
-                              for c in s.handle.plan.reserved_cards}
+            dead_handles: list[WorkerHandle] = []
+            try:
+                with self.lock:
+                    self._ensure_open()
+                    dead_handles = self._pop_dead_locked()
+                    replacing = [s for s in self.slots.values() if not keep_existing or s.name == slot_name]
+                    busy = [s.name for s in replacing if s.in_flight]
+                    if busy:
+                        raise SlotBusyError(f"Wait for active requests to drain on: {', '.join(busy)}")
+                    released_cards = {c for s in replacing for c in s.handle.plan.reserved_cards}
+                    retained_cards = {
+                        c for s in self.slots.values() if keep_existing and s.name != slot_name
+                        for c in s.handle.plan.reserved_cards
+                    } | set(self._reserved_cards)
+            finally:
+                self._stop_handles(dead_handles)
+
             doc = run_doctor()
             free_arc = getattr(doc, "free_supported_arc_cards", None)
             available = (set(free_arc if free_arc is not None else doc.free_b70_cards) | released_cards) - retained_cards
             plan = handle = None
+            reserved_cards_this_call: list[int] = []
+            reserved_slot_this_call = False
+            mutating_keys_this_call: set[str] = set()
+            retired_keys_this_call: set[str] = set()
+            my_gen = 0
             try:
                 plan = build_launch_plan(entry, opts, free_cards=sorted(available))
                 if opts.mtp not in (None, 0) and plan.backend != "b70-universal":
@@ -922,11 +1053,42 @@ class DaemonController:
                         raise ValueError("--max-in-flight requires an Arcane universal server that supports it")
                     cmd.extend(["--max-in-flight", str(max_in_flight)])
                 wait_ready_s = float(payload.get("timeout_s") or 300.0)
-                self._ensure_open()
-                for old in replacing:
+
+                # Atomically retire only affected slots & reserve target cards/slot/model IDs under short registry lock.
+                to_stop: list[ManagedSlot] = []
+                with self.lock:
+                    self._ensure_open()
+                    replacing_now = [s for s in self.slots.values() if not keep_existing or s.name == slot_name]
+                    busy_now = [s.name for s in replacing_now if s.in_flight]
+                    if busy_now:
+                        raise SlotBusyError(f"Wait for active requests to drain on: {', '.join(busy_now)}")
+                    phase = "reloading" if replacing_now else "loading"
+                    for old in replacing_now:
+                        del self.slots[old.name]
+                        to_stop.append(old)
+                        for old_key in (old.name, old.handle.plan.model_id):
+                            if old_key:
+                                retired_keys_this_call.add(old_key)
+                                mutating_keys_this_call.add(old_key)
+                    for new_key in (slot_name, plan.model_id, entry.id):
+                        if new_key:
+                            mutating_keys_this_call.add(new_key)
+                    for mk in mutating_keys_this_call:
+                        self._mutating_models[mk] = phase
+                    if self.primary_slot not in self.slots:
+                        self.primary_slot = next(iter(self.slots), None)
+                    for c in plan.reserved_cards:
+                        self._reserved_cards[c] = slot_name
+                        reserved_cards_this_call.append(c)
+                    self._reserved_slots.add(slot_name)
+                    reserved_slot_this_call = True
+                    self._mutation_gen += 1
+                    my_gen = self._mutation_gen
+
+                # Perform all slow stop/start I/O completely outside `self.lock`.
+                for old in to_stop:
                     stop_worker(old.handle)
-                    del self.slots[old.name]
-                if replacing:
+                if to_stop:
                     time.sleep(0.3)
 
                 if plan.quality_warning:
@@ -946,51 +1108,119 @@ class DaemonController:
                     file=sys.stderr,
                     flush=True,
                 )
-                self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle, cors_origins=opts.cors_origins)
+                with self.lock:
+                    self._ensure_open()
+                    if self._mutation_gen != my_gen:
+                        raise DaemonClosingError("Slot reservation superseded during load")
+                    self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle, cors_origins=opts.cors_origins)
+                    for c in reserved_cards_this_call:
+                        if self._reserved_cards.get(c) == slot_name:
+                            self._reserved_cards.pop(c, None)
+                    reserved_cards_this_call.clear()
+                    if reserved_slot_this_call:
+                        self._reserved_slots.discard(slot_name)
+                        reserved_slot_this_call = False
+                    for mk in mutating_keys_this_call:
+                        self._mutating_models.pop(mk, None)
+                    active_new_keys = {k for k in (slot_name, plan.model_id, entry.id) if k}
+                    self._unloaded_models.difference_update(active_new_keys)
+                    # Any retired alias/model_id not replaced by this new slot stays tombstoned (#810).
+                    still_retired = retired_keys_this_call - active_new_keys
+                    if still_retired:
+                        self._unloaded_models.update(still_retired)
+                    mutating_keys_this_call.clear()
+                    if self.primary_slot is None or not keep_existing:
+                        self.primary_slot = slot_name
             except BaseException:
-                if self.primary_slot not in self.slots:
-                    self.primary_slot = next(iter(self.slots), None)
+                with self.lock:
+                    for c in reserved_cards_this_call:
+                        if self._reserved_cards.get(c) == slot_name:
+                            self._reserved_cards.pop(c, None)
+                    if reserved_slot_this_call:
+                        self._reserved_slots.discard(slot_name)
+                    for mk in mutating_keys_this_call:
+                        self._mutating_models.pop(mk, None)
+                    # Tombstone both retired slots and failed first-loads so a sole unrelated survivor
+                    # (now or loaded later) never silently absorbs requests for this failed target (#810).
+                    active_keys = {
+                        k for s in self.slots.values()
+                        for k in (s.name, s.handle.plan.model_id) if k
+                    }
+                    failed_keys = (
+                        mutating_keys_this_call
+                        | retired_keys_this_call
+                        | {k for k in (slot_name, entry.id) if k}
+                    ) - active_keys
+                    if failed_keys:
+                        self._unloaded_models.update(failed_keys)
+                    if self.primary_slot not in self.slots:
+                        self.primary_slot = next(iter(self.slots), None)
                 if handle is not None:
                     stop_worker(handle)
                 elif plan is not None:
                     plan.cleanup_temp_files()
                 raise
-            if self.primary_slot is None or not keep_existing:
-                self.primary_slot = slot_name
         return self.status()
 
-    def _unload_all_locked(self) -> None:
-        for s in list(self.slots.values()):
-            print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
-            stop_worker(s.handle)
-            del self.slots[s.name]
+    def _pop_all_slots_locked(self) -> list[ManagedSlot]:
+        popped = list(self.slots.values())
+        self.slots.clear()
         self.primary_slot = None
+        return popped
 
     def unload_model(self, slot: str | None = None, unload_all: bool = False) -> dict[str, Any]:
-        with self.lock:
-            if unload_all or not slot:
-                self._unload_all_locked()
-            else:
-                target = self.slots.pop(slot, None)
-                if target is None:
-                    # Try matching by model_id
-                    for k, s in list(self.slots.items()):
-                        if s.handle.plan.model_id == slot:
-                            target = self.slots.pop(k)
-                            break
-                if target is None:
-                    raise KeyError(f"Slot '{slot}' is not loaded. Active slots: {list(self.slots)}")
-                print(f"[b70d] Unloading slot '{target.name}'...", file=sys.stderr, flush=True)
-                stop_worker(target.handle)
-                if self.primary_slot == target.name:
-                    self.primary_slot = next(iter(self.slots), None)
+        with self._mutation_lock:
+            to_stop: list[ManagedSlot] = []
+            unloading_keys: set[str] = set()
+            with self.lock:
+                if unload_all or not slot:
+                    to_stop = self._pop_all_slots_locked()
+                else:
+                    target = self.slots.pop(slot, None)
+                    if target is None:
+                        # Try matching by model_id
+                        for k, s in list(self.slots.items()):
+                            if s.handle.plan.model_id == slot:
+                                target = self.slots.pop(k)
+                                break
+                    if target is None:
+                        raise KeyError(f"Slot '{slot}' is not loaded. Active slots: {list(self.slots)}")
+                    to_stop = [target]
+                    if self.primary_slot == target.name:
+                        self.primary_slot = next(iter(self.slots), None)
+                for s in to_stop:
+                    for k in (s.name, s.handle.plan.model_id):
+                        if k:
+                            unloading_keys.add(k)
+                            self._mutating_models[k] = "unloading"
+            try:
+                for s in to_stop:
+                    print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
+                    stop_worker(s.handle)
+            finally:
+                with self.lock:
+                    for k in unloading_keys:
+                        self._mutating_models.pop(k, None)
+                    # Keep tombstones across unload_all so a subsequent unrelated sole slot
+                    # cannot reopen previously retired aliases (#810).
+                    if unloading_keys:
+                        self._unloaded_models.update(unloading_keys)
         return self.status()
 
     def shutdown(self) -> None:
-        # Wake a load polling readiness while holding the slot lock.
+        # Wake a load polling readiness while holding the mutation lock.
         self.closing.set()
-        with self.lock:
-            self._unload_all_locked()
+        with self._mutation_lock:
+            with self.lock:
+                self._mutation_gen += 1
+                self._reserved_cards.clear()
+                self._reserved_slots.clear()
+                self._mutating_models.clear()
+                self._unloaded_models.clear()
+                to_stop = self._pop_all_slots_locked()
+            for s in to_stop:
+                print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
+                stop_worker(s.handle)
 
 
 def _request_intent(body: bytes | None, header_val: str | None, *, ollama: bool = False,
@@ -1126,13 +1356,16 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _send_json(self, code: int, obj: Any) -> None:
+        def _send_json(self, code: int, obj: Any, *, extra_headers: dict[str, str] | None = None) -> None:
             if self.path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
                 obj = {"error": obj["error"]["message"]}
             raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
             self.send_response(code)
             if code == 401:
                 self.send_header("WWW-Authenticate", "Bearer")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
@@ -1227,16 +1460,53 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             else:
                 slot = ctrl.route_slot(req_model if model_route else None)
 
-            # Optional auto-switch when requested model isn't currently loaded
+            # Never auto-switch or fall back to an unrelated worker when the explicit target is mutating (#810).
+            if model_route and req_model and slot is None:
+                mut_state = ctrl.mutating_state(req_model, ollama=ollama) if hasattr(ctrl, "mutating_state") else None
+                if mut_state is not None:
+                    self._send_json(
+                        503,
+                        {
+                            "error": {
+                                "message": f"Model '{req_model}' is currently {mut_state}; retry shortly.",
+                                "type": "service_unavailable",
+                                "code": f"model_{mut_state}",
+                            }
+                        },
+                        extra_headers={"Retry-After": "2"},
+                    )
+                    return
+
+            # Optional auto-switch when requested model isn't currently loaded (may intentionally
+            # reload an explicitly unloaded model, but never interrupts an active mutation and
+            # serializes concurrent misses for the same target so it is loaded only once, #810).
             if is_completion and req_model and slot is None and ctrl.auto_switch:
                 req_base = req_model.removesuffix(":latest" if ollama else "-chat")
                 try:
                     entry = resolve_model(req_base)
                     if entry.local_path:
-                        slot = ctrl.route_slot(entry.id)
-                        if slot is None:
-                            ctrl.load_model({"model": entry.id})
-                            slot = ctrl.route_slot(entry.id)
+                        if hasattr(ctrl, "ensure_model_for_autoswitch"):
+                            slot, mut_state_id = ctrl.ensure_model_for_autoswitch(entry.id, ollama=ollama)
+                        else:
+                            mut_state_id = ctrl.mutating_state(entry.id, ollama=ollama) if hasattr(ctrl, "mutating_state") else None
+                            if mut_state_id is None:
+                                slot = ctrl.route_slot(entry.id)
+                                if slot is None:
+                                    ctrl.load_model({"model": entry.id})
+                                    slot = ctrl.route_slot(entry.id)
+                        if mut_state_id is not None:
+                            self._send_json(
+                                503,
+                                {
+                                    "error": {
+                                        "message": f"Model '{req_model}' is currently {mut_state_id}; retry shortly.",
+                                        "type": "service_unavailable",
+                                        "code": f"model_{mut_state_id}",
+                                    }
+                                },
+                                extra_headers={"Retry-After": "2"},
+                            )
+                            return
                 except SlotBusyError as exc:
                     self._send_json(409, {"error": str(exc), "code": "worker_busy"})
                     return
@@ -1247,6 +1517,20 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     pass
 
             if slot is None:
+                mut_state = ctrl.mutating_state(req_model) if (req_model and hasattr(ctrl, "mutating_state")) else None
+                if mut_state is not None:
+                    self._send_json(
+                        503,
+                        {
+                            "error": {
+                                "message": f"Model '{req_model}' is currently {mut_state}; retry shortly.",
+                                "type": "service_unavailable",
+                                "code": f"model_{mut_state}",
+                            }
+                        },
+                        extra_headers={"Retry-After": "2"},
+                    )
+                    return
                 with ctrl.lock:
                     loaded = list(ctrl.slots)
                 self._send_json(
@@ -1473,6 +1757,20 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 else ctrl.route_slot(None)
             )
             if slot is None:
+                mut_state = ctrl.mutating_state(req_model) if (req_model and hasattr(ctrl, "mutating_state")) else None
+                if mut_state is not None:
+                    self._send_json(
+                        503,
+                        {
+                            "error": {
+                                "message": f"Model '{req_model}' is currently {mut_state}; retry shortly.",
+                                "type": "service_unavailable",
+                                "code": f"model_{mut_state}",
+                            }
+                        },
+                        extra_headers={"Retry-After": "2"},
+                    )
+                    return
                 with ctrl.lock:
                     loaded = list(ctrl.slots)
                 self._send_json(

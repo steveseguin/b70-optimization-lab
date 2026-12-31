@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IKC Technical Walkthrough — Adopting a Portable Kernel Blueprint | neural.download</title>
+<meta name="description" content="Step-by-step guide for GPU kernel developers and AI coding agents: adopt an IKC layout spec (q8_0-planar &amp; xetile16), drop in the pure C99 packer, verify 32 golden vectors, and run multi-vendor spill and ABBA checks.">
+<link rel="canonical" href="https://neural.download/ikc/walkthrough.html">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:url" content="https://neural.download/ikc/walkthrough.html">
+<meta property="og:title" content="IKC Technical Walkthrough — Adopting a Portable Kernel Blueprint">
+<meta property="og:description" content="Walk through one real IKC blueprint (q8_0-planar &amp; xetile16) from layout math to C99 packer, 32 golden vectors, and live Intel/NVIDIA/AMD/Vulkan verification.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Inference Kernel Contract technical walkthrough on neural.download">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="IKC Technical Walkthrough — Adopting a Portable Kernel Blueprint">
+<meta name="twitter:description" content="Step-by-step guide for GPU developers and AI coding agents adopting an IKC layout blueprint across Intel, NVIDIA, AMD, and Vulkan.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<link rel="stylesheet" href="../site.css">
+<style>
+  .ikc-crumb { font: 600 12px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 10px; }
+  .ikc-crumb a { color: var(--spot-dark); text-decoration: none; }
+  .ikc-crumb a:hover { text-decoration: underline; }
+  .ikc-hero { padding: clamp(32px, 5vw, 60px) 0 32px; border-bottom: 1px solid var(--line); }
+  .ikc-hero h1 { margin: 6px 0 12px; font: 900 clamp(28px, 4vw, 44px)/1.08 var(--display); letter-spacing: -.03em; }
+  .ikc-hero p { max-width: 74ch; color: var(--muted); }
+  .ikc-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  .ikc-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 10px 18px; border: 2px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font: 700 12px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .05em; text-decoration: none; }
+  .ikc-btn:hover { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); text-decoration: none; }
+  .ikc-btn.primary { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); }
+  .ikc-btn.primary:hover { background: var(--btn-bg); border-color: var(--btn-border); color: var(--btn-ink); }
+  .ikc-btn.ghost { background: transparent; color: var(--ink); border-color: var(--border-strong); }
+  .ikc-btn.ghost:hover { background: var(--btn-bg); color: var(--btn-ink); border-color: var(--btn-border); }
+
+  .wt-step { padding: clamp(28px, 4.5vw, 44px) 0; border-bottom: 1px solid var(--line); }
+  .wt-step h2 { margin: 6px 0 12px; font: 900 clamp(22px, 2.8vw, 30px)/1.14 var(--display); letter-spacing: -.02em; }
+  .wt-step p { max-width: 76ch; color: var(--muted); line-height: 1.65; }
+  .wt-step ul { max-width: 76ch; color: var(--muted); line-height: 1.65; padding-left: 20px; }
+  .wt-step strong { color: var(--ink); }
+
+  .wt-split { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(240px, 0.8fr); gap: clamp(20px, 4vw, 40px); align-items: start; margin-top: 16px; }
+  @media (max-width: 860px) { .wt-split { grid-template-columns: 1fr; } }
+
+  .wt-pre { margin: 14px 0 0; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); overflow-x: auto; font: 500 12.5px/1.55 var(--mono); color: var(--ink); }
+  .wt-note { margin-top: 16px; padding: 14px 18px; border-left: 3px solid var(--spot); background: var(--accent-tint); font-size: 14.5px; color: var(--ink); max-width: 78ch; }
+  .wt-figure { margin: 0; border: 1px solid var(--line); background: var(--card); padding: 12px; }
+  .wt-figure a { display: block; line-height: 0; border: 1px solid var(--line); overflow: hidden; background: #0b111c; }
+  .wt-figure img { display: block; width: 100%; height: auto; }
+  .wt-figure figcaption { margin-top: 10px; font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .wt-figure figcaption a { display: inline; border: 0; background: none; line-height: inherit; font: 700 11.5px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+
+  .wt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-top: 16px; }
+  .wt-card { border: 1px solid var(--line); border-top: 3px solid var(--spot); background: var(--card); padding: 16px 18px; }
+  .wt-card h3 { margin: 0 0 6px; font: 900 15.5px/1.25 var(--display); text-transform: uppercase; }
+  .wt-card p { margin: 0; font-size: 14px; color: var(--muted); line-height: 1.55; }
+
+  .ikc-footer { padding: 28px 0 40px; font-size: 14px; color: var(--muted); }
+  .ikc-footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+</style>
+</head>
+<body class="ikc-page">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html">Learn</a>
+    <a href="./" aria-current="page">IKC</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="ikc-hero">
+  <div class="wrap">
+    <p class="ikc-crumb"><a href="./">IKC</a> / Technical walkthrough</p>
+    <h1>Adopting an IKC Kernel Blueprint in 5 Steps</h1>
+    <p>This guide walks a developer — or an AI coding agent — through adopting a real IKC memory layout and verification contract (<code>q8_0-planar@1</code> &amp; <code>xetile16_v0</code>) inside any CUDA, ROCm/HIP, Vulkan, OpenCL, SYCL, or <code>llama.cpp</code> engine with zero framework lock-in.</p>
+    <div class="ikc-actions">
+      <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (108.3 KiB) ↓</a>
+      <a class="ikc-btn ghost" href="./">← Back to IKC overview</a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <section id="step-1" class="wt-step" aria-labelledby="s1-title">
+    <p class="eyebrow">Step 1 · Layout &amp; math specification (MIT-0)</p>
+    <h2 id="s1-title">Read the exact byte-bijection formula</h2>
+    <div class="wt-split">
+      <div>
+        <p>Start with the layout spec — not somebody else's kernel source. Standard GGUF <code>Q8_0</code> interleaves a 2-byte FP16 scale with 32 <code>int8</code> weights in 34-byte blocks, which breaks 64-byte coalesced vector loads on modern GPUs. <a href="../spec/ikc/layouts/q8_0_planar_v1.md"><code>ikc:layout/q8_0-planar@1</code></a> separates the scales into a trailing plane using a lossless byte bijection with zero padding:</p>
+        <pre class="wt-pre"><code># Shape rule: N &gt; 0, K &gt; 0, K % 64 == 0 (block b = n*(K/32) + k)
+packed[32*b + c]      = raw[34*b + 2 + c]   # int8 codes plane  [0, N*K)
+packed[N*K + 2*b + s] = raw[34*b + s]       # FP16 scales plane [N*K, N*K + N*K/16)
+
+# Total bytes unchanged: N * (K/32) * 34  (zero extra resident memory)
+# Bit preservation: copy bytes verbatim (NaN payloads, -0.0, subnormals preserved)</code></pre>
+        <p>Need 2D matrix tiles instead of planar rows? The companion <a href="../spec/ikc/layouts/xetile16_v0.md"><code>xetile16_v0</code></a> spec defines 16&times;256 coalesced 64-byte tiles with the same strict bijection and tail rules, indexed in <a href="../arcane/include/kernels/registry/layouts_v0.json"><code>layouts_v0.json</code></a>.</p>
+      </div>
+      <figure class="wt-figure">
+        <a href="assets/ikc-technical-example.jpg" target="_blank" rel="noopener">
+          <img src="assets/ikc-technical-example.jpg" width="864" height="1152" loading="eager" alt="IKC Technical Example card mapping the 4 files of one portable kernel blueprint.">
+        </a>
+        <figcaption>
+          <span>Blueprint map for Steps 1–4.</span>
+          <a href="assets/ikc-technical-example.jpg" target="_blank" rel="noopener">Full-res ↗</a>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="step-2" class="wt-step" aria-labelledby="s2-title">
+    <p class="eyebrow">Step 2 · Zero-dependency C99 headers (MIT-0 OR Apache-2.0)</p>
+    <h2 id="s2-title">Drop in the reference C99 packer (or Zero-SYCL C ABI)</h2>
+    <p>Every IKC layout ships a standalone C99 header (valid C++ too) with only <code>&lt;stddef.h&gt;</code>, <code>&lt;stdint.h&gt;</code>, and <code>&lt;string.h&gt;</code>. Copy <a href="../spec/ikc/reference/ikc_q8_0_planar.h"><code>ikc_q8_0_planar.h</code></a> or <a href="../spec/ikc/reference/ikc_xetile16.h"><code>ikc_xetile16.h</code></a> directly into your loader — it checks null pointers, shape multiples, overflow, and overlap before writing a single byte:</p>
+    <pre class="wt-pre"><code>/* Excerpt from spec/ikc/reference/ikc_q8_0_planar.h (MIT-0 OR Apache-2.0) */
+static inline int ikc_q8_0_planar_pack(const uint8_t *raw, uint8_t *packed, int32_t N, int32_t K) {
+    size_t total, qs, b;
+    if (!raw || !packed || !ikc_q8_0_planar_packed_bytes(N, K, &amp;total) ||
+        !ikc_q8_0_planar_qs_plane_bytes(N, K, &amp;qs) ||
+        ikc_q8_0_planar_overlap_or_wrap(raw, total, packed, total))
+        return 0;
+    for (b = 0; b &lt; total / IKC_Q8_0_PLANAR_BLOCK_BYTES; ++b) {
+        const uint8_t *block = raw + b * IKC_Q8_0_PLANAR_BLOCK_BYTES;
+        memcpy(packed + qs + b * IKC_Q8_0_PLANAR_SCALE_BYTES, block, IKC_Q8_0_PLANAR_SCALE_BYTES);
+        memcpy(packed + b * IKC_Q8_0_PLANAR_BLOCK_ELEMS, block + IKC_Q8_0_PLANAR_SCALE_BYTES,
+               IKC_Q8_0_PLANAR_BLOCK_ELEMS);
+    }
+    return 1;
+}</code></pre>
+    <p>If you are running on Intel Level Zero without SYCL, Layer 3 also provides <a href="../arcane/include/tier_b/arcane_tier_b_v0.h"><code>arcane_tier_b_v0.h</code></a> and <a href="../arcane/include/tier_b/arcane_tier_b_q8p.h"><code>arcane_tier_b_q8p.h</code></a> so OpenCL, plain Level Zero, C, or Rust engines can bind precompiled <code>.zebin</code> modules onto caller-owned command lists.</p>
+  </section>
+
+  <section id="step-3" class="wt-step" aria-labelledby="s3-title">
+    <p class="eyebrow">Step 3 · Automated parity &amp; numerics oracle (MIT-0 / Apache-2.0)</p>
+    <h2 id="s3-title">Prove bit-exact packing against the 32 golden vectors</h2>
+    <p>Once your host loader or custom packer is wired up, point <a href="ikc.pyz" download><code>ikc.pyz</code></a> at it to test all 32 binary vectors in <a href="../tools/ikc/vectors/manifest.json"><code>tools/ikc/vectors/manifest.json</code></a> — including edge shapes, negative int8 extremes (<code>-128</code>), subnormal scales, and signaling NaN payloads:</p>
+    <pre class="wt-pre"><code># 1. Verify the built-in self-test (catches bad packing, FMA drift, spills, invalid timing)
+python3 ikc.pyz check --demo
+
+# 2. List and verify all built-in golden layout vectors
+python3 ikc.pyz check-layout --list
+python3 ikc.pyz check-layout q8_0-planar
+python3 ikc.pyz check-layout xetile16
+
+# 3. Test your own C, Rust, or Python packer binary against the exact same vectors
+python3 ikc.pyz check-layout q8_0-planar --cmd "./my_packer {mode} {N} {K}"</code></pre>
+    <p>For GPU kernel outputs, check your dot/GEMV/GEMM against the FP64 reference bounds declared in <a href="../arcane/include/kernels/registry/oracles_v0.json"><code>oracles_v0.json</code></a> (<code>EXACT</code>, <code>BOUNDED</code> with explicit <code>max_abs</code> / <code>rel_l2</code> tolerances and M=1..8 invariance, or <code>LOSSY</code>).</p>
+  </section>
+
+  <section id="step-4" class="wt-step" aria-labelledby="s4-title">
+    <p class="eyebrow">Step 4 · Multi-vendor spill gates &amp; honest ABBA timing</p>
+    <h2 id="s4-title">Scan compiled kernels and measure speed honestly</h2>
+    <p>Before running a single benchmark, scan your compiled GPU binary or compiler log offline so register spills fail closed in CI — across Intel, NVIDIA, AMD, and Vulkan:</p>
+    <pre class="wt-pre"><code># Intel Xe (Level Zero / ocloc .zebin or AOT image)
+python3 ikc.pyz scan my_kernels.bin  --profile intel-xe
+
+# NVIDIA CUDA (nvcc --ptxas-options=-v or cuobjdump resource log)
+python3 ikc.pyz scan ptxas_build.log --profile nvidia-cuda
+
+# AMD ROCm / HIP (compiled HSACO / AMDGPU ELF metadata)
+python3 ikc.pyz scan kernel.hsaco    --profile amd-rocm
+
+# Vulkan (VK_KHR_pipeline_executable_properties JSON; reports UNSUPPORTED if driver omits spills)
+python3 ikc.pyz scan vk_stats.json   --profile vulkan
+
+# Generate a preregistered ABBA timing plan and compare baseline vs candidate
+python3 ikc.pyz plan --help
+python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
+    <p class="wt-note"><strong>Live 3-vendor proof:</strong> the exact <code>q8_0-planar</code> contract has been packed once on CPU and verified across live Intel Xe, NVIDIA TITAN RTX (CUDA 12.9), and AMD Radeon RX 9060 XT (HIP/ROCm &amp; Vulkan) hardware. See <a href="../results/ikc-windows-nvidia-amd.md"><code>ikc-windows-nvidia-amd.md</code></a> and <a href="../results/ikc-windows-3vendor-vulkan.md"><code>ikc-windows-3vendor-vulkan.md</code></a>.</p>
+  </section>
+
+  <section id="step-5" class="wt-step" aria-labelledby="s5-title">
+    <p class="eyebrow">Step 5 · Peer contributions &amp; AI coding agents</p>
+    <h2 id="s5-title">Hand a blueprint to an AI agent — or contribute your own</h2>
+    <div class="wt-grid">
+      <div class="wt-card">
+        <h3>Calibrated GPU sheets</h3>
+        <p>Match our hardware sheets (<a href="../playbook/hardware/intel-bmg-g31.md">Arc Pro B70</a>, <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K</a>, <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX</a>, <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT</a>) to publish sustained incompressible VRAM bandwidth, cache steps, launch cost, and PCIe ceilings for your GPU.</p>
+      </div>
+      <div class="wt-card">
+        <h3>Keep your own repo &amp; license</h3>
+        <p>Register a new layout spec, golden vector set, or oracle entry as a peer while keeping your native kernel code in your own repository under whatever license your project uses.</p>
+      </div>
+      <div class="wt-card">
+        <h3>AI-agent ready</h3>
+        <p>Because the math spec, C99 reference header, 32 binary vectors, and CLI verifier are self-contained, coding agents can port and verify a kernel without guessing hidden conventions.</p>
+      </div>
+    </div>
+    <p style="margin-top:18px;"><strong>Example prompt for any AI coding agent:</strong></p>
+    <pre class="wt-pre"><code>Implement a native &lt;CUDA | HIP | Vulkan | OpenCL&gt; GEMV kernel for ikc:layout/q8_0-planar@1.
+1. Read spec/ikc/layouts/q8_0_planar_v1.md and pack weights using spec/ikc/reference/ikc_q8_0_planar.h.
+2. Verify our packer against `python3 ikc.pyz check-layout q8_0-planar --cmd ...`.
+3. Verify kernel output against an FP64 CPU reference within oracles_v0.json BOUNDED tolerances (M=1..8).
+4. Run `python3 ikc.pyz scan &lt;build-artifact&gt; --profile &lt;profile&gt;` and confirm 0 register spills.</code></pre>
+    <div class="ikc-actions">
+      <a class="ikc-btn primary" href="./">← Back to IKC overview</a>
+      <a class="ikc-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab">View repository on GitHub ↗</a>
+    </div>
+  </section>
+</main>
+
+<footer class="ikc-footer">
+  <div class="wrap">
+    <strong>neural.download</strong>
+    <a href="../">Home</a>
+    <a href="./">IKC Overview</a>
+    <a href="../downloads.html">Downloads</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../windows/">Windows preview</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub ↗</a>
+    <span>Independent community lab. All trademarks belong to their respective owners.</span>
+  </div>
+</footer>
+</body>
+</html>

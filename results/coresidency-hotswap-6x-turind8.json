@@ -1,0 +1,604 @@
+{
+  "schema_version": "v2.11-turind8-coresidency-hotswap-ws-video-receipt",
+  "wave": "b70-6x-coresidency-hotswap-and-ws-video-turind8",
+  "host": "steve-TURIND8-2L2T",
+  "timestamp_utc": "2026-12-31T01:53:42.587542+00:00",
+  "head_commit": "cc5e10f3004dafcc2036e0bc2e1c72d9c5594da1",
+  "engine_binary_sha256": "19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b",
+  "engine_binary_note": "Pinned b70_engine symlink-bundled with HEAD cli/b70 and arcane/serve; zero C++ compiles.",
+  "binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); protocol/correctness only, NO vision speed claims",
+  "vision_speed_claims": false,
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_pre": "s=6bd30a0fa64c403f890aac797e458158;i=7be3d1;b=b687bd06aa244071a66781c6ee32399a;m=1be99f136d;t=663e400e08046;x=b83ccc0b8be18903",
+    "journal_fault_count_pre": 16,
+    "journal_fault_count_post": 16,
+    "journal_fault_delta": 0,
+    "journal_fault_filter": "grep -icE 'xe.*fault|pagefault|catastrophic|ban|reset failed|engine reset|gpu hang|page fault'",
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_post_wave_mib": 7448.2,
+    "swap_free_post_wave_mib": 21469.1,
+    "absolute_path_substrings": 0
+  },
+  "cluster_boot": {
+    "b70_host_cache_mb": 256,
+    "b70_prof": 0,
+    "load_steps": [
+      {
+        "alias": "dsv41",
+        "cards": "0,1,2,3",
+        "rc": 0,
+        "load_s": 35.31,
+        "mem_before_mib": 5099.3,
+        "mem_after_mib": 3555.9
+      },
+      {
+        "alias": "omni",
+        "cards": "4",
+        "rc": 0,
+        "load_s": 15.29,
+        "mem_before_mib": 3555.9,
+        "mem_after_mib": 3250.6
+      },
+      {
+        "alias": "muse",
+        "cards": "5",
+        "rc": 0,
+        "load_s": 8.35,
+        "mem_before_mib": 3250.6,
+        "mem_after_mib": 2566.7
+      }
+    ],
+    "fdinfo_ready_gib": {
+      "r0": 30.849,
+      "r1": 30.893,
+      "r2": 30.896,
+      "r3": 30.939,
+      "r4": 23.966,
+      "r5": 17.256
+    },
+    "fdinfo_ready_total_gib": 164.799,
+    "fdinfo_after_swap_gib": {
+      "r0": 30.916,
+      "r1": 30.963,
+      "r2": 30.963,
+      "r3": 31.007,
+      "r4": 24.086,
+      "r5": 16.037
+    },
+    "fdinfo_after_swap_total_gib": 163.972,
+    "mem_avail_before_mib": 5163.9,
+    "mem_avail_min_mib": 1089.4,
+    "mem_avail_after_mib": 7462.3,
+    "swap_free_before_mib": 19642.0,
+    "swap_free_min_mib": 19485.5,
+    "swap_free_after_mib": 21469.1,
+    "total_process_elapsed_s": 126.81
+  },
+  "phase1_simultaneous_barrier11": {
+    "total_burst_wall_s": 27.877,
+    "total_requests": 12,
+    "protocol_ok_count": 12,
+    "pass_count": 11,
+    "dsv41_cards_0_3": {
+      "requests": [
+        {
+          "req_id": "dsv41_dsml_t00",
+          "model_alias": "dsv41",
+          "http_status": 200,
+          "start_s": 0.001,
+          "end_s": 24.376,
+          "ttft_ms": 4974.3,
+          "decode_span_ms": 19400.43,
+          "total_ms": 24374.73,
+          "sustained_decode_tok_s_excl_first": 48.92,
+          "prompt_tokens": 1441,
+          "completion_tokens": 950,
+          "finish_reason": "stop",
+          "tool_calls_count": 0,
+          "pass": false,
+          "error": null
+        },
+        {
+          "req_id": "dsv41_codegen",
+          "model_alias": "dsv41",
+          "http_status": 200,
+          "start_s": 24.376,
+          "end_s": 27.877,
+          "ttft_ms": 754.74,
+          "decode_span_ms": 2746.98,
+          "total_ms": 3501.72,
+          "sustained_decode_tok_s_excl_first": 46.6,
+          "prompt_tokens": 50,
+          "completion_tokens": 129,
+          "finish_reason": "stop",
+          "tool_calls_count": 0,
+          "pass": true,
+          "error": null
+        }
+      ]
+    },
+    "dsv41_dsml_miss_disclosure": "dsv41_dsml_t00 returned HTTP 200 with finish_reason='stop' (950 completion tokens, 48.92 t/s, 0 errors) but tool_calls_count=0 (model emitted plain text instead of a structured tool_calls object). dsv41_codegen returned HTTP 200, def is_prime, 46.60 t/s (PASS).",
+    "omni_card_4": {
+      "binary_disclosure": "pre-Wave-2/3 pinned b70_engine (sha256 prefix 19b0c3d90312); protocol/correctness only, NO vision speed claims",
+      "vision_speed_claims": false,
+      "vision_sse": {
+        "req_id": "omni_sse_vision",
+        "model_alias": "omni",
+        "http_status": 200,
+        "start_offset_ms": 0.2,
+        "ttft_ms": 373.45,
+        "total_ms": 750.11,
+        "x_arcane_vision_headers": {
+          "X-Arcane-Vision-Rows": "203",
+          "X-Arcane-Vision-Cached": "0",
+          "X-Arcane-Vision-Chunks": "63,70,70",
+          "X-Arcane-Vision-Encode-Ms": "176.0000"
+        },
+        "vision_meta": {
+          "image_count": 1,
+          "effective_max_slice_nums": 9,
+          "rows": 203,
+          "chunks": [
+            63,
+            70,
+            70
+          ],
+          "cached": false,
+          "vision_encode_ms": 176.0,
+          "vit_gpu_ms": null,
+          "images": [
+            {
+              "key": 249825401,
+              "effective_max_slice_nums": 9,
+              "rows": 203,
+              "chunks": [
+                63,
+                70,
+                70
+              ],
+              "cached": false,
+              "vision_encode_ms": 176.0,
+              "vit_gpu_ms": null
+            }
+          ]
+        },
+        "content": "The banner is labeled ARCANE-77, and it displays a red circle and a blue square.",
+        "finish_reason": "stop",
+        "pass": true,
+        "error": null
+      },
+      "ws_video_unfrag": {
+        "req_id": "omni_ws_unfrag_video_and_reset",
+        "model_alias": "omni",
+        "status_line": "HTTP/1.1 101 Switching Protocols",
+        "upgraded_101": true,
+        "session_created": true,
+        "session_updated": true,
+        "frame_dimensions": "640x480",
+        "unfragmented_wire_bytes": 1228968,
+        "unfragmented_gt_1mib": true,
+        "video_events": [
+          "input_video_buffer.appended",
+          "input_video_buffer.committed"
+        ],
+        "video_errors": [],
+        "send_to_commit_ms": 143.4,
+        "vision_turn_text": "There is a red circle on the left and a blue square on the right. The text reads \"ARCANE-1080\".",
+        "vision_turn_status": "completed",
+        "vision_pass": true,
+        "reset_ack_type": "input_video_buffer.reset",
+        "post_reset_text": "OK_AFTER_RESET, no new frame attached.",
+        "post_reset_status": "completed",
+        "post_reset_pass": true,
+        "turn_duration_ms": 532.79,
+        "pass": true,
+        "error": null
+      }
+    },
+    "muse_card_5_8x8k": {
+      "total_requests": 8,
+      "pass_count": 8,
+      "http_200_count": 8,
+      "wall_s": 20.96,
+      "total_prompt_tokens": 10362,
+      "total_completion_tokens": 2944,
+      "goodput_tok_s": 140.46,
+      "e2e_input_goodput_tok_s": 494.37,
+      "requests": [
+        {
+          "req_id": "p1_muse_j00",
+          "kind": "json",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.9,
+          "end_offset_s": 15.008,
+          "ttft_ms": 3290.05,
+          "decode_span_ms": 11716.95,
+          "total_ms": 15006.99,
+          "sustained_decode_tok_s_excl_first": 30.13,
+          "prompt_tokens": 1180,
+          "completion_tokens": 354,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_j01",
+          "kind": "json",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 1.0,
+          "end_offset_s": 20.96,
+          "ttft_ms": 3323.79,
+          "decode_span_ms": 17635.46,
+          "total_ms": 20959.24,
+          "sustained_decode_tok_s_excl_first": 31.3,
+          "prompt_tokens": 1183,
+          "completion_tokens": 553,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_j02",
+          "kind": "json",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.7,
+          "end_offset_s": 20.478,
+          "ttft_ms": 3256.22,
+          "decode_span_ms": 17221.33,
+          "total_ms": 20477.55,
+          "sustained_decode_tok_s_excl_first": 31.18,
+          "prompt_tokens": 1181,
+          "completion_tokens": 538,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_m00",
+          "kind": "math",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.1,
+          "end_offset_s": 16.375,
+          "ttft_ms": 3135.32,
+          "decode_span_ms": 13239.47,
+          "total_ms": 16374.79,
+          "sustained_decode_tok_s_excl_first": 30.14,
+          "prompt_tokens": 1116,
+          "completion_tokens": 400,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_m01",
+          "kind": "math",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.3,
+          "end_offset_s": 13.493,
+          "ttft_ms": 1313.19,
+          "decode_span_ms": 12179.02,
+          "total_ms": 13492.21,
+          "sustained_decode_tok_s_excl_first": 26.19,
+          "prompt_tokens": 1112,
+          "completion_tokens": 320,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_m02",
+          "kind": "math",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.4,
+          "end_offset_s": 14.063,
+          "ttft_ms": 1786.78,
+          "decode_span_ms": 12275.82,
+          "total_ms": 14062.6,
+          "sustained_decode_tok_s_excl_first": 27.21,
+          "prompt_tokens": 1125,
+          "completion_tokens": 335,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_t00",
+          "kind": "tool",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.5,
+          "end_offset_s": 9.701,
+          "ttft_ms": 3008.03,
+          "decode_span_ms": 6692.28,
+          "total_ms": 9700.31,
+          "sustained_decode_tok_s_excl_first": 28.99,
+          "prompt_tokens": 1733,
+          "completion_tokens": 195,
+          "finish_reason": "tool_calls",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p1_muse_t02",
+          "kind": "tool",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 1.1,
+          "end_offset_s": 11.688,
+          "ttft_ms": 3357.53,
+          "decode_span_ms": 8328.98,
+          "total_ms": 11686.51,
+          "sustained_decode_tok_s_excl_first": 29.78,
+          "prompt_tokens": 1732,
+          "completion_tokens": 249,
+          "finish_reason": "tool_calls",
+          "pass": true,
+          "error": null
+        }
+      ]
+    }
+  },
+  "phase2_zero_downtime_card5_hotswap": {
+    "swap_window_s": [
+      1.0,
+      10.887
+    ],
+    "unload_muse_s": 0.88,
+    "unload_muse_rc": 0,
+    "hot_load_muse_4x16k_s": 9.0,
+    "hot_load_muse_rc": 0,
+    "mem_before_hot_load_mib": 2103.4,
+    "mem_after_hot_load_mib": 1778.0,
+    "engine_pids_pre_swap": {
+      "dsv41": 1673905,
+      "omni": 1674077,
+      "muse": 1674169
+    },
+    "engine_pids_post_swap": {
+      "dsv41": 1673905,
+      "omni": 1674077,
+      "muse": 1676588
+    },
+    "dsv41_pid_unchanged": true,
+    "omni_pid_unchanged": true,
+    "muse_pid_replaced": true,
+    "muse_post_swap_ctx": 16384,
+    "muse_post_swap_slots": 4,
+    "bg_dsv41_total": 2,
+    "bg_dsv41_pass": 2,
+    "bg_dsv41_overlapped_swap": 2,
+    "bg_dsv41_requests": [
+      {
+        "req_id": "p2_dsv41_1",
+        "model_alias": "dsv41",
+        "http_status": 200,
+        "start_s": 0.0,
+        "end_s": 4.303,
+        "ttft_ms": 863.46,
+        "decode_span_ms": 3439.58,
+        "total_ms": 4303.04,
+        "sustained_decode_tok_s_excl_first": 43.9,
+        "prompt_tokens": 60,
+        "completion_tokens": 152,
+        "finish_reason": "stop",
+        "tool_calls_count": 0,
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_dsv41_2",
+        "model_alias": "dsv41",
+        "http_status": 200,
+        "start_s": 4.303,
+        "end_s": 14.951,
+        "ttft_ms": 7204.02,
+        "decode_span_ms": 3443.55,
+        "total_ms": 10647.57,
+        "sustained_decode_tok_s_excl_first": 46.17,
+        "prompt_tokens": 60,
+        "completion_tokens": 160,
+        "finish_reason": "stop",
+        "tool_calls_count": 0,
+        "pass": true,
+        "error": null
+      }
+    ],
+    "bg_omni_total": 6,
+    "bg_omni_pass": 6,
+    "bg_omni_overlapped_swap": 3,
+    "bg_omni_requests": [
+      {
+        "req_id": "p2_omni_ws_1",
+        "start_s": 0.0,
+        "end_s": 0.08,
+        "turn_duration_ms": 80.0,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_omni_ws_2",
+        "start_s": 0.38,
+        "end_s": 0.456,
+        "turn_duration_ms": 75.01,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_omni_ws_3",
+        "start_s": 0.756,
+        "end_s": 0.828,
+        "turn_duration_ms": 72.17,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_omni_ws_4",
+        "start_s": 1.128,
+        "end_s": 1.757,
+        "turn_duration_ms": 628.66,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_omni_ws_5",
+        "start_s": 2.057,
+        "end_s": 2.221,
+        "turn_duration_ms": 163.25,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      },
+      {
+        "req_id": "p2_omni_ws_6",
+        "start_s": 2.521,
+        "end_s": 10.765,
+        "turn_duration_ms": 8244.43,
+        "upgraded_101": true,
+        "text": "OMNI_WS_OK",
+        "pass": true,
+        "error": null
+      }
+    ],
+    "hot_swapped_muse_4req_burst": {
+      "label": "p2_muse",
+      "total_requests": 4,
+      "pass_count": 4,
+      "http_200_count": 4,
+      "wall_s": 19.05,
+      "total_prompt_tokens": 5141,
+      "total_completion_tokens": 1419,
+      "goodput_tok_s": 74.49,
+      "e2e_input_goodput_tok_s": 269.87,
+      "requests": [
+        {
+          "req_id": "p2_muse_j00",
+          "kind": "json",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.3,
+          "end_offset_s": 12.861,
+          "ttft_ms": 1661.96,
+          "decode_span_ms": 11198.31,
+          "total_ms": 12860.27,
+          "sustained_decode_tok_s_excl_first": 31.52,
+          "prompt_tokens": 1180,
+          "completion_tokens": 354,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p2_muse_m00",
+          "kind": "math",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.2,
+          "end_offset_s": 19.05,
+          "ttft_ms": 1335.62,
+          "decode_span_ms": 17713.92,
+          "total_ms": 19049.54,
+          "sustained_decode_tok_s_excl_first": 32.35,
+          "prompt_tokens": 1116,
+          "completion_tokens": 574,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p2_muse_m01",
+          "kind": "math",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.1,
+          "end_offset_s": 11.072,
+          "ttft_ms": 1179.1,
+          "decode_span_ms": 9893.15,
+          "total_ms": 11072.25,
+          "sustained_decode_tok_s_excl_first": 29.82,
+          "prompt_tokens": 1112,
+          "completion_tokens": 296,
+          "finish_reason": "stop",
+          "pass": true,
+          "error": null
+        },
+        {
+          "req_id": "p2_muse_t00",
+          "kind": "tool",
+          "model_alias": "muse",
+          "http_status": 200,
+          "start_offset_ms": 0.3,
+          "end_offset_s": 8.34,
+          "ttft_ms": 2297.56,
+          "decode_span_ms": 6041.99,
+          "total_ms": 8339.54,
+          "sustained_decode_tok_s_excl_first": 32.11,
+          "prompt_tokens": 1733,
+          "completion_tokens": 195,
+          "finish_reason": "tool_calls",
+          "pass": true,
+          "error": null
+        }
+      ]
+    },
+    "total_requests": 12,
+    "pass_count": 12
+  },
+  "teardown": {
+    "health_final_error_counts": {
+      "http_400": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "context_length_exceeded": 0,
+      "last_error": null,
+      "worker_resets": 0
+    },
+    "unload_steps": [
+      {
+        "alias": "muse",
+        "rc": 0,
+        "unload_duration_s": 0.96
+      },
+      {
+        "alias": "omni",
+        "rc": 0,
+        "unload_duration_s": 0.66
+      },
+      {
+        "alias": "dsv41",
+        "rc": 0,
+        "unload_duration_s": 1.16
+      }
+    ],
+    "orphans_after_exit": 0
+  },
+  "verdict": {
+    "zero_downtime_hotswap_pass": true,
+    "dsv41_and_omni_pids_unchanged": true,
+    "muse_pid_replaced_to_4x16k": true,
+    "omni_unfrag_gt1mib_ws_video_and_reset_pass": true,
+    "zero_dropped_requests_during_swap": true,
+    "zero_worker_resets": true,
+    "zero_kernel_faults": true,
+    "summary": "Zero-downtime live hot-swap on Card 5 succeeded under active cross-model load: while dsv41 (cards 0..3 EP4, PID 1673905 unchanged) served 2/2 PASS (43.90/46.17 t/s, both overlapping the swap window) and omni (card 4, PID 1674077 unchanged) served 6/6 WS 101 PASS (3 overlapping the swap window), Card 5 muse unloaded in 0.88s (PID 1674169, 8x8K) and hot-loaded fresh in 9.00s (PID 1676588, 4x16K) then passed 4/4 simultaneous requests at 74.49 t/s. Phase 1 Barrier(11) achieved 12/12 HTTP 200/WS 101, 11/12 strict PASS (dsv41_dsml_t00 stopped at 950 tok with tool_calls_count=0; dsv41_codegen 46.60 t/s PASS; omni SSE vision ARCANE-77 + single unfragmented 1,228,968 B WS video ARCANE-1080 + reset PASS; muse 8/8 PASS at 140.46 t/s). Overall 24/24 protocol OK, 23/24 strict PASS, 0 resets, 0 orphans, 0 kernel faults."
+  }
+}

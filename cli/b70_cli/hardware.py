@@ -84,6 +84,14 @@ B70_VRAM_GIB = GPU_PROFILES["b70"].assumed_vram_gib
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 
 UNIFIED_ENGINE_DIR_PATTERNS = ("arcane-v*-universal-*", "b70-runtime-*")
+_ENGINE_VER_RE = re.compile(r"v(\d+)\.(\d+)(?:\.(\d+))?(?=[^0-9]|$)")
+
+
+def engine_dir_sort_key(path: Path) -> tuple[tuple[int, int, int], str]:
+    """Sort engine directories numerically by vMAJOR.MINOR[.PATCH] so v2.11 > v2.10 > v2.9."""
+    m = _ENGINE_VER_RE.search(path.name)
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0, 0)
+    return (ver, path.name)
 
 ONEAPI_LIB_CANDIDATES = (
     "/opt/intel/oneapi/compiler/latest/lib",
@@ -170,6 +178,11 @@ class DoctorReport:
     tts_helper: dict[str, Any] | None = None
     supported_arc_count: int = 0
     free_supported_arc_cards: list[int] = field(default_factory=list)
+    selected_engine_root: str | None = None
+    selected_bundle_sycl_path: str | None = None
+    host_sycl_path: str | None = None
+    sycl_provenance: str = "missing"
+    selected_engine_error: str | None = None
 
 
 def get_b70_home() -> Path:
@@ -292,21 +305,149 @@ def _windows_dll(*names: str) -> str | None:
     return None
 
 
-def find_sycl_runtime(libs: dict[str, str] | None = None) -> str | None:
+def universal_engine_binary(root: Path) -> Path:
+    """Shared native universal-engine binary resolver used by launch, pull, doctor, and daemon (#812)."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    for folder in ("bin", "build"):
+        for name in ("b70_engine", "arcane"):
+            binary = executable(root / folder / name)
+            if binary.is_file():
+                return binary
+    return executable(root / "bin" / "b70_engine")
+
+
+def _is_complete_universal_bundle(root: Path) -> bool:
+    """Return True only when `root` has both a supported native engine binary layout and serve/universal_server.py (#812)."""
+    return universal_engine_binary(root).is_file() and (root / "serve" / "universal_server.py").is_file()
+
+
+def resolve_selected_universal_engine_root(*, strict: bool = False) -> tuple[Path | None, str | None]:
+    """Single source-of-truth selected-engine root resolver shared by downloader, doctor, and daemon (#812).
+
+    When `B70_UNIVERSAL_ENGINE_BIN` is set to a missing file or lacks `serve/universal_server.py`:
+    - `strict=True` raises `FileNotFoundError` (launch path).
+    - `strict=False` returns `(None, error_message)` so passive diagnostics report an explicit invalid
+      selection instead of falling back to unrelated managed bundles.
+    """
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if override:
+        binary = Path(os.path.abspath(os.path.expanduser(override)))
+        if not binary.is_file():
+            err = f"Arcane --engine binary not found: {binary}"
+            if strict:
+                raise FileNotFoundError(err)
+            return None, err
+        resolved = binary.resolve()
+        candidate_roots: list[Path] = []
+        for cand in (
+            binary.parent.parent,
+            binary.parent.parent.parent,
+            resolved.parent.parent,
+            resolved.parent.parent.parent,
+            Path(__file__).resolve().parents[2] / "arcane",
+        ):
+            if cand not in candidate_roots:
+                candidate_roots.append(cand)
+        for root in candidate_roots:
+            if (root / "serve" / "universal_server.py").is_file():
+                return root, None
+        err = f"No serve/universal_server.py for {binary}. Select a complete Arcane bundle."
+        if strict:
+            raise FileNotFoundError(err)
+        return None, err
+
+    cands: list[Path] = []
+    if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
+        cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
+    if os.environ.get("B70_ENGINE_DIR"):
+        cands.append(Path(os.environ["B70_ENGINE_DIR"]))
+    engines_root = get_b70_home() / "engines"
+    if engines_root.is_dir():
+        for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
+            cands.extend(sorted(engines_root.glob(pattern), key=engine_dir_sort_key, reverse=True))
+        cands.extend(sorted(engines_root.glob("b70-universal-*"), key=engine_dir_sort_key, reverse=True))
+    for d in cands:
+        if _is_complete_universal_bundle(d):
+            return d, None
+    # Only discover complete PATH bundles for b70_engine (keep upstream PATH policy unchanged).
+    if binary := shutil.which("b70_engine"):
+        root = Path(binary).absolute().parent.parent
+        if (root / "serve" / "universal_server.py").is_file() and universal_engine_binary(root) == Path(binary).absolute():
+            return root, None
+    return None, None
+
+
+def find_selected_engine_root() -> Path | None:
+    """Backward-compatible wrapper returning only the selected bundle root (or None)."""
+    root, _ = resolve_selected_universal_engine_root(strict=False)
+    return root
+
+
+def find_bundle_sycl_runtime(bundle_root: Path | None) -> str | None:
+    """Locate the SYCL runtime shipped specifically inside `bundle_root` (never unrelated bundles, #812)."""
+    if bundle_root is None:
+        return None
+    if WINDOWS:
+        for subdir in ("bin", "lib"):
+            for name in ("sycl9.dll", "sycl8.dll", "sycl.dll"):
+                cand = bundle_root / subdir / name
+                if cand.is_file():
+                    return str(cand)
+        return None
+    cand = bundle_root / "lib" / "libsycl.so.9"
+    return str(cand) if cand.is_file() else None
+
+
+def find_host_sycl_runtime(libs: dict[str, str] | None = None) -> str | None:
+    """Locate an ambient host SYCL runtime (PATH on Windows, oneAPI/ldconfig on POSIX, #812)."""
     if WINDOWS:
         return _windows_dll("sycl9.dll", "sycl8.dll", "sycl.dll")
-    # Check self-contained Arcane and b70-runtime bundles first, then legacy dirs.
+    for d in ONEAPI_LIB_CANDIDATES:
+        cand = Path(d) / "libsycl.so.9"
+        if cand.is_file():
+            return str(cand)
+    return (libs if libs is not None else _ldconfig_libraries()).get("libsycl.so.9")
+
+
+def find_unselected_managed_sycl_runtime() -> str | None:
+    """Informational fallback when no complete engine bundle is selected and no host SYCL exists."""
+    if WINDOWS:
+        return None
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
         for pat in (*UNIFIED_ENGINE_DIR_PATTERNS, "inkling2-*", "b70-universal-*"):
-            for cand in sorted(engines_root.glob(f"{pat}/lib/libsycl.so.9"), reverse=True):
-                if cand.exists():
+            for cand in sorted(
+                engines_root.glob(f"{pat}/lib/libsycl.so.9"),
+                key=lambda p: engine_dir_sort_key(p.parent.parent),
+                reverse=True,
+            ):
+                if cand.is_file():
                     return str(cand)
-    for d in ONEAPI_LIB_CANDIDATES:
-        cand = Path(d) / "libsycl.so.9"
-        if cand.exists():
-            return str(cand)
-    return (libs if libs is not None else _ldconfig_libraries()).get("libsycl.so.9")
+    return None
+
+
+def find_sycl_runtime(
+    libs: dict[str, str] | None = None,
+    *,
+    selected_engine_root: Path | None = None,
+) -> str | None:
+    """Resolve SYCL runtime for the selected engine bundle first, then host fallback (#812).
+
+    When a complete engine bundle is selected, NEVER steals `libsycl.so.9` from an unrelated
+    or incomplete managed directory.
+    """
+    sel_root = selected_engine_root if selected_engine_root is not None else find_selected_engine_root()
+    if sel_root is not None:
+        bundle_sycl = find_bundle_sycl_runtime(sel_root)
+        if bundle_sycl is not None:
+            return bundle_sycl
+        return find_host_sycl_runtime(libs)
+    host_sycl = find_host_sycl_runtime(libs)
+    if host_sycl is not None:
+        return host_sycl
+    return find_unselected_managed_sycl_runtime()
 
 
 def _level_zero_library(name: str, libs: dict[str, str], sycl: str | None) -> str | None:
@@ -723,17 +864,38 @@ def gpu_filter_warning() -> str | None:
     )
 
 
-def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -> DoctorReport:
+def run_doctor(
+    repo_root: Path | None = None,
+    *,
+    legacy_inkling: bool = False,
+    selected_engine_root: Path | None = None,
+    selected_engine_error: str | None = None,
+) -> DoctorReport:
     warnings: list[str] = []
     if warning := gpu_filter_warning():
         warnings.append(warning)
+    if selected_engine_root is not None:
+        sel_root, sel_err = selected_engine_root, selected_engine_error
+    elif selected_engine_error is not None:
+        sel_root, sel_err = None, selected_engine_error
+    else:
+        sel_root, sel_err = resolve_selected_universal_engine_root(strict=False)
+    if sel_err:
+        warnings.append(f"Explicit engine selection is invalid: {sel_err}")
     if WINDOWS:
         gpus = detect_intel_gpus()
         cards = [g for g in gpus if g.is_b70]
         root = get_b70_home()
         root.mkdir(parents=True, exist_ok=True)
         total, available = read_mem_gib()
-        sycl = find_sycl_runtime()
+        bundle_sycl = find_bundle_sycl_runtime(sel_root)
+        host_sycl = find_host_sycl_runtime()
+        if sel_err:
+            sycl = None
+            sycl_prov = "invalid_override"
+        else:
+            sycl = bundle_sycl or host_sycl
+            sycl_prov = "selected_bundle" if bundle_sycl else ("host_fallback" if host_sycl else "missing")
         loader = _windows_dll("ze_loader.dll")
         warnings.append("Verify Resizable BAR separately on Windows.")
         if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
@@ -742,8 +904,13 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
             warnings.append("No msvcrt. Cross-process file locks are unavailable.")
         if not cards:
             warnings.append("Windows could not confirm an Intel Arc Pro B70 (PCI 8086:e223)")
-        if not sycl or not loader:
+        if not sel_err and (not sycl or not loader):
             warnings.append("Check the oneAPI command prompt PATH and Intel Arc Pro Windows driver")
+        elif sel_root is not None and bundle_sycl is None and host_sycl is not None:
+            warnings.append(
+                f"Selected engine root ({sel_root.name}) has no bundled SYCL DLL; host PATH runtime found ({host_sycl}) "
+                "but loader compatibility is not guaranteed"
+            )
         return DoctorReport(
             os_name=f"Windows {platform.release()}" if os.name == "nt" else "Windows", glibc_version="n/a", glibc_ok=False,
             gpus=gpus, b70_count=len(cards), free_b70_cards=[g.index for g in cards if not g.busy],
@@ -756,6 +923,11 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
             server_python=find_server_python(), llama_server=find_llama_server(),
             ctxkeeper_path=find_ctxkeeper(repo_root),
             ffmpeg=shutil.which("ffmpeg"), ffprobe=shutil.which("ffprobe"), warnings=warnings,
+            selected_engine_root=str(sel_root) if sel_root is not None else None,
+            selected_bundle_sycl_path=bundle_sycl,
+            host_sycl_path=host_sycl,
+            sycl_provenance=sycl_prov,
+            selected_engine_error=sel_err,
         )
 
     glibc_ver, glibc_ok = parse_glibc_version()
@@ -763,7 +935,23 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
     b70s = [g for g in gpus if g.is_b70]
     free_b70 = [g.index for g in b70s if not g.busy]
     libs = _ldconfig_libraries()
-    sycl = find_sycl_runtime(libs)
+    bundle_sycl = find_bundle_sycl_runtime(sel_root)
+    host_sycl = find_host_sycl_runtime(libs)
+    unselected_managed_sycl = (
+        None
+        if (sel_err is not None or sel_root is not None or host_sycl is not None)
+        else find_unselected_managed_sycl_runtime()
+    )
+    if sel_err:
+        sycl = None
+        sycl_prov = "invalid_override"
+    else:
+        sycl = bundle_sycl or host_sycl or unselected_managed_sycl
+        sycl_prov = (
+            "selected_bundle"
+            if bundle_sycl
+            else ("host_fallback" if host_sycl else ("unselected_managed" if unselected_managed_sycl else "missing"))
+        )
     meminfo = _read_meminfo_gib()
     ram_total, ram_avail = read_mem_gib(meminfo)
     disk_path = get_b70_home()
@@ -796,7 +984,30 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
     if not gpus:
         warnings.append("No Intel Arc Pro B70 (PCI 8086:e223) detected")
         fixes.append("Ensure Intel Xe/i915 + Level Zero GPU drivers are installed and user is in 'render'/'video' groups.")
-    if sycl is None and any(
+    explicit_env_selection = bool(
+        os.environ.get("B70_ENGINE_DIR")
+        or os.environ.get("B70_UNIVERSAL_ENGINE_DIR")
+        or os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    )
+    sel_under_engines = False
+    if sel_root is not None:
+        try:
+            sel_root.resolve().relative_to((disk_path / "engines").resolve())
+            sel_under_engines = True
+        except ValueError:
+            sel_under_engines = False
+    if sel_root is not None and bundle_sycl is None and (explicit_env_selection or sel_under_engines):
+        if host_sycl is None:
+            warnings.append(
+                f"Selected engine root ({sel_root.name}) has no bundled libsycl.so.9 and no host SYCL runtime was found"
+            )
+            fixes.append("Reinstall the bundled runtime: b70 pull --engine-only --force")
+        else:
+            warnings.append(
+                f"Selected engine root ({sel_root.name}) has no bundled libsycl.so.9; host SYCL runtime found ({host_sycl}) "
+                "but loader compatibility with the selected bundle is not guaranteed"
+            )
+    elif not sel_err and sycl is None and any(
         p.is_dir()
         for pat in UNIFIED_ENGINE_DIR_PATTERNS
         for p in (disk_path / "engines").glob(pat)
@@ -812,6 +1023,10 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
     if disk_free < 20.0:
         warnings.append(f"Low free disk space ({disk_free:.1f} GiB free in {disk_path})")
 
+    lz_sycl_hint = bundle_sycl or (
+        str(sel_root / "lib" / "libsycl.so.9") if sel_root is not None and (sel_root / "lib").is_dir() else host_sycl
+    )
+
     return DoctorReport(
         os_name=f"{platform.system()} {platform.release()} ({platform.machine()})",
         glibc_version=glibc_ver,
@@ -825,8 +1040,8 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
         ram_avail_gib=ram_avail,
         swap_total_gib=meminfo.get("SwapTotal"),
         swap_free_gib=meminfo.get("SwapFree"),
-        ze_loader=_level_zero_library("libze_loader.so", libs, sycl),
-        ze_intel_gpu=_level_zero_library("libze_intel_gpu.so", libs, sycl),
+        ze_loader=_level_zero_library("libze_loader.so", libs, lz_sycl_hint),
+        ze_intel_gpu=_level_zero_library("libze_intel_gpu.so", libs, lz_sycl_hint),
         neo_version=_neo_version(),
         ffmpeg=shutil.which("ffmpeg"),
         ffprobe=shutil.which("ffprobe"),
@@ -838,7 +1053,44 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
         fixes=fixes,
         supported_arc_count=sum(1 for g in gpus if g.is_supported_arc),
         free_supported_arc_cards=[g.index for g in gpus if g.is_supported_arc and not g.busy],
+        selected_engine_root=str(sel_root) if sel_root is not None else None,
+        selected_bundle_sycl_path=bundle_sycl,
+        host_sycl_path=host_sycl,
+        sycl_provenance=sycl_prov,
+        selected_engine_error=sel_err,
     )
+
+
+def read_host_cache_env_summary(environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Summarize active host-cache and Inkling snapshot env knobs for `b70 doctor` (#804 / #815)."""
+    env = os.environ if environ is None else environ
+    b70_flag = env.get("B70_HOST_CACHE")
+    b70_mb = env.get("B70_HOST_CACHE_MB")
+    ink_flag = env.get("INK_SNAP")
+    ink_mb = env.get("INK_SNAP_MAX_MB")
+    b70_disabled = b70_flag is not None and str(b70_flag).lower() in ("0", "false", "off")
+    ink_disabled = False
+    if ink_flag is not None and str(ink_flag) != "":
+        m = re.match(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)", str(ink_flag))
+        ink_disabled = (int(m.group(1)) if m else 0) == 0
+    if ink_disabled:
+        ink_knob, ink_eff = "INK_SNAP", "disabled (INK_SNAP=0)"
+    elif ink_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{ink_mb} MiB (explicit INK_SNAP_MAX_MB)"
+    elif b70_disabled or b70_mb == "0":
+        ink_knob, ink_eff = "INK_SNAP", "disabled (forwarded from B70_HOST_CACHE)"
+    elif b70_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{b70_mb} MiB (forwarded from B70_HOST_CACHE_MB)"
+    else:
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", "1024 MiB default (clamped downward on multi-replica low-RAM hosts)"
+    return {
+        "b70_host_cache": b70_flag if b70_flag not in (None, "") else None,
+        "b70_host_cache_mb": b70_mb if b70_mb not in (None, "") else None,
+        "ink_snap": ink_flag if ink_flag not in (None, "") else None,
+        "ink_snap_max_mb": ink_mb if ink_mb not in (None, "") else None,
+        "inkling_effective_knob": ink_knob,
+        "inkling_effective_summary": ink_eff,
+    }
 
 
 def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
@@ -875,7 +1127,17 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         "free_b70_cards": rep.free_b70_cards,
         "supported_arc_count": rep.supported_arc_count,
         "free_supported_arc_cards": rep.free_supported_arc_cards,
-        "sycl_runtime": {"ok": rep.sycl_ok, "path": rep.sycl_lib_path},
+        "sycl_runtime": {
+            "ok": rep.sycl_ok,
+            "path": rep.sycl_lib_path,
+            "provenance": rep.sycl_provenance,
+            "selected_engine_root": rep.selected_engine_root,
+            "selected_engine_error": rep.selected_engine_error,
+            "selected_bundle_ok": rep.selected_bundle_sycl_path is not None,
+            "selected_bundle_path": rep.selected_bundle_sycl_path,
+            "host_ok": rep.host_sycl_path is not None,
+            "host_path": rep.host_sycl_path,
+        },
         "level_zero": {
             "ok": bool(rep.ze_loader and rep.ze_intel_gpu),
             "loader": rep.ze_loader,
@@ -884,6 +1146,7 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         },
         "ram_gib": {"total": rep.ram_total_gib, "available": rep.ram_avail_gib},
         "swap_gib": {"total": rep.swap_total_gib, "free": rep.swap_free_gib},
+        "host_cache_env": read_host_cache_env_summary(),
         "ffmpeg": {"ok": bool(rep.ffmpeg), "path": rep.ffmpeg, "ffprobe": rep.ffprobe},
         "asr_helper": rep.asr_helper,
         "tts_helper": rep.tts_helper,

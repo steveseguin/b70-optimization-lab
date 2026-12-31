@@ -625,11 +625,17 @@ class OptionTests(ws_tests.ThreadCheckedCase):
     def test_phase3_example_config(self):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             config = res.load_studio_config(EXAMPLE)
-        # residency.py does not know voice_server; universal_server reads it. Nothing else may be unknown.
-        self.assertEqual(stderr.getvalue().strip(),
-                         "[residency] WARNING ignoring unknown top-level settings: voice_server")
+        # voice_server is a known gateway top-level setting; example config must load with zero warnings.
+        self.assertEqual(stderr.getvalue().strip(), "")
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(server._voice_server_url(raw["voice_server"]), "http://127.0.0.1:8002")
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "unknown.json"
+            bad.write_text(json.dumps({**raw, "unknown_top_key": 1}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as warn_err:
+                res.load_studio_config(bad)
+            self.assertEqual(warn_err.getvalue().strip(),
+                             "[residency] WARNING ignoring unknown top-level settings: unknown_top_key")
         self.assertEqual([(m.id, m.roles, m.slots) for m in config.models],
                          [("muse-gsq-iq3xxs", ("main",), 4), ("qwen3.5-4b-q4km", ("fast",), 1),
                           ("qwen3-4b-q4km", ("translator",), 8)])

@@ -989,8 +989,55 @@ def _gemma_function_call(body: str) -> dict:
     return {"name": match[1], "arguments": json.loads(args)}
 
 
+_LFM_TAG_NAME = "<|tool_call_name|>"
+_LFM_TAG_ARGS = ("<|tool_call_argument|>", "<|tool_call_arguments|>")
+_LFM_TAG_INDEX_RE = re.compile(r"<\|tool_call_index\|?>\s*\d+\s*")
+_LFM_TAG_IDENT_RE = re.compile(r"[\w.-]+")
+
+
+def _lfm_tagged_calls(body: str) -> list[dict]:
+    """Parse LFM2.5 tag-framed tool calls: <|tool_call_name|>fn [<|tool_call_argument|>{...JSON...}]."""
+    decoder = json.JSONDecoder()
+    calls: list[dict] = []
+    pos, n = 0, len(body)
+    while pos < n:
+        pos = _skip_space(body, pos)
+        if pos >= n:
+            break
+        idx_m = _LFM_TAG_INDEX_RE.match(body, pos)
+        if idx_m is not None:
+            pos = _skip_space(body, idx_m.end())
+        if not body.startswith(_LFM_TAG_NAME, pos):
+            raise ValueError("expected <|tool_call_name|> in tagged LFM tool call")
+        pos = _skip_space(body, pos + len(_LFM_TAG_NAME))
+        name_m = _LFM_TAG_IDENT_RE.match(body, pos)
+        if name_m is None:
+            raise ValueError("missing function name after <|tool_call_name|>")
+        name = name_m.group(0)
+        pos = _skip_space(body, name_m.end())
+        arg_tag = next((t for t in _LFM_TAG_ARGS if body.startswith(t, pos)), None)
+        if arg_tag is not None:
+            pos = _skip_space(body, pos + len(arg_tag))
+            if pos >= n or body.startswith(_LFM_TAG_NAME, pos) or _LFM_TAG_INDEX_RE.match(body, pos):
+                raise ValueError("missing JSON argument object after <|tool_call_argument|>")
+            args, pos = decoder.raw_decode(body, pos)
+            if not isinstance(args, dict):
+                raise ValueError("LFM tool arguments must be a JSON object")
+        elif pos >= n or body.startswith(_LFM_TAG_NAME, pos) or _LFM_TAG_INDEX_RE.match(body, pos):
+            args = {}
+        else:
+            raise ValueError("unexpected text after LFM tool name")
+        calls.append({"name": name, "arguments": args})
+    if not calls:
+        raise ValueError("empty tagged LFM tool call block")
+    return calls
+
+
 def _lfm_function_calls(body: str) -> list:
-    # The native form is [fn(key=literal), ...]. Interpret literals only.
+    # Support both Liquid LFM2.5 tag-framed calls (<|tool_call_name|>...<|tool_call_argument|>{...})
+    # and the legacy Python-literal form [fn(key=literal), ...].
+    if _LFM_TAG_NAME in body:
+        return _lfm_tagged_calls(body)
     expr = ast.parse(body, mode="eval").body
     nodes = expr.elts if isinstance(expr, ast.List) else [expr]
     calls = []
@@ -1049,8 +1096,28 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
         fn = item.get("function", item) if isinstance(item, dict) else None
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
             raise ValueError("tool call needs a function name")
-        # Hermes/Llama-style JSON calls name the object "arguments", "args" or "parameters".
-        args = next((fn[key] for key in ("arguments", "args", "parameters") if key in fn), {})
+        # Hermes/Llama/Inkling JSON calls usually nest args under "arguments", "args", or "parameters".
+        # Avoid silently dropping arguments to {} when a model uses an alias wrapper ("params", "input",
+        # "tool_args", "kwargs") or flat schema-declared argument keys alongside "name".
+        arg_key = next((key for key in ("arguments", "args", "parameters") if key in fn), None)
+        if arg_key is not None:
+            args = fn[arg_key]
+        else:
+            schema_props = schemas.get(fn["name"]) if isinstance(schemas, dict) else None
+            extra = {k: v for k, v in fn.items() if k not in ("name", "type", "id", "call_id", "tool_call_id", "index")}
+            if (
+                len(extra) == 1
+                and next(iter(extra)) in ("params", "input", "tool_args", "kwargs")
+                and (not schema_props or next(iter(extra)) not in schema_props)
+                and isinstance(next(iter(extra.values())), (dict, str))
+            ):
+                args = next(iter(extra.values()))
+            elif extra and isinstance(schema_props, dict) and schema_props and set(extra).issubset(schema_props):
+                args = extra
+            elif extra:
+                raise ValueError(f"unrecognized tool call argument fields: {sorted(extra)}")
+            else:
+                args = {}
         if isinstance(args, str):
             args = json.loads(args)
         if not isinstance(args, dict):
@@ -1180,12 +1247,15 @@ class ToolCallParser:
     """
 
     def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
-                 parallel_tool_calls: bool = True):
+                 parallel_tool_calls: bool = True, strict_required: bool = False):
         self.dialect = dialect
         self.parallel_tool_calls = parallel_tool_calls
+        self.strict_required = bool(strict_required)
         self.count = 0
         self.rejected = 0
         self.filtered = 0
+        self.missing_required_calls = 0
+        self.missing_required_details: list[dict[str, Any]] = []
         self.frames = {}
         if dialect == "generic_json":
             self.frames = {"{": "", "[": ""}
@@ -1210,12 +1280,20 @@ class ToolCallParser:
         # Standalone parsing without a tool list has no name restriction.
         self.restrict_names = tools is not None
         self.schemas: dict[str, dict] = {}
+        self.required: dict[str, tuple[str, ...]] = {}
         for tool in tools or []:
             fn = tool.get("function") if isinstance(tool, dict) else None
             if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                 params = fn.get("parameters")
                 props = params.get("properties") if isinstance(params, dict) else None
                 self.schemas[fn["name"]] = props if isinstance(props, dict) else {}
+                req_fields = params.get("required") if isinstance(params, dict) else None
+                if isinstance(req_fields, list):
+                    self.required[fn["name"]] = tuple(
+                        str(k) for k in req_fields if isinstance(k, str) and k
+                    )
+                else:
+                    self.required[fn["name"]] = ()
         # None before the first decoded call; afterwards True while only whitespace followed it.
         self.after_call: bool | None = None
         self.empty_marker = ""
@@ -1400,6 +1478,24 @@ class ToolCallParser:
             if not selected:
                 return [self._content(prefix + body + end)]
             functions = selected
+        checked_missing: list[dict[str, Any]] = []
+        for fn in functions:
+            req_keys = self.required.get(fn["name"], ())
+            if req_keys:
+                try:
+                    parsed_args = json.loads(fn["arguments"])
+                except ValueError:
+                    parsed_args = {}
+                if isinstance(parsed_args, dict):
+                    missing = tuple(k for k in req_keys if k not in parsed_args)
+                    if missing:
+                        checked_missing.append({"name": fn["name"], "missing": missing})
+        if checked_missing:
+            self.missing_required_calls += len(checked_missing)
+            self.missing_required_details.extend(checked_missing)
+            if self.strict_required:
+                self.rejected += 1
+                return [self._content(prefix + body + end)]
         self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
@@ -1820,6 +1916,18 @@ class InklingStreamSplitter:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
         self.tool_calls = tool_calls
         self._buf = ""
+        self._invoke_quoted = False
+        self._invoke_escaped = False
+
+    def _track_invoke_json_quotes(self, text: str) -> None:
+        """Track JSON string quote state inside an invoke body so embedded <|end_message|> doesn't truncate it."""
+        for ch in text:
+            if self._invoke_escaped:
+                self._invoke_escaped = False
+            elif self._invoke_quoted and ch == "\\":
+                self._invoke_escaped = True
+            elif ch == '"':
+                self._invoke_quoted = not self._invoke_quoted
 
     def can_emit_plain_piece(self) -> bool:
         return False  # every piece goes through marker routing
@@ -1860,19 +1968,32 @@ class InklingStreamSplitter:
     def push(self, chunk: str) -> tuple[str, str]:
         rc, txt = [], []
         for text, marker in self._scan(chunk):
+            if self.kind == "invoke" and text:
+                self._track_invoke_json_quotes(text)
             r, t = self._route(text)
             rc.append(r)
             txt.append(t)
             if not marker:
                 break
-            if self.tool_calls and marker == "<|content_invoke_tool_json|>":
-                self.kind = "invoke"
+            if self.kind == "invoke" and self._invoke_quoted:
                 txt.append(marker)
-            elif self.kind == "invoke" and marker != "<|end_message|>":
+            elif self.tool_calls and marker == "<|content_invoke_tool_json|>":
+                self.kind = "invoke"
+                self._invoke_quoted = False
+                self._invoke_escaped = False
+                txt.append(marker)
+            elif (
+                self.kind == "invoke"
+                and marker != "<|end_message|>"
+                and marker != "<|content_model_end_sampling|>"
+                and not marker.startswith("<|message_")
+            ):
                 txt.append(marker)
             else:
-                if self.kind == "invoke":
+                if self.kind == "invoke" and marker == "<|end_message|>":
                     txt.append(marker)
+                self._invoke_quoted = False
+                self._invoke_escaped = False
                 self._marker(marker)
         return "".join(rc), "".join(txt)
 
@@ -2049,8 +2170,10 @@ class NativeTokenizerSidecar:
         self.pieces_count = len(pieces)
         self.lock = threading.Lock()
         self.buf = bytearray()
+        tok_env = dict(os.environ)
+        _prepend_bundled_lib_dir(tok_env, binary)
         self.proc = subprocess.Popen([str(Path(binary).resolve()), model], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=tok_env, bufsize=0)
         try:
             self.in_fd = self.proc.stdin.fileno()
             self.out_fd = self.proc.stdout.fileno()
@@ -2394,27 +2517,83 @@ def lfm2_template_opens_think(template: str) -> bool:
     return "<|im_start|>assistant\\n<think>" in template or "<|im_start|>assistant\n<think>" in template
 
 
-def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
+def _qwen3_hybrid_no_think_template(template: str) -> bool:
+    """True when a Qwen3 chat template declares the official enable_thinking=false empty-think branch."""
+    return (template or "").replace("\r\n", "\n").rstrip().endswith(
+        "{%- if add_generation_prompt %}\n"
+        "    {{- '<|im_start|>assistant\\n' }}\n"
+        "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+        "    {%- endif %}\n"
+        "{%- endif %}")
+
+
+def _parse_thinking_flag(value: Any, field: str) -> bool:
+    """Parse a thinking/enable_thinking boolean or Anthropic-style {'type': 'enabled'|'disabled'|'adaptive'} dict."""
+    if isinstance(value, dict):
+        ttype = str(value.get("type") or "").strip().lower()
+        if ttype == "disabled":
+            return False
+        if ttype in ("enabled", "adaptive"):
+            return True
+        raise ChatRequestError(f"Unsupported {field}.type {value.get('type')!r}; expected enabled, disabled or adaptive")
+    return _parse_strict_bool(value, field)
+
+
+_THINKING_EFFORT_OFF = frozenset({"none", "off", "disabled", "false", "no", "0"})
+_THINKING_EFFORT_ON = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "on", "true", "yes", "1", "enabled"})
+
+
+def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
     if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
         return False
     ctk = req.get("chat_template_kwargs")
-    if isinstance(ctk, dict) and "enable_thinking" in ctk:
-        value = ctk["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
-    if "enable_thinking" in req:
-        value = req["enable_thinking"]
-        return _parse_strict_bool(value, "enable_thinking") if native else bool(value)
-    effort = str(req.get("reasoning_effort") or "").strip().lower()
-    if effort in ("none", "off", "disabled", "false", "0"):
-        return False
-    if effort in ("low", "medium", "high", "on", "true", "1"):
-        return True
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is not None:
+        return _parse_strict_bool(ctk["enable_thinking"], "enable_thinking")
+    if req.get("enable_thinking") is not None:
+        return _parse_strict_bool(req["enable_thinking"], "enable_thinking")
+    if isinstance(ctk, dict) and ctk.get("thinking") is not None:
+        return _parse_thinking_flag(ctk["thinking"], "thinking")
+    if req.get("thinking") is not None:
+        return _parse_thinking_flag(req["thinking"], "thinking")
+    raw_effort: Any = None
+    if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
+        raw_effort = ctk.get("reasoning_effort")
+    elif req.get("reasoning_effort") is not None:
+        raw_effort = req.get("reasoning_effort")
+    elif isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
+        raw_effort = req["reasoning"].get("effort")
+    if raw_effort is not None:
+        if isinstance(raw_effort, bool):
+            return raw_effort
+        if isinstance(raw_effort, int):
+            if raw_effort == 0:
+                return False
+            if raw_effort == 1:
+                return True
+            raise ChatRequestError(
+                f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+            )
+        if isinstance(raw_effort, str):
+            effort = raw_effort.strip().lower()
+            if effort:
+                if effort in _THINKING_EFFORT_OFF:
+                    return False
+                if effort in _THINKING_EFFORT_ON:
+                    return True
+                raise ChatRequestError(
+                    f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+                )
+        else:
+            raise ChatRequestError(
+                f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+            )
     req_model = str(req.get("model") or model_name).lower()
     if req_model.endswith("-chat"):
         return False
-    return False
+    return default
 
 
 class ChatRequestError(ValueError):
@@ -3350,17 +3529,21 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
     effort = "medium" if muse and str(raw_effort).strip().lower() == "medium" else normalize_reasoning_effort(raw_effort)
 
     thinking: Any = None
-    if "enable_thinking" in ctk:
-        thinking = ctk["enable_thinking"]
-    elif "enable_thinking" in req:
-        thinking = req["enable_thinking"]
+    thinking_field = "enable_thinking"
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        if source.get(key) is not None:
+            thinking = source[key]
+            thinking_field = key
+            break
     if thinking is not None:
-        # An explicit enable_thinking wins on conflict (as _resolve_thinking always let it).
-        if not _parse_strict_bool(thinking, "enable_thinking"):
+        # An explicit enable_thinking/thinking switch wins on conflict (as _resolve_thinking always let it).
+        if not _parse_thinking_flag(thinking, thinking_field):
             return "low" if muse else "off"
         return effort if effort not in (None, "off") else "high"
     if muse:
-        return "low" if effort == "off" else effort or "xhigh"
+        if effort == "off" or (effort is None and str(req.get("model") or "").lower().endswith("-chat")):
+            return "low"
+        return effort or "xhigh"
     if effort is not None:
         return effort
     return "off"
@@ -4682,10 +4865,12 @@ class MiniCpmOEngineVideoAdapter:
         expected_reset_epoch: int,
         expected_owner: Mapping[str, Any] | None = None,
         locked: bool = False,
+        slice_cache: bool = False,
     ) -> tuple[_RegisteredPicture, str, dict[str, Any]]:
         transport = "legacy_i"
         pic: _RegisteredPicture | None = None
         worker_ident: dict[str, Any] = {}
+        use_slice_cache = bool(slice_cache and _worker_supports_exact_slice_cache(self.engine))
         lock_ctx = nullcontext() if locked else self._wire_lock
         with lock_ctx:
             with self._lock:
@@ -4700,22 +4885,32 @@ class MiniCpmOEngineVideoAdapter:
                 )
             if _worker_supports_shm_ring(self.engine):
                 shm_pic = _register_image_via_shm_ring(
-                    self.engine, key, width, height, pixels, max_slice_nums=max_slice_nums, locked=True
+                    self.engine,
+                    key,
+                    width,
+                    height,
+                    pixels,
+                    max_slice_nums=max_slice_nums,
+                    locked=True,
+                    slice_cache=use_slice_cache,
                 )
                 if shm_pic is not None:
                     pic = shm_pic
                     transport = "shm"
             if pic is None:
-                wire = (
-                    (lambda name: f"I {key} {width} {height} {name}\n")
-                    if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS
-                    else (lambda name: f"I {key} {width} {height} {name} max_slices={max_slice_nums}\n")
-                )
+                def _wire_cmd(name: str) -> str:
+                    parts = [f"I {key} {width} {height} {name}"]
+                    if max_slice_nums != MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+                        parts.append(f"max_slices={max_slice_nums}")
+                    if use_slice_cache:
+                        parts.append("slice_cache=1")
+                    return " ".join(parts) + "\n"
+
                 pic = _stage_rgb_picture(
                     self.engine,
                     pixels,
                     "arcane-omni-img-",
-                    wire,
+                    _wire_cmd,
                     key=key,
                     what="picture",
                     max_slice_nums=max_slice_nums,
@@ -4741,6 +4936,8 @@ class MiniCpmOEngineVideoAdapter:
                 "(never silently drop slices)"
             )
 
+        want_slice_cache = str(getattr(decision, "policy", "") or "").strip().lower() == "exact_slice_cache"
+        engine_slice_cache_supported = _worker_supports_exact_slice_cache(self.engine)
         width, height, pixels = int(frame.width), int(frame.height), bytes(frame.rgb_bytes)
         # Distinct session + frame + slice-cap key: reduced-slice frames never collide with full-detail
         # frames, another session's frames, or stateless single-image HTTP keys (#795/#796/#797).
@@ -4756,6 +4953,7 @@ class MiniCpmOEngineVideoAdapter:
             pixels=pixels,
             max_slice_nums=ms,
             expected_reset_epoch=start_reset_epoch,
+            slice_cache=want_slice_cache,
         )
 
         chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
@@ -4775,6 +4973,11 @@ class MiniCpmOEngineVideoAdapter:
             "chunks": chunks,
             "cached": bool(getattr(pic, "cached", False)),
             "encode_seconds": getattr(pic, "encode_seconds", None),
+            "slice_hits": getattr(pic, "slice_hits", None),
+            "slice_misses": getattr(pic, "slice_misses", None),
+            "slice_total": getattr(pic, "slice_total", None),
+            "slice_cache_ms": getattr(pic, "slice_cache_ms", None),
+            "engine_slice_cache_supported": engine_slice_cache_supported,
             "transport": transport,
             "max_slice_nums": ms,
             "pic": pic,
@@ -4806,6 +5009,17 @@ class MiniCpmOEngineVideoAdapter:
         picture_key = int(encoded_pic["picture_key"])
         first_id = int(encoded_pic["first_id"])
         total_rows = int(encoded_pic["total_rows"])
+        seen_ranges = getattr(self.engine, "_omni_video_seen_ranges", None)
+        if not isinstance(seen_ranges, set):
+            seen_ranges = set()
+            try:
+                setattr(self.engine, "_omni_video_seen_ranges", seen_ranges)
+            except Exception:
+                seen_ranges = None
+        if isinstance(seen_ranges, set) and total_rows > 0:
+            if len(seen_ranges) >= 4096:
+                seen_ranges.clear()
+            seen_ranges.add((first_id, first_id + total_rows))
         chunks = tuple(encoded_pic.get("chunks") or ())
         transport = str(encoded_pic.get("transport") or "legacy_i")
         cached = bool(encoded_pic.get("cached", False))
@@ -4833,6 +5047,11 @@ class MiniCpmOEngineVideoAdapter:
             "chunks": list(chunks),
             "effective_slice_count": max(0, len(chunks) - 1) if chunks else 0,
             "cached": cached,
+            "slice_hits": encoded_pic.get("slice_hits"),
+            "slice_misses": encoded_pic.get("slice_misses"),
+            "slice_total": encoded_pic.get("slice_total"),
+            "slice_cache_ms": encoded_pic.get("slice_cache_ms"),
+            "engine_slice_cache_supported": encoded_pic.get("engine_slice_cache_supported"),
             "transport": transport,
             "max_slice_nums": ms,
             "wrapped_token_ids": list(wrapped_ids),
@@ -5337,9 +5556,10 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
     """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
 
     --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
-    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the
-    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp). The depth is given once; b70_engine applies the
-    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
+    Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4), the
+    DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp) or the LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7,
+    one card, one slot, no --vision). The depth is given once; b70_engine applies the arch-specific range (and
+    ignores --mtp for Inkling-2, which has no MTP head)."""
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
@@ -6760,8 +6980,16 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     )
 
 
+def _worker_supports_exact_slice_cache(engine: Any) -> bool:
+    """True when the engine explicitly advertises native Wave 7 per-slice temporal cache support."""
+    caps = getattr(engine, "capabilities", None)
+    if not isinstance(caps, Mapping):
+        return False
+    return caps.get("exact_slice_cache") == "1" or caps.get("video_slice_cache") == "1"
+
+
 class _RegisteredPicture(list):
-    """Registered vision token IDs carrying optional chunk/timing metadata from ``@@IMG ...``."""
+    """Registered vision token IDs carrying optional chunk/timing/slice-cache metadata from ``@@IMG ...``."""
 
     def __init__(
         self,
@@ -6773,6 +7001,11 @@ class _RegisteredPicture(list):
         vit_gpu_ms: float | None = None,
         key: int = 0,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        slice_hits: int | None = None,
+        slice_misses: int | None = None,
+        slice_total: int | None = None,
+        slice_cache_ms: float | None = None,
+        slice_cache_supported: bool | None = None,
     ) -> None:
         super().__init__(iterable)
         self.chunks: tuple[int, ...] = tuple(chunks)
@@ -6781,6 +7014,11 @@ class _RegisteredPicture(list):
         self.vit_gpu_ms: float | None = vit_gpu_ms
         self.key: int = int(key)
         self.max_slice_nums: int = int(max_slice_nums)
+        self.slice_hits: int | None = slice_hits
+        self.slice_misses: int | None = slice_misses
+        self.slice_total: int | None = slice_total
+        self.slice_cache_ms: float | None = slice_cache_ms
+        self.slice_cache_supported: bool | None = slice_cache_supported
 
 
 def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
@@ -6866,6 +7104,7 @@ def _register_image_via_shm_ring(
     *,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     locked: bool = False,
+    slice_cache: bool = False,
 ) -> list[int] | None:
     """Publish raw RGB24 through a negotiated SHM ring atomically under worker.lock, or return None to fall back to ``I``."""
     mod = _vision_shm_ring_module()
@@ -6889,7 +7128,7 @@ def _register_image_via_shm_ring(
             )
         except (mod.ShmRingFullError, mod.ShmRingClosedError):
             return None
-        wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
+        wire_cmd = mod.format_shm_image_command(lease, slice_cache=bool(slice_cache)).encode("ascii")
         return _exchange_picture_registration(
             engine,
             wire_cmd,
@@ -6979,6 +7218,10 @@ def _picture_ids(
     chunks: tuple[int, ...] = ()
     seen_chunks = False
     vit_gpu_ms: float | None = None
+    slice_hits: int | None = None
+    slice_misses: int | None = None
+    slice_total: int | None = None
+    slice_cache_ms: float | None = None
     for token in reply[4:]:
         if token == b"cached":
             cached = True
@@ -6990,6 +7233,26 @@ def _picture_ids(
                     vit_gpu_ms = vms
             except (ValueError, UnicodeDecodeError):
                 vit_gpu_ms = None
+        elif token.startswith(b"slice_hits="):
+            raw_sh = token.split(b"=", 1)[1]
+            if raw_sh.isascii() and raw_sh.isdigit():
+                slice_hits = int(raw_sh)
+        elif token.startswith(b"slice_misses="):
+            raw_sm = token.split(b"=", 1)[1]
+            if raw_sm.isascii() and raw_sm.isdigit():
+                slice_misses = int(raw_sm)
+        elif token.startswith(b"slice_total="):
+            raw_st = token.split(b"=", 1)[1]
+            if raw_st.isascii() and raw_st.isdigit() and int(raw_st) > 0:
+                slice_total = int(raw_st)
+        elif token.startswith(b"slice_cache_ms="):
+            raw_scms = token.split(b"=", 1)[1]
+            try:
+                scms = float(raw_scms.decode("ascii"))
+                if math.isfinite(scms) and scms >= 0.0:
+                    slice_cache_ms = scms
+            except (ValueError, UnicodeDecodeError):
+                slice_cache_ms = None
         elif token.startswith(b"chunks="):
             if seen_chunks:
                 raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
@@ -7023,6 +7286,11 @@ def _picture_ids(
         vit_gpu_ms=vit_gpu_ms,
         key=key,
         max_slice_nums=max_slice_nums,
+        slice_hits=slice_hits,
+        slice_misses=slice_misses,
+        slice_total=slice_total,
+        slice_cache_ms=slice_cache_ms,
+        slice_cache_supported=_worker_supports_exact_slice_cache(engine),
     )
 
 
@@ -7040,6 +7308,9 @@ def _build_http_vision_telemetry(
     per_image: list[dict[str, Any]] = []
     enc_ms_vals: list[float] = []
     vit_ms_vals: list[float] = []
+    slice_hits_vals: list[int] = []
+    slice_misses_vals: list[int] = []
+    slice_cache_ms_vals: list[float] = []
     for p in pics:
         enc_ms = (
             round(float(p.encode_seconds) * 1000.0, 4)
@@ -7061,6 +7332,22 @@ def _build_http_vision_telemetry(
             enc_ms_vals.append(enc_ms)
         if vit_ms is not None:
             vit_ms_vals.append(vit_ms)
+        sh = p.slice_hits if type(p.slice_hits) is int and p.slice_hits >= 0 else None
+        sm = p.slice_misses if type(p.slice_misses) is int and p.slice_misses >= 0 else None
+        scms = (
+            round(float(p.slice_cache_ms), 4)
+            if isinstance(p.slice_cache_ms, (int, float))
+            and not isinstance(p.slice_cache_ms, bool)
+            and math.isfinite(float(p.slice_cache_ms))
+            and float(p.slice_cache_ms) >= 0.0
+            else None
+        )
+        if sh is not None:
+            slice_hits_vals.append(sh)
+        if sm is not None:
+            slice_misses_vals.append(sm)
+        if scms is not None:
+            slice_cache_ms_vals.append(scms)
         per_image.append({
             "key": int(p.key),
             "effective_max_slice_nums": int(p.max_slice_nums),
@@ -7069,27 +7356,50 @@ def _build_http_vision_telemetry(
             "cached": bool(p.cached),
             "vision_encode_ms": enc_ms,
             "vit_gpu_ms": vit_ms,
+            "slice_hits": sh,
+            "slice_misses": sm,
+            "slice_cache_ms": scms,
         })
 
     total_rows = sum(len(p) for p in pics)
     all_cached = all(bool(p.cached) for p in pics)
     total_enc_ms = round(sum(enc_ms_vals), 4) if len(enc_ms_vals) == len(pics) else None
     total_vit_ms = round(sum(vit_ms_vals), 4) if len(vit_ms_vals) == len(pics) else None
+    total_slice_hits = sum(slice_hits_vals) if slice_hits_vals else None
+    total_slice_misses = sum(slice_misses_vals) if slice_misses_vals else None
+    total_slice_cache_ms = round(sum(slice_cache_ms_vals), 4) if slice_cache_ms_vals else None
     single_chunks = list(pics[0].chunks) if len(pics) == 1 and pics[0].chunks else None
     eff_cap = int(pics[0].max_slice_nums) if len(pics) == 1 else max(int(p.max_slice_nums) for p in pics)
 
+    # Truthful policy & #790 scope classification (never mislabel reduced or cached frames as fresh full-detail)
+    if total_slice_hits is not None and total_slice_hits > 0:
+        vision_policy = "exact_slice_cache"
+        scope_label = "exact_slice_cache_lossless"
+    elif eff_cap < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        vision_policy = "adaptive_overview" if eff_cap == 1 else "reduced_slice"
+        scope_label = "overview_ms1" if eff_cap == 1 else "reduced_slice"
+    else:
+        vision_policy = "full"
+        scope_label = "cached" if all_cached else "fresh_full_detail"
+
     vision_meta: dict[str, Any] = {
         "image_count": len(pics),
+        "vision_policy": vision_policy,
+        "scope_label": scope_label,
         "effective_max_slice_nums": eff_cap,
         "rows": total_rows,
         "chunks": single_chunks,
         "cached": all_cached,
         "vision_encode_ms": total_enc_ms,
         "vit_gpu_ms": total_vit_ms,
+        "slice_cache_hits": total_slice_hits,
+        "slice_cache_misses": total_slice_misses,
+        "slice_cache_ms": total_slice_cache_ms,
         "images": per_image,
     }
     headers: dict[str, str] = {
         "X-Arcane-Max-Slice-Nums": str(eff_cap),
+        "X-Arcane-Vision-Policy": vision_policy,
         "X-Arcane-Vision-Rows": str(total_rows),
         "X-Arcane-Vision-Cached": "1" if all_cached else "0",
     }
@@ -7099,6 +7409,10 @@ def _build_http_vision_telemetry(
         headers["X-Arcane-Vision-Encode-Ms"] = f"{total_enc_ms:.4f}"
     if total_vit_ms is not None:
         headers["X-Arcane-Vision-Vit-Ms"] = f"{total_vit_ms:.4f}"
+    if total_slice_hits is not None:
+        headers["X-Arcane-Vision-Slice-Hits"] = str(total_slice_hits)
+    if total_slice_misses is not None:
+        headers["X-Arcane-Vision-Slice-Misses"] = str(total_slice_misses)
     return vision_meta, headers
 
 
@@ -7225,17 +7539,18 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe")
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot)."""
+    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot) or the
+    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
-            f" Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
-            f" (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 or LFM2.5 MoE DSpark"
+            f" drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1 or LFM2.5 MoE"
+            f" (lfm2moe) model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
 
 
@@ -7477,7 +7792,7 @@ def default_prefill_stall_timeout(
 ) -> float | None:
     """Context-aware single-slot prefill stall budget without relaxing decode/write stall protection.
 
-    Standard contexts (ctx <= 131072) keep the caller's stall_timeout (300s default) so hangs fail promptly.
+    Standard contexts (ctx <= 128K) keep the caller's stall_timeout (300s default) so hangs fail promptly.
     Ultra-long contexts scale cleanly when using the default stall budget (>=600s for 262K..511K,
     >=1200s for >=512K, covering ~447s 1M cold prefill) while preserving tighter explicit stall_timeouts.
     """
@@ -7614,6 +7929,7 @@ class EngineWorker:
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         prefill_stall_timeout: float | None = None,
         env_override: Mapping[str, str] | None = None,
+        canonical_env: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
@@ -7711,21 +8027,18 @@ class EngineWorker:
             else:
                 cmd = [engine_bin, "--model", gguf, "--card", card_spec, "--ctx", str(ctx), "--kv", kv, *extra, "--serve"]
 
-        proc_env = dict(os.environ)
-        if extra_env:
-            for k, v in extra_env.items():
-                proc_env.setdefault(k, v)
-        if env_override:
-            proc_env.update(env_override)
-        # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
-        if mtp_adaptive:
-            proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
-        if mtp_tau is not None:
-            proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
-        if mtp_tau_cum is not None:
-            proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
-        if p2p is not None:
-            proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
+        proc_env = _build_worker_proc_env(
+            os.environ,
+            extra_env=extra_env,
+            env_override=env_override,
+            canonical_env=canonical_env,
+            mtp_adaptive=mtp_adaptive,
+            mtp_tau=mtp_tau,
+            mtp_tau_cum=mtp_tau_cum,
+            p2p=p2p,
+            engine_bin=engine_bin,
+            expected_arch=gguf_architecture(gguf),
+        )
 
         self.cmd = cmd
         self.model_path = gguf
@@ -7795,6 +8108,7 @@ class EngineWorker:
         self.ready = False
         self._startup_cancel = startup_cancel
         _check_startup(startup_cancel)
+        self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -7803,9 +8117,9 @@ class EngineWorker:
             env=proc_env,
             text=False,
             bufsize=0,
-            # Only the gateway should receive console interrupts. The child
-            # must stay alive to finish queued work and accept its Q command.
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+            # Only the gateway should receive console/process-group interrupts. The child
+            # must stay alive to finish queued work and accept its Q command cleanly.
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
         )
         try:
             assert self.proc.stdin and self.proc.stdout
@@ -8146,6 +8460,9 @@ class EngineWorker:
     def _close_stdin(self) -> None:
         """Under _tx_lock."""
         self._close_stdin_deferred = False
+        if getattr(self, "_stdin_pipe_closed", False):
+            return
+        self._stdin_pipe_closed = True
         stdin = getattr(self.proc, "stdin", None)
         if stdin is not None:
             with suppress(Exception):
@@ -9594,6 +9911,17 @@ class EngineWorker:
                             self._write_all(b"Q\n")
                         finally:
                             self._quit_write_deadline = None
+                        # Signal EOF right after Q\n so the worker drains GPU queues and exits cleanly
+                        # without waiting on an open stdin pipe before SIGTERM fallback.
+                        tx_lock = self._get_tx_lock()
+                        if tx_lock.acquire(timeout=self._tx_close_wait):
+                            try:
+                                self._stdin_closed = True
+                                if self._pipe_writer is not None:
+                                    self._pipe_writer.close()
+                                self._close_stdin()
+                            finally:
+                                tx_lock.release()
                         self.proc.wait(timeout=quit_timeout)
                         return
                     except Exception:
@@ -11371,6 +11699,13 @@ class ReplicaPool:
                 rep_status.append(st)
         common_caps = {k: v for k, v in live_caps[0].items()
                        if all(caps.get(k) == v for caps in live_caps[1:])} if live_caps else {}
+        primary_eng = self.replicas[0].engine if self.replicas else None
+        prefill_timeout_s = _worker_prefill_stall_timeout_s(primary_eng) if primary_eng is not None else None
+        live_mem_available_mib = _read_mem_available_mib()
+        host_cache_budget_payload: dict[str, Any] | None = None
+        if getattr(self, "host_cache_budget", None) is not None:
+            host_cache_budget_payload = self.host_cache_budget.to_dict()
+            host_cache_budget_payload["live_mem_available_mib"] = live_mem_available_mib
         return {
             "capabilities": _health_capabilities(common_caps),
             "replicas": len(self.replicas),
@@ -11385,8 +11720,10 @@ class ReplicaPool:
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
-            **({"host_cache_budget": self.host_cache_budget.to_dict()}
-               if getattr(self, "host_cache_budget", None) is not None else {}),
+            "prefill_stall_timeout_s": prefill_timeout_s,
+            "live_mem_available_mib": live_mem_available_mib,
+            **({"host_cache_budget": host_cache_budget_payload}
+               if host_cache_budget_payload is not None else {}),
         }
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
@@ -11549,23 +11886,150 @@ def _wide_slot_ctx_default_env(
     return {"B70_WIDE_SLOT_CTX": str(ctx)}
 
 
+def _import_host_ram_module() -> Any:
+    try:
+        if __package__:
+            from . import host_ram as _hr
+        else:
+            import host_ram as _hr  # type: ignore
+        return _hr
+    except ImportError:
+        return None
+
+
+def _build_worker_proc_env(
+    base_env: Mapping[str, str],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    env_override: Mapping[str, str] | None = None,
+    canonical_env: Mapping[str, str] | None = None,
+    expected_auto_caps: tuple[int, ...] | None = None,
+    mtp_adaptive: bool = False,
+    mtp_tau: float | None = None,
+    mtp_tau_cum: float | None = None,
+    p2p: str | None = None,
+    engine_bin: str = "",
+    expected_arch: str = "",
+) -> dict[str, str]:
+    """Build a child engine process environment with atomic host-cache env normalization (#804).
+
+    When `canonical_env` is supplied (as by `_spawn_replicas`), uses that single pre-normalized
+    effective mapping verbatim for all host-cache keys so `/health` and every spawned child worker
+    are guaranteed 100% in lockstep (including bare inherited `planner_auto` overrides). Otherwise,
+    applies `env_override` onto `base_env`, fills non-host-cache defaults from `extra_env`, and
+    atomically normalizes `B70_HOST_CACHE_MB`, `B70_HOST_CACHE_SOURCE`, and
+    `B70_HOST_CACHE_PLANNER_MB` via `host_ram.normalize_host_cache_env()`.
+    """
+    hc_keys = ("B70_HOST_CACHE_MB", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB")
+    if canonical_env is not None:
+        proc_env = dict(canonical_env)
+        if extra_env:
+            for k, v in extra_env.items():
+                if k not in hc_keys:
+                    proc_env.setdefault(k, v)
+    else:
+        proc_env = dict(base_env)
+        if env_override:
+            proc_env.update(env_override)
+
+        auto_cap_mib: int | None = None
+        if extra_env:
+            for k, v in extra_env.items():
+                if k not in hc_keys:
+                    proc_env.setdefault(k, v)
+            extra_mb = extra_env.get("B70_HOST_CACHE_MB")
+            extra_src = str(extra_env.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+            if extra_mb is not None and extra_src in ("auto", "planner_auto", "default_auto"):
+                try:
+                    auto_cap_mib = int(str(extra_mb))
+                except ValueError:
+                    auto_cap_mib = None
+            elif extra_mb is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+                # Direct non-planner caller supplying an explicit extra_env default when unset/empty.
+                proc_env["B70_HOST_CACHE_MB"] = str(extra_mb)
+
+        _hr = _import_host_ram_module()
+        if _hr is not None:
+            proc_env = _hr.normalize_host_cache_env(
+                proc_env,
+                auto_cap_mib=auto_cap_mib,
+                expected_auto_caps=expected_auto_caps,
+            )
+        elif auto_cap_mib is not None and proc_env.get("B70_HOST_CACHE_MB", "") == "":
+            proc_env["B70_HOST_CACHE_MB"] = str(auto_cap_mib)
+            proc_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+            proc_env["B70_HOST_CACHE_PLANNER_MB"] = str(auto_cap_mib)
+
+    # Forward resolved/clamped #804 B70_HOST_CACHE_MB into Inkling INK_SNAP_MAX_MB / INK_SNAP=0
+    # ONLY when launching an Inkling arch and the user did not explicitly set INK_SNAP_MAX_MB / INK_SNAP.
+    if str(expected_arch or "").strip().lower() in INKLING2_ARCHS:
+        _hr_snap = _import_host_ram_module()
+        if _hr_snap is not None and hasattr(_hr_snap, "resolve_model_snapshot_env_forwarding"):
+            snap_fwd, _ = _hr_snap.resolve_model_snapshot_env_forwarding(
+                proc_env,
+                arch=expected_arch,
+                expected_auto_caps=expected_auto_caps,
+            )
+            for sk, sv in snap_fwd.items():
+                if proc_env.get(sk, "") == "":
+                    proc_env[sk] = sv
+
+    # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
+    if mtp_adaptive:
+        proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
+    if mtp_tau is not None:
+        proc_env.setdefault("B70_MTP_TAU", str(mtp_tau))
+    if mtp_tau_cum is not None:
+        proc_env.setdefault("B70_MTP_TAU_CUM", str(mtp_tau_cum))
+    if p2p is not None:
+        proc_env["B70_TP_P2P"] = "0" if p2p == "off" else "1"
+    if engine_bin:
+        _prepend_bundled_lib_dir(proc_env, engine_bin)
+    return proc_env
+
+
 def _multi_replica_default_env(
     num_replicas: int,
     slots: int,
     environ: Mapping[str, str],
     mem_total_mib: int | None = None,
+    *,
+    mem_available_mib: int | None = None,
+    floor_mib: int = 1024,
 ) -> dict[str, str]:
-    """Scale unset per-replica host-RAM caches on <32 GiB hosts to avoid earlyoom kills."""
-    if num_replicas < 2:
-        return {}
+    """Scale unset per-replica host-RAM caches on low-RAM / tight-headroom hosts to avoid earlyoom kills.
+
+    Matches native `xe2_host_cache.hpp:parse_host_cache_env()` verbatim:
+      - `B70_HOST_CACHE` disables only on exact lowercased `"0"`, `"false"`, `"off"` (no strip, no `"no"`).
+      - `B70_HOST_CACHE_MB` absent or exact `""` is treated as unset.
+      - Non-empty `B70_HOST_CACHE_MB` (valid or invalid such as `"448 "` / `"   "`) is never overwritten.
+    When `mem_available_mib` is provided, clamps the automatic unset `B70_HOST_CACHE_MB` strictly downward
+    to `min(legacy_default, floor(max(0, mem_available_mib - floor_mib) / num_replicas))` (0 allowed),
+    without ever altering explicit `B70_HOST_CACHE_MB` or `B70_HOST_CACHE` disable overrides (#804).
+    """
+    n_rep = max(1, int(num_replicas))
     total_mib = _read_mem_total_mib() if mem_total_mib is None else mem_total_mib
-    if total_mib is None or total_mib >= 32768:
-        return {}
+    low_ram_multi = n_rep >= 2 and total_mib is not None and total_mib < 32768
     out: dict[str, str] = {}
-    if "B70_PLE_CACHE_ROWS" not in environ:
-        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // num_replicas))
-    if "B70_HOST_CACHE_MB" not in environ:
-        out["B70_HOST_CACHE_MB"] = str(min(448, max(256, (total_mib // 5) // num_replicas)))
+    if low_ram_multi and "B70_PLE_CACHE_ROWS" not in environ:
+        out["B70_PLE_CACHE_ROWS"] = str(max(32768, 262144 // n_rep))
+    _hr = _import_host_ram_module()
+    if _hr is not None:
+        host_cache_disabled = _hr.is_host_cache_disabled(environ)
+    else:
+        raw_flag = environ.get("B70_HOST_CACHE")
+        host_cache_disabled = (raw_flag is not None and str(raw_flag).lower() in ("0", "false", "off"))
+    raw_mb_val = environ.get("B70_HOST_CACHE_MB")
+    host_cache_mb_unset = raw_mb_val is None or str(raw_mb_val) == ""
+    if host_cache_mb_unset and not host_cache_disabled:
+        legacy = min(448, max(256, (total_mib // 5) // n_rep)) if low_ram_multi else 1024
+        if mem_available_mib is not None:
+            remaining = max(0, mem_available_mib - max(0, floor_mib))
+            clamped = min(legacy, remaining // n_rep)
+            if low_ram_multi or clamped < legacy:
+                out["B70_HOST_CACHE_MB"] = str(clamped)
+        elif low_ram_multi:
+            out["B70_HOST_CACHE_MB"] = str(legacy)
     return out
 
 
@@ -11582,6 +12046,22 @@ def _read_mem_available_mib() -> int | None:
     return None
 
 
+def _worker_prefill_stall_timeout_s(eng: Any) -> float | None:
+    """Return the active effective prefill stall timeout (seconds) for /health telemetry."""
+    if eng is None:
+        return None
+    fn = getattr(eng, "_effective_prefill_stall_timeout", None)
+    if callable(fn):
+        return fn()
+    explicit = getattr(eng, "_prefill_stall_timeout", None)
+    if explicit is not None:
+        return float(explicit)
+    ctx = getattr(eng, "ctx", 0)
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return default_prefill_stall_timeout(ctx, getattr(eng, "_stall_timeout", _DEFAULT_STALL_TIMEOUT))
+    return None
+
+
 def _plan_server_host_cache_budget(
     num_replicas: int,
     environ: Mapping[str, str],
@@ -11593,7 +12073,7 @@ def _plan_server_host_cache_budget(
     expected_arch: str = "",
     ep_ranks: int = 6,
 ) -> tuple[Any, dict[str, str]]:
-    """Evaluate aggregate host KV cache budget (and safe DSV4.1 1M FP4 auto-sizing) via host_ram.py."""
+    """Evaluate aggregate host KV cache budget (and advisory-only DSV4.1 1M FP4 guidance) via host_ram.py."""
     try:
         if __package__:
             from . import host_ram as _hr
@@ -11619,6 +12099,7 @@ def _plan_server_host_cache_budget(
         mem_total_mib=total,
         kv=kv,
         ctx_tokens=ctx,
+        arch=expected_arch,
     ), {}
 
 
@@ -11701,26 +12182,78 @@ def _spawn_replicas(
     env_override: Mapping[str, str] | None = None,
 ) -> ReplicaPool:
     environ = {**os.environ, **env_override} if env_override else os.environ
-    default_env = _multi_replica_default_env(len(card_groups), slots, environ)
+    avail_mib = _read_mem_available_mib()
+    total_mib = _read_mem_total_mib()
+    default_env = _multi_replica_default_env(
+        len(card_groups),
+        slots,
+        environ,
+        mem_total_mib=total_mib,
+        mem_available_mib=avail_mib,
+    )
     if default_env:
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
-    effective_cache_env = {**default_env, **environ}
+    auto_cap_mib: int | None = None
+    if "B70_HOST_CACHE_MB" in default_env and (environ.get("B70_HOST_CACHE_MB") in (None, "")):
+        auto_cap_mib = int(default_env["B70_HOST_CACHE_MB"])
+        default_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+        default_env["B70_HOST_CACHE_PLANNER_MB"] = default_env["B70_HOST_CACHE_MB"]
+    _hr = _import_host_ram_module()
+    if _hr is not None:
+        n_rep = max(1, len(card_groups))
+        exp_caps = (
+            _hr.default_multi_replica_host_cache_mib(n_rep, total_mib),
+            _hr.default_multi_replica_host_cache_mib(n_rep, total_mib, mem_available_mib=avail_mib),
+        )
+        effective_cache_env = _hr.normalize_host_cache_env(
+            environ, auto_cap_mib=auto_cap_mib, expected_auto_caps=exp_caps,
+        )
+    else:
+        effective_cache_env = {**environ, **default_env} if auto_cap_mib is not None else dict(environ)
+    eff_arch = expected_arch or gguf_architecture(gguf)
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
-    host_cache_budget, dsv41_cache_env = _plan_server_host_cache_budget(
+    host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),
         effective_cache_env,
+        mem_available_mib=avail_mib,
+        mem_total_mib=total_mib,
         kv=kv,
         ctx=ctx,
-        expected_arch=expected_arch,
+        expected_arch=eff_arch,
         ep_ranks=ep_ranks,
     )
-    if dsv41_cache_env:
-        default_env.update(dsv41_cache_env)
-        summary = " ".join(f"{k}={v}" for k, v in sorted(dsv41_cache_env.items()))
-        print(f"[universal_server] DeepSeek-V4.1 ultra-long host-cache sizing: {summary} (ctx={ctx}, kv={kv})",
-              file=sys.stderr, flush=True)
+    if _hr is not None and hasattr(_hr, "resolve_model_snapshot_env_forwarding") and eff_arch in INKLING2_ARCHS:
+        hc_cap_mib = (
+            None
+            if host_cache_budget is None or host_cache_budget.invalid_env_error is not None
+            else host_cache_budget.per_replica_cap_mib
+        )
+        hc_disabled_flag = (
+            None
+            if host_cache_budget is None
+            else (host_cache_budget.status == "disabled")
+        )
+        snap_fwd, _ = _hr.resolve_model_snapshot_env_forwarding(
+            effective_cache_env,
+            arch=eff_arch,
+            resolved_per_replica_mib=hc_cap_mib,
+            host_cache_disabled=hc_disabled_flag,
+            cap_source=(host_cache_budget.cap_source if host_cache_budget is not None else None),
+            expected_auto_caps=exp_caps,
+        )
+        if snap_fwd:
+            effective_cache_env = dict(effective_cache_env)
+            for sk, sv in snap_fwd.items():
+                if effective_cache_env.get(sk, "") == "":
+                    effective_cache_env[sk] = sv
+            fwd_summary = " ".join(f"{k}={v}" for k, v in sorted(snap_fwd.items()))
+            print(
+                f"[universal_server] Inkling snapshot budget forwarded from #804 host cache: {fwd_summary}",
+                file=sys.stderr,
+                flush=True,
+            )
     if host_cache_budget is not None and host_cache_budget.warning:
         print(f"[universal_server] WARNING: {host_cache_budget.warning}", file=sys.stderr, flush=True)
     wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)
@@ -11772,6 +12305,7 @@ def _spawn_replicas(
             prefill_stall_timeout=prefill_stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
             **({"env_override": env_override} if env_override else {}),
+            canonical_env=effective_cache_env,
         )
         try:
             # The GGUF determined the FP16 KV and draft options before
@@ -13810,6 +14344,7 @@ class _RealtimeTurn:
         self.tokens = 0
         self._resolved_video_pics: tuple[tuple[int, int, int], ...] = ()
         self._video_prompt_splice: tuple[list[int], list[int]] | None = None
+        self.last_prompt_video_telemetry: dict[str, Any] | None = None
 
     def send_cancel(self, timeout: float, tx_id: int) -> bool:
         # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
@@ -13976,6 +14511,8 @@ class _RealtimeTurn:
         if arch in LFM_NATIVE_ARCHS and not native:
             raise UnsupportedInput(f"{arch} chat requires an Arcane bundle with native chat encoding")
         if native:
+            # Preserve pre-FQ voice/realtime default for forced-open LFM2.5 templates until
+            # native fast-answer quality is qualified on hardware (#813 comment #2).
             in_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
             helper = getattr(tok, "cpu_helper", None)
             prompt_ids, stop_ids = eng.encode_native_text_chat(
@@ -13994,13 +14531,7 @@ class _RealtimeTurn:
                 # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
                 # branch, not a model name or a mention of <think> in the history renderer.
                 if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
-                        and (self.chat_template or "").replace("\r\n", "\n").rstrip().endswith(
-                            "{%- if add_generation_prompt %}\n"
-                            "    {{- '<|im_start|>assistant\\n' }}\n"
-                            "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
-                            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
-                            "    {%- endif %}\n"
-                            "{%- endif %}")):
+                        and _qwen3_hybrid_no_think_template(self.chat_template or "")):
                     # Replay the same empty marker after prior role headers. Otherwise the next
                     # KP misses even the system prefix. Never splice markup into user content.
                     header = [("<|im_start|>", True), ("assistant\n", False)]
@@ -14154,6 +14685,26 @@ class _RealtimeTurn:
             if not matcher.matched:
                 raise
             reason = "stop"
+        finally:
+            fed_ids = final_prompt_ids[0]
+            active_pics = tuple(self._resolved_video_pics) if video_owners else ()
+            active_ranges = tuple((fid, fid + rows) for _, fid, rows in active_pics if rows > 0)
+            seen_ranges = tuple(getattr(eng, "_omni_video_seen_ranges", ()) or ())
+            reg_first_ids = sorted({
+                fid for _, fid, rows in active_pics
+                if rows > 0 and any(fid <= tid < fid + rows for tid in fed_ids)
+            })
+            active_vrows = sum(1 for tid in fed_ids if any(lo <= tid < hi for lo, hi in active_ranges))
+            seen_vrows = sum(1 for tid in fed_ids if any(lo <= tid < hi for lo, hi in seen_ranges))
+            self.last_prompt_video_telemetry = {
+                "prompt_len": len(fed_ids),
+                "registered_first_ids": reg_first_ids,
+                "expected_first_ids": sorted({fid for _, fid, _ in active_pics}),
+                "active_vision_row_count": active_vrows,
+                "seen_vision_row_count": seen_vrows,
+                "has_any_vision_row_ids": bool(active_vrows > 0 or seen_vrows > 0),
+                "video_owners_count": len(video_owners),
+            }
         if affinity and command is None:
             self.pool.remember_prompt(self.replica, final_prompt_ids[0], framing=self.framing)
         if not matcher.matched:
@@ -14544,16 +15095,34 @@ def _kill_video_process_group(proc: subprocess.Popen) -> None:
         raise deferred
 
 
+def _prepend_bundled_lib_dir(env: dict[str, str], binary: str) -> bool:
+    """Prepend sibling <bin>/../lib to LD_LIBRARY_PATH with highest priority (deduplicated, POSIX only).
+
+    Ensures bundled runtime libraries always take precedence ahead of any pre-existing host entries
+    in LD_LIBRARY_PATH while removing duplicate trailing occurrences.
+    """
+    if os.name == "nt" or not binary:
+        return False
+    lib_dir = Path(binary).expanduser().resolve().parent.parent / "lib"
+    if not lib_dir.is_dir():
+        return False
+    lib_str = str(lib_dir)
+    prev_parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+    deduped = [lib_str, *(p for p in prev_parts if p != lib_str)]
+    new_val = os.pathsep.join(deduped)
+    if env.get("LD_LIBRARY_PATH") == new_val:
+        return False
+    env["LD_LIBRARY_PATH"] = new_val
+    return True
+
+
 def _video_child_env(binary: str) -> dict[str, str] | None:
     """Prepend bundled ../lib to LD_LIBRARY_PATH for standalone video binaries when present."""
     if os.name == "nt":
         return None
-    lib_dir = Path(binary).resolve().parent.parent / "lib"
-    if not lib_dir.is_dir():
-        return None
     env = dict(os.environ)
-    prev = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = str(lib_dir) + (os.pathsep + prev if prev else "")
+    if not _prepend_bundled_lib_dir(env, binary):
+        return None
     return env
 
 
@@ -14809,8 +15378,7 @@ def make_http_handler(
         arch = primary_eng.arch
         chat = bool(live) and (arch not in LFM_NATIVE_ARCHS or bool(native))
         if native:
-            thinking = native == "muse-glimmer" or (native in NATIVE_THINKING_FAMILIES and
-                        not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
+            thinking = native == "muse-glimmer" or native in NATIVE_THINKING_FAMILIES
         else:
             thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
@@ -15390,6 +15958,7 @@ def make_http_handler(
                     "kv_scale": getattr(primary_eng, "observed_kv_scale", None),
                     "effective_kv": _worker_effective_kv(primary_eng),
                     "max_context": primary_eng.ctx,
+                    "prefill_stall_timeout_s": _worker_prefill_stall_timeout_s(primary_eng),
                     "card": default_card,
                     "cards": cards_display,
                     "tp": primary_eng.tp,
@@ -16597,8 +17166,15 @@ def make_http_handler(
                 registered_pics: list[Any] = []
                 if is_chat:
                     if tool_prompt.call_tools and json_cmd is None:
+                        strict_req_hdr = (self.headers.get("X-Arcane-Strict-Tool-Calls") or "").strip().lower()
+                        strict_req = (
+                            req.get("strict_tool_call_required") is True
+                            or strict_req_hdr in ("1", "true", "yes")
+                            or os.environ.get("ARCANE_STRICT_TOOL_CALL_REQUIRED") == "1"
+                        )
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
-                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False)
+                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False,
+                                                     strict_required=strict_req)
                     if muse_segments:
                         native_chat = ""
                     if images:
@@ -16615,15 +17191,16 @@ def make_http_handler(
                     if native_chat:
                         opens_think = native_chat == "lfm2" and lfm2_template_opens_think(chat_template or "")
                         if json_cmd is None:
-                            started_in_think = _resolve_thinking(native_chat, req, model_name) or opens_think
+                            started_in_think = _resolve_thinking(native_chat, req, model_name, default=opens_think)
                         cpu_helper = getattr(tok, "cpu_helper", None)
                         chat_options = {"helper": cpu_helper} if cpu_helper is not None else {}
                         if native_chat == "muse-glimmer":
                             chat_options["effort"] = _resolve_reasoning_effort(req, muse=True)
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think, **chat_options)
-                        if json_cmd is not None and opens_think:
-                            # LFM2.5 appends <think> even with TC 0. Close it in the
-                            # prompt so the first constrained token starts the answer.
+                        if opens_think and not started_in_think:
+                            # LFM2.5 appends <think> even with TC 0. Close it in the prompt whenever
+                            # thinking is disabled (reasoning_effort="none", enable_thinking=False,
+                            # -chat, or constrained JSON) so the first generated token starts the answer.
                             prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
                         if tool_prompt.markers:
                             prompt_ids = _splice_native_markers(
@@ -16675,6 +17252,11 @@ def make_http_handler(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
                             qwen35_chat_framing=qwen35_chat_framing,
                         )
+                        if (eng.arch == "qwen3"
+                                and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
+                                and _qwen3_hybrid_no_think_template(chat_template or "")
+                                and (json_cmd is not None or not _resolve_thinking("qwen35", req, model_name, default=True))):
+                            segs.extend([("<think>", True), ("\n\n", False), ("</think>", True), ("\n\n", False)])
                     if not native_chat:
                         segs = tool_prompt.segments(segs)
                         prompt_ids = (
@@ -16774,6 +17356,13 @@ def make_http_handler(
                         markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
+                    elif active_dialect == "lfm3":
+                        markers += [
+                            "<|tool_call_name|>",
+                            "<|tool_call_argument|>",
+                            "<|tool_call_arguments|>",
+                            "<|tool_call_index|>",
+                        ]
                     for marker in filter(None, markers):
                         ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):
@@ -17648,6 +18237,10 @@ def main(argv: list[str] | None = None) -> int:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
                               spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+        if model_arch:
+            validate_draft_arch(args.draft, model_arch)
+        if model_arch == "lfm2moe" and args.draft and args.vision:
+            raise ValueError("LFM2.5 MoE (lfm2moe) --draft cannot be combined with --vision")
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
         _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
         if args.tts_helper is not None:

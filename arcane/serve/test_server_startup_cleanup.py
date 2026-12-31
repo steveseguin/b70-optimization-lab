@@ -340,6 +340,159 @@ class EngineHandshakeProcessTests(unittest.TestCase):
             self.assert_closed_and_reaped(children[0], 0)
             self.assertEqual(receipt.read_text(), "Q")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX LD_LIBRARY_PATH and SIGTERM process-group teardown")
+    def test_wave_ev_bundled_lib_dir_and_graceful_sigterm_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            bin_dir = pkg / "bin"
+            lib_dir = pkg / "lib"
+            bin_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+            helper = bin_dir / "arcane"
+            receipt = Path(tmp) / "receipt.json"
+            helper.write_text("#!" + sys.executable + "\n" + textwrap.dedent(f"""
+                import json, os, signal, sys, time
+                from pathlib import Path
+
+                events = []
+                def _on_term(*_a):
+                    events.append("SIGTERM")
+                    Path({str(receipt)!r}).write_text(json.dumps({{
+                        "ld_library_path": os.environ.get("LD_LIBRARY_PATH", ""),
+                        "pid": os.getpid(),
+                        "pgid": os.getpgid(0),
+                        "events": events,
+                    }}))
+                    sys.exit(143)
+                signal.signal(signal.SIGTERM, _on_term)
+
+                print("@@READY arch=fixture ctx=8 kv=f16 vocab=1 eos=-1 tp=1 slots=1 mtp=0 tok=1 spec=none", flush=True)
+                for line in sys.stdin:
+                    cmd = line.strip()
+                    if cmd == "V":
+                        print("@@VOCAB 1\\n61", flush=True)
+                    elif cmd == "Q":
+                        events.append("Q")
+                        # Confirm stdin EOF arrives cleanly right after Q\\n without blocking.
+                        rem = sys.stdin.read()
+                        if rem == "":
+                            events.append("EOF")
+                        # Brief simulated GPU drain before clean exit 0.
+                        time.sleep(0.15)
+                        Path({str(receipt)!r}).write_text(json.dumps({{
+                            "ld_library_path": os.environ.get("LD_LIBRARY_PATH", ""),
+                            "pid": os.getpid(),
+                            "pgid": os.getpgid(0),
+                            "events": events,
+                        }}))
+                        print("@@BYE", flush=True)
+                        sys.exit(0)
+            """))
+            helper.chmod(0o700)
+
+            # Unit checks for _prepend_bundled_lib_dir priority, dedup, spaces, missing ../lib, and symlinks (#806).
+            env_empty: dict[str, str] = {}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_empty, str(helper)))
+            self.assertEqual(env_empty["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
+            self.assertFalse(server._prepend_bundled_lib_dir(env_empty, str(helper)))
+            self.assertEqual(env_empty["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
+
+            # Pre-existing host LD_LIBRARY_PATH with bundled lib trailing MUST move bundled lib to index 0!
+            env_trailing = {"LD_LIBRARY_PATH": f"/opt/host/lib{os.pathsep}{lib_dir.resolve()}{os.pathsep}/usr/local/lib"}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_trailing, str(helper)))
+            self.assertEqual(
+                env_trailing["LD_LIBRARY_PATH"],
+                os.pathsep.join([str(lib_dir.resolve()), "/opt/host/lib", "/usr/local/lib"]),
+            )
+            self.assertFalse(server._prepend_bundled_lib_dir(env_trailing, str(helper)))
+
+            # Symlinked compat binary (bin/b70_engine -> arcane) resolves to the same <pkg>/lib.
+            sym_bin = bin_dir / "b70_engine"
+            sym_bin.symlink_to(helper.name)
+            env_sym: dict[str, str] = {}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_sym, str(sym_bin)))
+            self.assertEqual(env_sym["LD_LIBRARY_PATH"], str(lib_dir.resolve()))
+
+            # Path with spaces works cleanly; missing ../lib is a clean no-op.
+            spaced_bin = Path(tmp) / "pkg with spaces" / "bin" / "arcane"
+            spaced_lib = Path(tmp) / "pkg with spaces" / "lib"
+            spaced_bin.parent.mkdir(parents=True)
+            spaced_lib.mkdir(parents=True)
+            spaced_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            env_spaced: dict[str, str] = {}
+            self.assertTrue(server._prepend_bundled_lib_dir(env_spaced, str(spaced_bin)))
+            self.assertEqual(env_spaced["LD_LIBRARY_PATH"], str(spaced_lib.resolve()))
+
+            no_lib_bin = Path(tmp) / "bare" / "bin" / "arcane"
+            no_lib_bin.parent.mkdir(parents=True)
+            no_lib_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            env_nolib = {"LD_LIBRARY_PATH": "/keep/existing"}
+            self.assertFalse(server._prepend_bundled_lib_dir(env_nolib, str(no_lib_bin)))
+            self.assertEqual(env_nolib["LD_LIBRARY_PATH"], "/keep/existing")
+
+            # Full universal_server.py --on-card "" launch with LD_LIBRARY_PATH stripped (env -i simulation)
+            # followed by process-group SIGTERM: worker must see bundled ../lib, isolate in its own session,
+            # receive Q + EOF, drain cleanly, and NEVER receive SIGTERM.
+            clean_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            srv_proc = subprocess.Popen(
+                [sys.executable, str(Path(server.__file__).resolve()),
+                 "--engine-bin", str(helper), "--on-card", "",
+                 "--model", "fixture.gguf", "--host", "127.0.0.1", "--port", str(port)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=clean_env,
+                start_new_session=True,
+                text=True,
+            )
+            try:
+                import selectors as _sel
+                assert srv_proc.stderr is not None
+                fd = srv_proc.stderr.fileno()
+                os.set_blocking(fd, False)
+                buf = ""
+                deadline = time.monotonic() + 10.0
+                ready = False
+                with _sel.DefaultSelector() as sel:
+                    sel.register(fd, _sel.EVENT_READ)
+                    while time.monotonic() < deadline and srv_proc.poll() is None:
+                        remaining = max(0.01, deadline - time.monotonic())
+                        if not sel.select(timeout=min(0.25, remaining)):
+                            continue
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        if "Ready:" in buf:
+                            ready = True
+                            break
+                self.assertTrue(ready, f"server failed to become ready (rc={srv_proc.poll()}): {buf[-300:]}")
+                # Send SIGTERM to the entire server process group; EngineWorker's own session shields it
+                # so universal_server delivers graceful Q\\n + stdin close + wait instead of abrupt SIGTERM!
+                os.killpg(srv_proc.pid, signal.SIGTERM)
+                rc = srv_proc.wait(timeout=10)
+                self.assertEqual(rc, 0)
+            finally:
+                if srv_proc.poll() is None:
+                    srv_proc.kill()
+                    srv_proc.wait(timeout=5)
+                if srv_proc.stdout:
+                    srv_proc.stdout.close()
+                if srv_proc.stderr:
+                    srv_proc.stderr.close()
+
+            self.assertTrue(receipt.is_file(), "worker did not write clean shutdown receipt")
+            data = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(data["ld_library_path"].split(os.pathsep)[0], str(lib_dir.resolve()))
+            self.assertEqual(data["pid"], data["pgid"], "EngineWorker should run in its own POSIX session")
+            self.assertEqual(data["events"], ["Q", "EOF"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -147,7 +147,7 @@ class MakeReleaseVoiceAndResidencyTest(unittest.TestCase):
         (serve / "examples").mkdir(parents=True)
         shutil.copy2(REPO / "arcane/serve/universal_server.py", serve / "universal_server.py")
         for helper in ("audio_helper_server.py", "tts_helper_server.py"):
-            (serve / helper).write_text("HELPER = 1\n", encoding="utf-8")
+            shutil.copy2(REPO / "arcane/serve" / helper, serve / helper)
         for mod in with_serve_modules:
             shutil.copy2(REPO / "arcane/serve" / mod, serve / mod)
         (serve / "examples/tts_browser_demo.html").write_text("<p>demo</p>\n", encoding="utf-8")
@@ -468,6 +468,108 @@ print("ISOLATED_BUNDLE_IMPORT_OK")
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     self.assertIn("ISOLATED_BUNDLE_IMPORT_OK", res.stdout)
+
+    def test_wave_fi_isolated_v211_serve_helpers_and_cli_install_contract(self):
+        """Wave FI: verify install-b70.sh module completeness + isolated python3 -I -B serve & CLI bundle contracts."""
+        # 1) scripts/install-b70.sh `modules=(...)` must match EVERY cli/b70_cli/*.py file 1-to-1!
+        cli_pkg = REPO / "cli" / "b70_cli"
+        disk_cli_mods = sorted(p.name for p in cli_pkg.glob("*.py"))
+        installer_text = (REPO / "scripts" / "install-b70.sh").read_text(encoding="utf-8")
+        m_mods = re.search(r"modules=\(([^)]+)\)", installer_text)
+        self.assertIsNotNone(m_mods, "install-b70.sh missing modules=(...) array")
+        listed_cli_mods = sorted(m_mods.group(1).split())
+        self.assertEqual(
+            listed_cli_mods,
+            disk_cli_mods,
+            f"scripts/install-b70.sh modules=(...) drifted from cli/b70_cli/*.py: {listed_cli_mods} != {disk_cli_mods}",
+        )
+
+        # 2) Build & extract univ release tarball outside repo AND stage isolated CLI outside repo,
+        #    then verify python3 -I -B imports EVERY bundled serve/*.py + EVERY b70_cli/*.py + #804 host_ram lookup!
+        _root, script, engine, ink, tools = self.make_fixture("univ", with_sibling_voice=True)
+        proc, out = self.run_script("univ", script, engine, ink, tools)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        archives = list(out.glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1, archives)
+
+        with tempfile.TemporaryDirectory() as iso_root:
+            iso = Path(iso_root)
+            extract_dir = iso / "bundle"
+            extract_dir.mkdir()
+            with tarfile.open(archives[0], "r:gz") as tar:
+                try:
+                    tar.extractall(extract_dir, filter="data")
+                except TypeError:
+                    tar.extractall(extract_dir)
+            pkg_dirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(pkg_dirs), 1, pkg_dirs)
+            serve_dir = pkg_dirs[0] / "serve"
+
+            # Stage CLI outside repo exactly like install-b70.sh does.
+            iso_cli = iso / "cli_gen"
+            iso_pkg = iso_cli / "b70_cli"
+            iso_pkg.mkdir(parents=True)
+            shutil.copy2(REPO / "cli" / "b70", iso_cli / "b70")
+            for mod_name in listed_cli_mods:
+                shutil.copy2(cli_pkg / mod_name, iso_pkg / mod_name)
+
+            probe = """
+import importlib, sys
+from pathlib import Path
+
+serve_dir = Path(sys.argv[1]).resolve()
+cli_dir = Path(sys.argv[2]).resolve()
+cli_mods = sys.argv[3:]
+
+# A. Isolated serve/*.py imports & v2.11 contracts from extracted tarball
+sys.path.insert(0, str(serve_dir))
+for name in (
+    "universal_server",
+    "audio_helper_server",
+    "tts_helper_server",
+    "host_ram",
+    "residency",
+    "ws_stdlib",
+    "realtime_bridge",
+    "vision_shm_ring",
+    "omni_vision_policy",
+):
+    m = importlib.import_module(name)
+    assert Path(m.__file__).resolve().parent == serve_dir, (name, m.__file__)
+
+hr = importlib.import_module("host_ram")
+assert callable(hr.normalize_host_cache_env)
+assert callable(hr._parse_c_strtoll_base10)
+us = importlib.import_module("universal_server")
+assert callable(us._build_worker_proc_env)
+
+# B. Isolated cli/b70_cli/*.py imports from non-repo staging dir + tarball host_ram resolution
+sys.path.insert(0, str(cli_dir))
+for fname in cli_mods:
+    stem = Path(fname).stem
+    mod_id = "b70_cli" if stem == "__init__" else f"b70_cli.{stem}"
+    cm = importlib.import_module(mod_id)
+    assert Path(cm.__file__).resolve().parent == (cli_dir / "b70_cli"), (mod_id, cm.__file__)
+
+planner = importlib.import_module("b70_cli.planner")
+# Remove serve_dir from sys.path and cached host_ram to prove _load_host_ram_module resolves tarball cleanly!
+sys.modules.pop("host_ram", None)
+sys.path = [p for p in sys.path if Path(p).resolve() != serve_dir]
+hr2 = planner._load_host_ram_module(serve_dir=serve_dir)
+assert hr2 is not None and Path(hr2.__file__).resolve().parent == serve_dir, hr2
+plan = hr2.plan_multi_replica_host_cache(6, {"B70_HOST_CACHE_MB": " +448"}, mem_available_mib=4096, mem_total_mib=15360)
+assert plan.per_replica_cap_mib == 448 and plan.cap_source == "user_explicit", plan
+print("ISOLATED_V211_SERVE_AND_CLI_OK")
+"""
+            res = subprocess.run(
+                ["python3", "-I", "-B", "-c", probe, str(serve_dir), str(iso_cli), *listed_cli_mods],
+                cwd=str(iso),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("ISOLATED_V211_SERVE_AND_CLI_OK", res.stdout)
 
 
 if __name__ == "__main__":
