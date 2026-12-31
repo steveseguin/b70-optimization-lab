@@ -2321,6 +2321,58 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                     _, _, fm, _ = audit.check_arithmetic(mut)
                     self.assertGreater(len(fm), 0, f"Mutation {label} must fail closed")
 
+    def test_wave_fy_wavefv_b70d_spec_and_4x_ep4_scaling_receipt_plus_tampers(self) -> None:
+        """Wave FY: wire Wave FV live b70d --spec seal + 4x EP4 vs 6x EP6 748B AST scaling receipt (77d67dea04) + tampers."""
+        rel = "results/wavefv-daemon-spec-and-4x-ep4-ast-turind8.json"
+        p = REPO_ROOT / rel
+        if not p.is_file():
+            self.skipTest("wavefv-daemon-spec-and-4x-ep4-ast-turind8.json not present in checkout")
+
+        self.assertEqual(audit.classify_receipt(rel), "4x B70 EP4")
+        rep = audit.run_audit([(p, rel)], "wave-fy-ep4")
+        self.assertTrue(rep["summary"]["all_clean"], f"{rel} must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 100)
+
+        md = audit.render_summary_markdown(rep)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        hl_section = md[hl_start:hl_end]
+        for tok in (
+            f"`{rel}`",
+            "Wave FV b70d --spec Seal & 4x EP4 vs 6x EP6 748B AST Scaling",
+            "argv_has_spec5=True",
+            "228.08->226.53 tok/s",
+            "spec=8 HTTP 400 same_pid=True",
+            "ep4_burst32_ast=112.50 tok/s",
+            "ep4_burst64_ast=118.66 tok/s",
+            "96/96 ast_ok, 96/96 rsn0, vram_drift=0.000 GiB",
+            "3.28x (368.87 vs 112.50) & 4.11x (487.30 vs 118.66)",
+            "without raw per-reply source text or per-method execution vectors",
+            "dsv41-ep6-ast-verified-goodput-turind8.json",
+        ):
+            self.assertIn(tok, hl_section, f"Missing expected token {tok!r}")
+        for line in hl_section.splitlines():
+            if line.startswith(f"| `{rel}` |"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        base = json.loads(p.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("tamper_h2h_speedup64", lambda d: d["ep6_vs_ep4_h2h_comparison"]["burst64_ast"].__setitem__("ep6_over_ep4_speedup", 5.0)),
+            ("tamper_h2h_ep4_agg", lambda d: d["ep6_vs_ep4_h2h_comparison"]["burst32_ast"].__setitem__("ep4_agg_tok_s", 120.0)),
+            ("tamper_h2h_ct", lambda d: d["ep6_vs_ep4_h2h_comparison"]["burst64_ast"].__setitem__("completion_tokens", 9000)),
+            ("tamper_ep4_burst64_agg", lambda d: d["ep4_burst64_ast"].__setitem__("agg_decode_goodput_tok_s", 200.0)),
+            ("tamper_ep4_ast_ok", lambda d: d["ep4_burst32_ast"].__setitem__("ast_ok_count", 31)),
+            ("tamper_ep4_fdinfo_ready", lambda d: d["part2_4x_b70_ep4_meta"].__setitem__("fdinfo_ready_total_gib", 100.0)),
+            ("tamper_card4_rsn", lambda d: d["part1_wavefv_b70d_spec_proof"]["spec5_pre_invalid_switch"].__setitem__("reasoning_empty", False)),
+            ("dup_ep4_req_id", lambda d: d["ep4_burst32_ast"]["requests"][1].__setitem__("request_id", d["ep4_burst32_ast"]["requests"][0]["request_id"])),
+        ):
+            with self.subTest(wavefv_ep4_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave FY mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

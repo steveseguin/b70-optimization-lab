@@ -3961,6 +3961,89 @@ def _check_6x_ast_verified_goodput_block(
         _check_burst_requests_extra(bv, f"{loc}.{bk}", stats, findings, verified)
 
 
+def _check_wavefv_ep4_scaling_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile Wave FV b70d --spec live seal + 4x EP4 AST bursts + EP6-vs-EP4 H2H scaling ratios."""
+    p1 = node.get("part1_wavefv_b70d_spec_proof")
+    p2 = node.get("part2_4x_b70_ep4_meta")
+    h2h = node.get("ep6_vs_ep4_h2h_comparison")
+    if not (isinstance(p1, dict) and isinstance(p2, dict) and isinstance(h2h, dict)):
+        return
+
+    _check_fdinfo_total(p1, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.part1_wavefv_b70d_spec_proof", stats, findings, verified)
+    _check_fdinfo_total(p2, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.part2_4x_b70_ep4_meta", stats, findings, verified)
+
+    for case_k, case_obj in (
+        ("spec5_pre_invalid_switch", p1.get("spec5_pre_invalid_switch")),
+        (
+            "invalid_spec8_server_rejection.post_rejection_case",
+            (p1.get("invalid_spec8_server_rejection") or {}).get("post_rejection_case")
+            if isinstance(p1.get("invalid_spec8_server_rejection"), dict)
+            else None,
+        ),
+    ):
+        if not isinstance(case_obj, dict):
+            continue
+        cloc = f"{loc}.part1_wavefv_b70d_spec_proof.{case_k}"
+        rc, re_flag = case_obj.get("reasoning_chars"), case_obj.get("reasoning_empty")
+        if _is_int(rc) and isinstance(re_flag, bool):
+            stats["checks"] += 1
+            if re_flag == (int(rc) == 0):
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.reasoning_empty", message=f"reasoning_empty={re_flag} contradicts reasoning_chars={rc}"))
+        ast_v = case_obj.get("ast_verdict")
+        if isinstance(ast_v, dict) and ast_v.get("status") == "PASS":
+            vc, vp = ast_v.get("vectors_checked"), ast_v.get("vectors_passed")
+            stats["checks"] += 1
+            if _is_int(vc) and _is_int(vp) and int(vc) > 0 and int(vp) == int(vc):
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.ast_verdict", message=f"AST PASS requires vectors_passed==vectors_checked>0 (got {vp!r}/{vc!r})"))
+
+    for ep4_k, h2h_k in (("ep4_burst32_ast", "burst32_ast"), ("ep4_burst64_ast", "burst64_ast")):
+        bv = node.get(ep4_k)
+        if isinstance(bv, dict):
+            _check_burst_requests_extra(bv, f"{loc}.{ep4_k}", stats, findings, verified)
+        hv = h2h.get(h2h_k)
+        if isinstance(hv, dict):
+            hloc = f"{loc}.ep6_vs_ep4_h2h_comparison.{h2h_k}"
+            if isinstance(bv, dict):
+                if hv.get("completion_tokens") is not None and _is_int(bv.get("total_completion_tokens")):
+                    stats["checks"] += 1
+                    if _is_int(hv["completion_tokens"]) and int(hv["completion_tokens"]) == int(bv["total_completion_tokens"]):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{hloc}.completion_tokens", message=f"completion_tokens={hv['completion_tokens']!r} != {ep4_k}.total_completion_tokens={bv['total_completion_tokens']}"))
+                if hv.get("ep4_agg_tok_s") is not None and _is_num(bv.get("agg_decode_goodput_tok_s")):
+                    if not _is_num(hv["ep4_agg_tok_s"]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{hloc}.ep4_agg_tok_s", message=f"Non-numeric ep4_agg_tok_s={hv['ep4_agg_tok_s']!r}"))
+                    else:
+                        _verify_close(float(hv["ep4_agg_tok_s"]), float(bv["agg_decode_goodput_tok_s"]), 0.05, f"{hloc}.ep4_agg_tok_s", "ep4_h2h_agg_tok_s", f"{ep4_k}.agg_decode_goodput_tok_s", stats, findings, verified)
+                if hv.get("ep4_tasks_per_s") is not None and _is_num(bv.get("pass_only_tasks_per_s")):
+                    if not _is_num(hv["ep4_tasks_per_s"]):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{hloc}.ep4_tasks_per_s", message=f"Non-numeric ep4_tasks_per_s={hv['ep4_tasks_per_s']!r}"))
+                    else:
+                        _verify_close(float(hv["ep4_tasks_per_s"]), float(bv["pass_only_tasks_per_s"]), 0.005, f"{hloc}.ep4_tasks_per_s", "ep4_h2h_tasks_per_s", f"{ep4_k}.pass_only_tasks_per_s", stats, findings, verified)
+            sp = hv.get("ep6_over_ep4_speedup")
+            ep6_r = hv.get("ep6_agg_tok_s")
+            ep4_r = hv.get("ep4_agg_tok_s")
+            if sp is not None:
+                if not (_is_num(sp) and _is_num(ep6_r) and _is_num(ep4_r) and float(ep4_r) > 0.0):
+                    stats["checks"] += 1
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{hloc}.ep6_over_ep4_speedup", message=f"Invalid ep6_over_ep4_speedup={sp!r} vs {ep6_r!r}/{ep4_r!r}"))
+                else:
+                    recomp_sp = float(ep6_r) / float(ep4_r)
+                    _verify_close(float(sp), recomp_sp, 0.02, f"{hloc}.ep6_over_ep4_speedup", "ep6_over_ep4_speedup", f"{float(ep6_r):.2f}/{float(ep4_r):.2f}", stats, findings, verified)
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -4031,6 +4114,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_lfm25_wavefq_fr_thinking_off_block(node, loc, stats, findings, verified)
             _check_lfm25_dspark_6x_verified_goodput_block(node, loc, stats, findings, verified)
             _check_6x_ast_verified_goodput_block(node, loc, stats, findings, verified)
+            _check_wavefv_ep4_scaling_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
@@ -6699,6 +6783,71 @@ def extract_wave8_highlights(
                 "summary": "; ".join(s_parts),
                 "caveat": "; ".join(cav_parts),
             })
+
+    # 4b-v. Wave FV live b70d --spec seal + 4x B70 EP4 vs 6x EP6 748B AST scaling
+    if (
+        isinstance(data.get("part1_wavefv_b70d_spec_proof"), dict)
+        and isinstance(data.get("part2_4x_b70_ep4_meta"), dict)
+        and isinstance(data.get("ep6_vs_ep4_h2h_comparison"), dict)
+    ):
+        p1 = data["part1_wavefv_b70d_spec_proof"]
+        p2 = data["part2_4x_b70_ep4_meta"]
+        h2h = data["ep6_vs_ep4_h2h_comparison"]
+        b32 = data.get("ep4_burst32_ast") if isinstance(data.get("ep4_burst32_ast"), dict) else {}
+        b64 = data.get("ep4_burst64_ast") if isinstance(data.get("ep4_burst64_ast"), dict) else {}
+        pre_c = p1.get("spec5_pre_invalid_switch") if isinstance(p1.get("spec5_pre_invalid_switch"), dict) else {}
+        rej_c = p1.get("invalid_spec8_server_rejection") if isinstance(p1.get("invalid_spec8_server_rejection"), dict) else {}
+        post_c = rej_c.get("post_rejection_case") if isinstance(rej_c.get("post_rejection_case"), dict) else {}
+        h32 = h2h.get("burst32_ast") if isinstance(h2h.get("burst32_ast"), dict) else {}
+        h64 = h2h.get("burst64_ast") if isinstance(h2h.get("burst64_ast"), dict) else {}
+        sig2 = p2.get("sigterm") if isinstance(p2.get("sigterm"), dict) else {}
+        hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+
+        q32 = _burst_quality_stats(b32) if b32 else {}
+        q64 = _burst_quality_stats(b64) if b64 else {}
+        tot_ast = (q32.get("ast_pass_n", 0) or 0) + (q64.get("ast_pass_n", 0) or 0)
+        tot_req = (q32.get("total", 0) or 0) + (q64.get("total", 0) or 0)
+        tot_rsn0 = (int(b32["reasoning_empty_count"]) if _is_int(b32.get("reasoning_empty_count")) else 0) + (
+            int(b64["reasoning_empty_count"]) if _is_int(b64.get("reasoning_empty_count")) else 0
+        )
+        drift_s = (
+            f", vram_drift={float(b64['fdinfo_after_total_gib']) - float(b32['fdinfo_after_total_gib']):.3f} GiB"
+            if _is_num(b32.get("fdinfo_after_total_gib")) and _is_num(b64.get("fdinfo_after_total_gib"))
+            else ""
+        )
+        s_parts = [
+            (
+                f"b70d --spec {p1.get('requested_spec')} Card-4: argv_has_spec5={p1.get('argv_has_spec5')}, "
+                f"{_fmt_num(pre_c.get('sustained_decode_tok_s_excl_first'))}->{_fmt_num(post_c.get('sustained_decode_tok_s_excl_first'))} tok/s "
+                f"(24/24 AST PASS, rsn=0), spec=8 HTTP 400 same_pid={rej_c.get('same_engine_pid_survived')}"
+            ),
+            (
+                f"4x EP4 s32 fp4: ep4_burst32_ast={_fmt_num(b32.get('agg_decode_goodput_tok_s'))} tok/s "
+                f"({_fmt_num(b32.get('pass_only_tasks_per_s'), 3)} tasks/s), "
+                f"ep4_burst64_ast={_fmt_num(b64.get('agg_decode_goodput_tok_s'))} tok/s "
+                f"({_fmt_num(b64.get('pass_only_tasks_per_s'), 3)} tasks/s), "
+                f"{tot_ast}/{tot_req} ast_ok, {tot_rsn0}/{tot_req} rsn0{drift_s}"
+            ),
+            (
+                f"6x EP6 vs 4x EP4: {_fmt_num(h32.get('ep6_over_ep4_speedup'))}x "
+                f"({_fmt_num(h32.get('ep6_agg_tok_s'))} vs {_fmt_num(h32.get('ep4_agg_tok_s'))}) & "
+                f"{_fmt_num(h64.get('ep6_over_ep4_speedup'))}x "
+                f"({_fmt_num(h64.get('ep6_agg_tok_s'))} vs {_fmt_num(h64.get('ep4_agg_tok_s'))}) for 1.5x cards"
+            ),
+        ]
+        if _is_num(sig2.get("sigterm_to_exit_s")):
+            s_parts.append(f"SIGTERM={float(sig2['sigterm_to_exit_s']):.3f}s (faults={hyg.get('journal_fault_delta', 0)})")
+        cav_parts = [
+            "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors)",
+            "EP6 comparison figures reference sibling receipt dsv41-ep6-ast-verified-goodput-turind8.json; superlinear 3.28x-4.11x scaling reflects +64 GiB VRAM eliminating EP4 Tier-3 NVMe expert offload",
+        ]
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": "Wave FV b70d --spec Seal & 4x EP4 vs 6x EP6 748B AST Scaling",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_parts),
+        })
 
     # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos; #805 c8 AST vs heuristic separation)
     arms_6x = data.get("arms")
