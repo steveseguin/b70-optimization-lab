@@ -942,6 +942,13 @@ class HostCacheAdmissionTracker:
             sum(p.transient_growth_bytes for p in self._pending.values()),
         )
 
+    def _named_resident_bytes_locked(self, replica_id: str) -> int:
+        return sum(vbytes for owner, vbytes in self._entries_by_id.values() if owner == replica_id)
+
+    def _anonymous_resident_bytes_locked(self, replica_id: str) -> int:
+        rep_res = self._resident_by_replica.get(replica_id, 0)
+        return max(0, rep_res - self._named_resident_bytes_locked(replica_id))
+
     def _release_reservation_locked(self, reservation_id: str) -> _PendingSaveReservation | None:
         entry = self._pending.pop(reservation_id, None)
         if entry is None:
@@ -962,8 +969,11 @@ class HostCacheAdmissionTracker:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             res_b, uncomm_b = self._totals_locked()
+            named_b = sum(vbytes for _, vbytes in self._entries_by_id.values())
             return {
                 "resident_bytes": res_b,
+                "named_resident_bytes": named_b,
+                "anonymous_resident_bytes": max(0, res_b - named_b),
                 "uncommitted_bytes": uncomm_b,
                 "pending_saves": len(self._pending),
                 "resident_by_replica": dict(self._resident_by_replica),
@@ -1011,6 +1021,13 @@ class HostCacheAdmissionTracker:
             uses_named_victims = victim_ids is not None
             norm_victims: tuple[str, ...] = ()
             if uses_named_victims:
+                if replace_existing_bytes > 0:
+                    return CacheAdmissionDecision(
+                        admitted=False, reservation_id=None, reason="mixed_victim_and_anonymous_replace",
+                        replica_id=replica_id, requested_bytes=new_bytes,
+                        uncommitted_growth_bytes=0,
+                        total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    )
                 v_list = list(victim_ids or ())
                 if len(v_list) != len(set(v_list)) or any(not isinstance(v, str) or not v for v in v_list):
                     return CacheAdmissionDecision(
@@ -1048,13 +1065,11 @@ class HostCacheAdmissionTracker:
                 norm_victims = tuple(v_list)
                 effective_replaced = victim_sum
             else:
-                locked_named_rep_bytes = sum(
-                    self._entries_by_id[vid][1]
-                    for vid in self._locked_victims
-                    if vid in self._entries_by_id and self._entries_by_id[vid][0] == replica_id
-                )
+                # Named and anonymous pools are strictly disjoint: anonymous replacement may ONLY
+                # consume resident bytes outside ALL tracked named entries for this replica.
+                anon_resident = self._anonymous_resident_bytes_locked(replica_id)
                 anon_already_reserved = self._reserved_anon_replaced.get(replica_id, 0)
-                available_to_replace = max(0, rep_res - locked_named_rep_bytes - anon_already_reserved)
+                available_to_replace = max(0, anon_resident - anon_already_reserved)
                 effective_replaced = min(replace_existing_bytes, available_to_replace)
 
             # Peak transient growth during copy-on-write allocates `new_bytes` before freeing replaced bytes;
@@ -1173,6 +1188,11 @@ class HostCacheAdmissionTracker:
             if actual_resident_bytes > entry.reserved_new_bytes:
                 return False
 
+            cur_rep = self._resident_by_replica.get(entry.replica_id, 0)
+            named_bytes = self._named_resident_bytes_locked(entry.replica_id)
+            if named_bytes > cur_rep:
+                return False
+
             if entry.uses_named_victims:
                 commit_victims = entry.victim_ids if victim_ids is None else tuple(victim_ids)
                 if commit_victims != entry.victim_ids:
@@ -1184,15 +1204,23 @@ class HostCacheAdmissionTracker:
                     if meta is None or meta[0] != entry.replica_id:
                         return False
                     evict_bytes += meta[1]
+                if evict_bytes != entry.reserved_replaced_bytes:
+                    return False
                 if replaced_bytes and replaced_bytes > evict_bytes:
                     return False
                 effective_evicted = evict_bytes
+                evicted_named_bytes = evict_bytes
             else:
                 if victim_ids is not None:
                     return False
                 if replaced_bytes > entry.reserved_replaced_bytes:
                     return False
+                # Disjoint pool guard: anonymous commit may NEVER subtract bytes belonging to named entries.
+                anon_resident = cur_rep - named_bytes
+                if replaced_bytes > anon_resident:
+                    return False
                 effective_evicted = replaced_bytes
+                evicted_named_bytes = 0
 
             if entry_id is not None:
                 if not isinstance(entry_id, str) or not entry_id:
@@ -1201,10 +1229,12 @@ class HostCacheAdmissionTracker:
                 if entry_id in self._entries_by_id and entry_id not in entry.victim_ids:
                     return False
 
-            cur_rep = self._resident_by_replica.get(entry.replica_id, 0)
             if effective_evicted > cur_rep:
                 return False
             new_rep = cur_rep - effective_evicted + actual_resident_bytes
+            new_named = named_bytes - evicted_named_bytes + (actual_resident_bytes if entry_id is not None else 0)
+            if new_named > new_rep:
+                return False
             total_res_after = sum(self._resident_by_replica.values()) - cur_rep + new_rep
             if self._per_replica_cap_bytes is not None and new_rep > self._per_replica_cap_bytes:
                 return False

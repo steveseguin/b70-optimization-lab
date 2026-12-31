@@ -366,6 +366,73 @@ class HostCacheAdmissionTrackerTests(unittest.TestCase):
         self.assertTrue(t_anon.release_save(a1.reservation_id))
         self.assertFalse(t_anon.release_save(a1.reservation_id))
 
+    def test_wave_et_disjoint_named_and_anonymous_pools_prevent_double_booking_and_stale_entries(self) -> None:
+        # Auditor #804 comment #5 counterexample:
+        # Seed named A=80 in cap=100; anonymous replace_existing_bytes=80 MUST NOT consume unlocked named entry A!
+        t = hr.HostCacheAdmissionTracker(per_replica_cap_bytes=100, aggregate_cap_bytes=100, floor_mib=0)
+        d_a = t.try_admit_save("r0", 80, mem_available_mib=4096)
+        self.assertTrue(d_a.admitted)
+        self.assertTrue(t.commit_save(d_a.reservation_id, 80, entry_id="A"))
+        snap = t.snapshot()
+        self.assertEqual(snap["resident_bytes"], 80)
+        self.assertEqual(snap["named_resident_bytes"], 80)
+        self.assertEqual(snap["anonymous_resident_bytes"], 0)
+
+        # Anonymous replacement of 80 bytes sees 0 anonymous bytes -> effective_replaced=0 -> post=160 > 100 -> rejected!
+        d_anon_bad = t.try_admit_save("r0", 80, replace_existing_bytes=80, mem_available_mib=4096)
+        self.assertFalse(d_anon_bad.admitted)
+        self.assertEqual(d_anon_bad.reason, "exceeds_per_replica_cap")
+        self.assertEqual(d_anon_bad.reserved_replaced_bytes, 0)
+
+        # Even when new_bytes fits without replacement (new=20 -> 80+20=100), anonymous commit CANNOT subtract A's bytes!
+        d_anon_fit = t.try_admit_save("r0", 20, replace_existing_bytes=80, mem_available_mib=4096)
+        self.assertTrue(d_anon_fit.admitted)
+        self.assertEqual(d_anon_fit.reserved_replaced_bytes, 0)
+        self.assertFalse(t.commit_save(d_anon_fit.reservation_id, 20, replaced_bytes=80))
+        self.assertEqual(t.snapshot()["resident_bytes"], 80)
+        self.assertEqual(t.snapshot()["named_resident_bytes"], 80)
+        self.assertEqual(t.snapshot()["tracked_entries"], 1)
+
+        # Mixing victim_ids and non-zero replace_existing_bytes is rejected cleanly.
+        d_mixed = t.try_admit_save("r0", 50, replace_existing_bytes=20, victim_ids=["A"], mem_available_mib=4096)
+        self.assertFalse(d_mixed.admitted)
+        self.assertEqual(d_mixed.reason, "mixed_victim_and_anonymous_replace")
+
+        # Valid disjoint pools on the same replica: named A=60 + anonymous 30 = 90 resident in cap=100.
+        t2 = hr.HostCacheAdmissionTracker(per_replica_cap_bytes=100, aggregate_cap_bytes=100, floor_mib=0)
+        s_named = t2.try_admit_save("r0", 60, mem_available_mib=4096)
+        self.assertTrue(t2.commit_save(s_named.reservation_id, 60, entry_id="A"))
+        s_anon = t2.try_admit_save("r0", 30, mem_available_mib=4096)
+        self.assertTrue(t2.commit_save(s_anon.reservation_id, 30))
+        snap2 = t2.snapshot()
+        self.assertEqual(snap2["resident_bytes"], 90)
+        self.assertEqual(snap2["named_resident_bytes"], 60)
+        self.assertEqual(snap2["anonymous_resident_bytes"], 30)
+
+        # Concurrent disjoint reservations: anonymous replaces <=30 AND named replaces A(60) simultaneously!
+        r_anon = t2.try_admit_save("r0", 35, replace_existing_bytes=50, mem_available_mib=4096)
+        self.assertTrue(r_anon.admitted)
+        # Capped strictly to anonymous pool (30), never dipping into named A(60)!
+        self.assertEqual(r_anon.reserved_replaced_bytes, 30)
+        r_named = t2.try_admit_save("r0", 65, victim_ids=["A"], mem_available_mib=4096)
+        self.assertTrue(r_named.admitted)
+        self.assertEqual(r_named.reserved_replaced_bytes, 60)
+
+        # Both commit cleanly: total = 90 - 30 + 35 - 60 + 65 = 100 <= cap=100, named=65 (B), anon=35, A evicted!
+        self.assertTrue(t2.commit_save(r_anon.reservation_id, 35, replaced_bytes=30))
+        self.assertTrue(t2.commit_save(r_named.reservation_id, 65, entry_id="B"))
+        snap3 = t2.snapshot()
+        self.assertEqual(snap3["resident_bytes"], 100)
+        self.assertEqual(snap3["named_resident_bytes"], 65)
+        self.assertEqual(snap3["anonymous_resident_bytes"], 35)
+        self.assertEqual(snap3["tracked_entries"], 1)
+        self.assertEqual(snap3["locked_victims"], {})
+        # A is truly gone (no stale metadata).
+        self.assertEqual(
+            t2.try_admit_save("r0", 10, victim_ids=["A"], mem_available_mib=4096).reason,
+            "unknown_victim",
+        )
+
 
 class ServerAndCliWiringTests(unittest.TestCase):
     """Verify universal_server.py, cli/planner.py, and cli/daemon.py expose aggregate budget & warnings."""
