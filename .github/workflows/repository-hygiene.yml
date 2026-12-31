@@ -83,12 +83,15 @@ jobs:
           python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
           python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
           python3 -B -m unittest -v arcane/serve/test_inkling_tool_call_replay_816_cpu.py
-      - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
+      - name: Test DeepSeek-V4.1 radix prefix cache v2.12 and LFM3 host-cache think-tail (#817) CPU oracles
         timeout-minutes: 2
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
           /tmp/test_dsv41_radix_v212
           rm -f /tmp/test_dsv41_radix_v212
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I arcane/include arcane/tests/test_lfm3_host_cache_think_tail_oracle_cpu.cpp -o /tmp/test_lfm3_hc_817
+          /tmp/test_lfm3_hc_817
+          rm -f /tmp/test_lfm3_hc_817
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2

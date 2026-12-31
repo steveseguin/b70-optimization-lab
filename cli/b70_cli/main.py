@@ -723,6 +723,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     try:
         if plan.quality_warning:
             print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        print(plan.topology_label)
+        print(plan.fidelity_badge)
         hcb = getattr(plan, "host_cache_budget", None)
         if isinstance(hcb, dict) and isinstance(hcb.get("model_snapshot_budget"), dict):
             msb = hcb["model_snapshot_budget"]
@@ -733,10 +735,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             print(
                 f"Inkling Snap  : {msb.get('effective_env_var')}={msb.get('effective_cap_mib')} MiB/replica "
                 f"(source={msb.get('source')}, agg={msb.get('aggregate_planned_commitment_mib')} MiB{est_bit}{skip_bit})",
-                file=sys.stderr,
             )
-        print(plan.topology_label)
-        print(plan.fidelity_badge)
         print(subprocess.list2cmdline(plan.command) if WINDOWS else shlex.join(plan.command))
         return 0
     finally:
