@@ -1203,6 +1203,7 @@ public:
         // A wide batch can populate other KV slots while slot zero (cur_pos) is empty.
         if (std::any_of(wide_slot_len.begin(), wide_slot_len.end(), [](int len) { return len != 0; })) return false;
         quality_mode = static_cast<QualityMode>(mode);
+        hc.last_prompt_snapshot_len = 0;
         return true;
     }
     int current_pos() const override { return cur_pos; }
@@ -1400,6 +1401,8 @@ public:
                     key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/true);
                 if (hit && hit->tokens.size() == n) hit = intact_hit(*this, hit);   // null: damaged, and gone from the cache
                 if (hit && hit->tokens.size() == n) {
+                    hc.last_prompt_snapshot_len = 0;
+                    hc_glue::PromptProtectGuard prompt_guard{hc.last_prompt_snapshot_len};
                     const double t0 = now_s();
                     try {
                         hc_glue::restore_snapshot(*this, *hit);
@@ -1410,6 +1413,10 @@ public:
                     hc.last.restore_ms = (now_s() - t0) * 1e3;
                     hc.last.restored = n;
                     hc.last.evaluated = 0;
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        return -1;
+                    }
                     // Promote LRU entries only after restore succeeds; next_tok=-1 keeps any cached next_tok.
                     (void)hc.cache.prepare_slot(key, tokens, n, /*needed_bytes=*/1, /*next_tok=*/-1);
                     hc_term_h_.touch(key, tokens, n);
@@ -1423,6 +1430,7 @@ public:
                             mtp_h_valid_ = true;
                         }
 #endif
+                        if (!cancel_requested()) prompt_guard.commit(n);
                         return hit->next_tok;
                     }
                     try {
@@ -1447,7 +1455,9 @@ public:
                         mtp_h_valid_ = true;
                     }
 #endif
-                    return score_and_sample_from_d_norm();
+                    const int32_t tok = score_and_sample_from_d_norm();
+                    if (!cancel_requested()) prompt_guard.commit(n);
+                    return tok;
                 }
                 // Drop stale term_h if the matching KV snapshot was evicted from hc.cache.
                 hc_term_h_.erase(key, tokens, n);
@@ -1460,22 +1470,35 @@ public:
             hc.last.evaluated > 0 && cur_pos == static_cast<int>(n) &&
             n >= hc.cache.min_tokens() && hc.hist.size() == n && cfg.n_embd > 0) {
             const HostCacheKey key = hc_key();
-            bool has_exact_kv = false;
             if (sampling) {
+                const size_t fallback_prot = hc.last_prompt_snapshot_len;
+                hc_glue::PromptProtectGuard post_guard{hc.last_prompt_snapshot_len};
                 const double t_keep = now_s();
-                const bool saved = hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+                bool already_present = false;
+                const bool saved = hc_glue::save_snapshot(*this, /*next_tok=*/-1, /*protected_prefix_len=*/0, &already_present);
                 if (saved) {
                     hc.last.keep_ms += (now_s() - t_keep) * 1e3;
-                    has_exact_kv = true;
+                    try {
+                        std::vector<float> h_norm(static_cast<size_t>(cfg.n_embd));
+                        with_host_cache_copy_batch(dev.q, [&] {
+                            dev.q.memcpy(h_norm.data(), d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+                        });
+                        hc_term_h_.put(key, hc.hist, std::move(h_norm));
+                    } catch (...) {
+                        try { dev.q.wait(); } catch (...) {}
+                        hc_term_h_.erase(key, hc.hist.data(), hc.hist.size());
+                    }
                 } else {
                     // Never pair this prompt run's hidden row with a pre-existing (e.g. finish_request) KV snapshot.
                     hc_term_h_.erase(key, tokens, n);
                 }
-            } else {
-                const HostCacheEntry* exact = hc.cache.find_longest_prefix(
-                    key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/false);
-                has_exact_kv = (exact && exact->tokens.size() == n);
+                const size_t commit_len = (saved || already_present) ? n : fallback_prot;
+                if (!cancel_requested()) post_guard.commit(commit_len);
+                return next;
             }
+            const HostCacheEntry* exact = hc.cache.find_longest_prefix(
+                key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/false);
+            const bool has_exact_kv = (exact && exact->tokens.size() == n);
             if (has_exact_kv) {
                 try {
                     std::vector<float> h_norm(static_cast<size_t>(cfg.n_embd));
@@ -1485,16 +1508,22 @@ public:
                     hc_term_h_.put(key, hc.hist, std::move(h_norm));
                 } catch (...) {
                     try { dev.q.wait(); } catch (...) {}
+                    hc_term_h_.erase(key, hc.hist.data(), hc.hist.size());
                 }
             }
+            if (cancel_requested()) hc.last_prompt_snapshot_len = 0;
+        } else if (hc.active(hc_wide_slots()) && hc.hist_ok && hc.last.evaluated > 0 && !hc.hist.empty()) {
+            // Drop any orphaned term_h matching a continuation / SWA-ring sequence before finish_request() protects its KV.
+            hc_term_h_.erase(hc_key(), hc.hist.data(), hc.hist.size());
         }
         return next;
     }
     void finish_request() override {
         double finish_keep_ms = 0.0;
+        const size_t prot = hc.last_prompt_snapshot_len;
         if (hc.hist_ok && hc.active(hc_wide_slots())) {
             const auto t0 = std::chrono::steady_clock::now();
-            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1)) {
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) {
                 // Drop any orphaned prompt hidden row before pairing this decode-history KV snapshot with anything.
                 hc_term_h_.erase(hc_key(), hc.hist.data(), hc.hist.size());
             }
@@ -1504,11 +1533,11 @@ public:
             std::fprintf(stderr,
                          "[Gemma4-HC] req_done: pos=%d swa_tail=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
                          "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
-                         "evictions=%zu skips_oversize=%zu\n",
+                         "evictions=%zu skips_oversize=%zu skips_protected=%zu prot_len=%zu\n",
                          cur_pos, hc_swa_tail ? 1 : 0, hc.last.restored, hc.last.evaluated, hc.last.restore_ms,
                          hc.last.keep_ms, finish_keep_ms, hc.cache.entry_count(), hc.cache.used_bytes(),
                          hc.cache.max_bytes(), hc.cache.hits(), hc.cache.misses(), hc.cache.evictions(),
-                         hc.cache.skips_oversize());
+                         hc.cache.skips_oversize(), hc.cache.skips_protected(), prot);
         }
 #ifndef B70_XE_LPG
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {

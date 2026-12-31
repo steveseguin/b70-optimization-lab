@@ -866,6 +866,7 @@ public:
             (q8_kv && mode == int(QualityMode::Lossless)) ||
             (tied_emb_q8p_ && mode == int(QualityMode::Lossless))) return false;
         quality_mode_ = static_cast<QualityMode>(mode);
+        hc.last_prompt_snapshot_len = 0;
         print_q8p_banner();
         return true;
     }
@@ -931,7 +932,13 @@ public:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
-        if (!seq_had_picture_ && hc.active(1)) (void)lfm3_save_snapshot(/*next_tok=*/-1, last_cut_len_);
+        if (!seq_had_picture_ && hc.active(1)) {
+            const size_t prot = last_cut_len_ ? last_cut_len_ : hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (lfm3_save_snapshot(/*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(current_pos(), finish_keep_ms, prot);
+        }
     }
 
     // ---- Wave-16P: LFM2-VL pictures (--vision <mmproj.gguf>, clip.projector_type lfm2 / lfm2v) ----
@@ -1294,7 +1301,8 @@ private:
 
     // hc_glue::save_snapshot for this one-rank graph. The saved entry holding the first protected_prefix_len tokens is
     // never evicted to make room: the new snapshot is skipped instead when the budget cannot hold both.
-    bool lfm3_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
+    bool lfm3_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
         if (last_req_cancelled()) return false;   // finish_request() of a cancelled request
         if (!hc.active(1) || !hc.hist_ok) return false;
         const int pos = current_pos();
@@ -1305,8 +1313,14 @@ private:
         HostCacheEntry entry;
         try {
             total = hc_visit(0, pos, [](void*, size_t, size_t, bool) noexcept {});
-            if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok, protected_prefix_len))
+            const size_t ov_before = hc.cache.skips_oversize();
+            const size_t pr_before = hc.cache.skips_protected();
+            if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok, protected_prefix_len)) {
+                if (already_present && total > 0 &&
+                    hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                    *already_present = true;
                 return false;
+            }
             entry.key = key;
             entry.tokens = hc.hist;
             entry.next_tok = next_tok;
@@ -1334,22 +1348,29 @@ private:
         hc.last = {};
         set_last_prefill_cancelled(false);
         last_cut_len_ = 0;
-        // Clear last_cut_len_ on any cancel or thrown exception so finish_request() never protects a stale cut.
+        // Clear both lengths on any cancel or thrown exception so finish_request() never protects a stale cut or prompt.
         struct CutGuard {
             size_t& cut;
+            size_t& prompt;
+            size_t prompt_len = 0;
             bool commit = false;
-            ~CutGuard() { if (!commit) cut = 0; }
-        } cut_guard{last_cut_len_};
+            ~CutGuard() {
+                if (!commit) cut = 0;
+                prompt = commit ? prompt_len : 0;
+            }
+        } cut_guard{last_cut_len_, hc.last_prompt_snapshot_len};
         if (!tokens || n == 0) return -1;
         const int cur = current_pos();
+        if (cur == 0) hc.last_prompt_snapshot_len = 0;
+        const size_t prev_prompt_len = hc.last_prompt_snapshot_len;
         if (n > static_cast<size_t>(std::max(0, max_ctx - cur)))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         const int eff_chunk = std::max(1, std::min(max_chunk, MAX_PREFILL_CHUNK));
-        // Before the lookup: a full hit runs no chunk, and finish_request() must still protect the cut.
+        // Verify residency before protecting derived_cut so an evicted cut falls back to last_prompt_snapshot_len.
         const size_t derived_cut = (hc.active(1) && cur == 0)
                                        ? lfm3_hc::derive_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens())
                                        : 0;
-        last_cut_len_ = derived_cut;
+        last_cut_len_ = 0;
         size_t restored = 0;
         int32_t next_tok = -1;
         // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
@@ -1378,6 +1399,16 @@ private:
                 }
             }
         }
+        if (derived_cut > 0) {
+            if (restored == derived_cut) {
+                last_cut_len_ = derived_cut;
+            } else if (restored > derived_cut) {
+                const HostCacheEntry* cut_hit = hc.cache.find_longest_prefix(
+                    hc_key(), tokens, derived_cut, /*touch=*/true, /*allow_exact_without_next=*/true);
+                if (cut_hit && cut_hit->tokens.size() == derived_cut) last_cut_len_ = derived_cut;
+            }
+        }
+        cut_guard.prompt_len = (cur == 0) ? restored : prev_prompt_len;
         if (restored < n) {
             struct FutureGuard {
                 Lfm3Graph& g;
@@ -1397,8 +1428,13 @@ private:
                 if (cut > 0 && off == cut && hc.active(1) && !cancel_requested() &&
                     static_cast<size_t>(current_pos()) == cut) {
                     const double t0 = now_s();
-                    if (lfm3_save_snapshot(/*next_tok=*/-1, /*protected_prefix_len=*/0))
-                        hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    bool cut_already = false;
+                    const bool cut_saved = lfm3_save_snapshot(/*next_tok=*/-1, /*protected_prefix_len=*/0, &cut_already);
+                    if (cut_saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    if (cut_saved || cut_already) {
+                        last_cut_len_ = derived_cut;
+                        cut_guard.prompt_len = derived_cut;
+                    }
                 }
             }
             if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
@@ -1411,13 +1447,15 @@ private:
             // A sampled or constrained pick is never stored (next_tok = -1), as in hc_glue::prefill.
             if (hc.active(1) && static_cast<size_t>(current_pos()) == static_cast<size_t>(cur) + n) {
                 const double t0 = now_s();
-                if (lfm3_save_snapshot(sampling ? -1 : next_tok, last_cut_len_))
-                    hc.last.keep_ms += (now_s() - t0) * 1e3;
+                bool already_present = false;
+                const bool saved = lfm3_save_snapshot(sampling ? -1 : next_tok, last_cut_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                if (saved || already_present) cut_guard.prompt_len = static_cast<size_t>(current_pos());
             }
         }
         hc.last.restored = restored;
         hc.last.evaluated = n - restored;
-        cut_guard.commit = true;
+        if (!cancel_requested()) cut_guard.commit = true;
         return next_tok;
     }
 

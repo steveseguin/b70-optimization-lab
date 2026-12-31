@@ -56,7 +56,9 @@ concept ChecksSnapshots = requires(G& g, const HostCacheEntry* hit, HostCacheEnt
 
 // Rows [0, ids.size()) of the slot that `view` shows, into the cache. False: not saved, and nothing lost.
 template <ChecksSnapshots G, class View>
-bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect, View&& view) {
+bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect, View&& view,
+               bool* already_present = nullptr) {
+    if (already_present) *already_present = false;
     GraphHostCache& hc = g.hc;
     const int pos = static_cast<int>(ids.size());
     if (!hc.active(g.hc_wide_slots()) || pos <= 0 || pos > g.hc_max_ctx() || ids.size() < hc.cache.min_tokens()) return false;
@@ -72,7 +74,14 @@ bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t p
             rank_bytes[static_cast<size_t>(r)] = rb;
             total += rb;
         }
-        if (!hc.cache.prepare_slot(key, ids.data(), ids.size(), total, next_tok, protect)) return false;
+        const size_t ov_before = hc.cache.skips_oversize();
+        const size_t pr_before = hc.cache.skips_protected();
+        if (!hc.cache.prepare_slot(key, ids.data(), ids.size(), total, next_tok, protect)) {
+            if (already_present && total > 0 &&
+                hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                *already_present = true;
+            return false;
+        }
         entry.key = key;
         entry.tokens = ids;
         entry.next_tok = next_tok;
@@ -101,10 +110,11 @@ bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t p
 
 // The rules of the unchecked save_snapshot().
 template <ChecksSnapshots G>
-bool save_snapshot(G& g, int32_t next_tok) {
+bool save_snapshot(G& g, int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+    if (already_present) *already_present = false;
     const GraphHostCache& hc = g.hc;
     if (g.last_req_cancelled() || !hc.hist_ok || hc.hist.size() != static_cast<size_t>(std::max(0, g.current_pos()))) return false;
-    return save_rows(g, hc.hist, next_tok, 0, [](auto&& copy) { copy(); });
+    return save_rows(g, hc.hist, next_tok, protected_prefix_len, [](auto&& copy) { copy(); }, already_present);
 }
 
 // The rules of the unchecked prefill(). A snapshot that changed in memory is a miss (with B70_RAM_INTEGRITY_STRICT=1 an error).
@@ -115,6 +125,10 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
     mark_prefill_cancelled(g, false);
     if (!tokens || n == 0) return -1;
     const int cur = g.current_pos();
+    const size_t prev_prompt_len = (cur == 0) ? 0 : hc.last_prompt_snapshot_len;
+    if (cur == 0) hc.last_prompt_snapshot_len = 0;
+    PromptProtectGuard prompt_guard{hc.last_prompt_snapshot_len};
+    size_t commit_len = (cur == 0) ? 0 : prev_prompt_len;
     if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
         throw std::runtime_error("Context limit exceeded (" + std::to_string(g.hc_max_ctx()) + ")");
     const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
@@ -137,7 +151,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             g.on_serial_restore(*hit);
             hc.last.restore_ms = (now_s() - t0) * 1e3;
             restored = hit->tokens.size();
-            if (restored == n) next_tok = hit->next_tok;
+            if (restored == n) {
+                if (cancel_polled(g)) {
+                    mark_prefill_cancelled(g, true);
+                    hc.last.restored = restored;
+                    hc.last.evaluated = 0;
+                    return -1;
+                }
+                next_tok = hit->next_tok;
+            }
+            commit_len = restored;
         }
     }
     if (restored < n) {
@@ -170,11 +193,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
         }();
         if (hc.active(g.hc_wide_slots()) && !graph_saves) {
             const double t0 = now_s();
-            if (save_snapshot(g, sampling ? -1 : next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            // No protection here: the longer prompt of the next turn may replace the one of this turn.
+            bool already_present = false;
+            const bool saved = save_snapshot(g, sampling ? -1 : next_tok, /*protected_prefix_len=*/0, &already_present);
+            if (saved) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            if (saved || already_present) commit_len = static_cast<size_t>(g.current_pos());
         }
     }
     hc.last.restored = restored;
     hc.last.evaluated = n - restored;
+    if (!cancel_polled(g)) prompt_guard.commit(commit_len);
     return next_tok;
 }
 
@@ -916,6 +944,7 @@ public:
         const auto next = static_cast<QualityMode>(mode);
         if (!decode_wire_allowed(decode_wire_, next)) return false;
         quality_mode_ = next;
+        hc.last_prompt_snapshot_len = 0;
         return true;
     }
     const char* decode_wire_active() const override {
@@ -990,7 +1019,13 @@ public:
     std::optional<PrefixCkptArmed> armed_ckpt_;  // staged by PC load; the next prefill consumes or drops it
     void finish_request() override {
         prof_.report();
-        if (hc.active(hc_wide_slots())) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (hc.active(hc_wide_slots())) {
+            const size_t prot = hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
     }
     int hc_wide_slots() const noexcept { return hc_env_slots(); }
     int hc_max_ctx() const noexcept { return slot_ctx; }

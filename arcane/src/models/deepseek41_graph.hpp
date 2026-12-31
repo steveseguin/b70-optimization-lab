@@ -3028,6 +3028,7 @@ class DeepSeek41Graph final : public ModelGraph {
             state_valid = false;   // layout_valid stays false: no chunk or reset() runs on a mixed layout
             hc.invalidate();
             last_lcp_snapshot_len_ = 0;
+            hc.last_prompt_snapshot_len = 0;
             std::rethrow_exception(failure);
         }
         layout_valid = true;
@@ -9178,6 +9179,7 @@ private:
         clear_next_qkv_i8();
         hc.invalidate();
         last_lcp_snapshot_len_ = 0;   // no snapshot of a partly written state
+        hc.last_prompt_snapshot_len = 0;
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
@@ -9763,6 +9765,7 @@ private:
 
     void finish_reset() {
         last_lcp_snapshot_len_ = 0;
+        hc.last_prompt_snapshot_len = 0;
         hc_width_ = 0;
         for (auto& d : devs) d.q.wait_and_throw();
         for (size_t ri = 0; ri < devs.size() && ri < ranks.size(); ++ri)
@@ -10163,6 +10166,7 @@ public:
                     state_valid = false;
                     hc.invalidate();
                     last_lcp_snapshot_len_ = 0;
+                    hc.last_prompt_snapshot_len = 0;
                     throw;
                 }
             }
@@ -10173,11 +10177,13 @@ public:
             if (!f32_shadows_valid_) {
                 hc.invalidate();
                 last_lcp_snapshot_len_ = 0;
+                hc.last_prompt_snapshot_len = 0;
                 return false;
             }
         } else if (!free_f32_shadows()) {
             hc.invalidate();
             last_lcp_snapshot_len_ = 0;
+            hc.last_prompt_snapshot_len = 0;
             return false;
         }
         const int prev_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
@@ -10188,8 +10194,11 @@ public:
         speed_mode_ = want_speed;
         speed_topk_ = next_topk;
         speed_delta_ = next_delta;
-        if (changed)
+        if (changed) {
+            last_lcp_snapshot_len_ = 0;
+            hc.last_prompt_snapshot_len = 0;
             for (int s = 0; s < wide_slots_; ++s) clear_slot_lcp(s);
+        }
         // Wave-23K: auto DDTree follows the committed mode (Balanced / Speed only); cur_pos == 0 here, so no tree
         // verify is in flight.
         ddtree_ = dsv41_graph_detail::resolve_dsv41_ddtree_enabled(
@@ -10246,7 +10255,13 @@ public:
     }
     void finish_request() override {
         if (wide_slots_ > 1) return;
-        if (hc.active(1)) (void)dsv41_save_snapshot(-1, last_lcp_snapshot_len_);
+        const size_t prot = last_lcp_snapshot_len_ ? last_lcp_snapshot_len_ : hc.last_prompt_snapshot_len;
+        if (hc.active(1)) {
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (dsv41_save_snapshot(-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
     }
 
     // Prefill tokens[span_begin, span_end) as if span_end were the end of the prompt: the causal cone, the DSpark tap
@@ -10279,6 +10294,7 @@ public:
     void check_cache_speed_delta() {
         if (speed_mode_) {
             if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) {
+                last_lcp_snapshot_len_ = 0;
                 hc.invalidate();
                 hc.cache.clear();
             }
@@ -10293,6 +10309,9 @@ public:
         if (!tokens || n == 0) return -1;
         const bool cur_pos_was_zero = (cur_pos == 0);
         if (cur_pos_was_zero) last_lcp_snapshot_len_ = 0;
+        if (cur_pos_was_zero) hc.last_prompt_snapshot_len = 0;
+        const size_t prev_prompt_len = hc.last_prompt_snapshot_len;
+        hc_glue::PromptProtectGuard prompt_guard{hc.last_prompt_snapshot_len};
         if (n > size_t(std::max(0, max_ctx - cur_pos)))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         const size_t width = size_t(std::clamp(max_chunk_in, 1, chunk_cap));
@@ -10330,6 +10349,7 @@ public:
             : 0;
         if (lcp_on && hc.active(1) && cur_pos_was_zero) prefix_lcp_.record(tokens, n);
         size_t saved_lcp = 0;
+        size_t commit_len = cur_pos_was_zero ? restored : prev_prompt_len;
         if (restored < n) {
             struct FutureGuard {
                 DeepSeek41Graph& g;
@@ -10358,13 +10378,17 @@ public:
             // Keep the new checkpoint (or restored prefix set above) resident through the full-prompt save below and
             // finish_request's save. A continuation (cur_pos > 0) keeps its fresh prefill's prefix.
             if (lcp_on && saved_lcp) last_lcp_snapshot_len_ = saved_lcp;
-            if (hc.active(1) && !sampling) {
+            if (hc.active(1)) {
                 const double kt0 = now_s();
-                if (dsv41_save_snapshot(next_tok, last_lcp_snapshot_len_)) hc.last.keep_ms += (now_s() - kt0) * 1e3;
+                bool already_present = false;
+                const bool saved = dsv41_save_snapshot(sampling ? -1 : next_tok, last_lcp_snapshot_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - kt0) * 1e3;
+                if (saved || already_present) commit_len = static_cast<size_t>(cur_pos);
             }
         }
         hc.last.restored = restored;
         hc.last.evaluated = n - restored;
+        if (!hc_glue::cancel_polled(*this)) prompt_guard.commit(commit_len);
         return next_tok;
     }
 
@@ -10595,10 +10619,12 @@ public:
     }
 
     // protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
-    bool dsv41_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
+    bool dsv41_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
+        if (last_req_cancelled()) return false;   // finish_request() of a cancelled request
         if (wide_slots_ != 1 || !hc.active(1) || !hc.hist_ok || (balanced_mode_ && hc_width_ == kMixedWidth))
             return false;
-        return save_snapshot_impl(0, hc.hist, next_tok, protected_prefix_len);
+        return save_snapshot_impl(0, hc.hist, next_tok, protected_prefix_len, already_present);
     }
 
     bool dsv41_save_slot_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
@@ -10611,7 +10637,8 @@ public:
     }
 
     bool save_snapshot_impl(int slot, const std::vector<int32_t>& history, int32_t next_tok,
-                            size_t protected_prefix_len) {
+                            size_t protected_prefix_len, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
         using namespace dsv41_graph_detail;
         const int pos = slot_pos_[slot];
         if (!state_valid || pos <= 0 || pos > max_ctx ||
@@ -10628,8 +10655,15 @@ public:
                 total += sizes[r];
             }
             entry.key = hc_key();
+            const size_t ov_before = hc.cache.skips_oversize();
+            const size_t pr_before = hc.cache.skips_protected();
             if (!hc.cache.prepare_slot(entry.key, history.data(), history.size(), total, next_tok,
-                                       protected_prefix_len)) return false;
+                                       protected_prefix_len)) {
+                if (already_present && total > 0 &&
+                    hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                    *already_present = true;
+                return false;
+            }
             entry.tokens = history;
             entry.next_tok = next_tok;
             entry.rank_blobs.resize(size_t(n_ranks_));

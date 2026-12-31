@@ -2264,6 +2264,7 @@ public:
         if (cur_pos != 0 || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
         set_weight_quality_layout(static_cast<QualityMode>(mode));
         quality_mode = static_cast<QualityMode>(mode);
+        hc.last_prompt_snapshot_len = 0;
         return true;
     }
 
@@ -2329,7 +2330,13 @@ public:
     }
     void finish_request() override {
         // With a Talker the serve loop never restores a prefix (its rows would have no hidden states): save none either.
-        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) {
+            const size_t prot = hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
