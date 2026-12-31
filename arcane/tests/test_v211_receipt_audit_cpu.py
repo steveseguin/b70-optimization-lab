@@ -1406,6 +1406,119 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             _, _, bad_f, _ = audit.check_arithmetic(bad)
             self.assertTrue(any(f.location == "$.rung_252k.t2_vs_t1_ttft_speedup_x" for f in bad_f))
 
+    def test_wave_fl_799_cross_copy_telemetry_equality_t0_and_non_numeric_flat_speedups(self) -> None:
+        """#799 latest comment: cross-copy telemetry equality keyed by req_id, reject t0 & non-numeric flat speedups."""
+        ep6_path = REPO_ROOT / "results" / "dsv41-ep6-256k-504k-805-verified-turind8.json"
+        ep4_path = REPO_ROOT / "results" / "dsv41-ep4-64k-252k-805-verified-turind8.json"
+        for real_p, rel_p in (
+            (ep6_path, "results/dsv41-ep6-256k-504k-805-verified-turind8.json"),
+            (ep4_path, "results/dsv41-ep4-64k-252k-805-verified-turind8.json"),
+        ):
+            if real_p.is_file():
+                res = audit.audit_receipt_file(real_p, rel_p)
+                self.assertEqual(res.error_count, 0, f"{rel_p} must pass cleanly: {res.all_findings}")
+                self.assertTrue(
+                    any(v["metric"] == "cross_copy_telemetry_eq_trace" for v in res.verified_metrics),
+                    f"{rel_p} must verify cross_copy_telemetry_eq_trace",
+                )
+
+        if ep6_path.is_file():
+            base_doc = json.loads(ep6_path.read_text(encoding="utf-8"))
+
+            # 1) Exact #799 auditor counterexample: mutate ONLY rung_504k.turns[0] cache telemetry
+            #    (internally consistent per-row, contradictory to all_turns_trace[1]) -> MUST FAIL CLOSED!
+            mut_copy = json.loads(json.dumps(base_doc))
+            mut_copy["rung_504k"]["turns"][0]["cached_tokens"] = 498636
+            mut_copy["rung_504k"]["turns"][0]["cached_pct"] = 100.0
+            mut_copy["rung_504k"]["turns"][0]["x_arcane_prefix_restored"] = "498636"
+            _, _, f_mut, _ = audit.check_arithmetic(mut_copy)
+            locs = {f.location for f in f_mut}
+            for must_flag in (
+                "$.rung_504k.turns[0].cached_tokens",
+                "$.rung_504k.turns[0].cached_pct",
+                "$.rung_504k.turns[0].x_arcane_prefix_restored",
+            ):
+                self.assertIn(must_flag, locs, f"Expected cross-copy error on {must_flag}")
+
+            # 2) Mutating cold_audit_turn vs all_turns_trace[0] MUST FAIL CLOSED!
+            mut_cold = json.loads(json.dumps(base_doc))
+            mut_cold["rung_256k"]["cold_audit_turn"]["ttft_ms"] = 12345.0
+            _, _, f_cold, _ = audit.check_arithmetic(mut_cold)
+            self.assertTrue(any(f.location == "$.rung_256k.cold_audit_turn.ttft_ms" for f in f_cold))
+
+            # 3) Duplicate req_id in all_turns_trace or missing row from turns MUST FAIL CLOSED!
+            mut_dup = json.loads(json.dumps(base_doc))
+            mut_dup["rung_256k"]["all_turns_trace"].append(dict(mut_dup["rung_256k"]["all_turns_trace"][1]))
+            _, _, f_dup, _ = audit.check_arithmetic(mut_dup)
+            self.assertTrue(any("Duplicate req_id" in f.message for f in f_dup))
+
+            mut_missing = json.loads(json.dumps(base_doc))
+            mut_missing["rung_256k"]["turns"].pop()
+            _, _, f_miss, _ = audit.check_arithmetic(mut_missing)
+            self.assertTrue(any("missing from" in f.message for f in f_miss))
+
+            # 4) Reject t0_vs_t1_ttft_speedup_x (never allow negative index trace[-1]!)
+            mut_t0 = json.loads(json.dumps(base_doc))
+            mut_t0["rung_256k"]["t0_vs_t1_ttft_speedup_x"] = 122.19
+            _, _, f_t0, _ = audit.check_arithmetic(mut_t0)
+            self.assertTrue(any(f.location == "$.rung_256k.t0_vs_t1_ttft_speedup_x" for f in f_t0))
+
+            # 5) Validate asserted flat speedups independently of numeric type (reject str / bool / <= 0)
+            for label, bad_val in (("string", "127.55x"), ("bool", True), ("zero", 0.0), ("neg", -2.0)):
+                with self.subTest(bad_flat_speedup=label):
+                    mut_bad = json.loads(json.dumps(base_doc))
+                    mut_bad["rung_256k"]["t2_vs_t1_ttft_speedup_x"] = bad_val
+                    _, _, f_bad, _ = audit.check_arithmetic(mut_bad)
+                    self.assertTrue(
+                        any(f.location == "$.rung_256k.t2_vs_t1_ttft_speedup_x" for f in f_bad),
+                        f"Non-numeric/invalid flat speedup {label}={bad_val!r} must fail closed",
+                    )
+
+    def test_wave_fl_wavefg_and_wavefa_wavefi_receipts_and_md_table_hygiene(self) -> None:
+        """Wave FL: newest TurinD8 Wave FG (#804/#810) and Wave FA/FI receipts pass --strict & render cleanly."""
+        fg_rel = "results/wavefg-live-804-810-verify-turind8.json"
+        fafi_rel = "results/wavefa-wavefi-live-card4-verify-turind8.json"
+        fg_path = REPO_ROOT / fg_rel
+        fafi_path = REPO_ROOT / fafi_rel
+        pairs: list[tuple[Path, str]] = []
+        if fg_path.is_file():
+            pairs.append((fg_path, fg_rel))
+        if fafi_path.is_file():
+            pairs.append((fafi_path, fafi_rel))
+        if not pairs:
+            self.skipTest("Wave FG / FA-FI TurinD8 receipts not present in checkout")
+
+        rep = audit.run_audit(pairs, "wave-fl-unit")
+        self.assertTrue(rep["summary"]["all_clean"], f"Expected 0 findings, got: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertEqual(rep["summary"]["vision_violations"], 0)
+
+        md = audit.render_summary_markdown(rep)
+        self.assertEqual(audit.scan_path_leaks({"md": md}), [])
+        if fg_path.is_file():
+            self.assertEqual(
+                audit.classify_receipt(fg_rel),
+                "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            )
+            self.assertIn(f"`{fg_rel}`", md)
+            self.assertIn("Wave FG Live #804 #11 & #810 #3 Seals (Cards 4..5)", md)
+            self.assertIn("auto_switch single-slot replaces Card-4 Omni onto Card-0 LOSSLESS", md)
+        if fafi_path.is_file():
+            self.assertEqual(
+                audit.classify_receipt(fafi_rel),
+                "Packaging (env -i), Graceful SIGTERM & #804 Budget",
+            )
+            self.assertIn(f"`{fafi_rel}`", md)
+            self.assertIn("Wave FA Video Policies & Wave FI Clean-Machine env -i (Card 4)", md)
+            self.assertIn("vision_speed_claims=false", md)
+
+        # Verify every Wave 8 highlight table row has exact 4 columns (5 '|' delimiters, zero unescaped pipes!)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Detailed Findings")
+        for line in md[hl_start:hl_end].splitlines():
+            if line.startswith("| `results/"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table row (pipe leak): {line}")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

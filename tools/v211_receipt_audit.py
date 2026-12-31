@@ -68,8 +68,8 @@ _FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
 
 # Category rules in priority order for Wave 8 release-notes grouping.
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
-    ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "autoclamp", "sigterm", "env-i", "waveel")),
+    ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "wavefg", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
+    ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "wavefa-wavefi", "wavefi", "autoclamp", "sigterm", "env-i", "waveel")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
     ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
     ("#668 DeepSeek-V4.1 1M/8M", ("668", "1m", "8m", "504k-agent")),
@@ -954,6 +954,383 @@ def _verify_close(
         )
 
 
+_SHARED_TURN_TELEMETRY_KEYS: tuple[str, ...] = (
+    "req_id",
+    "label",
+    "turn",
+    "http_status",
+    "pass",
+    "finish_reason",
+    "prompt_tokens",
+    "cached_tokens",
+    "cached_pct",
+    "x_arcane_prefix_restored",
+    "completion_tokens",
+    "ttft_ms",
+    "decode_span_ms",
+    "total_ms",
+    "sustained_decode_tok_s_excl_first",
+    "response_text",
+    "content",
+    "tool_name",
+    "tool_args",
+)
+
+
+def _telemetry_values_equal(a: Any, b: Any) -> bool:
+    """Strict type-safe equality for cross-copy turn telemetry (bool != int; finite floats exact to 1e-9)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if _is_int(a) and _is_int(b):
+        return int(a) == int(b)
+    if _is_num(a) and _is_num(b):
+        return abs(float(a) - float(b)) <= 1e-9
+    return type(a) is type(b) and a == b
+
+
+def _canonical_rung_turns(node: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Return canonical 1-indexed turn map used identically by arithmetic checks and --summary-md headlines."""
+    trace = node.get("all_turns_trace")
+    if isinstance(trace, list) and trace and all(isinstance(r, dict) for r in trace):
+        return {idx + 1: row for idx, row in enumerate(trace)}
+
+    cold = node.get("cold_audit_turn")
+    turns = node.get("turns")
+    if isinstance(cold, dict) and isinstance(turns, list) and all(isinstance(r, dict) for r in turns):
+        out: dict[int, dict[str, Any]] = {1: cold}
+        for idx, row in enumerate(turns):
+            out[idx + 2] = row
+        return out
+
+    if isinstance(turns, list) and turns and all(isinstance(r, dict) for r in turns):
+        out = {}
+        for idx, row in enumerate(turns):
+            tnum = row.get("turn") if _is_int(row.get("turn")) and int(row["turn"]) >= 1 else idx + 1
+            out[int(tnum)] = row
+        return out
+    return {}
+
+
+def _check_single_turn_arithmetic(
+    t: dict[str, Any],
+    tloc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Validate single-turn timing, sustained decode, cached_tokens bounds, and cached_pct."""
+    ttft_ms = t.get("ttft_ms")
+    dec_ms = t.get("decode_span_ms")
+    total_ms = t.get("total_ms")
+    if _is_num(ttft_ms) and _is_num(dec_ms) and _is_num(total_ms):
+        recomp_total = float(ttft_ms) + float(dec_ms)
+        _verify_close(
+            float(total_ms),
+            recomp_total,
+            max(1.0, 0.01 * abs(float(total_ms))),
+            f"{tloc}.total_ms",
+            "turn_total_ms",
+            "ttft_ms + decode_span_ms",
+            stats,
+            findings,
+            verified,
+        )
+
+    if "sustained_decode_tok_s_excl_first" in t and _is_num(t["sustained_decode_tok_s_excl_first"]):
+        rep_dec = float(t["sustained_decode_tok_s_excl_first"])
+        ct = _extract_req_completion_tokens(t)
+        if ct is None or ct <= 1 or not _is_num(dec_ms) or float(dec_ms) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{tloc}.sustained_decode_tok_s_excl_first",
+                    message=(
+                        f"Asserted sustained_decode_tok_s_excl_first={rep_dec} has invalid "
+                        f"completion_tokens ({ct}) or decode_span_ms ({dec_ms})"
+                    ),
+                    details={"reported": rep_dec, "completion_tokens": ct, "decode_span_ms": dec_ms},
+                )
+            )
+        else:
+            recomp_dec = (ct - 1) / (float(dec_ms) / 1000.0)
+            _verify_close(
+                rep_dec,
+                recomp_dec,
+                max(0.1, 0.005 * abs(rep_dec)),
+                f"{tloc}.sustained_decode_tok_s_excl_first",
+                "turn_sustained_decode_tok_s",
+                f"({ct}-1)/({float(dec_ms):.2f}ms/1000)",
+                stats,
+                findings,
+                verified,
+            )
+
+    # #799 comment #4: validate 0 <= cached_tokens <= prompt_tokens whenever cached_tokens
+    # is asserted, INDEPENDENT of whether cached_pct is numeric, null, or omitted, and reject
+    # non-numeric non-null cached_pct values (e.g. strings/booleans).
+    pt = _extract_req_prompt_tokens(t)
+    has_ctok = "cached_tokens" in t and t.get("cached_tokens") is not None
+    ctok = t.get("cached_tokens")
+    ctok_valid = False
+    if has_ctok:
+        stats["checks"] += 1
+        if not _is_int(ctok) or int(ctok) < 0 or pt is None or pt < 0 or int(ctok) > pt:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{tloc}.cached_tokens",
+                    message=(
+                        f"Asserted cached_tokens={ctok!r} violates bounds against prompt_tokens ({pt!r}); "
+                        "must be an integer satisfying 0 <= cached_tokens <= prompt_tokens"
+                    ),
+                    details={"cached_tokens": ctok, "prompt_tokens": pt},
+                )
+            )
+        else:
+            ctok_valid = True
+            stats["passed"] += 1
+            verified.append({
+                "location": f"{tloc}.cached_tokens",
+                "metric": "turn_cached_tokens_bounds",
+                "reported": int(ctok),
+                "recomputed": int(ctok),
+            })
+
+    if "cached_pct" in t and t["cached_pct"] is not None:
+        raw_cp = t["cached_pct"]
+        if not _is_num(raw_cp):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{tloc}.cached_pct",
+                    message=f"Asserted non-numeric cached_pct={raw_cp!r} (must be finite number or null)",
+                    details={"reported": raw_cp},
+                )
+            )
+        else:
+            rep_cp = float(raw_cp)
+            if (
+                pt is None
+                or pt <= 0
+                or not ctok_valid
+                or rep_cp < 0.0
+                or rep_cp > 100.0 + 1e-6
+            ):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{tloc}.cached_pct",
+                        message=(
+                            f"Asserted cached_pct={rep_cp} has invalid or out-of-range "
+                            f"prompt_tokens ({pt}) / cached_tokens ({ctok}; must satisfy 0 <= cached_tokens <= prompt_tokens)"
+                        ),
+                    )
+                )
+            else:
+                recomp_cp = 100.0 * int(ctok) / pt
+                _verify_close(
+                    rep_cp,
+                    recomp_cp,
+                    0.15,
+                    f"{tloc}.cached_pct",
+                    "turn_cached_pct",
+                    f"100*{ctok}/{pt}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+
+def _check_rung_cross_copy_consistency(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Enforce exact cross-copy telemetry equality across all_turns_trace, cold_audit_turn, and turns (#799)."""
+    trace_raw = node.get("all_turns_trace")
+    if not isinstance(trace_raw, list):
+        return
+
+    cold_raw = node.get("cold_audit_turn")
+    turns_raw = node.get("turns")
+    has_copies = isinstance(cold_raw, dict) or isinstance(turns_raw, list)
+    if not has_copies:
+        return
+
+    # 1. Index all_turns_trace by unique non-empty req_id
+    trace_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    for idx, row in enumerate(trace_raw):
+        rloc = f"{loc}.all_turns_trace[{idx}]"
+        if not isinstance(row, dict):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=rloc,
+                    message=f"all_turns_trace[{idx}] is not an object (got {type(row).__name__})",
+                )
+            )
+            continue
+        rid = row.get("req_id")
+        stats["checks"] += 1
+        if not isinstance(rid, str) or not rid.strip():
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{rloc}.req_id",
+                    message=f"Missing or invalid req_id in all_turns_trace[{idx}]: {rid!r}",
+                )
+            )
+            continue
+        if rid in trace_by_id:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{rloc}.req_id",
+                    message=f"Duplicate req_id {rid!r} in all_turns_trace (first at {trace_by_id[rid][0]})",
+                )
+            )
+            continue
+        stats["passed"] += 1
+        trace_by_id[rid] = (rloc, row)
+
+    # 2. Index copy rows (cold_audit_turn + turns) by unique non-empty req_id
+    copy_entries: list[tuple[str, Any]] = []
+    if cold_raw is not None:
+        copy_entries.append((f"{loc}.cold_audit_turn", cold_raw))
+    if isinstance(turns_raw, list):
+        for idx, row in enumerate(turns_raw):
+            copy_entries.append((f"{loc}.turns[{idx}]", row))
+
+    copy_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    for cloc, row in copy_entries:
+        if not isinstance(row, dict):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=cloc,
+                    message=f"Cross-copy turn row at {cloc} is not an object (got {type(row).__name__})",
+                )
+            )
+            continue
+        rid = row.get("req_id")
+        stats["checks"] += 1
+        if not isinstance(rid, str) or not rid.strip():
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{cloc}.req_id",
+                    message=f"Missing or invalid req_id in {cloc}: {rid!r}",
+                )
+            )
+            continue
+        if rid in copy_by_id:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{cloc}.req_id",
+                    message=f"Duplicate req_id {rid!r} across cold_audit_turn/turns (first at {copy_by_id[rid][0]})",
+                )
+            )
+            continue
+        stats["passed"] += 1
+        copy_by_id[rid] = (cloc, row)
+
+    # 3. Require exact set equality between all_turns_trace req_ids and {cold_audit_turn} U turns req_ids
+    for rid, (cloc, _) in copy_by_id.items():
+        stats["checks"] += 1
+        if rid not in trace_by_id:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=cloc,
+                    message=f"Copy row req_id={rid!r} is missing from {loc}.all_turns_trace",
+                )
+            )
+        else:
+            stats["passed"] += 1
+
+    for rid, (tloc, _) in trace_by_id.items():
+        stats["checks"] += 1
+        if rid not in copy_by_id:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=tloc,
+                    message=f"Trace row req_id={rid!r} is missing from {loc}.cold_audit_turn / {loc}.turns",
+                )
+            )
+        else:
+            stats["passed"] += 1
+
+    # 4. Require exact equality on EVERY shared telemetry field for each matched req_id
+    for rid, (cloc, crow) in copy_by_id.items():
+        if rid not in trace_by_id:
+            continue
+        tloc, trow = trace_by_id[rid]
+        mismatches: list[str] = []
+        for field_k in _SHARED_TURN_TELEMETRY_KEYS:
+            in_c = field_k in crow
+            in_t = field_k in trow
+            if not in_c and not in_t:
+                continue
+            stats["checks"] += 1
+            if in_c != in_t:
+                mismatches.append(f"{field_k}(copy={crow.get(field_k)!r} vs trace={trow.get(field_k)!r})")
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.{field_k}",
+                        message=(
+                            f"Cross-copy telemetry presence mismatch for req_id={rid!r}: "
+                            f"{cloc} has {field_k}={in_c}, {tloc} has {field_k}={in_t}"
+                        ),
+                    )
+                )
+            elif not _telemetry_values_equal(crow[field_k], trow[field_k]):
+                mismatches.append(f"{field_k}({crow[field_k]!r}!={trow[field_k]!r})")
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.{field_k}",
+                        message=(
+                            f"Cross-copy telemetry mismatch for req_id={rid!r}: "
+                            f"{cloc}.{field_k}={crow[field_k]!r} != {tloc}.{field_k}={trow[field_k]!r}"
+                        ),
+                        details={"req_id": rid, "copy": crow[field_k], "trace": trow[field_k]},
+                    )
+                )
+            else:
+                stats["passed"] += 1
+        if not mismatches:
+            verified.append({
+                "location": cloc,
+                "metric": "cross_copy_telemetry_eq_trace",
+                "reported": rid,
+                "recomputed": rid,
+            })
+
+
 def _check_multiturn_agent_block(
     node: dict[str, Any],
     loc: str,
@@ -961,144 +1338,33 @@ def _check_multiturn_agent_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Verify multi-turn agent receipts (`turns`, `ttft_speedups_vs_t1_cold`, `ttft_speedups_vs_projected_cold`)."""
+    """Verify multi-turn agent receipts (`turns`, `cold_audit_turn`, `all_turns_trace`, and TTFT speedups)."""
     turns = node.get("turns")
-    if not (isinstance(turns, list) and turns and all(isinstance(t, dict) for t in turns)):
+    trace_turns = node.get("all_turns_trace")
+    cold_turn = node.get("cold_audit_turn")
+    has_turns = isinstance(turns, list) and bool(turns) and all(isinstance(t, dict) for t in turns)
+    has_trace = isinstance(trace_turns, list) and bool(trace_turns) and all(isinstance(t, dict) for t in trace_turns)
+    has_cold = isinstance(cold_turn, dict)
+    if not (has_turns or has_trace or has_cold):
         return
 
     turn_by_num: dict[int, dict[str, Any]] = {}
-    for idx, t in enumerate(turns):
-        tloc = f"{loc}.turns[{idx}]"
-        tnum = t.get("turn") if _is_int(t.get("turn")) else idx + 1
-        turn_by_num[int(tnum)] = t
+    if has_turns:
+        for idx, t in enumerate(turns):
+            tloc = f"{loc}.turns[{idx}]"
+            tnum = t.get("turn") if _is_int(t.get("turn")) else idx + 1
+            turn_by_num[int(tnum)] = t
+            _check_single_turn_arithmetic(t, tloc, stats, findings, verified)
 
-        ttft_ms = t.get("ttft_ms")
-        dec_ms = t.get("decode_span_ms")
-        total_ms = t.get("total_ms")
-        if _is_num(ttft_ms) and _is_num(dec_ms) and _is_num(total_ms):
-            recomp_total = float(ttft_ms) + float(dec_ms)
-            _verify_close(
-                float(total_ms),
-                recomp_total,
-                max(1.0, 0.01 * abs(float(total_ms))),
-                f"{tloc}.total_ms",
-                "turn_total_ms",
-                "ttft_ms + decode_span_ms",
-                stats,
-                findings,
-                verified,
-            )
+    if has_cold:
+        _check_single_turn_arithmetic(cold_turn, f"{loc}.cold_audit_turn", stats, findings, verified)
 
-        if "sustained_decode_tok_s_excl_first" in t and _is_num(t["sustained_decode_tok_s_excl_first"]):
-            rep_dec = float(t["sustained_decode_tok_s_excl_first"])
-            ct = _extract_req_completion_tokens(t)
-            if ct is None or ct <= 1 or not _is_num(dec_ms) or float(dec_ms) <= 0.0:
-                stats["checks"] += 1
-                findings.append(
-                    AuditFinding(
-                        check="arithmetic",
-                        severity="error",
-                        location=f"{tloc}.sustained_decode_tok_s_excl_first",
-                        message=(
-                            f"Asserted sustained_decode_tok_s_excl_first={rep_dec} has invalid "
-                            f"completion_tokens ({ct}) or decode_span_ms ({dec_ms})"
-                        ),
-                        details={"reported": rep_dec, "completion_tokens": ct, "decode_span_ms": dec_ms},
-                    )
-                )
-            else:
-                recomp_dec = (ct - 1) / (float(dec_ms) / 1000.0)
-                _verify_close(
-                    rep_dec,
-                    recomp_dec,
-                    max(0.1, 0.005 * abs(rep_dec)),
-                    f"{tloc}.sustained_decode_tok_s_excl_first",
-                    "turn_sustained_decode_tok_s",
-                    f"({ct}-1)/({float(dec_ms):.2f}ms/1000)",
-                    stats,
-                    findings,
-                    verified,
-                )
+    if has_trace:
+        for idx, t in enumerate(trace_turns):
+            _check_single_turn_arithmetic(t, f"{loc}.all_turns_trace[{idx}]", stats, findings, verified)
 
-        # #799 comment #4: validate 0 <= cached_tokens <= prompt_tokens whenever cached_tokens
-        # is asserted, INDEPENDENT of whether cached_pct is numeric, null, or omitted, and reject
-        # non-numeric non-null cached_pct values (e.g. strings/booleans).
-        pt = _extract_req_prompt_tokens(t)
-        has_ctok = "cached_tokens" in t and t.get("cached_tokens") is not None
-        ctok = t.get("cached_tokens")
-        ctok_valid = False
-        if has_ctok:
-            stats["checks"] += 1
-            if not _is_int(ctok) or int(ctok) < 0 or pt is None or pt < 0 or int(ctok) > pt:
-                findings.append(
-                    AuditFinding(
-                        check="arithmetic",
-                        severity="error",
-                        location=f"{tloc}.cached_tokens",
-                        message=(
-                            f"Asserted cached_tokens={ctok!r} violates bounds against prompt_tokens ({pt!r}); "
-                            "must be an integer satisfying 0 <= cached_tokens <= prompt_tokens"
-                        ),
-                        details={"cached_tokens": ctok, "prompt_tokens": pt},
-                    )
-                )
-            else:
-                ctok_valid = True
-                stats["passed"] += 1
-                verified.append({
-                    "location": f"{tloc}.cached_tokens",
-                    "metric": "turn_cached_tokens_bounds",
-                    "reported": int(ctok),
-                    "recomputed": int(ctok),
-                })
-
-        if "cached_pct" in t and t["cached_pct"] is not None:
-            raw_cp = t["cached_pct"]
-            if not _is_num(raw_cp):
-                stats["checks"] += 1
-                findings.append(
-                    AuditFinding(
-                        check="arithmetic",
-                        severity="error",
-                        location=f"{tloc}.cached_pct",
-                        message=f"Asserted non-numeric cached_pct={raw_cp!r} (must be finite number or null)",
-                        details={"reported": raw_cp},
-                    )
-                )
-            else:
-                rep_cp = float(raw_cp)
-                if (
-                    pt is None
-                    or pt <= 0
-                    or not ctok_valid
-                    or rep_cp < 0.0
-                    or rep_cp > 100.0 + 1e-6
-                ):
-                    stats["checks"] += 1
-                    findings.append(
-                        AuditFinding(
-                            check="arithmetic",
-                            severity="error",
-                            location=f"{tloc}.cached_pct",
-                            message=(
-                                f"Asserted cached_pct={rep_cp} has invalid or out-of-range "
-                                f"prompt_tokens ({pt}) / cached_tokens ({ctok}; must satisfy 0 <= cached_tokens <= prompt_tokens)"
-                            ),
-                        )
-                    )
-                else:
-                    recomp_cp = 100.0 * int(ctok) / pt
-                    _verify_close(
-                        rep_cp,
-                        recomp_cp,
-                        0.15,
-                        f"{tloc}.cached_pct",
-                        "turn_cached_pct",
-                        f"100*{ctok}/{pt}",
-                        stats,
-                        findings,
-                        verified,
-                    )
+    # Enforce exact cross-copy equality across all_turns_trace, cold_audit_turn, and turns (#799)
+    _check_rung_cross_copy_consistency(node, loc, stats, findings, verified)
 
     # ttft_speedups_vs_t1_cold (e.g., Wave EC 64K/252K/EP4 & Wave EE 504K)
     sp_cold = node.get("ttft_speedups_vs_t1_cold")
@@ -1107,9 +1373,20 @@ def _check_multiturn_agent_block(
         t1_ttft = float(t1["ttft_ms"]) if isinstance(t1, dict) and _is_num(t1.get("ttft_ms")) else None
         for sk, sval in sp_cold.items():
             m = re.fullmatch(r"t(\d+)_speedup_vs_t1_cold", str(sk))
-            if not m or not _is_num(sval):
+            if not m or sval is None:
                 continue
             tk_num = int(m.group(1))
+            if tk_num < 1 or not _is_num(sval) or float(sval) <= 0.0:
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.ttft_speedups_vs_t1_cold.{sk}",
+                        message=f"Invalid asserted {sk}={sval!r} (turn index must be >= 1 and value must be a finite positive number)",
+                    )
+                )
+                continue
             tk = turn_by_num.get(tk_num)
             tk_ttft = float(tk["ttft_ms"]) if isinstance(tk, dict) and _is_num(tk.get("ttft_ms")) else None
             if t1_ttft is None or t1_ttft <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
@@ -1137,22 +1414,38 @@ def _check_multiturn_agent_block(
                 )
 
     # Flat per-rung t<k>_vs_t1_ttft_speedup_x (e.g., #805-verified EP6 256K/504K & EP4 64K/252K rungs)
-    cold_turn = node.get("cold_audit_turn") if isinstance(node.get("cold_audit_turn"), dict) else None
-    trace_turns = node.get("all_turns_trace") if isinstance(node.get("all_turns_trace"), list) else None
+    # Validate asserted flat speedups independently of numeric type, reject t0 (< 1), and use canonical turns (#799).
+    canonical_turns = _canonical_rung_turns(node)
     for sk, sval in node.items():
         m_flat = re.fullmatch(r"t(\d+)_vs_t1_ttft_speedup_x", str(sk))
-        if not m_flat or not _is_num(sval):
+        if not m_flat or sval is None:
             continue
         tk_num = int(m_flat.group(1))
-        t1_src = cold_turn or (trace_turns[0] if trace_turns and isinstance(trace_turns[0], dict) else turn_by_num.get(1))
+        if tk_num < 1:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{sk}",
+                    message=f"Invalid flat speedup turn index t{tk_num} in {sk}={sval!r} (must be >= 1)",
+                )
+            )
+            continue
+        if not _is_num(sval) or float(sval) <= 0.0:
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{sk}",
+                    message=f"Invalid non-numeric or non-positive asserted {sk}={sval!r}",
+                )
+            )
+            continue
+        t1_src = canonical_turns.get(1)
+        tk_src = canonical_turns.get(tk_num)
         t1_ttft = float(t1_src["ttft_ms"]) if isinstance(t1_src, dict) and _is_num(t1_src.get("ttft_ms")) else None
-        tk_src: dict[str, Any] | None = None
-        if trace_turns and tk_num - 1 < len(trace_turns) and isinstance(trace_turns[tk_num - 1], dict):
-            tk_src = trace_turns[tk_num - 1]
-        elif cold_turn is not None and isinstance(turns, list) and (tk_num - 2) >= 0 and (tk_num - 2) < len(turns) and isinstance(turns[tk_num - 2], dict):
-            tk_src = turns[tk_num - 2]
-        else:
-            tk_src = turn_by_num.get(tk_num)
         tk_ttft = float(tk_src["ttft_ms"]) if isinstance(tk_src, dict) and _is_num(tk_src.get("ttft_ms")) else None
         if t1_ttft is None or t1_ttft <= 0.0 or tk_ttft is None or tk_ttft <= 0.0:
             stats["checks"] += 1
@@ -3847,9 +4140,9 @@ def extract_wave8_highlights(
             r_bits: list[str] = []
             t2_sp = rv.get("t2_vs_t1_ttft_speedup_x")
             t3_sp = rv.get("t3_vs_t1_ttft_speedup_x")
-            r_turns = rv.get("turns") or []
-            t2 = r_turns[0] if len(r_turns) >= 1 and isinstance(r_turns[0], dict) else {}
-            t3 = r_turns[1] if len(r_turns) >= 2 and isinstance(r_turns[1], dict) else {}
+            canon_turns = _canonical_rung_turns(rv)
+            t2 = canon_turns.get(2, {})
+            t3 = canon_turns.get(3, {})
             if _is_num(t2_sp):
                 t2_c = f", {_fmt_num(t2.get('cached_pct'))}% cached" if _is_num(t2.get("cached_pct")) else ""
                 t2_d = f", {_fmt_num(t2.get('sustained_decode_tok_s_excl_first'))} t/s" if _is_num(t2.get("sustained_decode_tok_s_excl_first")) else ""
@@ -4104,7 +4397,94 @@ def extract_wave8_highlights(
             "caveat": "Card-4 omni protocol/correctness only (pre-Wave-2/3 pinned binary; NO vision speed claims)",
         })
 
+    if isinstance(data.get("part1_804_comment_11_strtoll_and_canonical_env"), dict) and isinstance(data.get("part2_810_comment_3_tombstone_and_autoswitch"), dict):
+        p1 = data["part1_804_comment_11_strtoll_and_canonical_env"]
+        p2 = data["part2_810_comment_3_tombstone_and_autoswitch"]
+        c1a = p1.get("case_1a_whitespace_plus_256") if isinstance(p1.get("case_1a_whitespace_plus_256"), dict) else {}
+        c1b = p1.get("case_1b_negative_one_disabled") if isinstance(p1.get("case_1b_negative_one_disabled"), dict) else {}
+        c1c = p1.get("case_1c_bare_source_override_no_planner_mb") if isinstance(p1.get("case_1c_bare_source_override_no_planner_mb"), dict) else {}
+        c2a = p2.get("case_2a_unload_all_tombstone") if isinstance(p2.get("case_2a_unload_all_tombstone"), dict) else {}
+        c2b = p2.get("case_2b_auto_switch_reload") if isinstance(p2.get("case_2b_auto_switch_reload"), dict) else {}
+        sig = c2b.get("daemon_sigterm") if isinstance(c2b.get("daemon_sigterm"), dict) else {}
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        parts = [
+            (
+                f"#804_c11={verd.get('all_3_804_c11_seals_pass')} "
+                f"(+256->{c1a.get('health_per_replica_cap_mib')} MiB {c1a.get('health_cap_source')}, "
+                f"-1->{c1b.get('health_per_replica_cap_mib')}/{c1b.get('health_status')}, "
+                f"bare_source->{c1c.get('health_per_replica_cap_mib')} {c1c.get('health_cap_source')})"
+            ),
+            (
+                f"#810_c3_tombstone={verd.get('seal_810_c3_unload_all_tombstone_pass')} "
+                f"(HTTP {c2a.get('retired_muse_http_status')}/WS {c2a.get('retired_muse_ws_status')}, "
+                f"sole_omni={c2a.get('sole_omni_http_status')})"
+            ),
+            (
+                f"auto_switch_reload={verd.get('seal_810_c3_auto_switch_reload_no_misroute_pass')} "
+                f"(HTTP {c2b.get('auto_switch_muse_http_status')}, "
+                f"{_fmt_num(c2b.get('auto_switch_muse_elapsed_ms'))} ms, "
+                f"omni_pid_unchanged={c2b.get('omni_pid_unchanged')})"
+            ),
+        ]
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
+        cav_parts: list[str] = []
+        if isinstance(c2b.get("ux_caveat"), str) and c2b["ux_caveat"].strip():
+            cav_parts.append("auto_switch single-slot replaces Card-4 Omni onto Card-0 LOSSLESS (follow-up UX refinement)")
+        if isinstance(data.get("omni_binary_disclosure"), str) and data["omni_binary_disclosure"].strip():
+            cav_parts.append(_sanitize_md_text(data["omni_binary_disclosure"], 140))
+        highlights.append({
+            "group": "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            "rel_path": rel_path,
+            "label": "Wave FG Live #804 #11 & #810 #3 Seals (Cards 4..5)",
+            "summary": "; ".join(parts),
+            "caveat": "; ".join(cav_parts),
+        })
+
     # 6. Zero-oneAPI (env -i), Graceful SIGTERM, & #804 Host-Cache Budget
+    if isinstance(data.get("part1_wavefa_card4_video_policies"), dict) and isinstance(data.get("part2_wavefi_clean_machine_standalone"), dict):
+        p1 = data["part1_wavefa_card4_video_policies"]
+        p2 = data["part2_wavefi_clean_machine_standalone"]
+        c1a = p1.get("case_1a_http_full") if isinstance(p1.get("case_1a_http_full"), dict) else {}
+        c1c = p1.get("case_1c_ws_adaptive_overview_request_hd") if isinstance(p1.get("case_1c_ws_adaptive_overview_request_hd"), dict) else {}
+        c1d = p1.get("case_1d_ws_invalid_policy_400") if isinstance(p1.get("case_1d_ws_invalid_policy_400"), dict) else {}
+        fa_sig = p1.get("daemon_sigterm") if isinstance(p1.get("daemon_sigterm"), dict) else {}
+        c2b = p2.get("case_2b_env_i_b70_doctor") if isinstance(p2.get("case_2b_env_i_b70_doctor"), dict) else {}
+        c2c = p2.get("case_2c_env_i_live_card4_serve") if isinstance(p2.get("case_2c_env_i_live_card4_serve"), dict) else {}
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        tb_bytes = p2.get("tarball_bytes")
+        tb_mib = f"{float(tb_bytes) / (1024.0 * 1024.0):.1f} MiB" if _is_num(tb_bytes) else "n/a"
+        f3_hd = c1c.get("frame3_after_hd_req") if isinstance(c1c.get("frame3_after_hd_req"), dict) else {}
+        parts = [
+            (
+                f"FA_policies={verd.get('wave_fa_all_4_policies_pass')} "
+                f"(HTTP/WS full={c1a.get('header_vision_policy')}, "
+                f"adaptive->HD={f3_hd.get('scope_label')}, "
+                f"invalid_policy={c1d.get('http_status')}, "
+                f"SIGTERM={fa_sig.get('sigterm_to_exit_s')}s)"
+            ),
+            (
+                f"FI_clean_machine={verd.get('wave_fi_all_3_clean_machine_checks_pass')} "
+                f"(tarball={tb_mib}, zero_oneAPI={p2.get('zero_oneapi_check_passed')}, "
+                f"git_deleted={p2.get('git_checkout_deleted_before_checks')}, "
+                f"env -i doctor={c2b.get('gpus_free')}/{c2b.get('gpus_detected')} B70, "
+                f"Card-4 serve HTTP {c2c.get('chat_http')}/cap={c2c.get('health_per_replica_cap_mib')} MiB "
+                f"{c2c.get('health_cap_source')}, SIGTERM={c2c.get('sigterm_to_exit_s')}s)"
+            ),
+            f"zero_faults={verd.get('zero_kernel_faults')}",
+        ]
+        cav_parts = []
+        if isinstance(data.get("omni_binary_disclosure"), str) and data["omni_binary_disclosure"].strip():
+            cav_parts.append(_sanitize_md_text(data["omni_binary_disclosure"], 140))
+        if data.get("vision_speed_claims") is False:
+            cav_parts.append("vision_speed_claims=false")
+        highlights.append({
+            "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            "rel_path": rel_path,
+            "label": "Wave FA Video Policies & Wave FI Clean-Machine env -i (Card 4)",
+            "summary": "; ".join(parts),
+            "caveat": "; ".join(cav_parts),
+        })
     if isinstance(data.get("fix1_env_i_no_on_card"), dict) and isinstance(data.get("fix3_graceful_sigterm_card4"), dict):
         f1 = data["fix1_env_i_no_on_card"]
         f3 = data["fix3_graceful_sigterm_card4"]
