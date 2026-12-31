@@ -1296,6 +1296,21 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         self.assertIn("DISCLOSED_FAIL", hl_section)
         self.assertEqual(audit.scan_path_leaks({"hl": hl_section}), [])
 
+        # Verify all 4 Wave FF newest receipts (when present in repo) render cleanly in Wave 8 highlights!
+        for newest_rel in (
+            "results/minicpmo55-w75m5k-thinker-prefill-steve-b70s.json",
+            "results/muse-longctx-coding-ladder-turind8.json",
+            "results/dsv41-ep6-805-verified-coding-turind8.json",
+            "results/wavefd-live-804-810-verify-turind8.json",
+        ):
+            if (REPO_ROOT / newest_rel).is_file():
+                self.assertIn(f"`{newest_rel}`", hl_section, f"{newest_rel} must render in Wave 8 highlights")
+        if (REPO_ROOT / "results/wavefd-live-804-810-verify-turind8.json").is_file():
+            self.assertEqual(
+                audit.classify_receipt("results/wavefd-live-804-810-verify-turind8.json"),
+                "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            )
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

@@ -68,7 +68,7 @@ _FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
 
 # Category rules in priority order for Wave 8 release-notes grouping.
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "hotswap", "coresidency", "3model", "mixed-soak")),
+    ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
     ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "autoclamp", "sigterm", "env-i", "waveel")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
     ("#715 LFM2.5 Planar/DPAS", ("lfm25-715", "715-")),
@@ -1868,6 +1868,26 @@ def _check_wave8_flagship_ratios(
             verified,
         )
 
+    # 2b. Multi-turn / ladder totals.pass_rate_pct (e.g. Muse 24/24 ladder, DSV4.1 #805 5/5)
+    if (
+        "pass_rate_pct" in node
+        and _is_num(node["pass_rate_pct"])
+        and _is_int(node.get("passed_turns"))
+        and _is_int(node.get("total_turns"))
+        and int(node["total_turns"]) > 0
+    ):
+        _verify_close(
+            float(node["pass_rate_pct"]),
+            100.0 * int(node["passed_turns"]) / int(node["total_turns"]),
+            0.15,
+            f"{loc}.pass_rate_pct",
+            "turns_pass_rate_pct",
+            f"100*{node['passed_turns']}/{node['total_turns']}",
+            stats,
+            findings,
+            verified,
+        )
+
     # 3. Shared-prefix cache restore ratio
     if (
         "prefix_cache_restore_ratio_pct" in node
@@ -3590,6 +3610,46 @@ def extract_wave8_highlights(
                     "summary": "; ".join(row_bits),
                     "caveat": "ABBA encode-stage legs only (never mixed with full E2E or adaptive slices)",
                 })
+    res_abba_modes = (
+        (data.get("results") or {}).get("abba", {}).get("modes")
+        if isinstance(data.get("results"), dict) and isinstance(data["results"].get("abba"), dict)
+        else None
+    )
+    if isinstance(res_abba_modes, dict):
+        ze = data.get("zeinfo_diff") if isinstance(data.get("zeinfo_diff"), dict) else {}
+        dm = data.get("dmesg") if isinstance(data.get("dmesg"), dict) else {}
+        for mode_name, mobj in res_abba_modes.items():
+            if not isinstance(mobj, dict) or not isinstance(mobj.get("summary"), dict):
+                continue
+            row_bits = []
+            for res_key in ("minicpmo_1080p", "minicpmo_720p", "minicpmo_448x448"):
+                row = mobj["summary"].get(res_key)
+                if not isinstance(row, dict):
+                    continue
+                rp = []
+                if _is_num(row.get("new_arrival_to_fed_ms")):
+                    rp.append(f"fed={float(row['new_arrival_to_fed_ms']):.2f} ms")
+                if _is_num(row.get("new_raw_frame_e2e_fps")):
+                    rp.append(f"raw_e2e={float(row['new_raw_frame_e2e_fps']):.2f} FPS")
+                if _is_num(row.get("new_committed_turn_fps")):
+                    rp.append(f"committed={float(row['new_committed_turn_fps']):.2f} FPS")
+                if rp:
+                    row_bits.append(f"{res_key}: {', '.join(rp)}")
+            if row_bits:
+                extra_bits = []
+                if isinstance(ze.get("spill_added"), list):
+                    extra_bits.append(f"spill_added={len(ze['spill_added'])}")
+                if _is_int(dm.get("diff")):
+                    extra_bits.append(f"dmesg_diff={int(dm['diff'])}")
+                if extra_bits:
+                    row_bits.append(", ".join(extra_bits))
+                highlights.append({
+                    "group": "MiniCPM-o 5.5 Vision (Waves 1..7, #790 Non-Mixed Scopes)",
+                    "rel_path": rel_path,
+                    "label": _sanitize_md_text(f"{data.get('wave') or Path(rel_path).stem} ({mode_name})", 64),
+                    "summary": "; ".join(row_bits),
+                    "caveat": "separated #790 raw_e2e vs committed_turn FPS on full-detail ABBA legs",
+                })
     if isinstance(data.get("cohorts"), list) and _is_vision_receipt(rel_path, data):
         for cobj in data["cohorts"]:
             if not isinstance(cobj, dict):
@@ -3687,6 +3747,41 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_bits),
         })
 
+    # DeepSeek-V4.1 #805-verified interleaved coding receipt
+    if isinstance(data.get("interleaved_switch_metrics"), dict) and isinstance(data.get("totals"), dict):
+        ism = data["interleaved_switch_metrics"]
+        tot = data["totals"]
+        sig = data.get("daemon_sigterm_teardown") if isinstance(data.get("daemon_sigterm_teardown"), dict) else {}
+        s_parts = [
+            f"turns={tot.get('passed_turns')}/{tot.get('total_turns')} ({_fmt_num(tot.get('pass_rate_pct'))}%)",
+        ]
+        if _is_num(ism.get("b1_to_a2_speedup_vs_a1_x")):
+            s_parts.append(
+                f"B1->A2={_fmt_num(ism.get('b1_to_a2_ttft_ms'))} ms ({float(ism['b1_to_a2_speedup_vs_a1_x']):.2f}x, "
+                f"{_fmt_num(ism.get('b1_to_a2_cached_pct'))}% cached)"
+            )
+        if _is_num(ism.get("a2_to_b2_speedup_vs_b1_x")):
+            s_parts.append(
+                f"A2->B2={_fmt_num(ism.get('a2_to_b2_ttft_ms'))} ms ({float(ism['a2_to_b2_speedup_vs_b1_x']):.2f}x, "
+                f"{_fmt_num(ism.get('a2_to_b2_cached_pct'))}% cached)"
+            )
+        if _is_num(sig.get("sigterm_to_exit_s")):
+            s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
+        sa = sem_by_loc.get("$.session_a")
+        cav = ""
+        if sa is not None:
+            cav = (
+                f"#805 session_a: semantic={sa['semantic_status']}, DSML={sa['dsml_tool_gate']}, "
+                f"clean_quality={'YES' if sa['clean_quality_pass'] else 'NO'}"
+            )
+        highlights.append({
+            "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
+            "rel_path": rel_path,
+            "label": "6x EP6 #805-verified 64K interleaved coding",
+            "summary": "; ".join(s_parts),
+            "caveat": cav,
+        })
+
     # Multi-turn DeepSeek agent sessions (automatically carry forward #805 caveats!)
     for bk, bval in data.items():
         if not isinstance(bval, dict) or not isinstance(bval.get("turns"), list):
@@ -3772,6 +3867,35 @@ def extract_wave8_highlights(
             "caveat": "",
         })
 
+    if isinstance(data.get("tp2_vs_tp1_comparisons"), list) and isinstance(data.get("totals"), dict):
+        tot = data["totals"]
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        cmp_bits = []
+        for row in data["tp2_vs_tp1_comparisons"]:
+            if not isinstance(row, dict):
+                continue
+            lbl = str(row.get("label") or "rung")
+            t1_sp = row.get("tp1_t2_speedup_x")
+            t2_sp = row.get("tp2_t2_speedup_x")
+            if _is_num(t1_sp) and _is_num(t2_sp):
+                cmp_bits.append(f"{lbl}: T2 {float(t1_sp):.1f}x(1x)/{float(t2_sp):.1f}x(TP2)")
+        cav = (
+            "120K hc=2048 exposed #811 [Muse-HC] decode-end self-eviction (0/3 hits); hc=3600 proved 78.1x/58.0x warm TTFT"
+            if verd.get("muse_hc_self_eviction_bug_proved_and_bypassed_at_hc3600") is True
+            else ""
+        )
+        highlights.append({
+            "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "rel_path": rel_path,
+            "label": "1x vs 2x TP2 32K/64K/120K coding ladder",
+            "summary": (
+                f"turns={tot.get('passed_turns')}/{tot.get('total_turns')} ({_fmt_num(tot.get('pass_rate_pct'))}%), "
+                f"zero_faults={verd.get('zero_kernel_faults')}"
+                + (f"; {'; '.join(cmp_bits)}" if cmp_bits else "")
+            ),
+            "caveat": cav,
+        })
+
     if isinstance(data.get("part1_muse_tp2_128k"), dict):
         tp2 = data["part1_muse_tp2_128k"].get("tp2_vs_tp1_parity")
         if isinstance(tp2, dict):
@@ -3855,6 +3979,29 @@ def extract_wave8_highlights(
             "label": "3-Model Concurrent Mixed Soak",
             "summary": "; ".join(parts),
             "caveat": "",
+        })
+
+    if isinstance(data.get("part1_810_mutating_unloaded_suppression"), dict) and isinstance(data.get("part2a_804_stale_marker_scrub"), dict):
+        p1 = data["part1_810_mutating_unloaded_suppression"]
+        p2a = data["part2a_804_stale_marker_scrub"]
+        p2b = data.get("part2b_804_4b_env_only_override") if isinstance(data.get("part2b_804_4b_env_only_override"), dict) else {}
+        verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
+        hu = (p1.get("muse_http_unloading") or {}).get("statuses") if isinstance(p1.get("muse_http_unloading"), dict) else {}
+        hun = (p1.get("muse_http_unloaded") or {}).get("statuses") if isinstance(p1.get("muse_http_unloaded"), dict) else {}
+        hr_d = p1.get("muse_http_reloading") or p1.get("muse_http_loading")
+        hl = hr_d.get("statuses") if isinstance(hr_d, dict) else {}
+        parts = [
+            f"#810_seal={verd.get('seal_810_comment_2_pass')} (unloading_503={hu.get('503', 0)}, unloaded_404={hun.get('404', 0)}, reloading_503={hl.get('503', 0)}, omni_pid_unchanged={p1.get('omni_pid_unchanged')})",
+            f"#804_scrub={verd.get('seal_804_stale_scrub_pass')} (child_hc={p2a.get('child_proc_environ_host_cache')}, cap_source={p2a.get('health_cap_source')})",
+            f"#804_4b={verd.get('seal_804_4b_env_override_pass')} (cap_source={p2b.get('health_cap_source')})",
+            f"sigterm_zero_faults={verd.get('all_3_sigterm_zero_faults')}",
+        ]
+        highlights.append({
+            "group": "3-Model Co-Residency, #810 Hot-Swap & Mixed Soak",
+            "rel_path": rel_path,
+            "label": "Wave FD Live #810 & #804 Seals (Cards 4..5)",
+            "summary": "; ".join(parts),
+            "caveat": "Card-4 omni protocol/correctness only (pre-Wave-2/3 pinned binary; NO vision speed claims)",
         })
 
     # 6. Zero-oneAPI (env -i), Graceful SIGTERM, & #804 Host-Cache Budget
