@@ -1020,12 +1020,19 @@ def _pipe_fed_and_gen(
     client._write_all(f"G {max_tokens}\n".encode("ascii"))
     tok_ids: list[int] = []
     first_tok_ms: float | None = None
+    eos_token_id: int | None = None
     while True:
         ln = client._readline_str()
         if ln.startswith("@@TOK "):
             if first_tok_ms is None:
                 first_tok_ms = (time.perf_counter() - t_g0) * 1000.0
             tok_ids.append(int(ln.split()[1]))
+        elif ln == "@@EOS" or ln.startswith("@@EOS "):
+            if first_tok_ms is None:
+                first_tok_ms = (time.perf_counter() - t_g0) * 1000.0
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                eos_token_id = int(parts[1])
         elif ln.startswith("@@DONE"):
             break
         else:
@@ -1047,6 +1054,7 @@ def _pipe_fed_and_gen(
         "prompt_len": len(prompt_ids),
         "reset_first": reset_first,
         "token_ids": tok_ids,
+        "eos_token_id": eos_token_id,
         "text": text,
     }
 

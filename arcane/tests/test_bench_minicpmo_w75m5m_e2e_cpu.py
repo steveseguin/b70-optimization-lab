@@ -1264,6 +1264,32 @@ class TestWaveFAW75M5MPolicyAndTelemetry(unittest.TestCase):
             httpd.server_close()
             voice.close()
 
+    def test_pipe_fed_and_gen_accepts_eos_line_before_done(self) -> None:
+        # b70_engine emits `@@EOS <id>` before `@@DONE` when generation reaches EOS (e.g. OCR with disable_thinking).
+        tok = harness._OfflineMiniCpmOTokenizer()
+        tr = harness._OfflineMiniCpmOPipeTransport(tok=tok, token_hint_by_cap={9: "ARCANE_OK"})
+        orig_write = tr.write
+
+        def _write_with_eos(data: bytes) -> None:
+            orig_write(data)
+            if data.startswith(b"G "):
+                # Insert `@@EOS 248046` immediately before `@@DONE ...`
+                q = list(tr._out_q)
+                if q and q[-1].startswith(b"@@DONE"):
+                    q.insert(-1, b"@@EOS 248046\n")
+                    tr._out_q.clear()
+                    tr._out_q.extend(q)
+
+        tr.write = _write_with_eos  # type: ignore[method-assign]
+        cli = bv.EnginePipeClient(["stub"], transport=tr, vision_framing="minicpmo5")
+        try:
+            gen = harness._pipe_fed_and_gen(cli, [100, 101], max_tokens=16, reset_first=True)
+            self.assertEqual(gen["eos_token_id"], 248046)
+            self.assertIn("ARCANE_OK", gen["text"])
+            self.assertGreater(gen["first_token_ms"], 0.0)
+        finally:
+            cli.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
