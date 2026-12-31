@@ -531,11 +531,15 @@ def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     ink_dir = find_installed_inkling2_engine()
+    try:
+        univ_dir = find_installed_universal_engine()
+    except FileNotFoundError:
+        univ_dir = None
     # Some older unified bundles still use server.py. Follow the planner's
     # capability check, including its native-only explicit worker override.
     legacy_inkling = bool(ink_dir and not os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
                           and not inkling_native_serve_supported(ink_dir))
-    rep = run_doctor(legacy_inkling=legacy_inkling)
+    rep = run_doctor(legacy_inkling=legacy_inkling, selected_engine_root=univ_dir)
     if getattr(args, "fix", False) and (WINDOWS or legacy_inkling) and not rep.server_python:
         venv_dir = get_b70_home() / "venv"
         print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
@@ -544,10 +548,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             [str(venv_dir / ("Scripts/pip.exe" if WINDOWS else "bin/pip")), "install", "-q", "aiohttp", "jinja2", "pillow"],
             check=True,
         )
-        rep = run_doctor(legacy_inkling=legacy_inkling)
+        rep = run_doctor(legacy_inkling=legacy_inkling, selected_engine_root=univ_dir)
     # Only the explicit doctor command needs the optional speech helper probes.
     # Daemon status requests also use run_doctor().
-    univ_dir = find_installed_universal_engine()
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
     if args.json:
@@ -567,7 +570,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Host swap     : {rep.swap_free_gib:.1f} GiB free / {rep.swap_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
     missing = "not found (check oneAPI PATH)" if WINDOWS else "not found (included in the B70 runtime download)"
-    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else missing}")
+    if rep.selected_bundle_sycl_path:
+        sycl_line = f"OK ({rep.selected_bundle_sycl_path}) [selected bundle]"
+    elif rep.host_sycl_path:
+        if rep.selected_engine_root:
+            sycl_line = f"HOST FALLBACK ({rep.host_sycl_path}; selected bundle missing bundled SYCL)"
+        else:
+            sycl_line = f"OK ({rep.host_sycl_path})"
+    elif rep.sycl_ok and rep.sycl_lib_path:
+        sycl_line = f"OK ({rep.sycl_lib_path})"
+    else:
+        sycl_line = missing
+    print(f"SYCL Runtime  : {sycl_line}")
     print(f"Level Zero    : {rep.ze_loader or 'loader not found'}")
     print(f"Intel GPU     : {rep.ze_intel_gpu or 'driver library not found'} (NEO package {rep.neo_version or 'unknown'})")
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():

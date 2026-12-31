@@ -939,6 +939,120 @@ class TestHotSwapLockDecoupling810(unittest.TestCase):
             self.assertEqual(len(muse_hits), 3)
             self.assertEqual(len(omni_hits), 2)
 
+    def test_wave_fm_810_concurrent_autoswitch_double_miss_loads_once_and_reuses_worker(self) -> None:
+        """#810 comment #5 TOCTOU: two synchronized auto-switch misses must start the target ONCE and reuse it."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        muse_hits: list[str] = []
+
+        class _MuseHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n) if n else b"{}"
+                muse_hits.append(json.loads(raw.decode("utf-8")).get("model", ""))
+                body = json.dumps({"id": "cmpl-muse", "choices": [{"message": {"content": "muse_ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        muse_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MuseHandler)
+        threading.Thread(target=muse_srv.serve_forever, daemon=True).start()
+        self.addCleanup(muse_srv.server_close)
+        self.addCleanup(muse_srv.shutdown)
+        muse_port = muse_srv.server_port
+
+        ctrl = daemon.DaemonController("127.0.0.1", 8000, auto_switch=True)
+        http_srv = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl, ""))
+        daemon_port = http_srv.server_address[1]
+        http_th = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        http_th.start()
+        self.addCleanup(lambda: (http_srv.shutdown(), http_srv.server_close(), http_th.join(timeout=2)))
+
+        fake_doc = SimpleNamespace(
+            b70_count=6, free_b70_cards=[0, 1, 2, 3, 4, 5], free_supported_arc_cards=[0, 1, 2, 3, 4, 5],
+            gpus=[{"index": i, "busy": False} for i in range(6)], sycl_runtime={"ok": True},
+        )
+        fake_report = {
+            "b70_count": 6, "free_b70_cards": [0, 1, 2, 3, 4, 5],
+            "gpus": [{"index": i, "busy": False} for i in range(6)], "sycl_runtime": {"ok": True},
+        }
+        muse_entry = self._mock_entry("muse-glimmer-1.5-30b")
+
+        # Barrier guarantees BOTH concurrent requests miss initial route_slot() before EITHER enters admission!
+        miss_barrier = threading.Barrier(2, timeout=5.0)
+        orig_ensure = ctrl.ensure_model_for_autoswitch
+        start_calls: list[int] = []
+        load_calls: list[str] = []
+        orig_load = ctrl.load_model
+
+        def _barrier_ensure(model_id: str, *, ollama: bool = False):
+            miss_barrier.wait()
+            return orig_ensure(model_id, ollama=ollama)
+
+        def _counted_load(payload: dict):
+            load_calls.append(str(payload.get("model")))
+            return orig_load(payload)
+
+        def _counted_start(plan, **kw):
+            pid = 7100 + len(start_calls)
+            start_calls.append(pid)
+            return _make_fake_handle(plan.model_id, plan.port, plan.cards, pid=pid)
+
+        def _post_muse(out: list[tuple[int, dict]]) -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", daemon_port, timeout=5.0)
+            try:
+                payload = json.dumps({
+                    "model": "muse-glimmer-1.5-30b",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                out.append((resp.status, data))
+            finally:
+                conn.close()
+
+        results_a: list[tuple[int, dict]] = []
+        results_b: list[tuple[int, dict]] = []
+        with (
+            mock.patch.object(ctrl, "ensure_model_for_autoswitch", side_effect=_barrier_ensure),
+            mock.patch.object(ctrl, "load_model", side_effect=_counted_load),
+            mock.patch.object(daemon, "resolve_model", return_value=muse_entry),
+            mock.patch.object(daemon, "serving_flags", return_value=[]),
+            mock.patch.object(daemon, "run_doctor", return_value=fake_doc),
+            mock.patch.object(daemon, "report_to_dict", return_value=fake_report),
+            mock.patch.object(
+                daemon,
+                "build_launch_plan",
+                side_effect=lambda entry, opts, free_cards=None: _make_fake_handle(entry.id, muse_port, [5], pid=7100).plan,
+            ),
+            mock.patch.object(daemon, "stop_worker"),
+            mock.patch.object(daemon, "start_worker", side_effect=_counted_start),
+        ):
+            t1 = threading.Thread(target=_post_muse, args=(results_a,))
+            t2 = threading.Thread(target=_post_muse, args=(results_b,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(len(results_a), 1)
+        self.assertEqual(len(results_b), 1)
+        self.assertEqual(results_a[0][0], 200)
+        self.assertEqual(results_b[0][0], 200)
+        self.assertEqual(results_a[0][1]["choices"][0]["message"]["content"], "muse_ok")
+        self.assertEqual(results_b[0][1]["choices"][0]["message"]["content"], "muse_ok")
+        # Target MUST be loaded & started EXACTLY ONCE, and both requests served by that single worker!
+        self.assertEqual(len(load_calls), 1, f"Expected single load_model call, got {load_calls}")
+        self.assertEqual(start_calls, [7100], f"Expected single worker start, got {start_calls}")
+        self.assertEqual(len(muse_hits), 2)
+        self.assertEqual(ctrl.slots["muse-glimmer-1.5-30b"].handle.process.pid, 7100)
+
     @staticmethod
     def _capture_exc(out: list[BaseException], fn) -> None:
         try:

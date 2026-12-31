@@ -159,3 +159,143 @@ class TestLocalEngineStage(unittest.TestCase):
             tf.add(stage_bad, arcname=v211_pkg)
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             downloader.install_universal_release(rel_v211, local_tarball=tar_bad)
+
+    def test_wave_fm_812_doctor_selected_bundle_sycl_provenance_all_5_fixtures(self):
+        """#812: doctor reports selected bundle SYCL & host fallback separately across all 5 requested CPU fixtures."""
+        def _make_complete(dest: Path, *, with_sycl: bool, payload: bytes = b"bin", win_dll: bool = False) -> Path:
+            self.build(dest, payload, native=True)
+            (dest / "bin" / "b70_engine.exe").write_bytes(payload)
+            if with_sycl:
+                (dest / "lib").mkdir(exist_ok=True)
+                (dest / "lib" / "libsycl.so.9").write_bytes(payload)
+                if win_dll:
+                    (dest / "bin" / "sycl9.dll").write_bytes(payload)
+            return dest
+
+        def _doctor_posix(extra_env: dict[str, str], *, ldconfig_libs: dict[str, str], oneapi_cands: tuple[str, ...] = ()) -> dict:
+            clean_home = self.root / f"h812_{id(extra_env)}"
+            # Allow caller to pass custom B70_HOME if present
+            env = {"B70_HOME": str(extra_env.get("B70_HOME", clean_home)), "PATH": ""}
+            env.update(extra_env)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(hardware, "WINDOWS", False),
+                mock.patch.object(hardware, "ONEAPI_LIB_CANDIDATES", oneapi_cands),
+                mock.patch.object(hardware, "_ldconfig_libraries", return_value=ldconfig_libs),
+                mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+                mock.patch.object(hardware, "_read_meminfo_gib", return_value={"MemTotal": 64.0, "MemAvailable": 32.0}),
+                mock.patch.object(hardware, "_neo_version", return_value=None),
+                mock.patch.object(hardware, "find_server_python", return_value=None),
+                mock.patch.object(hardware, "find_llama_server", return_value=None),
+                mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+                mock.patch.object(hardware.shutil, "which", return_value=None),
+            ):
+                rep = hardware.run_doctor()
+                return hardware.report_to_dict(rep)
+
+        # Fixture (1): Explicit local candidate under engines/local/<digest>, host libs absent,
+        #              tested via ALL THREE documented overrides (B70_ENGINE_DIR, B70_UNIVERSAL_ENGINE_DIR, B70_UNIVERSAL_ENGINE_BIN)!
+        h1 = self.root / "fix1_home"
+        local_bundle = _make_complete(h1 / "engines" / "local" / ("a" * 64), with_sycl=True, payload=b"local-zero-oneapi")
+        for override_key, override_val in (
+            ("B70_ENGINE_DIR", str(local_bundle)),
+            ("B70_UNIVERSAL_ENGINE_DIR", str(local_bundle)),
+            ("B70_UNIVERSAL_ENGINE_BIN", str(local_bundle / "bin" / "b70_engine")),
+        ):
+            with self.subTest(fixture="1_explicit_local", override=override_key):
+                d = _doctor_posix({"B70_HOME": str(h1), override_key: override_val}, ldconfig_libs={})
+                sr = d["sycl_runtime"]
+                self.assertTrue(sr["ok"])
+                self.assertTrue(sr["selected_bundle_ok"])
+                self.assertFalse(sr["host_ok"])
+                self.assertEqual(sr["provenance"], "selected_bundle")
+                self.assertEqual(Path(sr["selected_engine_root"]), local_bundle)
+                self.assertEqual(Path(sr["selected_bundle_path"]), local_bundle / "lib" / "libsycl.so.9")
+                self.assertEqual(Path(sr["path"]), local_bundle / "lib" / "libsycl.so.9")
+
+        # Fixture (2): Incomplete newer managed dir (lib/libsycl.so.9 ONLY) vs complete older bundle WITHOUT bundled SYCL ->
+        #              doctor MUST select the older complete bundle and MUST NOT steal lib/libsycl.so.9 from the incomplete newer dir!
+        h2 = self.root / "fix2_home"
+        older_complete = _make_complete(h2 / "engines" / "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64", with_sycl=False)
+        newer_incomplete = h2 / "engines" / "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64"
+        (newer_incomplete / "lib").mkdir(parents=True)
+        (newer_incomplete / "lib" / "libsycl.so.9").write_bytes(b"stray-lib")
+        d2 = _doctor_posix({"B70_HOME": str(h2)}, ldconfig_libs={})
+        sr2 = d2["sycl_runtime"]
+        self.assertEqual(Path(sr2["selected_engine_root"]), older_complete)
+        self.assertFalse(sr2["selected_bundle_ok"])
+        self.assertFalse(sr2["host_ok"])
+        self.assertFalse(sr2["ok"])
+        self.assertIsNone(sr2["path"])
+        self.assertEqual(sr2["provenance"], "missing")
+        self.assertTrue(any("no bundled libsycl.so.9" in w for w in d2["warnings"]))
+
+        # Fixture (3): Explicit older bundle (WITHOUT bundled SYCL) selected while newer complete managed bundle HAS SYCL ->
+        #              doctor MUST report selected_bundle_ok=False (never steal newer bundle's lib!) and keep host_fallback separate!
+        h3 = self.root / "fix3_home"
+        explicit_old = _make_complete(h3 / "engines" / "local" / ("b" * 64), with_sycl=False)
+        _make_complete(h3 / "engines" / "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64", with_sycl=True)
+        d3_no_host = _doctor_posix({"B70_HOME": str(h3), "B70_ENGINE_DIR": str(explicit_old)}, ldconfig_libs={})
+        self.assertEqual(Path(d3_no_host["sycl_runtime"]["selected_engine_root"]), explicit_old)
+        self.assertFalse(d3_no_host["sycl_runtime"]["selected_bundle_ok"])
+        self.assertFalse(d3_no_host["sycl_runtime"]["ok"])
+        self.assertIsNone(d3_no_host["sycl_runtime"]["path"])
+
+        # Same explicit older bundle with host ldconfig libsycl present -> provenance="host_fallback", selected_bundle_ok=False!
+        d3_host = _doctor_posix(
+            {"B70_HOME": str(h3), "B70_ENGINE_DIR": str(explicit_old)},
+            ldconfig_libs={"libsycl.so.9": "/usr/lib/x86_64-linux-gnu/libsycl.so.9"},
+        )
+        sr3h = d3_host["sycl_runtime"]
+        self.assertEqual(Path(sr3h["selected_engine_root"]), explicit_old)
+        self.assertFalse(sr3h["selected_bundle_ok"])
+        self.assertTrue(sr3h["host_ok"])
+        self.assertTrue(sr3h["ok"])
+        self.assertEqual(sr3h["provenance"], "host_fallback")
+        self.assertEqual(sr3h["host_path"], "/usr/lib/x86_64-linux-gnu/libsycl.so.9")
+        self.assertTrue(any("compatibility" in w for w in d3_host["warnings"]))
+
+        # Fixture (4): System fallback (no bundle installed) AND neither bundle nor host!
+        h4 = self.root / "fix4_home"
+        d4_sys = _doctor_posix(
+            {"B70_HOME": str(h4)},
+            ldconfig_libs={"libsycl.so.9": "/usr/lib/libsycl.so.9"},
+        )
+        self.assertIsNone(d4_sys["sycl_runtime"]["selected_engine_root"])
+        self.assertFalse(d4_sys["sycl_runtime"]["selected_bundle_ok"])
+        self.assertTrue(d4_sys["sycl_runtime"]["host_ok"])
+        self.assertEqual(d4_sys["sycl_runtime"]["provenance"], "host_fallback")
+
+        d4_none = _doctor_posix({"B70_HOME": str(h4)}, ldconfig_libs={})
+        self.assertIsNone(d4_none["sycl_runtime"]["selected_engine_root"])
+        self.assertFalse(d4_none["sycl_runtime"]["ok"])
+        self.assertEqual(d4_none["sycl_runtime"]["provenance"], "missing")
+
+        # Fixture (5): Existing Windows PATH/DLL behavior preserved AND selected Windows bundle DLL preferred!
+        h5 = self.root / "fix5_win"
+        win_path_dir = self.root / "win_path_sycl"
+        win_path_dir.mkdir()
+        (win_path_dir / "sycl9.dll").write_bytes(b"host-win-sycl")
+        (win_path_dir / "ze_loader.dll").write_bytes(b"host-win-ze")
+        win_bundle = _make_complete(h5 / "engines" / "local" / ("c" * 64), with_sycl=True, win_dll=True)
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(h5), "PATH": str(win_path_dir)}, clear=True),
+            mock.patch.object(hardware, "WINDOWS", True),
+            mock.patch.object(hardware, "PATH_SEPARATOR", ";"),
+            mock.patch.object(hardware, "msvcrt", new=None, create=True),
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[]),
+            mock.patch.object(hardware, "read_mem_gib", return_value=(64.0, 32.0)),
+            mock.patch.object(hardware, "find_server_python", return_value=None),
+            mock.patch.object(hardware, "find_llama_server", return_value=None),
+            mock.patch.object(hardware, "find_ctxkeeper", return_value=None),
+            mock.patch.object(hardware.shutil, "which", return_value=None),
+        ):
+            rep_win_host = hardware.report_to_dict(hardware.run_doctor())
+            self.assertEqual(rep_win_host["sycl_runtime"]["provenance"], "host_fallback")
+            self.assertEqual(Path(rep_win_host["sycl_runtime"]["path"]), win_path_dir / "sycl9.dll")
+
+            with mock.patch.dict(os.environ, {"B70_ENGINE_DIR": str(win_bundle)}):
+                rep_win_bundle = hardware.report_to_dict(hardware.run_doctor())
+                self.assertEqual(rep_win_bundle["sycl_runtime"]["provenance"], "selected_bundle")
+                self.assertEqual(Path(rep_win_bundle["sycl_runtime"]["selected_bundle_path"]), win_bundle / "bin" / "sycl9.dll")
+                self.assertEqual(Path(rep_win_bundle["sycl_runtime"]["host_path"]), win_path_dir / "sycl9.dll")

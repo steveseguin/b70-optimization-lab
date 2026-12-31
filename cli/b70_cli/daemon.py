@@ -800,6 +800,22 @@ class DaemonController:
                 conn.close()
         return {"models": list(models.values())}
 
+    def ensure_model_for_autoswitch(
+        self, model_id: str, *, ollama: bool = False
+    ) -> tuple[ManagedSlot | None, str | None]:
+        """Serialize auto-switch admission so concurrent misses for the same target re-check
+        ready/mutating state under `_mutation_lock` and reuse the just-published worker (#810)."""
+        with self._mutation_lock:
+            self._ensure_open()
+            mut_state = self.mutating_state(model_id, ollama=ollama)
+            if mut_state is not None:
+                return None, mut_state
+            existing = self.route_slot(model_id)
+            if existing is not None:
+                return existing, None
+            self.load_model({"model": model_id})
+            return self.route_slot(model_id), None
+
     def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_open()
         model_query = str(payload.get("model") or "").strip()
@@ -1445,13 +1461,22 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     return
 
             # Optional auto-switch when requested model isn't currently loaded (may intentionally
-            # reload an explicitly unloaded model, but never interrupts an active mutation, #810).
+            # reload an explicitly unloaded model, but never interrupts an active mutation and
+            # serializes concurrent misses for the same target so it is loaded only once, #810).
             if is_completion and req_model and slot is None and ctrl.auto_switch:
                 req_base = req_model.removesuffix(":latest" if ollama else "-chat")
                 try:
                     entry = resolve_model(req_base)
                     if entry.local_path:
-                        mut_state_id = ctrl.mutating_state(entry.id, ollama=ollama) if hasattr(ctrl, "mutating_state") else None
+                        if hasattr(ctrl, "ensure_model_for_autoswitch"):
+                            slot, mut_state_id = ctrl.ensure_model_for_autoswitch(entry.id, ollama=ollama)
+                        else:
+                            mut_state_id = ctrl.mutating_state(entry.id, ollama=ollama) if hasattr(ctrl, "mutating_state") else None
+                            if mut_state_id is None:
+                                slot = ctrl.route_slot(entry.id)
+                                if slot is None:
+                                    ctrl.load_model({"model": entry.id})
+                                    slot = ctrl.route_slot(entry.id)
                         if mut_state_id is not None:
                             self._send_json(
                                 503,
@@ -1465,10 +1490,6 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                                 extra_headers={"Retry-After": "2"},
                             )
                             return
-                        slot = ctrl.route_slot(entry.id)
-                        if slot is None:
-                            ctrl.load_model({"model": entry.id})
-                            slot = ctrl.route_slot(entry.id)
                 except SlotBusyError as exc:
                     self._send_json(409, {"error": str(exc), "code": "worker_busy"})
                     return

@@ -1519,6 +1519,67 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             if line.startswith("| `results/"):
                 self.assertEqual(line.count("|"), 5, f"Broken Markdown table row (pipe leak): {line}")
 
+    def test_wave_fm_799_comment6_interleaved_switch_and_muse_h2h_reconciliation(self) -> None:
+        """Wave FM: #799 c6 interleaved_switch_metrics reconciliation + Muse 3-arm H2H reconciliation & highlight."""
+        inter_rel = "results/dsv41-ep6-805-verified-coding-turind8.json"
+        inter_path = REPO_ROOT / inter_rel
+        if inter_path.is_file():
+            res = audit.audit_receipt_file(inter_path, inter_rel)
+            self.assertEqual(res.error_count, 0, f"{inter_rel} must pass cleanly: {res.all_findings}")
+            md = audit.render_summary_markdown(audit.run_audit([(inter_path, inter_rel)], "wave-fm-inter"))
+            self.assertIn("B2->A3=", md)
+            self.assertIn("#805 session_a:", md)
+            self.assertIn("#805 session_b:", md)
+
+            base = json.loads(inter_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_a2_speedup", lambda d: d["interleaved_switch_metrics"].__setitem__("b1_to_a2_speedup_vs_a1_x", 611.3)),
+                ("tamper_a2_cached_pct", lambda d: d["interleaved_switch_metrics"].__setitem__("b1_to_a2_cached_pct", 999.67)),
+                ("tamper_b2_ttft", lambda d: d["interleaved_switch_metrics"].__setitem__("a2_to_b2_ttft_ms", 999.0)),
+                ("tamper_a3_cached_tokens", lambda d: d["interleaved_switch_metrics"].__setitem__("b2_to_a3_cached_tokens", 12345)),
+                ("tamper_session_b_copy", lambda d: d["session_b"]["turns"][0].__setitem__("cached_tokens", 0)),
+                ("dup_trace_req_id", lambda d: d["interleaved_execution_trace"].append(dict(d["interleaved_execution_trace"][0]))),
+                ("missing_session_row", lambda d: d["session_a"]["turns"].pop()),
+                ("wrong_exec_order", lambda d: d["interleaved_switch_metrics"].__setitem__("exec_order", ["A1", "A2", "B1", "B2", "A3"])),
+                ("non_numeric_speedup", lambda d: d["interleaved_switch_metrics"].__setitem__("b2_to_a3_speedup_vs_a1_x", "64.76x")),
+            ):
+                with self.subTest(interleaved_mutation=label):
+                    mut = json.loads(json.dumps(base))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Interleaved mutation {label} must fail closed")
+
+        h2h_rel = "results/muse-6xtp1-vs-3xtp2-sticky-coding-turind8.json"
+        h2h_path = REPO_ROOT / h2h_rel
+        if h2h_path.is_file():
+            rep_h2h = audit.run_audit([(h2h_path, h2h_rel)], "wave-fm-h2h")
+            self.assertTrue(rep_h2h["summary"]["all_clean"], f"{h2h_rel} must pass cleanly: {rep_h2h['files']}")
+            self.assertEqual(rep_h2h["summary"]["path_leak_total_hits"], 0)
+            md_h2h = audit.render_summary_markdown(rep_h2h)
+            self.assertIn("6x TP1 (s1/s4) vs 3x TP2 (s1) Sticky Coding H2H", md_h2h)
+            self.assertIn("292.03 ms (98.69% cached, 177.90 tok/s)", md_h2h)
+            self.assertIn("#811 slots=1 HC=256 self-eviction", md_h2h)
+            self.assertIn("TP2 --slots 4 rejected rc=1", md_h2h)
+            hl_start = md_h2h.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+            hl_end = md_h2h.index("## Verified Release-Facing Headlines")
+            for line in md_h2h[hl_start:hl_end].splitlines():
+                if line.startswith(f"| `{h2h_rel}` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+            base_h = json.loads(h2h_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_u6_t2_p50", lambda d: d["head_to_head_highlights"]["u6_t2_ttft_p50_ms"].__setitem__("6x_tp1_s4", 12.34)),
+                ("tamper_u6_t2_cached", lambda d: d["head_to_head_highlights"]["u6_t2_cached_pct"].__setitem__("6x_tp1_s1", 99.0)),
+                ("tamper_u6_t3_decode", lambda d: d["head_to_head_highlights"]["u6_t3_agg_decode_tok_s"].__setitem__("6x_tp1_s4", 999.0)),
+                ("tamper_sticky_hits", lambda d: d["head_to_head_highlights"]["sticky_hits_vs_fallbacks"]["6x_tp1_s4"].__setitem__("hits", 99)),
+                ("tamper_totals_pass", lambda d: d["totals"].__setitem__("pass_count", 125)),
+            ):
+                with self.subTest(h2h_mutation=label):
+                    mut = json.loads(json.dumps(base_h))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Muse H2H mutation {label} must fail closed")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

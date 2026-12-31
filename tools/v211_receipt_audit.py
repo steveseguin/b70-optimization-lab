@@ -2243,6 +2243,553 @@ def _check_wave8_flagship_ratios(
         )
 
 
+def _check_interleaved_switch_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile interleaved_switch_metrics, session_a/session_b copies, and totals against interleaved_execution_trace (#799 c6)."""
+    ism = node.get("interleaved_switch_metrics")
+    trace = node.get("interleaved_execution_trace")
+    if not (isinstance(ism, dict) or isinstance(trace, list)):
+        return
+    if not isinstance(trace, list) or not trace:
+        stats["checks"] += 1
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=f"{loc}.interleaved_execution_trace",
+                message="interleaved_switch_metrics asserted without non-empty interleaved_execution_trace",
+            )
+        )
+        return
+
+    # 1. Index interleaved_execution_trace by unique non-empty req_id and check per-row arithmetic
+    trace_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    trace_order: list[str] = []
+    for idx, row in enumerate(trace):
+        rloc = f"{loc}.interleaved_execution_trace[{idx}]"
+        if not isinstance(row, dict):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=rloc,
+                    message=f"interleaved_execution_trace[{idx}] is not an object",
+                )
+            )
+            continue
+        _check_single_turn_arithmetic(row, rloc, stats, findings, verified)
+        rid = row.get("req_id")
+        stats["checks"] += 1
+        if not isinstance(rid, str) or not rid.strip():
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{rloc}.req_id",
+                    message=f"Missing or invalid req_id in interleaved_execution_trace[{idx}]: {rid!r}",
+                )
+            )
+            continue
+        if rid in trace_by_id:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{rloc}.req_id",
+                    message=f"Duplicate req_id {rid!r} in interleaved_execution_trace (first at {trace_by_id[rid][0]})",
+                )
+            )
+            continue
+        stats["passed"] += 1
+        trace_by_id[rid] = (rloc, row)
+        trace_order.append(rid)
+
+    # 2. Check exec_order and all 3 transitions (b1_to_a2, a2_to_b2, b2_to_a3) against trace_by_id
+    if isinstance(ism, dict):
+        if "exec_order" in ism:
+            stats["checks"] += 1
+            if ism["exec_order"] == trace_order:
+                stats["passed"] += 1
+                verified.append({
+                    "location": f"{loc}.interleaved_switch_metrics.exec_order",
+                    "metric": "interleaved_exec_order",
+                    "reported": len(trace_order),
+                    "recomputed": len(trace_order),
+                })
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.interleaved_switch_metrics.exec_order",
+                        message=f"exec_order {ism['exec_order']!r} != interleaved_execution_trace order {trace_order!r}",
+                    )
+                )
+
+        transitions = (
+            ("b1_to_a2", "A1", "A2", "b1_to_a2_speedup_vs_a1_x"),
+            ("a2_to_b2", "B1", "B2", "a2_to_b2_speedup_vs_b1_x"),
+            ("b2_to_a3", "A1", "A3", "b2_to_a3_speedup_vs_a1_x"),
+        )
+        for pref, base_id, tgt_id, sp_key in transitions:
+            base_row = trace_by_id.get(base_id, (None, None))[1]
+            tgt_row = trace_by_id.get(tgt_id, (None, None))[1]
+            ttft_k = f"{pref}_ttft_ms"
+            ctok_k = f"{pref}_cached_tokens"
+            cpct_k = f"{pref}_cached_pct"
+
+            if ttft_k in ism and ism[ttft_k] is not None:
+                rep = ism[ttft_k]
+                tgt_ttft = tgt_row.get("ttft_ms") if isinstance(tgt_row, dict) else None
+                if not _is_num(rep) or not _is_num(tgt_ttft):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.interleaved_switch_metrics.{ttft_k}",
+                            message=f"Invalid {ttft_k}={rep!r} or missing trace {tgt_id}.ttft_ms={tgt_ttft!r}",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(rep),
+                        float(tgt_ttft),
+                        0.05,
+                        f"{loc}.interleaved_switch_metrics.{ttft_k}",
+                        "interleaved_switch_ttft_ms",
+                        f"trace[{tgt_id}].ttft_ms",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+            if sp_key in ism and ism[sp_key] is not None:
+                rep = ism[sp_key]
+                b_ttft = base_row.get("ttft_ms") if isinstance(base_row, dict) else None
+                t_ttft = tgt_row.get("ttft_ms") if isinstance(tgt_row, dict) else None
+                if (
+                    not _is_num(rep)
+                    or float(rep) <= 0.0
+                    or not _is_num(b_ttft)
+                    or float(b_ttft) <= 0.0
+                    or not _is_num(t_ttft)
+                    or float(t_ttft) <= 0.0
+                ):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.interleaved_switch_metrics.{sp_key}",
+                            message=f"Invalid {sp_key}={rep!r} vs trace {base_id}({b_ttft!r})/{tgt_id}({t_ttft!r})",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(rep),
+                        float(b_ttft) / float(t_ttft),
+                        max(0.05, 0.005 * abs(float(rep))),
+                        f"{loc}.interleaved_switch_metrics.{sp_key}",
+                        "ttft_speedup_vs_t1_cold",
+                        f"trace[{base_id}]({float(b_ttft):.2f}ms)/trace[{tgt_id}]({float(t_ttft):.2f}ms)",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+            if ctok_k in ism and ism[ctok_k] is not None:
+                rep = ism[ctok_k]
+                t_ct = tgt_row.get("cached_tokens") if isinstance(tgt_row, dict) else None
+                stats["checks"] += 1
+                if not _is_int(rep) or not _is_int(t_ct) or int(rep) != int(t_ct):
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.interleaved_switch_metrics.{ctok_k}",
+                            message=f"{ctok_k}={rep!r} != trace[{tgt_id}].cached_tokens={t_ct!r}",
+                        )
+                    )
+                else:
+                    stats["passed"] += 1
+                    verified.append({
+                        "location": f"{loc}.interleaved_switch_metrics.{ctok_k}",
+                        "metric": "interleaved_switch_cached_tokens",
+                        "reported": int(rep),
+                        "recomputed": int(t_ct),
+                    })
+
+            if cpct_k in ism and ism[cpct_k] is not None:
+                rep = ism[cpct_k]
+                t_ct = tgt_row.get("cached_tokens") if isinstance(tgt_row, dict) else None
+                t_pt = _extract_req_prompt_tokens(tgt_row) if isinstance(tgt_row, dict) else None
+                if (
+                    not _is_num(rep)
+                    or float(rep) < 0.0
+                    or float(rep) > 100.0 + 1e-6
+                    or not _is_int(t_ct)
+                    or t_pt is None
+                    or t_pt <= 0
+                    or int(t_ct) < 0
+                    or int(t_ct) > t_pt
+                ):
+                    stats["checks"] += 1
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.interleaved_switch_metrics.{cpct_k}",
+                            message=f"Invalid {cpct_k}={rep!r} vs trace[{tgt_id}] cached={t_ct!r}/prompt={t_pt!r}",
+                        )
+                    )
+                else:
+                    _verify_close(
+                        float(rep),
+                        100.0 * int(t_ct) / t_pt,
+                        0.15,
+                        f"{loc}.interleaved_switch_metrics.{cpct_k}",
+                        "interleaved_switch_cached_pct",
+                        f"100*{t_ct}/{t_pt}",
+                        stats,
+                        findings,
+                        verified,
+                    )
+
+    # 3. Cross-check session_a & session_b copies against interleaved_execution_trace by unique req_id
+    copy_entries: list[tuple[str, Any]] = []
+    for sk in ("session_a", "session_b"):
+        sobj = node.get(sk)
+        if not isinstance(sobj, dict):
+            continue
+        if sobj.get("cold_audit_turn") is not None:
+            copy_entries.append((f"{loc}.{sk}.cold_audit_turn", sobj["cold_audit_turn"]))
+        if isinstance(sobj.get("turns"), list):
+            for idx, tr in enumerate(sobj["turns"]):
+                copy_entries.append((f"{loc}.{sk}.turns[{idx}]", tr))
+
+    if copy_entries:
+        copy_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+        for cloc, row in copy_entries:
+            if not isinstance(row, dict):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=cloc,
+                        message=f"Session copy row at {cloc} is not an object",
+                    )
+                )
+                continue
+            rid = row.get("req_id")
+            stats["checks"] += 1
+            if not isinstance(rid, str) or not rid.strip():
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.req_id",
+                        message=f"Missing or invalid req_id in {cloc}: {rid!r}",
+                    )
+                )
+                continue
+            if rid in copy_by_id:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{cloc}.req_id",
+                        message=f"Duplicate req_id {rid!r} across session_a/session_b (first at {copy_by_id[rid][0]})",
+                    )
+                )
+                continue
+            stats["passed"] += 1
+            copy_by_id[rid] = (cloc, row)
+
+        for rid, (cloc, _) in copy_by_id.items():
+            stats["checks"] += 1
+            if rid not in trace_by_id:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=cloc,
+                        message=f"Session row req_id={rid!r} missing from interleaved_execution_trace",
+                    )
+                )
+            else:
+                stats["passed"] += 1
+        for rid, (tloc, _) in trace_by_id.items():
+            stats["checks"] += 1
+            if rid not in copy_by_id:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=tloc,
+                        message=f"Trace row req_id={rid!r} missing from session_a/session_b copies",
+                    )
+                )
+            else:
+                stats["passed"] += 1
+
+        for rid, (cloc, crow) in copy_by_id.items():
+            if rid not in trace_by_id:
+                continue
+            tloc, trow = trace_by_id[rid]
+            ok_row = True
+            for fk in _SHARED_TURN_TELEMETRY_KEYS:
+                in_c = fk in crow
+                in_t = fk in trow
+                if not in_c and not in_t:
+                    continue
+                stats["checks"] += 1
+                if in_c != in_t or not _telemetry_values_equal(crow[fk], trow[fk]):
+                    ok_row = False
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{cloc}.{fk}",
+                            message=(
+                                f"Interleaved cross-copy mismatch for req_id={rid!r}: "
+                                f"{cloc}.{fk}={crow.get(fk)!r} != {tloc}.{fk}={trow.get(fk)!r}"
+                            ),
+                        )
+                    )
+                else:
+                    stats["passed"] += 1
+            if ok_row:
+                verified.append({
+                    "location": cloc,
+                    "metric": "interleaved_session_eq_trace",
+                    "reported": rid,
+                    "recomputed": rid,
+                })
+
+    # 4. Reconcile totals against trace pass bounds
+    tot = node.get("totals")
+    if isinstance(tot, dict):
+        if "total_turns" in tot and tot["total_turns"] is not None:
+            stats["checks"] += 1
+            if _is_int(tot["total_turns"]) and int(tot["total_turns"]) == len(trace):
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.totals.total_turns",
+                        message=f"totals.total_turns={tot['total_turns']!r} != len(interleaved_execution_trace)={len(trace)}",
+                    )
+                )
+        if "passed_turns" in tot and tot["passed_turns"] is not None:
+            recomp_pass = sum(1 for r in trace if isinstance(r, dict) and r.get("pass") is True)
+            stats["checks"] += 1
+            if _is_int(tot["passed_turns"]) and int(tot["passed_turns"]) == recomp_pass:
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.totals.passed_turns",
+                        message=f"totals.passed_turns={tot['passed_turns']!r} != trace pass count {recomp_pass}",
+                    )
+                )
+
+
+def _check_muse_h2h_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile Muse 3-arm head_to_head_highlights & totals directly against raw arms/phases/turn_results."""
+    h2h = node.get("head_to_head_highlights")
+    arms = node.get("arms")
+    if not (isinstance(h2h, dict) and isinstance(arms, dict) and arms):
+        return
+
+    # 1. Reconcile arm-level counts & turn-level usage_cached_pct
+    sum_reqs = 0
+    sum_pass = 0
+    sum_err = 0
+    turn_lookup: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for arm_k, arm_v in arms.items():
+        if not isinstance(arm_v, dict):
+            continue
+        phases = arm_v.get("phases") if isinstance(arm_v.get("phases"), dict) else {}
+        arm_reqs = 0
+        arm_pass = 0
+        arm_err = 0
+        for ph_k, ph_v in phases.items():
+            if not isinstance(ph_v, dict):
+                continue
+            trs = ph_v.get("turn_results") if isinstance(ph_v.get("turn_results"), list) else []
+            ph_reqs = 0
+            ph_pass = 0
+            ph_err = 0
+            for idx, tr in enumerate(trs):
+                if not isinstance(tr, dict):
+                    continue
+                tnum = tr.get("turn")
+                if _is_int(tnum):
+                    turn_lookup[(arm_k, ph_k, int(tnum))] = tr
+                reqs = tr.get("requests")
+                if isinstance(reqs, list):
+                    ph_reqs += len(reqs)
+                    ph_pass += sum(1 for r in reqs if isinstance(r, dict) and r.get("pass") is True)
+                    ph_err += sum(1 for r in reqs if isinstance(r, dict) and bool(r.get("errors")))
+                if "usage_cached_pct" in tr and tr["usage_cached_pct"] is not None:
+                    uc_sum = tr.get("usage_cached_tokens_sum")
+                    pt_sum = tr.get("total_prompt_tokens")
+                    if (
+                        not _is_num(tr["usage_cached_pct"])
+                        or not _is_int(uc_sum)
+                        or not _is_int(pt_sum)
+                        or int(pt_sum) <= 0
+                        or int(uc_sum) < 0
+                        or int(uc_sum) > int(pt_sum)
+                    ):
+                        stats["checks"] += 1
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{loc}.arms.{arm_k}.phases.{ph_k}.turn_results[{idx}].usage_cached_pct",
+                                message=f"Invalid usage_cached_pct={tr['usage_cached_pct']!r} vs {uc_sum!r}/{pt_sum!r}",
+                            )
+                        )
+                    else:
+                        _verify_close(
+                            float(tr["usage_cached_pct"]),
+                            100.0 * int(uc_sum) / int(pt_sum),
+                            0.15,
+                            f"{loc}.arms.{arm_k}.phases.{ph_k}.turn_results[{idx}].usage_cached_pct",
+                            "h2h_turn_cached_pct",
+                            f"100*{uc_sum}/{pt_sum}",
+                            stats,
+                            findings,
+                            verified,
+                        )
+            arm_reqs += ph_reqs
+            arm_pass += ph_pass
+            arm_err += ph_err
+        sum_reqs += arm_reqs
+        sum_pass += arm_pass
+        sum_err += arm_err
+        for fld, recomp in (("total_requests", arm_reqs), ("pass_count", arm_pass), ("error_count", arm_err)):
+            if fld in arm_v and arm_v[fld] is not None:
+                stats["checks"] += 1
+                if _is_int(arm_v[fld]) and int(arm_v[fld]) == recomp:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.arms.{arm_k}.{fld}",
+                            message=f"arms.{arm_k}.{fld}={arm_v[fld]!r} != recomputed {recomp}",
+                        )
+                    )
+
+    tot = node.get("totals")
+    if isinstance(tot, dict):
+        for fld, recomp in (("arms", len(arms)), ("total_requests", sum_reqs), ("pass_count", sum_pass), ("error_count", sum_err)):
+            if fld in tot and tot[fld] is not None:
+                stats["checks"] += 1
+                if _is_int(tot[fld]) and int(tot[fld]) == recomp:
+                    stats["passed"] += 1
+                else:
+                    findings.append(
+                        AuditFinding(
+                            check="arithmetic",
+                            severity="error",
+                            location=f"{loc}.totals.{fld}",
+                            message=f"totals.{fld}={tot[fld]!r} != recomputed {recomp}",
+                        )
+                    )
+
+    # 2. Cross-check every head_to_head_highlights map directly against raw turn_results & arm totals
+    hl_specs = (
+        ("u6_t2_ttft_p50_ms", "u6", 2, "ttft_p50_ms"),
+        ("u6_t2_cached_pct", "u6", 2, "usage_cached_pct"),
+        ("u6_t2_agg_decode_tok_s", "u6", 2, "agg_decode_goodput_tok_s"),
+        ("u6_t3_agg_decode_tok_s", "u6", 3, "agg_decode_goodput_tok_s"),
+        ("u12_t2_ttft_p50_ms", "u12", 2, "ttft_p50_ms"),
+        ("u12_t2_cached_pct", "u12", 2, "usage_cached_pct"),
+        ("u12_t2_agg_decode_tok_s", "u12", 2, "agg_decode_goodput_tok_s"),
+    )
+    for hl_k, ph_k, tnum, src_field in hl_specs:
+        hl_map = h2h.get(hl_k)
+        if not isinstance(hl_map, dict):
+            continue
+        for arm_k, rep_v in hl_map.items():
+            if rep_v is None:
+                continue
+            tr = turn_lookup.get((arm_k, ph_k, tnum))
+            src_v = tr.get(src_field) if isinstance(tr, dict) else None
+            if not _is_num(rep_v) or not _is_num(src_v):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{loc}.head_to_head_highlights.{hl_k}.{arm_k}",
+                        message=f"Invalid {hl_k}.{arm_k}={rep_v!r} or missing arms.{arm_k}.{ph_k}.T{tnum}.{src_field}={src_v!r}",
+                    )
+                )
+            else:
+                _verify_close(
+                    float(rep_v),
+                    float(src_v),
+                    0.05,
+                    f"{loc}.head_to_head_highlights.{hl_k}.{arm_k}",
+                    f"h2h_{hl_k}",
+                    f"arms.{arm_k}.{ph_k}.T{tnum}.{src_field}",
+                    stats,
+                    findings,
+                    verified,
+                )
+
+    sticky_map = h2h.get("sticky_hits_vs_fallbacks")
+    if isinstance(sticky_map, dict):
+        for arm_k, srow in sticky_map.items():
+            if not isinstance(srow, dict):
+                continue
+            arm_v = arms.get(arm_k) if isinstance(arms.get(arm_k), dict) else {}
+            for sk, arm_fk in (("hits", "sticky_hits_total"), ("fallbacks", "sticky_fallbacks_total")):
+                if sk in srow and srow[sk] is not None:
+                    stats["checks"] += 1
+                    src_v = arm_v.get(arm_fk)
+                    if _is_int(srow[sk]) and _is_int(src_v) and int(srow[sk]) == int(src_v):
+                        stats["passed"] += 1
+                        verified.append({
+                            "location": f"{loc}.head_to_head_highlights.sticky_hits_vs_fallbacks.{arm_k}.{sk}",
+                            "metric": f"h2h_sticky_{sk}",
+                            "reported": int(srow[sk]),
+                            "recomputed": int(src_v),
+                        })
+                    else:
+                        findings.append(
+                            AuditFinding(
+                                check="arithmetic",
+                                severity="error",
+                                location=f"{loc}.head_to_head_highlights.sticky_hits_vs_fallbacks.{arm_k}.{sk}",
+                                message=f"sticky {sk}={srow[sk]!r} != arms.{arm_k}.{arm_fk}={src_v!r}",
+                            )
+                        )
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -2306,6 +2853,8 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_dspark_spec_pair_row(node, loc, stats, findings, verified)
             _check_tp2_parity_row(node, loc, stats, findings, verified)
             _check_wave8_flagship_ratios(node, loc, stats, findings, verified)
+            _check_interleaved_switch_block(node, loc, stats, findings, verified)
+            _check_muse_h2h_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
         elif isinstance(node, list):
@@ -4099,21 +4648,27 @@ def extract_wave8_highlights(
                 f"A2->B2={_fmt_num(ism.get('a2_to_b2_ttft_ms'))} ms ({float(ism['a2_to_b2_speedup_vs_b1_x']):.2f}x, "
                 f"{_fmt_num(ism.get('a2_to_b2_cached_pct'))}% cached)"
             )
+        if _is_num(ism.get("b2_to_a3_speedup_vs_a1_x")):
+            s_parts.append(
+                f"B2->A3={_fmt_num(ism.get('b2_to_a3_ttft_ms'))} ms ({float(ism['b2_to_a3_speedup_vs_a1_x']):.2f}x, "
+                f"{_fmt_num(ism.get('b2_to_a3_cached_pct'))}% cached)"
+            )
         if _is_num(sig.get("sigterm_to_exit_s")):
             s_parts.append(f"SIGTERM={float(sig['sigterm_to_exit_s']):.3f}s (faults={sig.get('journal_fault_delta', 0)})")
-        sa = sem_by_loc.get("$.session_a")
-        cav = ""
-        if sa is not None:
-            cav = (
-                f"#805 session_a: semantic={sa['semantic_status']}, DSML={sa['dsml_tool_gate']}, "
-                f"clean_quality={'YES' if sa['clean_quality_pass'] else 'NO'}"
-            )
+        cav_parts: list[str] = []
+        for sk in ("session_a", "session_b"):
+            sr = sem_by_loc.get(f"$.{sk}")
+            if sr is not None:
+                cav_parts.append(
+                    f"#805 {sk}: semantic={sr['semantic_status']}, DSML={sr['dsml_tool_gate']}, "
+                    f"clean_quality={'YES' if sr['clean_quality_pass'] else 'NO'}"
+                )
         highlights.append({
             "group": "DeepSeek-V4.1 (6x EP6 & 4x EP4)",
             "rel_path": rel_path,
             "label": "6x EP6 #805-verified 64K interleaved coding",
             "summary": "; ".join(s_parts),
-            "caveat": cav,
+            "caveat": "; ".join(cav_parts),
         })
 
     # Generic DeepSeek-V4.1 #805-verified multi-rung coding receipts (e.g., EP6 256K/504K & EP4 64K/252K)
@@ -4321,6 +4876,53 @@ def extract_wave8_highlights(
                 ),
                 "caveat": "TP2 is single-slot per replica (slots=1) vs 6x TP1 48-slot DP",
             })
+
+    if isinstance(data.get("head_to_head_highlights"), dict) and isinstance(data.get("arms"), dict):
+        h2h = data["head_to_head_highlights"]
+        tot = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+        u6_p50 = h2h.get("u6_t2_ttft_p50_ms") if isinstance(h2h.get("u6_t2_ttft_p50_ms"), dict) else {}
+        u6_c = h2h.get("u6_t2_cached_pct") if isinstance(h2h.get("u6_t2_cached_pct"), dict) else {}
+        u6_d = h2h.get("u6_t2_agg_decode_tok_s") if isinstance(h2h.get("u6_t2_agg_decode_tok_s"), dict) else {}
+        u6_d3 = h2h.get("u6_t3_agg_decode_tok_s") if isinstance(h2h.get("u6_t3_agg_decode_tok_s"), dict) else {}
+        u12_c = h2h.get("u12_t2_cached_pct") if isinstance(h2h.get("u12_t2_cached_pct"), dict) else {}
+        u12_d = h2h.get("u12_t2_agg_decode_tok_s") if isinstance(h2h.get("u12_t2_agg_decode_tok_s"), dict) else {}
+        st = h2h.get("sticky_hits_vs_fallbacks") if isinstance(h2h.get("sticky_hits_vs_fallbacks"), dict) else {}
+        s4_st = st.get("6x_tp1_s4") if isinstance(st.get("6x_tp1_s4"), dict) else {}
+        s1_st = st.get("6x_tp1_s1") if isinstance(st.get("6x_tp1_s1"), dict) else {}
+        tp2_st = st.get("3x_tp2_s1") if isinstance(st.get("3x_tp2_s1"), dict) else {}
+        tp2_rej = data.get("tp2_slots4_plan_rejection") if isinstance(data.get("tp2_slots4_plan_rejection"), dict) else {}
+        s_parts = [
+            (
+                f"pass={tot.get('pass_count')}/{tot.get('total_requests')} "
+                f"(bleed={tot.get('cross_bleed_count', 0)}, faults={tot.get('journal_fault_delta', 0)})"
+            ),
+            (
+                f"u6/T2: 6x_s4={_fmt_num(u6_p50.get('6x_tp1_s4'))} ms ({_fmt_num(u6_c.get('6x_tp1_s4'))}% cached, "
+                f"{_fmt_num(u6_d.get('6x_tp1_s4'))} tok/s) vs 6x_s1={_fmt_num(u6_p50.get('6x_tp1_s1'))} ms "
+                f"({_fmt_num(u6_c.get('6x_tp1_s1'))}%, {_fmt_num(u6_d.get('6x_tp1_s1'))} tok/s) vs "
+                f"3x_tp2={_fmt_num(u6_p50.get('3x_tp2_s1'))} ms ({_fmt_num(u6_c.get('3x_tp2_s1'))}%, "
+                f"{_fmt_num(u6_d.get('3x_tp2_s1'))} tok/s)"
+            ),
+            f"u6/T3 decode: s4={_fmt_num(u6_d3.get('6x_tp1_s4'))} vs s1={_fmt_num(u6_d3.get('6x_tp1_s1'))} vs tp2={_fmt_num(u6_d3.get('3x_tp2_s1'))} tok/s",
+            f"u12/T2: s4={_fmt_num(u12_c.get('6x_tp1_s4'))}% cached ({_fmt_num(u12_d.get('6x_tp1_s4'))} tok/s)",
+            (
+                f"sticky(hit/fb): s4={s4_st.get('hits')}/{s4_st.get('fallbacks')}, "
+                f"s1={s1_st.get('hits')}/{s1_st.get('fallbacks')}, "
+                f"tp2={tp2_st.get('hits')}/{tp2_st.get('fallbacks')}"
+            ),
+        ]
+        cav_parts = []
+        if isinstance(h2h.get("slots1_zero_cache_explanation"), str) and h2h["slots1_zero_cache_explanation"].strip():
+            cav_parts.append("#811 slots=1 HC=256 self-eviction (~189 MiB/snapshot, 2 > 256 -> 0.0% cached on both slots=1 arms)")
+        if tp2_rej.get("returncode") is not None:
+            cav_parts.append(f"TP2 --slots 4 rejected rc={tp2_rej['returncode']}")
+        highlights.append({
+            "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "rel_path": rel_path,
+            "label": "6x TP1 (s1/s4) vs 3x TP2 (s1) Sticky Coding H2H",
+            "summary": "; ".join(s_parts),
+            "caveat": "; ".join(cav_parts),
+        })
 
     # 5. 3-Model Co-Residency, #810 Hot-Swap & Mixed Soak
     bva_key = next((k for k in data if k.startswith("before_vs_after") and isinstance(data[k], dict)), None)
