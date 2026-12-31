@@ -2067,6 +2067,7 @@ class LaunchPlan:
     ctxkeeper_command: list[str] | None = None
     ctxkeeper_port: int | None = None
     vision_helper_card: int | None = None
+    host_cache_budget: dict[str, Any] | None = None
 
     def cleanup_temp_files(self) -> None:
         for filename in self.temp_files:
@@ -2111,6 +2112,56 @@ class WorkerHandle:
         if not self.plan.ctxkeeper_port:
             return None
         return f"http://127.0.0.1:{self.plan.ctxkeeper_port}"
+
+
+def _load_host_ram_module() -> Any:
+    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804)."""
+    serve_dir = Path(__file__).resolve().parents[2] / "arcane" / "serve"
+    if serve_dir.is_dir() and str(serve_dir) not in sys.path:
+        sys.path.append(str(serve_dir))
+    try:
+        import host_ram as _hr  # type: ignore
+        return _hr
+    except ImportError:
+        return None
+
+
+def evaluate_plan_host_cache_budget(
+    num_replicas: int,
+    plan_env: dict[str, str],
+    *,
+    kv: str = "",
+    ctx: int = 0,
+    environ: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Compute aggregate multi-replica host KV cache budget & optional warning for LaunchPlan (#804)."""
+    hr = _load_host_ram_module()
+    if hr is None:
+        return None, None
+    merged_env = dict(os.environ if environ is None else environ)
+    merged_env.update(plan_env)
+    mem_total_gib, mem_avail_gib = read_mem_gib()
+    total_mib = int(round(mem_total_gib * 1024)) if mem_total_gib > 0 else None
+    avail_mib = int(round(mem_avail_gib * 1024)) if mem_avail_gib > 0 else None
+    budget = hr.plan_multi_replica_host_cache(
+        num_replicas=max(1, num_replicas),
+        environ=merged_env,
+        mem_available_mib=avail_mib,
+        mem_total_mib=total_mib,
+        kv=kv,
+        ctx_tokens=ctx,
+    )
+    return budget.to_dict(), budget.warning
+
+
+def _append_warning(existing: str | None, extra: str | None) -> str | None:
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    if extra in existing:
+        return existing
+    return f"{existing}; {extra}"
 
 
 def select_cards(
@@ -2667,6 +2718,13 @@ class Inkling2Adapter:
             )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            max(1, len(cards)) if opts.profile == "concurrent" else 1,
+            env,
+            kv="q8_0" if mode.wide_q8 else "f16",
+            ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
             model_id=entry.id,
@@ -2690,6 +2748,7 @@ class Inkling2Adapter:
             temp_files=[],
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
 
@@ -3228,6 +3287,10 @@ class B70UniversalAdapter:
             topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
             topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            num_replicas, env, kv=kv_arg, ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
         return LaunchPlan(
@@ -3251,6 +3314,7 @@ class B70UniversalAdapter:
             cwd=str(engine_dir),
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
     @staticmethod
@@ -3637,6 +3701,10 @@ class B70UniversalAdapter:
                     f"{extra})")
         if warnings:
             quality_warning = " ".join(warnings)
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+            1, env, kv=kv_value, ctx=eff_ctx,
+        )
+        quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
             model_id=entry.id,
@@ -3659,6 +3727,7 @@ class B70UniversalAdapter:
             cwd=str(engine_dir),
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
+            host_cache_budget=hc_budget,
         )
 
 

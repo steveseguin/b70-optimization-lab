@@ -81,6 +81,7 @@ jobs:
           python3 -B -m unittest -v cli/test_b70_proxy_headers_and_omni_audio.py
           python3 -B -m unittest -v arcane/serve/test_replica_sticky_dp_routing.py
           python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
+          python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
       - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
         timeout-minutes: 2
         run: |

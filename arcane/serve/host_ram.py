@@ -5,10 +5,13 @@ is normal on model hosts. sysfs probes are read-only and fail safely on missing 
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import os
 import re
 import sys
+import threading
+from typing import Any
 
 _MIB = 1024 * 1024
 _MEM_BLOCK_RE = re.compile(r"memory([0-9]+)\Z")
@@ -299,3 +302,526 @@ def compute_host_ram_plan(mem_available_mib: int, floor_mib: int, warm_ram_budge
         existing_reserved_mib=existing_reserved_mib,
         host_ram_est_mib=host_ram_est_mib,
     )
+
+
+DEFAULT_HOST_CACHE_MIB = 1024
+DEFAULT_MULTI_REPLICA_FLOOR_MIB = 1024
+_DISABLE_HOST_CACHE_VALUES = frozenset({"0", "false", "off", "no"})
+
+
+@dataclass(frozen=True)
+class KvSnapshotGeometry:
+    """Exact per-replica KV snapshot geometry for model-specific host cache sizing (#804)."""
+
+    n_full_layers: int
+    kv_dim: int
+    n_swa_layers: int = 0
+    swa_window: int = 0
+    df2_bytes_per_token: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("n_full_layers", "kv_dim", "n_swa_layers", "swa_window", "df2_bytes_per_token"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+
+
+def estimate_kv_snapshot_bytes(
+    geometry: KvSnapshotGeometry | None,
+    kv: str,
+    tokens: int,
+) -> int | None:
+    """Return exact KV snapshot size in bytes for known geometry/KV format, or None when unknown."""
+    if geometry is None or isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0:
+        return None
+    if geometry.kv_dim <= 0 or (geometry.n_full_layers <= 0 and geometry.n_swa_layers <= 0):
+        return None
+    kv_norm = str(kv or "").strip().lower()
+    full_elems = geometry.n_full_layers * tokens * geometry.kv_dim
+    swa_rows = min(tokens, geometry.swa_window) if geometry.swa_window > 0 else 0
+    swa_elems = geometry.n_swa_layers * swa_rows * geometry.kv_dim
+    total_elems = full_elems + swa_elems
+    if kv_norm in ("f16", "fp16"):
+        # K + V in FP16 (2 bytes per element each).
+        kv_bytes = total_elems * 4
+    elif kv_norm in ("q8_0", "q8"):
+        # 32-element Q8_0 blocks: 32 int8 + 2-byte FP16 scale = 34 bytes per block, for K + V.
+        blocks = (total_elems + 31) // 32
+        kv_bytes = blocks * 34 * 2
+    elif kv_norm == "hybrid":
+        # K in FP16 + V in Q8_0.
+        k_bytes = total_elems * 2
+        v_bytes = ((total_elems + 31) // 32) * 34
+        kv_bytes = k_bytes + v_bytes
+    else:
+        return None
+    return kv_bytes + (geometry.df2_bytes_per_token * tokens)
+
+
+def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:
+    """Parse B70_HOST_CACHE and B70_HOST_CACHE_MB strictly.
+
+    Returns `(per_replica_mib_or_none, explicit_override, invalid_error)`.
+    Unset returns `(None, False, None)`. Explicit disable (`B70_HOST_CACHE=0` or
+    `B70_HOST_CACHE_MB=0`) returns `(0, True, None)`. Malformed `B70_HOST_CACHE_MB`
+    returns `(None, True, error_message)` (C++ workers fall back to 1024 MiB on invalid values).
+    """
+    raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
+    if raw_flag in _DISABLE_HOST_CACHE_VALUES:
+        return 0, True, None
+    if "B70_HOST_CACHE_MB" not in environ:
+        return None, False, None
+    raw_mb = str(environ.get("B70_HOST_CACHE_MB", "")).strip()
+    if raw_mb == "":
+        return None, False, None
+    if _UINT_RE.fullmatch(raw_mb) is None:
+        return None, True, f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected non-negative integer MiB (native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)"
+    return int(raw_mb), True, None
+
+
+def default_multi_replica_host_cache_mib(
+    num_replicas: int,
+    mem_total_mib: int | None,
+    *,
+    default_unscaled_mib: int = DEFAULT_HOST_CACHE_MIB,
+) -> int:
+    """Mirror `_multi_replica_default_env`'s unset cache scaling without changing single-worker defaults."""
+    if num_replicas >= 2 and mem_total_mib is not None and mem_total_mib < 32768:
+        return min(448, max(256, (mem_total_mib // 5) // num_replicas))
+    return default_unscaled_mib
+
+
+@dataclass(frozen=True)
+class MultiReplicaHostCachePlan:
+    """Aggregate multi-replica host KV cache budget built on `HostRamPlan` (#804).
+
+    Distinguishes already-resident cache pages (`resident_cache_mib`, already subtracted from
+    `MemAvailable`) from uncommitted future cache growth (`uncommitted_cache_mib`), so resident
+    pages are never double-counted against `MemAvailable`. Never silently mutates an explicit
+    user `B70_HOST_CACHE_MB` cap.
+    """
+
+    num_replicas: int
+    per_replica_cap_mib: int
+    aggregate_cap_mib: int
+    explicit_override: bool
+    mem_available_mib: int | None
+    mem_total_mib: int | None
+    floor_mib: int
+    per_replica_worker_overhead_mib: int
+    existing_reserved_mib: int
+    resident_cache_mib: int
+    uncommitted_cache_mib: int
+    usable_mib: int | None
+    headroom_after_cap_mib: int | None
+    recommended_aggregate_cache_mib: int | None
+    recommended_per_replica_cap_mib: int | None
+    fits: bool | None
+    swap_ok: bool | None
+    unsafe: bool
+    status: str  # "disabled" | "invalid_config" | "unknown_headroom" | "unsafe" | "ok"
+    warning: str | None
+    invalid_env_error: str | None = None
+    estimated_snapshot_bytes_per_replica: int | None = None
+    ram_plan: HostRamPlan | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_replicas": self.num_replicas,
+            "per_replica_cap_mib": self.per_replica_cap_mib,
+            "aggregate_cap_mib": self.aggregate_cap_mib,
+            "explicit_override": self.explicit_override,
+            "mem_available_mib": self.mem_available_mib,
+            "mem_total_mib": self.mem_total_mib,
+            "floor_mib": self.floor_mib,
+            "per_replica_worker_overhead_mib": self.per_replica_worker_overhead_mib,
+            "existing_reserved_mib": self.existing_reserved_mib,
+            "resident_cache_mib": self.resident_cache_mib,
+            "uncommitted_cache_mib": self.uncommitted_cache_mib,
+            "usable_mib": self.usable_mib,
+            "headroom_after_cap_mib": self.headroom_after_cap_mib,
+            "recommended_aggregate_cache_mib": self.recommended_aggregate_cache_mib,
+            "recommended_per_replica_cap_mib": self.recommended_per_replica_cap_mib,
+            "fits": self.fits,
+            "swap_ok": self.swap_ok,
+            "unsafe": self.unsafe,
+            "status": self.status,
+            "warning": self.warning,
+            "invalid_env_error": self.invalid_env_error,
+            "estimated_snapshot_bytes_per_replica": self.estimated_snapshot_bytes_per_replica,
+            "ram_plan": self.ram_plan.to_dict() if self.ram_plan is not None else None,
+        }
+
+
+def plan_multi_replica_host_cache(
+    num_replicas: int,
+    environ: Mapping[str, str],
+    *,
+    mem_available_mib: int | None,
+    mem_total_mib: int | None = None,
+    floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    per_replica_worker_overhead_mib: int = 0,
+    existing_reserved_mib: int = 0,
+    resident_cache_mib: int = 0,
+    swap_used_mib: int = 0,
+    baseline_swap_mib: int = 0,
+    max_swap_growth_mib: int = 0,
+    snapshot_geometry: KvSnapshotGeometry | None = None,
+    kv: str = "",
+    ctx_tokens: int = 0,
+    default_unscaled_per_replica_mib: int = DEFAULT_HOST_CACHE_MIB,
+) -> MultiReplicaHostCachePlan:
+    """Budget explicit or default per-replica B70_HOST_CACHE_MB across `num_replicas` against live MemAvailable.
+
+    Reuses `compute_host_ram_plan()` directly so single- and multi-replica admission share one
+    consistent MemAvailable/floor/uncommitted-reservation/swap model (#804).
+    """
+    if isinstance(num_replicas, bool) or not isinstance(num_replicas, int) or num_replicas < 1:
+        raise ValueError(f"num_replicas must be a positive integer, got {num_replicas!r}")
+    for name, val in (
+        ("floor_mib", floor_mib),
+        ("per_replica_worker_overhead_mib", per_replica_worker_overhead_mib),
+        ("existing_reserved_mib", existing_reserved_mib),
+        ("resident_cache_mib", resident_cache_mib),
+        ("swap_used_mib", swap_used_mib),
+        ("baseline_swap_mib", baseline_swap_mib),
+        ("max_swap_growth_mib", max_swap_growth_mib),
+        ("default_unscaled_per_replica_mib", default_unscaled_per_replica_mib),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    if mem_available_mib is not None and (
+        isinstance(mem_available_mib, bool) or not isinstance(mem_available_mib, int) or mem_available_mib < 0
+    ):
+        raise ValueError(f"mem_available_mib must be None or a non-negative integer, got {mem_available_mib!r}")
+    if mem_total_mib is not None and (
+        isinstance(mem_total_mib, bool) or not isinstance(mem_total_mib, int) or mem_total_mib < 0
+    ):
+        raise ValueError(f"mem_total_mib must be None or a non-negative integer, got {mem_total_mib!r}")
+
+    parsed_mib, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
+    if invalid_err is not None:
+        # Native C++ workers fall back to DEFAULT_HOST_CACHE_MIB (1024 MiB) when B70_HOST_CACHE_MB is invalid.
+        per_replica_cap = default_unscaled_per_replica_mib
+    elif parsed_mib is not None:
+        per_replica_cap = parsed_mib
+    else:
+        per_replica_cap = default_multi_replica_host_cache_mib(
+            num_replicas, mem_total_mib, default_unscaled_mib=default_unscaled_per_replica_mib
+        )
+
+    aggregate_cap = num_replicas * per_replica_cap
+    # Already-resident cache pages are already subtracted from MemAvailable; only count uncommitted growth.
+    uncommitted_cache = max(0, aggregate_cap - resident_cache_mib)
+    est_snap_bytes = estimate_kv_snapshot_bytes(snapshot_geometry, kv, ctx_tokens)
+
+    if invalid_err is None and aggregate_cap == 0:
+        usable = max(0, mem_available_mib - floor_mib) if mem_available_mib is not None else None
+        headroom = (
+            mem_available_mib - floor_mib - existing_reserved_mib - (num_replicas * per_replica_worker_overhead_mib)
+            if mem_available_mib is not None
+            else None
+        )
+        return MultiReplicaHostCachePlan(
+            num_replicas=num_replicas,
+            per_replica_cap_mib=0,
+            aggregate_cap_mib=0,
+            explicit_override=explicit_override,
+            mem_available_mib=mem_available_mib,
+            mem_total_mib=mem_total_mib,
+            floor_mib=floor_mib,
+            per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+            existing_reserved_mib=existing_reserved_mib,
+            resident_cache_mib=resident_cache_mib,
+            uncommitted_cache_mib=0,
+            usable_mib=usable,
+            headroom_after_cap_mib=headroom,
+            recommended_aggregate_cache_mib=0,
+            recommended_per_replica_cap_mib=0,
+            fits=True if mem_available_mib is not None else None,
+            swap_ok=True if mem_available_mib is not None else None,
+            unsafe=False,
+            status="disabled",
+            warning=None,
+            invalid_env_error=None,
+            estimated_snapshot_bytes_per_replica=est_snap_bytes,
+            ram_plan=None,
+        )
+
+    ram_plan: HostRamPlan | None = None
+    usable_mib: int | None = None
+    headroom_after_cap: int | None = None
+    rec_agg: int | None = None
+    rec_per_rep: int | None = None
+    fits: bool | None = None
+    swap_ok: bool | None = None
+
+    if mem_available_mib is not None:
+        ram_plan = compute_host_ram_plan(
+            mem_available_mib=mem_available_mib,
+            floor_mib=floor_mib,
+            warm_ram_budget_mib=0,
+            prewarm_ram_mib=num_replicas * per_replica_worker_overhead_mib,
+            host_kv_cache_mib=uncommitted_cache,
+            swap_used_mib=swap_used_mib,
+            baseline_swap_mib=baseline_swap_mib,
+            max_swap_growth_mib=max_swap_growth_mib,
+            existing_reserved_mib=existing_reserved_mib,
+        )
+        usable_mib = ram_plan.usable_mib
+        headroom_after_cap = (
+            mem_available_mib
+            - floor_mib
+            - existing_reserved_mib
+            - (num_replicas * per_replica_worker_overhead_mib)
+            - uncommitted_cache
+        )
+        fits = ram_plan.fits
+        swap_ok = ram_plan.swap_ok
+        if not swap_ok:
+            rec_agg = 0
+        else:
+            rec_agg = min(aggregate_cap, resident_cache_mib + ram_plan.recommended_host_cache_mib)
+        rec_per_rep = rec_agg // num_replicas
+
+    warnings: list[str] = []
+    if invalid_err is not None:
+        warnings.append(invalid_err)
+
+    if mem_available_mib is None:
+        status = "invalid_config" if invalid_err is not None else "unknown_headroom"
+        unsafe = invalid_err is not None
+        if explicit_override and num_replicas >= 2 and invalid_err is None:
+            warnings.append(
+                f"Multi-replica host KV cache cap is {num_replicas}x{per_replica_cap} = {aggregate_cap} MiB "
+                f"(explicit B70_HOST_CACHE_MB={per_replica_cap}), but MemAvailable is unknown; "
+                "cannot verify host-RAM headroom before launch."
+            )
+    elif not fits:
+        status = "invalid_config" if invalid_err is not None else "unsafe"
+        unsafe = True
+        src_note = (
+            f"explicit B70_HOST_CACHE_MB={per_replica_cap} (not silently overridden)"
+            if explicit_override and invalid_err is None
+            else f"effective per-replica cap={per_replica_cap} MiB"
+        )
+        swap_note = (
+            f"; swap growth {ram_plan.swap_growth_mib} MiB exceeds max {max_swap_growth_mib} MiB"
+            if ram_plan is not None and not ram_plan.swap_ok
+            else ""
+        )
+        warnings.append(
+            f"Host KV cache budget exceeds available RAM: {num_replicas} replica(s) x {per_replica_cap} MiB "
+            f"= {aggregate_cap} MiB aggregate cap ({src_note}; uncommitted growth={uncommitted_cache} MiB, "
+            f"resident={resident_cache_mib} MiB) vs MemAvailable={mem_available_mib} MiB "
+            f"(floor={floor_mib} MiB, usable={usable_mib} MiB, headroom={headroom_after_cap} MiB{swap_note}). "
+            f"Risk of earlyoom/OOM under multi-turn caching; recommended B70_HOST_CACHE_MB<={rec_per_rep} "
+            f"(aggregate<={rec_agg} MiB) or B70_HOST_CACHE_MB=0 to serve cold."
+        )
+    else:
+        status = "invalid_config" if invalid_err is not None else "ok"
+        unsafe = invalid_err is not None
+
+    return MultiReplicaHostCachePlan(
+        num_replicas=num_replicas,
+        per_replica_cap_mib=per_replica_cap,
+        aggregate_cap_mib=aggregate_cap,
+        explicit_override=explicit_override,
+        mem_available_mib=mem_available_mib,
+        mem_total_mib=mem_total_mib,
+        floor_mib=floor_mib,
+        per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+        existing_reserved_mib=existing_reserved_mib,
+        resident_cache_mib=resident_cache_mib,
+        uncommitted_cache_mib=uncommitted_cache,
+        usable_mib=usable_mib,
+        headroom_after_cap_mib=headroom_after_cap,
+        recommended_aggregate_cache_mib=rec_agg,
+        recommended_per_replica_cap_mib=rec_per_rep,
+        fits=fits,
+        swap_ok=swap_ok,
+        unsafe=unsafe,
+        status=status,
+        warning=" ".join(warnings) if warnings else None,
+        invalid_env_error=invalid_err,
+        estimated_snapshot_bytes_per_replica=est_snap_bytes,
+        ram_plan=ram_plan,
+    )
+
+
+@dataclass(frozen=True)
+class CacheAdmissionDecision:
+    """Outcome of a single concurrent snapshot save admission check (#804)."""
+
+    admitted: bool
+    reservation_id: str | None
+    reason: str
+    replica_id: str
+    requested_bytes: int
+    uncommitted_growth_bytes: int
+    total_resident_bytes: int
+    total_uncommitted_bytes: int
+    ram_plan: HostRamPlan | None = None
+
+
+class HostCacheAdmissionTracker:
+    """Thread-safe shared host-cache admission guard across concurrent replicas (#804).
+
+    Separates already-resident cache bytes (already deducted from `MemAvailable`) from in-flight
+    uncommitted snapshot allocations so concurrent saves and copy-on-write replacements never
+    double-count resident pages or silently drive the host into OOM. Under pressure, admission
+    returns `admitted=False` so callers skip caching and serve cold rather than OOM.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_replica_cap_bytes: int | None = None,
+        aggregate_cap_bytes: int | None = None,
+        floor_mib: int = DEFAULT_MULTI_REPLICA_FLOOR_MIB,
+    ) -> None:
+        if per_replica_cap_bytes is not None and per_replica_cap_bytes < 0:
+            raise ValueError(f"per_replica_cap_bytes must be >= 0, got {per_replica_cap_bytes!r}")
+        if aggregate_cap_bytes is not None and aggregate_cap_bytes < 0:
+            raise ValueError(f"aggregate_cap_bytes must be >= 0, got {aggregate_cap_bytes!r}")
+        if floor_mib < 0:
+            raise ValueError(f"floor_mib must be >= 0, got {floor_mib!r}")
+        self._per_replica_cap_bytes = per_replica_cap_bytes
+        self._aggregate_cap_bytes = aggregate_cap_bytes
+        self._floor_mib = floor_mib
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._resident_by_replica: dict[str, int] = {}
+        # reservation_id -> (replica_id, uncommitted_bytes)
+        self._pending: dict[str, tuple[str, int]] = {}
+
+    def _totals_locked(self) -> tuple[int, int]:
+        return sum(self._resident_by_replica.values()), sum(b for _, b in self._pending.values())
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            res_b, uncomm_b = self._totals_locked()
+            return {
+                "resident_bytes": res_b,
+                "uncommitted_bytes": uncomm_b,
+                "pending_saves": len(self._pending),
+                "resident_by_replica": dict(self._resident_by_replica),
+            }
+
+    def try_admit_save(
+        self,
+        replica_id: str,
+        new_bytes: int,
+        *,
+        replace_existing_bytes: int = 0,
+        copy_on_write: bool = True,
+        mem_available_mib: int | None,
+        other_uncommitted_mib: int = 0,
+        swap_used_mib: int = 0,
+        baseline_swap_mib: int = 0,
+        max_swap_growth_mib: int = 0,
+    ) -> CacheAdmissionDecision:
+        """Admit or skip a snapshot save under live MemAvailable, swap, and concurrent reservations."""
+        if not replica_id:
+            raise ValueError("replica_id must be non-empty")
+        if isinstance(new_bytes, bool) or not isinstance(new_bytes, int) or new_bytes < 0:
+            raise ValueError(f"new_bytes must be a non-negative integer, got {new_bytes!r}")
+        if isinstance(replace_existing_bytes, bool) or not isinstance(replace_existing_bytes, int) or replace_existing_bytes < 0:
+            raise ValueError(f"replace_existing_bytes must be a non-negative integer, got {replace_existing_bytes!r}")
+        if other_uncommitted_mib < 0:
+            raise ValueError(f"other_uncommitted_mib must be >= 0, got {other_uncommitted_mib!r}")
+
+        with self._lock:
+            total_res, total_uncomm = self._totals_locked()
+            rep_res = self._resident_by_replica.get(replica_id, 0)
+            rep_uncomm = sum(b for rid, b in self._pending.values() if rid == replica_id)
+            effective_replaced = min(replace_existing_bytes, rep_res)
+            # Peak transient growth during copy-on-write allocates `new_bytes` before freeing replaced bytes;
+            # steady-state net delta is `new_bytes - effective_replaced`.
+            transient_growth = new_bytes if copy_on_write else max(0, new_bytes - effective_replaced)
+            post_replica_bytes = rep_res - effective_replaced + rep_uncomm + new_bytes
+            post_agg_bytes = total_res - effective_replaced + total_uncomm + new_bytes
+
+            if self._per_replica_cap_bytes is not None and post_replica_bytes > self._per_replica_cap_bytes:
+                return CacheAdmissionDecision(
+                    admitted=False, reservation_id=None, reason="exceeds_per_replica_cap",
+                    replica_id=replica_id, requested_bytes=new_bytes,
+                    uncommitted_growth_bytes=transient_growth,
+                    total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                )
+            if self._aggregate_cap_bytes is not None and post_agg_bytes > self._aggregate_cap_bytes:
+                return CacheAdmissionDecision(
+                    admitted=False, reservation_id=None, reason="exceeds_aggregate_cap",
+                    replica_id=replica_id, requested_bytes=new_bytes,
+                    uncommitted_growth_bytes=transient_growth,
+                    total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                )
+
+            ram_plan: HostRamPlan | None = None
+            if mem_available_mib is None:
+                return CacheAdmissionDecision(
+                    admitted=False, reservation_id=None, reason="unknown_mem_available",
+                    replica_id=replica_id, requested_bytes=new_bytes,
+                    uncommitted_growth_bytes=transient_growth,
+                    total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                )
+
+            growth_mib = (transient_growth + _MIB - 1) // _MIB if transient_growth > 0 else 0
+            existing_uncomm_mib = (total_uncomm + _MIB - 1) // _MIB if total_uncomm > 0 else 0
+            ram_plan = compute_host_ram_plan(
+                mem_available_mib=mem_available_mib,
+                floor_mib=self._floor_mib,
+                warm_ram_budget_mib=0,
+                prewarm_ram_mib=0,
+                host_kv_cache_mib=growth_mib,
+                swap_used_mib=swap_used_mib,
+                baseline_swap_mib=baseline_swap_mib,
+                max_swap_growth_mib=max_swap_growth_mib,
+                existing_reserved_mib=existing_uncomm_mib + other_uncommitted_mib,
+            )
+            if not ram_plan.fits:
+                reason = "swap_growth_exceeded" if not ram_plan.swap_ok else "insufficient_mem_available"
+                return CacheAdmissionDecision(
+                    admitted=False, reservation_id=None, reason=reason,
+                    replica_id=replica_id, requested_bytes=new_bytes,
+                    uncommitted_growth_bytes=transient_growth,
+                    total_resident_bytes=total_res, total_uncommitted_bytes=total_uncomm,
+                    ram_plan=ram_plan,
+                )
+
+            self._seq += 1
+            res_id = f"{replica_id}:{self._seq}"
+            self._pending[res_id] = (replica_id, transient_growth)
+            total_res2, total_uncomm2 = self._totals_locked()
+            return CacheAdmissionDecision(
+                admitted=True, reservation_id=res_id, reason="ok",
+                replica_id=replica_id, requested_bytes=new_bytes,
+                uncommitted_growth_bytes=transient_growth,
+                total_resident_bytes=total_res2, total_uncommitted_bytes=total_uncomm2,
+                ram_plan=ram_plan,
+            )
+
+    def commit_save(self, reservation_id: str, actual_resident_bytes: int, replaced_bytes: int = 0) -> None:
+        """Convert an uncommitted save reservation into resident tracking after commit."""
+        if actual_resident_bytes < 0 or replaced_bytes < 0:
+            raise ValueError("actual_resident_bytes and replaced_bytes must be >= 0")
+        with self._lock:
+            entry = self._pending.pop(reservation_id, None)
+            if entry is None:
+                return
+            replica_id, _ = entry
+            cur = self._resident_by_replica.get(replica_id, 0)
+            self._resident_by_replica[replica_id] = max(0, cur - replaced_bytes) + actual_resident_bytes
+
+    def release_save(self, reservation_id: str) -> None:
+        """Release an uncommitted reservation after an aborted/failed save (idempotent)."""
+        with self._lock:
+            self._pending.pop(reservation_id, None)
+
+    def release_replica(self, replica_id: str) -> None:
+        """Drop all resident and uncommitted reservations owned by a closed/retired replica."""
+        with self._lock:
+            self._resident_by_replica.pop(replica_id, None)
+            stale = [rid for rid, (owner, _) in self._pending.items() if owner == replica_id]
+            for rid in stale:
+                self._pending.pop(rid, None)

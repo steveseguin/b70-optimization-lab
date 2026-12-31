@@ -354,6 +354,22 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         if type(mb) is not int or mb < 0:
             raise ValueError("host_cache_mb must be a nonnegative integer")
         plan.env["B70_HOST_CACHE_MB"] = str(mb)
+        cmd = plan.command
+        if "--replica-cards" in cmd:
+            n_rep = max(1, len([g for g in cmd[cmd.index("--replica-cards") + 1].split(";") if g.strip()]))
+        elif "--replicas" in cmd:
+            try:
+                n_rep = max(1, int(cmd[cmd.index("--replicas") + 1]))
+            except ValueError:
+                n_rep = 1
+        else:
+            n_rep = 1
+        kv_val = cmd[cmd.index("--kv") + 1] if "--kv" in cmd and cmd.index("--kv") + 1 < len(cmd) else ""
+        from .planner import _append_warning, evaluate_plan_host_cache_budget
+        hc_budget, hc_warn = evaluate_plan_host_cache_budget(n_rep, plan.env, kv=kv_val, ctx=plan.ctx)
+        if hc_budget is not None:
+            plan.host_cache_budget = hc_budget
+        plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
 
     path = payload.get("dflash")
     depth = payload.get("dflash_spec")
@@ -477,6 +493,8 @@ class DaemonController:
             "log_path": str(w.log_path),
             "uptime_s": round(time.time() - w.started_at, 1),
         }
+        if w.plan.host_cache_budget is not None:
+            d["host_cache_budget"] = w.plan.host_cache_budget
         if isinstance(obs_kind, str):
             d["observed_spec_kind"] = obs_kind
         if type(obs_depth) is int:
