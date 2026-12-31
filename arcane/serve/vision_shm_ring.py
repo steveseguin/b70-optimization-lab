@@ -1461,8 +1461,8 @@ def format_shm_close_command(ring: VisionShmRing | str) -> str:
     return f"SR_CLOSE {name}\n"
 
 
-def format_shm_image_command(lease: ShmRingSlotLease) -> str:
-    """Format ``IS <frame_key> <slot_index> <seq> <width> <height> <byte_len>[ max_slices=N]\\n``."""
+def format_shm_image_command(lease: ShmRingSlotLease, *, slice_cache: bool = False) -> str:
+    """Format ``IS <frame_key> <slot_index> <seq> <width> <height> <byte_len>[ max_slices=N][ slice_cache=1]\\n``."""
     fk = _require_int(lease.frame_key, "frame_key")
     si = _require_int(lease.slot_index, "slot_index")
     seq = _require_int(lease.seq, "seq")
@@ -1476,9 +1476,12 @@ def format_shm_image_command(lease: ShmRingSlotLease) -> str:
         raise ShmRingValidationError(
             f"max_slice_nums must be in {MIN_MAX_SLICE_NUMS}..{MAX_MAX_SLICE_NUMS} (got {ms})"
         )
+    parts = [f"IS {fk} {si} {seq} {w} {h} {bl}"]
     if ms != DEFAULT_MAX_SLICE_NUMS:
-        return f"IS {fk} {si} {seq} {w} {h} {bl} max_slices={ms}\n"
-    return f"IS {fk} {si} {seq} {w} {h} {bl}\n"
+        parts.append(f"max_slices={ms}")
+    if slice_cache:
+        parts.append("slice_cache=1")
+    return " ".join(parts) + "\n"
 
 
 def parse_shm_attach_reply(

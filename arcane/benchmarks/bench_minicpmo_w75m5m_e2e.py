@@ -53,7 +53,9 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -188,11 +190,14 @@ def _finite_pos_float(val: Any) -> float | None:
     return f
 
 
+_MAX_ENGINE_PICTURE_KEY = (1 << 30) - 2  # locked b70_engine.cpp int key contract [0, 2^30-2]
+
+
 def _derive_cap_key(frame_sha256: str, cap: int, salt: int = 0) -> int:
-    """Deterministic positive 63-bit key uniquely scoped to (frame, cap, salt)."""
+    """Deterministic positive 30-bit key in [1, 2^30-2] uniquely scoped to (frame, cap, salt)."""
     digest = hashlib.sha256(f"{frame_sha256}:cap={cap}:salt={salt}".encode("ascii")).digest()
-    val = int.from_bytes(digest[:8], "little") & 0x7FFFFFFFFFFFFFFF
-    return max(1, val)
+    val = int.from_bytes(digest[:8], "little") % _MAX_ENGINE_PICTURE_KEY
+    return 1 + val
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +319,8 @@ class _OfflineMiniCpmOTokenizer:
             "</image_id>": _MCO_ID_IM_ID_END,
             "<slice>": _MCO_ID_SLICE_START,
             "</slice>": _MCO_ID_SLICE_END,
+            "<think>": 151667,
+            "</think>": 151668,
         }
         self._rev_special = {v: k for k, v in self._special.items()}
         self._vocab: dict[str, int] = {}
@@ -397,21 +404,25 @@ class _OfflineMiniCpmOPipeTransport:
         ring_registry: dict[str, Any] | None = None,
         token_hint_by_cap: dict[int, str] | None = None,
         shm_max_bytes: int = 16 * 1024 * 1024,
+        enable_exact_slice_cache: bool = False,
     ) -> None:
         self.tok = tok or _OfflineMiniCpmOTokenizer()
         self.ring_registry = ring_registry
         self.token_hint_by_cap = dict(token_hint_by_cap or {})
         self.shm_max_bytes = shm_max_bytes
+        self.enable_exact_slice_cache = bool(enable_exact_slice_cache)
         self.stderr_lines: list[str] = []
+        sc_cap = " exact_slice_cache=1" if self.enable_exact_slice_cache else ""
         self._out_q: deque[bytes] = deque([
             (
                 f"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 "
                 f"max_slice_nums=1 shm_ring=1 shm_ring_slots=4 "
-                f"shm_ring_max_bytes={shm_max_bytes} g2=1\n"
+                f"shm_ring_max_bytes={shm_max_bytes}{sc_cap} g2=1\n"
             ).encode("ascii"),
             f"@@READY arch=qwen35moe ctx=8192 eos={_MCO_ID_IM_END} tok=1 vision_framing=minicpmo5\n".encode("ascii"),
         ])
         self._cache: dict[int, dict[str, Any]] = {}
+        self._slice_hash_cache: set[tuple[int, int, int, str]] = set()
         self._first_id = 300000
         self._kv_tokens: list[int] = []
         self._last_pic_cap: int = 9
@@ -431,7 +442,17 @@ class _OfflineMiniCpmOPipeTransport:
         n_slices = min(cap, max(1, (width * height) // (448 * 448)))
         return [66] + [64] * n_slices
 
-    def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+    def _register_pic(
+        self,
+        key: int,
+        width: int,
+        height: int,
+        cap: int,
+        transport_tag: str,
+        *,
+        slice_cache: bool = False,
+        rgb_bytes: bytes | None = None,
+    ) -> bytes:
         existing = self._cache.get(key)
         if existing is not None:
             if existing["cap"] != cap:
@@ -441,9 +462,13 @@ class _OfflineMiniCpmOPipeTransport:
                     f"(cached {existing['cap']} vs requested {cap})\n"
                 ).encode("ascii")
             chunks_str = ",".join(str(c) for c in existing["chunks"])
+            sc_tail = ""
+            if self.enable_exact_slice_cache and slice_cache:
+                n_sl = len(existing["chunks"])
+                sc_tail = f" slice_hits={n_sl} slice_misses=0 slice_total={n_sl} slice_cache_ms=0.0500"
             return (
                 f"@@IMG {key} {existing['rows']} {existing['first_id']} "
-                f"0.000100 cached chunks={chunks_str}\n"
+                f"0.000100 cached chunks={chunks_str}{sc_tail}\n"
             ).encode("ascii")
 
         chunks = self._chunks_for(width, height, cap)
@@ -454,6 +479,21 @@ class _OfflineMiniCpmOPipeTransport:
         enc_s = {1: 0.000004, 4: 0.000008, 9: 0.000012}.get(cap, 0.000005)
         if transport_tag == "IS":
             enc_s *= 0.95
+        sc_tail = ""
+        if self.enable_exact_slice_cache and slice_cache and rgb_bytes is not None:
+            slices = ovp.slice_rgb_frame(width, height, rgb_bytes, max_slice_nums=cap)
+            s_hits = 0
+            s_misses = 0
+            for sl in slices:
+                skey = (sl.slice_index, sl.width, sl.height, sl.pixel_sha256)
+                if skey in self._slice_hash_cache:
+                    s_hits += 1
+                else:
+                    self._slice_hash_cache.add(skey)
+                    s_misses += 1
+            s_total = len(slices)
+            sc_ms = round(0.02 * s_total, 4)
+            sc_tail = f" slice_hits={s_hits} slice_misses={s_misses} slice_total={s_total} slice_cache_ms={sc_ms:.4f}"
         self._cache[key] = {
             "key": key,
             "cap": cap,
@@ -465,7 +505,7 @@ class _OfflineMiniCpmOPipeTransport:
         }
         chunks_str = ",".join(str(c) for c in chunks)
         return (
-            f"@@IMG {key} {rows} {first_id} {enc_s:.6f} chunks={chunks_str}\n"
+            f"@@IMG {key} {rows} {first_id} {enc_s:.6f} chunks={chunks_str}{sc_tail}\n"
         ).encode("ascii")
 
     def write(self, data: bytes) -> None:
@@ -502,32 +542,54 @@ class _OfflineMiniCpmOPipeTransport:
                 self._close_attached()
             elif op == "I":
                 key = int(parts[1])
+                if key < 0 or key > _MAX_ENGINE_PICTURE_KEY:
+                    self._out_q.append(b"@@ERR bad_request I: key out of range [0, 2^30-2]\n")
+                    continue
                 w, h = int(parts[2]), int(parts[3])
+                rgb_path = Path(parts[4]) if len(parts) > 4 else None
                 cap = 9
+                want_sc = False
                 for tok_p in parts[5:]:
                     if tok_p.startswith("max_slices="):
                         cap = int(tok_p.split("=", 1)[1])
-                self._out_q.append(self._register_pic(key, w, h, cap, "I"))
+                    elif tok_p == "slice_cache=1":
+                        want_sc = True
+                raw_rgb = rgb_path.read_bytes() if (want_sc and self.enable_exact_slice_cache and rgb_path and rgb_path.is_file()) else None
+                if want_sc and self.enable_exact_slice_cache:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "I", slice_cache=True, rgb_bytes=raw_rgb))
+                else:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "I"))
             elif op == "IS":
                 if self._attached_ring is None:
                     self._out_q.append(b"@@ERR shm-not-attached\n")
                     continue
                 key = int(parts[1])
+                if key < 0 or key > _MAX_ENGINE_PICTURE_KEY:
+                    self._out_q.append(b"@@ERR bad_request IS: key out of range [0, 2^30-2]\n")
+                    continue
                 slot_idx = int(parts[2])
                 seq = int(parts[3])
                 w, h = int(parts[4]), int(parts[5])
                 byte_len = int(parts[6])
                 cap = 9
+                want_sc = False
                 for tok_p in parts[7:]:
                     if tok_p.startswith("max_slices="):
                         cap = int(tok_p.split("=", 1)[1])
+                    elif tok_p == "slice_cache=1":
+                        want_sc = True
+                raw_rgb = None
                 if hasattr(self._attached_ring, "consume_slot"):
                     meta, payload = self._attached_ring.consume_slot(slot_idx, seq)
                     if len(payload) != byte_len or meta.width != w or meta.height != h:
                         self._out_q.append(b"@@ERR shm-meta-mismatch\n")
                         continue
+                    raw_rgb = bytes(payload)
                     self._attached_ring.ack_slot(slot_idx, seq)
-                self._out_q.append(self._register_pic(key, w, h, cap, "IS"))
+                if want_sc and self.enable_exact_slice_cache:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "IS", slice_cache=True, rgb_bytes=raw_rgb))
+                else:
+                    self._out_q.append(self._register_pic(key, w, h, cap, "IS"))
             elif op in ("E", "E0"):
                 txt = bytes.fromhex(parts[1]).decode("utf-8") if len(parts) > 1 else ""
                 ids = self.tok.encode(txt, parse_special=(op == "E"))
@@ -535,7 +597,7 @@ class _OfflineMiniCpmOPipeTransport:
             elif op == "D":
                 ids = [int(x) for x in parts[1:]]
                 txt = self.tok.decode(ids)
-                self._out_q.append(f"@@TXT {txt.encode('utf-8').hex()}\n".encode("ascii"))
+                self._out_q.append(f"@@HEX {txt.encode('utf-8').hex()}\n".encode("ascii"))
             elif op == "F":
                 pids = [int(x) for x in parts[1:]]
                 for tid in pids:
@@ -755,6 +817,8 @@ class _OfflinePoolEngine:
         op = parts[0]
         if op == "I":
             key = int(parts[1])
+            if key < 0 or key > _MAX_ENGINE_PICTURE_KEY:
+                return b"@@ERR bad_request I: key out of range [0, 2^30-2]\n"
             w, h = int(parts[2]), int(parts[3])
             cap = 9
             for t in parts[5:]:
@@ -896,7 +960,13 @@ def _encode_minimal_ppm_data_url(width: int, height: int, rgb_bytes: bytes) -> s
         return "data:image/x-portable-pixmap;base64," + base64.b64encode(header + rgb_bytes).decode("ascii")
 
 
-def _wrap_minicpmo_prompt_ids(client: bv.EnginePipeClient, img_info: dict[str, Any], prompt: str) -> list[int]:
+def _wrap_minicpmo_prompt_ids(
+    client: bv.EnginePipeClient,
+    img_info: dict[str, Any],
+    prompt: str,
+    *,
+    disable_thinking: bool = False,
+) -> list[int]:
     """Build MiniCPM-o 5.5 framed prompt token IDs using client.encode_text()."""
     chunks = img_info.get("effective_chunks") or img_info.get("chunk_counts") or [img_info["rows"]]
     ids: list[int] = []
@@ -914,6 +984,13 @@ def _wrap_minicpmo_prompt_ids(client: bv.EnginePipeClient, img_info: dict[str, A
             ids.extend(client.encode_text("</slice>", parse_special=True))
         cursor += c_len
     ids.extend(client.encode_text("\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n", parse_special=True))
+    if disable_thinking:
+        # Match universal_server.py QWEN35_ARCHS enable_thinking=False framing so OCR turns
+        # do not burn max_tokens inside <think> before emitting visible strings.
+        ids.extend(client.encode_text("<think>", parse_special=True))
+        ids.extend(client.encode_text("\n\n", parse_special=False))
+        ids.extend(client.encode_text("</think>", parse_special=True))
+        ids.extend(client.encode_text("\n\n", parse_special=False))
     return ids
 
 
@@ -943,12 +1020,19 @@ def _pipe_fed_and_gen(
     client._write_all(f"G {max_tokens}\n".encode("ascii"))
     tok_ids: list[int] = []
     first_tok_ms: float | None = None
+    eos_token_id: int | None = None
     while True:
         ln = client._readline_str()
         if ln.startswith("@@TOK "):
             if first_tok_ms is None:
                 first_tok_ms = (time.perf_counter() - t_g0) * 1000.0
             tok_ids.append(int(ln.split()[1]))
+        elif ln == "@@EOS" or ln.startswith("@@EOS "):
+            if first_tok_ms is None:
+                first_tok_ms = (time.perf_counter() - t_g0) * 1000.0
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
+                eos_token_id = int(parts[1])
         elif ln.startswith("@@DONE"):
             break
         else:
@@ -960,7 +1044,7 @@ def _pipe_fed_and_gen(
     if tok_ids and client.has_tok:
         client._write_all(("D " + " ".join(str(x) for x in tok_ids) + "\n").encode("ascii"))
         dline = client._readline_str()
-        if dline.startswith("@@TXT "):
+        if dline.startswith("@@HEX ") or dline.startswith("@@TXT "):
             text = bytes.fromhex(dline.split(" ", 1)[1]).decode("utf-8", errors="replace")
     return {
         "prefill_ms": round(prefill_ms, 4),
@@ -970,6 +1054,7 @@ def _pipe_fed_and_gen(
         "prompt_len": len(prompt_ids),
         "reset_first": reset_first,
         "token_ids": tok_ids,
+        "eos_token_id": eos_token_id,
         "text": text,
     }
 
@@ -1202,8 +1287,9 @@ def _http_chat_vision_request(
     image_data_url: str,
     prompt: str,
     max_slice_nums: int,
-    max_tokens: int = 32,
+    max_tokens: int = 128,
     stream: bool = True,
+    disable_thinking: bool = True,
 ) -> dict[str, Any]:
     """Send one OpenAI /v1/chat/completions vision request preserving all actual telemetry/metadata."""
     parsed = urlsplit(server_url)
@@ -1225,6 +1311,8 @@ def _http_chat_vision_request(
             }
         ],
     }
+    if disable_thinking:
+        payload["enable_thinking"] = False
     if stream:
         payload["stream_options"] = {"include_usage": True}
 
@@ -1372,16 +1460,21 @@ def _check_stage_timing_monotonicity(
 
 
 def run_suite_b_795_per_cap(
-    client: bv.EnginePipeClient,
+    client: bv.EnginePipeClient | None = None,
     *,
-    server_url: str,
+    server_url: str | None = None,
     caps: tuple[int, ...] = (1, 4, 9),
     ring_factory: Any = None,
-    max_tokens: int = 32,
+    max_tokens: int = 128,
     require_http_stage_telemetry: bool = True,
     stream_http: bool = True,
+    disable_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Run 1920x1080 ocr_ui & photo_synthetic at cap=1/4/9 across pipe-I, pipe-IS, and HTTP.
+    """Run 1920x1080 ocr_ui & photo_synthetic at cap=1/4/9 across pipe-I, pipe-IS, and/or HTTP.
+
+    Supports sequential execution on 32 GiB single-card hosts by running pipe-only
+    (`server_url=None`) while `client` is open, closing `client`, then running HTTP-only
+    (`client=None, server_url=...`) and merging via `combine_suite_b_results()`.
 
     Strict #795 / #790 rules:
       - ZERO fabricated timings (no wall_ms*0.4 / wall_ms*0.7 guesses).
@@ -1392,32 +1485,45 @@ def run_suite_b_795_per_cap(
         unexpected cache hit, wrong cap/rows/chunks, missing required telemetry, or
         zero/empty OCR quality).
     """
+    if client is None and not server_url:
+        raise ValueError("run_suite_b_795_per_cap requires at least one of client or server_url")
     fixtures = {
         "ocr_ui": vf.generate_ocr_ui_frame(1920, 1080, seed=7951),
         "photo_synthetic": vf.generate_photo_synthetic_frame(1920, 1080, seed=7952),
     }
-    data_urls = {
-        name: _encode_minimal_ppm_data_url(fx.width, fx.height, fx.rgb_bytes)
-        for name, fx in fixtures.items()
-    }
+    data_urls = (
+        {
+            name: _encode_minimal_ppm_data_url(fx.width, fx.height, fx.rgb_bytes)
+            for name, fx in fixtures.items()
+        }
+        if server_url
+        else {}
+    )
     cohorts: list[dict[str, Any]] = []
     http_prompt_tokens_by_fixture: dict[str, dict[int, int]] = {}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_paths: dict[str, Path] = {}
-        for name, fx in fixtures.items():
-            p = Path(tmpdir) / f"{name}_1080p.rgb"
-            p.write_bytes(fx.rgb_bytes)
-            tmp_paths[name] = p
+        if client is not None:
+            for name, fx in fixtures.items():
+                p = Path(tmpdir) / f"{name}_1080p.rgb"
+                p.write_bytes(fx.rgb_bytes)
+                tmp_paths[name] = p
 
         shm_opened = False
-        if client.supports_shm_ring:
+        if client is not None and client.supports_shm_ring:
             max_bytes = max(len(fx.rgb_bytes) for fx in fixtures.values())
             client.open_shm_ring(slot_payload_bytes=max_bytes, slot_count=3, ring_factory=ring_factory)
             shm_opened = True
 
         try:
-            transports = ["pipe_I"] + (["pipe_IS"] if shm_opened else []) + ["http"]
+            transports: list[str] = []
+            if client is not None:
+                transports.append("pipe_I")
+                if shm_opened:
+                    transports.append("pipe_IS")
+            if server_url:
+                transports.append("http")
             salt_counter = 1000
             for tr in transports:
                 for cap in caps:
@@ -1438,6 +1544,7 @@ def run_suite_b_795_per_cap(
                         prompt_tokens_obs: int | None = None
 
                         if tr in ("pipe_I", "pipe_IS"):
+                            assert client is not None
                             key = _derive_cap_key(fx.sha256, cap, salt=salt_counter)
                             t_arr = time.perf_counter()
                             if tr == "pipe_I":
@@ -1450,7 +1557,9 @@ def run_suite_b_795_per_cap(
                                     key, fx.width, fx.height, fx.rgb_bytes, max_slice_nums=cap
                                 )
                                 shm_pub_ms = _finite_pos_float(img_info.get("shm_publish_ms"))
-                            prompt_ids = _wrap_minicpmo_prompt_ids(client, img_info, prompt)
+                            prompt_ids = _wrap_minicpmo_prompt_ids(
+                                client, img_info, prompt, disable_thinking=disable_thinking
+                            )
                             gen = _pipe_fed_and_gen(client, prompt_ids, max_tokens=max_tokens, reset_first=True)
                             arrival_to_done_ms = round((time.perf_counter() - t_arr) * 1000.0, 4)
                             vit_gpu_ms = _finite_pos_float(img_info.get("vit_gpu_ms"))
@@ -1469,6 +1578,7 @@ def run_suite_b_795_per_cap(
                             obs_cap = cap
                             prompt_tokens_obs = len(prompt_ids)
                         else:
+                            assert server_url is not None
                             http_res = _http_chat_vision_request(
                                 server_url,
                                 image_data_url=data_urls[fname],
@@ -1476,6 +1586,7 @@ def run_suite_b_795_per_cap(
                                 max_slice_nums=cap,
                                 max_tokens=max_tokens,
                                 stream=stream_http,
+                                disable_thinking=disable_thinking,
                             )
                             pred_text = http_res["text"]
                             arrival_to_done_ms = _finite_pos_float(http_res.get("wall_ms"))
@@ -1578,7 +1689,16 @@ def run_suite_b_795_per_cap(
                             telemetry_ok = has_full_http_stages if require_http_stage_telemetry else has_basic_http_obs
 
                         scores = score_ocr_dual(pred_text, fx.expected_tokens)
-                        quality_ok = bool(pred_text.strip()) and (scores["ws_ci_recall"] > 0.0)
+                        # Fixture-aware quality gate (#795):
+                        # - `photo_synthetic` renders pure gradients/shapes with zero embedded text, so
+                        #   honest replies report no visible strings (ws_ci_recall=0) -> gate on non-empty text.
+                        # - `ocr_ui` renders crisp text: require ws_ci_recall > 0 at full detail (cap == 9),
+                        #   while intentionally lossy caps (cap < 9) gate on non-empty text and retain exact
+                        #   measured strict/ws+CI recall so full-detail vs lossy degradation is cleanly quantified.
+                        if fname == "ocr_ui" and cap == 9:
+                            quality_ok = bool(pred_text.strip()) and (scores["ws_ci_recall"] > 0.0)
+                        else:
+                            quality_ok = bool(pred_text.strip())
                         record_ok = (
                             timing_ok
                             and telemetry_ok
@@ -1644,14 +1764,15 @@ def run_suite_b_795_per_cap(
                             "records": [record],
                         })
         finally:
-            if shm_opened:
+            if shm_opened and client is not None:
                 client.close_shm_ring()
 
     # On HTTP with multiple caps, verify prompt_tokens strictly grows with cap (proving caps reached worker).
     # Missing prompt_tokens for any cap MUST fail closed (never silently pass as True!).
-    http_cap_scaling_ok = True
+    has_http = "http" in transports
+    http_cap_scaling_ok: bool = True
     sorted_caps = sorted(set(caps))
-    if len(sorted_caps) >= 2:
+    if has_http and len(sorted_caps) >= 2:
         for fname in fixtures:
             pt_map = http_prompt_tokens_by_fixture.get(fname, {})
             if len(pt_map) != len(sorted_caps):
@@ -1671,8 +1792,48 @@ def run_suite_b_795_per_cap(
     suite_ok = (
         bool(sep_check["ok"])
         and all_records_ok
-        and http_cap_scaling_ok
+        and (http_cap_scaling_ok if has_http else True)
         and len(cohorts) == len(transports) * len(caps) * len(fixtures)
+    )
+    if not has_http:
+        qual_level = "pipe_phase_only" if suite_ok else "failed"
+    elif suite_ok and http_stage_telemetry_qualified:
+        qual_level = "full"
+    elif suite_ok and not require_http_stage_telemetry:
+        qual_level = "smoke_unqualified_http_telemetry"
+    else:
+        qual_level = "failed"
+    return {
+        "suite": "B_795_per_cap_and_content",
+        "ok": suite_ok,
+        "qualification_level": qual_level,
+        "require_http_stage_telemetry": require_http_stage_telemetry,
+        "http_stage_telemetry_qualified": http_stage_telemetry_qualified,
+        "all_records_ok": all_records_ok,
+        "http_cap_scaling_ok": http_cap_scaling_ok,
+        "cohort_separation": sep_check,
+        "cohorts": cohorts,
+    }
+
+
+def combine_suite_b_results(
+    pipe_res: dict[str, Any],
+    http_res: dict[str, Any],
+    *,
+    require_http_stage_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Merge sequential pipe-phase and HTTP-phase Suite B runs into one canonical #795 report."""
+    cohorts = list(pipe_res.get("cohorts") or []) + list(http_res.get("cohorts") or [])
+    sep_check = verify_cohort_separation(cohorts)
+    all_records_ok = bool(cohorts) and all(bool((c.get("summary") or {}).get("record_ok")) for c in cohorts)
+    http_stage_telemetry_qualified = bool(http_res.get("http_stage_telemetry_qualified", False))
+    http_cap_scaling_ok = bool(http_res.get("http_cap_scaling_ok", False))
+    suite_ok = (
+        bool(pipe_res.get("ok"))
+        and bool(http_res.get("ok"))
+        and bool(sep_check["ok"])
+        and all_records_ok
+        and http_cap_scaling_ok
     )
     if suite_ok and http_stage_telemetry_qualified:
         qual_level = "full"
@@ -1688,6 +1849,7 @@ def run_suite_b_795_per_cap(
         "http_stage_telemetry_qualified": http_stage_telemetry_qualified,
         "all_records_ok": all_records_ok,
         "http_cap_scaling_ok": http_cap_scaling_ok,
+        "sequential_vram_phases": True,
         "cohort_separation": sep_check,
         "cohorts": cohorts,
     }
@@ -1763,13 +1925,43 @@ def _run_suite_c_live_engine(
             full_records.append(full_rec)
             full_ref_by_frame[f_idx] = full_rec
 
-            # 2. `exact_slice_cache` cohort (cap=9, matched key/input to exercise real native cache!)
+            # 2. `exact_slice_cache` cohort (cap=9, opt-in Wave 7 lossless temporal slice cache)
+            # Probe per-slice counters on frame 0 with a distinct key when engine advertises exact_slice_cache=1;
+            # if the worker emits per-slice `slice_hits=`, run ALL frames on distinct keys to prove true per-slice
+            # temporal reuse (zero whole-image shortcut!). Otherwise fall back honestly to matched-key repeat.
             t1 = time.perf_counter()
-            img_cached = client.register_image(full_key, fx.width, fx.height, rgb_path, max_slice_nums=9)
+            if has_native_slice_cache:
+                sc_probe_key = _derive_cap_key(fx.sha256, 9, salt=8000 + f_idx * 20 + 9)
+                if f_idx == 0:
+                    img_probe = client.register_image(
+                        sc_probe_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+                    if isinstance(img_probe.get("slice_hits"), int):
+                        use_per_slice_keys = True
+                        img_cached = img_probe
+                    else:
+                        use_per_slice_keys = False
+                        img_cached = client.register_image(
+                            full_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                        )
+                elif use_per_slice_keys:
+                    img_cached = client.register_image(
+                        sc_probe_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+                else:
+                    img_cached = client.register_image(
+                        full_key, fx.width, fx.height, rgb_path, max_slice_nums=9, slice_cache=True
+                    )
+            else:
+                use_per_slice_keys = False
+                img_cached = client.register_image(full_key, fx.width, fx.height, rgb_path, max_slice_nums=9)
             prompt_cached = _wrap_minicpmo_prompt_ids(client, img_cached, f"Describe frame {f_idx} changes.")
             gen_cached = _pipe_fed_and_gen(client, prompt_cached, max_tokens=max_tokens, reset_first=True)
             wall_cached = round((time.perf_counter() - t1) * 1000.0, 4)
             is_hit = bool(img_cached.get("cached", False))
+            rec_slice_hits = img_cached.get("slice_hits") if isinstance(img_cached.get("slice_hits"), int) else None
+            rec_slice_misses = img_cached.get("slice_misses") if isinstance(img_cached.get("slice_misses"), int) else None
+            rec_slice_cache_ms = img_cached.get("slice_cache_ms")
             parity_match = (
                 img_cached["rows"] == img_full["rows"]
                 and list(img_cached.get("chunk_counts") or []) == list(img_full.get("chunk_counts") or [])
@@ -1787,6 +1979,9 @@ def _run_suite_c_live_engine(
                 "lossless_full_detail": True,
                 "max_slice_nums": 9,
                 "cached": is_hit,
+                "slice_hits": rec_slice_hits,
+                "slice_misses": rec_slice_misses,
+                "slice_cache_ms": rec_slice_cache_ms,
                 "rows": img_cached["rows"],
                 "chunks": img_cached["chunk_counts"],
                 "parity_vs_full": parity_match,
@@ -1796,10 +1991,14 @@ def _run_suite_c_live_engine(
                 "prediction_excerpt": gen_cached["text"][:160],
             })
 
-            # 3. `adaptive_overview` cohort (cap=4, cold)
-            adap_key = _derive_cap_key(fx.sha256, 4, salt=7000 + f_idx * 20 + 4)
+            # 3. `adaptive_overview` cohort (opt-in: max_slice_nums=1 overview + periodic cap=9 keyframes + on-demand HD)
+            is_periodic_kf = (f_idx % 4 == 0)
+            is_ondemand_hd = (n_frames >= 3 and f_idx == min(6, n_frames - 1) and not is_periodic_kf)
+            adap_cap = 9 if (is_periodic_kf or is_ondemand_hd) else 1
+            adap_hd_reason = "periodic_keyframe" if is_periodic_kf else ("on_demand_hd" if is_ondemand_hd else "")
+            adap_key = _derive_cap_key(fx.sha256, adap_cap, salt=7000 + f_idx * 20 + adap_cap)
             t2 = time.perf_counter()
-            img_adap = client.register_image(adap_key, fx.width, fx.height, rgb_path, max_slice_nums=4)
+            img_adap = client.register_image(adap_key, fx.width, fx.height, rgb_path, max_slice_nums=adap_cap)
             prompt_adap = _wrap_minicpmo_prompt_ids(client, img_adap, f"Describe frame {f_idx} changes.")
             gen_adap = _pipe_fed_and_gen(client, prompt_adap, max_tokens=max_tokens, reset_first=True)
             wall_adap = round((time.perf_counter() - t2) * 1000.0, 4)
@@ -1813,7 +2012,9 @@ def _run_suite_c_live_engine(
                 "scope": "adaptive",
                 "opt_in_non_default": True,
                 "lossless_full_detail": False,
-                "max_slice_nums": 4,
+                "max_slice_nums": adap_cap,
+                "is_hd_frame": bool(adap_cap == 9),
+                "hd_reason": adap_hd_reason,
                 "cached": bool(img_adap.get("cached", False)),
                 "rows": img_adap["rows"],
                 "chunks": img_adap["chunk_counts"],
@@ -1824,8 +2025,20 @@ def _run_suite_c_live_engine(
             })
 
     full_hits = sum(1 for r in full_records if r["cached"])
-    exact_hits = sum(1 for r in exact_cache_records if r["cached"])
-    exact_misses = len(exact_cache_records) - exact_hits
+    per_slice_counters_seen = bool(exact_cache_records) and all(
+        isinstance(r.get("slice_hits"), int) for r in exact_cache_records
+    )
+    if per_slice_counters_seen:
+        exact_hits = sum(int(r["slice_hits"]) for r in exact_cache_records)
+        exact_misses = sum(
+            int(r["slice_misses"]) if isinstance(r.get("slice_misses"), int) else 0
+            for r in exact_cache_records
+        )
+        cache_granularity = "per_slice_temporal"
+    else:
+        exact_hits = sum(1 for r in exact_cache_records if r["cached"])
+        exact_misses = len(exact_cache_records) - exact_hits
+        cache_granularity = "whole_image_key_repeat"
     exact_parity_all = bool(exact_cache_records) and all(r["parity_vs_full"] for r in exact_cache_records)
     adap_hits = sum(1 for r in adaptive_records if r["cached"])
 
@@ -1851,13 +2064,13 @@ def _run_suite_c_live_engine(
         "scope": "cached",
         "opt_in_non_default": True,
         "lossless_full_detail": True,
-        "cache_granularity": "whole_image_key_repeat",
+        "cache_granularity": cache_granularity,
         "parity_basis": "rows_chunks_token_ids",
         "summary": {
             "n_frames": len(exact_cache_records),
             "total_cache_hits": exact_hits,
             "total_cache_misses": exact_misses,
-            "steady_state_hit_rate": round(exact_hits / max(1, len(exact_cache_records)), 4),
+            "steady_state_hit_rate": round(exact_hits / max(1, exact_hits + exact_misses), 4),
             "memcmp_parity_vs_full_all_frames": None,
             "rows_chunks_token_parity_vs_full": exact_parity_all if exact_hits > 0 else False,
             "mean_frame_ms": round(statistics.mean(r["wall_ms"] for r in exact_cache_records), 4),
@@ -1872,6 +2085,8 @@ def _run_suite_c_live_engine(
         "lossless_full_detail": False,
         "summary": {
             "n_frames": len(adaptive_records),
+            "overview_frames": sum(1 for r in adaptive_records if r["max_slice_nums"] == 1),
+            "hd_keyframe_frames": sum(1 for r in adaptive_records if r["max_slice_nums"] == 9),
             "total_cache_hits": adap_hits,
             "total_cache_misses": len(adaptive_records) - adap_hits,
             "steady_state_hit_rate": round(adap_hits / max(1, len(adaptive_records)), 4),
@@ -1888,6 +2103,7 @@ def _run_suite_c_live_engine(
         and exact_parity_all
         and full_hits == 0
     )
+    per_slice_cache_verified = bool(native_slice_cache_verified and per_slice_counters_seen)
     unsupported_reason = None
     if not has_native_slice_cache:
         unsupported_reason = (
@@ -1911,12 +2127,13 @@ def _run_suite_c_live_engine(
         "suite": "C_w75m5m_video_3policy_matrix",
         "mode": "live_engine",
         "uses_synthetic_mock": False,
-        "cache_granularity": "whole_image_key_repeat",
+        "cache_granularity": cache_granularity,
         "parity_basis": "rows_chunks_token_ids",
-        "per_slice_cache_verified": False,
+        "per_slice_cache_verified": per_slice_cache_verified,
         "native_slice_cache_supported": has_native_slice_cache,
         "native_slice_cache_verified": native_slice_cache_verified,
         "exact_cache_measured_hits": exact_hits,
+        "exact_cache_measured_misses": exact_misses,
         "exact_cache_parity_ok": exact_parity_all,
         "unsupported_reason": unsupported_reason,
         "ok": bool(sep_check["ok"] and len(cohorts) == 3 and native_slice_cache_verified),
@@ -2187,6 +2404,14 @@ def _extract_ws_response_text(events: list[dict[str, Any]], done_event: dict[str
     return "".join(parts)
 
 
+def _extract_video_prompt_telemetry(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Extract the server-emitted `arcane.video_prompt` telemetry dict preceding `response.done`, if any."""
+    for ev in reversed(events):
+        if ev.get("type") == "arcane.video_prompt" and isinstance(ev.get("video_prompt"), dict):
+            return dict(ev["video_prompt"])
+    return None
+
+
 def run_suite_d_796_realtime_ws(
     *,
     server_url: str | None = None,
@@ -2280,11 +2505,23 @@ def run_suite_d_796_realtime_ws(
                 and rcpt1["frame_seq"] < rcpt2["frame_seq"]
             )
             consumed_registered_ids_ok: bool | None = None
+            vpt1 = _extract_video_prompt_telemetry(evs1)
+            vpt2 = _extract_video_prompt_telemetry(evs2)
+            f2_id = meta2.get("first_id")
             if engine_inspector is not None and hasattr(engine_inspector, "fed_prompts"):
-                f2_id = meta2.get("first_id")
                 fed_recent = list(engine_inspector.fed_prompts[-2:])
                 consumed_registered_ids_ok = bool(fed_recent) and any(
                     isinstance(f2_id, int) and f2_id in prompt for prompt in fed_recent
+                )
+            elif vpt1 is not None or vpt2 is not None:
+                vpts = [v for v in (vpt1, vpt2) if isinstance(v, dict)]
+                consumed_registered_ids_ok = bool(vpts) and any(
+                    isinstance(f2_id, int)
+                    and isinstance(v.get("registered_first_ids"), list)
+                    and f2_id in v["registered_first_ids"]
+                    and isinstance(v.get("active_vision_row_count"), int)
+                    and v["active_vision_row_count"] > 0
+                    for v in vpts
                 )
             live_checks["ordered_frames_and_real_adapter_prefill"] = {
                 "ok": (
@@ -2302,6 +2539,8 @@ def run_suite_d_796_realtime_ws(
                 "frame2_first_id": meta2.get("first_id"),
                 "frame2_total_rows": meta2.get("total_rows"),
                 "consumed_registered_ids_ok": consumed_registered_ids_ok,
+                "video_prompt_telemetry_turn1": vpt1,
+                "video_prompt_telemetry_turn2": vpt2,
                 "turn1_status": status1,
                 "turn2_status": status2,
             }
@@ -2398,13 +2637,23 @@ def run_suite_d_796_realtime_ws(
             }))
             _ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
             cli.send(json.dumps({"type": "response.create"}))
-            done_reset, _ = _ws_recv_until(cli, {"response.done"})
+            done_reset, evs_reset = _ws_recv_until(cli, {"response.done"})
             reset_status = (done_reset.get("response") or {}).get("status")
+            vpt_reset = _extract_video_prompt_telemetry(evs_reset)
             negative_leakage_ok: bool | None = None
             if engine_inspector is not None and hasattr(engine_inspector, "fed_prompts"):
                 post_reset_prompts = list(engine_inspector.fed_prompts[fed_before_reset:])
                 negative_leakage_ok = bool(post_reset_prompts) and all(
                     all(tid < 300000 for tid in prompt) for prompt in post_reset_prompts
+                )
+            elif vpt_reset is not None:
+                negative_leakage_ok = (
+                    vpt_reset.get("has_any_vision_row_ids") is False
+                    and vpt_reset.get("seen_vision_row_count") == 0
+                    and vpt_reset.get("active_vision_row_count") == 0
+                    and vpt_reset.get("registered_first_ids") == []
+                    and isinstance(vpt_reset.get("prompt_len"), int)
+                    and vpt_reset["prompt_len"] > 0
                 )
             reset_isolation_verified = bool(
                 reset_ev.get("type") == "input_video_buffer.reset"
@@ -2418,6 +2667,7 @@ def run_suite_d_796_realtime_ws(
                 "reset_cancel_epoch": reset_ev.get("cancel_epoch"),
                 "post_reset_response_status": reset_status,
                 "negative_leakage_ok": negative_leakage_ok,
+                "video_prompt_telemetry_post_reset": vpt_reset,
             }
 
             # Check 5: Multi-frame cache turnover + audio buffer interleave (when --voice-server audio is active)
@@ -2923,6 +3173,85 @@ def _build_engine_cmd(args: argparse.Namespace) -> list[str]:
     return cmd
 
 
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _build_managed_server_cmd(args: argparse.Namespace, port: int) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-B",
+        str(SERVE_DIR / "universal_server.py"),
+        "--engine-bin", str(args.engine),
+        "--model", str(args.model),
+        "--vision", str(args.vision),
+        "--cards", str(args.cards),
+        "--ctx", str(args.ctx),
+        "--mode", str(args.mode_quality),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ]
+    if getattr(args, "voice_server", None):
+        cmd.extend(["--voice-server", str(args.voice_server)])
+    return cmd
+
+
+def _wait_for_managed_server_ready(
+    proc: subprocess.Popen[bytes],
+    host: str,
+    port: int,
+    *,
+    timeout_s: float = 180.0,
+) -> None:
+    """Wait until managed universal_server.py responds healthy on /health (or fail fast on exit)."""
+    deadline = time.monotonic() + max(5.0, float(timeout_s))
+    last_err = "not started"
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            raise RuntimeError(f"Managed universal_server.py exited early with code {rc} (last_err={last_err})")
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=2.0)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                doc = json.loads(body.decode("utf-8", errors="replace"))
+                if isinstance(doc, dict) and doc.get("status") in ("ok", "ready", None) and doc.get("ready", True):
+                    return
+                last_err = f"health not ready: {doc!r}"
+            else:
+                last_err = f"HTTP {resp.status}"
+        except Exception as exc:
+            last_err = str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        threading.Event().wait(0.25)
+    raise TimeoutError(f"Managed universal_server.py did not become ready on {host}:{port} within {timeout_s}s ({last_err})")
+
+
+def _stop_managed_server(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Run full offline Suites A/B/C/D self-test (no GPU)")
@@ -2934,7 +3263,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--mode-quality", default="balanced", choices=("lossless", "balanced", "speed"))
     ap.add_argument("--server-url", default=None, help="Live universal_server.py URL for Suite B HTTP & Suite D WS")
-    ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument(
+        "--manage-server",
+        action="store_true",
+        help="Spawn and tear down universal_server.py AFTER Phase 1 pipe suites close (prevents 32 GiB VRAM OOM on 1x B70)",
+    )
+    ap.add_argument("--voice-server", default=None, help="Optional --voice-server URL passed to managed universal_server.py")
+    ap.add_argument("--server-startup-timeout", type=float, default=180.0, help="Seconds to wait for managed server /health")
+    ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument(
+        "--allow-thinking",
+        action="store_true",
+        help="Leave model thinking enabled on Suite B OCR requests (default disables thinking so OCR does not burn max_tokens)",
+    )
     ap.add_argument(
         "--allow-pipe-only",
         action="store_true",
@@ -2973,50 +3314,89 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         raise ValueError(f"Unknown suites requested: {sorted(unknown)}")
 
-    suites_out: dict[str, Any] = {}
-    client: bv.EnginePipeClient | None = None
-    try:
-        if want & {"A", "B", "C"}:
+    need_pipe = bool(want & {"A", "B", "C"})
+    need_server = bool(want & {"B", "D"})
+    if need_pipe and (args.model is None or args.vision is None):
+        raise ValueError("--model and --vision are required for live Suites A/B/C")
+    if need_server:
+        if args.manage_server:
             if args.model is None or args.vision is None:
-                raise ValueError("--model and --vision are required for live Suites A/B/C")
-            client = bv.EnginePipeClient(_build_engine_cmd(args), vision_framing="minicpmo5")
-        if "A" in want:
-            assert client is not None
-            suites_out["A"] = run_suite_a_797_protocol(
-                client,
-                max_tokens=args.max_tokens,
-                require_shm=not args.allow_pipe_only,
-            )
-        if "B" in want:
-            assert client is not None
-            if not args.server_url:
-                raise ValueError("--server-url is required for live Suite B HTTP comparisons")
-            suites_out["B"] = run_suite_b_795_per_cap(
-                client,
-                server_url=args.server_url,
-                max_tokens=args.max_tokens,
-                require_http_stage_telemetry=not args.allow_unqualified_http_smoke,
-            )
-        if "C" in want:
-            assert client is not None
-            suites_out["C"] = run_suite_c_w75m5m_video_matrix(
-                n_frames=8,
-                width=1920,
-                height=1080,
-                client=client,
-                allow_synthetic_mock=False,
-                max_tokens=args.max_tokens,
-            )
-        if "D" in want:
-            if not args.server_url:
-                raise ValueError("--server-url is required for live Suite D /v1/realtime qualification")
-            suites_out["D"] = run_suite_d_796_realtime_ws(
-                server_url=args.server_url,
-                allow_offline_stub=False,
-            )
-    finally:
-        if client is not None:
+                raise ValueError("--model and --vision are required with --manage-server")
+        elif not args.server_url:
+            raise ValueError("--server-url or --manage-server is required for live Suites B/D")
+
+    disable_thinking = not bool(args.allow_thinking)
+    suites_out: dict[str, Any] = {}
+    suite_b_pipe: dict[str, Any] | None = None
+
+    # Phase 1 (Single GPU process, ~21.4 GiB): direct pipe Suites A, B-pipe, C -> close BEFORE Phase 2!
+    if need_pipe:
+        client = bv.EnginePipeClient(_build_engine_cmd(args), vision_framing="minicpmo5")
+        try:
+            if "A" in want:
+                suites_out["A"] = run_suite_a_797_protocol(
+                    client,
+                    max_tokens=args.max_tokens,
+                    require_shm=not args.allow_pipe_only,
+                )
+            if "B" in want:
+                suite_b_pipe = run_suite_b_795_per_cap(
+                    client,
+                    server_url=None,
+                    max_tokens=args.max_tokens,
+                    require_http_stage_telemetry=not args.allow_unqualified_http_smoke,
+                    disable_thinking=disable_thinking,
+                )
+            if "C" in want:
+                suites_out["C"] = run_suite_c_w75m5m_video_matrix(
+                    n_frames=8,
+                    width=1920,
+                    height=1080,
+                    client=client,
+                    allow_synthetic_mock=False,
+                    max_tokens=args.max_tokens,
+                )
+        finally:
             client.close()
+
+    # Phase 2 (Single GPU process, ~21.4 GiB): HTTP Suite B + /v1/realtime WS Suite D strictly after Phase 1 exit.
+    if need_server:
+        managed_proc: subprocess.Popen[bytes] | None = None
+        server_url = args.server_url
+        try:
+            if args.manage_server:
+                port = _pick_free_loopback_port()
+                srv_cmd = _build_managed_server_cmd(args, port)
+                managed_proc = subprocess.Popen(srv_cmd)
+                _wait_for_managed_server_ready(
+                    managed_proc,
+                    "127.0.0.1",
+                    port,
+                    timeout_s=float(args.server_startup_timeout),
+                )
+                server_url = f"http://127.0.0.1:{port}"
+            assert server_url is not None
+            if "B" in want:
+                suite_b_http = run_suite_b_795_per_cap(
+                    None,
+                    server_url=server_url,
+                    max_tokens=args.max_tokens,
+                    require_http_stage_telemetry=not args.allow_unqualified_http_smoke,
+                    disable_thinking=disable_thinking,
+                )
+                assert suite_b_pipe is not None
+                suites_out["B"] = combine_suite_b_results(
+                    suite_b_pipe,
+                    suite_b_http,
+                    require_http_stage_telemetry=not args.allow_unqualified_http_smoke,
+                )
+            if "D" in want:
+                suites_out["D"] = run_suite_d_796_realtime_ws(
+                    server_url=server_url,
+                    allow_offline_stub=False,
+                )
+        finally:
+            _stop_managed_server(managed_proc)
 
     all_passed = bool(suites_out) and all(s["ok"] for s in suites_out.values())
     evidence_classes = {

@@ -96,6 +96,12 @@ struct EncodedImage {
     std::vector<EncodedChunk> chunks;
 };
 
+// Token counts of a picture before it is encoded: chunk_counts as EncodedImage::chunks, total_tokens their sum.
+struct PlannedLayout {
+    int grid_x = 0, grid_y = 0, total_tokens = 0;
+    std::vector<int> chunk_counts;
+};
+
 struct MergerIndices {
     std::vector<int32_t> window_idx, inv_window_idx;       // [P]
     std::array<std::vector<int32_t>, 4> vit_ds_idx;        // [P / 4] each, into the P tokens
@@ -1032,6 +1038,95 @@ public:
             host_timers->vit_gpu_ms += local_t.vit_gpu_ms;
             host_timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
             host_timers->chunks = local_t.chunks;
+            host_timers->max_slice_nums = eff_max_slices;
+        }
+        return image;
+    }
+
+    // The layout encode_rgb and encode_rgb_to_device give a w x h picture. Host arithmetic only.
+    PlannedLayout plan_rgb_layout(int w, int h, int max_slice_nums = MAX_SLICES) const {
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, validate_max_slice_nums(max_slice_nums));
+        PlannedLayout layout;
+        layout.grid_x = plan.grid_x;
+        layout.grid_y = plan.grid_y;
+        layout.chunk_counts.reserve(1 + plan.slices.size());
+        for (size_t i = 0; i <= plan.slices.size(); ++i) {
+            const SliceBox box = chunk_box(plan, i);
+            layout.chunk_counts.push_back(detail::checked_patches(box.w, box.h) / (MERGE * MERGE));
+            layout.total_tokens += layout.chunk_counts.back();
+        }
+        return layout;
+    }
+
+    // encode_rgb with the rows left on the card: chunk after chunk in dst_dev, a device allocation of this queue's context
+    // that holds dst_floats floats and is not part of the encoder's scratch. The chunks come back without embd. The queue is
+    // idle on return and after a throw, which leaves dst_dev undefined. check_finite reads the rows back to check them.
+    // Stage times go to the scoped host request sink; d2h_h2d_handoff_ms is then the RGB8 upload and the device copy.
+    EncodedImage encode_rgb_to_device(const uint8_t* rgb, int w, int h, float* dst_dev, size_t dst_floats,
+                                      bool fast_fp16 = false, bool check_finite = false,
+                                      int max_slice_nums = MAX_SLICES) {
+        if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
+        if (!dst_dev) throw std::invalid_argument("minicpmo vision: no device output");
+        const int eff_max_slices = validate_max_slice_nums(max_slice_nums);
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, eff_max_slices);
+        EncodedImage image;
+        image.grid_x = plan.grid_x;
+        image.grid_y = plan.grid_y;
+        image.chunks.resize(1 + plan.slices.size());
+        std::vector<size_t> chunk_off(image.chunks.size());
+        size_t total_floats = 0;
+        for (size_t i = 0; i < image.chunks.size(); ++i) {
+            const SliceBox box = chunk_box(plan, i);
+            detail::checked_patches(box.w, box.h);
+            EncodedChunk& out = image.chunks[i];
+            out.nx = box.w;
+            out.ny = box.h;
+            out.grid_x = out.nx / ALIGN;
+            out.grid_y = out.ny / ALIGN;
+            out.n_tokens = out.grid_x * out.grid_y;
+            out.is_slice = i > 0;
+            chunk_off[i] = total_floats;
+            total_floats += size_t(out.n_tokens) * size_t(proj);
+        }
+        if (total_floats > dst_floats)
+            throw std::length_error("minicpmo vision: the picture needs " + std::to_string(total_floats) +
+                                    " floats, the device output holds " + std::to_string(dst_floats));
+
+        ::b70::MiniCpmOVisionStageTimers* host_timers = ::b70::minicpmo_vision_active_stage_timers();
+        StageTimers local_t{};
+        StageTimers* stages = host_timers ? &local_t : nullptr;
+        std::vector<float> probe;   // check_finite only; declared before the drains, so it outlives every copy
+        const ::b70::vit_preproc::DrainOnThrow drain_overview(q, taps_overview), drain_refined(q, taps_refined);
+        const detail::DrainOnThrow drain(q);
+        RgbPass pass = begin_rgb(rgb, w, h, plan, stages);
+        for_each_batch(image.chunks, [&](const std::vector<size_t>& members, int nx, int ny) {
+            const int n_chunk = detail::checked_patches(nx, ny), batch = int(members.size());
+            const size_t out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+            reserve_scratch(batch * n_chunk);
+            stage(stages, &StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
+            write_patches(pass, members, stages);
+            stage(stages, &StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, batch, fast_fp16); });
+            // The next batch overwrites d_out, and may even free it: every row leaves the scratch here.
+            stage(stages, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                for (size_t b = 0; b < members.size(); ++b)
+                    q.memcpy(dst_dev + chunk_off[members[b]], d_out + b * out_floats, out_floats * sizeof(float));
+                q.wait_and_throw();
+            });
+            if (check_finite) {
+                probe.resize(members.size() * out_floats);
+                q.memcpy(probe.data(), d_out, probe.size() * sizeof(float));
+                q.wait_and_throw();
+                if (!std::all_of(probe.begin(), probe.end(), [](float v) { return std::isfinite(v); }))
+                    throw std::runtime_error("minicpmo vision: non-finite rows");
+            }
+        });
+        if (host_timers) {
+            host_timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
+            host_timers->patchify_hwc_ms += local_t.patchify_hwc_ms;
+            host_timers->index_upload_ms += local_t.index_upload_ms;
+            host_timers->vit_gpu_ms += local_t.vit_gpu_ms;
+            host_timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
+            host_timers->chunks = int(image.chunks.size());
             host_timers->max_slice_nums = eff_max_slices;
         }
         return image;

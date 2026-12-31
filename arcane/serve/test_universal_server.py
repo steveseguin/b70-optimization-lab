@@ -985,16 +985,37 @@ class WideMtpServingTest(unittest.TestCase):
                     self.assertNotIn(248054, prompt)
 
     def test_lfm2_native_chat_follows_template_think(self):
-        # Wave-16C: lfm2 / lfm2moe use the engine's native LFM chat encoder; the LFM2.5 template
-        # always opens <think>, so the request starts inside the reasoning block either way.
+        # LFM2.5's chat template always appends <think> even with TC 0. Default requests keep
+        # thinking enabled, while explicit disable switches (enable_thinking=False, reasoning_effort=none/off,
+        # reasoning.effort=none, thinking.type=disabled, -chat) pass TC 0 and close </think>\n in the prompt
+        # so the answer starts immediately with zero <think> waste.
         forced = '{{- "<|im_start|>assistant\\n<think>" -}}'
         plain = '{{- "<|im_start|>assistant\\n" -}}'
         body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
-        for arch, template, req_extra, expected in (
-            ("lfm2", forced, {}, True),
-            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, True),
-            ("lfm2", plain, {}, False),
-            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True),
+        close_ids = [199, ord("\n")]
+        tok = Mock(spec=["encode", "decode", "piece_bytes"])
+        tok.encode.side_effect = lambda text, parse_special=False: (
+            [199] if (parse_special and text == "</think>") else [ord(c) for c in text]
+        )
+        tok.decode.side_effect = lambda ids: "".join(chr(i) for i in ids if 0 <= i < 128)
+        tok.piece_bytes.side_effect = lambda tid: bytes([tid]) if 0 <= tid < 256 else b""
+        for arch, template, req_extra, expected_think, expect_closed in (
+            ("lfm2", forced, {}, True, False),
+            ("lfm2moe", forced, {}, True, False),
+            ("lfm2moe", forced, {"reasoning_effort": "high"}, True, False),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": True}}, True, False),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, False, True),
+            ("lfm2moe", forced, {"enable_thinking": False}, False, True),
+            ("lfm2moe", forced, {"reasoning_effort": "none"}, False, True),
+            ("lfm2moe", forced, {"reasoning_effort": "off"}, False, True),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"reasoning_effort": "none"}}, False, True),
+            ("lfm2moe", forced, {"reasoning": {"effort": "none"}}, False, True),
+            ("lfm2moe", forced, {"thinking": {"type": "disabled"}}, False, True),
+            ("lfm2moe", forced, {"model": "lfm2.5-24b-chat"}, False, True),
+            ("lfm2", forced, {"reasoning_effort": "none"}, False, True),
+            ("lfm2", plain, {}, False, False),
+            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True, False),
+            ("lfm2moe", plain, {"reasoning_effort": "none"}, False, False),
         ):
             seen = []
 
@@ -1003,12 +1024,248 @@ class WideMtpServingTest(unittest.TestCase):
                 return [1, 2, 3], []
 
             with (self.subTest(arch=arch, template=template, req=req_extra),
-                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop"))):
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as gen):
                 self.worker.arch = arch
                 self.worker.native_text_chat = "lfm2"
                 self.worker.encode_native_text_chat = encode
-                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template)
-                self.assertEqual(seen, [expected])
+                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template, tokenizer=tok)
+                self.assertEqual(seen, [expected_think])
+                prompt = gen.call_args.args[0]
+                self.assertEqual(prompt, [1, 2, 3, *close_ids] if expect_closed else [1, 2, 3])
+
+        # Verify /health reports thinking_control=True for LFM2.5 and generated answer stays in content (not reasoning).
+        self.worker.arch = "lfm2moe"
+        self.worker.native_text_chat = "lfm2"
+        self.worker.encode_native_text_chat = lambda messages, thinking: ([1, 2, 3], [])
+        health = json.loads(self.http("/health", chat_template=forced, tokenizer=tok))
+        self.assertTrue(health["client_capabilities"]["thinking_control"])
+
+        def emit_answer(prompt, max_tokens, stops, on_token, **_kw):
+            for ch in b"ANSWER":
+                on_token(ch)
+            return 6, "stop"
+
+        with patch.object(self.sched, "generate_with_reason", side_effect=emit_answer):
+            resp = json.loads(self.http(
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16, "reasoning_effort": "none"},
+                chat_template=forced,
+                tokenizer=tok,
+            ))
+        msg = resp["choices"][0]["message"]
+        self.assertEqual(msg["content"], "ANSWER")
+        self.assertIsNone(msg.get("reasoning_content"))
+
+    def test_all_arch_thinking_off_toggles_consistent(self):
+        # Wave FR: verify every thinking-capable & standard arch honors reasoning_effort=none/off,
+        # enable_thinking=False (including string "false"), reasoning.effort=none, thinking.type=disabled,
+        # and -chat without unconditionally opening <think>.
+        off_payloads = (
+            {"reasoning_effort": "none"},
+            {"reasoning_effort": "off"},
+            {"enable_thinking": False},
+            {"enable_thinking": "false"},
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            {"chat_template_kwargs": {"enable_thinking": "false"}},
+            {"reasoning": {"effort": "none"}},
+            {"thinking": {"type": "disabled"}},
+        )
+        # 1. qwen35 / qwen35moe: strict boolean parsing (no bool("false") == True silent override!)
+        for arch in ("qwen35", "qwen35moe"):
+            for req in off_payloads:
+                with self.subTest(arch=arch, req=req):
+                    self.assertFalse(server._resolve_thinking(arch, req, "m"))
+                    segs, _, in_think = server.format_chat_segments(
+                        arch, [{"role": "user", "content": "hi"}], "m", enable_thinking=False
+                    )
+                    self.assertFalse(in_think)
+                    self.assertEqual(segs[-4:], [("<think>", True), ("\n\n", False), ("</think>", True), ("\n\n", False)])
+            with self.assertRaises(server.ChatRequestError):
+                server._resolve_thinking(arch, {"enable_thinking": "maybe"}, "m")
+
+        # 2. qwen4exp & muse-glimmer: _resolve_reasoning_effort handles thinking.type=disabled, thinking=False, -chat
+        for req in off_payloads:
+            with self.subTest(arch="qwen4exp", req=req):
+                eff = server._resolve_reasoning_effort(req)
+                self.assertEqual(eff, "off")
+                segs, _, in_think = server.format_chat_segments(
+                    "qwen4exp", [{"role": "user", "content": "hi"}], "m", enable_thinking=False, reasoning_effort=eff
+                )
+                self.assertFalse(in_think)
+                self.assertEqual(segs[-2:], [("<think>", True), ("</think>", True)])
+            with self.subTest(arch="muse-glimmer", req=req):
+                self.assertEqual(server._resolve_reasoning_effort(req, muse=True), "low")
+        self.assertEqual(server._resolve_reasoning_effort({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}), "off")
+        self.assertEqual(server._resolve_reasoning_effort({"model": "muse-glimmer-chat"}, muse=True), "low")
+
+        # 3. deepseek41 & inkling2: never open <think> / zero effort across off payloads
+        for req in ({"reasoning_effort": "none"}, {"reasoning_effort": "off"}, {"enable_thinking": False},
+                    {"chat_template_kwargs": {"enable_thinking": False}}, {"reasoning": {"effort": "none"}},
+                    {"thinking": {"type": "disabled"}}):
+            with self.subTest(arch="deepseek41", req=req):
+                thinking, budget, _ = server._resolve_deepseek41_thinking(req)
+                self.assertFalse(thinking)
+                segs, _, in_think = server._format_deepseek41_segments(
+                    [{"role": "user", "content": "hi"}], thinking=thinking, budget=budget
+                )
+                self.assertFalse(in_think)
+                self.assertEqual(segs[-1], ("<｜Assistant｜></think>", True))
+            with self.subTest(arch="inkling2", req=req):
+                self.assertEqual(server._resolve_inkling_effort(req), 0.0)
+
+        # 4. Hybrid qwen3 HTTP chat closes <think>\n\n</think>\n\n when thinking is explicitly disabled
+        hybrid_qwen3_tpl = (
+            "{%- if add_generation_prompt %}\n"
+            "    {{- '<|im_start|>assistant\\n' }}\n"
+            "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+            "    {%- endif %}\n"
+            "{%- endif %}"
+        )
+        tok = Mock(spec=["encode", "decode", "piece_bytes"])
+        tok.encode.side_effect = lambda text, parse_special=False: (
+            [200] if (parse_special and text == "<think>") else
+            [201] if (parse_special and text == "</think>") else
+            [202] if (parse_special and text == "<|im_start|>") else
+            [203] if (parse_special and text == "<|im_end|>") else
+            [ord(c) for c in text]
+        )
+        tok.decode.side_effect = lambda ids: "".join(chr(i) for i in ids if 0 <= i < 128)
+        tok.piece_bytes.side_effect = lambda tid: bytes([tid]) if 0 <= tid < 256 else b""
+        self.worker.arch = "qwen3"
+        self.worker.native_text_chat = ""
+        for req_extra, expect_empty_think in (({}, False), ({"reasoning_effort": "none"}, True), ({"enable_thinking": False}, True)):
+            with (self.subTest(arch="qwen3_hybrid", req=req_extra),
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as gen):
+                self.http(
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, **req_extra},
+                    chat_template=hybrid_qwen3_tpl,
+                    tokenizer=tok,
+                )
+                prompt = gen.call_args.args[0]
+                has_closed = prompt[-6:] == [200, 10, 10, 201, 10, 10]
+                self.assertEqual(has_closed, expect_empty_think)
+
+        # 5. Non-opening archs (gemma4, glm4moelite, nemochonk, lfm3, minicpm5) never open <think> under off toggles
+        for arch in ("gemma4", "glm4moelite", "nemochonk"):
+            with self.subTest(arch=arch):
+                segs, _, in_think = server.format_chat_segments(
+                    arch, [{"role": "user", "content": "hi"}], "m", enable_thinking=False
+                )
+                self.assertFalse(in_think)
+                self.assertFalse(any("<think>" in s for s, _ in segs))
+        for native_fam in ("lfm3", "minicpm5"):
+            for req in off_payloads:
+                with self.subTest(native=native_fam, req=req):
+                    self.assertFalse(server._resolve_thinking(native_fam, req, "m"))
+
+    def test_issue_813_c2_numeric_zero_typo_precedence_stream_and_realtime_default(self):
+        # #813 comment #2: numeric 0 must not fall through via falsy `raw_effort or ""`,
+        # typo/unsupported reasoning_effort must fail closed with ChatRequestError (HTTP 400),
+        # conflicting alias precedence must be deterministic, optional defaults preserved,
+        # streamed explicit-off must route visible tokens strictly to content (zero reasoning_content),
+        # and _RealtimeTurn.prompt preserves pre-FQ forced-open LFM2.5 default.
+        forced = '{{- "<|im_start|>assistant\\n<think>" -}}'
+        for req in (
+            {"reasoning_effort": 0},
+            {"reasoning_effort": "0"},
+            {"chat_template_kwargs": {"reasoning_effort": 0}},
+            {"reasoning": {"effort": 0}},
+        ):
+            with self.subTest(zero_req=req):
+                self.assertFalse(server._resolve_thinking("lfm2", req, "m", default=True))
+                self.assertFalse(server._resolve_thinking("qwen35", req, "m", default=True))
+        self.assertTrue(server._resolve_thinking("lfm2", {"reasoning_effort": 1}, "m", default=False))
+        self.assertTrue(server._resolve_thinking("qwen35", {"reasoning_effort": "minimal"}, "m", default=False))
+        self.assertTrue(server._resolve_thinking("qwen35", {"reasoning_effort": "xhigh"}, "m", default=False))
+        # Blank string stays unset (falls back to default), whereas typos/malformed fail closed!
+        self.assertTrue(server._resolve_thinking("lfm2", {"reasoning_effort": "  "}, "m", default=True))
+        self.assertFalse(server._resolve_thinking("qwen35", {"reasoning_effort": ""}, "m", default=False))
+        for bad in ("noen", "turbo", "ultra", 2, -1, 0.5, []):
+            with self.subTest(bad_effort=bad), self.assertRaises(server.ChatRequestError):
+                server._resolve_thinking("lfm2", {"reasoning_effort": bad}, "m", default=True)
+            with self.subTest(bad_effort_qwen35=bad), self.assertRaises(server.ChatRequestError):
+                server._resolve_thinking("qwen35", {"reasoning_effort": bad}, "m", default=False)
+        # Conflicting alias precedence: ctk.enable_thinking > req.enable_thinking > ctk.thinking > req.thinking > effort > -chat
+        self.assertFalse(server._resolve_thinking(
+            "lfm2", {"chat_template_kwargs": {"enable_thinking": False}, "enable_thinking": True, "reasoning_effort": "high"}, "m", default=True
+        ))
+        self.assertTrue(server._resolve_thinking(
+            "lfm2", {"enable_thinking": True, "thinking": {"type": "disabled"}, "reasoning_effort": "none"}, "m", default=False
+        ))
+        self.assertFalse(server._resolve_thinking(
+            "lfm2", {"thinking": {"type": "disabled"}, "reasoning_effort": "high"}, "m", default=True
+        ))
+        self.assertTrue(server._resolve_thinking(
+            "lfm2", {"chat_template_kwargs": {"reasoning_effort": "high"}, "reasoning_effort": "none"}, "m", default=False
+        ))
+        # Unchanged optional defaults on lfm3 / minicpm5 / qwen35 (False) vs forced LFM2.5 (True)
+        for fam in ("lfm3", "minicpm5", "qwen35", "qwen35moe"):
+            self.assertFalse(server._resolve_thinking(fam, {}, "m"))
+        self.assertTrue(server._resolve_thinking("lfm2", {}, "m", default=True))
+
+        # Streamed HTTP explicit-off on LFM2.5: native TC 0 + exact </think>\n token sequence + zero reasoning_content
+        tok = Mock(spec=["encode", "decode", "piece_bytes"])
+        tok.encode.side_effect = lambda text, parse_special=False: (
+            [199] if (parse_special and text == "</think>") else [ord(c) for c in text]
+        )
+        tok.decode.side_effect = lambda ids: "".join(chr(i) for i in ids if 0 <= i < 128)
+        tok.piece_bytes.side_effect = lambda tid: bytes([tid]) if 0 <= tid < 256 else b""
+        seen_tc = []
+        self.worker.arch = "lfm2moe"
+        self.worker.native_text_chat = "lfm2"
+        self.worker.encode_native_text_chat = lambda messages, thinking: (seen_tc.append(thinking) or [10, 20, 30], [])
+
+        def stream_answer(prompt, max_tokens, stops, on_token, **_kw):
+            self.assertEqual(prompt, [10, 20, 30, 199, ord("\n")])
+            for ch in b"FAST_OK":
+                on_token(ch)
+            return 7, "stop"
+
+        with patch.object(self.sched, "generate_with_reason", side_effect=stream_answer):
+            raw_sse = self.http(
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16, "reasoning_effort": 0, "stream": True},
+                chat_template=forced,
+                tokenizer=tok,
+            )
+        self.assertEqual(seen_tc, [False])
+        chunks = [
+            json.loads(line[6:]) for line in raw_sse.decode("utf-8").splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        content_out = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c.get("choices"))
+        reasoning_out = "".join(c["choices"][0]["delta"].get("reasoning_content") or "" for c in chunks if c.get("choices"))
+        self.assertEqual(content_out, "FAST_OK")
+        self.assertEqual(reasoning_out, "")
+
+        # Typo reasoning_effort on HTTP /v1/chat/completions returns HTTP 400
+        self.http(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16, "reasoning_effort": "noen"},
+            chat_template=forced,
+            tokenizer=tok,
+            status=400,
+        )
+
+        # _RealtimeTurn.prompt preserves pre-FQ forced-open default on LFM2.5 (in_think=True, no </think>\n)
+        rt_seen = []
+        rt_eng = SimpleNamespace(
+            arch="lfm2moe",
+            native_text_chat="lfm2",
+            eos_id=2,
+            ctx=8192,
+            slots=1,
+            encode_native_text_chat=lambda messages, thinking, **_kw: (rt_seen.append(thinking) or [10, 20, 30], []),
+        )
+        rt_replica = server.ReplicaWorker(0, "0", rt_eng, None)
+        rt_pool = server.ReplicaPool([rt_replica])
+        turn = server._RealtimeTurn(rt_replica, (rt_pool, rt_eng, tok, "lfm2.5", ["0"], forced, "preserve", "none", -1))
+        p_ids, _, _, _, splitter = turn.prompt([{"role": "user", "content": "hi"}])
+        self.assertEqual(rt_seen, [True])
+        self.assertEqual(p_ids, [10, 20, 30])
+        self.assertTrue(splitter.in_think)
 
     def test_lfm2_chat_requires_native_encoder(self):
         body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
@@ -1163,6 +1420,21 @@ class WideMtpServingTest(unittest.TestCase):
         self.assertEqual(server.spec_label("lookup", 4), "lookup(k=4)")
         self.assertEqual(server.spec_label("mtp", 3, True), "3+adaptive")
         self.assertEqual(server.spec_label("none", 0), "0")
+
+    def test_lfm2moe_dspark_draft(self):
+        # Issue #716: lfm2moe takes --draft <LFM2.5-24B-A2B-DSpark.gguf> [--spec 1..7], single slot only.
+        self.assertIn("lfm2moe", server.DRAFT_ARCHS)
+        server.validate_draft_arch("LFM2.5-24B-A2B-DSpark-F16.gguf", "lfm2moe")
+        for spec in (None, 1, 5, 7):
+            with self.subTest(spec=spec):
+                server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", spec, -1, 1)
+        with self.assertRaisesRegex(ValueError, "expected 1..7"):
+            server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", 8, -1, 1)
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            server.validate_inkling_args("LFM2.5-24B-A2B-DSpark-F16.gguf", "", "", 5, -1, 2)
+        for bad_arch in ("lfm2", "lfm3", "deepseek2"):
+            with self.subTest(arch=bad_arch), self.assertRaisesRegex(ValueError, "lfm2moe"):
+                server.validate_draft_arch("LFM2.5-24B-A2B-DSpark-F16.gguf", bad_arch)
 
     def test_draft_mtp_and_spec_reach_the_engine_command(self):
         # The spawn path forwards --draft with --mtp (or --spec) unchanged; b70_engine validates the arch range.

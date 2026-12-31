@@ -2263,6 +2263,7 @@ class EnginePipeClient:
         rgb_bytes: bytes | bytearray | memoryview,
         *,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        slice_cache: bool = False,
     ) -> dict[str, Any]:
         """Publish raw RGB24 bytes into the attached `VisionShmRing`, send native `IS`, and ACK after `@@IMG`."""
         ring = getattr(self, "_shm_ring", None)
@@ -2273,7 +2274,7 @@ class EnginePipeClient:
         t_pub0 = time.perf_counter()
         lease = ring.publish(rgb_bytes, width, height, frame_key=key, max_slice_nums=ms)
         shm_publish_ms = (time.perf_counter() - t_pub0) * 1000.0
-        wire = vshm.format_shm_image_command(lease)
+        wire = vshm.format_shm_image_command(lease, slice_cache=bool(slice_cache))
         t0 = time.perf_counter()
         try:
             self._write_all(wire.encode("ascii"))
@@ -2330,6 +2331,10 @@ class EnginePipeClient:
         cached = "cached" in extra
         chunk_counts: list[int] = []
         has_chunks_field = False
+        slice_hits: int | None = None
+        slice_misses: int | None = None
+        slice_total: int | None = None
+        slice_cache_ms: float | None = None
         for tok in extra:
             if tok.startswith("chunks="):
                 if has_chunks_field:
@@ -2343,6 +2348,26 @@ class EnginePipeClient:
                     raise RuntimeError(
                         f"Mismatched @@IMG chunks= sum {sum(chunk_counts)} != rows {rows} ({tok!r})"
                     )
+            elif tok.startswith("slice_hits="):
+                raw_sh = tok.split("=", 1)[1]
+                if raw_sh.isascii() and raw_sh.isdigit():
+                    slice_hits = int(raw_sh)
+            elif tok.startswith("slice_misses="):
+                raw_sm = tok.split("=", 1)[1]
+                if raw_sm.isascii() and raw_sm.isdigit():
+                    slice_misses = int(raw_sm)
+            elif tok.startswith("slice_total="):
+                raw_st = tok.split("=", 1)[1]
+                if raw_st.isascii() and raw_st.isdigit() and int(raw_st) > 0:
+                    slice_total = int(raw_st)
+            elif tok.startswith("slice_cache_ms="):
+                raw_sc = tok.split("=", 1)[1]
+                try:
+                    sc_val = float(raw_sc)
+                    if math.isfinite(sc_val) and sc_val >= 0.0:
+                        slice_cache_ms = round(sc_val, 4)
+                except ValueError:
+                    slice_cache_ms = None
         if rkey != key:
             raise RuntimeError(f"Mismatched @@IMG key {rkey} != {key}")
         effective_chunks: list[int] | None = list(chunk_counts) if has_chunks_field else None
@@ -2369,7 +2394,18 @@ class EnginePipeClient:
             "engine_encode_ms": round(engine_ms, 3),
             "wall_encode_ms": round(wall_ms, 3),
             "cached": cached,
+            "slice_hits": slice_hits,
+            "slice_misses": slice_misses,
+            "slice_total": slice_total,
+            "slice_cache_ms": slice_cache_ms,
         }
+
+    @property
+    def supports_exact_slice_cache(self) -> bool:
+        return (
+            self.capabilities.get("exact_slice_cache") == "1"
+            or self.capabilities.get("video_slice_cache") == "1"
+        )
 
     def register_image(
         self,
@@ -2379,14 +2415,16 @@ class EnginePipeClient:
         rgb_path: Path,
         *,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        slice_cache: bool = False,
     ) -> dict[str, Any]:
-        """Register a file-staged RGB24 image via `I <key> <width> <height> <rgb_path> [max_slices=N]`."""
+        """Register a file-staged RGB24 image via `I <key> <width> <height> <rgb_path> [max_slices=N] [slice_cache=1]`."""
         ms = self.require_max_slice_nums_support(max_slice_nums)
-        wire = (
-            f"I {key} {width} {height} {rgb_path}\n"
-            if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
-            else f"I {key} {width} {height} {rgb_path} max_slices={ms}\n"
-        )
+        parts = [f"I {key} {width} {height} {rgb_path}"]
+        if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+            parts.append(f"max_slices={ms}")
+        if slice_cache:
+            parts.append("slice_cache=1")
+        wire = " ".join(parts) + "\n"
         t0 = time.perf_counter()
         self._write_all(wire.encode("utf-8"))
         line = self._readline_str()

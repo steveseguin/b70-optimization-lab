@@ -394,6 +394,13 @@ static bool serve_append_ok(const Engine& eng) {
     return eng.cards.size() == 1 || arch == "qwen35" || arch == "qwen35moe" || arch == "muse-glimmer";
 }
 
+// Pictures and audio may be part of the appended rows where forward_chunk() alone checks, places and marks them. Only
+// Qwen35Graph::run_trunk is known to: it refuses an unloaded or stale row before that chunk changes anything.
+template <class Engine>
+static bool serve_append_pictures_ok(const Engine& eng) {
+    return eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe";
+}
+
 static const char* engine_kv_name(const b70::UniversalEngine& eng) { return eng.kv_name(); }
 static const char* engine_kv_name(const CliInklingEngine& eng) {
 #ifdef B70_XE_LPG
@@ -647,12 +654,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         explicit operator bool() const noexcept { return tap != nullptr; }
         void collect(const int32_t* fed, size_t n) {
             const size_t width = tap->tap_hidden_size();
-            if (chunk.size() != n * width) throw std::runtime_error("TTS: the hidden rows do not match the tokens fed");
+            const auto spoken = [](int32_t t) { return t >= 0 && t < tts_text_vocab; };
+            // The graph gives a row for every token fed, or, packed, for the ones the Talker reads.
+            const size_t kept = static_cast<size_t>(std::count_if(fed, fed + n, spoken));
+            const bool packed = chunk.size() == kept * width;
+            if (!packed && chunk.size() != n * width)
+                throw std::runtime_error("TTS: the hidden rows do not match the tokens fed");
+            size_t next_packed = 0;
             for (size_t i = 0; i < n && tokens.size() <= tts_max_rows; ++i) {
-                if (fed[i] < 0 || fed[i] >= tts_text_vocab) continue;
+                if (!spoken(fed[i])) continue;
+                const size_t row = packed ? next_packed++ : i;
                 tokens.push_back(fed[i]);
-                hidden.insert(hidden.end(), chunk.begin() + static_cast<std::ptrdiff_t>(i * width),
-                              chunk.begin() + static_cast<std::ptrdiff_t>((i + 1) * width));
+                hidden.insert(hidden.end(), chunk.begin() + static_cast<std::ptrdiff_t>(row * width),
+                              chunk.begin() + static_cast<std::ptrdiff_t>((row + 1) * width));
             }
         }
     };
@@ -693,7 +707,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         auto fields = b70::cli::split_fields(line);
         if (fields.empty()) continue;
         const std::string cmd(fields[0]);
-        if (cmd != "DUMP" && cmd != "I" && cmd != "A" && cmd != "D" && cmd != "E")
+        if (cmd != "DUMP" && cmd != "I" && cmd != "IS" && cmd != "A" && cmd != "D" && cmd != "E")
             prompt_tap_ready = false;
         auto reply = [](const std::string& text) {
             std::printf("%s\n", text.c_str());
@@ -1159,7 +1173,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 failed(e);
             }
         } else if (cmd == "SNAP" || cmd == "REWIND" || cmd == "CANVAS") {
-            // SNAP <slot> -> "@@SNAP <slot> <pos> <bytes>": keep the recurrent state at this position (4 slots, host RAM).
+            // SNAP <slot> -> "@@SNAP <slot> <pos> <bytes>": keep the recurrent state at this position (4 slots, on the card
+            // where they fit, else in host RAM).
             // REWIND <slot> -> "@@REWIND <slot> <pos>": go back to it. F goes on from there; snapshots of later positions
             // are dropped. R drops them all. CANVAS <0|1> -> "@@CANVAS <0|1> <stream_pos>": 2D rope positions for the
             // MiniCPM-o pictures fed from here on (default 0; R keeps the setting).
@@ -1447,8 +1462,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         reused = true;
                     } else if constexpr (requires { eng.prefill_append(toks.data(), toks.size()); }) {
                         if (whole && lcp < toks.size() && serve_append_ok(eng) && (!ckpt || !ckpt->armed()) &&
-                            std::none_of(toks.begin() + static_cast<std::ptrdiff_t>(lcp), toks.end(),
-                                         [&](int32_t t) { return eng.is_picture(t); })) {
+                            (serve_append_pictures_ok(eng) ||
+                             std::none_of(toks.begin() + static_cast<std::ptrdiff_t>(lcp), toks.end(),
+                                          [&](int32_t t) { return eng.is_picture(t); }))) {
                             // The repetition window is the tail of everything fed, whatever earlier requests recorded.
                             if (eng.graph->sampling_active()) eng.graph->sampling_history = live_tokens;
                             eng.graph->set_last_prefill_cancelled(false);

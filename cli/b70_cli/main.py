@@ -184,7 +184,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         metavar="0..15",
         help="Muse Glimmer DFlash-2 with --draft accepts 1..15 (default 3). "
              "DeepSeek-V4.1 DSpark accepts 1..5 (default 5) or 0 for the plain target without --draft. "
-             "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
+             "LFM2.5 MoE (lfm2moe) with --draft accepts 1..7 (default 7 in b70_engine).",
     )
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
@@ -356,15 +356,6 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
     )
 
 
-def _refuse_daemon_spec(args: argparse.Namespace) -> None:
-    """The daemon load payload has no draft depth. Never drop an explicit --spec silently."""
-    if getattr(args, "spec", None) is not None:
-        raise ValueError(
-            "--spec is not forwarded through the b70 daemon. It uses depth 5 for DSpark and 3 for Muse DFlash-2. "
-            "Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
-        )
-
-
 def _is_local_model_path(query: str) -> bool:
     """A GGUF file or a local safetensors checkpoint directory, as opposed to a catalog ID/alias."""
     p = Path(query).expanduser()
@@ -531,11 +522,21 @@ def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     ink_dir = find_installed_inkling2_engine()
+    univ_err: str | None = None
+    try:
+        univ_dir = find_installed_universal_engine()
+    except FileNotFoundError as exc:
+        univ_dir = None
+        univ_err = str(exc)
     # Some older unified bundles still use server.py. Follow the planner's
     # capability check, including its native-only explicit worker override.
     legacy_inkling = bool(ink_dir and not os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
                           and not inkling_native_serve_supported(ink_dir))
-    rep = run_doctor(legacy_inkling=legacy_inkling)
+    rep = run_doctor(
+        legacy_inkling=legacy_inkling,
+        selected_engine_root=univ_dir,
+        selected_engine_error=univ_err,
+    )
     if getattr(args, "fix", False) and (WINDOWS or legacy_inkling) and not rep.server_python:
         venv_dir = get_b70_home() / "venv"
         print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
@@ -544,10 +545,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             [str(venv_dir / ("Scripts/pip.exe" if WINDOWS else "bin/pip")), "install", "-q", "aiohttp", "jinja2", "pillow"],
             check=True,
         )
-        rep = run_doctor(legacy_inkling=legacy_inkling)
+        rep = run_doctor(
+            legacy_inkling=legacy_inkling,
+            selected_engine_root=univ_dir,
+            selected_engine_error=univ_err,
+        )
     # Only the explicit doctor command needs the optional speech helper probes.
     # Daemon status requests also use run_doctor().
-    univ_dir = find_installed_universal_engine()
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
     if args.json:
@@ -559,6 +563,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if not WINDOWS:
         print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
+    hc_env = report_to_dict(rep)["host_cache_env"]
+    print(f"Host Cache    : B70_HOST_CACHE_MB={hc_env['b70_host_cache_mb'] or 'default (1024 MiB)'} | Inkling {hc_env['inkling_effective_knob']}: {hc_env['inkling_effective_summary']}")
     if rep.swap_free_gib is None or rep.swap_total_gib is None:
         print("Host swap     : unknown")
     elif not rep.swap_total_gib:
@@ -567,14 +573,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Host swap     : {rep.swap_free_gib:.1f} GiB free / {rep.swap_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
     missing = "not found (check oneAPI PATH)" if WINDOWS else "not found (included in the B70 runtime download)"
-    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else missing}")
+    if rep.selected_engine_error:
+        host_note = f"; host SYCL at {rep.host_sycl_path}" if rep.host_sycl_path else ""
+        sycl_line = f"INVALID SELECTION ({rep.selected_engine_error}{host_note})"
+    elif rep.selected_bundle_sycl_path:
+        sycl_line = f"OK ({rep.selected_bundle_sycl_path}) [selected bundle]"
+    elif rep.host_sycl_path:
+        if rep.selected_engine_root:
+            sycl_line = f"HOST FALLBACK ({rep.host_sycl_path}; selected bundle missing bundled SYCL)"
+        else:
+            sycl_line = f"OK ({rep.host_sycl_path})"
+    elif rep.sycl_ok and rep.sycl_lib_path:
+        sycl_line = f"OK ({rep.sycl_lib_path})"
+    else:
+        sycl_line = missing
+    print(f"SYCL Runtime  : {sycl_line}")
     print(f"Level Zero    : {rep.ze_loader or 'loader not found'}")
     print(f"Intel GPU     : {rep.ze_intel_gpu or 'driver library not found'} (NEO package {rep.neo_version or 'unknown'})")
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
         print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
         absent = "set B70_ENGINE_DIR to a native bundle" if WINDOWS else "auto-download on demand"
-        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else absent}")
+        univ_status = f"OK ({univ_dir.name})" if univ_dir else (f"INVALID ({rep.selected_engine_error})" if rep.selected_engine_error else absent)
+        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={univ_status}")
     if legacy_inkling:
         print(f"Server Python : {rep.server_python or 'missing aiohttp or jinja2 for legacy Inkling'}")
     else:
@@ -704,6 +725,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
             print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
         print(plan.topology_label)
         print(plan.fidelity_badge)
+        hcb = getattr(plan, "host_cache_budget", None)
+        if isinstance(hcb, dict) and isinstance(hcb.get("model_snapshot_budget"), dict):
+            msb = hcb["model_snapshot_budget"]
+            est_mib = msb.get("estimated_candidate_mib")
+            skip_r = msb.get("cap_skip_reason")
+            est_bit = f" | est_candidate={est_mib} MiB" if est_mib is not None else ""
+            skip_bit = f" | skip_reason={skip_r}" if skip_r else ""
+            print(
+                f"Inkling Snap  : {msb.get('effective_env_var')}={msb.get('effective_cap_mib')} MiB/replica "
+                f"(source={msb.get('source')}, agg={msb.get('aggregate_planned_commitment_mib')} MiB{est_bit}{skip_bit})",
+            )
         print(subprocess.list2cmdline(plan.command) if WINDOWS else shlex.join(plan.command))
         return 0
     finally:
@@ -721,6 +753,18 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if plan.quality_warning:
             print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        hcb = getattr(plan, "host_cache_budget", None)
+        if isinstance(hcb, dict) and isinstance(hcb.get("model_snapshot_budget"), dict):
+            msb = hcb["model_snapshot_budget"]
+            est_mib = msb.get("estimated_candidate_mib")
+            skip_r = msb.get("cap_skip_reason")
+            est_bit = f" | est_candidate={est_mib} MiB" if est_mib is not None else ""
+            skip_bit = f" | skip_reason={skip_r}" if skip_r else ""
+            print(
+                f"Inkling Snap  : {msb.get('effective_env_var')}={msb.get('effective_cap_mib')} MiB/replica "
+                f"(source={msb.get('source')}, agg={msb.get('aggregate_planned_commitment_mib')} MiB{est_bit}{skip_bit})",
+                file=sys.stderr,
+            )
         print(
             f"Starting {plan.model_id} [{plan.backend}, Tier {plan.tier}] | {plan.topology_label} | ctx={plan.ctx}",
             file=sys.stderr,
@@ -787,7 +831,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
         args.port = port
 
-    _refuse_daemon_spec(args)
+    if getattr(args, "spec", None) is not None and not args.model:
+        raise ValueError("--spec requires an initial model for serve")
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
@@ -858,6 +903,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 if opts.dflash is not None else None
             ),
             "dflash_spec": opts.dflash_spec,
+            "spec": opts.spec,
             "lookup": getattr(args, "lookup", None),
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
@@ -914,6 +960,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--dflash", initial_load["dflash"]])
         if initial_load and initial_load["dflash_spec"] is not None:
             cmd.extend(["--dflash-spec", str(initial_load["dflash_spec"])])
+        if initial_load and initial_load["spec"] is not None:
+            cmd.extend(["--spec", str(initial_load["spec"])])
         if getattr(args, "lookup", None) is not None:
             cmd.extend(["--lookup", str(args.lookup)])
         if args.mtp_adaptive:
@@ -1018,7 +1066,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_switch(args: argparse.Namespace) -> int:
-    _refuse_daemon_spec(args)
     url = _daemon_url(args.port)
     dflash = getattr(args, "dflash", None)
     dflash_key = qwen4_dflash_key(dflash)
@@ -1055,6 +1102,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "draft": normalize_draft(getattr(args, "draft", None)),
         "dflash": dflash_key or normalize_dflash_dir(dflash),
         "dflash_spec": getattr(args, "dflash_spec", None),
+        "spec": getattr(args, "spec", None),
         "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,

@@ -426,9 +426,12 @@ def normalize_mtp_weights(raw: str | None) -> str | None:
     raise ValueError(f"--mtp-weights expects a .gguf file, .safetensors file, or shard directory: {path}")
 
 
-# Architectures whose native Arcane worker accepts an external --draft GGUF (universal_server.py DRAFT_ARCHS).
+# Architectures whose native Arcane worker accepts an external MTP --draft GGUF (universal_server.py DRAFT_ARCHS).
 DRAFT_UNIVERSAL_ARCHS = frozenset({"gemma4", "qwen35", "qwen35moe"})
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP drafter depth (universal_server.py --mtp 0..4 with --draft)
+# LFM2.5 MoE (lfm2moe) accepts an explicit opt-in DSpark --draft GGUF (--spec 1..7, one card, one slot; Issue #716).
+LFM_DSPARK_ARCHS = frozenset({"lfm2moe"})
+LFM_DSPARK_SPEC_MAX = 7
 
 
 def normalize_draft(raw: str | None) -> str | None:
@@ -1224,6 +1227,9 @@ def _preflight_universal_bundle(
     # Base architecture checks are shared with pull in ensure_universal_runtime.
     if arch == DEEPSEEK41_ARCH and draft:
         server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
+    elif arch in LFM_DSPARK_ARCHS and draft:
+        engine["LFM2.5 MoE DSpark --draft"] = (b"B70_LFM3_DSPARK_DRAFT",)
+        server["LFM2.5 MoE DSpark --draft"] = arch  # universal_server.py DRAFT_ARCHS
     elif arch == "muse-glimmer" and draft:
         engine["Muse DFlash-2"] = (b"muse-glimmer-dflash2",)
         server["Muse DFlash-2"] = "validate_muse_args"
@@ -2114,11 +2120,26 @@ class WorkerHandle:
         return f"http://127.0.0.1:{self.plan.ctxkeeper_port}"
 
 
-def _load_host_ram_module() -> Any:
-    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804)."""
-    serve_dir = Path(__file__).resolve().parents[2] / "arcane" / "serve"
-    if serve_dir.is_dir() and str(serve_dir) not in sys.path:
-        sys.path.append(str(serve_dir))
+def _load_host_ram_module(serve_dir: Path | None = None) -> Any:
+    """Import arcane/serve/host_ram.py once as the shared host-RAM budget source of truth (#804).
+
+    Searches explicit `serve_dir`, a repo checkout (`<repo>/arcane/serve`), and an installed
+    zero-oneAPI release bundle (`find_installed_universal_engine() / "serve"`) so standalone
+    `install-b70.sh` installs outside a git checkout still load `host_ram.py`.
+    """
+    candidates: list[Path] = []
+    if serve_dir is not None:
+        candidates.append(Path(serve_dir))
+    candidates.append(Path(__file__).resolve().parents[2] / "arcane" / "serve")
+    try:
+        eng_dir = find_installed_universal_engine()
+        if eng_dir is not None:
+            candidates.append(Path(eng_dir) / "serve")
+    except Exception:
+        pass
+    for cand in candidates:
+        if (cand / "host_ram.py").is_file() and str(cand) not in sys.path:
+            sys.path.append(str(cand))
     try:
         import host_ram as _hr  # type: ignore
         return _hr
@@ -2130,19 +2151,31 @@ def evaluate_plan_host_cache_budget(
     num_replicas: int,
     plan_env: dict[str, str],
     *,
+    arch: str = "",
     kv: str = "",
     ctx: int = 0,
+    ep_ranks: int = 1,
     environ: dict[str, str] | None = None,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Compute aggregate multi-replica host KV cache budget & optional warning for LaunchPlan (#804)."""
+) -> tuple[dict[str, Any] | None, str | None, dict[str, str]]:
+    """Compute aggregate host KV cache budget and advisory-only warnings (#804 / Wave EP)."""
     hr = _load_host_ram_module()
     if hr is None:
-        return None, None
+        return None, None, {}
     merged_env = dict(os.environ if environ is None else environ)
     merged_env.update(plan_env)
     mem_total_gib, mem_avail_gib = read_mem_gib()
     total_mib = int(round(mem_total_gib * 1024)) if mem_total_gib > 0 else None
     avail_mib = int(round(mem_avail_gib * 1024)) if mem_avail_gib > 0 else None
+    if max(1, num_replicas) == 1 and str(arch or "").strip().lower() == DEEPSEEK41_ARCH:
+        budget, auto_env = hr.plan_deepseek41_host_cache_sizing(
+            environ=merged_env,
+            ctx_tokens=ctx,
+            kv=kv,
+            ep_ranks=max(1, ep_ranks),
+            mem_available_mib=avail_mib,
+            mem_total_mib=total_mib,
+        )
+        return budget.to_dict(), budget.warning, auto_env
     budget = hr.plan_multi_replica_host_cache(
         num_replicas=max(1, num_replicas),
         environ=merged_env,
@@ -2150,8 +2183,18 @@ def evaluate_plan_host_cache_budget(
         mem_total_mib=total_mib,
         kv=kv,
         ctx_tokens=ctx,
+        arch=arch,
     )
-    return budget.to_dict(), budget.warning
+    snap_fwd: dict[str, str] = {}
+    if hasattr(hr, "resolve_model_snapshot_env_forwarding"):
+        snap_fwd, _ = hr.resolve_model_snapshot_env_forwarding(
+            merged_env,
+            arch=arch,
+            resolved_per_replica_mib=(None if budget.invalid_env_error is not None else budget.per_replica_cap_mib),
+            host_cache_disabled=(budget.status == "disabled"),
+            cap_source=budget.cap_source,
+        )
+    return budget.to_dict(), budget.warning, snap_fwd
 
 
 def _append_warning(existing: str | None, extra: str | None) -> str | None:
@@ -2718,12 +2761,16 @@ class Inkling2Adapter:
             )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)
-        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
             max(1, len(cards)) if opts.profile == "concurrent" else 1,
             env,
+            arch=entry.architecture or "inkling2",
             kv="q8_0" if mode.wide_q8 else "f16",
             ctx=eff_ctx,
         )
+        for sk, sv in hc_snap_env.items():
+            if env.get(sk, "") == "":
+                env[sk] = sv
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
         return LaunchPlan(
@@ -2791,6 +2838,7 @@ class B70UniversalAdapter:
         if arch_low == DEEPSEEK41_ARCH:
             return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
         muse_depth = None
+        lfm_dspark_depth = None
         if arch_low == "muse-glimmer":
             self._validate_muse_gpus(opts.gpus)
             if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
@@ -2802,10 +2850,27 @@ class B70UniversalAdapter:
                 muse_depth = opts.spec
                 if type(muse_depth) is not int or not 1 <= muse_depth <= 15:
                     raise ValueError("Muse Glimmer --spec must be an integer in 1..15")
+        elif arch_low in LFM_DSPARK_ARCHS:
+            if opts.spec is not None and draft_path is None:
+                raise ValueError("LFM2.5 MoE (lfm2moe) --spec requires --draft <DSpark.gguf>")
+            if draft_path is not None:
+                if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
+                        or opts.mtp_tau_cum is not None or mtp_weights_path is not None):
+                    raise ValueError("LFM2.5 MoE (lfm2moe) has no MTP head. Use --draft with --spec 1..7.")
+                if opts.lookup:
+                    raise ValueError("LFM2.5 MoE (lfm2moe) --draft (DSpark) cannot be combined with --lookup > 0.")
+                if opts.use_vision is True:
+                    raise ValueError("LFM2.5 MoE (lfm2moe) --draft (DSpark) cannot be combined with --vision.")
+                if opts.spec is not None:
+                    lfm_dspark_depth = opts.spec
+                    if type(lfm_dspark_depth) is not int or not 1 <= lfm_dspark_depth <= LFM_DSPARK_SPEC_MAX:
+                        raise ValueError(
+                            f"LFM2.5 MoE (lfm2moe) --spec must be an integer in 1..{LFM_DSPARK_SPEC_MAX}"
+                        )
         elif opts.spec is not None:
             raise ValueError(
-                f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
-                "--dflash-spec (Qwen4 DFlash-2)"
+                f"--spec sets the DeepSeek-V4.1 DSpark depth (or LFM2.5 MoE DSpark / Muse DFlash-2 depth); "
+                f"arch='{arch_low}' uses --mtp (MTP drafters) or --dflash-spec (Qwen4 DFlash-2)"
             )
         if opts.slots is not None and (type(opts.slots) is not int or opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
@@ -2861,12 +2926,12 @@ class B70UniversalAdapter:
                 raise ValueError("--dflash cannot be combined with --mtp > 0, --mtp-adaptive or --mtp-weights")
             if eff_slots > 8:
                 raise ValueError(f"--dflash requires --slots 1..8 (got {eff_slots})")
-        if draft_path is not None and arch_low != "muse-glimmer":
+        if draft_path is not None and arch_low != "muse-glimmer" and arch_low not in LFM_DSPARK_ARCHS:
             if arch_low not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
                     f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or an Inkling-2 or Muse "
-                    f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights "
-                    "(or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
+                    f"DFlash-2 drafter, or a DeepSeek-V4.1 / LFM2.5 MoE DSpark drafter); got arch={entry.architecture!r}. "
+                    "Qwen4 uses --mtp / --mtp-weights (or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
                 )
             if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:
                 raise ValueError(f"Invalid --mtp {opts.mtp} with --draft; the MTP drafter depth is 0..{DRAFT_MTP_MAX}")
@@ -3157,6 +3222,10 @@ class B70UniversalAdapter:
                 if not _server_supports_flag(server_py, "--spec"):
                     raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
                 cmd.extend(["--spec", str(muse_depth)])
+            elif lfm_dspark_depth is not None:
+                if not _server_supports_flag(server_py, "--spec"):
+                    raise ValueError("Installed Arcane bundle does not support --spec. Update the B70 runtime.")
+                cmd.extend(["--spec", str(lfm_dspark_depth)])
         if opts.use_omni:
             if not is_minicpmo55 and getattr(entry, "modality", "") != "omni":
                 raise ValueError(f"--omni requires a native omni model (e.g. minicpm-o-5.5); got '{entry.id}'")
@@ -3185,7 +3254,11 @@ class B70UniversalAdapter:
                 "LFM2-VL or muse-glimmer); "
                 f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
             )
-        projector = _vision_projector(entry, eff_vision_opts, eligible=native_vision and eff_slots == 1)
+        projector = _vision_projector(
+            entry,
+            eff_vision_opts,
+            eligible=native_vision and eff_slots == 1 and not (arch_low in LFM_DSPARK_ARCHS and draft_path is not None),
+        )
         if projector:
             if eff_slots != 1:
                 raise ValueError(
@@ -3270,6 +3343,12 @@ class B70UniversalAdapter:
             else:
                 extra_lbl.append("spec=auto")
                 fidelity_badge += " | DFlash-2 k=auto(6,3..7)"
+        elif arch_low in LFM_DSPARK_ARCHS and draft_path is not None:
+            if lfm_dspark_depth is not None:
+                extra_lbl.append(f"spec={lfm_dspark_depth}")
+                fidelity_badge += f" | DSpark k={lfm_dspark_depth}"
+            else:
+                fidelity_badge += " | DSpark"
         if ple_path is not None:
             extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
@@ -3287,9 +3366,12 @@ class B70UniversalAdapter:
             topology = f"{len(cards)}xB70 Xe2 native (cards {','.join(map(str, cards))}, TP={len(cards)}, {entry.architecture}, kv={kv_arg}{extra_s})"
         else:
             topology = f"1xB70 Xe2 native (card {cards[0]}, {entry.architecture}, kv={kv_arg}{extra_s})"
-        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
-            num_replicas, env, kv=kv_arg, ctx=eff_ctx,
+        hc_budget, hc_warn, hc_snap_env = evaluate_plan_host_cache_budget(
+            num_replicas, env, arch=entry.architecture, kv=kv_arg, ctx=eff_ctx,
         )
+        for sk, sv in hc_snap_env.items():
+            if env.get(sk, "") == "":
+                env[sk] = sv
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
@@ -3701,8 +3783,8 @@ class B70UniversalAdapter:
                     f"{extra})")
         if warnings:
             quality_warning = " ".join(warnings)
-        hc_budget, hc_warn = evaluate_plan_host_cache_budget(
-            1, env, kv=kv_value, ctx=eff_ctx,
+        hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
+            1, env, arch=DEEPSEEK41_ARCH, kv=kv_value, ctx=eff_ctx, ep_ranks=n,
         )
         quality_warning = _append_warning(quality_warning, hc_warn)
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
@@ -4334,6 +4416,10 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
                 path = entry.drafter_path
             else:
                 path = find_dspark_drafter(entry.local_path)
+        elif arch in LFM_DSPARK_ARCHS:
+            kind, source = "DSpark", "external"
+            if entry.drafter_path and Path(entry.drafter_path).is_file():
+                path = entry.drafter_path
         elif arch == "qwen4exp":
             if _auto_qwen4_dflash(entry.drafter_path):
                 kind, source, path = "DFlash-2", "external", entry.drafter_path
@@ -5015,6 +5101,98 @@ def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled:
     )
 
 
+def _read_proc_stat_identity(pid: int) -> tuple[int, int, str] | None:
+    """Return (ppid, starttime_ticks, state) for a live Linux PID, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    rest = raw[rparen + 2 :].split()
+    # Field 3 is state (rest[0]), field 4 is ppid (rest[1]), field 22 is starttime (rest[19]).
+    if len(rest) <= 19:
+        return None
+    try:
+        return int(rest[1]), int(rest[19]), rest[0]
+    except ValueError:
+        return None
+
+
+def _collect_descendant_identities(root_pid: int) -> dict[int, int]:
+    """Snapshot {pid: starttime_ticks} for all current Linux descendants of root_pid (excluding root_pid)."""
+    if WINDOWS or isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0 or not Path("/proc").is_dir():
+        return {}
+    children_by_ppid: dict[int, list[tuple[int, int]]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        ident = _read_proc_stat_identity(pid)
+        if ident is None:
+            continue
+        ppid, starttime, state = ident
+        if state == "Z":
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, starttime))
+    descendants: dict[int, int] = {}
+    stack = list(children_by_ppid.get(root_pid, ()))
+    while stack:
+        pid, starttime = stack.pop()
+        if pid == root_pid or pid in descendants:
+            continue
+        descendants[pid] = starttime
+        for child in children_by_ppid.get(pid, ()):
+            if child[0] not in descendants:
+                stack.append(child)
+    return descendants
+
+
+def _alive_owned_pids(owned: dict[int, int]) -> list[int]:
+    """Return PIDs from `owned` still alive with the exact matching kernel starttime (PID-reuse safe)."""
+    alive: list[int] = []
+    for pid, expected_start in owned.items():
+        ident = _read_proc_stat_identity(pid)
+        if ident is None:
+            continue
+        _ppid, actual_start, state = ident
+        if actual_start == expected_start and state != "Z":
+            alive.append(pid)
+    return alive
+
+
+def _sweep_owned_descendants(owned: dict[int, int], *, grace_s: float = 1.0) -> None:
+    """Terminate verified owned descendants (including detached start_new_session children, #807)."""
+    alive = _alive_owned_pids(owned)
+    if not alive:
+        return
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + max(0.05, grace_s)
+    while time.time() < deadline:
+        alive = _alive_owned_pids(owned)
+        if not alive:
+            return
+        time.sleep(0.05)
+    still = _alive_owned_pids(owned)
+    for pid in still:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    kill_deadline = time.time() + 0.5
+    while time.time() < kill_deadline and _alive_owned_pids(owned):
+        time.sleep(0.02)
+
+
 def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -5042,6 +5220,7 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
         pgid = os.getpgid(proc.pid)
     except OSError:
         pass
+    owned_descendants = _collect_descendant_identities(proc.pid)
     try:
         proc.terminate()
     except OSError:
@@ -5053,24 +5232,30 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
                 try:
                     os.killpg(pgid, 0)
                 except OSError:
+                    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                     return
                 try:
                     os.killpg(pgid, signal.SIGTERM)
                 except OSError:
+                    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                     return
                 sweep_deadline = time.time() + 1.0
                 while time.time() < sweep_deadline:
                     try:
                         os.killpg(pgid, 0)
                     except OSError:
+                        _sweep_owned_descendants(owned_descendants, grace_s=1.0)
                         return
                     time.sleep(0.05)
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except OSError:
                     pass
+            _sweep_owned_descendants(owned_descendants, grace_s=1.0)
             return
         time.sleep(0.1)
+    for pid, starttime in _collect_descendant_identities(proc.pid).items():
+        owned_descendants.setdefault(pid, starttime)
     try:
         if pgid is not None:
             os.killpg(pgid, signal.SIGTERM)
@@ -5087,6 +5272,7 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
         proc.wait(timeout=3.0)
     except Exception:
         pass
+    _sweep_owned_descendants(owned_descendants, grace_s=1.0)
 
 
 def stop_worker(handle: WorkerHandle) -> None:

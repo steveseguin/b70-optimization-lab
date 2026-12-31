@@ -125,6 +125,84 @@ class Wave16cLfm2Tests(unittest.TestCase):
                                                                                replica_cards="1,2"),
                                                   free_cards=free_cards)
 
+    def test_lfm2moe_explicit_opt_in_dspark_draft_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "serve").mkdir()
+            (root / "bin").mkdir()
+            (root / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: lfm2, lfm2moe, lfm3\0B70_LFM3_DSPARK_DRAFT")
+            (root / "serve" / "universal_server.py").write_text(
+                'LFM_NATIVE_ARCHS = ("lfm3", "lfm2", "lfm2moe")\n'
+                'DRAFT_ARCHS = ("lfm2moe",)\n'
+                'ap.add_argument("--draft")\n'
+                'ap.add_argument("--spec")\n'
+                'ap.add_argument("--mode")\n'
+            )
+            model = _make_synthetic_gguf(root / "LFM2.5-24B-A2B-Q8_0.gguf", "lfm2moe", "LFM2.5-24B-A2B", expert_count=64)
+            dense = _make_synthetic_gguf(root / "LFM2.5-1.2B.gguf", "lfm2", "LFM2.5-1.2B", expert_count=0)
+            drafter = root / "LFM2.5-24B-A2B-DSpark-F16.gguf"
+            drafter.write_bytes(b"GGUF" + b"\x00" * 64)
+            entry = catalog.resolve_model(str(model))
+            dense_entry = catalog.resolve_model(str(dense))
+
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
+                # Never auto-enable DSpark on lfm2moe even when a DSpark GGUF sits right beside the model.
+                plain = planner.build_launch_plan(entry, planner.LaunchOptions(gpus=1), free_cards=[0, 1])
+                self.assertNotIn("--draft", plain.command)
+                self.assertNotIn("--spec", plain.command)
+
+                # Explicit opt-in --draft (default engine k=7) and explicit --draft + --spec 5 succeed on 1 slot.
+                opt_default = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(gpus=1, draft=str(drafter)), free_cards=[0, 1]
+                )
+                self.assertEqual(opt_default.command[opt_default.command.index("--draft") + 1], str(drafter.resolve()))
+                self.assertNotIn("--spec", opt_default.command)
+                self.assertIn("DSpark", opt_default.fidelity_badge)
+
+                opt_k5 = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(gpus=1, draft=str(drafter), spec=5), free_cards=[0, 1]
+                )
+                self.assertEqual(opt_k5.command[opt_k5.command.index("--draft") + 1], str(drafter.resolve()))
+                self.assertEqual(opt_k5.command[opt_k5.command.index("--spec") + 1], "5")
+                self.assertIn("DSpark k=5", opt_k5.fidelity_badge)
+
+                # Multi-replica (1 card / 1 slot per replica) also forwards --draft & --spec cleanly.
+                opt_rep = planner.build_launch_plan(
+                    entry, planner.LaunchOptions(replicas=2, draft=str(drafter), spec=5), free_cards=[0, 1]
+                )
+                self.assertEqual(opt_rep.cards, [0, 1])
+                self.assertIn("--draft", opt_rep.command)
+                self.assertEqual(opt_rep.command[opt_rep.command.index("--spec") + 1], "5")
+
+                # Guards: --slots > 1, --spec without --draft, out-of-range --spec, --mtp > 0, --lookup, --vision, dense lfm2.
+                with self.assertRaisesRegex(ValueError, r"--slots 1.*--replicas"):
+                    planner.build_launch_plan(
+                        entry, planner.LaunchOptions(gpus=1, slots=4, draft=str(drafter), spec=5), free_cards=[0]
+                    )
+                with self.assertRaisesRegex(ValueError, "--spec requires --draft"):
+                    planner.build_launch_plan(entry, planner.LaunchOptions(gpus=1, spec=5), free_cards=[0])
+                for bad_spec in (0, 8):
+                    with self.subTest(bad_spec=bad_spec), self.assertRaisesRegex(ValueError, r"1\.\.7"):
+                        planner.build_launch_plan(
+                            entry, planner.LaunchOptions(gpus=1, draft=str(drafter), spec=bad_spec), free_cards=[0]
+                        )
+                with self.assertRaisesRegex(ValueError, "no MTP head"):
+                    planner.build_launch_plan(
+                        entry, planner.LaunchOptions(gpus=1, draft=str(drafter), mtp=2), free_cards=[0]
+                    )
+                with self.assertRaisesRegex(ValueError, "--lookup"):
+                    planner.build_launch_plan(
+                        entry, planner.LaunchOptions(gpus=1, draft=str(drafter), lookup=4), free_cards=[0]
+                    )
+                with self.assertRaisesRegex(ValueError, "--vision"):
+                    planner.build_launch_plan(
+                        entry, planner.LaunchOptions(gpus=1, draft=str(drafter), use_vision=True), free_cards=[0]
+                    )
+                with self.assertRaisesRegex(ValueError, "got arch='lfm2'"):
+                    planner.build_launch_plan(
+                        dense_entry, planner.LaunchOptions(gpus=1, draft=str(drafter)), free_cards=[0]
+                    )
+
     def test_lfm_family_rejects_wide_slots_before_runtime_lookup(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
