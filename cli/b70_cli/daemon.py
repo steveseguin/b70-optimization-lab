@@ -821,8 +821,9 @@ class DaemonController:
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
             raise ValueError("Missing 'model' field")
-        if payload.get("spec") is not None:
-            raise ValueError("Explicit spec is not forwarded through the b70 daemon. Use 'b70 run' to set --spec.")
+        spec_raw = payload.get("spec")
+        if spec_raw is not None and (type(spec_raw) is not int or not 0 <= spec_raw <= 15):
+            raise ValueError("spec must be an integer from 0 to 15")
         max_in_flight = payload.get("max_in_flight", self.max_in_flight)
         if type(max_in_flight) is not int or max_in_flight < 0:
             raise ValueError("max_in_flight must be a nonnegative integer")
@@ -897,8 +898,8 @@ class DaemonController:
             if raw_dflash:
                 payload = {**payload, "dflash": raw_dflash}
         depth = payload.get("dflash_spec")
-        if lookup_raw and (raw_dflash or depth is not None):
-            raise ValueError("lookup (prompt lookup) cannot be combined with dflash or dflash_spec")
+        if lookup_raw and (raw_dflash or depth is not None or spec_raw is not None):
+            raise ValueError("lookup (prompt lookup) cannot be combined with dflash, dflash_spec or spec")
         if isinstance(raw_dflash, str) and qwen4_dflash_key(raw_dflash, allow_cwd_path=False):
             if (entry.architecture or "").lower() != "qwen4exp":
                 raise ValueError("Named --dflash choices require a Qwen4 (qwen4exp) target model")
@@ -959,6 +960,7 @@ class DaemonController:
             draft=raw_draft,
             dflash=None if dashboard_dflash else raw_dflash,
             dflash_spec=None if dashboard_dflash else depth,
+            spec=spec_raw,
             lookup=lookup_raw,
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,

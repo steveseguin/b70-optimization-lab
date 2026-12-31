@@ -3378,8 +3378,11 @@ class TestPromptLookupRouting(unittest.TestCase):
                     ctrl.load_model({"model": entry.id, "lookup": bad})
             with self.assertRaisesRegex(ValueError, "dflash"):
                 ctrl.load_model({"model": entry.id, "lookup": 3, "dflash_spec": 2})
-            with self.assertRaisesRegex(ValueError, "not forwarded through the b70 daemon"):
-                ctrl.load_model({"model": entry.id, "spec": 3})
+            with self.assertRaisesRegex(ValueError, "prompt lookup"):
+                ctrl.load_model({"model": entry.id, "lookup": 3, "spec": 5})
+            for bad_spec in (16, -1, True, "5", 5.0):
+                with self.subTest(bad_spec=bad_spec), self.assertRaisesRegex(ValueError, "spec must be an integer"):
+                    ctrl.load_model({"model": entry.id, "spec": bad_spec})
             stop.assert_not_called()
         plan = mock.Mock(command=[sys.executable, str(self.server), "--lookup", "3"], env={}, backend="b70-universal")
         with self.assertRaisesRegex(ValueError, "prompt lookup"):
@@ -4764,14 +4767,22 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             main.build_parser().parse_args(["plan", "m", "--spec", "16"])
         self.assertEqual(main.build_parser().parse_args(["plan", "muse15", "--spec", "15"]).spec, 15)
-        # The daemon payload has no DSpark depth: refuse rather than drop it.
-        for argv in (["serve", "--spec", "3"], ["switch", "m", "--spec", "0"], ["load", "m", "--spec", "2"]):
-            err = io.StringIO()
-            with self.subTest(argv=argv), contextlib.redirect_stderr(err), \
-                    mock.patch.object(main, "_http_json") as http:
-                self.assertEqual(main.main(argv), 1)
-            self.assertIn("not forwarded through the b70 daemon", err.getvalue())
-            http.assert_not_called()
+        # Wave FV: --spec without a model on serve is rejected; switch/load/serve forward spec to b70d.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(main, "_http_json") as http:
+            self.assertEqual(main.main(["serve", "--spec", "3"]), 1)
+        self.assertIn("--spec requires an initial model for serve", err.getvalue())
+        http.assert_not_called()
+        for argv, exp_spec in ((["switch", "m", "--spec", "0"], 0), (["load", "m", "--spec", "5"], 5)):
+            with self.subTest(argv=argv), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(main, "_http_json", return_value={"active": {"model": "m", "backend": "b70-universal", "topology": "1x", "fidelity_badge": "BALANCED"}}) as http:
+                self.assertEqual(main.main(argv), 0)
+            self.assertEqual(http.call_args.kwargs["payload"]["spec"], exp_spec)
+        with mock.patch.object(main, "_ensure_model_present", return_value=catalog.resolve_model(str(self.tree["main"]))), \
+                mock.patch.object(main, "run_daemon", return_value=0) as rd:
+            self.assertEqual(main.main(["serve", str(self.tree["main"]), "--spec", "5"]), 0)
+        self.assertEqual(rd.call_args.kwargs["initial_load"]["spec"], 5)
 
 
 class TestLfm2VlVision(unittest.TestCase):
@@ -6981,6 +6992,73 @@ class TestMiniCpmO55LaunchFidelity(unittest.TestCase):
             res_partial = main._ensure_model_present("minicpm-o-5.5", yes=True, opts=omni_opts)
         self.assertIs(res_partial, partial)
         mock_pull_partial.assert_not_called()
+
+
+class TestDaemonLfm2MoeDsparkSpec(unittest.TestCase):
+    """Wave FV: b70d forwards --spec cleanly on lfm2moe --draft and rejects invalid depths before stopping active slots."""
+
+    def test_daemon_forwards_spec_on_lfm2moe_dspark_and_validates_bounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_gguf = _make_synthetic_gguf(root / "LFM2.5-24B-A2B-Q8_0.gguf", "lfm2moe", "LFM2.5-24B-A2B", ctx_len=32768)
+            draft_gguf = root / "LFM2.5-24B-A2B-DSpark-F16.gguf"
+            draft_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+            engine_dir = root / "engine"
+            (engine_dir / "bin").mkdir(parents=True)
+            (engine_dir / "serve").mkdir(parents=True)
+            engine_bin = engine_dir / "bin" / ("b70_engine.exe" if planner.WINDOWS else "b70_engine")
+            engine_bin.write_bytes(b"b70_engine lfm2moe --draft --spec")
+            server_py = engine_dir / "serve" / "universal_server.py"
+            server_py.write_text(
+                'p.add_argument("--mode")\np.add_argument("--draft")\np.add_argument("--spec")\n'
+                'p.add_argument("--replicas")\np.add_argument("--replica-cards")\n',
+                encoding="utf-8",
+            )
+
+            fake_doc = _free_b70_report([0])
+            with mock.patch.dict(os.environ, {"B70_HOME": str(root / "home"), "B70_ENGINE_DIR": str(engine_dir)}), \
+                    mock.patch.object(planner, "_universal_bundle", return_value=engine_dir), \
+                    mock.patch.object(daemon, "run_doctor", return_value=fake_doc), \
+                    mock.patch.object(daemon, "stop_worker") as mock_stop, \
+                    mock.patch.object(daemon, "start_worker") as mock_start:
+                def _fake_start(plan, **_kw):
+                    h = mock.MagicMock()
+                    h.plan = plan
+                    h.base_url.return_value = "http://127.0.0.1:18190"
+                    h.ctxkeeper_url.return_value = None
+                    h.process.pid = 7170
+                    h.log_path = root / "lfm25.log"
+                    h.started_at = 0.0
+                    h.observed_spec_kind = "dspark"
+                    h.observed_spec_depth = 5
+                    h.confirmed_fidelity_badge = plan.fidelity_badge
+                    return h
+                mock_start.side_effect = _fake_start
+
+                ctrl = daemon.DaemonController("127.0.0.1", 8080)
+                ctrl.load_model({
+                    "model": str(main_gguf),
+                    "draft": str(draft_gguf),
+                    "spec": 5,
+                    "quality": "balanced",
+                    "cards": [0],
+                })
+                spawned_cmd = mock_start.call_args.args[0].command
+                self.assertIn("--draft", spawned_cmd)
+                self.assertEqual(spawned_cmd[spawned_cmd.index("--draft") + 1], str(draft_gguf.resolve()))
+                self.assertIn("--spec", spawned_cmd)
+                self.assertEqual(spawned_cmd[spawned_cmd.index("--spec") + 1], "5")
+
+                # Invalid lfm2moe depths (0 or 8) or --spec without --draft must fail BEFORE stopping the active slot.
+                for bad_payload in (
+                    {"model": str(main_gguf), "draft": str(draft_gguf), "spec": 0, "quality": "balanced"},
+                    {"model": str(main_gguf), "draft": str(draft_gguf), "spec": 8, "quality": "balanced"},
+                    {"model": str(main_gguf), "spec": 5, "quality": "balanced"},
+                ):
+                    with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
+                        ctrl.load_model(bad_payload)
+                mock_stop.assert_not_called()
+                self.assertEqual(len(ctrl.slots), 1)
 
 
 if __name__ == "__main__":

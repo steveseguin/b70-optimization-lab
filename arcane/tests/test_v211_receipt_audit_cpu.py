@@ -2023,6 +2023,9 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertIn("1,797.75 tok/s", md_ink)
             self.assertIn("1,648.40 tok/s", md_ink)
             self.assertIn("173.06 tok/s", md_ink)
+            self.assertIn("0B visible - capped gen", md_ink)
+            self.assertIn("65/96 0B-visible", md_ink)
+            self.assertIn("pass=0/6", md_ink)
             self.assertIn("193/193 HTTP 200", md_ink)
             self.assertIn("finish_reason='length' inside <think>", md_ink)
             hl_start = md_ink.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
@@ -2030,6 +2033,195 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             for line in md_ink[hl_start:hl_end].splitlines():
                 if line.startswith(f"| `{ink_real_rel}` |"):
                     self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+    def test_wave_fv_lfm25_thinking_off_and_dspark_6x_receipts_plus_tampers(self) -> None:
+        """Wave FV: wire both new TurinD8 LFM2.5 receipts (4d11d6c4e1 & d5b69af9b6) with full reconciliation & tampers."""
+        fq_rel = "results/wavefq-fr-lfm25-thinking-off-goodput-turind8.json"
+        ds_rel = "results/lfm25-24b-dspark-6x-tp1-verified-goodput-turind8.json"
+        fq_path = REPO_ROOT / fq_rel
+        ds_path = REPO_ROOT / ds_rel
+        pairs: list[tuple[Path, str]] = []
+        if fq_path.is_file():
+            pairs.append((fq_path, fq_rel))
+        if ds_path.is_file():
+            pairs.append((ds_path, ds_rel))
+        if not pairs:
+            self.skipTest("New TurinD8 LFM2.5 receipts not present in checkout")
+
+        rep = audit.run_audit(pairs, "wave-fv-lfm25")
+        self.assertTrue(rep["summary"]["all_clean"], f"New LFM2.5 receipts must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        md = audit.render_summary_markdown(rep)
+        self.assertIn("### LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)", md)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        for line in md[hl_start:hl_end].splitlines():
+            if line.startswith("| `results/"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        if fq_path.is_file():
+            self.assertEqual(audit.classify_receipt(fq_rel), "#715 LFM2.5 Planar/DPAS")
+            self.assertIn("3/3 explicit-off AST PASS + 1 thinking control", md)
+            self.assertIn("256.14 tok/s (1.71x", md)
+            self.assertIn("802.99 tok/s total / 740.26 tok/s pass-only (2.818 tasks/s", md)
+            self.assertIn("not 4 no-thinking answers", md)
+            self.assertIn("no burst code/AST", md)
+
+            base_fq = json.loads(fq_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_dspark_speedup", lambda d: d["part2_card4_dspark_managed_daemon"].__setitem__("plain_vs_dspark_decode_speedup_x", 2.5)),
+                ("tamper_exact_text_flag", lambda d: d["part2_card4_dspark_managed_daemon"].__setitem__("plain_vs_dspark_exact_text_match", False)),
+                ("tamper_card4_ast_source", lambda d: d["part1_card4_thinking_off_clean_ast"]["cases"]["1a_reasoning_effort_none"].__setitem__(
+                    "response_text",
+                    d["part1_card4_thinking_off_clean_ast"]["cases"]["1a_reasoning_effort_none"]["response_text"].replace(
+                        "(self.vram_gib_per_shard - self.reserve_gib)", "self.vram_gib_per_shard - self.reserve_gib"
+                    ),
+                )),
+                ("tamper_reasoning_empty_cnt", lambda d: d["part3_6x_tp1_verified_goodput"]["burst24"].__setitem__("reasoning_empty_count", 23)),
+                ("dup_burst_req_id", lambda d: d["part3_6x_tp1_verified_goodput"]["burst24"]["requests"][1].__setitem__("request_id", "b24_00")),
+                ("malformed_burst_row", lambda d: d["part3_6x_tp1_verified_goodput"]["burst24"]["requests"].__setitem__(0, "not-a-dict")),
+            ):
+                with self.subTest(fq_mutation=label):
+                    mut = json.loads(json.dumps(base_fq))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Wave FQ/FR LFM2.5 mutation {label} must fail closed")
+
+        if ds_path.is_file():
+            self.assertEqual(audit.classify_receipt(ds_rel), "#715 LFM2.5 Planar/DPAS")
+            self.assertIn("1,208.50 tok/s total & pass-only (24/24 ast_ok, 8.021 tasks/s", md)
+            self.assertIn("implied_6x=1,522.56 tok/s", md)
+            self.assertIn("r1=626.13 total / 488.07 pass-only", md)
+            self.assertIn("drift=0.000 GiB", md)
+            self.assertIn("break-even al~4.7-4.8", md)
+            self.assertIn("b24_03_SA diverged", md)
+            self.assertIn("without raw response_text retention", md)
+
+            base_ds = json.loads(ds_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("tamper_pass_only_tok_s", lambda d: d["burst24_r1"].__setitem__("pass_only_decode_tok_s", 626.13)),
+                ("tamper_pass_tasks_s", lambda d: d["burst24_explicit_r1"].__setitem__("pass_only_tasks_per_s", 9.99)),
+                ("tamper_ast_ok_count", lambda d: d["burst24_explicit_r1"].__setitem__("ast_ok_count", 23)),
+                ("tamper_vram_drift", lambda d: d["terse_burst24_suite_meta"].__setitem__("vram_post_rst_to_post_recovery_drift_gib", 0.5)),
+                ("tamper_implied_6x", lambda d: d["explicit_spec_6x_meta"].__setitem__("implied_6x_steady_state_decode_tok_s", 2000.0)),
+                ("tamper_dspark_accept_rate", lambda d: d["root_cause_card4"]["dspark_stats_k7_vs_k5"]["k7_default"]["cases"][0]["dspark_stats"].__setitem__("accept_rate", 0.5)),
+                ("tamper_dspark_al", lambda d: d["root_cause_card4"]["dspark_stats_k7_vs_k5"]["k5_explicit"]["cases"][0]["dspark_stats"].__setitem__("al", 4.0)),
+                ("tamper_rst_launched", lambda d: d["burst24_rst"].__setitem__("total_launched_requests", 25)),
+                ("dup_explicit_req_id", lambda d: d["burst24_explicit_r1"]["requests"][1].__setitem__("request_id", "exp_00")),
+            ):
+                with self.subTest(ds_mutation=label):
+                    mut = json.loads(json.dumps(base_ds))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"LFM2.5 DSpark 6x mutation {label} must fail closed")
+
+    def test_wave_fv_799c11_burst_quality_stats_and_internal_ab_guards(self) -> None:
+        """#799 c11: unknown vs zero counters, tool_calls != length cap, partial AST caveat, empty runs[] stays internal."""
+        # 1. Missing raw rows & missing counters -> unknown (None), NEVER fabricated zeros or length=total-stop or pass=stop!
+        q_missing = audit._burst_quality_stats({"total_requests": 24, "stop_count": 20})
+        self.assertEqual(q_missing["total"], 24)
+        self.assertEqual(q_missing["stop_n"], 20)
+        self.assertIsNone(q_missing["pass_n"])
+        self.assertIsNone(q_missing["len_cap_n"])
+        self.assertIsNone(q_missing["vis_bytes"])
+        self.assertIsNone(q_missing["zero_vis_bytes_n"])
+        self.assertIsNone(q_missing["pass_only_tok_s"])
+        self.assertIsNone(q_missing["pass_tasks_s"])
+        self.assertFalse(q_missing["has_ast_or_code"])
+
+        # 2. Raw rows with absent response_bytes -> vis_bytes is None (not silently 0)
+        q_nobytes = audit._burst_quality_stats({
+            "wall_s": 2.0,
+            "requests": [
+                {"request_id": "r0", "finish_reason": "stop", "pass": True, "completion_tokens": 100},
+                {"request_id": "r1", "finish_reason": "stop", "pass": True, "completion_tokens": 100, "response_bytes": 500},
+            ],
+        })
+        self.assertIsNone(q_nobytes["vis_bytes"])
+        self.assertIsNone(q_nobytes["zero_vis_bytes_n"])
+        self.assertEqual(q_nobytes["vis_bytes_missing_n"], 1)
+
+        # 3. Raw rows with finish_reason="tool_calls" -> counted in tool_calls_n, NEVER in len_cap_n!
+        q_tools = audit._burst_quality_stats({
+            "wall_s": 2.0,
+            "requests": [
+                {"request_id": "r0", "finish_reason": "stop", "pass": True, "completion_tokens": 50, "response_bytes": 200},
+                {"request_id": "r1", "finish_reason": "tool_calls", "pass": True, "completion_tokens": 40, "response_bytes": 0},
+                {"request_id": "r2", "finish_reason": "length", "pass": False, "completion_tokens": 512, "response_bytes": 1000},
+            ],
+        })
+        self.assertEqual(q_tools["stop_n"], 1)
+        self.assertEqual(q_tools["tool_calls_n"], 1)
+        self.assertEqual(q_tools["len_cap_n"], 1)
+        self.assertEqual(q_tools["pass_n"], 2)
+
+        # 4. Single AST verdict among 24 rows MUST NOT suppress heuristic-only caveat for the remaining 23!
+        reqs_24 = [
+            {
+                "request_id": f"b_{i:02d}",
+                "http_status": 200,
+                "prompt_tokens": 100,
+                "completion_tokens": 100,
+                "finish_reason": "stop",
+                "response_bytes": 400,
+                "pass": True,
+                "errors": [],
+                **({"ast_verdict": {"status": "PASS", "vectors_checked": 24, "vectors_passed": 24}} if i == 0 else {}),
+            }
+            for i in range(24)
+        ]
+        q_partial = audit._burst_quality_stats({"wall_s": 1.0, "requests": reqs_24})
+        self.assertEqual(q_partial["ast_graded_n"], 1)
+        self.assertFalse(q_partial["all_rows_ast_graded"])
+        self.assertFalse(q_partial["has_ast_or_code"])
+        partial_doc = {
+            "model": "Qwen4-35B-A3B-XeBit4",
+            "totals": {"normal_requests": 24, "http_200_count": 24, "error_count": 0, "worker_resets": 0},
+            "arms": {
+                "6x_tp1_s4": {
+                    "bursts": {
+                        "burst24": {
+                            "total_requests": 24,
+                            "http_200_count": 24,
+                            "stop_count": 24,
+                            "pass_count": 24,
+                            "error_count": 0,
+                            "wall_s": 1.0,
+                            "total_prompt_tokens": 2400,
+                            "total_completion_tokens": 2400,
+                            "agg_decode_goodput_tok_s": 2400.0,
+                            "requests": reqs_24,
+                        }
+                    }
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pp = Path(td) / "qwen4-partial-ast.json"
+            pp.write_text(json.dumps(partial_doc), encoding="utf-8")
+            rep_p = audit.run_audit([(pp, "results/qwen4-partial-ast.json")], "wave-fv-partial")
+            self.assertTrue(rep_p["summary"]["all_clean"])
+            md_p = audit.render_summary_markdown(rep_p)
+            self.assertIn("1/24 burst rows AST-graded; remaining 23 heuristic-only", md_p)
+
+        # 5. Empty/unrelated runs=[] / plain_runs=[] on LFM direct A/B MUST NOT remove internal-summary label!
+        lfm_path = REPO_ROOT / "results" / "lfm25-24b-dspark-and-6x-tp1-burst-turind8.json"
+        if lfm_path.is_file():
+            doc_runs = json.loads(lfm_path.read_text(encoding="utf-8"))
+            doc_runs["part1b_1x_card4_direct_engine_dspark_ab"]["runs"] = []
+            doc_runs["part1b_1x_card4_direct_engine_dspark_ab"]["plain_runs"] = []
+            with tempfile.TemporaryDirectory() as td:
+                pr = Path(td) / "lfm25-empty-runs.json"
+                pr.write_text(json.dumps(doc_runs), encoding="utf-8")
+                rep_r = audit.run_audit([(pr, "results/lfm25-empty-runs.json")], "wave-fv-empty-runs")
+                self.assertTrue(rep_r["summary"]["all_clean"])
+                vmetrics = rep_r["files"][0]["verified_metrics"]
+                self.assertTrue(
+                    any(m["metric"] == "lfm25_dspark_decode_speedup_internal_summary" for m in vmetrics),
+                    "Empty runs=[] must stay labeled _internal_summary",
+                )
+                md_r = audit.render_summary_markdown(rep_r)
+                self.assertIn("summary-row internal consistency; no reconciled raw paired per-run arrays", md_r)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

@@ -184,7 +184,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         metavar="0..15",
         help="Muse Glimmer DFlash-2 with --draft accepts 1..15 (default 3). "
              "DeepSeek-V4.1 DSpark accepts 1..5 (default 5) or 0 for the plain target without --draft. "
-             "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
+             "LFM2.5 MoE (lfm2moe) with --draft accepts 1..7 (default 7 in b70_engine).",
     )
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
@@ -354,15 +354,6 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         **deepseek41_options(args),
         **_http_options(args),
     )
-
-
-def _refuse_daemon_spec(args: argparse.Namespace) -> None:
-    """The daemon load payload has no draft depth. Never drop an explicit --spec silently."""
-    if getattr(args, "spec", None) is not None:
-        raise ValueError(
-            "--spec is not forwarded through the b70 daemon. It uses depth 5 for DSpark and 3 for Muse DFlash-2. "
-            "Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
-        )
 
 
 def _is_local_model_path(query: str) -> bool:
@@ -801,7 +792,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
         args.port = port
 
-    _refuse_daemon_spec(args)
+    if getattr(args, "spec", None) is not None and not args.model:
+        raise ValueError("--spec requires an initial model for serve")
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
@@ -872,6 +864,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 if opts.dflash is not None else None
             ),
             "dflash_spec": opts.dflash_spec,
+            "spec": opts.spec,
             "lookup": getattr(args, "lookup", None),
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
@@ -928,6 +921,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--dflash", initial_load["dflash"]])
         if initial_load and initial_load["dflash_spec"] is not None:
             cmd.extend(["--dflash-spec", str(initial_load["dflash_spec"])])
+        if initial_load and initial_load["spec"] is not None:
+            cmd.extend(["--spec", str(initial_load["spec"])])
         if getattr(args, "lookup", None) is not None:
             cmd.extend(["--lookup", str(args.lookup)])
         if args.mtp_adaptive:
@@ -1032,7 +1027,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_switch(args: argparse.Namespace) -> int:
-    _refuse_daemon_spec(args)
     url = _daemon_url(args.port)
     dflash = getattr(args, "dflash", None)
     dflash_key = qwen4_dflash_key(dflash)
@@ -1069,6 +1063,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "draft": normalize_draft(getattr(args, "draft", None)),
         "dflash": dflash_key or normalize_dflash_dir(dflash),
         "dflash_spec": getattr(args, "dflash_spec", None),
+        "spec": getattr(args, "spec", None),
         "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,
