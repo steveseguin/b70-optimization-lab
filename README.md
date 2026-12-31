@@ -275,6 +275,7 @@ replies that were the same without the draft. Speed depends on the text: other 6
 | 252K | 4 | 1,903 | 25.3 | 69.1 |
 
 In a long chat on six cards, the next question starts in under a second: 0.48 to 0.88 seconds at 503K tokens, where the first read took 181.
+It also worked at 999K tokens, with [two settings raised](results/waveec-dsv41-1m-coding-agent-turind8.md).
 Tests: [64K to 252K](results/deepseek41-ep6-fp4-dspark-sustained-252k-turind8.md), [504K, 1M and four cards](results/deepseek41-fp4-dspark-504k-1m-and-ep4-turind8.md),
 [four cards at 64K and 252K](results/minicpmo-wavedv-realtime-and-ep4-252k-turind8.md), [long chat](results/waveee-ws-video-and-504k-agent-turind8.md)
 
