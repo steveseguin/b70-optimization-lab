@@ -704,6 +704,309 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         _, _, f_over, _ = audit.check_arithmetic(over_100)
         self.assertTrue(any(x.location.endswith(".cached_pct") for x in f_over))
 
+    def test_wave_ez_805_coding_agent_semantic_ast_and_dsml_tool_separation(self) -> None:
+        """#805: separate protocol/marker pass from AST semantic correctness & DSML tool gate; zero host exec."""
+        # --- Preserved Fixture 1 (Positive): EP4 252K (83c66368) exact 6*(32-4)=168 ---
+        good_allocator_code = (
+            "```python\n"
+            "class ShardAllocator:\n"
+            "    NUM_SHARDS: int = 6\n"
+            "    VRAM_GIB_PER_SHARD: int = 32\n"
+            "    RESERVE_GIB: int = 4\n"
+            "    MAX_SLOTS_PER_SHARD: int = 16\n\n"
+            "    def __init__(self, num_shards: int = NUM_SHARDS, vram_gib_per_shard: int = VRAM_GIB_PER_SHARD,\n"
+            "                 reserve_gib: int = RESERVE_GIB, max_slots_per_shard: int = MAX_SLOTS_PER_SHARD):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "        self.max_slots_per_shard = max_slots_per_shard\n\n"
+            "    def usable_gib(self) -> int:\n"
+            "        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n\n"
+            "    def total_slots(self) -> int:\n"
+            "        return self.num_shards * self.max_slots_per_shard\n"
+            "```\n"
+        )
+        good_planner_code = (
+            "```python\n"
+            "class ShardPlanner:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4, max_slots_per_shard=16):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "        self.max_slots_per_shard = max_slots_per_shard\n\n"
+            "    def usable_per_shard_gib(self) -> int:\n"
+            "        return self.vram_gib_per_shard - self.reserve_gib\n\n"
+            "    def usable_gib(self) -> int:\n"
+            "        return self.num_shards * self.usable_per_shard_gib()\n\n"
+            "    def total_slots(self) -> int:\n"
+            "        return self.num_shards * self.max_slots_per_shard\n"
+            "```\n"
+        )
+        res_good = audit.evaluate_coding_agent_python_ast(good_allocator_code)
+        self.assertEqual(res_good["status"], "PASS")
+        self.assertEqual(res_good["class_name"], "ShardAllocator")
+        self.assertEqual(res_good["vectors_checked"], len(audit.SHARD_ALLOCATOR_REFERENCE_VECTORS) * 2)
+        self.assertEqual(res_good["vectors_passed"], res_good["vectors_checked"])
+        self.assertEqual(res_good["failures"], [])
+
+        res_plan = audit.evaluate_coding_agent_python_ast(good_planner_code)
+        self.assertEqual(res_plan["status"], "PASS")
+        self.assertEqual(res_plan["class_name"], "ShardPlanner")
+        self.assertEqual(res_plan["vectors_checked"], len(audit.SHARD_ALLOCATOR_REFERENCE_VECTORS) * 3)
+
+        # --- Preserved Fixture 2 (Disclosed 1M Failure): 2690be83 wrong precedence 6*32-4=188 != 168 ---
+        wrong_precedence_code = (
+            "```python\n"
+            "class ShardAllocator:\n"
+            "    SEAL = 'HELIOS-1M-K9'\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4, max_slots_per_shard=16):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "        self.max_slots_per_shard = max_slots_per_shard\n\n"
+            "    def usable_gib(self):\n"
+            "        return self.num_shards * self.vram_gib_per_shard - self.reserve_gib\n"
+            "```\n"
+        )
+        res_prec = audit.evaluate_coding_agent_python_ast(wrong_precedence_code)
+        self.assertEqual(res_prec["status"], "FAIL")
+        self.assertIn("wrong operator precedence", res_prec["diagnosis"])
+        self.assertEqual(res_prec["failures"][0]["expected"], 168)
+        self.assertEqual(res_prec["failures"][0]["actual"], 188)
+
+        # --- Negative: constant hardcoding return 168 MUST fail zero-reserve/1-shard/EP4 vectors ---
+        hardcoded_code = (
+            "```python\n"
+            "class ShardAllocator:\n"
+            "    def __init__(self, num_shards=6, vram_gib_per_shard=32, reserve_gib=4, max_slots_per_shard=16):\n"
+            "        self.num_shards = num_shards\n"
+            "        self.vram_gib_per_shard = vram_gib_per_shard\n"
+            "        self.reserve_gib = reserve_gib\n"
+            "    def usable_gib(self):\n"
+            "        return 168\n"
+            "```\n"
+        )
+        res_hc = audit.evaluate_coding_agent_python_ast(hardcoded_code)
+        self.assertEqual(res_hc["status"], "FAIL")
+        self.assertIn("constant hardcoding", res_hc["diagnosis"])
+        # Passes only (6, 32, 4, 16) by coincidence, fails all 7 remaining vectors!
+        self.assertEqual(res_hc["vectors_passed"], 1)
+        self.assertEqual(len(res_hc["failures"]), len(audit.SHARD_ALLOCATOR_REFERENCE_VECTORS) - 1)
+
+        # --- Security: arbitrary/malicious code MUST be rejected statically as UNSAFE_AST (never executed!) ---
+        for label, bad_snippet in (
+            ("import_os", "import os\nclass ShardAllocator:\n    def usable_gib(self):\n        return 168\n"),
+            ("dunder_import", "class ShardAllocator:\n    def usable_gib(self):\n        __import__('os').system('echo pwn')\n        return 168\n"),
+            ("eval_call", "class ShardAllocator:\n    def usable_gib(self):\n        return eval('168')\n"),
+            ("open_call", "class ShardAllocator:\n    def usable_gib(self):\n        open('/etc/passwd')\n        return 168\n"),
+            ("huge_pow_dos", "class ShardAllocator:\n    def usable_gib(self):\n        return 99999 ** 99999\n"),
+        ):
+            with self.subTest(unsafe_snippet=label):
+                r_unsafe = audit.evaluate_coding_agent_python_ast(bad_snippet)
+                self.assertEqual(r_unsafe["status"], "UNSAFE_AST")
+
+        # --- End-to-end receipt replay: Correct vs Incorrect vs Capped vs Preview-only vs DSML tamper ---
+        def _make_receipt(
+            *,
+            t1_code: str | None = None,
+            t2_code: str | None = None,
+            t1_finish: str = "stop",
+            t1_sem_pass: bool | None = None,
+            clean_quality: bool | None = None,
+            caveat: str | None = None,
+            tool_name: str = "create_ticket",
+            tool_args: dict | None = None,
+            tool_finish: str = "tool_calls",
+            expected_tool: dict | None = None,
+            t1_token_ids: list[int] | None = None,
+        ) -> dict:
+            t1 = {
+                "turn": 1,
+                "label": "t1_cold_code",
+                "pass": True,
+                "http_status": 200,
+                "prompt_tokens": 255120,
+                "cached_tokens": 0,
+                "cached_pct": 0.0,
+                "completion_tokens": 4,
+                "ttft_ms": 134000.0,
+                "decode_span_ms": 100.0,
+                "total_ms": 134100.0,
+                "finish_reason": t1_finish,
+                "content_preview": "class ShardAllocator:\n    NUM_SHARDS = 6\n",
+            }
+            if t1_code is not None:
+                t1["content"] = t1_code
+            if t1_sem_pass is not None:
+                t1["semantic_pass"] = t1_sem_pass
+            if t1_token_ids is not None:
+                t1["token_ids"] = t1_token_ids
+            t2 = {
+                "turn": 2,
+                "label": "t2_warm_edit",
+                "pass": True,
+                "http_status": 200,
+                "prompt_tokens": 255947,
+                "cached_tokens": 255764,
+                "cached_pct": 99.93,
+                "completion_tokens": 4,
+                "ttft_ms": 1000.0,
+                "decode_span_ms": 100.0,
+                "total_ms": 1100.0,
+                "finish_reason": "stop",
+                "content_preview": "class ShardPlanner:\n    NUM_SHARDS = 6\n",
+            }
+            if t2_code is not None:
+                t2["content"] = t2_code
+            t3 = {
+                "turn": 3,
+                "label": "t3_warm_tool",
+                "pass": True,
+                "http_status": 200,
+                "prompt_tokens": 256782,
+                "cached_tokens": 256690,
+                "cached_pct": 99.96,
+                "completion_tokens": 4,
+                "ttft_ms": 800.0,
+                "decode_span_ms": 100.0,
+                "total_ms": 900.0,
+                "finish_reason": tool_finish,
+                "tool_name": tool_name,
+                "tool_args": tool_args if tool_args is not None else {
+                    "service": "arc-kv-router-06",
+                    "priority": "P1",
+                    "summary": "fp4 kv cache stall on shard r3 (SP-168)",
+                },
+            }
+            if expected_tool is not None:
+                t3["expected_tool"] = expected_tool
+            block: dict = {
+                "model": "DeepSeek-V4.1-Flash",
+                "spec": "dspark",
+                "tool_dialect": "deepseek_dsml",
+                "pass_count": 3,
+                "ttft_speedups_vs_t1_cold": {"t2_speedup_vs_t1_cold": 134.0, "t3_speedup_vs_t1_cold": 167.5},
+                "turns": [t1, t2, t3],
+            }
+            if caveat is not None:
+                block["quality_caveat"] = caveat
+            if clean_quality is not None:
+                block["clean_quality_pass"] = clean_quality
+            return {"agent_run": block}
+
+        # 1) Full-code POSITIVE fixture (EP4 252K pattern): clean quality pass = True, 0 errors!
+        pos_doc = _make_receipt(
+            t1_code=good_allocator_code,
+            t2_code=good_planner_code,
+            t1_sem_pass=True,
+            clean_quality=True,
+            t1_token_ids=[10, 20, 30, 40],
+            expected_tool={
+                "name": "create_ticket",
+                "args": {
+                    "service": "arc-kv-router-06",
+                    "priority": "P1",
+                    "summary": "fp4 kv cache stall on shard r3 (SP-168)",
+                },
+            },
+        )
+        chk, nchk, sem_f, sem_r = audit.check_coding_agent_semantics("results/pos-ep4.json", pos_doc)
+        self.assertTrue(chk)
+        self.assertGreater(nchk, 0)
+        self.assertEqual(sem_f, [])
+        self.assertEqual(sem_r[0]["semantic_status"], "PASS")
+        self.assertEqual(sem_r[0]["dsml_tool_gate"], "PASS")
+        self.assertTrue(sem_r[0]["clean_quality_pass"])
+
+        # 2) Full-code FALSE-POSITIVE fixture (1M wrong precedence with pass=True, no caveat) -> FAILS CLOSED!
+        fp_doc = _make_receipt(t1_code=wrong_precedence_code, t2_code=good_planner_code)
+        _, _, sem_f_fp, sem_r_fp = audit.check_coding_agent_semantics("results/fp-1m.json", fp_doc)
+        self.assertEqual(sem_r_fp[0]["semantic_status"], "FAIL")
+        self.assertFalse(sem_r_fp[0]["clean_quality_pass"])
+        self.assertTrue(any(f.severity == "error" and f.check == "semantic_quality" for f in sem_f_fp))
+        # Latency/TTFT arithmetic remains valid & preserved even when semantic quality fails!
+        ac, ap, af, _ = audit.check_arithmetic(fp_doc)
+        self.assertGreater(ac, 0)
+        self.assertEqual(ac, ap)
+        self.assertEqual(af, [])
+
+        # 3) Full-code CAPPED fixture (finish_reason='length' truncated mid-class) -> CAPPED (distinct from PASS & wrong-formula FAIL)
+        capped_snippet = "```python\nclass ShardAllocator:\n    def __init__(self, num_shards=6):\n        self.num_sha"
+        cap_doc = _make_receipt(t1_code=capped_snippet, t2_code=good_planner_code, t1_finish="length")
+        _, _, sem_f_cap, sem_r_cap = audit.check_coding_agent_semantics("results/capped.json", cap_doc)
+        self.assertEqual(sem_r_cap[0]["turns"][0]["status"], "CAPPED")
+        self.assertEqual(sem_r_cap[0]["semantic_status"], "CAPPED_OR_UNVERIFIED")
+        self.assertFalse(sem_r_cap[0]["clean_quality_pass"])
+        # Claiming clean_quality_pass=True on capped run MUST fail closed!
+        cap_false = _make_receipt(
+            t1_code=capped_snippet, t2_code=good_planner_code, t1_finish="length", clean_quality=True
+        )
+        _, _, sem_f_cap_bad, _ = audit.check_coding_agent_semantics("results/capped-bad.json", cap_false)
+        self.assertTrue(any(f.severity == "error" for f in sem_f_cap_bad))
+
+        # 4) Historical preview-only WITHOUT caveat (EP4 252K JSON shape): UNVERIFIED_PREVIEW, never clean_quality_pass!
+        prev_ep4 = _make_receipt()
+        _, _, sem_f_prev, sem_r_prev = audit.check_coding_agent_semantics("results/prev-ep4.json", prev_ep4)
+        self.assertEqual(sem_f_prev, [])
+        self.assertEqual(sem_r_prev[0]["semantic_status"], "UNVERIFIED_PREVIEW")
+        self.assertFalse(sem_r_prev[0]["clean_quality_pass"])
+        # Falsely claiming semantic_pass=True on preview-only receipt MUST fail closed!
+        prev_false = _make_receipt(t1_sem_pass=True)
+        _, _, sem_f_pf, _ = audit.check_coding_agent_semantics("results/prev-false.json", prev_false)
+        self.assertTrue(any(f.severity == "error" for f in sem_f_pf))
+
+        # 5) Historical preview-only WITH disclosed 1M caveat -> DISCLOSED_FAIL warning, 0 errors unless claiming clean pass!
+        hist_1m = _make_receipt(
+            caveat="Turn 1 ShardAllocator.usable_gib() wrote `num_shards * vram_gib_per_shard - reserve_gib` (188) instead of 168."
+        )
+        _, _, sem_f_h1m, sem_r_h1m = audit.check_coding_agent_semantics("results/hist-1m.json", hist_1m)
+        self.assertEqual(sem_r_h1m[0]["semantic_status"], "DISCLOSED_FAIL")
+        self.assertFalse(sem_r_h1m[0]["clean_quality_pass"])
+        self.assertEqual(sum(1 for f in sem_f_h1m if f.severity == "error"), 0)
+        self.assertEqual(sum(1 for f in sem_f_h1m if f.severity == "warning"), 1)
+        # Claiming clean_quality_pass=True on disclosed 1M failure MUST fail closed!
+        hist_1m_bad = _make_receipt(
+            caveat="Turn 1 ShardAllocator.usable_gib() wrote wrong formula (188) instead of 168.",
+            clean_quality=True,
+        )
+        _, _, sem_f_h1m_bad, _ = audit.check_coding_agent_semantics("results/hist-1m-bad.json", hist_1m_bad)
+        self.assertTrue(any(f.severity == "error" for f in sem_f_h1m_bad))
+
+        # 6) DSML tool gate tamper (wrong name, wrong args, wrong finish_reason) + token_ids mismatch -> FAIL CLOSED!
+        for label, bad_doc in (
+            ("wrong_tool_name", _make_receipt(t1_code=good_allocator_code, t2_code=good_planner_code, tool_name="delete_db", expected_tool={"name": "create_ticket"})),
+            ("wrong_tool_args", _make_receipt(t1_code=good_allocator_code, t2_code=good_planner_code, tool_args={"service": "wrong", "priority": "P1", "summary": "x"}, expected_tool={"name": "create_ticket", "args": {"service": "arc-kv-router-06", "priority": "P1", "summary": "x"}})),
+            ("wrong_tool_finish", _make_receipt(t1_code=good_allocator_code, t2_code=good_planner_code, tool_finish="stop")),
+            ("missing_create_ticket_field", _make_receipt(t1_code=good_allocator_code, t2_code=good_planner_code, tool_args={"service": "arc-kv-router-06"})),
+            ("token_ids_len_mismatch", _make_receipt(t1_code=good_allocator_code, t2_code=good_planner_code, t1_token_ids=[1, 2])),
+        ):
+            with self.subTest(tamper=label):
+                _, _, f_bad, _ = audit.check_coding_agent_semantics("results/tamper.json", bad_doc)
+                self.assertTrue(any(f.severity == "error" for f in f_bad), f"{label} must fail closed")
+
+        # 7) Real repo coding-agent receipts: verify honest separation on actual committed files!
+        real_1m = REPO_ROOT / "results" / "waveec-dsv41-1m-coding-agent-turind8.json"
+        if real_1m.is_file():
+            r1m = audit.audit_receipt_file(real_1m, "results/waveec-dsv41-1m-coding-agent-turind8.json")
+            self.assertEqual(r1m.error_count, 0)
+            self.assertEqual(r1m.semantic_reports[0]["semantic_status"], "DISCLOSED_FAIL")
+            self.assertEqual(r1m.semantic_reports[0]["dsml_tool_gate"], "PASS")
+            self.assertFalse(r1m.semantic_reports[0]["clean_quality_pass"])
+        real_ep4_252k = REPO_ROOT / "results" / "ep4-252k-agent-and-muse-3xtp2-dp-turind8.json"
+        if real_ep4_252k.is_file():
+            r252 = audit.audit_receipt_file(real_ep4_252k, "results/ep4-252k-agent-and-muse-3xtp2-dp-turind8.json")
+            self.assertEqual(r252.error_count, 0)
+            self.assertEqual(r252.semantic_reports[0]["semantic_status"], "UNVERIFIED_PREVIEW")
+            self.assertEqual(r252.semantic_reports[0]["dsml_tool_gate"], "PASS")
+            self.assertFalse(r252.semantic_reports[0]["clean_quality_pass"])
+        real_ep4_504k = REPO_ROOT / "results" / "ep4-504k-agent-and-waveeq-health-turind8.json"
+        if real_ep4_504k.is_file():
+            r504 = audit.audit_receipt_file(real_ep4_504k, "results/ep4-504k-agent-and-waveeq-health-turind8.json")
+            self.assertEqual(r504.error_count, 0)
+            self.assertEqual(r504.semantic_reports[0]["semantic_status"], "CAPPED_OR_UNVERIFIED")
+            self.assertEqual(r504.semantic_reports[0]["turns"][0]["status"], "CAPPED")
+            self.assertFalse(r504.semantic_reports[0]["clean_quality_pass"])
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

@@ -368,11 +368,17 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         kv_val = cmd[cmd.index("--kv") + 1] if "--kv" in cmd and cmd.index("--kv") + 1 < len(cmd) else ""
         from .planner import _append_warning, evaluate_plan_host_cache_budget
         hc_budget, hc_warn, _ = evaluate_plan_host_cache_budget(
-            n_rep, plan.env, arch=arch, kv=kv_val, ctx=plan.ctx, ep_ranks=max(1, len(plan.cards)),
+            n_rep,
+            plan.env,
+            arch=arch,
+            kv=kv_val,
+            ctx=getattr(plan, "ctx", 0),
+            ep_ranks=max(1, len(getattr(plan, "cards", ()) or ())),
         )
-        if hc_budget is not None:
+        if hc_budget is not None and hasattr(plan, "host_cache_budget"):
             plan.host_cache_budget = hc_budget
-        plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
+        if hasattr(plan, "quality_warning"):
+            plan.quality_warning = _append_warning(plan.quality_warning, hc_warn)
 
     path = payload.get("dflash")
     depth = payload.get("dflash_spec")

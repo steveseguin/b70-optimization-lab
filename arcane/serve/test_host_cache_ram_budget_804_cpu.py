@@ -1171,6 +1171,167 @@ class ServerAndCliWiringTests(unittest.TestCase):
         self.assertEqual(hs_exp["cap_source"], "user_explicit")
         self.assertTrue(hs_exp["explicit_override"])
 
+    def test_wave_ez_4b_env_only_override_over_inherited_planner_auto_resolves_user_explicit(self) -> None:
+        # Seal TurinD8 4b edge case from 1abdc4857311:
+        # 1) Inherited planner_auto + B70_HOST_CACHE_PLANNER_MB=448 with user env B70_HOST_CACHE_MB=256 -> user_explicit!
+        env_mismatch = {
+            "B70_HOST_CACHE_MB": "256",
+            "B70_HOST_CACHE_SOURCE": "planner_auto",
+            "B70_HOST_CACHE_PLANNER_MB": "448",
+        }
+        self.assertEqual(hr.detect_host_cache_cap_source(env_mismatch), "user_explicit")
+        self.assertEqual(hr.parse_host_cache_env_mib(env_mismatch), (256, True, None))
+        p_mismatch = hr.plan_multi_replica_host_cache(
+            6, env_mismatch, mem_available_mib=6000, mem_total_mib=15360,
+        )
+        self.assertEqual(p_mismatch.per_replica_cap_mib, 256)
+        self.assertEqual(p_mismatch.cap_source, "user_explicit")
+        self.assertTrue(p_mismatch.explicit_override)
+
+        # Even if the user overrides B70_HOST_CACHE_MB back to 448 over planner's clamped 419 -> user_explicit!
+        env_raise = {
+            "B70_HOST_CACHE_MB": "448",
+            "B70_HOST_CACHE_SOURCE": "planner_auto",
+            "B70_HOST_CACHE_PLANNER_MB": "419",
+        }
+        p_raise = hr.plan_multi_replica_host_cache(
+            6, env_raise, mem_available_mib=3543, mem_total_mib=15360,
+        )
+        self.assertEqual(p_raise.cap_source, "user_explicit")
+        self.assertTrue(p_raise.explicit_override)
+        self.assertEqual(p_raise.status, "unsafe")
+
+        # 2) Unchanged planner_auto child (B70_HOST_CACHE_MB == B70_HOST_CACHE_PLANNER_MB) stays planner_auto,
+        #    even if MemAvailable drifted since launch!
+        env_unchanged = {
+            "B70_HOST_CACHE_MB": "419",
+            "B70_HOST_CACHE_SOURCE": "planner_auto",
+            "B70_HOST_CACHE_PLANNER_MB": "419",
+        }
+        self.assertEqual(hr.detect_host_cache_cap_source(env_unchanged), "planner_auto")
+        self.assertEqual(hr.parse_host_cache_env_mib(env_unchanged), (419, False, None))
+        p_unchanged = hr.plan_multi_replica_host_cache(
+            6, env_unchanged, mem_available_mib=6000, mem_total_mib=15360,
+        )
+        self.assertEqual(p_unchanged.per_replica_cap_mib, 419)
+        self.assertEqual(p_unchanged.cap_source, "planner_auto")
+        self.assertFalse(p_unchanged.explicit_override)
+
+        # Malformed B70_HOST_CACHE_PLANNER_MB fails safe to user_explicit!
+        env_bad_tag = {
+            "B70_HOST_CACHE_MB": "448",
+            "B70_HOST_CACHE_SOURCE": "planner_auto",
+            "B70_HOST_CACHE_PLANNER_MB": "not-an-int",
+        }
+        self.assertEqual(hr.detect_host_cache_cap_source(env_bad_tag), "user_explicit")
+        self.assertEqual(hr.parse_host_cache_env_mib(env_bad_tag), (448, True, None))
+
+        # 3) Exact TurinD8 4b repro (bare inherited B70_HOST_CACHE_SOURCE=planner_auto WITHOUT B70_HOST_CACHE_PLANNER_MB
+        #    and env B70_HOST_CACHE_MB=256 on 1-replica Card 4 where automatic default is 1024) -> user_explicit!
+        env_4b_bare = {
+            "B70_HOST_CACHE_MB": "256",
+            "B70_HOST_CACHE_SOURCE": "planner_auto",
+        }
+        p_4b = hr.plan_multi_replica_host_cache(
+            1, env_4b_bare, mem_available_mib=3911, mem_total_mib=15360,
+        )
+        self.assertEqual(p_4b.per_replica_cap_mib, 256)
+        self.assertEqual(p_4b.cap_source, "user_explicit")
+        self.assertTrue(p_4b.explicit_override)
+
+        # DeepSeek-V4.1 1M FP4 advisory uses the exact same classification (no advisory when user explicitly set 256).
+        p_dsv_4b, _ = hr.plan_deepseek41_host_cache_sizing(
+            env_4b_bare, ctx_tokens=1048576, kv="fp4", ep_ranks=6, mem_available_mib=6000, mem_total_mib=15360,
+        )
+        self.assertEqual(p_dsv_4b.cap_source, "user_explicit")
+        self.assertTrue(p_dsv_4b.explicit_override)
+        self.assertNotIn("Advisory", p_dsv_4b.warning or "")
+
+        # 4) End-to-end _spawn_replicas records B70_HOST_CACHE_PLANNER_MB alongside planner_auto AND
+        #    detects env-only 4b override on direct universal_server launch!
+        captured_envs: list[dict[str, str]] = []
+
+        class _CapEngine4b:
+            def __init__(self, *args, **kwargs):
+                captured_envs.append(dict(kwargs.get("extra_env") or {}))
+                self.arch = "muse-glimmer"
+                self.mode = "lossless"
+                self.kv = "f16"
+                self.requested_kv = "f16"
+                self.ctx = 8192
+                self.tp = 1
+                self.p2p = None
+                self.mtp = 0
+                self.mtp_adaptive = False
+                self.mtp_tau = None
+                self.mtp_tau_cum = None
+                self.spec_kind = "none"
+                self.dflash_spec = 0
+                self.draft = ""
+                self.vision = ""
+                self.audio = ""
+                self.tts = ""
+                self.token2wav = ""
+                self.observed_spec_kind = "none"
+                self.observed_spec_depth = 0
+                self.slots = 1
+                self.capabilities = {"host_cache": "1"}
+                self.ready = True
+                self.broken = False
+                self.proc = None
+                self.observed_kv_layout = "f16"
+                self.observed_kv_scale = None
+                self._stall_timeout = us._DEFAULT_STALL_TIMEOUT
+                self._prefill_stall_timeout = None
+
+            def close(self):
+                pass
+
+        # 4a: Auto-clamped spawn stamps B70_HOST_CACHE_PLANNER_MB="419" alongside planner_auto.
+        with (
+            mock.patch.object(us, "EngineWorker", _CapEngine4b),
+            mock.patch.object(us, "_read_mem_available_mib", return_value=3543),
+            mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+            mock.patch.object(us, "_replica_load_workers", return_value=1),
+            mock.patch.dict(us.os.environ, {}, clear=False),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            for k in ("B70_HOST_CACHE_MB", "B70_HOST_CACHE", "B70_HOST_CACHE_SOURCE", "B70_HOST_CACHE_PLANNER_MB"):
+                us.os.environ.pop(k, None)
+            pool_auto = us._spawn_replicas(
+                engine_bin="b70_engine", on_card=None, card_groups=["0", "1", "2", "3", "4", "5"],
+                gguf="muse.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+            )
+        self.assertTrue(all(e.get("B70_HOST_CACHE_MB") == "419" for e in captured_envs))
+        self.assertTrue(all(e.get("B70_HOST_CACHE_SOURCE") == "planner_auto" for e in captured_envs))
+        self.assertTrue(all(e.get("B70_HOST_CACHE_PLANNER_MB") == "419" for e in captured_envs))
+        self.assertEqual(pool_auto.health_summary()["host_cache_budget"]["cap_source"], "planner_auto")
+
+        # 4b: Direct universal_server with env B70_HOST_CACHE_MB=256 + inherited B70_HOST_CACHE_SOURCE=planner_auto -> user_explicit!
+        for inherited_case in (env_4b_bare, env_mismatch):
+            with (
+                self.subTest(inherited_case=inherited_case),
+                mock.patch.object(us, "EngineWorker", _CapEngine4b),
+                mock.patch.object(us, "_read_mem_available_mib", return_value=3911),
+                mock.patch.object(us, "_read_mem_total_mib", return_value=15360),
+                mock.patch.object(us, "_replica_load_workers", return_value=1),
+                mock.patch.dict(us.os.environ, inherited_case, clear=False),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                us.os.environ.pop("B70_HOST_CACHE", None)
+                if "B70_HOST_CACHE_PLANNER_MB" not in inherited_case:
+                    us.os.environ.pop("B70_HOST_CACHE_PLANNER_MB", None)
+                pool_4b = us._spawn_replicas(
+                    engine_bin="b70_engine", on_card=None, card_groups=["4"],
+                    gguf="muse.gguf", ctx=8192, kv="f16", mtp=0, slots=1, ple="",
+                    mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None,
+                )
+            hs_4b = pool_4b.health_summary()["host_cache_budget"]
+            self.assertEqual(hs_4b["per_replica_cap_mib"], 256)
+            self.assertEqual(hs_4b["cap_source"], "user_explicit")
+            self.assertTrue(hs_4b["explicit_override"])
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             _REPO_ROOT / "arcane" / "serve" / "host_ram.py",

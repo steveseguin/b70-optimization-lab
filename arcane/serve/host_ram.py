@@ -436,7 +436,6 @@ def plan_deepseek41_host_cache_sizing(
     )
     est_mib = (est_bytes + _MIB - 1) // _MIB if est_bytes is not None else None
     est_basis = "compressed_row_lower_bound" if est_bytes is not None else None
-    _, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
     kv_norm = str(kv or "").strip().lower()
 
     base = plan_multi_replica_host_cache(
@@ -451,6 +450,8 @@ def plan_deepseek41_host_cache_sizing(
         baseline_swap_mib=baseline_swap_mib,
         max_swap_growth_mib=max_swap_growth_mib,
     )
+    explicit_override = base.explicit_override
+    invalid_err = base.invalid_env_error
 
     combined_warn = base.warning
     if not explicit_override and invalid_err is None and kv_norm == "fp4" and ctx_tokens >= 1048576:
@@ -525,17 +526,53 @@ def plan_deepseek41_host_cache_sizing(
 
 _AUTO_HOST_CACHE_SOURCES = frozenset({"auto", "planner_auto", "default_auto"})
 EXPLICIT_HOST_CACHE_SOURCE = "user_explicit"
+HOST_CACHE_PLANNER_MB_ENV = "B70_HOST_CACHE_PLANNER_MB"
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def detect_host_cache_cap_source(environ: Mapping[str, str]) -> str:
+def _is_planner_auto_env(
+    environ: Mapping[str, str],
+    raw_mb: str,
+    *,
+    expected_auto_caps: tuple[int, ...] | None = None,
+) -> bool:
+    """Return True only when B70_HOST_CACHE_SOURCE marks planner_auto AND the cap wasn't overridden in env.
+
+    Seals #804 / Wave EV 4b edge case:
+      1. When `B70_HOST_CACHE_PLANNER_MB` is recorded alongside `B70_HOST_CACHE_SOURCE=planner_auto`,
+         any mismatch with `B70_HOST_CACHE_MB` (or malformed planner tag) immediately resolves to
+         `user_explicit`, while unchanged planner_auto children stay `planner_auto`.
+      2. When `B70_HOST_CACHE_SOURCE=planner_auto` is inherited WITHOUT `B70_HOST_CACHE_PLANNER_MB`
+         and `expected_auto_caps` is known, a value matching neither expected automatic default
+         resolves to `user_explicit`.
+    """
+    raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
+    if raw_source not in _AUTO_HOST_CACHE_SOURCES:
+        return False
+    raw_planner_mb = str(environ.get(HOST_CACHE_PLANNER_MB_ENV, "")).strip()
+    if raw_planner_mb != "":
+        if _UINT_RE.fullmatch(raw_planner_mb) is None:
+            return False
+        return int(raw_mb) == int(raw_planner_mb)
+    if expected_auto_caps is not None:
+        return int(raw_mb) in expected_auto_caps
+    return True
+
+
+def detect_host_cache_cap_source(
+    environ: Mapping[str, str],
+    *,
+    expected_auto_caps: tuple[int, ...] | None = None,
+) -> str:
     """Classify host-cache cap origin as 'default', 'planner_auto', or 'user_explicit'.
 
     Setting `B70_HOST_CACHE_SOURCE="user_explicit"` explicitly marks an override even when an
-    outer environment previously carried an automatic source marker.
+    outer environment previously carried an automatic source marker. When `B70_HOST_CACHE_PLANNER_MB`
+    is present alongside `B70_HOST_CACHE_SOURCE=planner_auto`, overriding `B70_HOST_CACHE_MB` to a
+    different value also resolves immediately to `'user_explicit'`.
     """
     raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
     if raw_flag in _DISABLE_HOST_CACHE_VALUES:
@@ -545,11 +582,18 @@ def detect_host_cache_cap_source(environ: Mapping[str, str]) -> str:
         return "default"
     if _UINT_RE.fullmatch(raw_mb) is None:
         return EXPLICIT_HOST_CACHE_SOURCE
-    raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
-    return "planner_auto" if raw_source in _AUTO_HOST_CACHE_SOURCES else EXPLICIT_HOST_CACHE_SOURCE
+    return (
+        "planner_auto"
+        if _is_planner_auto_env(environ, raw_mb, expected_auto_caps=expected_auto_caps)
+        else EXPLICIT_HOST_CACHE_SOURCE
+    )
 
 
-def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bool, str | None]:
+def parse_host_cache_env_mib(
+    environ: Mapping[str, str],
+    *,
+    expected_auto_caps: tuple[int, ...] | None = None,
+) -> tuple[int | None, bool, str | None]:
     """Parse B70_HOST_CACHE and B70_HOST_CACHE_MB strictly.
 
     Returns `(per_replica_mib_or_none, explicit_override, invalid_error)`.
@@ -557,8 +601,8 @@ def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bo
     `B70_HOST_CACHE_MB=0`) returns `(0, True, None)`. Malformed `B70_HOST_CACHE_MB`
     returns `(None, True, error_message)` (C++ workers fall back to 1024 MiB on invalid values).
     When `B70_HOST_CACHE_SOURCE` is `"planner_auto"`, `"default_auto"`, or `"auto"`, a valid
-    `B70_HOST_CACHE_MB` is parsed as the active cap while reporting `explicit_override=False`
-    so launcher/default-injected caps are never misclassified as user overrides.
+    `B70_HOST_CACHE_MB` reports `explicit_override=False` only while it matches the recorded
+    `B70_HOST_CACHE_PLANNER_MB` (or expected automatic default when untagged).
     """
     raw_flag = str(environ.get("B70_HOST_CACHE", "")).strip().lower()
     if raw_flag in _DISABLE_HOST_CACHE_VALUES:
@@ -570,8 +614,7 @@ def parse_host_cache_env_mib(environ: Mapping[str, str]) -> tuple[int | None, bo
         return None, False, None
     if _UINT_RE.fullmatch(raw_mb) is None:
         return None, True, f"Invalid B70_HOST_CACHE_MB={raw_mb!r}; expected non-negative integer MiB (native workers default to {DEFAULT_HOST_CACHE_MIB} MiB)"
-    raw_source = str(environ.get("B70_HOST_CACHE_SOURCE", "")).strip().lower()
-    is_explicit = raw_source not in _AUTO_HOST_CACHE_SOURCES
+    is_explicit = not _is_planner_auto_env(environ, raw_mb, expected_auto_caps=expected_auto_caps)
     return int(raw_mb), is_explicit, None
 
 
@@ -727,26 +770,30 @@ def plan_multi_replica_host_cache(
         raise ValueError(f"mem_total_mib must be None or a non-negative integer, got {mem_total_mib!r}")
 
     evaluated_at_utc = _utc_now_iso()
-    cap_source = detect_host_cache_cap_source(environ)
-    parsed_mib, explicit_override, invalid_err = parse_host_cache_env_mib(environ)
+    legacy_default = default_multi_replica_host_cache_mib(
+        num_replicas, mem_total_mib, default_unscaled_mib=default_unscaled_per_replica_mib
+    )
+    auto_clamped_default = default_multi_replica_host_cache_mib(
+        num_replicas,
+        mem_total_mib,
+        default_unscaled_mib=default_unscaled_per_replica_mib,
+        mem_available_mib=mem_available_mib,
+        floor_mib=floor_mib,
+        per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
+        existing_reserved_mib=existing_reserved_mib,
+    )
+    expected_auto_caps = (legacy_default, auto_clamped_default)
+    cap_source = detect_host_cache_cap_source(environ, expected_auto_caps=expected_auto_caps)
+    parsed_mib, explicit_override, invalid_err = parse_host_cache_env_mib(
+        environ, expected_auto_caps=expected_auto_caps
+    )
     if invalid_err is not None:
         # Native C++ workers fall back to DEFAULT_HOST_CACHE_MIB (1024 MiB) when B70_HOST_CACHE_MB is invalid.
         per_replica_cap = default_unscaled_per_replica_mib
     elif parsed_mib is not None:
         per_replica_cap = parsed_mib
     else:
-        legacy_default = default_multi_replica_host_cache_mib(
-            num_replicas, mem_total_mib, default_unscaled_mib=default_unscaled_per_replica_mib
-        )
-        per_replica_cap = default_multi_replica_host_cache_mib(
-            num_replicas,
-            mem_total_mib,
-            default_unscaled_mib=default_unscaled_per_replica_mib,
-            mem_available_mib=mem_available_mib,
-            floor_mib=floor_mib,
-            per_replica_worker_overhead_mib=per_replica_worker_overhead_mib,
-            existing_reserved_mib=existing_reserved_mib,
-        )
+        per_replica_cap = auto_clamped_default
         if per_replica_cap < legacy_default:
             cap_source = "planner_auto"
 

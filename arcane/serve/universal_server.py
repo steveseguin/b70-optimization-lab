@@ -11775,6 +11775,9 @@ def _spawn_replicas(
     effective_cache_env = {**default_env, **environ}
     if "B70_HOST_CACHE_MB" in default_env and "B70_HOST_CACHE_MB" not in environ:
         effective_cache_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+        effective_cache_env["B70_HOST_CACHE_PLANNER_MB"] = default_env["B70_HOST_CACHE_MB"]
+        default_env["B70_HOST_CACHE_SOURCE"] = "planner_auto"
+        default_env["B70_HOST_CACHE_PLANNER_MB"] = default_env["B70_HOST_CACHE_MB"]
     ep_ranks = len([c for c in card_groups[0].split(",") if c.strip()]) if card_groups else 1
     host_cache_budget, _ = _plan_server_host_cache_budget(
         len(card_groups),

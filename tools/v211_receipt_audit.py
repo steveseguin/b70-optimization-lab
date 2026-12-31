@@ -16,6 +16,7 @@ Audits post-v2.10 receipt JSON files in `results/` with strictly read-only check
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass, field
 import json
 import math
@@ -110,6 +111,10 @@ class FileAuditResult:
     vision_checked: bool = False
     vision_checks: int = 0
     vision_findings: list[AuditFinding] = field(default_factory=list)
+    semantic_checked: bool = False
+    semantic_checks: int = 0
+    semantic_findings: list[AuditFinding] = field(default_factory=list)
+    semantic_reports: list[dict[str, Any]] = field(default_factory=list)
     json_findings: list[AuditFinding] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -128,6 +133,7 @@ class FileAuditResult:
             + self.path_leaks
             + self.arithmetic_findings
             + self.vision_findings
+            + self.semantic_findings
         )
 
     @property
@@ -157,6 +163,11 @@ class FileAuditResult:
             "vision_checked": self.vision_checked,
             "vision_checks": self.vision_checks,
             "vision_violation_count": len(self.vision_findings),
+            "semantic_checked": self.semantic_checked,
+            "semantic_checks": self.semantic_checks,
+            "semantic_error_count": sum(1 for f in self.semantic_findings if f.severity == "error"),
+            "semantic_warning_count": sum(1 for f in self.semantic_findings if f.severity == "warning"),
+            "semantic_reports": self.semantic_reports,
             "error_count": self.error_count,
             "warning_count": self.warning_count,
             "metadata": self.metadata,
@@ -2050,6 +2061,984 @@ def check_vision_cohorts(rel_path: str, data: Any) -> tuple[bool, int, list[Audi
     return True, checks, findings
 
 
+# ---------------------------------------------------------------------------
+# #805 Coding-Agent Semantic Arithmetic & DSML Tool Separation (Safe AST Only)
+# ---------------------------------------------------------------------------
+
+# Exact bounded reference vectors for ShardAllocator / ShardPlanner arithmetic:
+# (num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard)
+# Expected:
+#   usable_gib = num_shards * (vram_gib_per_shard - reserve_gib)  (reserve PER shard!)
+#   total_slots = num_shards * max_slots_per_shard
+# Catches wrong precedence `num_shards * vram_gib_per_shard - reserve_gib` (188 != 168)
+# AND constant hardcoding `return 168` (fails zero-reserve, 1-shard, and varying vectors).
+SHARD_ALLOCATOR_REFERENCE_VECTORS: tuple[tuple[int, int, int, int], ...] = (
+    (6, 32, 4, 16),   # canonical 6x B70 prompt spec -> usable=168 (wrong precedence=188), slots=96
+    (6, 32, 0, 16),   # zero reserve -> usable=192
+    (1, 32, 4, 16),   # one shard -> usable=28
+    (4, 32, 4, 8),    # 4x B70 EP4 -> usable=112, slots=32
+    (8, 24, 2, 12),   # 8 shards x 24 GiB -> usable=176, slots=96
+    (3, 16, 4, 4),    # small capacity -> usable=36, slots=12
+    (2, 48, 8, 10),   # 48 GiB cards -> usable=80, slots=20
+    (6, 32, 32, 16),  # full reserve boundary -> usable=0
+)
+
+_ALLOCATOR_CLASS_NAMES = ("ShardAllocator", "ShardPlanner")
+_USABLE_METHOD_NAMES = ("usable_gib", "usable_vram_gib", "total_usable_gib", "usable_capacity_gib")
+_SLOTS_METHOD_NAMES = ("total_slots", "max_slots", "total_max_slots")
+_PER_SHARD_METHOD_NAMES = ("usable_per_shard_gib", "per_shard_usable_gib")
+
+_DANGEROUS_IMPORT_ROOTS = frozenset({
+    "os", "sys", "subprocess", "builtins", "importlib", "shutil", "socket",
+    "pathlib", "ctypes", "pickle", "marshal", "pty", "signal", "webbrowser",
+    "urllib", "http", "ftplib", "tempfile", "glob", "inspect", "code", "runpy",
+})
+_DANGEROUS_CALL_NAMES = frozenset({
+    "eval", "exec", "compile", "__import__", "open", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars", "dir", "breakpoint", "input", "type",
+})
+_SAFE_PURE_BUILTINS = frozenset({"max", "min", "abs", "int", "float", "round", "sum"})
+_FENCED_PY_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_FULL_CODE_KEYS = ("content", "response_text", "full_content", "code", "generated_code")
+
+
+class _UnsafeAstError(Exception):
+    """Raised when generated code contains disallowed/unsafe AST constructs."""
+
+
+def extract_python_code_blocks(text: str) -> list[str]:
+    """Extract fenced Python blocks (or raw Python text) without executing anything."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    blocks = [m.group(1).strip() for m in _FENCED_PY_RE.finditer(text) if m.group(1).strip()]
+    if blocks:
+        return blocks
+    stripped = text.strip()
+    # Handle truncated fenced block (e.g. capped at finish_reason='length' before closing ```)
+    m_open = re.search(r"```(?:python|py)?\s*\n(.*)\Z", stripped, re.DOTALL | re.IGNORECASE)
+    if m_open and m_open.group(1).strip():
+        return [m_open.group(1).strip()]
+    if re.search(r"^\s*(?:class|def|from|import)\s+", stripped, re.MULTILINE):
+        return [stripped]
+    return []
+
+
+def _scan_module_for_unsafe_nodes(tree: ast.AST) -> str | None:
+    """Reject dangerous imports, dunder access, or host-execution calls anywhere in parsed module."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _DANGEROUS_IMPORT_ROOTS:
+                    return f"disallowed import {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod in _DANGEROUS_IMPORT_ROOTS:
+                return f"disallowed from-import {node.module!r}"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _DANGEROUS_CALL_NAMES:
+                return f"disallowed builtin call {node.func.id!r}"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _DANGEROUS_CALL_NAMES:
+                return f"disallowed attribute call {node.func.attr!r}"
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr != "__init__":
+                return f"disallowed dunder attribute {node.attr!r}"
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__") and node.id not in ("__init__",):
+                return f"disallowed dunder name {node.id!r}"
+    return None
+
+
+def _eval_safe_expr(
+    node: ast.AST,
+    env: dict[str, Any],
+    self_attrs: dict[str, Any],
+    cls_attrs: dict[str, Any],
+    methods: dict[str, ast.FunctionDef],
+    depth: int = 0,
+) -> Any:
+    """Pure-AST arithmetic evaluator. Zero exec/eval; strictly whitelisted nodes & depth cap."""
+    if depth > 24:
+        raise _UnsafeAstError("expression/call recursion depth limit exceeded")
+
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float, bool, str)) or node.value is None:
+            return node.value
+        raise _UnsafeAstError(f"unsupported constant type {type(node.value).__name__}")
+
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        if node.id in cls_attrs:
+            return cls_attrs[node.id]
+        raise _UnsafeAstError(f"unresolved identifier {node.id!r}")
+
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith("__"):
+            raise _UnsafeAstError(f"disallowed dunder attribute {node.attr!r}")
+        if isinstance(node.value, ast.Name):
+            if node.value.id == "self":
+                if node.attr in self_attrs:
+                    return self_attrs[node.attr]
+                if node.attr in cls_attrs:
+                    return cls_attrs[node.attr]
+                raise _UnsafeAstError(f"unresolved self.{node.attr}")
+            if node.value.id in ("cls", *_ALLOCATOR_CLASS_NAMES):
+                if node.attr in cls_attrs:
+                    return cls_attrs[node.attr]
+                raise _UnsafeAstError(f"unresolved class attribute {node.value.id}.{node.attr}")
+        raise _UnsafeAstError("attribute access outside self/cls is disallowed")
+
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_safe_expr(node.operand, env, self_attrs, cls_attrs, methods, depth + 1)
+        if isinstance(node.op, ast.UAdd):
+            return +val
+        if isinstance(node.op, ast.USub):
+            return -val
+        if isinstance(node.op, ast.Not):
+            return not val
+        raise _UnsafeAstError(f"unsupported unary op {type(node.op).__name__}")
+
+    if isinstance(node, ast.BinOp):
+        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1)
+        right = _eval_safe_expr(node.right, env, self_attrs, cls_attrs, methods, depth + 1)
+        if not isinstance(left, (int, float)) or isinstance(left, bool):
+            raise _UnsafeAstError("non-numeric binary left operand")
+        if not isinstance(right, (int, float)) or isinstance(right, bool):
+            raise _UnsafeAstError("non-numeric binary right operand")
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                raise _UnsafeAstError("division by zero")
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            if right == 0:
+                raise _UnsafeAstError("floor division by zero")
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            if right == 0:
+                raise _UnsafeAstError("modulo by zero")
+            return left % right
+        if isinstance(node.op, ast.Pow):
+            if abs(float(right)) > 16 or abs(float(left)) > 10000:
+                raise _UnsafeAstError("exponent out of bounded safe range")
+            return left ** right
+        raise _UnsafeAstError(f"unsupported binary op {type(node.op).__name__}")
+
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            res: Any = True
+            for val_node in node.values:
+                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1)
+                if not res:
+                    return res
+            return res
+        if isinstance(node.op, ast.Or):
+            res = False
+            for val_node in node.values:
+                res = _eval_safe_expr(val_node, env, self_attrs, cls_attrs, methods, depth + 1)
+                if res:
+                    return res
+            return res
+        raise _UnsafeAstError(f"unsupported bool op {type(node.op).__name__}")
+
+    if isinstance(node, ast.Compare):
+        left = _eval_safe_expr(node.left, env, self_attrs, cls_attrs, methods, depth + 1)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_safe_expr(comp, env, self_attrs, cls_attrs, methods, depth + 1)
+            if isinstance(op, ast.Eq):
+                ok = left == right
+            elif isinstance(op, ast.NotEq):
+                ok = left != right
+            elif isinstance(op, ast.Lt):
+                ok = left < right
+            elif isinstance(op, ast.LtE):
+                ok = left <= right
+            elif isinstance(op, ast.Gt):
+                ok = left > right
+            elif isinstance(op, ast.GtE):
+                ok = left >= right
+            else:
+                raise _UnsafeAstError(f"unsupported comparison {type(op).__name__}")
+            if not ok:
+                return False
+            left = right
+        return True
+
+    if isinstance(node, ast.IfExp):
+        cond = _eval_safe_expr(node.test, env, self_attrs, cls_attrs, methods, depth + 1)
+        branch = node.body if cond else node.orelse
+        return _eval_safe_expr(branch, env, self_attrs, cls_attrs, methods, depth + 1)
+
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return tuple(_eval_safe_expr(el, env, self_attrs, cls_attrs, methods, depth + 1) for el in node.elts)
+
+    if isinstance(node, ast.Call):
+        if node.keywords and not (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"):
+            raise _UnsafeAstError("keyword args on builtin calls disallowed")
+        args = [_eval_safe_expr(a, env, self_attrs, cls_attrs, methods, depth + 1) for a in node.args]
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname not in _SAFE_PURE_BUILTINS:
+                raise _UnsafeAstError(f"disallowed call {fname!r}")
+            if fname == "max":
+                return max(*args) if len(args) > 1 else max(args[0])
+            if fname == "min":
+                return min(*args) if len(args) > 1 else min(args[0])
+            if fname == "abs" and len(args) == 1:
+                return abs(args[0])
+            if fname == "int" and len(args) == 1:
+                return int(args[0])
+            if fname == "float" and len(args) == 1:
+                return float(args[0])
+            if fname == "round" and 1 <= len(args) <= 2:
+                return round(*args)
+            if fname == "sum" and len(args) == 1:
+                return sum(args[0])
+            raise _UnsafeAstError(f"unsupported arity for {fname!r}")
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self":
+            mname = node.func.attr
+            if mname not in methods:
+                raise _UnsafeAstError(f"unknown self method {mname!r}")
+            kwargs = {
+                kw.arg: _eval_safe_expr(kw.value, env, self_attrs, cls_attrs, methods, depth + 1)
+                for kw in node.keywords
+                if kw.arg is not None
+            }
+            return _eval_safe_method(methods[mname], args, kwargs, self_attrs, cls_attrs, methods, depth + 1)
+        raise _UnsafeAstError("disallowed call target")
+
+    raise _UnsafeAstError(f"disallowed AST expression {type(node).__name__}")
+
+
+def _bind_func_params(
+    func: ast.FunctionDef,
+    pos_args: list[Any],
+    kw_args: dict[str, Any],
+    cls_attrs: dict[str, Any],
+    methods: dict[str, ast.FunctionDef],
+    depth: int,
+) -> dict[str, Any]:
+    arg_defs = list(func.args.args)
+    if arg_defs and arg_defs[0].arg in ("self", "cls"):
+        arg_defs = arg_defs[1:]
+    defaults = list(func.args.defaults)
+    n_req = len(arg_defs) - len(defaults)
+    local_env: dict[str, Any] = {}
+    for i, a in enumerate(arg_defs):
+        if i < len(pos_args):
+            local_env[a.arg] = pos_args[i]
+        elif a.arg in kw_args:
+            local_env[a.arg] = kw_args[a.arg]
+        elif i >= n_req:
+            d_node = defaults[i - n_req]
+            local_env[a.arg] = _eval_safe_expr(d_node, local_env, {}, cls_attrs, methods, depth + 1)
+        else:
+            raise _UnsafeAstError(f"missing required argument {a.arg!r} for {func.name}")
+    # Also support keyword-only args with defaults
+    for kw_a, kw_d in zip(func.args.kwonlyargs, func.args.kw_defaults):
+        if kw_a.arg in kw_args:
+            local_env[kw_a.arg] = kw_args[kw_a.arg]
+        elif kw_d is not None:
+            local_env[kw_a.arg] = _eval_safe_expr(kw_d, local_env, {}, cls_attrs, methods, depth + 1)
+    return local_env
+
+
+def _eval_safe_stmts(
+    stmts: list[ast.stmt],
+    local_env: dict[str, Any],
+    self_attrs: dict[str, Any],
+    cls_attrs: dict[str, Any],
+    methods: dict[str, ast.FunctionDef],
+    depth: int,
+    *,
+    allow_self_assign: bool = False,
+) -> tuple[bool, Any]:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr):
+            # Allow string docstrings or super().__init__(...) in __init__
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                continue
+            if (
+                allow_self_assign
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "__init__"
+                and isinstance(stmt.value.func.value, ast.Call)
+                and isinstance(stmt.value.func.value.func, ast.Name)
+                and stmt.value.func.value.func.id == "super"
+                and "__super_init__" in methods
+            ):
+                s_args = [_eval_safe_expr(a, local_env, self_attrs, cls_attrs, methods, depth + 1) for a in stmt.value.args]
+                s_kw = {
+                    kw.arg: _eval_safe_expr(kw.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+                    for kw in stmt.value.keywords
+                    if kw.arg is not None
+                }
+                _eval_safe_method(methods["__super_init__"], s_args, s_kw, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=True)
+                continue
+            raise _UnsafeAstError("disallowed bare expression statement")
+        if isinstance(stmt, ast.Return):
+            val = None if stmt.value is None else _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            return True, val
+        if isinstance(stmt, ast.Assign):
+            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    local_env[tgt.id] = val
+                elif allow_self_assign and isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                    if tgt.attr.startswith("__"):
+                        raise _UnsafeAstError(f"disallowed dunder attr assign {tgt.attr!r}")
+                    self_attrs[tgt.attr] = val
+                else:
+                    raise _UnsafeAstError("disallowed assignment target")
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is None:
+                continue
+            val = _eval_safe_expr(stmt.value, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            tgt = stmt.target
+            if isinstance(tgt, ast.Name):
+                local_env[tgt.id] = val
+            elif allow_self_assign and isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                if tgt.attr.startswith("__"):
+                    raise _UnsafeAstError(f"disallowed dunder attr assign {tgt.attr!r}")
+                self_attrs[tgt.attr] = val
+            else:
+                raise _UnsafeAstError("disallowed annotated assignment target")
+            continue
+        if isinstance(stmt, ast.If):
+            cond = _eval_safe_expr(stmt.test, local_env, self_attrs, cls_attrs, methods, depth + 1)
+            branch = stmt.body if cond else stmt.orelse
+            returned, val = _eval_safe_stmts(branch, local_env, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=allow_self_assign)
+            if returned:
+                return True, val
+            continue
+        raise _UnsafeAstError(f"disallowed statement {type(stmt).__name__}")
+    return False, None
+
+
+def _eval_safe_method(
+    func: ast.FunctionDef,
+    pos_args: list[Any],
+    kw_args: dict[str, Any],
+    self_attrs: dict[str, Any],
+    cls_attrs: dict[str, Any],
+    methods: dict[str, ast.FunctionDef],
+    depth: int = 0,
+    *,
+    allow_self_assign: bool = False,
+) -> Any:
+    if depth > 24:
+        raise _UnsafeAstError("method recursion depth limit exceeded")
+    local_env = _bind_func_params(func, pos_args, kw_args, cls_attrs, methods, depth)
+    returned, val = _eval_safe_stmts(
+        func.body, local_env, self_attrs, cls_attrs, methods, depth + 1, allow_self_assign=allow_self_assign
+    )
+    return val if returned else None
+
+
+def evaluate_coding_agent_python_ast(
+    source_text: str,
+    target_classes: tuple[str, ...] = _ALLOCATOR_CLASS_NAMES,
+) -> dict[str, Any]:
+    """Safely evaluate ShardAllocator / ShardPlanner arithmetic via pure AST (zero exec/eval).
+
+    Returns a structured verdict dict:
+      - status: "PASS" | "FAIL" | "UNSAFE_AST" | "SYNTAX_ERROR" | "MISSING_TARGET"
+      - class_name, method_name, vectors_checked, vectors_passed, failures, diagnosis
+    """
+    blocks = extract_python_code_blocks(source_text)
+    if not blocks:
+        return {
+            "status": "MISSING_TARGET",
+            "class_name": None,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [],
+            "diagnosis": "no Python code block found",
+        }
+
+    # Combine candidate blocks in order; parse each strictly via ast.parse.
+    classes_by_name: dict[str, ast.ClassDef] = {}
+    parse_errors: list[str] = []
+    for blk in blocks:
+        try:
+            tree = ast.parse(blk)
+        except SyntaxError as exc:
+            parse_errors.append(f"SyntaxError line {exc.lineno}: {exc.msg}")
+            continue
+        unsafe_reason = _scan_module_for_unsafe_nodes(tree)
+        if unsafe_reason is not None:
+            return {
+                "status": "UNSAFE_AST",
+                "class_name": None,
+                "method_name": None,
+                "vectors_checked": 0,
+                "vectors_passed": 0,
+                "failures": [],
+                "diagnosis": unsafe_reason,
+            }
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                classes_by_name[stmt.name] = stmt
+
+    if not classes_by_name and parse_errors:
+        return {
+            "status": "SYNTAX_ERROR",
+            "class_name": None,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [],
+            "diagnosis": "; ".join(parse_errors),
+        }
+
+    target_cls: ast.ClassDef | None = None
+    for cname in target_classes:
+        if cname in classes_by_name:
+            target_cls = classes_by_name[cname]
+            break
+    if target_cls is None:
+        return {
+            "status": "MISSING_TARGET",
+            "class_name": None,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [],
+            "diagnosis": f"none of {list(target_classes)} found in parsed AST",
+        }
+
+    # Resolve single-level inheritance inside the snippet (e.g. class ShardPlanner(ShardAllocator): ...)
+    chain: list[ast.ClassDef] = []
+    for base in target_cls.bases:
+        if isinstance(base, ast.Name) and base.id in classes_by_name:
+            chain.append(classes_by_name[base.id])
+    chain.append(target_cls)
+
+    cls_attrs: dict[str, Any] = {}
+    methods: dict[str, ast.FunctionDef] = {}
+    try:
+        for cdef in chain:
+            for stmt in cdef.body:
+                if isinstance(stmt, ast.FunctionDef):
+                    if stmt.name == "__init__" and "__init__" in methods:
+                        methods["__super_init__"] = methods["__init__"]
+                    methods[stmt.name] = stmt
+                elif isinstance(stmt, ast.Assign):
+                    val = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods)
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            cls_attrs[tgt.id] = val
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+                    cls_attrs[stmt.target.id] = _eval_safe_expr(stmt.value, {}, {}, cls_attrs, methods)
+    except _UnsafeAstError as exc:
+        return {
+            "status": "UNSAFE_AST",
+            "class_name": target_cls.name,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [],
+            "diagnosis": str(exc),
+        }
+
+    usable_name = next((m for m in _USABLE_METHOD_NAMES if m in methods), None)
+    if usable_name is None:
+        return {
+            "status": "MISSING_TARGET",
+            "class_name": target_cls.name,
+            "method_name": None,
+            "vectors_checked": 0,
+            "vectors_passed": 0,
+            "failures": [],
+            "diagnosis": f"{target_cls.name} missing usable_gib() method (found methods: {sorted(methods)})",
+        }
+
+    slots_name = next((m for m in _SLOTS_METHOD_NAMES if m in methods), None)
+    per_shard_name = next((m for m in _PER_SHARD_METHOD_NAMES if m in methods), None)
+
+    vectors_checked = 0
+    vectors_passed = 0
+    failures: list[dict[str, Any]] = []
+    precedence_bug_hits = 0
+    hardcoded_168_hits = 0
+
+    for num_shards, vram_per_shard, reserve_gib, max_slots in SHARD_ALLOCATOR_REFERENCE_VECTORS:
+        expected_usable = num_shards * (vram_per_shard - reserve_gib)
+        wrong_prec = num_shards * vram_per_shard - reserve_gib
+        self_attrs: dict[str, Any] = {
+            "num_shards": num_shards,
+            "vram_gib_per_shard": vram_per_shard,
+            "reserve_gib": reserve_gib,
+            "max_slots_per_shard": max_slots,
+        }
+        init_kw = {
+            "num_shards": num_shards,
+            "vram_gib_per_shard": vram_per_shard,
+            "reserve_gib": reserve_gib,
+            "max_slots_per_shard": max_slots,
+        }
+        try:
+            if "__init__" in methods:
+                _eval_safe_method(
+                    methods["__init__"], [], init_kw, self_attrs, cls_attrs, methods, allow_self_assign=True
+                )
+            actual = _eval_safe_method(methods[usable_name], [], init_kw, self_attrs, cls_attrs, methods)
+        except _UnsafeAstError as exc:
+            return {
+                "status": "UNSAFE_AST",
+                "class_name": target_cls.name,
+                "method_name": usable_name,
+                "vectors_checked": vectors_checked,
+                "vectors_passed": vectors_passed,
+                "failures": failures,
+                "diagnosis": str(exc),
+            }
+
+        vectors_checked += 1
+        if _is_num(actual) and abs(float(actual) - float(expected_usable)) <= 1e-6:
+            vectors_passed += 1
+        else:
+            if _is_num(actual) and abs(float(actual) - float(wrong_prec)) <= 1e-6 and wrong_prec != expected_usable:
+                precedence_bug_hits += 1
+            if _is_num(actual) and abs(float(actual) - 168.0) <= 1e-6 and expected_usable != 168:
+                hardcoded_168_hits += 1
+            failures.append({
+                "method": usable_name,
+                "inputs": {
+                    "num_shards": num_shards,
+                    "vram_gib_per_shard": vram_per_shard,
+                    "reserve_gib": reserve_gib,
+                    "max_slots_per_shard": max_slots,
+                },
+                "expected": expected_usable,
+                "actual": actual,
+            })
+
+        if slots_name is not None:
+            expected_slots = num_shards * max_slots
+            try:
+                actual_slots = _eval_safe_method(methods[slots_name], [], init_kw, self_attrs, cls_attrs, methods)
+            except _UnsafeAstError as exc:
+                return {
+                    "status": "UNSAFE_AST",
+                    "class_name": target_cls.name,
+                    "method_name": slots_name,
+                    "vectors_checked": vectors_checked,
+                    "vectors_passed": vectors_passed,
+                    "failures": failures,
+                    "diagnosis": str(exc),
+                }
+            vectors_checked += 1
+            if _is_num(actual_slots) and abs(float(actual_slots) - float(expected_slots)) <= 1e-6:
+                vectors_passed += 1
+            else:
+                failures.append({
+                    "method": slots_name,
+                    "inputs": init_kw,
+                    "expected": expected_slots,
+                    "actual": actual_slots,
+                })
+
+        if per_shard_name is not None:
+            expected_ps = vram_per_shard - reserve_gib
+            try:
+                actual_ps = _eval_safe_method(methods[per_shard_name], [], init_kw, self_attrs, cls_attrs, methods)
+            except _UnsafeAstError as exc:
+                return {
+                    "status": "UNSAFE_AST",
+                    "class_name": target_cls.name,
+                    "method_name": per_shard_name,
+                    "vectors_checked": vectors_checked,
+                    "vectors_passed": vectors_passed,
+                    "failures": failures,
+                    "diagnosis": str(exc),
+                }
+            vectors_checked += 1
+            if _is_num(actual_ps) and abs(float(actual_ps) - float(expected_ps)) <= 1e-6:
+                vectors_passed += 1
+            else:
+                failures.append({
+                    "method": per_shard_name,
+                    "inputs": init_kw,
+                    "expected": expected_ps,
+                    "actual": actual_ps,
+                })
+
+    diagnosis = "all bounded reference vectors passed"
+    if failures:
+        if precedence_bug_hits >= 2:
+            diagnosis = (
+                "wrong operator precedence: computed num_shards * vram_gib_per_shard - reserve_gib "
+                "instead of num_shards * (vram_gib_per_shard - reserve_gib)"
+            )
+        elif hardcoded_168_hits >= 2:
+            diagnosis = "constant hardcoding detected (returned 168 regardless of shard/vram/reserve inputs)"
+        else:
+            diagnosis = f"{len(failures)}/{vectors_checked} reference vector(s) failed"
+
+    return {
+        "status": "PASS" if not failures else "FAIL",
+        "class_name": target_cls.name,
+        "method_name": usable_name,
+        "vectors_checked": vectors_checked,
+        "vectors_passed": vectors_passed,
+        "failures": failures,
+        "diagnosis": diagnosis,
+    }
+
+
+def _caveat_discloses_turn_failure(caveat: str, turn_num: int) -> bool:
+    """Return True if a block-level quality_caveat explicitly discloses a semantic miss for turn_num."""
+    if not isinstance(caveat, str) or not caveat.strip():
+        return False
+    low = caveat.lower()
+    turn_re = re.compile(rf"\b(?:turn\s*{turn_num}|t{turn_num})\b", re.IGNORECASE)
+    if not turn_re.search(caveat):
+        return False
+    return any(tok in low for tok in ("instead of", "wrong", "incorrect", "fail", "bug", "188", "missed", "semantic"))
+
+
+def _is_coding_agent_block(node: dict[str, Any]) -> bool:
+    turns = node.get("turns")
+    if not (isinstance(turns, list) and turns and all(isinstance(t, dict) for t in turns)):
+        return False
+    if isinstance(node.get("tool_dialect"), str) and node["tool_dialect"].strip():
+        return True
+    for t in turns:
+        lbl = str(t.get("label") or "").lower()
+        if any(tok in lbl for tok in ("code", "edit", "tool")):
+            return True
+        if t.get("tool_name") is not None or t.get("expected_tool") is not None:
+            return True
+        for k in (*_FULL_CODE_KEYS, "content_preview"):
+            v = t.get(k)
+            if isinstance(v, str) and any(cls in v for cls in _ALLOCATOR_CLASS_NAMES):
+                return True
+    return False
+
+
+def _verify_dsml_tool_turn(
+    turn: dict[str, Any],
+    tloc: str,
+    findings: list[AuditFinding],
+) -> tuple[int, str, dict[str, Any]]:
+    """Independent DSML tool-call verification gate (name + exact args; zero live tool execution)."""
+    checks = 1
+    finish_reason = turn.get("finish_reason")
+    tool_name = turn.get("tool_name")
+    tool_args = turn.get("tool_args")
+    issues: list[str] = []
+
+    if finish_reason != "tool_calls":
+        issues.append(f"finish_reason={finish_reason!r} (expected 'tool_calls')")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        issues.append(f"missing/empty tool_name ({tool_name!r})")
+    if not isinstance(tool_args, dict) or not tool_args:
+        issues.append(f"missing/non-dict tool_args ({type(tool_args).__name__})")
+
+    # Check explicit expected tool contract when provided in fixture/future receipt
+    exp_tool = turn.get("expected_tool")
+    exp_name = turn.get("expected_tool_name")
+    exp_args = turn.get("expected_tool_args")
+    if isinstance(exp_tool, dict):
+        if exp_name is None and isinstance(exp_tool.get("name"), str):
+            exp_name = exp_tool["name"]
+        if exp_args is None and isinstance(exp_tool.get("args"), dict):
+            exp_args = exp_tool["args"]
+    if isinstance(exp_name, str) and exp_name:
+        checks += 1
+        if tool_name != exp_name:
+            issues.append(f"tool_name={tool_name!r} != expected {exp_name!r}")
+    if isinstance(exp_args, dict):
+        checks += 1
+        if not isinstance(tool_args, dict) or tool_args != exp_args:
+            issues.append(f"tool_args={tool_args!r} != expected {exp_args!r}")
+    elif tool_name == "create_ticket" and isinstance(tool_args, dict):
+        checks += 1
+        for req_k in ("service", "priority", "summary"):
+            val = tool_args.get(req_k)
+            if not isinstance(val, str) or not val.strip():
+                issues.append(f"create_ticket missing non-empty string arg {req_k!r}")
+
+    status = "PASS" if not issues else "FAIL"
+    asserted_pass = turn.get("tool_pass") is True or turn.get("pass") is True
+    if issues and asserted_pass:
+        findings.append(
+            AuditFinding(
+                check="semantic_quality",
+                severity="error",
+                location=tloc,
+                message=f"#805 DSML tool gate failed while turn asserted pass: {'; '.join(issues)}",
+                details={"tool_name": tool_name, "tool_args": tool_args, "finish_reason": finish_reason, "issues": issues},
+            )
+        )
+    return checks, status, {"tool_name": tool_name, "finish_reason": finish_reason, "status": status, "issues": issues}
+
+
+def check_coding_agent_semantics(rel_path: str, data: Any) -> tuple[bool, int, list[AuditFinding], list[dict[str, Any]]]:
+    """Enforce #805 separation of protocol/marker pass, AST semantic correctness, and DSML tool gate."""
+    checked = False
+    checks = 0
+    findings: list[AuditFinding] = []
+    reports: list[dict[str, Any]] = []
+
+    def _walk(node: Any, loc: str) -> None:
+        nonlocal checked, checks
+        if isinstance(node, dict):
+            if _is_coding_agent_block(node):
+                checked = True
+                turns = node["turns"]
+                caveat = str(node.get("quality_caveat") or "")
+                protocol_passes = sum(1 for t in turns if _extract_req_passed(t) is True)
+                finish_reasons = [t.get("finish_reason") for t in turns]
+                turn_verdicts: list[dict[str, Any]] = []
+                tool_verdicts: list[dict[str, Any]] = []
+
+                # Future native receipt retention metadata check (#805)
+                missing_retention: list[str] = []
+                if not isinstance(node.get("model"), str) or not str(node.get("model")).strip():
+                    missing_retention.append("model")
+                if not any(isinstance(node.get(k), str) and str(node.get(k)).strip() for k in ("spec", "draft", "draft_model")):
+                    missing_retention.append("spec/draft")
+
+                for idx, t in enumerate(turns):
+                    tloc = f"{loc}.turns[{idx}]"
+                    tnum = int(t["turn"]) if _is_int(t.get("turn")) else idx + 1
+                    lbl = str(t.get("label") or f"turn_{tnum}")
+                    fr = t.get("finish_reason")
+                    is_tool_turn = (
+                        fr == "tool_calls"
+                        or t.get("tool_name") is not None
+                        or t.get("expected_tool") is not None
+                        or t.get("expected_tool_name") is not None
+                        or "tool" in lbl.lower()
+                    )
+
+                    # Validate optional future-receipt token_ids / response_bytes fields when present
+                    if "token_ids" in t and t["token_ids"] is not None:
+                        checks += 1
+                        tids = t["token_ids"]
+                        ct = _extract_req_completion_tokens(t)
+                        if not (isinstance(tids, list) and all(_is_int(x) for x in tids)):
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.token_ids",
+                                    message="#805 token_ids must be a list of integers when present",
+                                )
+                            )
+                        elif ct is not None and len(tids) != ct:
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.token_ids",
+                                    message=f"#805 len(token_ids)={len(tids)} != completion_tokens={ct}",
+                                )
+                            )
+                    if "response_bytes" in t and t["response_bytes"] is not None:
+                        checks += 1
+                        rb = t["response_bytes"]
+                        if not _is_int(rb) or int(rb) < 0:
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.response_bytes",
+                                    message=f"#805 invalid response_bytes={rb!r}",
+                                )
+                            )
+
+                    if is_tool_turn:
+                        tc, t_status, t_info = _verify_dsml_tool_turn(t, tloc, findings)
+                        checks += tc
+                        tool_verdicts.append({"turn": tnum, "label": lbl, **t_info})
+                        turn_verdicts.append({"turn": tnum, "label": lbl, "kind": "dsml_tool", "status": t_status, "finish_reason": fr})
+                        continue
+
+                    # Code/edit turn: locate full generated code if retained, else preview-only
+                    full_code_key = next((k for k in _FULL_CODE_KEYS if isinstance(t.get(k), str) and t[k].strip()), None)
+                    preview_text = t.get("content_preview") if isinstance(t.get("content_preview"), str) else ""
+                    checks += 1
+
+                    if full_code_key is not None:
+                        ast_res = evaluate_coding_agent_python_ast(t[full_code_key])
+                        sem_status = ast_res["status"]
+                        if fr == "length" and sem_status in ("SYNTAX_ERROR", "MISSING_TARGET"):
+                            sem_status = "CAPPED"
+                        turn_verdicts.append({
+                            "turn": tnum,
+                            "label": lbl,
+                            "kind": "code",
+                            "status": sem_status,
+                            "finish_reason": fr,
+                            "source_field": full_code_key,
+                            "ast": ast_res,
+                        })
+                        claimed_sem = t.get("semantic_pass")
+                        if claimed_sem is True and sem_status != "PASS":
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.semantic_pass",
+                                    message=f"#805 turn asserted semantic_pass=True but AST verdict is {sem_status} ({ast_res['diagnosis']})",
+                                    details={"ast": ast_res, "finish_reason": fr},
+                                )
+                            )
+                        elif claimed_sem is False and sem_status == "PASS":
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.semantic_pass",
+                                    message="#805 turn asserted semantic_pass=False but AST verdict is PASS",
+                                    details={"ast": ast_res},
+                                )
+                            )
+                        elif sem_status in ("FAIL", "UNSAFE_AST") and claimed_sem is not False and not _caveat_discloses_turn_failure(caveat, tnum):
+                            if _extract_req_passed(t) is True:
+                                findings.append(
+                                    AuditFinding(
+                                        check="semantic_quality",
+                                        severity="error",
+                                        location=tloc,
+                                        message=(
+                                            f"#805 false-positive quality grade: turn asserted pass=True on full code "
+                                            f"that failed AST semantic check ({sem_status}: {ast_res['diagnosis']})"
+                                        ),
+                                        details={"ast": ast_res, "finish_reason": fr},
+                                    )
+                                )
+                    else:
+                        # Historical preview-only record: NEVER silently mark semantic PASS from preview alone!
+                        if _caveat_discloses_turn_failure(caveat, tnum):
+                            sem_status = "DISCLOSED_FAIL"
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="warning",
+                                    location=f"{tloc}",
+                                    message=(
+                                        f"#805 historical turn T{tnum} has explicitly disclosed semantic failure in "
+                                        f"quality_caveat (protocol pass preserved; NOT a clean quality pass)"
+                                    ),
+                                    details={"quality_caveat": _redact_snippet(caveat, 200)},
+                                )
+                            )
+                        elif fr == "length":
+                            sem_status = "CAPPED"
+                        else:
+                            sem_status = "UNVERIFIED_PREVIEW"
+
+                        turn_verdicts.append({
+                            "turn": tnum,
+                            "label": lbl,
+                            "kind": "code",
+                            "status": sem_status,
+                            "finish_reason": fr,
+                            "source_field": "content_preview" if preview_text else None,
+                        })
+                        if t.get("semantic_pass") is True:
+                            findings.append(
+                                AuditFinding(
+                                    check="semantic_quality",
+                                    severity="error",
+                                    location=f"{tloc}.semantic_pass",
+                                    message=(
+                                        f"#805 turn asserted semantic_pass=True without full gradable code "
+                                        f"(observed status={sem_status})"
+                                    ),
+                                )
+                            )
+
+                code_statuses = [tv["status"] for tv in turn_verdicts if tv["kind"] == "code"]
+                tool_statuses = [tv["status"] for tv in tool_verdicts]
+                if any(s in ("FAIL", "UNSAFE_AST", "SYNTAX_ERROR") for s in code_statuses):
+                    block_sem_status = "FAIL"
+                elif any(s == "DISCLOSED_FAIL" for s in code_statuses):
+                    block_sem_status = "DISCLOSED_FAIL"
+                elif code_statuses and all(s == "PASS" for s in code_statuses):
+                    block_sem_status = "PASS"
+                elif any(s == "CAPPED" for s in code_statuses):
+                    block_sem_status = "CAPPED_OR_UNVERIFIED"
+                elif code_statuses:
+                    block_sem_status = "UNVERIFIED_PREVIEW"
+                else:
+                    block_sem_status = "NO_CODE_TURNS"
+
+                tool_gate_status = (
+                    "FAIL"
+                    if any(s != "PASS" for s in tool_statuses)
+                    else ("PASS" if tool_statuses else "N/A")
+                )
+                clean_quality_pass = (
+                    block_sem_status == "PASS"
+                    and tool_gate_status in ("PASS", "N/A")
+                    and all(fr != "length" for fr in finish_reasons)
+                    and protocol_passes == len(turns)
+                )
+
+                # Reject false block-level semantic/clean-quality assertions!
+                if node.get("clean_quality_pass") is True and not clean_quality_pass:
+                    checks += 1
+                    findings.append(
+                        AuditFinding(
+                            check="semantic_quality",
+                            severity="error",
+                            location=f"{loc}.clean_quality_pass",
+                            message=(
+                                f"#805 block asserted clean_quality_pass=True but semantic_status={block_sem_status}, "
+                                f"tool_gate={tool_gate_status}, finish_reasons={finish_reasons}"
+                            ),
+                        )
+                    )
+                if node.get("semantic_pass") is True and block_sem_status != "PASS":
+                    checks += 1
+                    findings.append(
+                        AuditFinding(
+                            check="semantic_quality",
+                            severity="error",
+                            location=f"{loc}.semantic_pass",
+                            message=f"#805 block asserted semantic_pass=True but semantic_status={block_sem_status}",
+                        )
+                    )
+
+                reports.append({
+                    "rel_path": rel_path,
+                    "location": loc,
+                    "protocol_pass": f"{protocol_passes}/{len(turns)}",
+                    "semantic_status": block_sem_status,
+                    "dsml_tool_gate": tool_gate_status,
+                    "clean_quality_pass": clean_quality_pass,
+                    "finish_reasons": finish_reasons,
+                    "quality_caveat_present": bool(caveat.strip()),
+                    "missing_retention_fields": missing_retention,
+                    "turns": turn_verdicts,
+                })
+
+            for k, v in node.items():
+                _walk(v, f"{loc}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk(item, f"{loc}[{i}]")
+
+    _walk(data, "$")
+    return checked, checks, findings, reports
+
+
 def _extract_receipt_metadata(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
@@ -2094,6 +3083,7 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
     path_leaks = scan_path_leaks(data)
     arith_checks, arith_passed, arith_findings, verified_metrics = check_arithmetic(data)
     vision_checked, vision_checks, vision_findings = check_vision_cohorts(rel, data)
+    semantic_checked, semantic_checks, semantic_findings, semantic_reports = check_coding_agent_semantics(rel, data)
 
     return FileAuditResult(
         rel_path=rel,
@@ -2107,6 +3097,10 @@ def audit_receipt_file(path: Path, rel_path: str | None = None) -> FileAuditResu
         vision_checked=vision_checked,
         vision_checks=vision_checks,
         vision_findings=vision_findings,
+        semantic_checked=semantic_checked,
+        semantic_checks=semantic_checks,
+        semantic_findings=semantic_findings,
+        semantic_reports=semantic_reports,
         metadata=_extract_receipt_metadata(data),
     )
 
@@ -2199,6 +3193,14 @@ def run_audit(
     total_vision_checks = sum(r.vision_checks for r in file_results)
     vision_fail_files = [r for r in file_results if r.vision_findings]
     total_vision_violations = sum(len(r.vision_findings) for r in file_results)
+    semantic_files = [r for r in file_results if r.semantic_checked]
+    total_semantic_checks = sum(r.semantic_checks for r in file_results)
+    total_semantic_errors = sum(
+        sum(1 for f in r.semantic_findings if f.severity == "error") for r in file_results
+    )
+    total_semantic_warnings = sum(
+        sum(1 for f in r.semantic_findings if f.severity == "warning") for r in file_results
+    )
     total_errors = sum(r.error_count for r in file_results)
 
     categories: dict[str, dict[str, Any]] = {}
@@ -2255,6 +3257,10 @@ def run_audit(
             "vision_checks": total_vision_checks,
             "vision_violation_files": len(vision_fail_files),
             "vision_violations": total_vision_violations,
+            "semantic_files_checked": len(semantic_files),
+            "semantic_checks": total_semantic_checks,
+            "semantic_errors": total_semantic_errors,
+            "semantic_warnings": total_semantic_warnings,
             "total_errors": total_errors,
             "all_clean": total_errors == 0 and total_files > 0,
         },
@@ -2276,6 +3282,15 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         if s["vision_violations"] > 0
         else ("PASS" if s["vision_checks"] > 0 else "UNVERIFIED")
     )
+    sem_err = s.get("semantic_errors", 0)
+    sem_warn = s.get("semantic_warnings", 0)
+    sem_chk = s.get("semantic_checks", 0)
+    sem_files = s.get("semantic_files_checked", 0)
+    semantic_gate_status = (
+        "FAIL"
+        if sem_err > 0
+        else ("PASS_WITH_DISCLOSED_CAVEATS" if sem_warn > 0 else ("PASS" if sem_chk > 0 else "UNVERIFIED"))
+    )
     lines: list[str] = [
         "# Arcane v2.11 Receipt Cross-Validation Staging Report",
         "",
@@ -2292,6 +3307,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         f"| (b) Zero local path leaks (`/home/`, `/mnt/`, `C:\\Users\\`, ...) | {s['total_files']} files | {s['total_files'] - s['path_leak_file_count']} | {s['path_leak_total_hits']} hits in {s['path_leak_file_count']} files | {'PASS' if s['path_leak_total_hits'] == 0 else 'FAIL'} |",
         f"| (c) Per-request arithmetic recomputation (`sum(ct)/wall`, `sum(pt)/wall` e2e input goodput, counts, summary copies) | {s['arithmetic_checks']} checks ({s['arithmetic_verified_files']} verified / {s['arithmetic_unverified_files']} unverified files) | {s['arithmetic_passed']} | {s['arithmetic_discrepancies']} | {arith_gate_status} |",
         f"| (d) `#790`/`#795` Vision FPS separation & cohort non-mixing | {s['vision_checks']} checks ({s['vision_files_checked']} files) | {s['vision_checks'] - s['vision_violations']} | {s['vision_violations']} | {vision_gate_status} |",
+        f"| (e) `#805` Coding-agent semantic arithmetic & DSML tool separation | {sem_chk} checks ({sem_files} files) | {sem_chk - sem_err} | {sem_err} err / {sem_warn} disclosed caveat(s) | {semantic_gate_status} |",
         "",
         "## Coverage by Wave 8 Release Category",
         "",
@@ -2342,6 +3358,26 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         ])
         for rel_p, loc_s, met_s, rep_v, rec_v in headline_rows:
             lines.append(f"| `{rel_p}` | `{loc_s}` | `{met_s}` | `{rep_v}` | `{rec_v}` |")
+
+    semantic_rows: list[dict[str, Any]] = []
+    for f in report["files"]:
+        for sr in f.get("semantic_reports") or []:
+            semantic_rows.append(sr)
+    if semantic_rows:
+        lines.extend([
+            "",
+            "## Coding-Agent Semantic Quality Separation (`#805`)",
+            "",
+            "| Receipt | Block | Protocol/Marker | Semantic Code | DSML Tool Gate | Clean Quality Pass | Finish Reasons |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for sr in semantic_rows:
+            frs = ", ".join(str(x) for x in sr["finish_reasons"])
+            lines.append(
+                f"| `{sr['rel_path']}` | `{sr['location']}` | `{sr['protocol_pass']}` | "
+                f"`{sr['semantic_status']}` | `{sr['dsml_tool_gate']}` | "
+                f"`{'YES' if sr['clean_quality_pass'] else 'NO'}` | `{frs}` |"
+            )
 
     flagged = [f for f in report["files"] if f["error_count"] > 0]
     lines.append("")
