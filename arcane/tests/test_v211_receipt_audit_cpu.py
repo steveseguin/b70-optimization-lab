@@ -2095,7 +2095,7 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertIn("drift=0.000 GiB", md)
             self.assertIn("break-even al~4.7-4.8", md)
             self.assertIn("b24_03_SA diverged", md)
-            self.assertIn("without raw response_text retention", md)
+            self.assertIn("without raw response_text or per-method execution vector retention", md)
 
             base_ds = json.loads(ds_path.read_text(encoding="utf-8"))
             for label, mutate in (
@@ -2222,6 +2222,104 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 )
                 md_r = audit.render_summary_markdown(rep_r)
                 self.assertIn("summary-row internal consistency; no reconciled raw paired per-run arrays", md_r)
+
+    def test_wave_fw_four_6x_ast_verified_goodput_receipts_and_tampers(self) -> None:
+        """Wave FW: wire all 4 new 6x B70 AST-verified goodput receipts (Qwen4, Inkling, Muse, DSV4.1 EP6) + tampers."""
+        receipt_specs = (
+            (
+                "results/qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json",
+                "Qwen4-35B-A3B 6x B70 Burst & Chaos",
+                ("5,192.71 tok/s", "35.982 tasks/s", "4,324.82 tok/s", "total=144/144 ast_ok, rsn0=144/144"),
+            ),
+            (
+                "results/inkling-2-mini-6x-tp1-verified-goodput-turind8.json",
+                "Inkling-2-Mini 6x B70 Burst & Chaos",
+                ("2,182.65 tok/s", "6.036 tasks/s", "1,464.03 tok/s", "total=144/144 ast_ok, rsn0=0/144", "Card-4 anchor retains clipped response_preview"),
+            ),
+            (
+                "results/muse-6x-tp1-ast-verified-goodput-turind8.json",
+                "Muse 1.5 48-slot & 128K Lossless",
+                ("1,195.00 tok/s", "6.804 tasks/s", "1,092.19 tok/s", "total=144/144 ast_ok, rsn0=0/144", "vram_drift=0.000 GiB"),
+            ),
+            (
+                "results/dsv41-ep6-ast-verified-goodput-turind8.json",
+                "DeepSeek-V4.1 64-slot & Multi-slot",
+                ("487.30 tok/s", "3.199 tasks/s", "368.87 tok/s", "total=96/96 ast_ok, rsn0=96/96", "vram_drift=0.000 GiB"),
+            ),
+        )
+        pairs: list[tuple[Path, str]] = []
+        present: list[tuple[str, str, tuple[str, ...]]] = []
+        for rel, exp_cat, tokens in receipt_specs:
+            p = REPO_ROOT / rel
+            if p.is_file():
+                self.assertEqual(audit.classify_receipt(rel), exp_cat)
+                pairs.append((p, rel))
+                present.append((rel, exp_cat, tokens))
+        if not pairs:
+            self.skipTest("New 6x AST-verified goodput receipts not present in checkout")
+
+        rep = audit.run_audit(pairs, "wave-fw-ast-6x")
+        self.assertTrue(rep["summary"]["all_clean"], f"New 6x AST receipts must pass cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        md = audit.render_summary_markdown(rep)
+        hl_start = md.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+        hl_end = md.index("## Verified Release-Facing Headlines")
+        hl_section = md[hl_start:hl_end]
+        for rel, _, tokens in present:
+            self.assertIn(f"`{rel}`", hl_section)
+            for tok in tokens:
+                self.assertIn(tok, hl_section, f"{rel} missing expected token {tok!r}")
+            # Verify #805 c10/c11 honest scope disclosure (no raw per-reply source text retention)
+            self.assertIn("without raw per-reply source text", hl_section)
+            for line in hl_section.splitlines():
+                if line.startswith(f"| `{rel}` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        # Tamper fixtures on Qwen4, Inkling, Muse, and DSV4.1 EP6
+        q_path = REPO_ROOT / "results/qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json"
+        if q_path.is_file():
+            base_q = json.loads(q_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("qwen4_tamper_agg", lambda d: d["burst96_ast"].__setitem__("agg_decode_goodput_tok_s", 6000.0)),
+                ("qwen4_tamper_pass_tasks", lambda d: d["burst96_ast"].__setitem__("pass_only_tasks_per_s", 40.0)),
+                ("qwen4_tamper_ast_ok", lambda d: d["burst48_ast"].__setitem__("ast_ok_count", 47)),
+                ("qwen4_tamper_think_tag", lambda d: d["burst48_ast"].__setitem__("think_tag_count", 1)),
+                ("qwen4_tamper_rsn_empty_row", lambda d: d["burst48_ast"]["requests"][0].__setitem__("reasoning_chars", 12)),
+                ("qwen4_dup_req_id", lambda d: d["burst48_ast"]["requests"][1].__setitem__("request_id", d["burst48_ast"]["requests"][0]["request_id"])),
+                ("qwen4_tamper_fdinfo", lambda d: d["server_meta"].__setitem__("fdinfo_ready_total_gib", 99.0)),
+            ):
+                with self.subTest(qwen4_ast_mutation=label):
+                    mut = json.loads(json.dumps(base_q))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Mutation {label} must fail closed")
+
+        ink_path = REPO_ROOT / "results/inkling-2-mini-6x-tp1-verified-goodput-turind8.json"
+        if ink_path.is_file():
+            base_i = json.loads(ink_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("inkling_tamper_strict_rsn0", lambda d: d["burst96_s16"].__setitem__("strict_rsn0_pass_count", 96)),
+                ("inkling_tamper_card4_rsn", lambda d: d["part1_card4_thinking_off_anchor"]["cases"]["1a_reasoning_effort_none"].__setitem__("reasoning_empty", True)),
+            ):
+                with self.subTest(inkling_ast_mutation=label):
+                    mut = json.loads(json.dumps(base_i))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Mutation {label} must fail closed")
+
+        ds_path = REPO_ROOT / "results/dsv41-ep6-ast-verified-goodput-turind8.json"
+        if ds_path.is_file():
+            base_d = json.loads(ds_path.read_text(encoding="utf-8"))
+            for label, mutate in (
+                ("dsv41_tamper_burst64_agg", lambda d: d["burst64_ast"].__setitem__("agg_decode_goodput_tok_s", 550.0)),
+                ("dsv41_tamper_strict_rsn0", lambda d: d["burst64_ast"].__setitem__("strict_rsn0_pass_count", 63)),
+                ("dsv41_malformed_row", lambda d: d["burst32_ast"]["requests"].__setitem__(0, "bad")),
+            ):
+                with self.subTest(dsv41_ast_mutation=label):
+                    mut = json.loads(json.dumps(base_d))
+                    mutate(mut)
+                    _, _, fm, _ = audit.check_arithmetic(mut)
+                    self.assertGreater(len(fm), 0, f"Mutation {label} must fail closed")
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

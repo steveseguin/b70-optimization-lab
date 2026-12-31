@@ -3685,6 +3685,22 @@ def _check_burst_requests_extra(
         else:
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.reasoning_empty_count", message=f"reasoning_empty_count={b['reasoning_empty_count']!r} != recomputed {recomp_rsn}"))
 
+    if b.get("strict_rsn0_pass_count") is not None:
+        recomp_strict_rsn0 = sum(1 for r in reqs if r.get("strict_rsn0_pass") is True)
+        stats["checks"] += 1
+        if _is_int(b["strict_rsn0_pass_count"]) and int(b["strict_rsn0_pass_count"]) == recomp_strict_rsn0:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.strict_rsn0_pass_count", message=f"strict_rsn0_pass_count={b['strict_rsn0_pass_count']!r} != recomputed {recomp_strict_rsn0}"))
+
+    if b.get("think_tag_count") is not None:
+        recomp_think_tag = sum(1 for r in reqs if r.get("has_think_tag") is True)
+        stats["checks"] += 1
+        if _is_int(b["think_tag_count"]) and int(b["think_tag_count"]) == recomp_think_tag:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.think_tag_count", message=f"think_tag_count={b['think_tag_count']!r} != recomputed {recomp_think_tag}"))
+
     if b.get("ast_ok_count") is not None:
         recomp_ast = sum(1 for r in reqs if r.get("ast_ok") is True)
         stats["checks"] += 1
@@ -3692,6 +3708,17 @@ def _check_burst_requests_extra(
             stats["passed"] += 1
         else:
             findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.ast_ok_count", message=f"ast_ok_count={b['ast_ok_count']!r} != recomputed {recomp_ast}"))
+
+    # Per-row reasoning_empty vs reasoning_chars consistency check
+    for idx, r in enumerate(reqs):
+        rc = r.get("reasoning_chars")
+        re_flag = r.get("reasoning_empty")
+        if _is_int(rc) and isinstance(re_flag, bool):
+            stats["checks"] += 1
+            if re_flag == (int(rc) == 0):
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{bloc}.requests[{idx}].reasoning_empty", message=f"reasoning_empty={re_flag} contradicts reasoning_chars={rc}"))
 
     pass_reqs = [r for r in reqs if r.get("pass") is True]
     pass_ct = sum(int(r["completion_tokens"]) for r in pass_reqs if _is_int(r.get("completion_tokens")))
@@ -3881,6 +3908,59 @@ def _check_lfm25_dspark_6x_verified_goodput_block(
                     _verify_close(float(st["al"]), (int(accepted) + int(steps)) / int(steps), 0.002, f"{cloc}.al", "dspark_accept_length", f"({accepted}+{steps})/{steps}", stats, findings, verified)
 
 
+def _check_6x_ast_verified_goodput_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile 6x B70 AST-verified goodput receipts (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)."""
+    # Avoid double-checking the LFM2.5 DSpark 6x receipt handled by _check_lfm25_dspark_6x_verified_goodput_block.
+    if isinstance(node.get("terse_burst24_suite_meta"), dict):
+        return
+    ast_bursts = [
+        (k, v)
+        for k, v in node.items()
+        if str(k).startswith("burst")
+        and isinstance(v, dict)
+        and isinstance(v.get("requests"), list)
+        and "ast_ok_count" in v
+    ]
+    if not ast_bursts:
+        return
+
+    for meta_k in ("server_meta", "part1_card4_thinking_off_anchor", "part2_6x_s8_meta", "part3_6x_s16_meta"):
+        mv = node.get(meta_k)
+        if isinstance(mv, dict):
+            _check_fdinfo_total(mv, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.{meta_k}", stats, findings, verified)
+
+    p1 = node.get("part1_card4_thinking_off_anchor")
+    if isinstance(p1, dict) and isinstance(p1.get("cases"), dict):
+        for ck, cv in p1["cases"].items():
+            if not isinstance(cv, dict):
+                continue
+            cloc = f"{loc}.part1_card4_thinking_off_anchor.cases.{ck}"
+            rc, re_flag = cv.get("reasoning_chars"), cv.get("reasoning_empty")
+            if _is_int(rc) and isinstance(re_flag, bool):
+                stats["checks"] += 1
+                if re_flag == (int(rc) == 0):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.reasoning_empty", message=f"reasoning_empty={re_flag} contradicts reasoning_chars={rc}"))
+            ast_v = cv.get("ast_verdict")
+            if isinstance(ast_v, dict) and ast_v.get("status") == "PASS":
+                vc, vp = ast_v.get("vectors_checked"), ast_v.get("vectors_passed")
+                stats["checks"] += 1
+                if _is_int(vc) and _is_int(vp) and int(vc) > 0 and int(vp) == int(vc):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{cloc}.ast_verdict", message=f"AST PASS requires vectors_passed==vectors_checked>0 (got {vp!r}/{vc!r})"))
+
+    for bk, bv in ast_bursts:
+        _check_burst_requests_extra(bv, f"{loc}.{bk}", stats, findings, verified)
+
+
 def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict[str, Any]]]:
     """Walk JSON and independently recompute per-request aggregates, counts, speedups, and paired headline summaries."""
     stats = {"checks": 0, "passed": 0}
@@ -3950,6 +4030,7 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_lfm25_burst_and_dspark_ab_block(node, loc, stats, findings, verified)
             _check_lfm25_wavefq_fr_thinking_off_block(node, loc, stats, findings, verified)
             _check_lfm25_dspark_6x_verified_goodput_block(node, loc, stats, findings, verified)
+            _check_6x_ast_verified_goodput_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
                 _walk(v, f"{loc}.{k}")
@@ -6484,8 +6565,8 @@ def extract_wave8_highlights(
         ]
         if not q_exp.get("all_rows_code_retained"):
             cav_parts.append(
-                f"explicit-spec burst records ast_ok={q_exp.get('ast_pass_n')}/{q_exp.get('total')} without raw response_text retention; "
-                "terse burst rows are heuristic stop/length only"
+                f"#805 explicit-spec burst is a separate detailed class-prompt workload recording ast_ok={q_exp.get('ast_pass_n')}/{q_exp.get('total')} "
+                "without raw response_text or per-method execution vector retention; terse burst rows are heuristic stop/length only"
             )
         highlights.append({
             "group": "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
@@ -6494,6 +6575,130 @@ def extract_wave8_highlights(
             "summary": "; ".join(s_parts),
             "caveat": "; ".join(cav_parts),
         })
+
+    # 4b-iv. 6x B70 Pure-AST Verified Goodput Table (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)
+    if not isinstance(data.get("terse_burst24_suite_meta"), dict):
+        ast_bursts = [
+            (k, v)
+            for k, v in data.items()
+            if str(k).startswith("burst")
+            and isinstance(v, dict)
+            and isinstance(v.get("requests"), list)
+            and "ast_ok_count" in v
+        ]
+        if ast_bursts:
+            model_s = str(data.get("model") or "")
+            m_low = model_s.lower()
+            if "qwen4" in m_low or "qwen4" in name_low:
+                grp = "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)"
+                lbl = "6x TP1 Pure-AST Verified Goodput (s8, DBlaze-V4)"
+            elif "inkling" in m_low or "inkling" in name_low:
+                grp = "Inkling-2-Mini (6x B70 Burst & Chaos)"
+                lbl = "6x TP1 AST-Verified Goodput (s8/s16) & Card-4 #813"
+            elif "muse" in m_low or "muse" in name_low:
+                grp = "Muse-Glimmer-1.5 Multi-GPU & Chaos"
+                lbl = "6x TP1 Pure-AST Verified Goodput (s8, kv=f16)"
+            elif "deepseek" in m_low or "dsv41" in name_low:
+                grp = "DeepSeek-V4.1 (6x EP6 & 4x EP4)"
+                lbl = "6x EP6 748B Pure-AST Verified Goodput (s64, fp4 KV)"
+            else:
+                grp = "6x B70 Pure-AST Verified Goodput"
+                lbl = _sanitize_md_text(f"6x B70 AST-Verified Goodput ({model_s or Path(rel_path).stem})", 64)
+
+            s_parts: list[str] = []
+            cav_parts: list[str] = []
+            tot_reqs = 0
+            tot_ast = 0
+            tot_rsn0 = 0
+            tot_think_tags = 0
+            all_code_retained = True
+            has_strict_rsn0_field = False
+            tot_strict_rsn0 = 0
+
+            # Optional Card-4 #813 anchor (e.g. Inkling-2-Mini)
+            p1_anc = data.get("part1_card4_thinking_off_anchor")
+            if isinstance(p1_anc, dict) and isinstance(p1_anc.get("cases"), dict):
+                cases = p1_anc["cases"]
+                off_c = [c for c in cases.values() if isinstance(c, dict) and c.get("expect_thinking_off") is True]
+                ctrl_c = [c for c in cases.values() if isinstance(c, dict) and c.get("expect_thinking_off") is False]
+                off_ast = sum(
+                    1 for c in off_c
+                    if isinstance(c.get("ast_verdict"), dict) and c["ast_verdict"].get("status") == "PASS"
+                )
+                if off_c and ctrl_c:
+                    o0, c0 = off_c[0], ctrl_c[0]
+                    s_parts.append(
+                        f"Card-4 #813: {off_ast}/{len(off_c)} off-aliases AST PASS (ct {o0.get('completion_tokens')} vs ctrl {c0.get('completion_tokens')}, "
+                        f"rsn_chars {o0.get('reasoning_chars')} vs {c0.get('reasoning_chars')})"
+                    )
+
+            for bk, bv in ast_bursts:
+                qb = _burst_quality_stats(bv)
+                n_b = qb["total"] or 0
+                tot_reqs += n_b
+                tot_ast += qb["ast_pass_n"]
+                rsn0_n = int(bv["reasoning_empty_count"]) if _is_int(bv.get("reasoning_empty_count")) else 0
+                tot_rsn0 += rsn0_n
+                if _is_int(bv.get("think_tag_count")):
+                    tot_think_tags += int(bv["think_tag_count"])
+                if _is_int(bv.get("strict_rsn0_pass_count")):
+                    has_strict_rsn0_field = True
+                    tot_strict_rsn0 += int(bv["strict_rsn0_pass_count"])
+                if not qb["all_rows_code_retained"]:
+                    all_code_retained = False
+                po_s = f"{_fmt_num(qb['pass_only_tok_s'])} tok/s" if qb["pass_only_tok_s"] is not None else "unknown"
+                pt_s = f"{qb['pass_tasks_s']:.3f} tasks/s" if qb["pass_tasks_s"] is not None else "unknown"
+                s_parts.append(
+                    f"{bk}={_fmt_num(bv.get('agg_decode_goodput_tok_s'))} tok/s total / {po_s} pass-only "
+                    f"({pt_s}, ast_ok={qb['ast_pass_n']}/{n_b}, rsn0={rsn0_n}/{n_b}, "
+                    f"usr_p50={_fmt_num(bv.get('per_user_decode_p50_tok_s'))} tok/s, TTFT p95={_fmt_num(bv.get('ttft_p95_ms'))} ms)"
+                )
+
+            sig_bits: list[str] = []
+            for mk in ("server_meta", "part2_6x_s8_meta", "part3_6x_s16_meta"):
+                mv = data.get(mk)
+                if isinstance(mv, dict) and isinstance(mv.get("sigterm"), dict) and _is_num(mv["sigterm"].get("sigterm_to_exit_s")):
+                    sig_bits.append(f"{float(mv['sigterm']['sigterm_to_exit_s']):.3f}s")
+            hyg = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
+            s_parts.append(
+                f"total={tot_ast}/{tot_reqs} ast_ok, rsn0={tot_rsn0}/{tot_reqs}, think_tags={tot_think_tags}"
+                + (f", SIGTERM={'/'.join(sig_bits)}" if sig_bits else "")
+                + f", faults={hyg.get('journal_fault_delta', 0)}"
+            )
+
+            # VRAM drift across bursts sharing a single server_meta
+            if isinstance(data.get("server_meta"), dict) and len(ast_bursts) >= 2:
+                v0 = ast_bursts[0][1].get("fdinfo_after_total_gib")
+                v1 = ast_bursts[-1][1].get("fdinfo_after_total_gib")
+                if _is_num(v0) and _is_num(v1):
+                    s_parts.append(f"vram_drift={float(v1) - float(v0):.3f} GiB")
+
+            # #805 c10/c11 honest scope & thinking-off disclosures
+            if not all_code_retained:
+                cav_parts.append(
+                    "#805 short templated Python class AST workload (ast.parse+class-name checks; "
+                    "rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; "
+                    "different prompt suite from prior heuristic/capped runs)"
+                )
+            if isinstance(data.get("thinking_off_disclosure"), str) and data["thinking_off_disclosure"].strip():
+                cav_parts.append(_sanitize_md_text(data["thinking_off_disclosure"], 220))
+            elif has_strict_rsn0_field and tot_strict_rsn0 < tot_reqs:
+                cav_parts.append(f"strict_rsn0={tot_strict_rsn0}/{tot_reqs} (non-zero reasoning_content; 0 <think> leaks)")
+            if isinstance(p1_anc, dict) and isinstance(p1_anc.get("cases"), dict):
+                any_preview_only = any(
+                    isinstance(c, dict) and "response_preview" in c and not isinstance(c.get("response_text"), str)
+                    for c in p1_anc["cases"].values()
+                )
+                if any_preview_only:
+                    cav_parts.append("Card-4 anchor retains clipped response_preview (not full source text)")
+
+            highlights.append({
+                "group": grp,
+                "rel_path": rel_path,
+                "label": lbl,
+                "summary": "; ".join(s_parts),
+                "caveat": "; ".join(cav_parts),
+            })
 
     # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos; #805 c8 AST vs heuristic separation)
     arms_6x = data.get("arms")
