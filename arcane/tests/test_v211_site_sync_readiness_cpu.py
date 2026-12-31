@@ -18,9 +18,13 @@ Verifies without touching any site HTML, README, CLI version, or release tags:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -211,6 +215,141 @@ class TestV211SiteSyncReadiness(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 sync.render_page(bad, "minicpm-o.html", v211_manifest)
+
+    def test_temp_copy_wave8_v211_sync_write_dry_run_end_to_end(self) -> None:
+        """Wave FX: full temp-directory sync_arcane_site_data.py --write dry-run with synthetic v2.11 receipt.
+
+        Copies real site pages and receipt inputs into an isolated temp directory (never mutating real repo files),
+        adds a synthetic `arcane-v2.11-universal-release-receipts.json`, runs `--check` -> `--write` -> `--check`
+        -> idempotent `--write` -> `check_site_freshness.py`, and verifies strict JSON + updated markers.
+        """
+        sync_script = ROOT / "tools" / "sync_arcane_site_data.py"
+        freshness_script = ROOT / "tools" / "check_site_freshness.py"
+
+        # Snapshot real repo checksums before the test to prove zero mutations to tracked site files.
+        real_tracked = [ROOT / sync.MANIFEST] + [ROOT / p for p in sync.PAGES if (ROOT / p).is_file()]
+        real_before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in real_tracked}
+
+        v211_order = sync.receipt_order(Path("arcane-v2.11-universal-release-receipts.json"))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # 1. Copy all pre-v2.11 release receipts so this dry-run survives both pre-bump and post-bump checkouts (#798).
+            notes_dst = tmp / "docs" / "release-notes"
+            notes_dst.mkdir(parents=True)
+            for src in sorted((ROOT / "docs" / "release-notes").glob("arcane-*-receipts.json"), key=sync.receipt_order):
+                if sync.receipt_order(src) < v211_order:
+                    shutil.copy2(src, notes_dst / src.name)
+
+            # 2. Copy supporting metadata, native worker & recent source inputs, CLI catalog, and real site pages.
+            for rel in (
+                "arcane/README.md",
+                "cli/b70_cli/catalog.py",
+                sync.MANIFEST,
+                *sync.PAGES,
+                sync.recent.MUSE,
+                *(f"data/inference-results/{d}.json" for d in sync.recent.EP6),
+                sync.native.SUITE,
+            ):
+                src_p = ROOT / rel
+                if src_p.is_file():
+                    dst_p = tmp / rel
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_p, dst_p)
+            for folder in (sync.native.FOLDER, sync.native.GLIMMER):
+                src_dir = ROOT / folder
+                if src_dir.is_dir():
+                    shutil.copytree(src_dir, tmp / folder)
+
+            # 3. Write a realistic synthetic Wave 8 v2.11 universal release receipt in the temp copy.
+            synth_rel = "docs/release-notes/arcane-v2.11-universal-release-receipts.json"
+            synth_receipt = {
+                "wave": "Wave-8",
+                "version": "v2.11-universal",
+                "timestamp_utc": "2026-12-31T06:00:00Z",
+                "status": "passed",
+                "release_state": "dry-run synthetic v2.11 staging receipt",
+                "total_new_gpu_faults": 0,
+                "tag": "arcane-v2.11-universal",
+                "commit": "deadbeef01",
+                "notes": "Synthetic offline Wave 8 dry-run receipt for sync_arcane_site_data.py readiness verification.",
+            }
+            synth_path = tmp / synth_rel
+            synth_bytes = (json.dumps(synth_receipt, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            synth_path.write_bytes(synth_bytes)
+            synth_sha = hashlib.sha256(synth_bytes).hexdigest()
+
+            def _run_tool(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-B", str(script), "--root", str(tmp), *args],
+                    cwd=tmp,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            # 4. Pre-write --check MUST detect stale manifest & marked pages.
+            pre_chk = _run_tool(sync_script, "--check")
+            self.assertEqual(pre_chk.returncode, 1, f"Expected stale exit 1, got: {pre_chk.stdout} {pre_chk.stderr}")
+            self.assertIn("Stale Arcane data:", pre_chk.stderr)
+            self.assertNotIn("Traceback", pre_chk.stderr)
+
+            # 5. --write MUST succeed cleanly with 0 errors and update manifest + marked site pages.
+            wr = _run_tool(sync_script, "--write")
+            self.assertEqual(wr.returncode, 0, f"sync --write failed:\nSTDOUT:{wr.stdout}\nSTDERR:{wr.stderr}")
+            self.assertIn("OK: v2.11 Wave-8", wr.stdout)
+            self.assertNotIn("Traceback", wr.stderr)
+
+            # 6. Validate generated manifest strictly (no NaN/Inf, exact v2.11 fields & receipt SHA-256).
+            def _no_nonfinite(tok: str) -> None:
+                raise ValueError(f"Non-finite constant: {tok}")
+
+            gen_manifest = json.loads(
+                (tmp / sync.MANIFEST).read_text(encoding="utf-8"),
+                parse_constant=_no_nonfinite,
+            )
+            self.assertEqual(gen_manifest["version"], "v2.11")
+            self.assertEqual(gen_manifest["wave"], "Wave-8")
+            self.assertEqual(gen_manifest["date"], "2026-12-31")
+            self.assertEqual(gen_manifest["commit"], "deadbeef01")
+            self.assertEqual(gen_manifest["latest_receipt"], synth_rel)
+            self.assertEqual(gen_manifest["sources"][-1]["path"], synth_rel)
+            self.assertEqual(gen_manifest["sources"][-1]["sha256"], synth_sha)
+            for req_key in ("release", "native", "recent", "architectures", "lab", "multimodal", "coverage"):
+                self.assertIn(req_key, gen_manifest, f"Generated v2.11 manifest missing {req_key}")
+
+            # 7. Verify ARCANE_LIVE_DATA markers / embedded benchmark JSON updated on real page copies.
+            updated_marker_pages = 0
+            for page_name in sync.PAGES:
+                p = tmp / page_name
+                if not p.is_file():
+                    continue
+                txt = p.read_text(encoding="utf-8")
+                if "ARCANE_LIVE_DATA:" in txt or "arcane-live-benchmarks" in txt.lower():
+                    updated_marker_pages += 1
+                    self.assertIn("v2.11", txt, f"{page_name} markers did not update to v2.11")
+            self.assertGreater(updated_marker_pages, 0, "Expected at least one marked site page to update")
+
+            # 8. Post-write --check MUST pass with exit 0, and a second --write MUST be byte-idempotent.
+            post_chk = _run_tool(sync_script, "--check")
+            self.assertEqual(post_chk.returncode, 0, f"post-write --check failed: {post_chk.stdout} {post_chk.stderr}")
+
+            snap_targets = [tmp / sync.MANIFEST] + [tmp / p for p in sync.PAGES if (tmp / p).is_file()]
+            snap_before = {p: p.read_bytes() for p in snap_targets}
+            wr2 = _run_tool(sync_script, "--write")
+            self.assertEqual(wr2.returncode, 0, wr2.stdout + wr2.stderr)
+            self.assertNotIn("Updated ", wr2.stdout)
+            self.assertEqual(snap_before, {p: p.read_bytes() for p in snap_targets})
+
+            # 9. check_site_freshness.py (non-strict, since unmarked prose still references v2.10) MUST pass with 0 errors.
+            fr = _run_tool(freshness_script)
+            self.assertEqual(fr.returncode, 0, f"check_site_freshness failed:\nSTDOUT:{fr.stdout}\nSTDERR:{fr.stderr}")
+            self.assertIn("OK: Arcane v2.11 Wave-8", fr.stdout)
+
+        # 10. Confirm real repo working tree was NEVER touched.
+        real_after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in real_tracked}
+        self.assertEqual(real_before, real_after)
 
 
 if __name__ == "__main__":
