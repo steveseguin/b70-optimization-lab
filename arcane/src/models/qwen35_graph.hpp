@@ -46,6 +46,7 @@
 #include "ptq10_ops.hpp"
 #include "xe2_ptq1.hpp"   // Wave-16M: register-tiled PTQ1_0 projection (B70_PTQ1_FAST, default on)
 #include "hc_glue.hpp"
+#include "qwen35_host_cache_policy.hpp"
 #include "qwen35_kv_growth.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
@@ -1343,6 +1344,7 @@ public:
         conv_dim_loc = 2 * qk_dim + v_dim_loc;
         load_prism_metadata(gguf);
         record_model_weights(gguf);
+        think_tail_tokens_ = qwen35_hc::scan_gguf_think_tail_tokens(gguf.file.data, gguf.file.size, cfg.vocab_size);
         planar_on  = !has_prism && env_flag("B70_QWEN35_PLANAR", true);
         fuse_gu_on = !has_prism && env_flag("B70_QWEN35_FUSE_GU", true);
         const bool shard_shexp_on = env_flag("B70_QWEN35_SHEXP_SHARD", true);
@@ -2019,6 +2021,7 @@ public:
             devs[r].q.wait_and_throw();
         }
         hc.on_reset();
+        last_cut_len_ = 0;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (paged_kv()) kv_growth_.reset(); // all queues drained above, stable VA survives
 #endif
@@ -2265,6 +2268,7 @@ public:
         set_weight_quality_layout(static_cast<QualityMode>(mode));
         quality_mode = static_cast<QualityMode>(mode);
         hc.last_prompt_snapshot_len = 0;
+        last_cut_len_ = 0;
         return true;
     }
 
@@ -2274,7 +2278,10 @@ public:
     // GDN layer's conv1d window (conv_dim_loc x 3) and SSM state matrix (hv_local x S x S). GDN state is only
     // valid at exactly pos, which the shared full-prefix match guarantees.
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
+    // Snapshot before the think tail of the generation prompt (qwen35_host_cache_policy.hpp).
+    qwen35_hc::ThinkTailTokens think_tail_tokens_{};
+    size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); last_cut_len_ = 0; }
     bool supports_host_prefill() const override {
         return hc.active(1) || vision_ || minicpmo_vision_ || minicpmo_audio_;
     }
@@ -2287,6 +2294,7 @@ public:
         last_hidden_valid_ = last_logits_valid_ = false;   // a full host-cache hit evaluates no row
         require_valid_weight_layout();
         set_last_prefill_cancelled(false);
+        last_cut_len_ = 0;
         if (!tokens || n == 0) { hc.last = {}; return -1; }
         if (n > static_cast<size_t>(max_ctx - cur_pos))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
@@ -2309,9 +2317,10 @@ public:
         const int chunk_cap = max_prefill_chunk();
         // Host-cache prefixes hold K/V of 1D positions only: Canvas M-RoPE neither restores nor saves one.
         // With a Talker loaded, restored rows would carry no hidden states either.
-        if (!has_picture && !canvas_mrope_on_ && !tts_) return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);
+        if (!has_picture && !canvas_mrope_on_ && !tts_) return qwen35_prefill(tokens, n, max_chunk, chunk_cap);
 
         hc.invalidate();
+        last_cut_len_ = 0;
         const size_t chunk_size = std::clamp(max_chunk, 1, chunk_cap);
         int32_t next_tok = -1;
         size_t off = 0;
@@ -2331,7 +2340,7 @@ public:
     void finish_request() override {
         // With a Talker the serve loop never restores a prefix (its rows would have no hidden states): save none either.
         if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) {
-            const size_t prot = hc.last_prompt_snapshot_len;
+            const size_t prot = last_cut_len_ ? last_cut_len_ : hc.last_prompt_snapshot_len;
             double finish_keep_ms = 0.0;
             const double t0 = now_s();
             if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
@@ -2739,6 +2748,7 @@ public:
             for (const auto& span : spans) require_row_mode(span.key, span.is_audio);
             if (canvas_mrope_on_) {
                 hc.invalidate();
+                last_cut_len_ = 0;
                 canvas_commit.next = canvas_planner_;
                 size_t next_span = 0;
                 auto row_at = [&](int m) -> MiniCpmOCanvasRows::Row {
@@ -2783,6 +2793,7 @@ public:
                 if (!spans.empty()) {
                     last_prefill_had_picture_ = true;
                     hc.invalidate();
+                    last_cut_len_ = 0;
                     for (int r = 0; r < tp; ++r) write_registered_picture_rows(r, spans);
                 }
                 if (rope3d) {
@@ -3922,6 +3933,7 @@ public:
             throw std::logic_error("Qwen35: recurrent snapshot size changed");
         last_hidden_valid_ = last_logits_valid_ = mtp_h_valid_ = false;
         hc.invalidate();   // its token history no longer matches the sequence
+        last_cut_len_ = 0;
         auto& rk = ranks[0];
         if (snapshot.d_state) {
             copy_recurrent_state_dev(snapshot.d_state, /*to_device=*/true, /*zero_qk_arrive=*/true);
@@ -3971,12 +3983,134 @@ public:
             canvas_planner_.reset(cur_pos);
         }
         hc.invalidate();   // rows of both position schemes must never share one cached prefix
+        last_cut_len_ = 0;
         canvas_mrope_on_ = enable;
     }
     bool canvas_mrope_enabled() const override { return canvas_mrope_on_; }
     int canvas_stream_pos() const override { return canvas_mrope_on_ ? canvas_planner_.stream_pos() : cur_pos; }
 
 private:
+    // hc_glue::prefill plus one snapshot at the cut before the think tail, which the next turn's prompt still contains.
+    // Only for prefill_tokens(), which has already checked the prompt and cleared the per-request state.
+    int32_t qwen35_prefill(const int32_t* tokens, size_t n, int max_chunk, int chunk_cap) {
+        last_cut_len_ = 0;
+        const int cur = current_pos();
+        const size_t prev_prompt_len = (cur == 0) ? 0 : hc.last_prompt_snapshot_len;
+        // Clears both lengths on a cancel or an exception, so finish_request() never protects a stale cut or prompt.
+        struct CutGuard {
+            size_t& cut;
+            size_t& prompt;
+            size_t prompt_len = 0;
+            bool commit = false;
+            ~CutGuard() {
+                if (!commit) cut = 0;
+                prompt = commit ? prompt_len : 0;
+            }
+        } cut_guard{last_cut_len_, hc.last_prompt_snapshot_len};
+        const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
+        // Note: splitting at derived_cut changes final-chunk M on cold prefill in Lossless mode (same chunk-geometry
+        // trade-off as warm restores and Wave #817 lfm3_graph.hpp). Under pure-FP32 (M-dependent accelerators off),
+        // split vs unsplit is bit-exact; live Lossless f16 4K verified exact token parity across 4/4 turns.
+        const size_t derived_cut =
+            (hc.active(1) && cur == 0)
+                ? qwen35_hc::derive_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens()) : 0;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (hc.active(1) && cur == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    hc_glue::restore_snapshot(*this, *hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        hc.last.restored = restored;
+                        hc.last.evaluated = 0;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
+            }
+        }
+        // Protect the cut only while its entry is still saved: an evicted one falls back to last_prompt_snapshot_len.
+        if (derived_cut > 0) {
+            if (restored == derived_cut) {
+                last_cut_len_ = derived_cut;
+            } else if (restored > derived_cut) {
+                const HostCacheEntry* cut_hit = hc.cache.find_longest_prefix(
+                    hc_key(), tokens, derived_cut, /*touch=*/true, /*allow_exact_without_next=*/true);
+                if (cut_hit && cut_hit->tokens.size() == derived_cut) last_cut_len_ = derived_cut;
+            }
+        }
+        cut_guard.prompt_len = (cur == 0) ? restored : prev_prompt_len;
+        if (restored < n) {
+            struct FutureGuard {
+                Qwen35Graph& g;
+                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+            } guard{*this};
+            const size_t cut = (derived_cut > restored) ? derived_cut : 0;   // 0 too when restored from the cut itself
+            size_t off = restored;
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
+                const size_t step = qwen35_hc::next_prefill_chunk_len(off, n, static_cast<size_t>(eff_chunk), cut);
+                const bool is_last = (off + step == n);
+                const size_t rem = n - (off + step);
+                set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                              ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+                next_tok = forward_chunk(tokens + off, static_cast<int>(step), is_last);
+                off += step;
+                if (cut > 0 && off == cut && hc.active(1) && !cancel_requested() &&
+                    static_cast<size_t>(current_pos()) == cut) {
+                    const double t0 = now_s();
+                    bool cut_already = false;
+                    const bool cut_saved =
+                        hc_glue::save_snapshot(*this, /*next_tok=*/-1, /*protected_prefix_len=*/0, &cut_already);
+                    if (cut_saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    if (cut_saved || cut_already) {
+                        last_cut_len_ = derived_cut;
+                        cut_guard.prompt_len = derived_cut;
+                    }
+                }
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, current_pos()) stay live on the device. No snapshot: its D2H copy would delay the reply.
+                set_last_prefill_cancelled(true);
+                hc.last.restored = restored;
+                hc.last.evaluated = off - restored;
+                return -1;
+            }
+            // A sampled or constrained pick is never stored (next_tok = -1), as in hc_glue::prefill.
+            if (hc.active(1) && static_cast<size_t>(current_pos()) == static_cast<size_t>(cur) + n) {
+                const double t0 = now_s();
+                bool already_present = false;
+                const bool saved =
+                    hc_glue::save_snapshot(*this, sampling ? -1 : next_tok, last_cut_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                if (saved || already_present) cut_guard.prompt_len = static_cast<size_t>(current_pos());
+            }
+        }
+        if (cancel_requested()) {
+            set_last_prefill_cancelled(true);
+            hc.last.restored = restored;
+            hc.last.evaluated = n - restored;
+            return -1;
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        cut_guard.commit = true;
+        return next_tok;
+    }
+
     void require_speech_target(const char* flag) const {
         if (tp != 1 || mtp_ || (cfg.arch != "qwen35" && cfg.arch != "qwen35moe"))
             throw std::invalid_argument(std::string("Qwen35Graph: ") + flag +
