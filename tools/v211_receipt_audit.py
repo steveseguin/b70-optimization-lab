@@ -3383,13 +3383,15 @@ def _check_lfm25_burst_and_dspark_ab_block(
 
     p1b = node.get("part1b_1x_card4_direct_engine_dspark_ab")
     if isinstance(p1b, dict) and isinstance(p1b.get("comparison"), list):
+        has_raw_runs = isinstance(p1b.get("runs"), list) or isinstance(p1b.get("plain_runs"), list)
+        suffix = "" if has_raw_runs else "_internal_summary"
         for idx, row in enumerate(p1b["comparison"]):
             if not isinstance(row, dict):
                 continue
             rloc = f"{loc}.part1b_1x_card4_direct_engine_dspark_ab.comparison[{idx}]"
             for sp_k, d_k, p_k, met in (
-                ("prefill_speedup_x", "dspark_prefill_tok_s", "plain_prefill_tok_s", "lfm25_dspark_prefill_speedup"),
-                ("decode_speedup_x", "dspark_decode_tok_s", "plain_decode_tok_s", "lfm25_dspark_decode_speedup"),
+                ("prefill_speedup_x", "dspark_prefill_tok_s", "plain_prefill_tok_s", f"lfm25_dspark_prefill_speedup{suffix}"),
+                ("decode_speedup_x", "dspark_decode_tok_s", "plain_decode_tok_s", f"lfm25_dspark_decode_speedup{suffix}"),
             ):
                 if sp_k in row and row[sp_k] is not None:
                     dv, pv, rv = row.get(d_k), row.get(p_k), row[sp_k]
@@ -5136,6 +5138,41 @@ def _fmt_num(val: Any, digits: int = 2) -> str:
     return f"{fval:,.{digits}f}"
 
 
+def _burst_quality_stats(burst: dict[str, Any]) -> dict[str, Any]:
+    """Derive stop/pass/length-cap/visible-bytes/pass-only rates dynamically from raw request rows (#799 c10 / #805 c8)."""
+    reqs = burst.get("requests")
+    wall_s = float(burst["wall_s"]) if _is_num(burst.get("wall_s")) and float(burst["wall_s"]) > 0.0 else None
+    if isinstance(reqs, list) and reqs and all(isinstance(r, dict) for r in reqs):
+        total = len(reqs)
+        stop_n = sum(1 for r in reqs if r.get("finish_reason") == "stop")
+        len_cap_n = sum(1 for r in reqs if r.get("finish_reason") == "length")
+        pass_n = sum(1 for r in reqs if r.get("pass") is True)
+        vis_bytes = sum(int(r.get("response_bytes") or 0) for r in reqs if _is_int(r.get("response_bytes")))
+        pass_ct = sum(int(r.get("completion_tokens") or 0) for r in reqs if r.get("pass") is True and _is_int(r.get("completion_tokens")))
+        has_ast = any(isinstance(r.get("ast_verdict"), dict) for r in reqs)
+        has_code = any(isinstance(r.get("response_text"), str) and bool(r["response_text"].strip()) for r in reqs)
+    else:
+        total = int(burst["total_requests"]) if _is_int(burst.get("total_requests")) else 0
+        stop_n = int(burst["stop_count"]) if _is_int(burst.get("stop_count")) else 0
+        pass_n = int(burst["pass_count"]) if _is_int(burst.get("pass_count")) else stop_n
+        len_cap_n = max(0, total - stop_n)
+        vis_bytes = 0
+        pass_ct = 0
+        has_ast = False
+        has_code = False
+    return {
+        "total": total,
+        "stop_n": stop_n,
+        "pass_n": pass_n,
+        "len_cap_n": len_cap_n,
+        "vis_bytes": vis_bytes,
+        "pass_ct": pass_ct,
+        "pass_only_tok_s": (pass_ct / wall_s) if (wall_s is not None and pass_ct > 0) else 0.0,
+        "pass_tasks_s": (pass_n / wall_s) if (wall_s is not None and pass_n > 0) else 0.0,
+        "has_ast_or_code": has_ast or has_code,
+    }
+
+
 def extract_wave8_highlights(
     rel_path: str,
     data: Any,
@@ -5709,7 +5746,7 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts),
         })
 
-    # 4b. LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)
+    # 4b. LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B) — fully derived from measured finish/pass/ratios (#799 c10 / #805 c7)
     if (
         isinstance(data.get("part1a_1x_card4_http_plain"), dict)
         and isinstance(data.get("part1b_1x_card4_direct_engine_dspark_ab"), dict)
@@ -5727,26 +5764,61 @@ def extract_wave8_highlights(
         t4k = t1a.get("4k") if isinstance(t1a.get("4k"), dict) else {}
         t16k = t1a.get("16k") if isinstance(t1a.get("16k"), dict) else {}
         s_parts: list[str] = []
+        cav_parts: list[str] = []
+
         if _is_num(b384_1.get("agg_decode_goodput_tok_s")) and _is_num(b384_2.get("agg_decode_goodput_tok_s")):
-            s_parts.append(
-                f"6x TP1 burst24 capped_gen={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
-                f"{_fmt_num(b384_2['agg_decode_goodput_tok_s'])} tok/s "
-                f"(max384, 0/24 stop, 0 visible bytes, p50={_fmt_num(b384_1.get('per_user_decode_p50_tok_s'))}/"
-                f"{_fmt_num(b384_2.get('per_user_decode_p50_tok_s'))} tok/s, "
-                f"{b384_1.get('http_200_count')}/{b384_1.get('total_requests')} HTTP 200)"
-            )
+            q1 = _burst_quality_stats(b384_1)
+            q2 = _burst_quality_stats(b384_2)
+            all_capped = (q1["pass_n"] == 0 and q2["pass_n"] == 0)
+            any_capped = (q1["len_cap_n"] > 0 or q2["len_cap_n"] > 0)
+            if all_capped:
+                s_parts.append(
+                    f"6x TP1 burst24 capped_gen={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
+                    f"{_fmt_num(b384_2['agg_decode_goodput_tok_s'])} tok/s "
+                    f"(max384, {q1['stop_n']}/{q1['total']} stop, {q1['vis_bytes']} visible bytes, "
+                    f"p50={_fmt_num(b384_1.get('per_user_decode_p50_tok_s'))}/"
+                    f"{_fmt_num(b384_2.get('per_user_decode_p50_tok_s'))} tok/s, "
+                    f"{b384_1.get('http_200_count')}/{b384_1.get('total_requests')} HTTP 200)"
+                )
+                cav_parts.append(
+                    f"#805 burst24 max384 is aggregate capped raw token generation ({q1['pass_n']}/{q1['total']} pass, "
+                    f"{q1['vis_bytes']} visible bytes), not verified goodput"
+                )
+            else:
+                s_parts.append(
+                    f"6x TP1 burst24 gen={_fmt_num(b384_1['agg_decode_goodput_tok_s'])}/"
+                    f"{_fmt_num(b384_2['agg_decode_goodput_tok_s'])} tok/s "
+                    f"(max384, pass={q1['pass_n']}/{q1['total']} & {q2['pass_n']}/{q2['total']}, "
+                    f"pass_tasks={q1['pass_tasks_s']:.2f}/{q2['pass_tasks_s']:.2f}/s, "
+                    f"{b384_1.get('http_200_count')}/{b384_1.get('total_requests')} HTTP 200)"
+                )
+                if any_capped:
+                    cav_parts.append(
+                        f"burst24 max384 partial length-caps ({q1['len_cap_n']}/{q1['total']} & {q2['len_cap_n']}/{q2['total']})"
+                    )
         if _is_num(b1536.get("agg_decode_goodput_tok_s")):
+            q15 = _burst_quality_stats(b1536)
             tok_ct = b1536.get("total_completion_tokens")
             tok_s = f"{int(tok_ct):,} tok" if _is_int(tok_ct) else f"{tok_ct} tok"
-            s_parts.append(
-                f"sustained={_fmt_num(b1536['agg_decode_goodput_tok_s'])} tok/s "
-                f"(max1536, {tok_s}, stop/pass={b1536.get('stop_count')}/{b1536.get('total_requests')})"
+            pass_bits = (
+                f", pass_only={q15['pass_only_tok_s']:.2f} tok/s, {q15['pass_tasks_s']:.4f} task/s"
+                if q15["pass_n"] > 0 and q15["pass_tasks_s"] > 0.0
+                else ""
             )
+            s_parts.append(
+                f"sustained_gen={_fmt_num(b1536['agg_decode_goodput_tok_s'])} tok/s "
+                f"(max1536, {tok_s}, stop/pass={q15['stop_n']}/{q15['total']}{pass_bits})"
+            )
+            if q15["len_cap_n"] > 0:
+                cav_parts.append(
+                    f"max1536 has {q15['pass_n']}/{q15['total']} pass + {q15['len_cap_n']}/{q15['total']} length-capped "
+                    f"(pass-only {q15['pass_only_tok_s']:.2f} tok/s, {q15['pass_tasks_s']:.4f} task/s)"
+                )
         if _is_num(t4k.get("sustained_decode_tok_s_excl_first")) and _is_num(t16k.get("sustained_decode_tok_s_excl_first")):
             ast4 = t4k.get("ast_verdict") if isinstance(t4k.get("ast_verdict"), dict) else {}
             ast16 = t16k.get("ast_verdict") if isinstance(t16k.get("ast_verdict"), dict) else {}
             s_parts.append(
-                f"1x Card-4 plain={_fmt_num(t4k['sustained_decode_tok_s_excl_first'])} (4K) / "
+                f"1x Card-4 AST-verified plain={_fmt_num(t4k['sustained_decode_tok_s_excl_first'])} (4K) / "
                 f"{_fmt_num(t16k['sustained_decode_tok_s_excl_first'])} (16K) tok/s "
                 f"(AST {ast4.get('vectors_passed')}/{ast4.get('vectors_checked')} & "
                 f"{ast16.get('vectors_passed')}/{ast16.get('vectors_checked')} PASS)"
@@ -5757,21 +5829,29 @@ def extract_wave8_highlights(
                 f"SIGTERM={float(sig2['sigterm_to_exit_s']):.3f}s (1x {sig1.get('sigterm_to_exit_s')}s, "
                 f"faults={hyg.get('journal_fault_delta', 0)})"
             )
-        cav_parts: list[str] = []
+
         comps = p1b.get("comparison") if isinstance(p1b.get("comparison"), list) else []
         if comps:
+            dec_ratios = [float(c["decode_speedup_x"]) for c in comps if isinstance(c, dict) and _is_num(c.get("decode_speedup_x"))]
             sp_bits = [
                 f"{c.get('rung')}: dec={_fmt_num(c.get('decode_speedup_x'))}x/pf={_fmt_num(c.get('prefill_speedup_x'))}x"
                 for c in comps
                 if isinstance(c, dict)
             ]
             any_mismatch = any(isinstance(c, dict) and c.get("exact_token_parity") is False for c in comps)
+            has_raw_runs = isinstance(p1b.get("runs"), list) or isinstance(p1b.get("plain_runs"), list)
+            if dec_ratios and all(r < 1.0 for r in dec_ratios):
+                rel_lbl = "slower than plain"
+            elif dec_ratios and all(r >= 1.0 for r in dec_ratios):
+                rel_lbl = "faster/parity vs plain"
+            else:
+                rel_lbl = "mixed vs plain"
+            scope_note = "" if has_raw_runs else " [summary-row internal consistency; no raw paired per-run arrays]"
             cav_parts.append(
-                f"direct DSpark k=5 slower than plain ({', '.join(sp_bits)})"
+                f"direct DSpark k=5 {rel_lbl} ({', '.join(sp_bits)})"
                 + (" with exact_token_parity=False under balanced p_min=0.000" if any_mismatch else "")
+                + scope_note
             )
-        if b384_1:
-            cav_parts.append("#805 burst24 max384 is aggregate capped raw token generation (0/24 stop, 0 visible bytes), not verified goodput; max1536 has 20/24 length-capped")
         highlights.append({
             "group": "LFM2.5-24B-A2B (6x B70 Burst & DSpark A/B)",
             "rel_path": rel_path,
@@ -5780,7 +5860,7 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts),
         })
 
-    # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos)
+    # 4c. Qwen4-35B-A3B-XeBit4 & Inkling-2-Mini (6x B70 Burst & 96-Req TCP-RST Chaos; #805 c8 AST vs heuristic separation)
     arms_6x = data.get("arms")
     if (
         isinstance(arms_6x, dict)
@@ -5810,6 +5890,11 @@ def extract_wave8_highlights(
         s_parts: list[str] = []
         cav_parts: list[str] = []
         sig_times: list[str] = []
+        burst_total_reqs = 0
+        burst_pass_reqs = 0
+        burst_len_caps = 0
+        burst_has_heuristic_only = False
+        anchor_ast_pass_count = 0
 
         for ak, av in arms_6x.items():
             if not isinstance(av, dict):
@@ -5818,12 +5903,36 @@ def extract_wave8_highlights(
             if _is_num(sig.get("sigterm_to_exit_s")):
                 sig_times.append(f"{float(sig['sigterm_to_exit_s']):.3f}s")
 
-            # 1x anchor
+            # 1x anchor (strictly distinguish AST-verified PASS from length-capped/unverified anchor)
             for fk, fv in av.items():
                 if str(fk).startswith("anchor") and isinstance(fv, dict) and _is_num(fv.get("sustained_decode_tok_s_excl_first")):
                     ast_v = fv.get("ast_verdict") if isinstance(fv.get("ast_verdict"), dict) else {}
-                    ast_s = f", AST {ast_v.get('vectors_passed')}/{ast_v.get('vectors_checked')} PASS" if ast_v.get("status") == "PASS" else ""
-                    s_parts.append(f"1x anchor={_fmt_num(fv['sustained_decode_tok_s_excl_first'])} tok/s ({fv.get('prompt_tokens')} pt{ast_s})")
+                    if ast_v.get("status") == "PASS":
+                        anchor_ast_pass_count += 1
+                        s_parts.append(
+                            f"1x AST-verified anchor={_fmt_num(fv['sustained_decode_tok_s_excl_first'])} tok/s "
+                            f"({fv.get('prompt_tokens')} pt, AST {ast_v.get('vectors_passed')}/{ast_v.get('vectors_checked')} PASS)"
+                        )
+                    else:
+                        fin = fv.get("finish_reason") or "unknown"
+                        s_parts.append(
+                            f"1x anchor={_fmt_num(fv['sustained_decode_tok_s_excl_first'])} tok/s "
+                            f"({fv.get('prompt_tokens')} pt, finish={fin})"
+                        )
+
+            # Accumulate burst/phase heuristic pass vs length-cap stats across all arms
+            for ck in ("bursts", "phases"):
+                cdict = av.get(ck)
+                if not isinstance(cdict, dict):
+                    continue
+                for pv in cdict.values():
+                    if isinstance(pv, dict) and isinstance(pv.get("requests"), list) and pv["requests"]:
+                        qs = _burst_quality_stats(pv)
+                        burst_total_reqs += qs["total"]
+                        burst_pass_reqs += qs["pass_n"]
+                        burst_len_caps += qs["len_cap_n"]
+                        if not qs["has_ast_or_code"]:
+                            burst_has_heuristic_only = True
 
             # Multi-burst arms (e.g., s4/s8 burst24/burst48)
             bursts = av.get("bursts")
@@ -5834,10 +5943,12 @@ def extract_wave8_highlights(
                     default=(None, None),
                 )
                 if best_b is not None:
+                    qb = _burst_quality_stats(best_b)
+                    po_s = f", pass_only={_fmt_num(qb['pass_only_tok_s'])} tok/s" if qb["len_cap_n"] > 0 and qb["pass_only_tok_s"] > 0.0 else ""
                     s_parts.append(
                         f"{ak} {best_k}={_fmt_num(best_b['agg_decode_goodput_tok_s'])} tok/s "
                         f"({best_b.get('http_200_count')}/{best_b.get('total_requests')} HTTP 200, "
-                        f"stop={best_b.get('stop_count')}/{best_b.get('total_requests')}, "
+                        f"stop/pass={qb['pass_n']}/{qb['total']}{po_s}, "
                         f"TTFT p50={_fmt_num(best_b.get('ttft_p50_ms'))} ms, p95={_fmt_num(best_b.get('ttft_p95_ms'))} ms)"
                     )
 
@@ -5866,16 +5977,21 @@ def extract_wave8_highlights(
                 arm_bits: list[str] = []
                 if clean_p:
                     pk, pv = max(clean_p, key=lambda kv: float(kv[1]["agg_decode_goodput_tok_s"]))
+                    qc = _burst_quality_stats(pv)
+                    po_s = f", pass_only={_fmt_num(qc['pass_only_tok_s'])} tok/s" if qc["len_cap_n"] > 0 and qc["pass_only_tok_s"] > 0.0 else ""
                     arm_bits.append(
                         f"clean={_fmt_num(pv['agg_decode_goodput_tok_s'])} tok/s "
                         f"({pv.get('http_200_count')}/{pv.get('total_requests')} HTTP 200, "
-                        f"stop={pv.get('stop_count')}/{pv.get('total_requests')}, TTFT p95={_fmt_num(pv.get('ttft_p95_ms'))} ms)"
+                        f"stop/pass={qc['pass_n']}/{qc['total']}{po_s}, TTFT p95={_fmt_num(pv.get('ttft_p95_ms'))} ms)"
                     )
                 if rst_p:
                     pk, pv = max(rst_p, key=lambda kv: float(kv[1]["agg_decode_goodput_tok_s"]))
+                    qr = _burst_quality_stats(pv)
+                    po_s = f", pass_only={_fmt_num(qr['pass_only_tok_s'])} tok/s" if qr["len_cap_n"] > 0 and qr["pass_only_tok_s"] > 0.0 else ""
                     arm_bits.append(
                         f"chaos={_fmt_num(pv['agg_decode_goodput_tok_s'])} tok/s "
-                        f"({pv.get('http_200_count')}/{pv.get('total_requests')} survivors, {pv.get('rst_sent_count')} RSTs)"
+                        f"({pv.get('http_200_count')}/{pv.get('total_requests')} survivors, "
+                        f"stop/pass={qr['pass_n']}/{qr['total']}{po_s}, {pv.get('rst_sent_count')} RSTs)"
                     )
                 if isinstance(post_p, dict) and _is_num(post_p.get("per_user_decode_p50_tok_s")):
                     arm_bits.append(
@@ -5887,7 +6003,12 @@ def extract_wave8_highlights(
 
         tot_req = tot.get("normal_requests", tot.get("total_requests"))
         if tot_req is not None and tot.get("http_200_count") is not None:
-            tot_s = f"{tot['http_200_count']}/{tot_req} HTTP 200, errors={tot.get('error_count', 0)}, resets={tot.get('worker_resets', 0)}"
+            pass_summary = (
+                f", burst_heuristic_pass={burst_pass_reqs}/{burst_total_reqs} ({burst_len_caps} length-capped)"
+                if burst_total_reqs > 0
+                else ""
+            )
+            tot_s = f"{tot['http_200_count']}/{tot_req} HTTP 200{pass_summary}, errors={tot.get('error_count', 0)}, resets={tot.get('worker_resets', 0)}"
             if tot.get("tcp_rst_aborts_isolated"):
                 tot_s += f", RSTs_isolated={tot['tcp_rst_aborts_isolated']}, drift={_fmt_num(tot.get('chaos_vram_drift_gib'))} GiB"
             s_parts.append(tot_s)
@@ -5898,7 +6019,21 @@ def extract_wave8_highlights(
         if isinstance(rej, dict) and rej.get("returncode") is not None:
             cav_parts.append(f"--dflash requires --slots 1..8 (--slots 16 rejected rc={rej['returncode']}); s8 burst96 queues 96 reqs across 48 slots")
         verd = data.get("verdict") if isinstance(data.get("verdict"), dict) else {}
-        if isinstance(verd.get("length_note"), str) and verd["length_note"].strip():
+        if isinstance(verd.get("thinking_budget_disclosure"), str) and verd["thinking_budget_disclosure"].strip():
+            cav_parts.append(_sanitize_md_text(verd["thinking_budget_disclosure"], 240))
+        if isinstance(verd.get("ram_note_s16"), str) and verd["ram_note_s16"].strip():
+            cav_parts.append(_sanitize_md_text(verd["ram_note_s16"], 130))
+        if burst_has_heuristic_only:
+            anchor_note = (
+                f"{anchor_ast_pass_count} AST-verified 1x anchor vs "
+                if anchor_ast_pass_count > 0
+                else ""
+            )
+            cav_parts.append(
+                f"#805 {anchor_note}burst/chaos pass={burst_pass_reqs}/{burst_total_reqs} are heuristic stop/length checks "
+                "(no full code/AST retention); aggregate tok/s includes capped completions"
+            )
+        elif isinstance(verd.get("length_note"), str) and verd["length_note"].strip():
             cav_parts.append(_sanitize_md_text(verd["length_note"], 160))
 
         lbl = (

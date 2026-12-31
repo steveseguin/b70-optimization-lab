@@ -2419,6 +2419,10 @@ def _parse_thinking_flag(value: Any, field: str) -> bool:
     return _parse_strict_bool(value, field)
 
 
+_THINKING_EFFORT_OFF = frozenset({"none", "off", "disabled", "false", "no", "0"})
+_THINKING_EFFORT_ON = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "on", "true", "yes", "1", "enabled"})
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
@@ -2433,18 +2437,38 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, defaul
         return _parse_thinking_flag(ctk["thinking"], "thinking")
     if req.get("thinking") is not None:
         return _parse_thinking_flag(req["thinking"], "thinking")
-    raw_effort = None
+    raw_effort: Any = None
     if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
         raw_effort = ctk.get("reasoning_effort")
     elif req.get("reasoning_effort") is not None:
         raw_effort = req.get("reasoning_effort")
     elif isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
         raw_effort = req["reasoning"].get("effort")
-    effort = str(raw_effort or "").strip().lower()
-    if effort in ("none", "off", "disabled", "false", "0"):
-        return False
-    if effort in ("low", "medium", "high", "on", "true", "1"):
-        return True
+    if raw_effort is not None:
+        if isinstance(raw_effort, bool):
+            return raw_effort
+        if isinstance(raw_effort, int):
+            if raw_effort == 0:
+                return False
+            if raw_effort == 1:
+                return True
+            raise ChatRequestError(
+                f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+            )
+        if isinstance(raw_effort, str):
+            effort = raw_effort.strip().lower()
+            if effort:
+                if effort in _THINKING_EFFORT_OFF:
+                    return False
+                if effort in _THINKING_EFFORT_ON:
+                    return True
+                raise ChatRequestError(
+                    f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+                )
+        else:
+            raise ChatRequestError(
+                f"Unsupported reasoning_effort {raw_effort!r}; expected none/off/disabled/0 or minimal/low/medium/high/xhigh/max/on/1"
+            )
     req_model = str(req.get("model") or model_name).lower()
     if req_model.endswith("-chat"):
         return False
@@ -14306,13 +14330,13 @@ class _RealtimeTurn:
         if arch in LFM_NATIVE_ARCHS and not native:
             raise UnsupportedInput(f"{arch} chat requires an Arcane bundle with native chat encoding")
         if native:
-            opens_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
+            # Preserve pre-FQ voice/realtime default for forced-open LFM2.5 templates until
+            # native fast-answer quality is qualified on hardware (#813 comment #2).
+            in_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
             helper = getattr(tok, "cpu_helper", None)
             prompt_ids, stop_ids = eng.encode_native_text_chat(
-                messages, False, **({"helper": helper} if helper is not None else {}),
+                messages, in_think, **({"helper": helper} if helper is not None else {}),
                 **({"effort": "low"} if native == "muse-glimmer" else {}))
-            if opens_think:
-                prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
             if committed_video_ids:
                 self._video_prompt_splice = ([], list(prompt_ids))
                 prompt_ids = [*committed_video_ids, *prompt_ids]

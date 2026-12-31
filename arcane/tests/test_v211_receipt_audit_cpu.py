@@ -1955,6 +1955,82 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertIn("chaos=980.00 tok/s", mdi)
             self.assertIn("RSTs_isolated=1", mdi)
 
+    def test_wave_ft_799c10_805c8_dynamic_counterexamples_and_real_inkling_receipt(self) -> None:
+        """Wave FT: #799 c10 dynamic LFM2.5 counterexamples (passing max384 + faster DSpark) + #805 c8 Qwen4/Inkling separation."""
+        # 1. #799 c10: Real LFM2.5 shows pass-only task/s + internal_summary scope; synthetic passing max384 & faster DSpark flip verdicts dynamically!
+        lfm_rel = "results/lfm25-24b-dspark-and-6x-tp1-burst-turind8.json"
+        lfm_path = REPO_ROOT / lfm_rel
+        if lfm_path.is_file():
+            rep_real = audit.run_audit([(lfm_path, lfm_rel)], "wave-ft-lfm-real")
+            self.assertTrue(rep_real["summary"]["all_clean"])
+            md_real = audit.render_summary_markdown(rep_real)
+            self.assertIn("106.53 tok/s", md_real)
+            self.assertIn("0.0982 task/s", md_real)
+            self.assertIn("summary-row internal consistency", md_real)
+            self.assertIn("direct DSpark k=5 slower than plain", md_real)
+
+            # Synthetic counterexample: all 24 max384 pass with visible bytes + DSpark faster (1.50x) with exact parity!
+            good = json.loads(lfm_path.read_text(encoding="utf-8"))
+            for run_k in ("burst24_max384_run1", "burst24_max384_run2"):
+                b = good["part2_6x_tp1_managed_b70d_bursts"][run_k]["burst24"]
+                b["stop_count"] = 24
+                b["pass_count"] = 24
+                for r in b["requests"]:
+                    r["finish_reason"] = "stop"
+                    r["pass"] = True
+                    r["response_bytes"] = 612
+            for c in good["part1b_1x_card4_direct_engine_dspark_ab"]["comparison"]:
+                c["dspark_decode_tok_s"] = round(c["plain_decode_tok_s"] * 1.5, 2)
+                c["decode_speedup_x"] = 1.5
+                c["dspark_prefill_tok_s"] = round(c["plain_prefill_tok_s"] * 1.1, 2)
+                c["prefill_speedup_x"] = 1.1
+                c["dspark_gen_ids_sha256"] = c["plain_gen_ids_sha256"]
+                c["exact_token_parity"] = True
+            with tempfile.TemporaryDirectory() as td:
+                pg = Path(td) / "lfm25-24b-fast-answer-counterexample.json"
+                pg.write_text(json.dumps(good), encoding="utf-8")
+                rep_good = audit.run_audit([(pg, "results/lfm25-24b-fast-answer-counterexample.json")], "wave-ft-good")
+                self.assertTrue(rep_good["summary"]["all_clean"], f"Counterexample must pass: {rep_good['files']}")
+                md_good = audit.render_summary_markdown(rep_good)
+                self.assertNotIn("0/24 stop", md_good)
+                self.assertNotIn("slower than plain", md_good)
+                self.assertNotIn("exact_token_parity=False", md_good)
+                self.assertIn("pass=24/24 & 24/24", md_good)
+                self.assertIn("direct DSpark k=5 faster/parity vs plain", md_good)
+
+        # 2. #805 c8: Real Qwen4 chaos receipt separates 472/480 heuristic stop/pass & ~4,092 pass-only rate from 4,257.49 total
+        q_chaos_rel = "results/qwen4-35b-a3b-xebit4-6x-tp1-96slot-chaos-turind8.json"
+        q_chaos = REPO_ROOT / q_chaos_rel
+        if q_chaos.is_file():
+            rep_q = audit.run_audit([(q_chaos, q_chaos_rel)], "wave-ft-qchaos")
+            self.assertTrue(rep_q["summary"]["all_clean"])
+            md_q = audit.render_summary_markdown(rep_q)
+            self.assertIn("burst_heuristic_pass=472/480 (8 length-capped)", md_q)
+            self.assertIn("pass_only=4,092.", md_q)
+            self.assertIn("#805 burst/chaos pass=472/480 are heuristic stop/length checks", md_q)
+
+        # 3. Real committed TurinD8 Inkling-2-Mini 6x TP1 burst + chaos receipt (01f0d083f0, 2,601.43 tok/s)
+        ink_real_rel = "results/inkling-2-mini-6x-tp1-chaos-turind8.json"
+        ink_real = REPO_ROOT / ink_real_rel
+        if ink_real.is_file():
+            self.assertEqual(audit.classify_receipt(ink_real_rel), "Inkling-2-Mini 6x B70 Burst & Chaos")
+            rep_ink = audit.run_audit([(ink_real, ink_real_rel)], "wave-ft-inkling-real")
+            self.assertTrue(rep_ink["summary"]["all_clean"], f"Real Inkling 6x receipt must pass cleanly: {rep_ink['files']}")
+            self.assertEqual(rep_ink["summary"]["path_leak_total_hits"], 0)
+            md_ink = audit.render_summary_markdown(rep_ink)
+            self.assertIn("### Inkling-2-Mini (6x B70 Burst & Chaos)", md_ink)
+            self.assertIn("2,601.43 tok/s", md_ink)
+            self.assertIn("1,797.75 tok/s", md_ink)
+            self.assertIn("1,648.40 tok/s", md_ink)
+            self.assertIn("173.06 tok/s", md_ink)
+            self.assertIn("193/193 HTTP 200", md_ink)
+            self.assertIn("finish_reason='length' inside <think>", md_ink)
+            hl_start = md_ink.index("## Wave 8 (`arcane-v2.11-universal`) Release-Ready Flagship Highlights")
+            hl_end = md_ink.index("## Verified Release-Facing Headlines")
+            for line in md_ink[hl_start:hl_end].splitlines():
+                if line.startswith(f"| `{ink_real_rel}` |"):
+                    self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",
