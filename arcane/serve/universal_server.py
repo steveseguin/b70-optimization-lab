@@ -1471,11 +1471,19 @@ class ToolCallParser:
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
             if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
                 self.rejected += 1
+            if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                # Drop trailing malformed/placeholder invoke wrappers once a valid call already decoded;
+                # otherwise fall back to the raw body without leaking <|content_invoke_tool_json|> / <|end_message|>.
+                if self.count > 0:
+                    return []
+                return [self._content(body)] if body else []
             return [self._content(prefix + body + end)]
         if self.restrict_names:
             selected = [fn for fn in functions if fn["name"] in self.schemas]
             self.filtered += len(functions) - len(selected)
             if not selected:
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [] if self.count > 0 else ([self._content(body)] if body else [])
                 return [self._content(prefix + body + end)]
             functions = selected
         checked_missing: list[dict[str, Any]] = []
@@ -1495,6 +1503,8 @@ class ToolCallParser:
             self.missing_required_details.extend(checked_missing)
             if self.strict_required:
                 self.rejected += 1
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [self._content(body)] if body else []
                 return [self._content(prefix + body + end)]
         self.empty_marker = ""
         self.after_call = True
@@ -1772,6 +1782,19 @@ class ToolCallParser:
             self.pending = ""
             events.extend(self._complete(close))
             events.extend(self.feed(tail))
+        if self.dialect == "inkling2" and self.start == _TOOL_FRAMES["inkling2"][0]:
+            if finish_reason != "length":
+                self.parts.append(self.pending)
+                self.pending = ""
+                events.extend(self._complete("", closed=False))
+                return events
+            # Length-truncated Inkling invoke: never leak raw <|content_invoke_tool_json|> control token.
+            tail = "".join(self.parts) + self.pending
+            self.parts.clear()
+            self.pending = self.start = self.bare = ""
+            if tail and self.count == 0:
+                events.append(self._content(tail))
+            return events
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
         self.pending = self.start = self.bare = ""
@@ -1952,9 +1975,10 @@ class InklingStreamSplitter:
     _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
     _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
 
-    def __init__(self, tool_calls: bool = False) -> None:
+    def __init__(self, tool_calls: bool = False, *, suppress_thinking: bool = False) -> None:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
         self.tool_calls = tool_calls
+        self.suppress_thinking = bool(suppress_thinking)
         self._buf = ""
         self._invoke_quoted = False
         self._invoke_escaped = False
@@ -1974,7 +1998,7 @@ class InklingStreamSplitter:
 
     def _route(self, text: str) -> tuple[str, str]:
         if self.kind == "think":
-            return text, ""
+            return ("", "") if self.suppress_thinking else (text, "")
         if self.kind in ("text", "other", "lead", "invoke"):
             return "", text
         return "", ""
@@ -2045,8 +2069,8 @@ class InklingStreamSplitter:
 class MuseStreamSplitter(InklingStreamSplitter):
     """Reuse the streaming marker scanner for ATEM's per-message recipients."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        super().__init__(suppress_thinking=suppress_thinking)
         self.kind = "head"  # The prompt already includes <|start|>assistant.
         self.header: list[str] = []
 
@@ -2063,7 +2087,8 @@ class MuseStreamSplitter(InklingStreamSplitter):
                     self.kind = None
                 else:
                     self.header.append(text)
-        return (text if self.kind == "think" else "", text if self.kind == "text" else "")
+        rc = "" if self.suppress_thinking else (text if self.kind == "think" else "")
+        return (rc, text if self.kind == "text" else "")
 
     def _marker(self, m: str) -> None:
         if m == "<|start|>":
@@ -2111,9 +2136,9 @@ def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
     return out
 
 
-def split_inkling_output(text: str, tool_calls: bool = False) -> tuple[str, str]:
+def split_inkling_output(text: str, tool_calls: bool = False, *, suppress_thinking: bool = False) -> tuple[str, str]:
     """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
-    sp = InklingStreamSplitter(tool_calls)
+    sp = InklingStreamSplitter(tool_calls, suppress_thinking=suppress_thinking)
     r1, t1 = sp.push(text)
     r2, t2 = sp.flush()
     return r1 + r2, t1 + t2
@@ -3545,6 +3570,34 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
         if low in ("false", "0", "off", "no"):
             return False
     raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
+
+
+def _thinking_explicitly_disabled(req: dict[str, Any]) -> bool:
+    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / reasoning.effort=none."""
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        val = source.get(key)
+        if val is not None:
+            return not _parse_thinking_flag(val, key)
+    raw_effort: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and str(src).strip():
+            raw_effort = src
+            break
+    if raw_effort is None:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            raw_effort = reasoning.get("effort")
+    if raw_effort is None:
+        return False
+    if isinstance(raw_effort, bool):
+        return not raw_effort
+    if isinstance(raw_effort, (int, float)):
+        return float(raw_effort) == 0.0
+    if isinstance(raw_effort, str):
+        return raw_effort.strip().lower() in _THINKING_EFFORT_OFF
+    return False
 
 
 def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str:
@@ -5573,7 +5626,7 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 
 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
-MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, 1..15)
+MUSE_DFLASH_SPEC_MAX = 16  # Muse Glimmer DFlash-2 --draft depth (engine defaults bal_m16_q4k to 15; allow 1..16)
 
 
 def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
@@ -8356,7 +8409,8 @@ class EngineWorker:
         if not getattr(self, "draft", ""):
             return
         depth = self.observed_spec_depth
-        if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:
+        if (self.observed_spec_kind == "dflash2" and depth
+                and 1 <= depth <= MUSE_DFLASH_SPEC_MAX and depth == self.dflash_spec):
             return
         raise RuntimeError(
             f"b70_engine did not confirm Muse DFlash-2 (@@READY reported "
@@ -14307,18 +14361,19 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
     return req, meta
 
 
-def _responses_usage(usage: dict[str, Any]) -> dict[str, Any]:
+def _responses_usage(usage: dict[str, Any], reasoning_tokens: int = 0) -> dict[str, Any]:
     cached = 0
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
         cached = details["cached_tokens"]
     inp = int(usage.get("prompt_tokens") or 0)
     out = int(usage.get("completion_tokens") or 0)
+    rtoks = max(0, min(out, int(reasoning_tokens or 0)))
     return {
         "input_tokens": inp,
         "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": out,
-        "output_tokens_details": {"reasoning_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": rtoks},
         "total_tokens": inp + out,
     }
 
@@ -14366,9 +14421,12 @@ def _responses_message(
     finish_reason: str,
     usage: dict[str, Any],
     meta: dict[str, Any],
+    *,
+    reasoning_tokens: int = 0,
 ) -> dict[str, Any]:
     output: list[dict[str, Any]] = []
-    if msg.get("reasoning_content"):
+    has_reasoning = bool(msg.get("reasoning_content"))
+    if has_reasoning:
         output.append({
             "id": f"rs_{uuid.uuid4().hex[:24]}",
             "type": "reasoning",
@@ -14397,10 +14455,12 @@ def _responses_message(
         })
     incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
     status = "incomplete" if incomplete is not None else "completed"
+    out_toks = int(usage.get("completion_tokens") or 0)
+    eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
     return _responses_shell(
         resp_id, created_at, model, meta,
         status=status, output=output,
-        usage=_responses_usage(usage),
+        usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
         incomplete_details=incomplete,
     )
 
@@ -14552,14 +14612,24 @@ class _ResponsesStream:
             self.output.append(done_item)
             self.event("response.output_item.done", {"output_index": idx, "item": done_item})
 
-    def finish(self, finish_reason: str, usage: dict[str, Any], warning: str | None = None) -> None:
+    def finish(
+        self,
+        finish_reason: str,
+        usage: dict[str, Any],
+        warning: str | None = None,
+        *,
+        reasoning_tokens: int = 0,
+    ) -> None:
         self._close_open()
         incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
         status = "incomplete" if incomplete is not None else "completed"
+        has_reasoning = any(item.get("type") == "reasoning" for item in self.output)
+        out_toks = int(usage.get("completion_tokens") or 0)
+        eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
         final_resp = _responses_shell(
             self.resp_id, self.created_at, self.model, self.meta,
             status=status, output=list(self.output),
-            usage=_responses_usage(usage),
+            usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
             incomplete_details=incomplete,
         )
         payload: dict[str, Any] = {"response": final_resp}
@@ -18081,11 +18151,19 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
+                    suppress_thinking = (muse_chat or inkling_chat) and _thinking_explicitly_disabled(req)
                     think_split: Any = (
-                        MuseStreamSplitter() if muse_chat else
-                        InklingStreamSplitter(tool_parser is not None) if inkling_chat else
+                        MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
+                        InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
                         ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
                     )
+                    stream_reasoning_tokens = 0
+                    token_emitted_rc = False
+
+                    def _in_reasoning_state(sp: Any) -> bool:
+                        if isinstance(sp, ThinkStreamSplitter):
+                            return sp.in_think
+                        return getattr(sp, "kind", None) == "think" and not getattr(sp, "suppress_thinking", False)
                     frame_buf: list[bytes] = []
                     anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
@@ -18126,6 +18204,9 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
+                        nonlocal token_emitted_rc
+                        if delta.get("reasoning_content"):
+                            token_emitted_rc = True
                         if anth is not None:
                             if "tool_calls" in delta:
                                 anth.tool_calls(delta["tool_calls"])
@@ -18151,6 +18232,9 @@ def make_http_handler(
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
 
                     def _emit(rc: str, txt: str) -> None:
+                        nonlocal token_emitted_rc
+                        if rc:
+                            token_emitted_rc = True
                         if tool_parser is not None:
                             if rc:
                                 _emit_tool_delta({"reasoning_content": rc})
@@ -18184,13 +18268,29 @@ def make_http_handler(
                             _emit(*think_split.push(piece))
 
                     def emit_bytes(raw: bytes) -> None:
-                        emit_piece(utf8_dec.push(raw))
+                        nonlocal stream_reasoning_tokens, token_emitted_rc
+                        if responses:
+                            was_in = _in_reasoning_state(think_split)
+                            token_emitted_rc = False
+                            emit_piece(utf8_dec.push(raw))
+                            if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
+                                stream_reasoning_tokens += 1
+                        else:
+                            emit_piece(utf8_dec.push(raw))
 
                     def on_tok(tid: int) -> None:
+                        nonlocal stream_reasoning_tokens, token_emitted_rc
                         if marker_ids or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
-                            emit_piece(piece)
+                            if responses:
+                                was_in = _in_reasoning_state(think_split)
+                                token_emitted_rc = False
+                                emit_piece(piece)
+                                if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
+                                    stream_reasoning_tokens += 1
+                            else:
+                                emit_piece(piece)
                             return
                         if (
                             not ollama
@@ -18230,7 +18330,8 @@ def make_http_handler(
                             return
                         if resp_stream is not None:
                             resp_stream.write = self.wfile.write
-                            resp_stream.finish(finish_reason, usage_obj, stream_warning)
+                            resp_stream.finish(finish_reason, usage_obj, stream_warning,
+                                               reasoning_tokens=stream_reasoning_tokens)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -18297,12 +18398,21 @@ def make_http_handler(
                             pass
                 else:
                     out_bytes = bytearray()
+                    out_pieces: list[bytes] = []
 
                     def collect(tid: int) -> None:
-                        out_bytes.extend(token_piece(tid))
+                        piece_b = token_piece(tid)
+                        out_bytes.extend(piece_b)
+                        if responses:
+                            out_pieces.append(piece_b)
+
+                    def collect_bytes(chunk_b: bytes) -> None:
+                        out_bytes.extend(chunk_b)
+                        if responses:
+                            out_pieces.append(chunk_b)
 
                     try:
-                        gen_n, finish_reason = generate(collect, out_bytes.extend)
+                        gen_n, finish_reason = generate(collect, collect_bytes)
                     except WorkerUnavailable:
                         if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
                             self.close_connection = True
@@ -18311,10 +18421,11 @@ def make_http_handler(
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
+                        suppress_thinking = (muse_chat or inkling_chat) and _thinking_explicitly_disabled(req)
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
-                            splitter = MuseStreamSplitter()
+                            splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                             deltas = splitter.tool_deltas(full_text, tool_parser)
                             r_tail, c_tail = splitter.flush()
                             deltas.extend(tool_parser.feed(c_tail))
@@ -18323,13 +18434,15 @@ def make_http_handler(
                                 msg["reasoning_content"] = reasoning
                         elif inkling_chat or muse_chat:
                             if muse_chat:
-                                splitter = MuseStreamSplitter()
+                                splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                                 reasoning, content = splitter.push(full_text)
                                 r_tail, c_tail = splitter.flush()
                                 reasoning += r_tail
                                 content += c_tail
                             else:
-                                reasoning, content = split_inkling_output(full_text, tool_parser is not None)
+                                reasoning, content = split_inkling_output(
+                                    full_text, tool_parser is not None, suppress_thinking=suppress_thinking
+                                )
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
@@ -18349,7 +18462,7 @@ def make_http_handler(
                             deltas.extend(tool_parser.finish(finish_reason))
                             calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
-                            if calls or muse_atem:
+                            if calls or muse_atem or inkling_chat:
                                 prose = "".join(delta.get("content", "") for delta in deltas)
                                 msg["content"] = None if calls and not prose.strip() else prose
                             if calls:
@@ -18371,8 +18484,25 @@ def make_http_handler(
                                        extra_headers=extra_hdrs)
                             return
                         if responses:
+                            ns_reasoning_tokens = 0
+                            if msg.get("reasoning_content") and out_pieces:
+                                dec = Utf8StreamDecoder()
+                                sp: Any = (
+                                    MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
+                                    InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
+                                    ThinkStreamSplitter(started_in_think)
+                                )
+                                for piece_b in out_pieces:
+                                    was_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
+                                              else getattr(sp, "kind", None) == "think")
+                                    rc_part, _ = sp.push(dec.push(piece_b))
+                                    now_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
+                                              else getattr(sp, "kind", None) == "think")
+                                    if was_in or now_in or rc_part:
+                                        ns_reasoning_tokens += 1
                             self._json(200, _responses_message(cid, created, model_name, msg, finish_reason,
-                                                               usage_obj, responses_meta),
+                                                               usage_obj, responses_meta,
+                                                               reasoning_tokens=ns_reasoning_tokens),
                                        extra_headers=extra_hdrs)
                             return
                         chat_resp: dict[str, Any] = {
