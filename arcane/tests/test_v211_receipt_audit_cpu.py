@@ -3324,6 +3324,61 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             self.assertIn("total=144/144 ast_ok (48 new + 96 ref 6x)", md_part)
             self.assertNotIn("112 new + 96 ref 6x", md_part)
 
+    def test_wave_gs_lfm25_817_think_tail_receipt_audit_and_tampers(self) -> None:
+        """Wave GS: verify 77611b3b07 LFM2.5 #817 host-cache pre-<think> cut receipt, disclosures & tampers."""
+        p_817 = REPO_ROOT / "results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json"
+        if not p_817.is_file():
+            self.skipTest("77611b3b07 LFM2.5 #817 receipt not present")
+        rep = audit.run_audit([(p_817, "results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json")], "wave-gs-817")
+        self.assertTrue(rep["summary"]["all_clean"], f"Wave #817 receipt must audit cleanly: {rep['files']}")
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 120)
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)",
+            "`results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json`",
+            "Wave #817 Host-Cache Pre-<think> Boundary Cut (1x Card-0)",
+            "gate=PASS",
+            "32K warm=99.82%-99.86% (27.2x-27.7x vs BASE)",
+            "64K warm=99.91%-99.92% (61.5x-61.9x vs BASE)",
+            "#817 c1 retries: 64k=62.4x / 32k=26.6x",
+            "balanced=7/8, exact_q8_0_noxmx=8/8 (True), lossless_f16_4k=6/6 (True)",
+            "v2 dmesg DIFF=0/0, new_faults=0/0",
+            "SIGINT",
+        ):
+            self.assertIn(tok, md, f"Wave #817 summary missing {tok!r}\n{md}")
+
+        base = json.loads(p_817.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("restored_plus_eval_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_evaluated", 99)),
+            ("hit_pct_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_hit_pct", 99.99)),
+            ("speedup_vs_base_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("speedup_vs_base_raw", 90.0)),
+            ("cut_overlap_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("expected_restored_from_prev_cut", 57000)),
+            ("tail_ids_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][0].__setitem__("tail_ids", [207, 1, 2, 3])),
+            ("exact_parity_vs_first_diff_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][3].__setitem__("exact_parity_vs_off", True)),
+            ("retry_64k_speedup_lie", lambda d: d["suites"]["balanced_q8_0"]["retries_817_c1"]["64k_retry"].__setitem__("t2_speedup_vs_base_raw", 99.0)),
+            ("exact_noxmx_all_exact_lie", lambda d: d["suites"]["exact_q8_0_noxmx"]["turns"][6].__setitem__("exact_parity_vs_off", False)),
+            ("lossless_retry_not_full", lambda d: d["suites"]["lossless_f16_4k"]["retry_4k"].__setitem__("new_retry_restored", 1500)),
+            ("dmesg_v2_nonzero_fault", lambda d: (d["dmesg"].__setitem__("v2_3suite_faults_after", 12), d["dmesg"].__setitem__("v2_3suite_new_faults", 1))),
+            ("missing_v1_sigint_disclosure", lambda d: d["dmesg"].__setitem__("v1_prior_disclosure", "")),
+        ):
+            with self.subTest(lfm25_817_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave #817 mutation {label} must fail closed")
+
+        # Verify renderer uses exact audit predicate (tampered #817 receipt emits gate=FAIL/INCOMPLETE, never gate=PASS).
+        bad_817 = json.loads(json.dumps(base))
+        bad_817["suites"]["balanced_q8_0"]["turns"][4]["speedup_vs_base_raw"] = 99.9
+        with tempfile.TemporaryDirectory() as td:
+            p_bad = Path(td) / "lfm817-bad.json"
+            p_bad.write_text(json.dumps(bad_817), encoding="utf-8")
+            rep_bad = audit.run_audit([(p_bad, "results/lfm817-bad.json")], "wave-gs-817-bad")
+            self.assertFalse(rep_bad["summary"]["all_clean"])
+            md_bad = audit.render_summary_markdown(rep_bad)
+            self.assertIn("gate=FAIL/INCOMPLETE", md_bad)
+            self.assertNotIn("gate=PASS", md_bad)
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",

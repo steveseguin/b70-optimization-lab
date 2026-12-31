@@ -203,6 +203,15 @@ class SafetyTests(unittest.TestCase):
         path.write_bytes(gguf())
         self.host("read", path)
 
+    def test_unified_engine_link_embeds_origin_rpath(self):
+        """Wave GS: unified b70_engine embeds $ORIGIN/../lib RUNPATH matching arcane_ltx25 and arcane_minimax_h3."""
+        marker = "Linking unified b70_engine ->"
+        self.assertIn(marker, BUILD)
+        unified_block = BUILD.split(marker, 1)[1].split("\nfi\n", 1)[0]
+        self.assertIn("'-Wl,-rpath,$ORIGIN/../lib'", unified_block)
+        # All 3 standalone/unified SYCL executables in build.sh share the same portable $ORIGIN/../lib RUNPATH.
+        self.assertGreaterEqual(BUILD.count("'-Wl,-rpath,$ORIGIN/../lib'"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
