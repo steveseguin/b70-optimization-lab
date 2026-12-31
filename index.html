@@ -618,10 +618,10 @@ Style genome (duotone-hixffp):
         <tbody>
             <tr><th scope="row"><a href="#speed-video">MiniMax-H3</a><small>Video + stereo sound</small></th><td><ul><li>BF16 (pruned) with an INT8 text encoder · <strong>2 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-video">LTX 2.5 22B</a><small>Video + stereo sound</small></th><td><ul><li>BF16 distilled · <strong>4 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
-            <tr><th scope="row"><a href="minicpm-o.html">MiniCPM-o 5.5</a><small>Chat, images, audio in and speech out, with interruptions. Needs v2.10. Audio and speech use the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>Q4_K_M with F16 vision, audio and speech · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="#speed-minicpmo">MiniCPM-o 5.5</a><small><a href="minicpm-o.html">Full page</a>. Chat, images, audio in and speech out, with interruptions. Needs v2.10. Audio and speech use the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>Q4_K_M with F16 vision, audio and speech · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speed-nemochonk">NemoChonk Nano 95B-A7B Preview</a><small>Chat. Needs v2.8 or newer, about 45 GiB of system RAM and the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>UD-Q4_K_XL · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
-            <tr><th scope="row"><a href="#speed-muse">Muse Glimmer 1.5 30B</a><small>Chat, images</small></th><td><ul><li>INT4 Q4_K · <strong>1, 2 or 4 cards</strong></li><li>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
-            <tr><th scope="row"><a href="#speed-deepseek">DeepSeek V4.1 Flash 1214 748B</a><small>Chat, code</small></th><td><ul><li>UD-IQ2_XXS · <strong>1 to 6 cards</strong></li><li>UD-Q3_K_XL · <strong>4 or 6 cards</strong></li><li>GSQ-RCO-IQ2_XXS · <strong>6 cards</strong></li></ul><small>DSpark is fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">on hold</a>: use <code style="white-space:nowrap">--no-drafter</code> unless you are testing the draft.</small></td><td>DSpark</td><td>Deep</td></tr>
+            <tr><th scope="row"><a href="#speed-muse">Muse Glimmer 1.5 30B</a><small>Chat, images</small></th><td><ul><li>INT4 Q4_K · <strong>1, 2 or 4 cards</strong>, or six one-card copies</li><li>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
+            <tr><th scope="row"><a href="#speed-deepseek">DeepSeek V4.1 Flash 1214 748B</a><small>Chat, code</small></th><td><ul><li>UD-IQ2_XXS · <strong>1 to 6 cards</strong></li><li>UD-Q3_K_XL · <strong>4 or 6 cards</strong></li><li>GSQ-RCO-IQ2_XXS · <strong>6 cards</strong></li></ul><small>DSpark is fully checked on six cards with UD-IQ2_XXS. On four cards it matched no-draft replies in every December 30 test. With fewer than six cards, experts stream from system RAM or NVMe, and Lossless DSpark is still <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">on hold</a>: use <code style="white-space:nowrap">--no-drafter</code> unless you are testing the draft.</small></td><td>DSpark</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-qwen4">Qwen4 35B-A3B</a><small>Chat, images, video input</small></th><td><ul><li>XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S · <strong>1, 2 or 4 cards</strong></li><li>BF16 · <strong>4 cards</strong></li></ul></td><td>DFlash-2 or MTP</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-inkling">Inkling-2-Mini</a><small>Chat, images</small></th><td><ul><li>UD-IQ4_XS with NVFP4 experts · <strong>1, 2 or 4 cards</strong></li><li>GSQ-RCO-IQ2_S · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-lfm">LFM2.5 24B-A2B and 2.6B</a><small>Chat</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td>Prompt lookup. The 24B-A2B can also use a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">DSpark draft</a> in the <code>bin/arcane</code> engine (v2.8 or newer)</td><td>Tuned</td></tr>
@@ -757,33 +757,46 @@ b70 run lfm3-1.7b</pre></div>
       <li class="spd"><strong>Speed</strong> is fastest and least exact</li>
     </ul>
     <div class="speed-grid">
-      <article class="speed-card" id="speed-qwen4">
-        <header><h3>Qwen4 35B-A3B</h3><span>1 or 4 B70s</span></header>
-        <p class="bench-spec">XeBit4 weights, DFlash-2 draft</p>
+      <article class="speed-card" id="speed-deepseek">
+        <header><h3>DeepSeek V4.1 Flash 1214 748B</h3><span>4 or 6 B70s</span></header>
+        <p class="bench-spec">UD-IQ2_XXS weights (about 2-bit), DSpark Q8_0 draft</p>
         <div class="speed-panels">
           <div>
-            <h4>Decode, Lossless <small>tok/s</small></h4>
-            <h5>1 card</h5>
+            <h4>Decode <small>tok/s</small></h4>
+            <h5>6 cards, short prompts</h5>
             <ul class="bars">
-              <li class="ll"><span>With draft</span><b>267</b><i style="--v:62.4%"></i></li>
-              <li class="plain"><span>No draft</span><b>158</b><i style="--v:36.9%"></i></li>
+              <li class="ll"><span>Lossless</span><b>69.0</b><i style="--v:55.5%"></i></li>
+              <li class="bal"><span>Balanced</span><b>103</b><i style="--v:83.1%"></i></li>
             </ul>
-            <h5>4 cards</h5>
+            <h5>6 cards, long prompts, Balanced</h5>
             <ul class="bars">
-              <li class="ll"><span>With draft</span><b>429</b><i style="--v:100.0%"></i></li>
-              <li class="plain"><span>No draft</span><b>228</b><i style="--v:53.1%"></i></li>
+              <li class="bal"><span>64K</span><b>124</b><i style="--v:100.0%"></i></li>
+              <li class="bal"><span>252K</span><b>94.4</b><i style="--v:75.9%"></i></li>
+              <li class="bal"><span>1M</span><b>50.7</b><i style="--v:40.7%"></i></li>
+            </ul>
+            <h5>4 cards, long prompts, Balanced</h5>
+            <ul class="bars">
+              <li class="bal"><span>64K</span><b>76.8</b><i style="--v:61.7%"></i></li>
+              <li class="bal"><span>252K</span><b>69.1</b><i style="--v:55.5%"></i></li>
             </ul>
           </div>
           <div>
-            <h4>Prefill, 1 card <small>tok/s</small></h4>
-            <h5>4K prompt</h5>
+            <h4>Prefill <small>tok/s</small></h4>
+            <h5>6 cards, 8K prompt</h5>
             <ul class="bars">
-              <li class="bal"><span>Balanced</span><b>12,543</b><i style="--v:95.7%"></i></li>
-              <li class="spd"><span>Speed</span><b>13,104</b><i style="--v:100.0%"></i></li>
+              <li class="ll"><span>Lossless</span><b>646</b><i style="--v:18.4%"></i></li>
+              <li class="bal"><span>Balanced</span><b>3,485</b><i style="--v:99.3%"></i></li>
+            </ul>
+            <h5>6 cards, long prompts, Balanced*</h5>
+            <ul class="bars">
+              <li class="bal"><span>64K</span><b>3,509</b><i style="--v:100.0%"></i></li>
+              <li class="bal"><span>252K</span><b>3,189</b><i style="--v:90.9%"></i></li>
+              <li class="bal"><span>1M</span><b>2,234</b><i style="--v:63.7%"></i></li>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Decode is one chat with full 16-bit KV, averaged over six prompts from code and math to prose. Prefill uses 8-bit KV and no draft. The UD-Q4_K_XL weights wrote 224 tok/s on one card. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">decode</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26z.md">prefill</a></p>
+        <p class="bench-note">Speed depends on the text: other 64K tests ran at 74 on six cards and 46 to 58 on four. The long prompts use 4-bit KV, one prompt each, on a source build newer than v2.10. The rest use 16-bit KV. * Read without the draft. <a href="downloads.html#context">Every size</a></p>
+        <p class="bench-note"><strong>On six cards, the next question in a long chat starts in under a second.</strong> A 503K-token prompt took three minutes to read the first time. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md">short prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave49.md">8K prefill</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-fp4-dspark-504k-1m-and-ep4-turind8.md">long prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo-wavedv-realtime-and-ep4-252k-turind8.md">four cards</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveee-ws-video-and-504k-agent-turind8.md">long chat</a></p>
       </article>
       <article class="speed-card" id="speed-muse">
         <header><h3>Muse Glimmer 1.5 30B</h3><span>1 B70</span></header>
@@ -816,8 +829,67 @@ b70 run lfm3-1.7b</pre></div>
             </ul>
           </div>
         </div>
-        <p class="bench-note">* 8-bit KV with extra engine settings, listed in the test. The rest use full 16-bit KV. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">one chat and prefill</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2an.md">eight chats</a></p>
+        <p class="bench-note">* 8-bit KV with extra settings from the test. The rest use full 16-bit KV. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">one chat and prefill</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2an.md">eight chats</a>. <a href="#speed-muse-cards">Speeds on 2, 4 and 6 cards</a></p>
       </article>
+      <article class="speed-card" id="speed-qwen4">
+        <header><h3>Qwen4 35B-A3B</h3><span>1 or 4 B70s</span></header>
+        <p class="bench-spec">XeBit4 weights, DFlash-2 draft</p>
+        <div class="speed-panels">
+          <div>
+            <h4>Decode, Lossless <small>tok/s</small></h4>
+            <h5>1 card</h5>
+            <ul class="bars">
+              <li class="ll"><span>With draft</span><b>267</b><i style="--v:62.4%"></i></li>
+              <li class="plain"><span>No draft</span><b>158</b><i style="--v:36.9%"></i></li>
+            </ul>
+            <h5>4 cards</h5>
+            <ul class="bars">
+              <li class="ll"><span>With draft</span><b>429</b><i style="--v:100.0%"></i></li>
+              <li class="plain"><span>No draft</span><b>228</b><i style="--v:53.1%"></i></li>
+            </ul>
+          </div>
+          <div>
+            <h4>Prefill, 1 card <small>tok/s</small></h4>
+            <h5>4K prompt</h5>
+            <ul class="bars">
+              <li class="bal"><span>Balanced</span><b>12,543</b><i style="--v:95.7%"></i></li>
+              <li class="spd"><span>Speed</span><b>13,104</b><i style="--v:100.0%"></i></li>
+            </ul>
+          </div>
+        </div>
+        <p class="bench-note">Decode is one chat with full 16-bit KV, averaged over six prompts from code and math to prose. Prefill uses 8-bit KV and no draft. The UD-Q4_K_XL weights wrote 224 tok/s on one card. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">decode</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26z.md">prefill</a></p>
+      </article>
+      <article class="speed-card" id="speed-minicpmo">
+        <header><h3>MiniCPM-o 5.5</h3><span>1 B70</span></header>
+        <p class="bench-spec">Q4_K_M weights, no draft. Text only here</p>
+        <div class="speed-panels">
+          <div>
+            <h4>Decode <small>tok/s</small></h4>
+            <h5>Three short prompts</h5>
+            <ul class="bars">
+              <li class="ll"><span>Lossless</span><b>135</b><i style="--v:98.3%"></i></li>
+              <li class="bal"><span>Balanced</span><b>138</b><i style="--v:100.0%"></i></li>
+            </ul>
+          </div>
+          <div>
+            <h4>Prefill <small>tok/s</small></h4>
+            <h5>8K prompt</h5>
+            <ul class="bars">
+              <li class="ll"><span>Lossless</span><b>2,894</b><i style="--v:75.8%"></i></li>
+              <li class="bal"><span>Balanced</span><b>3,816</b><i style="--v:100.0%"></i></li>
+            </ul>
+          </div>
+        </div>
+        <p class="bench-note">One chat with full 16-bit KV. It also sees, listens and speaks. A source build newer than v2.10 takes in a 1080p picture in 0.16 seconds in Balanced mode, down from 0.26. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">text</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5j-vit-xmx-steve-b70s.md">pictures</a>. <a href="minicpm-o.html">All its speeds</a></p>
+      </article>
+    </div>
+    <details class="archive-drawer" id="more-charts">
+      <summary>
+        <span class="drawer-title">More charts</span>
+        <span class="drawer-sub">Video, NemoChonk, Inkling, LFM2.5, Gemma, more cards and many chats at once</span>
+      </summary>
+      <div class="drawer-body">
+    <div class="speed-grid">
       <article class="speed-card" id="speed-muse-cards">
         <header><h3>Muse Glimmer 1.5 on more cards</h3><span>1, 2 or 4 B70s</span></header>
         <p class="bench-spec">INT4 Q4_K weights, DFlash-2 draft, one chat</p>
@@ -847,69 +919,24 @@ b70 run lfm3-1.7b</pre></div>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Decode speed with full 16-bit KV, averaged over a code, a math, a prose and a tool prompt. These are the weights that <code>b70 pull muse-glimmer-1.5-30b</code> gets. Speed mode needs the engine itself (<code>bin/arcane</code>), because <code>b70</code> uses Balanced instead. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Test details</a></p>
+        <p class="bench-note">Decode speed with full 16-bit KV, averaged over four prompts. Speed mode needs the engine itself, because <code>b70</code> uses Balanced instead. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Test details</a></p>
         <p class="bench-note"><strong>For long prompts, two cards can be enough.</strong> In Balanced mode two cards read an 8K prompt faster than four: 2,629 against 1,956 tok/s, and 1,828 on one card. In Lossless two and four are level, at 1,147 and 1,145, against 754 on one. Tested without a draft on a source build newer than v2.10. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">Prefill test</a></p>
       </article>
-      <article class="speed-card" id="speed-gemma">
-        <header><h3>Gemma 4 26B-A4B</h3><span>1 or 2 B70s</span></header>
-        <p class="bench-spec">UD-Q8_K_XL weights, MTP draft, Lossless</p>
-        <div class="speed-panels">
+      <article class="speed-card" id="speed-muse-many">
+        <header><h3>Muse Glimmer 1.5, many chats at once</h3><span>1 to 6 B70s</span></header>
+        <p class="bench-spec">INT4 Q4_K weights, no draft, Balanced. One copy per card, eight chats on each</p>
+        <div class="speed-panels one">
           <div>
-            <h4>1 card <small>tok/s</small></h4>
+            <h4>Finished answers, all chats together <small>tok/s</small></h4>
             <ul class="bars">
-              <li class="ll"><span>Code</span><b>149</b><i style="--v:64.6%"></i></li>
-              <li class="ll"><span>Prose</span><b>181</b><i style="--v:78.6%"></i></li>
-              <li class="ll"><span>Tool call</span><b>151</b><i style="--v:65.3%"></i></li>
-            </ul>
-          </div>
-          <div>
-            <h4>2 cards <small>tok/s</small></h4>
-            <ul class="bars">
-              <li class="ll"><span>Code</span><b>204</b><i style="--v:88.5%"></i></li>
-              <li class="ll"><span>Prose</span><b>231</b><i style="--v:100.0%"></i></li>
-              <li class="ll"><span>Tool call</span><b>226</b><i style="--v:98.1%"></i></li>
+              <li class="bal"><span>1 card, 8 chats</span><b>126</b><i style="--v:17.6%"></i></li>
+              <li class="bal"><span>2 cards, 16 chats</span><b>236</b><i style="--v:33.1%"></i></li>
+              <li class="bal"><span>4 cards, 32 chats</span><b>523</b><i style="--v:73.2%"></i></li>
+              <li class="bal"><span>6 cards, 48 chats</span><b>714</b><i style="--v:100.0%"></i></li>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Decode speed for one chat with full 16-bit KV and a draft of up to four tokens. Source build from December 14. <a href="downloads.html#release-results">All one-chat speeds</a></p>
-      </article>
-      <article class="speed-card" id="speed-deepseek">
-        <header><h3>DeepSeek V4.1 Flash 1214 748B</h3><span>6 B70s</span></header>
-        <p class="bench-spec">UD-IQ2_XXS weights (about 2-bit), DSpark Q8_0 draft</p>
-        <div class="speed-panels">
-          <div>
-            <h4>Decode <small>tok/s</small></h4>
-            <h5>Code</h5>
-            <ul class="bars">
-              <li class="ll"><span>Lossless</span><b>62.9</b><i style="--v:44.6%"></i></li>
-              <li class="bal"><span>Balanced</span><b>93.1</b><i style="--v:65.9%"></i></li>
-            </ul>
-            <h5>Math</h5>
-            <ul class="bars">
-              <li class="ll"><span>Lossless</span><b>89.6</b><i style="--v:63.5%"></i></li>
-              <li class="bal"><span>Balanced</span><b>141</b><i style="--v:100.0%"></i></li>
-            </ul>
-            <h5>Prose</h5>
-            <ul class="bars">
-              <li class="ll"><span>Lossless</span><b>56.3</b><i style="--v:39.9%"></i></li>
-              <li class="bal"><span>Balanced</span><b>87.0</b><i style="--v:61.7%"></i></li>
-            </ul>
-          </div>
-          <div>
-            <h4>Prefill <small>tok/s</small></h4>
-            <h5>2K prompt</h5>
-            <ul class="bars">
-              <li class="ll"><span>Lossless</span><b>477</b><i style="--v:13.7%"></i></li>
-              <li class="bal"><span>Balanced</span><b>2,581</b><i style="--v:74.0%"></i></li>
-            </ul>
-            <h5>8K prompt</h5>
-            <ul class="bars">
-              <li class="ll"><span>Lossless</span><b>646</b><i style="--v:18.5%"></i></li>
-              <li class="bal"><span>Balanced</span><b>3,485</b><i style="--v:100.0%"></i></li>
-            </ul>
-          </div>
-        </div>
-        <p class="bench-note">One chat at a time, with full 16-bit KV in both modes. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md">decode</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave49.md">prefill</a></p>
+        <p class="bench-note">This counts the whole wait, prompt reading included, so it is lower than decode speed. Full 16-bit KV, through <code>b70 serve</code> on a source build newer than v2.10. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-multislot-scaling-turind8.md">1 to 4 cards</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-dp-48burst-unstaggered-turind8.md">6 cards</a></p>
       </article>
       <article class="speed-card" id="speed-shared">
         <header><h3>Qwen4 35B-A3B, many chats at once</h3><span>6 B70s</span></header>
@@ -947,6 +974,27 @@ b70 run lfm3-1.7b</pre></div>
           </div>
         </div>
         <p class="bench-note">With a shared prompt, Arcane reuses the part it has already read. The 48-chat tests use the DFlash-2 draft, the others no draft. Balanced uses 8-bit KV. The Lossless test is from December 21, before the newest speedups. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-wave42.md">different prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25s.md">192 chats</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27a.md">96 chats</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25h.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26z.md">new prompts</a></p>
+      </article>
+      <article class="speed-card" id="speed-nemochonk">
+        <header><h3>NemoChonk Nano 95B-A7B Preview</h3><span>1 B70</span></header>
+        <p class="bench-spec">UD-Q4_K_XL weights, MTP draft, about 45 GiB of system RAM</p>
+        <div class="speed-panels one">
+          <div>
+            <h4>Decode <small>tok/s</small></h4>
+            <h5>Short prompts</h5>
+            <ul class="bars">
+              <li class="ll"><span>Code</span><b>48.7</b><i style="--v:73.1%"></i></li>
+              <li class="ll"><span>Math</span><b>66.6</b><i style="--v:100.0%"></i></li>
+              <li class="ll"><span>Prose</span><b>52.8</b><i style="--v:79.3%"></i></li>
+            </ul>
+            <h5>1.1K prompt</h5>
+            <ul class="bars">
+              <li class="ll"><span>Default</span><b>55.2</b><i style="--v:82.9%"></i></li>
+              <li class="ll"><span>Fewer drafts*</span><b>64.0</b><i style="--v:96.1%"></i></li>
+            </ul>
+          </div>
+        </div>
+        <p class="bench-note">Lossless, one chat, full 16-bit KV. Prefill was 22 to 31 tok/s on the short prompts and 218 on the 1.1K one, which was tested with speedups that are new in v2.10. * Drops weak guesses. It is off by default, and the 1.1K test lists the settings. Run it with the engine itself, because <code>b70</code> can’t start it on Arcane yet. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">short prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">1.1K prompt</a></p>
       </article>
       <article class="speed-card" id="speed-inkling">
         <header><h3>Inkling-2-Mini</h3><span>1 or 4 B70s</span></header>
@@ -996,28 +1044,30 @@ b70 run lfm3-1.7b</pre></div>
             </ul>
           </div>
         </div>
-        <p class="bench-note">One chat with full 16-bit KV. Lossless, average of five prompts, except where marked. * One prompt on a source build newer than v2.10, writing at 132 tok/s. Before that speedup it read at 727. The draft works in the engine itself (<code>bin/arcane</code>), not in <code>b70</code> yet. This speed needs <code>B70_LFM3_DSPARK_PMIN=0.35</code>, and without it the draft reached 156. At 16K, no draft is faster. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">Balanced</a></p>
+        <p class="bench-note">One chat with full 16-bit KV. Lossless, average of five prompts, except where marked. * One prompt on a source build newer than v2.10, writing at 132 tok/s. Before that speedup it read at 727. The draft works in the engine itself, not in <code>b70</code> yet. It needs a setting from the Lossless test to reach 166, and wrote at 156 without it. At 16K, no draft is faster. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">Balanced</a></p>
       </article>
-      <article class="speed-card" id="speed-nemochonk">
-        <header><h3>NemoChonk Nano 95B-A7B Preview</h3><span>1 B70</span></header>
-        <p class="bench-spec">UD-Q4_K_XL weights, MTP draft, about 45 GiB of system RAM</p>
-        <div class="speed-panels one">
+      <article class="speed-card" id="speed-gemma">
+        <header><h3>Gemma 4 26B-A4B</h3><span>1 or 2 B70s</span></header>
+        <p class="bench-spec">UD-Q8_K_XL weights, MTP draft, Lossless</p>
+        <div class="speed-panels">
           <div>
-            <h4>Decode <small>tok/s</small></h4>
-            <h5>Short prompts</h5>
+            <h4>1 card <small>tok/s</small></h4>
             <ul class="bars">
-              <li class="ll"><span>Code</span><b>48.7</b><i style="--v:73.1%"></i></li>
-              <li class="ll"><span>Math</span><b>66.6</b><i style="--v:100.0%"></i></li>
-              <li class="ll"><span>Prose</span><b>52.8</b><i style="--v:79.3%"></i></li>
+              <li class="ll"><span>Code</span><b>149</b><i style="--v:64.6%"></i></li>
+              <li class="ll"><span>Prose</span><b>181</b><i style="--v:78.6%"></i></li>
+              <li class="ll"><span>Tool call</span><b>151</b><i style="--v:65.3%"></i></li>
             </ul>
-            <h5>1.1K prompt</h5>
+          </div>
+          <div>
+            <h4>2 cards <small>tok/s</small></h4>
             <ul class="bars">
-              <li class="ll"><span>Default</span><b>55.2</b><i style="--v:82.9%"></i></li>
-              <li class="ll"><span>Fewer drafts*</span><b>64.0</b><i style="--v:96.1%"></i></li>
+              <li class="ll"><span>Code</span><b>204</b><i style="--v:88.5%"></i></li>
+              <li class="ll"><span>Prose</span><b>231</b><i style="--v:100.0%"></i></li>
+              <li class="ll"><span>Tool call</span><b>226</b><i style="--v:98.1%"></i></li>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Lossless, one chat, full 16-bit KV. Prefill was 22 to 31 tok/s on the short prompts and 218 on the 1.1K one, which was tested with speedups that are new in v2.10. * Drops weak guesses, and is off by default: <code>B70_NEMOCHONK_MTP_TAU_CONT=1.8,1.8,0</code> with <code>B70_NEMOCHONK_MTP_TAU_VERIFY=0,0,2.5</code>. Run it with the engine itself (<code>bin/arcane</code>), because <code>b70</code> can’t start it on Arcane yet. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">short prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">1.1K prompt</a></p>
+        <p class="bench-note">Decode speed for one chat with full 16-bit KV and a draft of up to four tokens. Source build from December 14. <a href="downloads.html#release-results">All one-chat speeds</a></p>
       </article>
       <article class="speed-card" id="speed-video">
         <header><h3>Video with sound</h3><span>4 or 6 B70s</span></header>
@@ -1036,6 +1086,8 @@ b70 run lfm3-1.7b</pre></div>
         </div>
       </article>
     </div>
+      </div>
+    </details>
     <p class="bench-note">Each chart has its own scale and prompts, so don’t compare one model’s bars with another’s. <a href="#speeds">Speeds for more models</a></p>
   </div>
 </section>

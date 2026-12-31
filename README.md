@@ -27,8 +27,8 @@ Newest first. We ran every setup in this table on real B70 cards.
 | **LTX 2.5 22B** | Video + stereo sound | BF16 distilled: **4 or 6 cards** | Sound and picture in one run | Deep | [Results](results/ltx25-speed-wave58c.md) |
 | **[MiniCPM-o 5.5](https://neural.download/minicpm-o.html)** | Chat, images, audio in, speech out | Q4_K_M: **1 card** | Needs v2.10. Audio and speech use the `bin/arcane` engine, not `b70`, for now | Tuned | [Results](results/minicpmo55-stage4b-full-omni-parity.md) |
 | **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Needs v2.8 or newer, about 45 GiB of system RAM and the `bin/arcane` engine, not `b70` | Tuned | [Results](results/nemochonk-1x-wave7.md) |
-| **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft | Deep | [Results](results/muse-glimmer-1x-3quant-scorecard.md) |
-| **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--no-drafter` unless you are testing the draft | Deep | [Results](results/deepseek41-wave33.md) |
+| **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](results/muse-glimmer-1x-3quant-scorecard.md) |
+| **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. On four cards it matched no-draft replies in every December 30 test. With fewer than six cards, experts stream from system RAM or NVMe, and Lossless DSpark is still [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--no-drafter` unless you are testing the draft | Deep | [Results](results/deepseek41-wave33.md) |
 | **Qwen4 35B-A3B** | Chat, images, video input | XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: **1, 2 or 4 cards**<br>BF16: **4 cards** | DFlash-2 or MTP draft. Also tested as six one-card copies | Deep | [Results](results/wave63-minimax-vae-bf16-dblaze-v4.md) |
 | **Inkling-2-Mini** | Chat, images | UD-IQ4_XS with NVFP4 experts: **1, 2 or 4 cards**<br>GSQ-RCO-IQ2_S: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](results/code-swarm-wave26b.md) |
 | **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B-A2B can also use a DSpark draft in the `bin/arcane` engine (v2.8 or newer) | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
@@ -240,6 +240,10 @@ with 16-bit KV and no draft. The report doesn't give the prompt length. [Test de
 | UD-Q5_K_XL | 112.9 | 195.2 |
 | UD-Q4_K_XL | 107.9 | 273.6 |
 
+With one INT4 Q4_K copy per card and eight chats on each, `b70 serve` finished answers at 125.8, 236.5, 523.3 and 714.4 tokens/s on one,
+two, four and six cards. That counts prompt reading, so it is lower than decode speed. Balanced, 16-bit KV, on a source build newer than v2.10.
+Tests: [one to four cards](results/muse-dp-multislot-scaling-turind8.md), [six cards](results/muse-dp-48burst-unstaggered-turind8.md)
+
 Each copy of the model needs its own card. Drafts, prompt lookup and images don't work in this mode, and `b70` always picks the
 most likely word.
 
@@ -255,6 +259,25 @@ five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from
 | Decode with draft, prose | 56.3 | 87.0 |
 
 In Lossless mode, the first token of a 2K prompt took 4.29 seconds.
+
+**DeepSeek with long prompts.** Same weights and draft, Balanced mode, 4-bit KV, on a source build newer than v2.10. One prompt per size, with short
+replies that were the same without the draft. Speed depends on the text: other 64K tests ran at 74.4 on six cards and 46 to 58 on four.
+
+| Prompt | Cards | Prefill | Decode, no draft | Decode, DSpark |
+| ---: | ---: | ---: | ---: | ---: |
+| 64K | 6 | 3,509 | 34.9 | 124.4 |
+| 126K | 6 | 3,432 | 33.0 | 117.7 |
+| 252K | 6 | 3,189 | 29.7 | 94.4 |
+| 504K | 6 | 2,784 | 25.4 | 62.8 |
+| 1M | 6 | 2,234 | 19.6 | 50.7 |
+| 64K | 4 | 1,963 | 31.0 | 76.8 |
+| 126K | 4 | 1,982 | 27.5 | 71.6 |
+| 252K | 4 | 1,903 | 25.3 | 69.1 |
+
+In a long chat on six cards, the next question starts in under a second: 0.48 to 0.88 seconds at 503K tokens, where the first read took 181.
+Tests: [64K to 252K](results/deepseek41-ep6-fp4-dspark-sustained-252k-turind8.md), [504K, 1M and four cards](results/deepseek41-fp4-dspark-504k-1m-and-ep4-turind8.md),
+[four cards at 64K and 252K](results/minicpmo-wavedv-realtime-and-ep4-252k-turind8.md), [long chat](results/waveee-ws-video-and-504k-agent-turind8.md)
+
 The [12-task test](#glimmer-15-and-deepseek-flash-1214) below also shows speeds without the draft.
 
 **Also in v2.8 and newer**
@@ -365,7 +388,7 @@ tokens. It found the answer, but one of 29 CPU checks differed. The
 <summary>Show the table: one chat, tokens per second</summary>
 
 Where prefill has two numbers, they are Lossless / Balanced. Every row has its own prompts, so the rows do not rank the models.
-Tests from before December 29 used source builds, and so did those from December 30. The LFM2.5 24B and Muse rows without a draft are newer than v2.10. A dash means not measured.
+Tests from before December 29 used source builds, and so did those from December 30. The LFM2.5 24B and Muse rows without a draft, and the four-card DeepSeek row, are newer than v2.10. A dash means not measured.
 
 | Model | Weights and draft | B70 cards | Prefill | Lossless decode | Balanced decode (lossy) | Test |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -385,6 +408,7 @@ Tests from before December 29 used source builds, and so did those from December
 | Muse Glimmer 1.5 30B | INT4 Q4_K, no draft | 2 | 1,147 / 2,629 (8K) | 55.4 | 57.7 | [One 8K prompt, Dec 30](results/muse-593-realtask-tp1-tp2-tp4-turind8.md) |
 | Muse Glimmer 1.5 30B | INT4 Q4_K, no draft | 4 | 1,145 / 1,956 (8K) | 74.7 | 81.8 | [One 8K prompt, Dec 30](results/muse-593-realtask-tp1-tp2-tp4-turind8.md) |
 | DeepSeek V4.1 Flash 1214 | UD-IQ2_XXS + DSpark | 6 | 645.8 / 3,485.0 (8K) | 69.0 | 103.4 | [Four prompts, Dec 26](results/deepseek41-wave33.md) |
+| DeepSeek V4.1 Flash 1214 | UD-IQ2_XXS + DSpark | 4 | 332.5 / 1,453.1 (8K) | 47.6 | 68.4 | [Two prompts, Dec 30](results/deepseek41-ep4-dspark-multislot-turind8.md) |
 | NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 22 to 31 (short) | 56.0 | — | [Three short prompts, Dec 28](results/nemochonk-1x-wave7.md) |
 | NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 217.9 (1.1K) | 55.2 | — | [One 1.1K prompt, Dec 30](results/nemochonk-1x-wave10.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
