@@ -1,0 +1,342 @@
+{
+  "schema": "arcane.win11.b70.p01.swa_ring_proof.v1",
+  "wave": "HP-6",
+  "p01_commit": "a9aea74cae",
+  "baseline_hp4_commit": "b33baa26a4",
+  "environment": {
+    "host": "AI-5090",
+    "os": "Windows 11 Pro (Build 26200)",
+    "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (BMG-G31, 0000:04:00.0, 31906 MiB)",
+    "driver": "32.0.101.9261",
+    "runtime_mode": "zero-oneAPI portable bundle (bare PATH)",
+    "release_zip": "arcane-v2.11-universal-bmg_g31-win64-x86_64.zip",
+    "release_zip_sha256": "f5e2633db29ddf6433d452811a8cfa3c26e9b04ad98cca0ccbe71ff211cebdbf"
+  },
+  "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+  "kv": "q8_0",
+  "slots": 12,
+  "ctx": 4096,
+  "swa_ring_savings": {
+    "swa_ring_owners": 25,
+    "swa_ring_rows_per_slot": 1280,
+    "linear_rows_per_slot": 4096,
+    "swa_ring_static_bytes": 1671168000,
+    "swa_linear_equiv_bytes": 5347737600,
+    "swa_ring_saved_bytes": 3670999040,
+    "swa_ring_saved_gib": 3.419,
+    "global_vmm_reserved_va_mib": 480.0
+  },
+  "vram_measured_win11_b70_gib": {
+    "after_load_gib": 27.591,
+    "peak_during_full_12x4k_stress_gib": 28.146,
+    "total_b70_vram_gib": 31.158,
+    "free_headroom_at_peak_gib": 3.012
+  },
+  "engine_logs": [
+    "[arcane] card=0 name=Intel(R) Arc(TM) Pro B70 Graphics arch=BMG-G31 max_compute_units=256 local_mem_size=131072 sub_group_sizes=[16,32] global_mem_size=33456746496 pci_bdf=0000:04:00.0",
+    "[Gemma4] #242 circular SWA K/V ring on: W=1024 rows=1280 per slot (was 4096), slots=12, max chunk M=257. The host prefix cache, MTP drafting, image prefill and the slot fork need linear SWA K/V: set B70_GEMMA4_SWA_KV_RING=0 for them",
+    "[Gemma4] VMM Paged KV active (reserved=480.00 MiB VA, physical=0.00 MiB, page=2 MiB)",
+    "[Gemma4] #242 startup: swa_ring=1 swa_ring_owners=25 swa_shared_readers=0 shared_kv_readers=0 swa_ring_rows=1280 swa_ring_kv_bytes=1572864000 swa_ring_q8_scale_bytes=98304000 swa_ring_static_bytes=1671168000 swa_linear_equiv_bytes=5347737600 vmm_groups=1 vmm_reserved_va_bytes=503316480 vmm_mapped_bytes=0 vmm_physical_bytes=0 slots=12 swa_ring_lin_scratch_bytes=5570560 swa_ring_saved_bytes=3670999040",
+    "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active (the default; B70_GEMMA4_SWA_KV_RING=0 brings it back)",
+    "[b70_engine] Loaded Gemma-4-26B-A4B-It (arch=gemma4 MoE 128x8, L=30, E=2816, FF=2112, H=16/8, HD=512, V=262144) on card(s) 0 [0000:04:00.0] (TP=1) | ctx=4096 slots=12 kv=q8_0 kv_layout=q8_0 mode=balanced mtp=0 | VRAM=27.37 GiB | 14.73s"
+  ],
+  "full_4k_12x4k_stress": {
+    "slots": 12,
+    "ctx": 4096,
+    "prompt_tokens_min": 3663,
+    "prompt_tokens_max": 3664,
+    "prompt_tokens_total": 43958,
+    "ok_count": 12,
+    "global_recall_hits": 12,
+    "local_swa_recall_hits": 12,
+    "both_recall_hits": 12,
+    "total_wall_s": 28.341,
+    "total_completion_tokens": 206,
+    "ttft_min_s": 26.4004,
+    "ttft_p50_s": 27.2157,
+    "ttft_max_s": 27.7059,
+    "samples": [
+      {
+        "slot": 0,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 26.8287,
+        "total_s": 28.0184,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB00X71 SWA00Y19"
+      },
+      {
+        "slot": 1,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 26.6821,
+        "total_s": 27.9603,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB01X74 SWA01Y26"
+      },
+      {
+        "slot": 2,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 26.9827,
+        "total_s": 28.0668,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB02X77 SWA02Y33"
+      },
+      {
+        "slot": 3,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.1373,
+        "total_s": 28.1154,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB03X80 SWA03Y40"
+      },
+      {
+        "slot": 4,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.4524,
+        "total_s": 28.1995,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB04X83 SWA04Y47"
+      },
+      {
+        "slot": 5,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.2941,
+        "total_s": 28.1592,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB05X86 SWA05Y54"
+      },
+      {
+        "slot": 6,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.5797,
+        "total_s": 28.2725,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB06X89 SWA06Y61"
+      },
+      {
+        "slot": 7,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.6439,
+        "total_s": 28.3059,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB07X92 SWA07Y68"
+      },
+      {
+        "slot": 8,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 27.7059,
+        "total_s": 28.3365,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB08X95 SWA08Y75"
+      },
+      {
+        "slot": 9,
+        "prompt_tokens": 3663,
+        "ok": true,
+        "ttft_s": 26.4004,
+        "total_s": 27.8333,
+        "completion_tokens": 17,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB09X98 SWA09Y82"
+      },
+      {
+        "slot": 10,
+        "prompt_tokens": 3664,
+        "ok": true,
+        "ttft_s": 26.538,
+        "total_s": 27.9571,
+        "completion_tokens": 18,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB10X101 SWA10Y89"
+      },
+      {
+        "slot": 11,
+        "prompt_tokens": 3664,
+        "ok": true,
+        "ttft_s": 27.5135,
+        "total_s": 28.2706,
+        "completion_tokens": 18,
+        "global_hit": true,
+        "local_hit": true,
+        "reply_preview": "GLOB11X104 SWA11Y96"
+      }
+    ]
+  },
+  "prod_envelope_12x4k": {
+    "backend": "arcane-win11-p01-swa-ring-12x4K",
+    "url": "http://127.0.0.1:<port>",
+    "model": "gemma-4-26b",
+    "slots": 12,
+    "ctx": 4096,
+    "axis1_vram": {
+      "live_gpu": {
+        "max_adapter_dedicated_used_gib": 28.146
+      },
+      "estimate": {
+        "arch": "gemma4",
+        "layers": 30,
+        "kv_owner_layers": 30,
+        "swa_owner_layers": 25,
+        "global_owner_layers": 5,
+        "swa_window": 1024,
+        "ctx": 4096,
+        "slots": 12,
+        "kv": "q8_0",
+        "tp": 1,
+        "weights_gib": 25.738,
+        "kv_gib": 5.479,
+        "ideal_swa_kv_gib": 1.743,
+        "swa_linear_waste_gib": 3.735,
+        "workspace_gib": 1.25,
+        "required_per_card_gib": 32.467,
+        "kv_per_slot_per_card_gib": 0.4565
+      }
+    },
+    "dropin_endpoints": {
+      "health": {
+        "status": 200,
+        "ok": true
+      },
+      "models": {
+        "status": 200,
+        "ok": true
+      },
+      "slots": {
+        "status": 200,
+        "ok": true
+      },
+      "tokenize": {
+        "status": 200,
+        "ok": true
+      },
+      "apply_template": {
+        "status": 200,
+        "ok": true
+      }
+    },
+    "axis4_cold_start": {
+      "ok": true,
+      "first_reply_ttft_s": 0.1102,
+      "first_reply_total_s": 0.122
+    },
+    "axis2_single_slot": {
+      "ok": true,
+      "ttft_s": 0.1209,
+      "tok_per_s": 76.2,
+      "decode_tok_per_s": 92.35,
+      "completion_tokens": 48,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 22,
+        "prompt_ms": 611.1862,
+        "prompt_per_token_ms": 27.7812,
+        "prompt_per_second": 35.9956,
+        "predicted_n": 48,
+        "predicted_ms": 0.0,
+        "predicted_per_token_ms": 0.0,
+        "predicted_per_second": 0.0
+      }
+    },
+    "axis2_burst_throughput": {
+      "ok_count": 12,
+      "requested": 12,
+      "total_completion_tokens": 576,
+      "burst_wall_s": 2.578,
+      "aggregate_tok_per_s": 223.44
+    },
+    "axis3_burst_ttft": {
+      "min_s": 0.3667,
+      "p50_s": 0.8505,
+      "p95_s": 1.1178,
+      "p99_s": 1.134,
+      "max_s": 1.138,
+      "staircase_spread_ratio": 3.1,
+      "per_slot_ttft_s": [
+        0.3667,
+        0.4486,
+        0.535,
+        0.6231,
+        0.7112,
+        0.8035,
+        0.8976,
+        0.9934,
+        1.0289,
+        1.0646,
+        1.1012,
+        1.138
+      ]
+    },
+    "axis5_quality": {
+      "passed": 52,
+      "total": 52,
+      "pass_rate": 1.0,
+      "logprobs_returned": false,
+      "sample_failures": []
+    },
+    "axis6_oom_refusal": {
+      "tested": true,
+      "refused_cleanly": true,
+      "diagnostic": "Pre-load VRAM budget exceeded for gemma4: need ~87.17 GiB/card (weights=25.74 GiB, kv=54.78 GiB for 120x4096 q8_0, workspace=6.65 GiB) > available 31.90 GiB/card; estimated max fitting slots=10 (SWA linear allocation adds +37.35 GiB over bounded window=1024)",
+      "max_fitting_slots": 10
+    }
+  },
+  "comparison_vs_hp4_and_vulkan": {
+    "pre_hp2_static_kv_12x4k": {
+      "status": "OOM at load (>32 GiB)"
+    },
+    "hp4_win11_vmm_before_p01": {
+      "commit": "b33baa26a4",
+      "load_vram_gib": 26.1,
+      "single_slot_tok_per_s": 71.13,
+      "burst_agg_tok_per_s": 204.28,
+      "ttft_p50_s": 1.021,
+      "ttft_max_s": 1.321,
+      "quality": "52/52"
+    },
+    "hp6_win11_p01_circular_swa_ring": {
+      "commit": "a9aea74cae",
+      "load_vram_gib": 27.37,
+      "peak_full_12x4k_vram_gib": 28.146,
+      "single_slot_tok_per_s": 76.2,
+      "burst_agg_tok_per_s": 223.44,
+      "ttft_p50_s": 0.8505,
+      "ttft_max_s": 1.138,
+      "quality": "52/52"
+    },
+    "llama_cpp_vulkan_mtp_reference": {
+      "peak_vram_gib": 28.9,
+      "burst_agg_tok_per_s": 189.3,
+      "ttft_p50_s": 0.88,
+      "ttft_max_s": 0.89,
+      "mtp_enabled": true
+    }
+  }
+}
