@@ -8777,6 +8777,53 @@ def _total_gguf_weight_bytes(model_path: Path) -> int:
     return acc
 
 
+def _safetensors_dir_vram_meta(model_dir: Path) -> tuple[int, dict[str, Any]] | None:
+    """Sum *.safetensors (or *.bin) weights and read config.json KV geometry for safetensors directories."""
+    weight_files = sorted(model_dir.glob("*.safetensors"))
+    if not weight_files:
+        weight_files = sorted(model_dir.glob("*.bin"))
+    total_bytes = 0
+    for wf in weight_files:
+        with suppress(OSError):
+            if wf.is_file():
+                total_bytes += wf.stat().st_size
+    if total_bytes < 1024:
+        return None
+    cfg_path = model_dir / "config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
+        except (OSError, ValueError):
+            cfg = {}
+    arch = str(cfg.get("model_type") or "safetensors").lower()
+    n_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 0)
+    n_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or 0)
+    n_kv = int(cfg.get("num_key_value_heads") or n_heads or 0)
+    n_embd = int(cfg.get("hidden_size") or cfg.get("n_embd") or 0)
+    hd = int(cfg.get("head_dim") or (n_embd // n_heads if n_heads > 0 and n_embd > 0 else 128))
+    swa_w = int(cfg.get("sliding_window") or 0)
+    meta: dict[str, Any] = {
+        "general.architecture": arch,
+        f"{arch}.block_count": max(1, n_layers) if n_layers > 0 else 1,
+        f"{arch}.embedding_length": n_embd,
+        f"{arch}.attention.head_count": n_heads,
+        f"{arch}.attention.head_count_kv": n_kv,
+        f"{arch}.attention.key_length": hd,
+        f"{arch}.attention.value_length": hd,
+    }
+    if swa_w > 0:
+        meta[f"{arch}.attention.sliding_window"] = swa_w
+    layer_types = cfg.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        meta[f"{arch}.attention.sliding_window_pattern"] = [
+            isinstance(t, str) and "sliding" in t.lower() for t in layer_types
+        ]
+    return total_bytes, meta
+
+
 def estimate_model_vram_budget(
     model_path: str | Path,
     *,
@@ -8787,19 +8834,25 @@ def estimate_model_vram_budget(
     swa_ring: bool = False,
     draft_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Estimate per-card VRAM requirement (GiB) from GGUF geometry before spawning b70_engine.
+    """Estimate per-card VRAM requirement (GiB) from GGUF or safetensors directory before spawning b70_engine.
 
-    Returns None when model_path is missing, non-GGUF, or lacks block_count (e.g. unit-test stubs).
+    Returns None when model_path is missing or lacks readable weight/config metadata (e.g. unit-test stubs).
     """
     path = Path(model_path)
-    if not path.is_file():
-        return None
-    try:
-        raw_bytes = _total_gguf_weight_bytes(path)
-        if raw_bytes < 1024:
+    if path.is_dir():
+        st_res = _safetensors_dir_vram_meta(path)
+        if st_res is None:
             return None
-        meta = _gguf_kv_dims(path)
-    except (OSError, ValueError, struct.error):
+        raw_bytes, meta = st_res
+    elif path.is_file():
+        try:
+            raw_bytes = _total_gguf_weight_bytes(path)
+            if raw_bytes < 1024:
+                return None
+            meta = _gguf_kv_dims(path)
+        except (OSError, ValueError, struct.error):
+            return None
+    else:
         return None
     arch = str(meta.get("general.architecture") or "").lower()
     if not arch:
@@ -14823,8 +14876,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
                     help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
     ap.add_argument("--allow-private-network", action="store_true",
+                    default=_env_flag_enabled("ARCANE_ALLOW_PRIVATE_NETWORK", False),
                     help="Let the exact --cors-origins pages reach this server from a public site "
-                         "(Chrome Private Network Access); refused with --cors-origins '*'")
+                         "(Chrome Private Network Access; refused with --cors-origins '*'; env ARCANE_ALLOW_PRIVATE_NETWORK=1)")
     ap.add_argument("--auth-token-file", default="", metavar="PATH",
                     help="Require the pairing token in this file as Authorization: Bearer or X-Arcane-Pair-Token. "
                          "A missing file is created with mode 0600. ARCANE_STUDIO_TOKEN takes precedence")
@@ -16072,12 +16126,20 @@ def _llama_timings_obj(
     out: dict[str, Any] = {
         "cache_n": cache_n,
         "prompt_n": prompt_n,
+        "prompt_ms": 0.0,
+        "prompt_per_token_ms": 0.0,
+        "prompt_per_second": 0.0,
         "predicted_n": max(0, int(eval_count)),
+        "predicted_ms": 0.0,
+        "predicted_per_token_ms": 0.0,
+        "predicted_per_second": 0.0,
     }
     if clock.gen_start is None:
         return out
     boundary = clock.prefill_end if native_prefill and clock.prefill_end is not None else clock.first_token
-    if boundary is not None and clock.gen_start <= boundary <= end:
+    if boundary is None:
+        boundary = end
+    if clock.gen_start <= boundary <= end:
         prompt_ms = (boundary - clock.gen_start) / 1_000_000.0
         receipt = observer.receipt if observer is not None else None
         if receipt is not None:
@@ -16092,11 +16154,10 @@ def _llama_timings_obj(
             out["prompt_per_second"] = round(prompt_n * 1000.0 / prompt_ms, 4)
         pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
         pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
-        if eval_count > 0:
-            out["predicted_ms"] = round(pred_ms, 4)
-            if pred_ms > 0.0:
-                out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
-                out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
+        out["predicted_ms"] = round(pred_ms, 4)
+        if eval_count > 0 and pred_ms > 0.0:
+            out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
+            out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
     return out
 
 
@@ -17387,7 +17448,7 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
-                allowed = "Content-Type, Authorization"
+                allowed = "Content-Type, Authorization, X-Client-Request-Id, X-Request-Id"
                 req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
@@ -17400,7 +17461,7 @@ def make_http_handler(
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
                     allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
-                exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                exposed = ("X-Request-Id, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
                            "X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, "
                            "X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, "
@@ -17863,6 +17924,44 @@ def make_http_handler(
                 return
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if path == "/props":
+                if registry is not None:
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    ready_ent = next((e for e in entries_list if e.state == "ready" and e.pool is not None), None)
+                    p_eng = ready_ent.pool.primary.engine if ready_ent is not None else None
+                    m_alias = ready_ent.spec.id if ready_ent is not None else (entries_list[0].spec.id if entries_list else "")
+                    tpl_s = (ready_ent.chat_template or "") if ready_ent is not None else ""
+                    tot_slots = sum(int(getattr(e.pool.primary.engine, "slots", 1))
+                                    for e in entries_list if e.state == "ready" and e.pool is not None)
+                    n_ctx_v = int(getattr(p_eng, "ctx", 0)) if p_eng is not None else 0
+                    vis_ok = bool(vision_helper is not None or (p_eng is not None and _vision_enabled(p_eng)))
+                    aud_ok = bool(audio_helper)
+                else:
+                    phealth_p = pool.health_summary()
+                    ready_p = phealth_p.get("ready_replicas")
+                    if ready_p is None:
+                        ready_p = int(ReplicaPool._usable(pool.primary))
+                    feats_p = client_features(phealth_p, ready_p)["client_capabilities"]
+                    m_alias = model_name
+                    tpl_s = chat_template or ""
+                    tot_slots = int(phealth_p.get("total_slots", getattr(primary_eng, "slots", 1)))
+                    n_ctx_v = int(getattr(primary_eng, "ctx", 0))
+                    vis_ok = bool(feats_p.get("vision", False))
+                    aud_ok = bool(feats_p.get("audio_input", False))
+                self._json(200, {
+                    "default_generation_settings": {
+                        "n_ctx": n_ctx_v,
+                        "params": {"n_predict": -1},
+                    },
+                    "total_slots": tot_slots,
+                    "model_path": m_alias,
+                    "model_alias": m_alias,
+                    "chat_template": tpl_s,
+                    "modalities": {"vision": vis_ok, "audio": aud_ok},
+                    "build_info": f"arcane-{ARCANE_API_VERSION}",
+                })
                 return
             if path == "/slots":
                 if registry is not None:
@@ -18971,11 +19070,14 @@ def make_http_handler(
                     segs = tp_helper.segments(segs)
                     rendered = "".join(t for t, _ in segs)
                     if not add_gen:
-                        for tail_marker in ("<|im_start|>assistant\n", "<|turn>model\n",
-                                            "<start_of_turn>model\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"):
-                            if rendered.endswith(tail_marker):
-                                rendered = rendered[:-len(tail_marker)]
-                                break
+                        rendered = re.sub(
+                            r"(?:<\|im_start\|>assistant\n(?:<think>\s*(?:</think>\s*)?)?"
+                            r"|<\|turn>model\n(?:<\|thought>\n)?"
+                            r"|<start_of_turn>model\n"
+                            r"|<\|start_header_id\|>assistant<\|end_header_id\|>\n\n)$",
+                            "",
+                            rendered,
+                        )
                     self._json(200, {"prompt": rendered}, route_hdrs)
                     return
                 if registry is not None:  # Before the session ID, so that its errors carry the routing headers.
@@ -19784,6 +19886,9 @@ def make_http_handler(
                             }
                         if want_logprobs:
                             end_ev["choices"][0]["logprobs"] = _resolve_logprobs_payload()
+                            if not getattr(eng, "supports_logprobs", False):
+                                lp_warn = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                                stream_warning = f"{stream_warning}; {lp_warn}" if stream_warning else lp_warn
                         if include_usage:
                             end_ev["usage"] = usage_obj
                         lt = llama_timings(gen_n)

@@ -131,11 +131,12 @@ class _MockEngine:
         self.eos_id = 0
         self.eot_id = 0
         self.last_token_logprobs: list[dict] | None = None
+        self.cached_tokens_override: int | None = None
 
     def generate_with_reason(self, prompt_ids, max_tokens, stop_ids, on_token,
                              cancel_event=None, sampling=None, on_prefill=None, **kwargs):
         if on_prefill is not None:
-            on_prefill(0)
+            on_prefill(len(prompt_ids) if self.cached_tokens_override == -1 else (self.cached_tokens_override or 0))
         emitted = [1, 2, 3][: max(1, min(3, max_tokens))]
         if self.supports_logprobs:
             self.last_token_logprobs = [
@@ -320,6 +321,57 @@ class TestLlamaServerDropInHttp(unittest.TestCase):
 
             status, _, _ = _http_json(port, "POST", "/apply-template", {"messages": "not-a-list"})
             self.assertEqual(status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_props_cors_headers_and_qwen4_apply_template_no_gen_prompt(self) -> None:
+        eng = _MockEngine(arch="qwen4exp", slots=12, ctx=4096)
+        server, port, th = _start_test_server(eng)
+        try:
+            # 1) GET /props drop-in llama-server endpoint
+            status, hdrs, data = _http_json(port, "GET", "/props")
+            self.assertEqual(status, 200)
+            props = json.loads(data)
+            self.assertEqual(props["total_slots"], 12)
+            self.assertEqual(props["default_generation_settings"]["n_ctx"], 4096)
+            self.assertEqual(props["model_alias"], "gemma-4-26b-test")
+            self.assertIn("modalities", props)
+            hdrs_low = {k.lower(): v for k, v in hdrs.items()}
+            self.assertIn("X-Client-Request-Id", hdrs_low.get("access-control-allow-headers", ""))
+            self.assertIn("X-Request-Id", hdrs_low.get("access-control-allow-headers", ""))
+            self.assertIn("X-Request-Id", hdrs_low.get("access-control-expose-headers", ""))
+
+            # 2) Qwen4 /apply-template add_generation_prompt=false strips assistant + <think></think> tail
+            status, _, data_q = _http_json(port, "POST", "/apply-template", {
+                "messages": [{"role": "user", "content": "Hello Qwen4"}],
+                "add_generation_prompt": False,
+            })
+            self.assertEqual(status, 200)
+            prompt_q = json.loads(data_q)["prompt"]
+            self.assertIn("Hello Qwen4", prompt_q)
+            self.assertNotIn("<|im_start|>assistant", prompt_q)
+            self.assertNotIn("<think>", prompt_q)
+
+            # 3) 100% cache hit (prompt_n == 0) still emits prompt_per_second & prompt_per_token_ms in SSE timings
+            # AND SSE with logprobs=true surfaces x_arcane_warning when logprobs=0!
+            eng.cached_tokens_override = -1
+            status, _, raw_sse = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": True,
+                "logprobs": True,
+                "stream_options": {"include_usage": True},
+            })
+            self.assertEqual(status, 200)
+            events = [json.loads(line[6:]) for line in raw_sse.decode("utf-8").splitlines()
+                      if line.startswith("data: ") and line != "data: [DONE]"]
+            final_ev = events[-1]
+            self.assertEqual(final_ev["timings"]["prompt_n"], 0)
+            self.assertIn("prompt_per_second", final_ev["timings"])
+            self.assertIn("prompt_per_token_ms", final_ev["timings"])
+            self.assertIn("logprobs", final_ev.get("x_arcane_warning", ""))
         finally:
             server.shutdown()
             server.server_close()
@@ -525,6 +577,29 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
                         env_override={"B70_VRAM_BUDGET_MIB": "4096"},
                     )
                 popen_mock.assert_not_called()
+
+    def test_vram_preflight_supports_safetensors_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "qwen4-st"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text(json.dumps({
+                "model_type": "qwen4exp",
+                "num_hidden_layers": 40,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "hidden_size": 4096,
+                "head_dim": 128,
+            }), encoding="utf-8")
+            (model_dir / "model-00001-of-00002.safetensors").write_bytes(b"\x00" * (2 * 1024 * 1024))
+            (model_dir / "model-00002-of-00002.safetensors").write_bytes(b"\x00" * (2 * 1024 * 1024))
+            est = srv.estimate_model_vram_budget(model_dir, ctx=4096, slots=12, kv="q8_0", tp=1)
+            self.assertIsNotNone(est)
+            assert est is not None
+            self.assertEqual(est["arch"], "qwen4exp")
+            self.assertEqual(est["layers"], 40)
+            self.assertGreater(est["kv_gib"], 1.5)
+            with self.assertRaises(srv.VramBudgetExceededError):
+                srv.check_vram_budget(model_dir, ctx=4096, slots=12, kv="q8_0", tp=1, vram_budget_gib=1.0)
 
 
 if __name__ == "__main__":
