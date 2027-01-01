@@ -822,6 +822,17 @@ public:
         return next;
     }
 
+    // #242 P0-2: prompt chunks of several distinct wide slots in one pass.
+    void prefill_slots_batch(const std::vector<SlotPrefillItem>& items, std::vector<int32_t>& out_next) {
+        if (items.empty() || items.size() > static_cast<size_t>(std::max(1, wide_slots))) {
+            throw std::invalid_argument("prefill_slots_batch: invalid batch size");
+        }
+        std::vector<int32_t> staged(items.size(), -1);
+        graph->prefill_slots_batch(items.data(), static_cast<int>(items.size()), staged.data());
+        out_next.swap(staged);
+        cur_pos = graph->current_pos();
+    }
+
     void decode_wide_mtp(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                          const std::vector<int32_t>& pos_arr, const std::vector<int32_t>& max_new_arr,
                          std::vector<std::vector<int32_t>>& out_tokens,

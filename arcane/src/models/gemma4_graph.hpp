@@ -996,8 +996,8 @@ public:
             }
         }
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-        d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
-        d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_slots  = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);   // rows, not slots: WCB feeds several rows per slot
+        d_pos    = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_argmax_part_vals = dev.alloc_dev<float>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
         d_argmax_part_ids = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
@@ -1988,6 +1988,97 @@ public:
         return next;
     }
 
+    // #242 P0-2, serve `WCB`: prompt chunks of several slots as the rows of one wide pass, at most MAX_PREFILL_CHUNK in all. The
+    // kernels are those of W, not of prefill_slot_chunk(), so the K/V may differ from WC's in the last bits. Greedy, like both.
+    // Each scored row goes through the head alone, as in WC.
+    bool supports_prefill_slots_batch() const noexcept override { return supports_slot_prefill(); }
+    void prefill_slots_batch(const SlotPrefillItem* items, int n_items, int32_t* out_next) override {
+        // The whole request is checked before any slot changes.
+        if (!supports_prefill_slots_batch()) throw std::runtime_error("multi-slot prefill batch unsupported");
+        if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
+        if (!items || !out_next) throw std::invalid_argument("Null Gemma4 slot prefill batch buffer");
+        if (n_items < 1 || n_items > wide_slots || n_items > MAX_WIDE_BATCH)
+            throw std::invalid_argument("Gemma4 slot prefill batch: 1.." + std::to_string(std::min(wide_slots, MAX_WIDE_BATCH)) + " slots");
+        std::array<bool, MAX_WIDE_BATCH> seen{};
+        int64_t total = 0;
+        for (int i = 0; i < n_items; ++i) {
+            const SlotPrefillItem& it = items[i];
+            if (it.slot < 0 || it.slot >= wide_slots) throw std::out_of_range("Gemma4 slot prefill batch: slot out of range");
+            if (seen[it.slot]) throw std::invalid_argument("Gemma4 slot prefill batch: duplicate slot");
+            seen[it.slot] = true;
+            if (!it.tokens || it.count < 1 || it.count > MAX_PREFILL_CHUNK || (total += it.count) > MAX_PREFILL_CHUNK)
+                throw std::invalid_argument("Gemma4 slot prefill batch: 1.." + std::to_string(MAX_PREFILL_CHUNK) + " tokens in all");
+            if (it.pos0 < 0 || it.pos0 > wide_slot_len[it.slot] || it.count > slot_ctx - it.pos0)
+                throw std::out_of_range("Gemma4 slot prefill batch: position outside the slot or the context");
+            check_slot_floor(it.slot, it.pos0);
+            if (swa_ring_.active) {
+                try {
+                    swa_ring_.check(it.slot, it.pos0, it.count);
+                } catch (const std::runtime_error& e) {   // as in check_slot_floor(), with the prefix that serve looks for
+                    throw std::invalid_argument("Gemma4 SWA ring: slot " + std::to_string(it.slot) + " refused: " + e.what());
+                }
+            }
+            validate_token_ids(it.tokens, it.count, cfg.vocab_size);
+            for (int j = 0; has_ple && j < it.count; ++j)
+                if (static_cast<int64_t>(it.tokens[j]) >= ple_n_rows)
+                    throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
+        }
+
+        const int R = static_cast<int>(total);
+        std::array<int32_t, MAX_PREFILL_CHUNK> row_tok{};
+        std::array<int, MAX_PREFILL_CHUNK> row_slot{}, row_pos{};
+        std::array<int, MAX_WIDE_BATCH> end_row{};   // one past the last row of an item
+        for (int i = 0, r = 0; i < n_items; ++i) {
+            for (int j = 0; j < items[i].count; ++j, ++r) {
+                row_tok[r] = items[i].tokens[j];
+                row_slot[r] = items[i].slot;
+                row_pos[r] = items[i].pos0 + j;
+            }
+            end_row[i] = r;
+        }
+
+        hc.invalidate();
+#ifndef B70_XE_LPG
+        mtp_h_valid_ = false;
+#endif
+        for (int i = 0; i < n_items; ++i) {
+            wide_prefix::begin_chunk(*this, items[i].slot, items[i].pos0);
+            rewind_slot(items[i].slot, items[i].pos0);
+            if (items[i].slot == 0) sampling_history.clear();
+        }
+        std::array<int32_t, MAX_WIDE_BATCH> staged_next{};
+        std::fill_n(staged_next.begin(), n_items, -1);
+        {
+            struct GreedyScope {   // the sampling half of a SlotView, which would shift the K/V pointers as well
+                sampler::SamplingParams& live;
+                const sampler::SamplingParams saved;
+                explicit GreedyScope(sampler::SamplingParams& p) : live(p), saved(p) { live = {}; }
+                ~GreedyScope() { live = saved; }
+                GreedyScope(const GreedyScope&) = delete;
+                GreedyScope& operator=(const GreedyScope&) = delete;
+            } greedy(sampling_);
+            ProfStep prof_step(this, R == 1 ? prof_decode_ : prof_prefill_, R);
+            run_layers(row_tok.data(), row_slot.data(), row_pos.data(), R, /*wide=*/true, /*kv_only=*/false);
+            bool scored = false;
+            for (int i = 0; i < n_items; ++i) {
+                if (!items[i].compute_logits) continue;
+                launch_rmsnorm(dev.q, d_x + static_cast<size_t>(end_row[i] - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd,
+                               cfg.rms_eps);
+                staged_next[static_cast<size_t>(i)] = score_and_sample_from_d_norm();   // waits: d_norm and d_logits are free for the next item
+                scored = true;
+            }
+            if (!scored) dev.q.wait_and_throw();
+        }
+        for (int i = 0; i < n_items; ++i) wide_slot_len[items[i].slot] = items[i].pos0 + items[i].count;
+        cur_pos = wide_slot_len[0];
+        // Every slot has its length before the first snapshot is taken: a SlotView resets cur_pos from slot 0.
+        // Publish out_next only after all reads of items[]/tokens[] complete (safe even if out_next aliases inputs).
+        for (int i = 0; i < n_items; ++i)
+            wide_prefix::end_chunk(*this, items[i].slot, items[i].pos0, items[i].tokens, items[i].count, items[i].compute_logits,
+                                   staged_next[static_cast<size_t>(i)]);
+        std::copy_n(staged_next.begin(), n_items, out_next);
+    }
+
     // See other_fork_slot_kv(). Only the layers that own K/V are copied: the others read an owner's.
     bool supports_fork_slot_kv() const noexcept {
 #if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
@@ -2783,6 +2874,15 @@ private:
         if (slot == 0) cur_pos = pos;
     }
 
+    // fn(first row, rows) for each stretch of a wide batch with one slot and consecutive positions: a row of W, or a chunk of WCB.
+    template <class Fn>
+    static void for_each_wide_run(const int32_t* slots, const int32_t* pos_arr, int M, Fn&& fn) {
+        for (int m = 0, n = 0; m < M; m += n) {
+            for (n = 1; m + n < M && slots[m + n] == slots[m] && pos_arr[m + n] == pos_arr[m] + n; ++n) {}
+            fn(m, n);
+        }
+    }
+
     // W has written the row at pos of the slot.
     void note_wide_row(int slot, int pos, int32_t token) noexcept {
         wide_slot_len[slot] = pos + 1;
@@ -3085,7 +3185,7 @@ private:
         }
         // Once per pass, for all SWA layers: they share one schedule of positions. Throws before any row is written.
         if (swa_ring_.active) {
-            if (wide) for (int m = 0; m < M; ++m) (void)ring::translate(swa_ring_, slots[m], pos_arr[m], 1);
+            if (wide) for_each_wide_run(slots, pos_arr, M, [&](int m, int n) { (void)ring::translate(swa_ring_, slots[m], pos_arr[m], n); });
             else      (void)ring::translate(swa_ring_, kv_slot_, cur_pos, M);
         }
         const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
@@ -3286,8 +3386,11 @@ private:
                                                                                           rk.d_pos, swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
                                 else        prof_emit(ring::launch_kv_write_wide_ring_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
                                                                                          M, rk.d_slots, rk.d_pos, swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
-                                for (int m = 0; m < M; ++m)
-                                    poison_swa_ring(q, kv_src, static_cast<size_t>(slots[m]) * swa_ring_.rows(), pos_arr[m], 1);
+                                // By run, not by row: every row of the batch is written already, and the stale rows of one row
+                                // include the other rows of its run.
+                                for_each_wide_run(slots, pos_arr, M, [&](int m, int n) {
+                                    poison_swa_ring(q, kv_src, static_cast<size_t>(slots[m]) * swa_ring_.rows(), pos_arr[m], n);
+                                });
                             } else if (!q8_kv) {
                                 launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
                             } else {

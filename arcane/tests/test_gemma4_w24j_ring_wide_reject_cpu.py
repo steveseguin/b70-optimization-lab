@@ -35,10 +35,10 @@ class Gemma4RingWideTest(unittest.TestCase):
         self.assertIn("bool supports_slot_prefill() const noexcept override { return tp == 1 && wide_slots > 1; }", g4)
         self.assertNotIn("Gemma4 wide K/V path is not supported", g4)
         # Every refusal of both slot APIs comes before the first change of state.
-        for head in ("void forward_wide_batch_masked(", "int32_t prefill_slot_chunk("):
+        for head in ("void forward_wide_batch_masked(", "int32_t prefill_slot_chunk(", "void prefill_slots_batch("):
             body = method(g4, head)
             guard = body[:body.index("hc.invalidate()")]
-            self.assertIn("check_slot_floor(slot, pos", guard)
+            self.assertRegex(guard, r"check_slot_floor\((?:it\.)?slot, (?:it\.)?pos")
             for change in ("mtp_h_valid_ = false", "rewind_slot(", "run_layers("):
                 self.assertNotIn(change, guard, head)
         # These read linear SWA rows and stay refused on the ring.
@@ -48,10 +48,10 @@ class Gemma4RingWideTest(unittest.TestCase):
         self.assertIn("if (!graph || !graph->supports_wide_batch())", eng)
         self.assertIn("err = eng.wide_request_error(toks, slots, pos_arr);", main)
         self.assertIn('reply("@@ERR bad_wide_args " + err);', main)
-        # WC and W / WN / WM: only the ring's own refusal keeps the session; any other invalid_argument may come from mid-pass.
+        # WC, WCB and W / WN / WM: only the ring's own refusal keeps the session; any other invalid_argument may come from mid-pass.
         self.assertEqual(len(re.findall(r'catch \(const std::invalid_argument& e\) \{(?:\s*//[^\n]*)*\s*if \(std::string_view\(e\.what\(\)\)'
                                         r'\.starts_with\("Gemma4 SWA ring: slot "\)\) reply\("@@ERR bad_wide_args " \+ one_line\(e\.what\(\)\)\);'
-                                        r'\s*else failed\(e\);\s*\} catch \(const std::exception& e\) \{\s*failed\(e\);', main)), 2)
+                                        r'\s*else failed\(e\);\s*\} catch \(const std::exception& e\) \{\s*failed\(e\);', main)), 3)
 
     def test_slots_rewind_and_views_asan_ubsan(self):
         g4 = GEMMA4.read_text(encoding="utf-8")

@@ -484,6 +484,52 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
     }
 }
 
+// One chunk of WCB. The tokens are separate from b70::SlotPrefillItem, which only points at them.
+struct WcbChunk {
+    int slot = -1, pos0 = -1, want = -1;
+    std::vector<int32_t> toks;
+};
+// "WCB <S> <slot>:<pos0>:<want>:<tok,tok,...> x S": distinct slots, at most max_rows tokens in all. "" or the reason.
+static std::string parse_wcb_fields(const std::vector<std::string_view>& fields, int slots, int ctx, int vocab_limit, int max_rows,
+                                    std::vector<WcbChunk>& out) {
+    int S = 0;
+    if (fields.size() < 2 || !b70::cli::parse_int(fields[1], S) || S < 1 || S > slots)
+        return "WCB batch size must be 1.." + std::to_string(slots);
+    if (fields.size() != 2 + static_cast<size_t>(S))
+        return "WCB expects " + std::to_string(S) + " <slot>:<pos0>:<0|1>:<tok,tok,...> chunks";
+    std::vector<WcbChunk> chunks;
+    chunks.reserve(static_cast<size_t>(S));
+    std::vector<bool> seen(static_cast<size_t>(slots));
+    size_t rows = 0;
+    for (size_t i = 2; i < fields.size(); ++i) {
+        const std::string_view f = fields[i];
+        const size_t c1 = f.find(':');
+        const size_t c2 = c1 == std::string_view::npos ? c1 : f.find(':', c1 + 1);
+        const size_t c3 = c2 == std::string_view::npos ? c2 : f.find(':', c2 + 1);
+        WcbChunk c;
+        if (c3 == std::string_view::npos || !b70::cli::parse_int(f.substr(0, c1), c.slot) ||
+            !b70::cli::parse_int(f.substr(c1 + 1, c2 - c1 - 1), c.pos0) ||
+            !b70::cli::parse_int(f.substr(c2 + 1, c3 - c2 - 1), c.want) || (c.want != 0 && c.want != 1))
+            return "WCB expects <slot>:<pos0>:<0|1>:<tok,tok,...>";
+        if (c.slot < 0 || c.slot >= slots) return "slot " + std::to_string(c.slot) + " is out of range";
+        if (seen[static_cast<size_t>(c.slot)]) return "slot " + std::to_string(c.slot) + " is listed twice";
+        seen[static_cast<size_t>(c.slot)] = true;
+        const size_t budget = static_cast<size_t>(std::max(0, max_rows));
+        if (rows >= budget) return "WCB takes at most " + std::to_string(max_rows) + " tokens in all";
+        if (std::string err = parse_wide_tokens(f.substr(c3 + 1), vocab_limit, c.toks, budget - rows); !err.empty()) {
+            if (err.starts_with("too many entries"))
+                return "WCB takes at most " + std::to_string(max_rows) + " tokens in all";
+            return err;
+        }
+        if (c.pos0 < 0 || static_cast<int64_t>(c.pos0) + static_cast<int64_t>(c.toks.size()) > static_cast<int64_t>(ctx))
+            return "rows exceed the context";
+        rows += c.toks.size();
+        chunks.push_back(std::move(c));
+    }
+    out = std::move(chunks);
+    return {};
+}
+
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
@@ -497,6 +543,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
+    // #242 P0-2: wc_batch=1 -> WCB accepted (Gemma 4 on one card). Printed only when it is, so other workers' line is unchanged.
     // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
     // Wave-P0: cancel=1 -> `X` cancels the commands received before it (@@FED ... cancelled=1, @@DONE ...
     // reason=cancelled for G2), and `KP <tok> ...` is an F of the whole prompt that keeps a live prefix. cancel=0 ->
@@ -577,7 +624,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     std::optional<b70::vision_shm::VisionShmRingConsumer> vision_shm_ring;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -589,6 +636,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
                 shm_ring_cap ? 1 : 0,
                 minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 exact_slice_cache=1" : "",
+                wide_ok && eng.graph->supports_prefill_slots_batch() ? " wc_batch=1" : "",   // #242 P0-2: WCB accepted
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -1552,7 +1600,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WCB" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -1782,6 +1830,60 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::invalid_argument& e) {
                 // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
                 // request with this text, and it does so before it changes a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+        } else if (cmd == "WCB") {
+            // #242 P0-2: WCB <S> <slot>:<pos0>:<want 0|1>:<tok,tok,...> x S: the WC chunks of S distinct slots in one pass, at most
+            // max_prefill_chunk() rows in all. Reply "@@WCBOK <next|-1>,... <ms>", in request order. With wc_batch=1 only.
+            if (!eng.graph->supports_wide_batch() || eng.wide_slots <= 1 || !eng.graph->supports_prefill_slots_batch()) {
+                reply("@@ERR no_wcb");
+                continue;
+            }
+            std::vector<WcbChunk> chunks;
+            std::string err = parse_wcb_fields(fields, eng.wide_slots, eng.max_ctx, vocab_limit,
+                                               std::min(256, eng.graph->max_prefill_chunk()), chunks);
+            if constexpr (requires { eng.wide_request_error(std::vector<int32_t>{}, std::vector<int32_t>{}, std::vector<int32_t>{}); }) {
+                for (size_t i = 0; err.empty() && i < chunks.size(); ++i)
+                    err = eng.wide_request_error({chunks[i].toks[0]}, {chunks[i].slot}, {chunks[i].pos0});
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::vector<b70::SlotPrefillItem> items;
+                items.reserve(chunks.size());
+                bool slot0 = false;
+                for (const WcbChunk& c : chunks) {
+                    items.push_back({c.slot, c.pos0, c.toks.data(), static_cast<int>(c.toks.size()), c.want == 1});
+                    slot0 |= c.slot == 0;
+                }
+                std::vector<int32_t> next(items.size(), -1);
+                if constexpr (requires { eng.prefill_slots_batch(items, next); }) {
+                    eng.prefill_slots_batch(items, next);
+                } else {
+                    eng.graph->prefill_slots_batch(items.data(), static_cast<int>(items.size()), next.data());
+                }
+                if (slot0) {   // as after WC: no serial continuation
+                    eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
+                    pending_tok = -1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::string csv;
+                for (const int32_t t : next) csv += (csv.empty() ? "" : ",") + std::to_string(t);
+                std::printf("@@WCBOK %s %.2f\n", csv.c_str(), ms);
+                std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // As in WC: this text comes only from the checks before the first change of a slot.
                 if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
                 else failed(e);
             } catch (const std::exception& e) {

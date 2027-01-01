@@ -702,11 +702,13 @@ inline sycl::event launch_kv_write_ring_q8(sycl::queue& q, const float* K, const
     return q.parallel_for(sycl::nd_range<1>(round_up(static_cast<size_t>(M) * (kv_dim / 32), 128), 128),
         Gemma4RingKvWriteQ8Kernel<false>{K, V, k_q8, k_sc, v_q8, v_sc, {nullptr, nullptr, row0, cap}, M, kv_dim});
 }
-// Row d_pos[b] of slot d_slot[b], b < B. The values live on the device: the caller has checked them (Config::check).
+// Row d_pos[b] of slot d_slot[b], b < B <= kMaxChunk. The values live on the device: the caller has checked them (Config::check).
+// A slot may own several rows of a batch if their positions are consecutive: at most kMaxChunk < cap of them, so no two work
+// items write the same ring row, and none overwrites a row that the window of the slot's first row still needs.
 inline sycl::event launch_kv_write_wide_ring_f16(sycl::queue& q, const float* K, const float* V, sycl::half* k_cache,
                                                  sycl::half* v_cache, int B, const int32_t* d_slot, const int32_t* d_pos,
                                                  int cap, int n_kv_heads, int head_dim) {
-    check_write(q, K, V, B, kMaxSlots, cap, n_kv_heads, head_dim);
+    check_write(q, K, V, B, kMaxChunk, cap, n_kv_heads, head_dim);
     require(k_cache && v_cache && d_slot && d_pos, "null FP16 cache or slot table");
     const int kv_dim = n_kv_heads * head_dim;
     return q.parallel_for(sycl::nd_range<1>(round_up(static_cast<size_t>(B) * kv_dim, 256), 256),
@@ -715,7 +717,7 @@ inline sycl::event launch_kv_write_wide_ring_f16(sycl::queue& q, const float* K,
 inline sycl::event launch_kv_write_wide_ring_q8(sycl::queue& q, const float* K, const float* V, int8_t* k_q8, sycl::half* k_sc,
                                                 int8_t* v_q8, sycl::half* v_sc, int B, const int32_t* d_slot,
                                                 const int32_t* d_pos, int cap, int n_kv_heads, int head_dim) {
-    check_write(q, K, V, B, kMaxSlots, cap, n_kv_heads, head_dim);
+    check_write(q, K, V, B, kMaxChunk, cap, n_kv_heads, head_dim);
     require(k_q8 && k_sc && v_q8 && v_sc && d_slot && d_pos, "null Q8_0 cache or slot table");
     const int kv_dim = n_kv_heads * head_dim;
     return q.parallel_for(sycl::nd_range<1>(round_up(static_cast<size_t>(B) * (kv_dim / 32), 128), 128),
@@ -724,7 +726,7 @@ inline sycl::event launch_kv_write_wide_ring_q8(sycl::queue& q, const float* K, 
 
 // Attention straight on the ring rows, in the bits of launch_gqa_attn_kernel<Q8_KV, NSG, WIDE> on linear rows. That is what
 // launch_gqa_attn_wide_impl always runs; launch_gqa_attn_impl runs it only where split-K does not apply (see
-// Gemma4Graph::ring_serial_is_generic). WIDE: M is the batch, pos0 is unused and the cache pointers are those of slot 0.
+// Gemma4Graph::ring_serial_is_generic). WIDE: M is the batch (rows, <= kMaxChunk), pos0 is unused and the cache pointers are those of slot 0.
 template <bool Q8_KV, int NSG, bool WIDE>
 inline sycl::event launch_gqa_attn_ring(
     sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16, const int8_t* k_q8, const sycl::half* k_sc,
@@ -740,7 +742,7 @@ inline sycl::event launch_gqa_attn_ring(
     require(head_dim == NPL * 16, "head_dim does not match the kernel");
     require(n_heads > 0 && n_kv_heads > 0 && n_heads % n_kv_heads == 0, "bad head counts");
     require(swa_window > 0 && cap >= swa_window && cap >= NSG, "the window does not fit the ring");
-    if constexpr (WIDE) require(M > 0 && M <= kMaxSlots && d_slot && d_pos, "bad wide batch");
+    if constexpr (WIDE) require(M > 0 && M <= kMaxChunk && d_slot && d_pos, "bad wide batch");
     else                require(read_span(pos0, M, swa_window, cap).ok, "the span does not fit the ring");
     constexpr size_t wg = static_cast<size_t>(NSG) * 16;
     return q.submit([&](sycl::handler& h) {
