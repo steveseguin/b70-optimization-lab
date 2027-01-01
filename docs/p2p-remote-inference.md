@@ -20,7 +20,7 @@ Transport rides outbound WebRTC sessions inside a shared ninja-p2p room, so ther
   ninja-p2p doctor
   ```
 - **Provider only:** Arcane running and bound to `127.0.0.1` (bridge default `http://127.0.0.1:8080`). Verify locally: `curl -fsS http://127.0.0.1:8080/health`.
-- Both sides join the **same `NINJA_ROOM` with the same `NINJA_PASSWORD`**, each with a **unique `--id`** and its **own `--state-dir`** so bridge state never collides with other ninja-p2p sidecars.
+- Both sides join the **same `NINJA_ROOM` with the same `NINJA_PASSWORD`**, each with a **unique `--id`**. The bridge gives each sidecar a separate temporary state directory by default.
 
 ## 3. Room Credentials Setup
 
@@ -49,7 +49,6 @@ python3 tools/arcane_p2p_bridge.py \
   --serve \
   --env-file ./p2p-secrets/room.env \
   --id provider-b70-1 \
-  --state-dir ./p2p-state/provider-b70-1 \
   --arcane-url http://127.0.0.1:8080 \
   --allow-peer peer-stream-id-of-client-1 \
   --allow-peer peer-stream-id-of-client-2 \
@@ -63,19 +62,18 @@ python3 tools/arcane_p2p_bridge.py \
 - **`--allow-any-room-peer`:** disables the allowlist so any room member can submit jobs. Use only on fully trusted private rooms; prefer `--allow-peer`.
 - **`--arcane-url`:** `http`/`https` origin on `127.0.0.1`, `localhost`, or `[::1]` with no path prefix, query, fragment, or userinfo. Default `http://127.0.0.1:8080`.
 - **`--api-token-env VARNAME`:** names an env var in the provider's **shell environment** holding the local Arcane bearer token. It is sent only as `Authorization: Bearer ...` on the local loopback hop, removed from the `ninja-p2p` child environment, and never sent over P2P.
-- **`--gpu`:** label advertised in work state (default `arcane-xpu`). **`--state-dir`:** isolated `0700` ninja-p2p state dir (defaults to a per-user, per-ID directory under the system temp dir).
+- **`--gpu`:** label advertised in work state (default `arcane-xpu`). See [state and archive settings](#state-and-archive-settings) for both bridge modes.
 - **Limits:** `--max-body-bytes` (default 4 MiB), `--max-response-bytes` (default 8 MiB), `--max-frame-bytes` (default `48000`, range `1024`–`65535`).
 
 ## 5. Client Proxy Quickstart
 
-Run on the client machine. Find provider IDs via `curl http://127.0.0.1:8081/health` or `ninja-p2p peers --json` using the same `--state-dir`/`--id` (`peer_id` field).
+Run on the client machine. Once the proxy starts, find provider IDs in the `data[].id` field of `GET /v1/p2p/peers`.
 
 ```bash
 python3 tools/arcane_p2p_bridge.py \
   --proxy \
   --env-file ./p2p-secrets/room.env \
   --id client-laptop-1 \
-  --state-dir ./p2p-state/client-laptop-1 \
   --listen 127.0.0.1:8081 \
   --peer auto \
   --model-filter your-model-id \
@@ -93,6 +91,7 @@ Point tools at `http://127.0.0.1:8081` (`http://127.0.0.1:8081/v1` for OpenAI ba
 
 ```bash
 curl http://127.0.0.1:8081/health
+curl http://127.0.0.1:8081/v1/p2p/peers
 curl http://127.0.0.1:8081/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"your-model-id","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
@@ -102,11 +101,12 @@ curl http://127.0.0.1:8081/v1/chat/completions \
 
 ## 6. Supported Endpoints & Routing
 
-Only five exact paths with exact methods are accepted (anything else gets `404` or `405`):
+The proxy accepts six exact paths. Only the original five are eligible for forwarding.
 
 | Path | Method | Behavior |
 |---|---|---|
 | `/health` | `GET` | Proxy: local proxy status + peer summary. Provider: forwarded to Arcane. |
+| `/v1/p2p/peers` | `GET` | Local proxy only. Lists peer metadata without forwarding an inference request. |
 | `/v1/models` | `GET` | `--peer auto`: merged models advertised by online peers. Fixed `--peer`: forwarded to that peer. |
 | `/v1/chat/completions` | `POST` | Forwarded to Arcane (non-stream or `stream: true`). |
 | `/v1/messages` | `POST` | Anthropic Messages API; forwarded to Arcane. |
@@ -115,6 +115,49 @@ Only five exact paths with exact methods are accepted (anything else gets `404` 
 - **Deterministic `select_peer`:** keeps online, non-draining peers matching `--allow-peer`, `--model-filter`, and advertising the request's `model`. Ranks lexicographically by `(idle lane first, lowest EWMA latency / RTT, peer_id)`, so identical snapshots give identical routes.
 - **Pre-first-byte failover:** under `--peer auto` (up to 4 ranked candidates), failover happens **only before anything started on the worker**: P2P send failure (`transport_error`), local upstream connection refused (`not_started`), or `503` capacity refusal. Fixed `--peer` tries only that peer. Once a real status (`200`/`400`/`401`/`404`/`500`) or body arrives, the proxy **never replays or splices** onto another peer.
 - **SSE delivery:** `stream: true` responses are returned as `text/event-stream`, but Phase 1 buffers the provider's complete framed response before writing it to your HTTP client (not token-by-token live streaming across the hop).
+
+### Inspect peers on the local proxy
+
+`GET /v1/p2p/peers` reads the local ninja-p2p peer list and falls back to the proxy's filtered cache if the lookup fails. It skips the proxy itself and sorts rows by ID. A live lookup can include offline and unlisted peers. Listing a peer does not grant it access.
+
+| Field | Type and meaning |
+|---|---|
+| `object`, `mode` | Strings. The object is `list` and the mode is `auto` or the pinned peer ID. |
+| `peer_count`, `data` | Integer row count and array of peer objects. |
+| `id`, `status`, `gpu`, `lane` | Strings identifying the peer and its advertised state. |
+| `online`, `allowlisted` | Booleans. With no proxy allowlist, every peer is allowlisted. |
+| `models` | Array of model ID strings after applying `--model-filter`. A row can have an empty array. |
+| `ewma_rtt_ms` | Exponentially weighted average of completed request round trips in milliseconds, including provider work. Missing or non-finite values become `null`. |
+| `last_seen_age_s` | Seconds since the last RTT update, or `null` without a sample. |
+
+The response uses strict JSON. It omits raw peer records, room configuration, credentials and state directories. Use public labels for IDs, GPU names and models. The following HTTP 200 body came from Phase 1B discovery.
+
+```json
+{
+  "object": "list",
+  "mode": "auto",
+  "peer_count": 1,
+  "data": [
+    {
+      "id": "prov-edc1b29fafa7",
+      "online": true,
+      "status": "idle",
+      "models": [
+        "muse-glimmer-1.5-30b-int4-q4_k"
+      ],
+      "ewma_rtt_ms": null,
+      "gpu": "card2-b70-03:00.0",
+      "lane": "idle",
+      "allowlisted": true,
+      "last_seen_age_s": null
+    }
+  ]
+}
+```
+
+### Adaptive polling
+
+Both bridges check the local inbox before starting a `ninja-p2p read` subprocess. A pending message triggers a read, and a nonempty batch triggers another immediate check. An empty inbox skips the read and waits **0.01 s** while requests are in flight or for two seconds after traffic, then **0.05 s** while idle. If the inbox is unavailable or its state is unknown, the bridge falls back to regular reads at the active interval. An empty read backs off, and the stop event interrupts polling waits.
 
 ## 7. Security & Privacy Guarantees
 
@@ -128,28 +171,32 @@ Only five exact paths with exact methods are accepted (anything else gets `404` 
 
 > **Honest privacy boundary:** WebRTC encryption protects data **in transit**, not from the endpoint running the model. Phase 1 provider peers receive your **plaintext prompts** and produce outputs locally and can retain or disclose them. **Only allowlist peers you trust.**
 
-> **Local archives can contain prompts and completions.** The ninja-p2p CLI sidecar writes consumed `dm` and `respond` envelopes to `<state-dir>/archive/` on disk. In the live run, neither bridge log contained either sentinel or the password. The combined scan of those logs and 22 state files found both sentinels and the room name, but no password.
->
-> Give each peer a dedicated `--state-dir` on tmpfs, set `chmod 700` on each directory and run `ninja-p2p prune-archive` periodically for each peer. Remove disposable state after stopping the sidecars. The relative state paths in the quickstarts may use persistent storage.
+### State and archive settings
+
+Both quickstarts use the defaults. The provider and the proxy each create a fresh **`0700`** directory under **`/dev/shm`** on Linux when that directory is writable and searchable. Otherwise they use the system temporary directory, which may be on disk. On normal shutdown the bridge removes the directory it created, even with `--no-zero-archive`.
+
+- **`--state-dir DIR`** preserves the directory on stop. Use a dedicated private directory per peer. An empty argument is rejected. Archive cleanup still applies inside an explicit directory.
+- **`--zero-archive` is on by default.** After each read attempt and on stop, the bridge removes regular `*.json` files directly under `<state-dir>/archive/`, including pre-existing ones. It skips symlinks, subdirectories and other file types. Cleanup is best effort. The sidecar can write messages before the purge, and a crash or filesystem error can leave files behind. Room names can remain in ninja-p2p metadata.
+- **`--no-zero-archive`** disables the purge. Consumed `dm` and `respond` envelopes can contain plaintext prompts and completions. Keep each state directory private with `chmod 700`, prefer tmpfs and run `ninja-p2p prune-archive` regularly for each peer. Remove disposable state after shutdown.
 
 ## 8. Live 1x B70 E2E results
 
-On 2027-01-01, two real ninja-p2p peers ran on loopback with Arcane v2.12 and Muse-Glimmer-1.5 30B INT4 Q4_K plus DFlash on one Intel Arc Pro B70 (`spec=15`, `ctx=8192`, `kv=q8_0`, `mode=balanced`). Server load took 7.544 s, with 16.054 GiB VRAM and 218.5 MiB engine RSS. Peer discovery took 1.065 s. **All 6/6 pairs returned HTTP 200 and `ok=true` on both paths.**
+On 2027-01-01, two real ninja-p2p peers ran on the same host with Arcane v2.12 and Muse-Glimmer-1.5 30B INT4 Q4_K plus DFlash on one Intel Arc Pro B70 (`spec=15`, `ctx=8192`, quantized `kv=q8_0`, `mode=balanced`). Phase 1B loaded in 7.546 s with 16.054 GiB VRAM and 218.6 MiB engine RSS. Discovery took 1.066 s. Both phases returned **HTTP 200 and `ok=true` for all six pairs**.
 
-TTFT, wall time and server decode rate show **direct / P2P**. Token counts matched within each pair. Δ wall is P2P minus direct. A dash means the server supplied no value.
+Each value is P2P wall time minus direct wall time. Change is relative to the Phase 1A difference.
 
-| Request | Prompt / output tokens | TTFT (ms) | Wall (ms) | Δ wall (ms) | Decode (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| GET `/v1/models` | — | 0.7 / 30.5 | 0.7 / 30.5 | +29.8 | — |
-| POST sentinel `/v1/chat/completions` | 169 / 64 | 419.2 / 556.2 | 419.2 / 556.2 | +137.0 | 205.59 / 204.89 |
-| POST 64 tokens `/v1/chat/completions` | 174 / 64 | 560.6 / 640.1 | 560.6 / 640.1 | +79.5 | 142.96 / 142.76 |
-| POST sentinel SSE `/v1/chat/completions` | 169 / 64 | 326.8 / 673.3 | 326.9 / 673.4 | +346.5 | 205.39 / 204.96 |
-| POST `/v1/messages` | 169 / 64 | 324.9 / 472.3 | 324.9 / 472.3 | +147.4 | — |
-| POST `/v1/responses` | 169 / 64 | 325.1 / 676.2 | 325.1 / 676.2 | +351.1 | — |
+| Request | Phase 1A (`14990887b9`) | Phase 1B | Change |
+|---|---:|---:|---:|
+| GET `/v1/models` | +29.8 ms | +31.8 ms | +6.7% |
+| `chat_sentinel_nonstream` | +137.0 ms | +67.1 ms | -51.0% |
+| `chat_tok64_nonstream` | +79.5 ms | +59.4 ms | -25.3% |
+| `chat_sentinel_sse` | +346.5 ms | +191.3 ms | -44.8% |
+| `anthropic_messages` | +147.4 ms | +161.0 ms | +9.2% |
+| `openai_responses` | +351.1 ms | +161.1 ms | -54.1% |
 
-The polling bridge added **about 30–351 ms** of observed wall time on loopback. These differences include server work and buffering as well as polling. TTFT measures the first body byte for ordinary responses and the first content or reasoning event for SSE (falling back to the first data event). The proxy buffers SSE until the response is complete.
+**Phase 1B passed 8/8 privacy checks.** The prompt sentinel, completion sentinel and password were absent from both the combined scan and the logs alone. Neither sentinel appeared in the archive. The scan found **zero archived JSON files** and seven state files, down from 22 state files in Phase 1A. Each log contained five metadata-only lines (`provider_1b.log`, 470 B and `proxy_1b.log`, 495 B). The room name remained in ninja-p2p metadata.
 
-This run checked transport. It included a direct warmup and prompt cache hits, and the expected text check was false for all generation requests. See the [live receipt and privacy findings](../results/arcane-p2p-bridge-live-1xb70-turind8.md) for the limits of the comparison.
+The runner probed peers again after sending SIGTERM to the proxy, so it received no HTTP status and measured no post-run RTT. Unit tests cover the RTT field. These single observations include a direct warmup, prompt cache hits, inference and SSE buffering. All generation requests failed the expected-text check. See the [paired measurements and privacy checks](../results/arcane-p2p-bridge-live-1xb70-turind8.md) for the limits of this transport test.
 
 ## 9. Troubleshooting
 

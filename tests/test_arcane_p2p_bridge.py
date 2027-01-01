@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import socket
 import socketserver
+import stat
 import sys
 import tempfile
 import threading
@@ -857,6 +858,320 @@ else:
                 cli.start()
             self.assertNotIn(PASSWORD, str(error.exception))
             cli.stop()
+
+
+class Phase1BHardening(Case):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def test_purge_archive_files_safety(self):
+        state = self.folder / "s1"
+        archive = state / "archive"
+        archive.mkdir(parents=True)
+        (archive / "a.json").write_text("{}")
+        (archive / "b.json").write_text("{}")
+        (archive / "keep.txt").write_text("keep")
+        (archive / "sub.json").mkdir()
+        outside_file = self.folder / "outside.json"
+        outside_file.write_text("{}")
+        outside_dir = self.folder / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "inner.json").write_text("{}")
+        os.symlink(outside_file, archive / "link.json")
+        os.symlink(outside_dir, archive / "linkdir.json")
+
+        self.assertEqual(b._purge_archive_files(str(state)), 2)
+        self.assertFalse((archive / "a.json").exists())
+        self.assertFalse((archive / "b.json").exists())
+        for kept in ("keep.txt", "sub.json", "link.json", "linkdir.json"):
+            self.assertTrue(os.path.lexists(archive / kept))
+        self.assertTrue(outside_file.exists())
+        self.assertTrue((outside_dir / "inner.json").exists())
+
+        # Symlinked, broken-symlink, non-dir and missing archive/ must all be untouched.
+        other = self.folder / "other-archive"
+        other.mkdir()
+        (other / "safe.json").write_text("{}")
+        s2 = self.folder / "s2"
+        s2.mkdir()
+        os.symlink(other, s2 / "archive")
+        self.assertEqual(b._purge_archive_files(str(s2)), 0)
+        self.assertTrue((other / "safe.json").exists())
+        os.unlink(s2 / "archive")
+        os.symlink(self.folder / "missing-target", s2 / "archive")
+        self.assertEqual(b._purge_archive_files(str(s2)), 0)
+        os.unlink(s2 / "archive")
+        (s2 / "archive").write_text("file")
+        self.assertEqual(b._purge_archive_files(str(s2)), 0)
+        self.assertEqual(b._purge_archive_files(str(self.folder / "absent")), 0)
+
+    def test_empty_state_dir_never_targets_working_directory(self):
+        # An empty shell variable must not turn the project's archive into sidecar state.
+        with mock.patch.object(os, "getcwd", return_value=str(self.folder)), \
+             mock.patch.object(os, "makedirs") as mkdir, mock.patch.object(os, "chmod") as chmod:
+            with self.assertRaisesRegex(ValueError, "--state-dir"):
+                b.SubprocessNinjaP2PTransport("p", state_dir="")
+            mkdir.assert_not_called()
+            chmod.assert_not_called()
+
+    def test_transport_zero_archive_read_stop_and_ownership(self):
+        explicit = self.folder / "explicit-state"
+        explicit.mkdir(mode=0o755)
+        explicit.chmod(0o755)
+        t = b.SubprocessNinjaP2PTransport("p", state_dir=str(explicit))
+        self.assertTrue(t.zero_archive)
+        self.assertFalse(t._owns_state_dir)
+        self.assertEqual(stat.S_IMODE(os.stat(explicit).st_mode), 0o700)
+        arch = explicit / "archive"
+        arch.mkdir()
+        (arch / "one.json").write_text("{}")
+        with mock.patch.object(t, "_run", return_value='{"messages": []}'):
+            self.assertEqual(t.read(), [])
+            self.assertEqual(list(arch.glob("*.json")), [])
+            (arch / "two.json").write_text("{}")
+            t.stop()
+            self.assertFalse((arch / "two.json").exists())
+        self.assertTrue(explicit.is_dir())
+
+        keep_state = self.folder / "keep-state"
+        t_keep = b.SubprocessNinjaP2PTransport("p2", state_dir=str(keep_state), zero_archive=False)
+        self.assertFalse(t_keep.zero_archive)
+        karch = keep_state / "archive"
+        karch.mkdir()
+        (karch / "keep.json").write_text("{}")
+        with mock.patch.object(t_keep, "_run", return_value="[]"):
+            t_keep.read()
+            t_keep.stop()
+        self.assertTrue((karch / "keep.json").exists())
+        self.assertTrue(keep_state.is_dir())
+
+        # Default ephemeral state dir lives in /dev/shm (0700) on Linux and is removed on stop.
+        owned = b.SubprocessNinjaP2PTransport("owned")
+        self.assertTrue(owned._owns_state_dir)
+        self.assertTrue(os.path.isdir(owned.state_dir))
+        self.assertEqual(stat.S_IMODE(os.stat(owned.state_dir).st_mode), 0o700)
+        shm_ok = (sys.platform.startswith("linux") and os.path.isdir("/dev/shm")
+                  and os.access("/dev/shm", os.W_OK | os.X_OK))
+        if shm_ok:
+            self.assertEqual(Path(owned.state_dir).parent, Path("/dev/shm"))
+            uid = getattr(os, "getuid", lambda: 0)()
+            self.assertTrue(os.path.basename(owned.state_dir).startswith(f"arcane-p2p-{uid}-"))
+        owned_path = owned.state_dir
+        (Path(owned_path) / "archive").mkdir()
+        (Path(owned_path) / "archive" / "x.json").write_text("{}")
+        with mock.patch.object(owned, "_run", return_value="[]") as run:
+            owned.read()
+            self.assertEqual(list((Path(owned_path) / "archive").glob("*.json")), [])
+            owned.stop()
+        self.assertFalse(os.path.exists(owned_path))
+        # Idempotent stop and explicit zero_archive=False on owned dir still cleans up owned dir.
+        with mock.patch.object(owned, "_run", return_value="[]"):
+            owned.stop()
+        owned2 = b.SubprocessNinjaP2PTransport("owned2", zero_archive=False)
+        owned2_path = owned2.state_dir
+        with mock.patch.object(owned2, "_run", return_value="[]"):
+            owned2.stop()
+        self.assertFalse(os.path.exists(owned2_path))
+
+    def test_has_pending_inbox_states(self):
+        state = self.folder / "inbox-state"
+        state.mkdir()
+        t = b.SubprocessNinjaP2PTransport("ib", state_dir=str(state), zero_archive=False)
+        self.addCleanup(t.stop)
+        inbox = state / "inbox"
+        self.assertIsNone(t.has_pending_inbox())
+        real_target = self.folder / "real-inbox"
+        real_target.mkdir()
+        (real_target / "m.json").write_text("{}")
+        os.symlink(real_target, inbox)
+        self.assertIsNone(t.has_pending_inbox())
+        os.unlink(inbox)
+        inbox.mkdir()
+        self.assertFalse(t.has_pending_inbox())
+        (inbox / "note.txt").write_text("x")
+        os.symlink(real_target / "m.json", inbox / "link.json")
+        self.assertFalse(t.has_pending_inbox())
+        (inbox / "msg.json").write_text("{}")
+        self.assertTrue(t.has_pending_inbox())
+
+    def test_provider_adaptive_loop(self):
+        self.arcane()
+        bridge = self.provider("adprov", poll_interval_s=0.01, idle_poll_interval_s=0.05)
+        node = bridge.transport
+        bridge._last_advertise = time.monotonic()
+        self.assertEqual(bridge.idle_poll_interval_s, 0.05)
+        self.assertEqual(b.ProviderBridge("http://127.0.0.1", node, poll_interval_s=0.001).poll_interval_s, 0.01)
+
+        # pending False skips subprocess read completely and sleeps 0.05 idle / 0.01 active.
+        node.has_pending_inbox = mock.Mock(return_value=False)
+        node.read = mock.Mock(wraps=node.read)
+        with mock.patch.object(bridge._stop, "wait", wraps=bridge._stop.wait) as wait:
+            bridge._loop_once()
+            node.read.assert_not_called()
+            self.assertAlmostEqual(wait.call_args[0][0], 0.05, places=3)
+            bridge._last_rx = time.monotonic()  # recent traffic -> active interval
+            bridge._loop_once()
+            node.read.assert_not_called()
+            self.assertAlmostEqual(wait.call_args[0][0], 0.01, places=3)
+
+        # pending True reads immediately and loops with zero wait when non-empty.
+        node.has_pending_inbox.return_value = True
+        node.read = mock.Mock(return_value=[native("client", {"v": 1, "kind": "other", "req_id": "x"})])
+        with mock.patch.object(bridge._stop, "wait", wraps=bridge._stop.wait) as wait:
+            bridge._loop_once()
+            node.read.assert_called_once()
+            wait.assert_not_called()
+
+        # pending None falls back to calling read() on the configured poll interval.
+        node.has_pending_inbox.return_value = None
+        node.read = mock.Mock(return_value=[])
+        with mock.patch.object(bridge._stop, "wait", return_value=True) as wait:
+            bridge._loop_once()
+            node.read.assert_called_once()
+            self.assertAlmostEqual(wait.call_args[0][0], 0.01, places=5)
+
+    def test_proxy_adaptive_poll_loop(self):
+        node = self.client
+        proxy = b.ProxyBridge(transport=node, peer_id="client", poll_interval_s=0.01, idle_poll_interval_s=0.05)
+        self.addCleanup(proxy.stop)
+        self.assertEqual(proxy.poll_interval_s, 0.01)
+        self.assertEqual(b.ProxyBridge(transport=node, poll_interval_s=0.001).poll_interval_s, 0.01)
+
+        # pending False: two iterations without any read(), sleeping idle interval.
+        node.has_pending_inbox = mock.Mock(return_value=False)
+        node.read = mock.Mock(return_value=[])
+        proxy._stop.clear()
+        with mock.patch.object(proxy._stop, "wait", side_effect=lambda s: proxy._stop.set()) as wait:
+            # First call does not stop, second stops the loop.
+            calls = []
+            def stop_second(s):
+                calls.append(s)
+                if len(calls) >= 2:
+                    proxy._stop.set()
+            wait.side_effect = stop_second
+            proxy._poll_loop()
+        node.read.assert_not_called()
+        self.assertEqual(calls, [0.05, 0.05])
+
+        # pending True drains non-empty batches with zero wait before sleeping on False
+        # (still active within 2.0s of the just-received batch -> 0.01s active sleep).
+        proxy._stop.clear()
+        node.has_pending_inbox = mock.Mock(side_effect=[True, False])
+        node.read = mock.Mock(return_value=[{"payload": {"text": "not-json"}}])
+        with mock.patch.object(proxy._stop, "wait", side_effect=lambda s: proxy._stop.set()) as wait:
+            proxy._poll_loop()
+        node.read.assert_called_once()
+        wait.assert_called_once()
+        self.assertAlmostEqual(wait.call_args[0][0], 0.01, places=3)
+
+        # pending None falls back to read + poll_interval_s.
+        proxy._stop.clear()
+        node.has_pending_inbox = mock.Mock(return_value=None)
+        node.read = mock.Mock(return_value=[])
+        with mock.patch.object(proxy._stop, "wait", side_effect=lambda s: proxy._stop.set()) as wait:
+            proxy._poll_loop()
+        node.read.assert_called_once()
+        self.assertGreater(wait.call_args[0][0], 0.0)
+        self.assertLessEqual(wait.call_args[0][0], 0.01)
+
+    def test_peers_introspection_endpoint(self):
+        self.hub.directory["a"] = peer("a", status="busy", gpu="B70", lane="arcane")
+        self.hub.directory["b"] = peer("b", online=False, status="offline", models=["other-model"])
+        self.hub.directory["c"] = peer(
+            "c", status="idle",
+            statusDetail=b.strict_json_dumps({"models": [MODEL, "m2"], "gpu": "B70-cap", "lane": "busy"}),
+        )
+        self.proxy(allow_peers=["a", "c"])
+        self.proxy_bridge._ewma.update({"a": 12.5, "b": float("nan"), "c": float("inf")})
+        self.proxy_bridge._ewma_last_seen["a"] = time.monotonic() - 1.0
+
+        with self.assertRaises(ValueError):
+            b.validate_forward_path("/v1/p2p/peers")
+        code, headers, raw = self.http("/v1/p2p/peers", method="GET")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get_content_type(), "application/json")
+        doc = b.strict_json_loads(raw)  # also proves allow_nan=False validity
+        self.assertEqual(set(doc), {"object", "mode", "peer_count", "data"})
+        self.assertEqual((doc["object"], doc["mode"], doc["peer_count"]), ("list", "auto", 3))
+        rows = {r["id"]: r for r in doc["data"]}
+        expected_keys = {"id", "online", "status", "models", "ewma_rtt_ms", "gpu", "lane",
+                         "allowlisted", "last_seen_age_s"}
+        for r in rows.values():
+            self.assertEqual(set(r), expected_keys)
+            self.assertIs(type(r["online"]), bool)
+            self.assertIs(type(r["allowlisted"]), bool)
+            self.assertIs(type(r["models"]), list)
+            self.assertTrue(r["ewma_rtt_ms"] is None or isinstance(r["ewma_rtt_ms"], float))
+            self.assertTrue(r["last_seen_age_s"] is None or isinstance(r["last_seen_age_s"], float))
+        self.assertEqual(rows["a"]["status"], "busy")
+        self.assertEqual(rows["a"]["models"], [MODEL])
+        self.assertEqual(rows["a"]["ewma_rtt_ms"], 12.5)
+        self.assertEqual(rows["a"]["gpu"], "B70")
+        self.assertEqual(rows["a"]["lane"], "arcane")
+        self.assertTrue(rows["a"]["allowlisted"])
+        self.assertIsNotNone(rows["a"]["last_seen_age_s"])
+        self.assertFalse(rows["b"]["online"])
+        self.assertFalse(rows["b"]["allowlisted"])
+        self.assertIsNone(rows["b"]["ewma_rtt_ms"])
+        self.assertIsNone(rows["c"]["ewma_rtt_ms"])
+        self.assertEqual(rows["c"]["models"], [MODEL, "m2"])
+        self.assertEqual(rows["c"]["gpu"], "B70-cap")
+        self.assertEqual(rows["c"]["lane"], "busy")
+        self.assertIsNone(rows["c"]["last_seen_age_s"])
+        for secret in (TOKEN, PASSWORD, ROOM, PROMPT, ANSWER, "/tmp/", "/dev/shm/"):
+            self.assertNotIn(secret, raw.decode("utf-8"))
+
+        # model_filter and fixed-peer mode are reflected cleanly.
+        self.proxy_bridge.model_filter = MODEL
+        self.proxy_bridge.peer = "a"
+        doc2 = b.strict_json_loads(self.http("/v1/p2p/peers", method="GET")[2])
+        self.assertEqual(doc2["mode"], "a")
+        by_id = {r["id"]: r for r in doc2["data"]}
+        self.assertEqual(by_id["a"]["models"], [MODEL])
+        self.assertEqual(by_id["b"]["models"], [])
+        self.assertEqual(by_id["c"]["models"], [MODEL])
+
+        # Local-only route: no query strings, trailing slashes, POST or P2P forwarding.
+        self.assertEqual(self.http("/v1/p2p/peers?x=1", method="GET")[0], 400)
+        self.assertEqual(self.http("/v1/p2p/peers/", method="GET")[0], 404)
+        sent_before = len(self.hub.sent)
+        self.error(self.http("/v1/p2p/peers", obj={}, method="POST"), 405)
+        self.assertEqual(len(self.hub.sent), sent_before)
+
+    def test_zero_archive_cli_flag_and_bridge_wiring(self):
+        parser = b.build_arg_parser()
+        base = ["--proxy", "--env-file", str(self.folder / "env"), "--id", "me"]
+        self.assertIs(parser.parse_args(base).zero_archive, True)
+        self.assertIs(parser.parse_args(base + ["--zero-archive"]).zero_archive, True)
+        self.assertIs(parser.parse_args(base + ["--no-zero-archive"]).zero_archive, False)
+
+        for extra, expected in (([], True), (["--no-zero-archive"], False)):
+            with mock.patch.object(b, "_load_bridge_env", return_value={"NINJA_ROOM": ROOM}), \
+                 mock.patch.object(b, "ProxyBridge") as pb:
+                pb.return_value.serve_forever.return_value = None
+                self.assertEqual(b.main(base + extra), 0)
+                self.assertIs(pb.call_args.kwargs["zero_archive"], expected)
+        for extra, expected in (([], True), (["--no-zero-archive"], False)):
+            argv = ["--serve", "--env-file", str(self.folder / "env"), "--id", "me",
+                    "--allow-peer", "worker", "--arcane-url", "http://127.0.0.1:8080"] + extra
+            with mock.patch.object(b, "_load_bridge_env", return_value={"NINJA_ROOM": ROOM}), \
+                 mock.patch.object(b, "ProviderBridge") as pb:
+                pb.return_value.serve_forever.return_value = None
+                self.assertEqual(b.main(argv), 0)
+                self.assertIs(pb.call_args.kwargs["zero_archive"], expected)
+
+        # zero_archive propagates to internally constructed Subprocess transports.
+        st_dir = self.folder / "prov-zero"
+        prov = b.ProviderBridge("http://127.0.0.1", peer_id="pz", state_dir=str(st_dir), zero_archive=False)
+        self.addCleanup(prov.stop)
+        self.assertIs(prov.transport.zero_archive, False)
+        px_dir = self.folder / "prox-zero"
+        px = b.ProxyBridge(peer_id="xz", listen="127.0.0.1:0", state_dir=str(px_dir), zero_archive=False)
+        self.addCleanup(px.stop)
+        self.assertIs(px.transport.zero_archive, False)
 
 
 if __name__ == "__main__":

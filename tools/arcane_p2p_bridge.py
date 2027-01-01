@@ -23,6 +23,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
@@ -502,6 +503,42 @@ class NinjaP2PTransport(ABC):
         return self.peers()
 
 
+def _default_ephemeral_state_dir(prefix: str) -> str:
+    """Create a private (0700) ephemeral state dir, preferring RAM-backed /dev/shm on Linux."""
+    shm = "/dev/shm"
+    if sys.platform.startswith("linux") and os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK):
+        path = tempfile.mkdtemp(prefix=prefix, dir=shm)
+    else:
+        path = tempfile.mkdtemp(prefix=prefix)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _purge_archive_files(state_dir: str) -> int:
+    """Unlink only regular non-symlink .json files directly inside state_dir/archive."""
+    archive_dir = os.path.join(state_dir, "archive")
+    if os.path.islink(archive_dir) or not os.path.isdir(archive_dir):
+        return 0
+    real_archive = os.path.realpath(archive_dir)
+    removed = 0
+    try:
+        with os.scandir(archive_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    real_entry = os.path.realpath(entry.path)
+                    if os.path.commonpath([real_archive, real_entry]) != real_archive:
+                        continue
+                    os.unlink(entry.path)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    return removed
+
+
 class SubprocessNinjaP2PTransport(NinjaP2PTransport):
     """Invoke the real ninja-p2p CLI in an isolated per-bridge state directory.
 
@@ -521,19 +558,26 @@ class SubprocessNinjaP2PTransport(NinjaP2PTransport):
         room: str | None = None,
         password: str | None = None,
         timeout_s: float = 30.0,
+        zero_archive: bool = True,
     ) -> None:
         self.peer_id = peer_id
         self.ninja_p2p_bin = ninja_p2p_bin
         self.timeout_s = float(timeout_s)
+        self.zero_archive = bool(zero_archive)
+        self._owns_state_dir = state_dir is None
         uid = getattr(os, "getuid", lambda: 0)()
-        self.state_dir = os.path.abspath(
-            state_dir or os.path.join(tempfile.gettempdir(), f"arcane-p2p-{uid}-{peer_id}")
-        )
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self.state_dir, 0o700)
-        except OSError:
-            pass
+        if state_dir is None:
+            self.state_dir = os.path.abspath(_default_ephemeral_state_dir(f"arcane-p2p-{uid}-"))
+        else:
+            # abspath("") would target the working directory for chmod and archive purging.
+            if not state_dir:
+                raise ValueError("--state-dir must not be empty")
+            self.state_dir = os.path.abspath(state_dir)
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(self.state_dir, 0o700)
+            except OSError:
+                pass
 
         child_env = dict(os.environ)
         if env:
@@ -579,6 +623,27 @@ class SubprocessNinjaP2PTransport(NinjaP2PTransport):
             self._run(["stop"], timeout=15.0)
         except NinjaP2PError:
             LOGGER.warning("ninja-p2p stop reported an error during shutdown")
+        finally:
+            if self.zero_archive:
+                _purge_archive_files(self.state_dir)
+            if self._owns_state_dir:
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+
+    def has_pending_inbox(self) -> bool | None:
+        inbox_dir = os.path.join(self.state_dir, "inbox")
+        if os.path.islink(inbox_dir) or not os.path.isdir(inbox_dir):
+            return None
+        try:
+            with os.scandir(inbox_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.name.endswith(".json") and not entry.is_symlink():
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+        return False
 
     def peers(self) -> list[dict[str, Any]]:
         out = self._run(["peers", "--json"])
@@ -604,19 +669,23 @@ class SubprocessNinjaP2PTransport(NinjaP2PTransport):
         self._run(args)
 
     def read(self, take: int = 10) -> list[Any]:
-        out = self._run(["read", "--take", str(max(1, int(take)))])
-        if not out.strip():
-            return []
         try:
-            data = strict_json_loads(out)
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise NinjaP2PError("ninja-p2p read returned invalid JSON") from exc
-        if isinstance(data, dict):
-            msgs = data.get("messages", [])
-            return list(msgs) if isinstance(msgs, list) else []
-        if isinstance(data, list):
-            return data
-        return []
+            out = self._run(["read", "--take", str(max(1, int(take)))])
+            if not out.strip():
+                return []
+            try:
+                data = strict_json_loads(out)
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise NinjaP2PError("ninja-p2p read returned invalid JSON") from exc
+            if isinstance(data, dict):
+                msgs = data.get("messages", [])
+                return list(msgs) if isinstance(msgs, list) else []
+            if isinstance(data, list):
+                return data
+            return []
+        finally:
+            if self.zero_archive:
+                _purge_archive_files(self.state_dir)
 
     def dm(self, target: str, text: Any) -> None:
         payload = text if isinstance(text, str) else strict_json_dumps(text)
@@ -1144,7 +1213,8 @@ class ProviderBridge:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_inflight: int = DEFAULT_MAX_INFLIGHT,
         idle_refresh_s: float = 15.0,
-        poll_interval_s: float = 0.25,
+        poll_interval_s: float = 0.01,
+        idle_poll_interval_s: float = 0.05,
         state_dir: str | None = None,
         api_token_env: str | None = None,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
@@ -1154,6 +1224,7 @@ class ProviderBridge:
         gpu: str = "arcane-xpu",
         lane: str = "arcane",
         local_timeout_s: float = 300.0,
+        zero_archive: bool = True,
     ) -> None:
         self.target = validate_loopback_arcane_url(arcane_url)
         self.peer_id = peer_id
@@ -1163,7 +1234,9 @@ class ProviderBridge:
         self.max_response_bytes = int(max_response_bytes)
         self.max_inflight = max(1, int(max_inflight))
         self.idle_refresh_s = max(0.5, float(idle_refresh_s))
-        self.poll_interval_s = max(0.05, float(poll_interval_s))
+        self.poll_interval_s = max(0.01, float(poll_interval_s))
+        self.idle_poll_interval_s = max(0.01, float(idle_poll_interval_s))
+        self.zero_archive = bool(zero_archive)
         self.api_token_env = api_token_env
         self.max_frame_bytes = min(max(1024, int(max_frame_bytes)), DEFAULT_MAX_FRAME_BYTES)
         self.trust_tier = int(trust_tier)
@@ -1175,6 +1248,7 @@ class ProviderBridge:
             ninja_p2p_bin=ninja_p2p_bin,
             state_dir=state_dir,
             env=transport_env,
+            zero_archive=self.zero_archive,
         )
         if api_token_env and isinstance(self.transport, SubprocessNinjaP2PTransport):
             self.transport._env.pop(api_token_env, None)
@@ -1190,6 +1264,7 @@ class ProviderBridge:
         self._models: list[dict[str, Any]] = []
         self._healthy = False
         self._last_advertise = 0.0
+        self._last_rx = 0.0
 
     def _peer_allowed(self, peer_id: str | None) -> bool:
         if not _valid_req_id(peer_id):
@@ -1490,13 +1565,24 @@ class ProviderBridge:
     def run(self, stop_event: threading.Event | None = None) -> None:
         self.serve_forever(stop_event=stop_event)
 
-    def _loop_once(self) -> None:
+    def _inbox_pending(self) -> bool | None:
         try:
-            raw = _transport_read(self.transport, 16)
-        except Exception as exc:
-            LOGGER.warning("provider read failed (%s)", type(exc).__name__)
-            raw = []
+            return getattr(self.transport, "has_pending_inbox", lambda: None)()
+        except Exception:
+            return None
 
+    def _loop_once(self) -> None:
+        pending = self._inbox_pending()
+        raw: list[Any] = []
+        if pending is not False:
+            try:
+                raw = _transport_read(self.transport, 16)
+            except Exception as exc:
+                LOGGER.warning("provider read failed (%s)", type(exc).__name__)
+                raw = []
+
+        if raw:
+            self._last_rx = time.monotonic()
         # Reassemble chunk frames before dispatching complete request envelopes.
         for sender, msg, _ in iter_envelope_items(raw):
             if not _valid_frame(msg, self.max_frame_bytes):
@@ -1513,7 +1599,13 @@ class ProviderBridge:
         if (now - self._last_advertise) >= self.idle_refresh_s:
             self.advertise(force=True)
         self._chunks.cleanup()
-        if len(raw) < 16:
+        if pending is True and raw:
+            # Inbox reported work and yielded a batch: drain again immediately.
+            return
+        if pending is False:
+            active = self._inflight_count() > 0 or (now - self._last_rx) < 2.0
+            self._stop.wait(self.poll_interval_s if active else self.idle_poll_interval_s)
+        elif len(raw) < 16:
             self._stop.wait(self.poll_interval_s)
 
     def stop(self) -> None:
@@ -1564,10 +1656,12 @@ class ProxyBridge:
         state_dir: str | None = None,
         allow_peers: Iterable[str] | None = None,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
-        poll_interval_s: float = 0.2,
+        poll_interval_s: float = 0.01,
+        idle_poll_interval_s: float = 0.05,
         idle_refresh_s: float = 5.0,
         ninja_p2p_bin: str = "ninja-p2p",
         transport_env: Mapping[str, str] | None = None,
+        zero_archive: bool = True,
     ) -> None:
         self.bind_host, self.bind_port = validate_loopback_bind(listen)
         self.peer = peer or "auto"
@@ -1581,13 +1675,16 @@ class ProxyBridge:
         self.max_response_bytes = int(max_response_bytes)
         self.max_frame_bytes = min(max(1024, int(max_frame_bytes)), DEFAULT_MAX_FRAME_BYTES)
         self.allow_peers = set(allow_peers or ())
-        self.poll_interval_s = max(0.05, float(poll_interval_s))
+        self.poll_interval_s = max(0.01, float(poll_interval_s))
+        self.idle_poll_interval_s = max(0.01, float(idle_poll_interval_s))
+        self.zero_archive = bool(zero_archive)
         self.idle_refresh_s = max(0.5, float(idle_refresh_s))
         self.transport = transport or SubprocessNinjaP2PTransport(
             peer_id,
             ninja_p2p_bin=ninja_p2p_bin,
             state_dir=state_dir,
             env=transport_env,
+            zero_archive=self.zero_archive,
         )
 
         self._stop = threading.Event()
@@ -1707,6 +1804,69 @@ class ProxyBridge:
             )
         return sorted(out, key=lambda d: d["peer_id"])
 
+    def peer_introspection(self) -> tuple[int, dict[str, str], bytes]:
+        """Local-only peer introspection; never forwards and never emits secrets."""
+        try:
+            raw_peers = self.transport.peers()
+        except Exception:
+            with self._peers_lock:
+                raw_peers = list(self._peers_cache)
+        with self._peers_lock:
+            ewma = dict(self._ewma)
+            last_seen = dict(self._ewma_last_seen)
+        now_mono = time.monotonic()
+        rows: list[dict[str, Any]] = []
+        for p in raw_peers:
+            if not isinstance(p, Mapping):
+                continue
+            pid = _peer_id_of(p)
+            if pid is None or pid == self.peer_id:
+                continue
+            cap = _parse_capability_detail(p)
+            online = bool(_peer_is_online(p, cap))
+            lane = _peer_lane(p, cap)
+            status = p.get("status")
+            if not isinstance(status, str) or not status:
+                status = lane if online else "offline"
+            gpu = cap.get("gpu", p.get("gpu"))
+            if not isinstance(gpu, str):
+                work = p.get("work")
+                gpu = work.get("gpu", "") if isinstance(work, Mapping) and isinstance(work.get("gpu"), str) else ""
+            models = _advertised_model_ids(p, cap)
+            if self.model_filter:
+                models = [m for m in models if m == self.model_filter]
+            rtt_val = ewma.get(pid)
+            try:
+                rtt_ms = float(rtt_val) if rtt_val is not None else None
+            except (TypeError, ValueError, OverflowError):
+                rtt_ms = None
+            if rtt_ms is not None and not math.isfinite(rtt_ms):
+                rtt_ms = None
+            seen_ts = last_seen.get(pid)
+            age_s: float | None = None
+            if isinstance(seen_ts, (int, float)) and not isinstance(seen_ts, bool):
+                age = now_mono - float(seen_ts)
+                if math.isfinite(age):
+                    age_s = max(0.0, age)
+            rows.append(
+                {
+                    "id": _redact_paths(pid),
+                    "online": online,
+                    "status": _redact_paths(status),
+                    "models": [_redact_paths(m) for m in models],
+                    "ewma_rtt_ms": rtt_ms,
+                    "gpu": _redact_paths(gpu),
+                    "lane": _redact_paths(lane),
+                    "allowlisted": bool(not self.allow_peers or pid in self.allow_peers),
+                    "last_seen_age_s": age_s,
+                }
+            )
+        rows.sort(key=lambda r: r["id"])
+        body = strict_json_dumps(
+            {"object": "list", "mode": self.peer, "peer_count": len(rows), "data": rows}
+        ).encode("utf-8")
+        return 200, {"Content-Type": "application/json"}, body
+
     def _ranked_candidates(self, model: str | None, exclude: set[str]) -> list[str]:
         peers = self.refresh_peers(force=(time.monotonic() - self._last_peer_refresh > 2.0))
         # Collect all eligible candidates in deterministic rank order.
@@ -1745,20 +1905,39 @@ class ProxyBridge:
 
     # ---- polling and response correlation -----------------------------------
 
+    def _proxy_inflight_count(self) -> int:
+        with self._pending_lock:
+            return len(self._pending)
+
     def _poll_loop(self) -> None:
+        last_rx = 0.0
         while not self._stop.is_set():
             t0 = time.monotonic()
+            pending: bool | None = None
+            try:
+                pending = getattr(self.transport, "has_pending_inbox", lambda: None)()
+            except Exception:
+                pending = None
+            if pending is False:
+                self._maybe_refresh_peers_periodic(t0)
+                active = self._proxy_inflight_count() > 0 or (t0 - last_rx) < 2.0
+                self._stop.wait(self.poll_interval_s if active else self.idle_poll_interval_s)
+                continue
             try:
                 raw = _transport_read(self.transport, 64)
             except Exception as exc:
                 LOGGER.warning("proxy read failed (%s)", type(exc).__name__)
                 raw = []
+            if raw:
+                last_rx = time.monotonic()
             for sender, msg, msg_type in iter_envelope_items(raw):
                 try:
                     self._handle_incoming(sender, msg, msg_type)
                 except Exception:
                     LOGGER.warning("proxy dropped malformed incoming frame")
             self._maybe_refresh_peers_periodic(t0)
+            if pending is True and raw:
+                continue
             elapsed = time.monotonic() - t0
             self._stop.wait(max(0.0, self.poll_interval_s - elapsed))
 
@@ -2108,6 +2287,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if "?" in path or "#" in path:
             self._send_tuple(bridge._http_error(400, "invalid request target", "invalid_request_error", ERR_INVALID))
             return
+        if path == "/v1/p2p/peers":
+            if method != "GET":
+                self._send_tuple(bridge._http_error(405, "method not allowed", "invalid_request_error", ERR_INVALID))
+            else:
+                self._send_tuple(bridge.peer_introspection())
+            return
         if path not in ALLOWED_FORWARD_PATHS:
             self._send_tuple(bridge._http_error(404, "path not allowed", "invalid_request_error", ERR_INVALID))
             return
@@ -2157,7 +2342,20 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         try:
-            self.wfile.write(body)
+            ctype = next((str(v) for k, v in headers.items() if k.lower() == "content-type"), "")
+            if "text/event-stream" in ctype.lower():
+                start = 0
+                while True:
+                    idx = body.find(b"\n\n", start)
+                    if idx == -1:
+                        break
+                    self.wfile.write(body[start:idx + 2])
+                    self.wfile.flush()
+                    start = idx + 2
+                if start < len(body):
+                    self.wfile.write(body[start:])
+            else:
+                self.wfile.write(body)
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -2239,6 +2437,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         (("--id",), {"required": True, "help": "this bridge's ninja-p2p peer id"}),
         (("--ninja-p2p-bin",), {"default": "ninja-p2p", "help": "ninja-p2p binary path/name"}),
         (("--state-dir",), {"default": None, "help": "isolated ninja-p2p state dir"}),
+        (("--zero-archive",), {"action": argparse.BooleanOptionalAction, "default": True, "help": "purge archived P2P messages on read/stop (default: on; --no-zero-archive opts out)"}),
         (("--allow-peer",), {"action": "append", "default": None, "help": "allowlisted peer id (repeatable)"}),
         (("--max-body-bytes",), {"type": _positive_int, "default": DEFAULT_MAX_BODY_BYTES}),
         (("--max-response-bytes",), {"type": _positive_int, "default": DEFAULT_MAX_RESPONSE_BYTES}),
@@ -2301,6 +2500,7 @@ def main(argv: list[str] | None = None) -> int:
                 ninja_p2p_bin=args.ninja_p2p_bin,
                 transport_env=transport_env,
                 gpu=args.gpu,
+                zero_archive=args.zero_archive,
             )
             bridge.serve_forever()
             return 0
@@ -2323,6 +2523,7 @@ def main(argv: list[str] | None = None) -> int:
             max_frame_bytes=args.max_frame_bytes,
             ninja_p2p_bin=args.ninja_p2p_bin,
             transport_env=transport_env,
+            zero_archive=args.zero_archive,
         )
         pbridge.serve_forever()
         return 0
