@@ -2471,7 +2471,7 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
 #ifndef ARCANE_VERSION
-#define ARCANE_VERSION "v2.10-universal"   // as VERSION in scripts/make-release.sh
+#define ARCANE_VERSION "v2.12-universal"   // as VERSION in scripts/make-release.sh
 #endif
 
 int main(int argc, char** argv) {
