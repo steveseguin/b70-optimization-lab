@@ -1779,6 +1779,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("@@WCOK %d %.2f\n", next, ms);
                 std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
+                // request with this text, and it does so before it changes a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -1885,6 +1890,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 std::printf(" %.2f\n", ms);
                 std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
+                // request with this text, and it does so before it changes a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
             } catch (const std::exception& e) {
                 failed(e);
             }

@@ -1,7 +1,8 @@
 // Wave-23E Track B: Gemma-4 E4B bounded SWA ring gate (#242) + batched VMM reset (#231).
 //
 // Two builds of this file (driven by test_gemma4_w23e_e4b_swa_ring_242.py):
-//   * -DW23E_HOST (g++, ASan/UBSan): E4B address model (W=512, cap=1024, 20 SWA ring owners + 18 shared-KV readers,
+// The mirrored ring (gemma4_ring) is Muse Glimmer's now; Gemma 4 runs the circular one (gemma4_ring::native).
+//   * -DW23E_HOST (g++, ASan/UBSan): E4B address model of the mirrored ring (W=512, cap=1024, 20 SWA ring owners + 18 shared-KV readers,
 //     15 of them SWA) over 24 schedules at 16K/32K, rewind refusals, the POISON_OLD stale-row predicate and the
 //     kernel's own row mapping, and the REAL Gemma4Graph::reset() / report_swa_ring_vmm() / VmmKvPool release code
 //     (extracted by the runner into w23e_*.inc) against a fake queue + driver.
@@ -200,32 +201,29 @@ int refusals() {
         std::printf(" poison_rewind=%d poison_same_pos_ok=%d poison_restart_ok=%d plain_short_rewind_ok=%d",
                     threw ? 1 : 0, same_ok ? 1 : 0, restart_ok ? 1 : 0, plain_ok ? 1 : 0);
     }
-    // decide(): fences stay; env gate; poison env parse.
+    // Gemma 4's circular ring: native::decide() fences, on without an environment, slots > 1 accepted; poison parse.
     {
-        setenv("B70_GEMMA4_SWA_KV_RING", "1", 1);
-        unsetenv("B70_GEMMA4_SWA_RING_POISON_OLD");
-        const bool wide = !R::decide(W, 2, 1, 32768).active, tp = !R::decide(W, 1, 2, 32768).active;
-        const bool small = !R::decide(W, 1, 1, 2048).active, align = !R::decide(W, 1, 1, 32768, false).active;
-        const R::Config on = R::decide(W, 1, 1, 32768);
-        setenv("B70_GEMMA4_SWA_RING_POISON_OLD", "NaN", 1);
-        const R::Config pn = R::decide(W, 1, 1, 32768);
-        setenv("B70_GEMMA4_SWA_RING_POISON_OLD", "finite", 1);
-        const R::Config pf = R::decide(W, 1, 1, 32768);
-        setenv("B70_GEMMA4_SWA_RING_POISON_OLD", "bogus", 1);
-        const R::Config pb = R::decide(W, 1, 1, 32768);
-        unsetenv("B70_GEMMA4_SWA_RING_POISON_OLD");
-        unsetenv("B70_GEMMA4_SWA_KV_RING");
-        const bool off_default = !R::decide(W, 1, 1, 32768).active;
+        namespace N = R::native;
+        auto decide = [](const char* ring, const char* poison, int slots, int tp, int ctx, bool aligned = true) {
+            return N::decide(N::parse_ring_on(ring), N::parse_poison_old_warn(poison), W, slots, tp, ctx, aligned);
+        };
+        const bool wide = decide(nullptr, nullptr, 12, 1, 32768).active, tp = !decide("1", nullptr, 1, 2, 32768).active;
+        const bool small = !decide("1", nullptr, 1, 1, 768).active, align = !decide("1", nullptr, 1, 1, 32768, false).active;
+        const N::Config on = decide(nullptr, nullptr, 1, 1, 32768);
+        const N::Config pn = decide("1", "NaN", 1, 1, 32768);
+        const N::Config pf = decide("1", "finite", 1, 1, 32768);
+        const N::Config pb = decide("1", "bogus", 1, 1, 32768);
+        const bool off_zero = !decide("0", nullptr, 1, 1, 32768).active;
         const bool parse = R::parse_poison_old("nan") == R::PoisonOld::Nan && R::parse_poison_old("FINITE") == R::PoisonOld::Finite &&
                            R::parse_poison_old(nullptr) == R::PoisonOld::Off && R::parse_poison_old("") == R::PoisonOld::Off &&
                            R::parse_poison_old("0") == R::PoisonOld::Off && R::parse_poison_old("nanx") == R::PoisonOld::Off &&
                            R::parse_poison_old("na") == R::PoisonOld::Off;
-        const bool ok = wide && tp && small && align && on.active && on.cap == 1024 && on.rows() == 2048 &&
+        const bool ok = wide && tp && small && align && on.active && on.cap == 768 && on.rows() == 768 &&
                         on.poison == R::PoisonOld::Off && pn.poison == R::PoisonOld::Nan &&
-                        pf.poison == R::PoisonOld::Finite && pb.poison == R::PoisonOld::Off && off_default && parse;
+                        pf.poison == R::PoisonOld::Finite && pb.poison == R::PoisonOld::Off && off_zero && parse;
         bad |= !ok;
-        std::printf(" fences(wide,tp,small,align)=%d%d%d%d default_off=%d poison_env=%d\n", wide, tp, small, align,
-                    off_default ? 1 : 0, ok ? 1 : 0);
+        std::printf(" wide_ok=%d fences(tp,small,align)=%d%d%d default_on=%d zero_off=%d poison_env=%d\n", wide, tp, small, align,
+                    on.active ? 1 : 0, off_zero ? 1 : 0, ok ? 1 : 0);
     }
     // Poison constants as numbers.
     {
@@ -337,7 +335,7 @@ struct Graph : Base {
     struct PrefixStub { void reset() {} };
     std::array<PrefixStub, MAX_WIDE_BATCH> slot_prefix_{};
     struct { int resets = 0; void on_reset() { ++resets; } } hc;
-    R::Config swa_ring_;
+    R::native::Config swa_ring_;
 #include "w23e_vmm_group.inc"
     std::map<size_t, VmmGroup> vmm_groups;
     std::array<int, MAX_WIDE_BATCH> vmm_committed{};
@@ -369,7 +367,7 @@ void build(Graph& g, bool ring, std::vector<std::unique_ptr<UnmapLog>>& logs, in
         lw.head_dim = lw.is_swa ? 256 : 512;
     }
     g.swa_ring_ = {};
-    if (ring) { g.swa_ring_.active = true; g.swa_ring_.window = 512; g.swa_ring_.cap = 1024; }
+    if (ring) { g.swa_ring_.active = true; g.swa_ring_.window = 512; g.swa_ring_.cap = 768; g.swa_ring_.hw.fill(9); g.swa_ring_.last_lo.fill(3); }
     logs.emplace_back(std::make_unique<UnmapLog>());
     int id = 0;
     for (int l = 0; l < e4b::kKvFrom; ++l) {
@@ -433,7 +431,9 @@ int reset_cases() {
                 const bool threw = !err.empty();
                 const bool wide_markers_zero =
                     std::all_of(g.wide_slot_len.begin(), g.wide_slot_len.end(), [](int v) { return v == 0; }) &&
-                    std::all_of(g.wide_slot_floor.begin(), g.wide_slot_floor.end(), [](int v) { return v == 0; });
+                    std::all_of(g.wide_slot_floor.begin(), g.wide_slot_floor.end(), [](int v) { return v == 0; }) &&
+                    std::all_of(g.swa_ring_.hw.begin(), g.swa_ring_.hw.end(), [](int v) { return v == 0; }) &&
+                    std::all_of(g.swa_ring_.last_lo.begin(), g.swa_ring_.last_lo.end(), [](int v) { return v == 0; });
                 bool ok = wide_markers_zero && g.cur_pos == 0 && !g.mtp_h_valid_ && g.hc.resets == 1 && !log.unmapped_dirty;
                 const bool committed_zero = std::all_of(g.vmm_committed.begin(), g.vmm_committed.end(), [](int v) { return v == 0; });
                 const int reports = static_cast<int>(std::count(out.begin(), out.end(), '\n'));
@@ -445,8 +445,8 @@ int reset_cases() {
                     for (auto& [row, grp] : g.vmm_groups) for (const auto& sl : grp.pool->s.slots) ok &= sl.empty();
                     ok &= field(out, "vmm_mapped_bytes") == 0 && field(out, "vmm_physical_bytes") == static_cast<long>(mapped_pages);
                     ok &= field(out, "swa_ring_owners") == (ring ? 20 : 0) && field(out, "swa_shared_readers") == (ring ? 15 : 0) &&
-                          field(out, "shared_kv_readers") == 18 && field(out, "swa_ring_rows") == (ring ? 2048 : 0) &&
-                          field(out, "swa_ring_kv_bytes") == (ring ? 20L * 2 * 2048 * 512 * 2 : 0) &&
+                          field(out, "shared_kv_readers") == 18 && field(out, "swa_ring_rows") == (ring ? 768 : 0) &&
+                          field(out, "swa_ring_kv_bytes") == (ring ? 20L * 2 * 768 * 512 * 2 : 0) &&
                           field(out, "swa_linear_equiv_bytes") == (ring ? 20L * 2 * 32768 * 512 * 2 : 0) &&
                           field(out, "vmm_groups") == static_cast<long>(n_groups);
                     break;

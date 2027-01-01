@@ -152,25 +152,30 @@ class Check(unittest.TestCase):
         legacy = extract(body, "} else {", "#endif")
         self.assertLess(legacy.index("dev.q.wait_and_throw();"), legacy.index("vmm_committed.fill(0);"))
         self.assertIn("group.pool->release_slot(i);", legacy)
-        # #242: ring stays opt-in with every fence; poison is test-only and sits between mirror and attention.
-        self.assertIn('std::getenv("B70_GEMMA4_SWA_KV_RING")', r)
-        self.assertIn('std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD")', r)
-        for needle in ("wide slots > 1 index K/V", "TP > 1 not supported", "max_ctx <= 2*cap (no saving)",
+        # #242: Gemma 4's ring is on by default with every fence; poison is test-only and sits between write and attention.
+        self.assertNotIn("getenv", r)
+        self.assertIn('std::getenv("B70_GEMMA4_SWA_KV_RING")', g)
+        self.assertIn('std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD")', g)
+        for needle in ("slots outside 1..64", "TP > 1 not supported", "slot context <= ring rows (no saving)",
                        "lost window rows", "reads poisoned rows below"):
             self.assertIn(needle, r)
         for needle in ("if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static",
                        "Gemma-4 MTP drafting is not supported", "gemma4uv image prefill is not supported",
-                       "Gemma4 host KV cache is not supported", "Gemma4 wide K/V path is not supported",
+                       "Gemma4 host KV cache is not supported",
                        'if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("startup");',
                        'if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("reset");',
                        'env_flag("B70_GEMMA4_VMM_STATS", false)'):
             self.assertIn(needle, g, needle)
-        fwd = g[g.index("b70::gemma4_ring::launch_mirror(q, false"):]
-        self.assertLess(fwd.index("b70::gemma4_ring::launch_poison(q, swa_ring_.poison, false"),
-                        fwd.index("launch_gqa_attn_impl<false>(q, rk.d_q"))
-        self.assertIn("if (swa_ring_.poison != b70::gemma4_ring::PoisonOld::Off) {", fwd[:fwd.index("launch_gqa_attn_impl")])
-        for k in ("grf_size<128>", "sub_group_size<16>"):
-            self.assertEqual(r.count(k), 2, k)
+        self.assertIn("if (swa_ring_.poison == b70::gemma4_ring::PoisonOld::Off) return;", g)
+        for write, attn in (("launch_kv_write_wide_ring_q8(", "launch_gqa_attn_ring_auto<false, true>("),
+                            ("launch_kv_write_ring_q8(", "launch_linearize_ring_f16(")):
+            self.assertIn("poison_swa_ring(q, kv_src, ", extract(g, write, attn))
+        kernels = re.findall(r"^struct (Gemma4\w+Kernel) \{(.*?)^\};", r, re.M | re.S)
+        self.assertEqual(len(kernels), 7)
+        props = extract(r, "inline auto kernel_properties() {", "\n}")
+        for name, body in kernels:   # every kernel asks for 128 GRF and SIMD16
+            for k in ("grf_size<128>", "sub_group_size<16>"):
+                self.assertIn(k, props if "return kernel_properties();" in body else body, name)
 
 
 def ze_info_audit(exe, kernel):
