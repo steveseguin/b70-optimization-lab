@@ -197,7 +197,7 @@
 
         <rect x="40" y="244" width="208" height="56" class="arch-pill"/>
         <text x="54" y="268" class="arch-pill-title">Quality Modes</text>
-        <text x="54" y="287" class="arch-pill-sub">Lossless 0-ULP · Balanced · Speed</text>
+        <text x="54" y="287" class="arch-pill-sub">Lossless · Balanced · Speed</text>
 
         <rect x="264" y="244" width="212" height="56" class="arch-pill"/>
         <text x="278" y="268" class="arch-pill-title">Speculative Decoding</text>
@@ -250,17 +250,17 @@
     <p>Choose one with <code>--quality</code>.</p>
     <div class="mode-grid">
       <div class="mode-card lossless">
-        <span class="mode-tag">Default · 0-ULP</span>
+        <span class="mode-tag">Default · exact</span>
         <h3>Lossless</h3>
         <p>The same words your weights would give without our shortcuts. Uses full 16-bit KV.</p>
       </div>
       <div class="mode-card">
-        <span class="mode-tag">Opt-in · Higher speed</span>
+        <span class="mode-tag">Faster</span>
         <h3>Balanced</h3>
         <p>Faster, with room for longer chats. Many models use 8-bit KV here. Answers can change.</p>
       </div>
       <div class="mode-card speed">
-        <span class="mode-tag">Opt-in · Max throughput</span>
+        <span class="mode-tag">Fastest</span>
         <h3>Speed</h3>
         <p>The fastest and least exact, for the models that support it.</p>
       </div>
@@ -337,7 +337,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Versioned lab results · <a href="index.html#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.11 · Wave-8D · 2026-12-31 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp"><a href="index.html#lab-update">Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --> test results</a> · <!-- ARCANE_LIVE_DATA:START date -->2026-12-31<!-- ARCANE_LIVE_DATA:END --></span>
 </div></footer>
 </body>
 </html>

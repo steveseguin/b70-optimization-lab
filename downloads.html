@@ -70,6 +70,8 @@
   .wide-col { max-width:960px; }
   table.dl-table { width:100%; min-width:620px; border-collapse:collapse; margin:0; font-size:14px; font-variant-numeric:tabular-nums; }
   #lab-results .dl-table { min-width:720px; }
+  #agent-table th:first-child { width:24%; }
+  #agent-table td { width:38%; }
   #lab-results .dl-table th:first-child { width:22%; }
   #lab-results .dl-table td:nth-child(3) { width:18%; }
   #lab-results .dl-table td:nth-child(4) { width:23%; }
@@ -657,6 +659,24 @@ b70 ui</pre>
             <td><strong>55.2</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">One 1.1K prompt, Dec 30</a></td>
           </tr>
+          <tr>
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>1×</td><td>234.4<br><small>517-token prompt</small></td>
+            <td><strong>96.5</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-2x-4x-vram-ep-steve-b70s.md">One coding prompt, source build, Dec 31</a></td>
+          </tr>
+          <tr>
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>2×</td><td>353.5<br><small>517-token prompt</small></td>
+            <td><strong>114.4</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-2x-4x-vram-ep-steve-b70s.md">One coding prompt, source build, Dec 31</a></td>
+          </tr>
+          <tr>
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>4×</td><td>364.4<br><small>517-token prompt</small></td>
+            <td><strong>120.7</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-2x-4x-vram-ep-steve-b70s.md">One coding prompt, source build, Dec 31</a></td>
+          </tr>
           <tr data-speed="inkling-1">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
             <td>1×</td><td>—</td>
@@ -890,17 +910,21 @@ b70 ui</pre>
     </div>
     <p><strong>Follow-up questions are fast.</strong> With one chat at a time, the server keeps what it has read. On six cards the first word came after 18.5 seconds at 64K, and after 0.16 to 0.23 seconds for the next two questions. At 503K it was 181 seconds, then 0.48 to 0.88. At 999K it was 447 seconds, then 0.80 to 0.86, with two settings raised as the test lists. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveec-6x-muse-and-dsv41-64k-multiturn-turind8.md">64K</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveee-ws-video-and-504k-agent-turind8.md">503K</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveec-dsv41-1m-coding-agent-turind8.md">999K</a></p>
     <h3 id="one-card-long">Long chats on one card</h3>
-    <p>How long until the first word, for a new prompt and then for the next question in the same chat. Balanced mode, one chat, on a source build from just before v2.11, tested December 30 and 31. Each prompt ran once. Qwen4 and Muse kept what they had read with <code>B70_HOST_CACHE_MB=2048</code>.</p>
+    <p>How long until the first word, for a new prompt and then for the next question in the same chat. Balanced mode, one chat, tested December 30 and 31. Each prompt ran once. The 25K, 57K and 58K rows use the v2.11 engine with the newer server from GitHub, and the others a source build from just before v2.11. To keep what it has read, a model needs the <code>B70_HOST_CACHE_MB</code> size in its row, or 2048 where none is listed.</p>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Long chats on one card">
       <table class="dl-table" aria-label="Time to the first word on one card">
         <thead><tr><th scope="col">Model</th><th scope="col">Prompt</th><th scope="col">New prompt</th><th scope="col">Next question</th><th scope="col">Setup</th></tr></thead>
         <tbody>
           <tr><td>Qwen4 35B-A3B</td><td>32K</td><td>4.2 s</td><td><strong>0.4 to 0.7 s</strong></td><td>XeBit4, DBlaze-V4 draft, 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-35b-a3b-xebit4-1x-longctx-coding-ladder-turind8.md">Test</a></td></tr>
-          <tr><td>Qwen4 35B-A3B</td><td>120K</td><td>18.8 s</td><td><strong>1.2 s</strong></td><td>Same</td></tr>
+          <tr><td>Qwen4 35B-A3B</td><td>58K</td><td>7.0 s</td><td><strong>0.6 to 1.0 s</strong></td><td>XeBit4, DBlaze-V4 draft, 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen4-64k-1xb70-turind8.md">Test</a></td></tr>
+          <tr><td>Qwen4 35B-A3B</td><td>120K</td><td>18.8 s</td><td><strong>1.2 s</strong></td><td>Same as the 32K row</td></tr>
           <tr><td>Muse Glimmer 1.5 30B</td><td>32K</td><td>19.8 s</td><td><strong>0.5 s</strong></td><td>INT4 Q4_K, no draft, 16-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-longctx-coding-ladder-turind8.md">Test</a></td></tr>
-          <tr><td>Muse Glimmer 1.5 30B</td><td>122K</td><td>101 s</td><td><strong>1.3 s</strong></td><td>Same, with <code>B70_HOST_CACHE_MB=3600</code>. At 2048 it read everything again</td></tr>
+          <tr><td>Muse Glimmer 1.5 30B</td><td>57K</td><td>34.5 s</td><td><strong>0.6 to 0.7 s</strong></td><td>INT4 Q4_K, DFlash-2 draft, 8-bit KV, with <code>B70_HOST_CACHE_MB=4096</code>. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-muse-glimmer-64k-1xb70-turind8.md">Test</a></td></tr>
+          <tr><td>Muse Glimmer 1.5 30B</td><td>122K</td><td>101 s</td><td><strong>1.3 s</strong></td><td>Same as the 32K row, with <code>B70_HOST_CACHE_MB=3600</code>. At 2048 it read everything again</td></tr>
+          <tr><td>Inkling-2-Mini</td><td>25K</td><td>21.2 s</td><td><strong>1.2 to 1.5 s</strong></td><td>UD-IQ4_XS, DFlash-2 draft, 16-bit KV, with <code>B70_HOST_CACHE_MB</code> and <code>INK_SNAP_MAX_MB</code> at 1536, and the newer server. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">Test</a></td></tr>
+          <tr><td>Inkling-2-Mini</td><td>58K</td><td>53.1 s</td><td><strong>2.2 to 3.5 s</strong></td><td>Same, with both settings at 4096. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-inkling2-64k-1xb70-turind8.md">Test</a></td></tr>
           <tr><td>Inkling-2-Mini</td><td>64K</td><td>62.3 s</td><td><strong>1.4 s</strong></td><td>UD-IQ4_XS, DFlash-2 draft, 16-bit KV, with <code>INK_SNAP_MAX_MB=2560</code>. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-card4-warm-snap-805-turind8.md">Test</a></td></tr>
-          <tr><td>Inkling-2-Mini</td><td>120K</td><td>141 s</td><td>141 s</td><td>Same, with that setting at its default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-card4-longctx-805-turind8.md">Test</a></td></tr>
+          <tr><td>Inkling-2-Mini</td><td>120K</td><td>141 s</td><td>141 s</td><td>Same, with <code>INK_SNAP_MAX_MB</code> at its default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-card4-longctx-805-turind8.md">Test</a></td></tr>
           <tr><td>LFM2.5 24B-A2B</td><td>55K</td><td>26.8 s</td><td>27 s</td><td>Q8_0, no draft, 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">Test</a></td></tr>
         </tbody>
     </table>
@@ -908,20 +932,30 @@ b70 ui</pre>
     <ul>
       <li><strong>LFM2.5 24B:</strong> leave the DSpark draft off for long prompts. With it, the 55K prompt took <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-longctx-805-turind8.md">132 seconds</a>, and writing was slower too.</li>
       <li><strong>Gemma 4 26B-A4B:</strong> UD-Q8_K_XL ran out of memory on one card with a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Two cards read <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-gemma4-26b-tp2-coding-turind8.md">26K tokens</a> in 20.7 seconds, and the next question started in 0.7 to 0.9.</li>
-      <li><strong>MiniCPM-o 5.5:</strong> it read a 24K chat <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-minicpm-o55-realtime-turind8.md">again from the start</a> for each question, about 5.9 seconds every time.</li>
+      <li><strong>Slow on v2.11, fixed on GitHub:</strong> in long chats, LFM2.5 24B and MiniCPM-o 5.5 read everything again for each question. With a source build, LFM2.5 took 29.2 seconds on a new 57K prompt, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-817-host-cache-think-tail-steve-b70s.md">0.5 seconds</a> for each next question. MiniCPM-o took 7.1 seconds at 26K, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-24k-host-cache-think-tail-steve-b70s.md">0.4 to 0.5</a>.</li>
+      <li><strong>Qwen3.8 27B:</strong> v2.11 also reads everything again, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">78 to 81 seconds</a> each time at 24K. The MiniCPM-o fix covers this model too, but we haven’t tested it there.</li>
     </ul>
     </details>
     <details class="result-drawer" id="coding-agents">
       <summary>Coding agents: what works with v2.11</summary>
-    <p>We sent the kind of requests that Claude Code, OpenCode, Cursor and Codex send, to the v2.11 engine. We didn’t run the apps themselves.</p>
-    <ul>
-      <li><strong>Claude Code’s API and OpenAI chat:</strong> Qwen4 passed on one card with the v2.11 download, tool calls included. A stray <code>&lt;/think&gt;</code> can show before a tool call. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-coding-agent-e2e-turind8.md">Test</a></li>
-      <li><strong>Codex:</strong> not in v2.11. Its API, <code>/v1/responses</code>, returns an error there. The code on GitHub has it now, and Qwen4 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-codex-responses-live-turind8.md">passed with it</a>.</li>
-      <li><strong>Inkling-2-Mini:</strong> tool calls work, but v2.11 keeps thinking even when the app turns that off. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-inkling2-mini-coding-turind8.md">Test</a></li>
-      <li><strong>Qwen3.8 27B:</strong> tool calls came back empty unless the request forced the tool. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen38-27b-coding-turind8.md">Test</a></li>
-      <li><strong>LFM2.5 24B:</strong> the server didn’t recognize its tool calls. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">Test</a></li>
-    </ul>
-    <p><strong>Fixed on GitHub, not in a download yet:</strong> tool calls for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hf1-reverify-turind8.md">Gemma 4 and MiniCPM-o</a>, and turning thinking off for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hd-reverify-turind8.md">Muse and Inkling</a>. With that newer server, DeepSeek V4.1 on six cards passed <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-deepseek-v41-6x-coding-turind8.md">13 of 13 checks</a> in all three APIs.</p>
+    <p>We sent the kind of requests that these apps send. We didn’t run the apps themselves. Codex needs the newer server, because v2.11 doesn’t have its API (<code>/v1/responses</code>).</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Coding agent checks by model">
+      <table class="dl-table" id="agent-table" aria-label="Coding agent checks by model">
+        <thead><tr><th scope="col">Model</th><th scope="col">v2.11 download<br>Claude Code, OpenCode, Cursor</th><th scope="col">Newer server, on GitHub only<br>the same, plus Codex</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K, 1 card</small></th><td>Not tested with agents. Its draft needs <code>--spec 7</code>, see below</td><td><strong>Works.</strong> All 12 checks passed, with chats up to <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-muse-glimmer-64k-1xb70-turind8.md">57K tokens</a></td></tr>
+          <tr><th scope="row">DeepSeek V4.1 Flash 1214<br><small>UD-IQ2_XXS, 6 cards</small></th><td>Not tested</td><td><strong>Works.</strong> All <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-deepseek-v41-6x-coding-turind8.md">13 checks</a> passed, with chats up to 22K tokens</td></tr>
+          <tr><th scope="row">Qwen4 35B-A3B<br><small>XeBit4, 1 card</small></th><td><strong>Works</strong> with Claude Code and chat requests. A stray <code>&lt;/think&gt;</code> can show before a tool call. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-coding-agent-e2e-turind8.md">Test</a></td><td><strong>Mostly.</strong> Codex passed <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-codex-responses-live-turind8.md">6 of 6 checks</a> once, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen4-64k-1xb70-turind8.md">2 of 4</a> in a later test. In a 59K chat, one tool call came back without its name</td></tr>
+          <tr><th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS, 1 card</small></th><td><strong>Mostly.</strong> Tool calls work, but it keeps thinking when an app turns that off. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-inkling2-mini-coding-turind8.md">Test</a></td><td><strong>Works</strong> up to 26K tokens, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">12 of 12</a>. At <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-inkling2-64k-1xb70-turind8.md">58K</a>, one tool call came back empty, and its code hit the test’s 384-token limit</td></tr>
+          <tr><th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL, 2 cards</small></th><td>Not tested</td><td><strong>Works.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hf1-reverify-turind8.md">10 of 10</a> short checks</td></tr>
+          <tr><th scope="row">MiniCPM-o 5.5<br><small>Q4_K_M, 1 card</small></th><td>Not tested</td><td><strong>Works.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hf1-reverify-turind8.md">7 of 7</a> short checks with text</td></tr>
+          <tr><th scope="row">Qwen3.8 27B<br><small>Q4_K_M, 1 card</small></th><td><strong>Not reliable.</strong> Tool calls came back <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen38-27b-coding-turind8.md">empty</a> unless the request forced the tool</td><td><strong>Not reliable.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">The same problem</a></td></tr>
+          <tr><th scope="row">LFM2.5 24B-A2B<br><small>Q8_0, 1 card</small></th><td>Not tested. A server from just before v2.11 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">missed its tool calls</a>. v2.11 has a fix</td><td>Not tested</td></tr>
+          <tr><th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL, 4 cards</small></th><td>Runs on one card only, not tested with agents</td><td><strong>Not ready.</strong> The server refuses its draft, tool calls can show raw tags, and thinking can’t be turned on. It reads the whole chat again each time, and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-ep4-coding-agent-e2e-steve-b70s.md">two of three</a> turns in a 24K chat failed</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The 12 checks are three turns of a long coding chat, five Claude Code requests and four Codex requests. All tests ran on December 31 in Balanced mode, except NemoChonk in Lossless. The newer server drove the v2.11 engine, except for NemoChonk, which needs a source build.</p>
     <p><strong>Muse Glimmer with its draft:</strong> in Balanced mode, add <code>--spec 7</code> to <code>b70 serve</code>. Without it, the v2.11 server stops at startup with INT4 Q4_K. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-muse-glimmer-15-coding-turind8.md">Test</a></p>
     </details>
   </section>
@@ -956,7 +990,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Versioned lab results · <a href="#results"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.11 · Wave-8D · 2026-12-31 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp"><a href="#results">Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --> test results</a> · <!-- ARCANE_LIVE_DATA:START date -->2026-12-31<!-- ARCANE_LIVE_DATA:END --></span>
 </div></footer>
 
 <script>
