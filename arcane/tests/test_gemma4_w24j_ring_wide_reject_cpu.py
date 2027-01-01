@@ -89,6 +89,7 @@ struct Gemma4Graph {
     sampler::SamplingParams sampling_;
     std::vector<Layer> layers;
     std::array<int, 64> wide_slot_len{}, wide_slot_floor{};
+    std::array<std::vector<std::pair<int, int>>, 64> slot_pic_spans_{};
     std::array<SlotState, 64> slot_prefix_{};
     static constexpr int MAX_BATCH = 64, MAX_WIDE_BATCH = 64;
     struct { int vocab_size = 100; } cfg;

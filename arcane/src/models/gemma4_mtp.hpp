@@ -35,6 +35,7 @@
 
 #include "device.hpp"
 #include "gemv_plan_runtime.hpp"
+#include "gemma4_swa_kv_ring.hpp"
 #include "gguf.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -442,6 +443,7 @@ struct Gemma4MtpTargetInfo {
     int n_embd = 0;
     int vocab = 0;
     int swa_window = 0;
+    int swa_ring_cap = 0;      // > 0: swa_kv is a circular ring of this many rows (position p in row p % cap); 0: linear
     float rms_eps = 1e-6f;
     Gemma4MtpKvView swa_kv;    // target layer n_layer - 2 (resolved through its kv_source)
     Gemma4MtpKvView full_kv;   // target layer n_layer - 1
@@ -483,6 +485,7 @@ public:
     int vocab = 0;
     int lm_rows = 0;         // scored LM-head rows (vocab, or the B70_GEMMA4_MTP_SHORTLIST prefix)
     int swa_window = 0;
+    int swa_ring_cap = 0;    // rows of the target's circular SWA K/V (Gemma4MtpTargetInfo); 0 = linear rows
     float rms_eps = 1e-6f;
     // Wave-15K (B70_GEMMA4_POST_FUSE, default on, the target's Wave-15J switch; in-order queue): each layer's
     // post-attention tail + ffn_norm and post-FFN tail + layer_output_scale + next attn_norm / output_norm run as one
@@ -695,6 +698,11 @@ public:
         if (key_len != val_len || key_len_swa != val_len_swa) fail("key_length != value_length");
         if (swa_window != tgt.swa_window)
             fail("sliding_window " + std::to_string(swa_window) + " != target " + std::to_string(tgt.swa_window));
+        // draft() reads swa_window - 1 rows: at least one, and no more than the ring holds.
+        swa_ring_cap = tgt.swa_ring_cap;
+        if (swa_ring_cap != 0 && (swa_window < 2 || swa_ring_cap < swa_window))
+            fail("SWA ring of " + std::to_string(swa_ring_cap) + " rows does not hold a sliding window of " +
+                 std::to_string(swa_window));
 
         const TensorInfo& te = g.require("token_embd.weight");
         vocab = static_cast<int>(te.ne[1]);
@@ -1262,13 +1270,34 @@ public:
                 // Row at pos0 = P - 1 reads cells [0, P); a window of swa_window - 1 gives llama's mask for a query
                 // at P (p - p0 < n_swa) over the cells that exist.
                 const int win = lw.is_swa ? swa_window - 1 : 0;
-                if (kv.k_q8) {
+                // On the target's ring, rows that do not wrap are read by the same kernels at a position rebased by a
+                // multiple of cap (same window length, so the same route and bits as linear K/V). Wrapped rows go to the
+                // ring kernel, which may round differently from split-K: that can change a draft, never a target token.
+                int kv_pos0 = P - 1;
+                bool on_ring = false;
+                if (lw.is_swa && swa_ring_cap > 0) {
+                    const auto live = gemma4_ring::native::read_span(P - 1, 1, win, swa_ring_cap);
+                    if (!live.ok) throw std::runtime_error("gemma4 MTP: SWA ring span does not fit cap");
+                    on_ring = live.wraps;
+                    kv_pos0 = live.direct_pos0;
+                }
+                if (on_ring) {
+                    if (kv.k_q8) {
+                        prof_emit(gemma4_ring::native::launch_gqa_attn_ring_auto<true, false>(
+                            q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn, 1, P - 1, nullptr, nullptr,
+                            swa_ring_cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win));
+                    } else {
+                        prof_emit(gemma4_ring::native::launch_gqa_attn_ring_auto<false, false>(
+                            q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, 1, P - 1, nullptr, nullptr,
+                            swa_ring_cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win));
+                    }
+                } else if (kv.k_q8) {
                     launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn,
-                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                               1, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
                                                kernel_plan::ops_dispatch_plan<true>());
                 } else {
                     launch_gqa_attn_impl<false>(q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn,
-                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                                1, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
                                                 kernel_plan::ops_dispatch_plan<false>());
                 }
                 launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);

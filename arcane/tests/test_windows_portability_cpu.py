@@ -582,6 +582,9 @@ HANDLE CreateFileA(const char*,int,int,void*,int,DWORD flags,void*) {
 }
 bool GetFileSizeEx(HANDLE, LARGE_INTEGER* sz) { sz->QuadPart = 1LL << 40; return true; }
 HANDLE CreateFileMappingA(HANDLE,void*,int,int,int,void*) { return &mapping; }
+// platform.hpp uses these two; the file reader under test does not.
+inline int _putenv_s(const char* name, const char* value) { return setenv(name, value, 1); }
+inline DWORD GetModuleFileNameA(void*, char*, DWORD) { return 0; }
 void* MapViewOfFile(HANDLE,int,int,int,int) { return &mapping; }
 void UnmapViewOfFile(const void*) {}
 HANDLE CreateEventW(void*,int manual,int initial,void*) {

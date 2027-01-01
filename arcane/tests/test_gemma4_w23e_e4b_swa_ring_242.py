@@ -160,7 +160,7 @@ class Check(unittest.TestCase):
                        "lost window rows", "reads poisoned rows below"):
             self.assertIn(needle, r)
         for needle in ("if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static",
-                       "Gemma-4 MTP drafting is not supported", "gemma4uv image prefill is not supported",
+                       "ti.swa_ring_cap = swa_ring_.active ? swa_ring_.cap : 0;", "gemma4uv image prefill is not supported",
                        "Gemma4 host KV cache is not supported",
                        'if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("startup");',
                        'if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("reset");',

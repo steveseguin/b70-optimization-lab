@@ -2470,6 +2470,10 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // Native Inkling-2-Mini (Wave-8V): b70::NativeInklingEngine (src/models/model_factories.hpp), implemented in
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
+#ifndef ARCANE_VERSION
+#define ARCANE_VERSION "v2.10-universal"   // as VERSION in scripts/make-release.sh
+#endif
+
 int main(int argc, char** argv) {
     if (!b70::set_binary_stdio()) {
         std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
@@ -2908,6 +2912,10 @@ int main(int argc, char** argv) {
         else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) int_arg(a, argv[++i], gen_n);
+        else if (a == "-V" || a == "--version") {
+            std::printf("Arcane " ARCANE_VERSION "\n");
+            return 0;
+        }
         else if (a == "-h" || a == "--help") {
 #ifdef _WIN32
             constexpr auto command = "arcane.exe";
@@ -2947,7 +2955,9 @@ int main(int argc, char** argv) {
                 "                  [--audio <audio.gguf>]   (qwen35: MiniCPM-o 5.5; one sequence, no --draft, --spec, --mtp or --lookup)\n"
                 "                  [--tts <tts.gguf>] [--token2wav <directory>]   (MiniCPM-o 5.5 speech output; one card, limits as --audio)\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
-                "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
+                "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; one sequence, more --slots are clamped to 1; default k=3)\n"
+                "                  [--draft <gemma4-assistant MTP gguf> [--spec 1..4]]   (gemma4 MTP; default k=4; with --slots 2..64 on one\n"
+                "                    card it drafts for slot 0 only, and the wide commands run the target alone)\n"
                 "                  [--draft <mtp-NemoChonk-*.gguf> [--spec 1..3]]   (nemochonk blk.40 MTP; default k=3; B70_NEMOCHONK_MTP=0 turns it off)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
@@ -3012,10 +3022,13 @@ int main(int argc, char** argv) {
                 "                  [--dump-logits <path>] [--dump-hidden <path>] (qwen35 / qwen35moe, one prompt)\n"
                 "                    write the last prompt row before decoding as raw float32 without a header:\n"
                 "                    vocab_size logits (greedy only), or n_embd hidden values after output_norm\n"
+                "                  [-V | --version] print the version and exit\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
                 "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp), Gemma-4 12B (gemma4uv),\n"
                 "                    Muse Glimmer 1.5 (muse-glimmer, optional --draft DFlash-2 GGUF) or\n"
                 "                    LFM2-VL (lfm2 / lfm2moe / lfm3, clip.projector_type lfm2), one sequence.\n"
+                "                    Gemma-4 also takes --slots 2..64 on one card (pictures in slot 0 only; needs\n"
+                "                    B70_GEMMA4_SWA_KV_RING=0 once the context exceeds the sliding window + 256).\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
                 "                  --audio <audio.gguf>: the MiniCPM-o 5.5 audio encoder, on the first card. In serve mode,\n"
@@ -3892,7 +3905,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --vision %s must be a readable, non-empty regular file\n", vision_path.c_str());
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
+        // Gemma 4 on one card: pictures go to slot 0, the other slots take text.
+        const bool vision_slots_ok = slots == 1 || (detected_arch == "gemma4" && cards.size() == 1);
+        if (!vision_slots_ok || wide_bench > 0) {
             std::fprintf(stderr, "ERROR: %s --vision runs one sequence (--slots 1, no --wide-bench)\n",
                          detected_arch.c_str());
             return 2;
@@ -4172,9 +4187,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --mtp must be 0..4 with %s MTP (got %d)\n", detected_arch.c_str(), mtp_draft);
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: %s MTP drafting runs one sequence (--slots 1, no --wide-bench)\n", detected_arch.c_str());
+        if (wide_bench > 0 || (cards.size() > 1 && slots != 1)) {
+            std::fprintf(stderr, "ERROR: %s MTP drafting does not support --wide-bench or multi-card --slots > 1\n",
+                         detected_arch.c_str());
             return 2;
+        }
+        if (slots > 1) {   // the graph has no wide path: clamp CLI value too so DISPATCH/DECODE match @@READY slots=1
+            std::fprintf(stderr, "[b70_engine] NOTE: %s MTP runs slot 0 serially; --slots %d is clamped to 1\n",
+                         detected_arch.c_str(), slots);
+            slots = 1;
         }
         qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
@@ -4193,8 +4214,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --mtp must be 0..4 with a Gemma-4 --draft (got %d)\n", mtp_draft);
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence (--slots 1, no --wide-bench)\n");
+        // On one card MTP drafts for slot 0 (the serial path), and W / WN / WC / WCB run the target alone on every slot.
+        if (wide_bench > 0 || (cards.size() > 1 && slots != 1)) {
+            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting does not support --wide-bench, and needs --slots 1 on more than one card\n");
             return 2;
         }
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 4);

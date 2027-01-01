@@ -318,15 +318,74 @@ class Wave16NVisionCliTests(unittest.TestCase):
         engine.write_bytes(b"\x7fELF old qwen35")
         plain = catalog.resolve_model(str(_write_gguf(self.models / "plain.gguf", "qwen35")))
         entry = catalog.resolve_model(str(_write_gguf(self.models / "embedded.gguf", "qwen35", nextn=1)))
-        for model, options, message in (
-            (plain, {"mtp": 2}, "nextn"),
-            (entry, {"mtp": 5}, "--mtp 1..4"),
-            (entry, {"mtp": 1, "slots": 2}, "--slots 1"),
-            (entry, {"mtp": 2}, "embedded-nextn.*b70 update"),
+        for model, options, free_cards, message in (
+            (plain, {"mtp": 2}, [0], "nextn"),
+            (entry, {"mtp": 5}, [0], "--mtp 1..4"),
+            # P0-3: single-card qwen35 MTP accepts --slots > 1 (engine clamps to 1); multi-card TP>1 still rejects.
+            (entry, {"mtp": 1, "slots": 2, "cards": [0, 1]}, [0, 1], "1 card per replica"),
+            (entry, {"mtp": 2}, [0], "embedded-nextn.*b70 update"),
+            (entry, {"mtp": 1, "slots": 2}, [0], "embedded-nextn.*b70 update"),
         ):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
-                planner.build_launch_plan(model, planner.LaunchOptions(**options), free_cards=[0])
+                planner.build_launch_plan(model, planner.LaunchOptions(**options), free_cards=free_cards)
         self.assertNotIn("--mtp", planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=[0]).command)
+
+    def test_p03_single_card_vs_multicard_slots_gt1_gates_in_planner(self):
+        """P0-3: single-card gemma4 (--draft/--vision) & qwen35 (--draft) allow --slots > 1; multi-card TP>1 rejects."""
+        draft_g4 = self.models / "mtp-gemma4.gguf"
+        draft_g4.write_bytes(b"GGUF" + b"\x00" * 16)
+        mmproj_g4 = self.models / "mmproj-gemma4.gguf"
+        mmproj_g4.write_bytes(b"GGUF" + b"\x00" * 16)
+        g4_path = _write_gguf(self.models / "gemma4-26b.gguf", "gemma4")
+        g4 = catalog.resolve_model(str(g4_path))
+        g4.vision_path = str(mmproj_g4)
+
+        q35_path = _write_gguf(self.models / "qwen35-9b.gguf", "qwen35")
+        q35 = catalog.resolve_model(str(q35_path))
+        q35.vision_path = str(mmproj_g4)
+        draft_q35 = self.models / "mtp-qwen35.gguf"
+        draft_q35.write_bytes(b"GGUF" + b"\x00" * 16)
+
+        # Single-card gemma4: --draft + --slots 12 and explicit --vision + --slots 12 both pass
+        p_draft = planner.build_launch_plan(
+            g4, planner.LaunchOptions(slots=12, draft=str(draft_g4)), free_cards=[0]
+        )
+        self.assertIn("--slots", p_draft.command)
+        self.assertIn("--draft", p_draft.command)
+        p_vis = planner.build_launch_plan(
+            g4, planner.LaunchOptions(slots=12, use_vision=True), free_cards=[0]
+        )
+        self.assertIn("--slots", p_vis.command)
+        self.assertIn("--vision", p_vis.command)
+        # Auto-vision on gemma4 --slots 12 stays off so text-only multi-slot keeps the circular SWA ring
+        p_auto = planner.build_launch_plan(
+            g4, planner.LaunchOptions(slots=12, use_vision="auto"), free_cards=[0]
+        )
+        self.assertNotIn("--vision", p_auto.command)
+
+        # Multi-card gemma4 TP=2: --draft + --slots 12 and --vision + --slots 12 both reject
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            planner.build_launch_plan(
+                g4, planner.LaunchOptions(slots=12, draft=str(draft_g4), cards=[0, 1]), free_cards=[0, 1]
+            )
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            planner.build_launch_plan(
+                g4, planner.LaunchOptions(slots=12, use_vision=True, cards=[0, 1]), free_cards=[0, 1]
+            )
+
+        # Single-card qwen35: --draft + --slots 4 passes; multi-card rejects; --vision + --slots 4 still rejects
+        p_q35 = planner.build_launch_plan(
+            q35, planner.LaunchOptions(slots=4, draft=str(draft_q35)), free_cards=[0]
+        )
+        self.assertIn("--draft", p_q35.command)
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            planner.build_launch_plan(
+                q35, planner.LaunchOptions(slots=4, draft=str(draft_q35), cards=[0, 1]), free_cards=[0, 1]
+            )
+        with self.assertRaisesRegex(ValueError, "--vision runs one sequence"):
+            planner.build_launch_plan(
+                q35, planner.LaunchOptions(slots=4, use_vision=True), free_cards=[0]
+            )
 
     def test_old_bundle_rejected_before_daemon_replaces_live_worker(self):
         (self.bundle / "bin" / "b70_engine").write_bytes(b"\x7fELF old engine")
