@@ -62,6 +62,7 @@
 #include "minicpmo_token2mel.hpp" // Wave-75M4B: speech codes -> mel (--token2wav <directory>)
 #include "minicpmo_vocoder.hpp"   // Wave-75M4B: mel -> 24 kHz PCM (--token2wav <directory>)
 #include "minicpmo_canvas.hpp"    // Wave-75M4B: Canvas M-RoPE positions of a picture group (serve `CANVAS 1`)
+#include "lora.hpp"          // --lora <adapter.gguf>[:scale]: LoRA deltas on the trunk projections (one card)
 #include "qwen35_tap.hpp"    // host-only interfaces: hidden state and logits read-out, audio, speech, duplex
 
 #include <algorithm>
@@ -367,6 +368,13 @@ public:
     struct LayerShard {
         bool is_recurrent = true;
         bool is_moe = false;
+        // LoraRuntime slots of the projections. -1: no adapter, or scale 0 only, so nothing differs from the base model.
+        struct LoraSlots {
+            int q = -1, k = -1, v = -1;                       // full attention
+            int qkv = -1, z = -1, alpha = -1, beta = -1;      // Gated DeltaNet
+            int out = -1;                                     // attn_output / ssm_out
+            int gate = -1, up = -1, down = -1;                // dense FFN
+        } lora_ids;
         float* attn_norm = nullptr;
         float* ffn_norm = nullptr; // GGUF tensor: post_attention_norm.weight
 
@@ -733,7 +741,7 @@ public:
         auto unmatched = prism_weight_names;
         auto check = [&](const std::string& name, int width, int rows, bool foldable = false) {
             const auto& t = gguf.require(name);
-            if (t.n_dims != (rows ? 2u : 1u) || t.ne[0] != static_cast<uint64_t>(width) ||
+            if (!q35_match_dims(t, rows ? 2u : 1u) || t.ne[0] != static_cast<uint64_t>(width) ||
                 (rows && t.ne[1] != static_cast<uint64_t>(rows)))
                 throw std::runtime_error("unexpected Prism tensor dimensions: " + name);
             const bool rotated = (foldable && unmatched.erase(name)) ||
@@ -1133,6 +1141,7 @@ public:
     }
 
     std::vector<DeviceContext> devs;
+    ::b70::lora::LoraRuntime lora_;   // on devs[0]; destroyed before it
 #if defined(B70_HAS_L0_BCS_INTEROP)
     q35_kv::Growth<VmmKvPool> kv_growth_; // destroyed before devs
 #endif
@@ -1258,8 +1267,8 @@ public:
             throw std::invalid_argument("Qwen35: expected F32/F16/BF16 for " + ti.name);
         const size_t channels = 2u * size_t(qk_dim) + size_t(tp) * v_dim_loc;
         const size_t elem_bytes = ti.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t);
-        if (!((ti.n_dims == 2 && ti.ne[0] == 4 && ti.ne[1] == channels) ||
-              (ti.n_dims == 1 && ti.ne[0] == 4 * channels)) ||
+        if (!((q35_match_dims(ti, 2) && ti.ne[0] == 4 && ti.ne[1] == channels) ||
+              (q35_match_dims(ti, 1) && ti.ne[0] == 4 * channels)) ||
             ti.nbytes != 4 * channels * elem_bytes || !ti.host_ptr)
             throw std::invalid_argument("Qwen35: invalid conv1d shape or size for " + ti.name);
         auto& dev = devs[r];
@@ -1274,6 +1283,92 @@ public:
         dev.q.memcpy(dst, buf.data(), buf.size() * sizeof(float));
         dev.q.wait_and_throw();
         return dst;
+    }
+
+    // ---- LoRA adapters (--lora, lora.hpp). A bad file or an adapter that does not fit the model is std::invalid_argument,
+    // thrown before the trunk weights load.
+    static ::b70::lora::LoraAdapterSet requested_lora(const std::string& arch) {
+        std::vector<::b70::lora::LoraSpec> specs;
+        ::b70::lora::LoraAdapterSet set;
+        std::string err = ::b70::lora::specs_from_env(specs);
+        if (err.empty()) err = set.load(specs, arch);
+        if (!err.empty()) throw std::invalid_argument(err);
+        return set;
+    }
+
+    // Gives each layer the slots of its projections and uploads the adapters. Needs the sized layers, not their weights.
+    // Every adapter tensor has to find its projection: one that does not is an error, never skipped. All of that, and the
+    // VRAM limit, is checked against the plan, so a bad adapter never reaches device memory.
+    void set_lora(const ::b70::lora::LoraAdapterSet& set, const GGUFFile& gguf) {
+        if (set.tensors.empty()) return;
+        if (tp != 1) throw std::invalid_argument("Qwen35: --lora needs one card (got TP=" + std::to_string(tp) + ")");
+        if (lora_.active() || cur_pos != 0) throw std::logic_error("Qwen35: LoRA adapters are set once, on a fresh graph");
+        constexpr int max_m = 512;
+        const ::b70::lora::LoraPlan plan = ::b70::lora::plan_adapters(set, max_m);
+        std::vector<LayerShard::LoraSlots> ids(static_cast<size_t>(n_trunk));
+        std::vector<char> claimed(plan.slots.size(), 0);
+
+        const int E = cfg.n_embd, q_dim = h_local * cfg.head_dim, kv_dim = kv_local * cfg.head_dim;
+        for (int l = 0; l < n_trunk; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            auto claim = [&](const char* name, int in, int out, int& id) {
+                const std::string full = pre + name;
+                const int slot = plan.find(full);
+                if (slot < 0) return;
+                const auto& s = plan.slots[static_cast<size_t>(slot)];
+                const TensorInfo* base = gguf.find(full);
+                if (!base) throw std::invalid_argument("LoRA tensor " + full + " has no base tensor in the model");
+                const auto fits = [&](uint64_t k, uint64_t n) { return uint64_t(s.in_dim) == k && uint64_t(s.out_dim) == n; };
+                if (!q35_match_dims(*base, 2) || !fits(base->ne[0], base->ne[1]) || !fits(uint64_t(in), uint64_t(out)))
+                    throw std::invalid_argument("LoRA tensor " + full + " is " + std::to_string(s.in_dim) + " -> " +
+                                                std::to_string(s.out_dim) + ", the model's is " +
+                                                std::to_string(base->ne[0]) + " -> " + std::to_string(base->ne[1]));
+                claimed[static_cast<size_t>(slot)] = 1;
+                id = s.entries > 0 ? slot : -1;
+            };
+            LayerShard::LoraSlots& at = ids[static_cast<size_t>(l)];
+            if (recurrent_layer(l)) {
+                claim("attn_qkv.weight", E, conv_dim_loc, at.qkv);
+                claim("attn_gate.weight", E, v_dim_loc, at.z);
+                claim("ssm_alpha.weight", E, hv_local, at.alpha);
+                claim("ssm_beta.weight", E, hv_local, at.beta);
+                claim("ssm_out.weight", v_dim_loc, E, at.out);
+            } else {
+                claim("attn_q.weight", E, 2 * q_dim, at.q);
+                claim("attn_k.weight", E, kv_dim, at.k);
+                claim("attn_v.weight", E, kv_dim, at.v);
+                claim("attn_output.weight", q_dim, E, at.out);
+            }
+            if (!(has_moe && gguf.find(pre + "ffn_gate_inp.weight"))) {   // routed and shared experts take no adapter
+                claim("ffn_gate.weight", E, ff_local, at.gate);
+                claim("ffn_up.weight", E, ff_local, at.up);
+                claim("ffn_down.weight", ff_local, E, at.down);
+            }
+        }
+        std::string left;
+        size_t n_left = 0;
+        for (size_t i = 0; i < claimed.size(); ++i)
+            if (!claimed[i] && ++n_left <= 4) left += (n_left > 1 ? ", " : "") + plan.slots[i].name;
+        if (n_left > 0)
+            throw std::invalid_argument("LoRA: " + std::to_string(n_left) + " adapter tensor(s) have no supported " +
+                                        cfg.arch + " projection: " + left + (n_left > 4 ? ", ..." : ""));
+
+        auto& dev = devs[0];
+        if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, plan.device_bytes))
+            throw std::runtime_error("Qwen35: the LoRA adapters (" + std::to_string(plan.device_bytes >> 20) +
+                                     " MiB) exceed the VRAM limit of card " + std::to_string(dev.card_idx));
+        if (std::string err = lora_.init(dev.q, set, max_m); !err.empty()) throw std::runtime_error("Qwen35: " + err);
+        lora_.set_prof_hook(::b70::prof_emit);
+        dev.total_vram_bytes += lora_.device_bytes();
+        for (size_t i = 0; i < claimed.size(); ++i) lora_.mark_claimed(static_cast<int>(i));
+        for (size_t l = 0; l < ids.size(); ++l) ranks[0].layers[l].lora_ids = ids[l];
+        std::fprintf(stderr, "[Qwen35] LoRA: %zu adapter(s), %zu projections, %.1f MiB on card %d\n", set.archs.size(),
+                     lora_.slot_count(), static_cast<double>(lora_.device_bytes()) / (1024.0 * 1024.0), dev.card_idx);
+    }
+
+    // Adds a projection's LoRA delta behind its base launch. x is the unrotated, unmodified input of that projection.
+    void add_lora(sycl::queue& q, int id, const float* x, float* y, int M, int y_stride = 0, int y_col = 0) const {
+        if (id >= 0) lora_.apply(q, id, x, y, M, 0, y_stride, y_col);
     }
 
     static int shared_expert_ways(int tp, int sff_full, int down_block, bool shard_shexp_on) {
@@ -1296,6 +1391,7 @@ public:
         : cfg(gguf.cfg), q8_kv(use_q8_kv), has_moe(cfg.expert_count > 0), tp(static_cast<int>(cards.size())) {
         const bool has_prism = gguf.meta_i.count("prism.hadamard.version") != 0;
         if (has_prism && tp != 1) throw std::runtime_error("prism.hadamard is only supported with TP=1");
+        ::b70::lora::LoraAdapterSet lora_set = requested_lora(cfg.arch);
         n_trunk = cfg.n_trunk_layers();
         if (n_trunk <= 0 || n_trunk > cfg.n_layers) throw std::runtime_error("invalid Qwen35 trunk layer count");
         if (cfg.ssm_conv_kernel != 4) {
@@ -1478,7 +1574,7 @@ public:
         // Views need 16-byte aligned row starts; a trunk weight that may be repacked in place must not be a view.
         const bool gdn_stack_on = tp == 1 && !has_prism && !trunk_dense_dpas_enabled && !planar_q4k && stack_gdn_proj_enabled;
         auto stackable = [&](const TensorInfo& ti, int rows) {
-            return gdn_stack_on && ti.type == GGML_Q4_K && ti.n_dims == 2 && cfg.n_embd % 256 == 0 &&
+            return gdn_stack_on && ti.type == GGML_Q4_K && q35_match_dims(ti, 2) && cfg.n_embd % 256 == 0 &&
                    ti.ne[0] == static_cast<uint64_t>(cfg.n_embd) && ti.ne[1] == static_cast<uint64_t>(rows) &&
                    (ggml_row_bytes(ti.type, cfg.n_embd) * static_cast<size_t>(rows)) % 16 == 0;
         };
@@ -1489,7 +1585,7 @@ public:
         const TensorInfo* out_w_ti = gguf.find("output.weight");
         // The head kernels read vocab_size rows of n_embd columns and never look at the tensor's own shape.
         if (out_w_ti != nullptr &&
-            !(out_w_ti->n_dims == 2 && cfg.n_embd > 0 && cfg.vocab_size > 0 &&
+            !(q35_match_dims(*out_w_ti, 2) && cfg.n_embd > 0 && cfg.vocab_size > 0 &&
               out_w_ti->ne[0] == static_cast<uint64_t>(cfg.n_embd) &&
               out_w_ti->ne[1] == static_cast<uint64_t>(cfg.vocab_size)))
             throw std::runtime_error("Qwen35: output.weight has n_dims=" + std::to_string(out_w_ti->n_dims) + " ne=[" +
@@ -1510,6 +1606,9 @@ public:
                 }
             }
         }
+        set_lora(lora_set, gguf);
+        lora_set = {};   // the host copy
+        ::b70::lora::clear_specs_env();   // tells b70_engine that this pack took --lora
         ranks[0].output_norm = devs[0].upload_f32(out_norm_ti);
         // Wave-13B: TP > 1 shards output.weight rows evenly (rank r: rows [r * v_local, (r + 1) * v_local)), halving
         // rank 0's lm_head VRAM and the lm_head / verify GEMV time. Rows are computed by the same GEMV as the whole
@@ -1686,7 +1785,7 @@ public:
                 // Both the raw and DPAS readers take split pointers directly.
                 // A null up pointer selects [expert][gate; up] in a fused bank.
                 auto check_bank = [&](const TensorInfo& t, int k, int n) {
-                    if (t.n_dims != 3 || t.ne[0] != uint64_t(k) || t.ne[1] != uint64_t(n) ||
+                    if (!q35_match_dims(t, 3) || t.ne[0] != uint64_t(k) || t.ne[1] != uint64_t(n) ||
                         t.ne[2] != uint64_t(cfg.expert_count))
                         throw std::runtime_error("Invalid Qwen35 expert bank dimensions: " + t.name);
                 };
@@ -1709,7 +1808,7 @@ public:
                 if (gs_ti) {
                     const uint64_t width = gs_ti->ne[1];
                     if (width == 0 || width > std::numeric_limits<int>::max() / 2 ||
-                        gs_ti->n_dims != 2 || us_ti->n_dims != 2 || ds_ti->n_dims != 2 ||
+                        !q35_match_dims(*gs_ti, 2) || !q35_match_dims(*us_ti, 2) || !q35_match_dims(*ds_ti, 2) ||
                         gs_ti->ne[0] != uint64_t(cfg.n_embd) || us_ti->ne[0] != gs_ti->ne[0] ||
                         us_ti->ne[1] != width || ds_ti->ne[0] != width || ds_ti->ne[1] != gs_ti->ne[0] ||
                         gs_ti->ne[0] % ggml_block_elems(gs_ti->type) || us_ti->ne[0] % ggml_block_elems(us_ti->type))
@@ -2837,11 +2936,14 @@ public:
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
+            const auto& ad = lw.lora_ids;
             if (!lw.is_recurrent) {
-                if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
+                // The grouped PTQ1 launch writes the split q and its gate: an adapter on attn_q needs the row before the split.
+                if (ad.q >= 0 || !launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
                     const bool qk_team = launch_dense_pf_team(q, split, {{lw.wq, rk.d_qfull, 2 * q_dim_loc}, {lw.wk, rk.d_k, kv_dim_loc}},
                                                               rk.d_norm, cfg.n_embd, M, false, /*need_sx=*/true);
                     if (!qk_team) launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                    add_lora(q, ad.q, rk.d_norm, rk.d_qfull, M);
                     launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
                     if (!qk_team) {
                         launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
@@ -2854,6 +2956,8 @@ public:
                                           !qk_team && can_reuse_xmx_split(lw.wk, kv_dim_loc, lw.wv, kv_dim_loc, cfg.n_embd, M));
                     split.clear();
                 }
+                add_lora(q, ad.k, rk.d_norm, rk.d_k, M);
+                add_lora(q, ad.v, rk.d_norm, rk.d_v, M);
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
@@ -2889,6 +2993,7 @@ public:
                 if (launch_dense_pf_team(q, split, {{lw.wo, rk.d_x, cfg.n_embd}}, rk.d_attn, q_dim_loc, M, /*add_to_y=*/true)) {}
                 else if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
                 else              launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
+                add_lora(q, ad.out, rk.d_attn, rk.d_x, M);   // behind base + residual: d_attn is still the input
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
                 float* z_rows = rk.d_z;
@@ -2924,6 +3029,18 @@ public:
                     launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M, nullptr, false, false,
                                       can_reuse_xmx_split(lw.wqkv, conv_dim_loc, lw.wgate_attn, v_dim_loc, cfg.n_embd, M));
                 }
+                // Before conv1d and the gated norm. A stacked row is [qkv;] z; alpha; beta with N floats per row. Without a
+                // stack or a team, run_gdn() projects alpha and beta and adds their deltas.
+                const int row_n = stacked ? lw.w_gdn_stacked.N : 0;
+                add_lora(q, ad.qkv, rk.d_norm, qkv_rows, M, lw.gdn_stack_mode == GdnStackMode::QkvZAlphaBeta ? row_n : 0);
+                add_lora(q, ad.z, rk.d_norm, z_rows, M, row_n);
+                if (stacked) {
+                    add_lora(q, ad.alpha, rk.d_norm, z_rows, M, row_n, v_dim_loc);
+                    add_lora(q, ad.beta, rk.d_norm, z_rows, M, row_n, v_dim_loc + hv_local);
+                } else if (team) {
+                    add_lora(q, ad.alpha, rk.d_norm, rk.d_alpha_raw, M);
+                    add_lora(q, ad.beta, rk.d_norm, rk.d_beta_raw, M);
+                }
                 leaf.end();
                 if (stacked) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, z_rows, z_rows + v_dim_loc,
                                      z_rows + v_dim_loc + hv_local);
@@ -2933,6 +3050,7 @@ public:
                 if (launch_dense_pf_team(q, split, {{lw.ssm_out, rk.d_x, cfg.n_embd}}, rk.d_gdn_norm, v_dim_loc, M, /*add_to_y=*/true)) {}
                 else if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                 else              launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+                add_lora(q, ad.out, rk.d_gdn_norm, rk.d_x, M);
             }
         };
 
@@ -2985,18 +3103,25 @@ public:
                 }
             } else if (lw.fused_gu) {
                 launch_dense_gemm(q, lw.wgu, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
+                // One weight, but SwiGLU is its own launch: the deltas go into the two halves of the [gate; up] rows.
+                add_lora(q, lw.lora_ids.gate, rk.d_norm, rk.d_gate, M, 2 * ff_local);
+                add_lora(q, lw.lora_ids.up, rk.d_norm, rk.d_gate, M, 2 * ff_local, ff_local);
                 launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, ff_local, /*fused_gate_up=*/true);
                 if (tp == 1) launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             } else {
-                if (!launch_ptq1_gate_up_swiglu(q, rk, lw, M)) {
+                // The PTQ1 pair applies SwiGLU inside its kernel: an adapter on either projection needs the separate launches.
+                if (lw.lora_ids.gate >= 0 || lw.lora_ids.up >= 0 || !launch_ptq1_gate_up_swiglu(q, rk, lw, M)) {
                     launch_prism_gemm(q, rk, lw.wgate, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
                     launch_prism_gemm(q, rk, lw.wup,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                    add_lora(q, lw.lora_ids.gate, rk.d_norm, rk.d_gate, M);
+                    add_lora(q, lw.lora_ids.up, rk.d_norm, rk.d_up, M);
                     launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
                 }
                 if (tp == 1) launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             }
+            if (!lw.is_moe) add_lora(q, lw.lora_ids.down, rk.d_act, rk.d_x, M);
         };
 
         // Rank r's side of one TP collective: d_x += sum over ranks of d_partial, every element summed in the same
@@ -3144,7 +3269,7 @@ public:
             }
         } else if (has_moe) {
             const auto& gate = src.require(pre + "ffn_gate.weight");
-            if (gate.n_dims != 2 || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
+            if (!q35_match_dims(gate, 2) || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
                 throw std::invalid_argument("Qwen35 MTP: invalid dense nextn gate shape");
             ti.n_ff = static_cast<int>(gate.ne[1]);
         }
@@ -4953,7 +5078,9 @@ private:
         const float* z_in     = alpha_beta_ready ? z_ptr     : rk.d_z;
         const float* alpha_in = alpha_beta_ready ? alpha_ptr : rk.d_alpha_raw;
         const float* beta_in  = alpha_beta_ready ? beta_ptr  : rk.d_beta_raw;
-        const bool project = fused && !replay && !alpha_beta_ready && !prism_active &&
+        // An adapter on alpha or beta needs their rows in memory, so the fused kernel must not project them itself.
+        const bool lora_ab = lw.lora_ids.alpha >= 0 || lw.lora_ids.beta >= 0;
+        const bool project = fused && !replay && !alpha_beta_ready && !prism_active && !lora_ab &&
             !lw.w_ssm_alpha.dense_dpas_repacked && !lw.w_ssm_beta.dense_dpas_repacked &&
             qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
         float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
@@ -4964,6 +5091,8 @@ private:
             if (!alpha_beta_ready) {
                 launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
                 launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+                add_lora(q, lw.lora_ids.alpha, rk.d_norm, rk.d_alpha_raw, M);
+                add_lora(q, lw.lora_ids.beta, rk.d_norm, rk.d_beta_raw, M);
             }
             if (!fused)
                 launch_gdn_beta_g(q, alpha_in, beta_in, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);

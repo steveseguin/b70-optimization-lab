@@ -193,6 +193,12 @@ struct Device {
     template<class T> T* alloc_dev(size_t n) { buf.resize(n); return buf.data(); }
     @upload_f32@
 };
+inline bool q35_match_dims(const TensorInfo& t, uint32_t want) noexcept {
+    if (t.n_dims < want || t.n_dims > 4) return false;
+    for (uint32_t d = want; d < t.n_dims; ++d)
+        if (t.ne[d] != 1) return false;
+    return true;
+}
 struct Conv {
     int tp, qk_dim, v_dim_loc;
     Device devs[4]{};

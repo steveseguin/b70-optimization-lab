@@ -97,6 +97,16 @@ inline std::string check_topology(Backend b, size_t ncards, int seqs) {
     }
 }
 
+// --lora <path>[:scale]: what can take an adapter (the spec itself is checked by b70::lora::parse_lora_spec, the file by the
+// graph). Returns "" or the reason.
+inline std::string check_lora_target(std::string_view arch, size_t ncards, bool xe_lpg) {
+    if (xe_lpg) return "--lora is not supported by the Xe-LPG worker";
+    if (arch != "qwen35" && arch != "qwen35moe")
+        return "--lora requires a qwen35 / qwen35moe GGUF model (got " + std::string(arch.empty() ? "unknown" : arch) + ")";
+    if (ncards != 1) return "--lora runs on one card (got " + std::to_string(ncards) + ")";
+    return {};
+}
+
 // ---- Serve protocol fields ----------------------------------------------------------------------------------------
 // Splits a request's arguments on spaces (any run of ' ' or '\t').
 inline std::vector<std::string_view> split_fields(std::string_view s) {
