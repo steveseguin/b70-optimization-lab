@@ -34,7 +34,7 @@ Newest first. We ran every setup in this table on real B70 cards.
 | **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B-A2B can also use a DSpark draft in the `bin/arcane` engine (v2.8 or newer) | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](#speeds-for-every-model) |
-| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft. Use two cards for long prompts | Tuned | [Results](#speeds-for-every-model) |
+| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft. With v2.11, use two cards for long prompts | Tuned | [Results](#speeds-for-every-model) |
 | **Gemma 4 12B** | Chat, images | Q8_0: **1 card** | Bring your own GGUF file | Tuned | [Results](docs/release-notes/arcane-v1.6-universal.md) |
 | **Qwen3.8 27B** | Chat, images, video input | Q4_K_M: **1, 2 or 4 cards**<br>Q8_0: **1 or 2 cards** | MTP draft | Tuned | [Results](#speeds-for-every-model) |
 | **GLM-4.7-Flash 30B-A3B** | Chat, code | UD-Q4_K_XL: **1, 2 or 4 cards** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
@@ -154,7 +154,7 @@ These URLs assume both programs share the host network.
 | Speech to text | `http://127.0.0.1:8001/v1` | Choose OpenAI transcription with an [audio helper](arcane/README.md#audio-on-the-main-port) on the current server. |
 
 OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streamed as `delta.tool_calls`. Check `tool_dialect` at `/health`.
-Codex needs `/v1/responses`, which is on `main` but not in v2.11. [What works with coding agents](https://neural.download/downloads.html#coding-agents)
+Codex needs `/v1/responses`, which is on `main` but not in v2.11. So are the calls that llama.cpp apps use, `/props`, `/slots`, `/tokenize` and `/apply-template`. [What works with coding agents](https://neural.download/downloads.html#coding-agents)
 
 ### Multimodal inputs
 

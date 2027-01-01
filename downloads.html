@@ -865,6 +865,20 @@ b70 ui</pre>
             <td>Lossless, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json">Test</a> (JSON)</td>
           </tr>
           <tr>
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card</small></th>
+            <td>1</td>
+            <td>739 (new 0.8K prompts)</td>
+            <td><strong>115.6</strong> (12 chats, 1K context)</td>
+            <td>Balanced, 8-bit KV, no draft, v2.11 on Linux. Both speeds count the whole run, prompts and replies. Ten chats with 3.5K prompts ran out of memory. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">Test</a></td>
+          </tr>
+          <tr>
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card, Windows 11</small></th>
+            <td>1</td>
+            <td><strong>1,458</strong> (new 3.7K prompts)</td>
+            <td><strong>293.7</strong> (12 chats, short prompts)</td>
+            <td>Source build from January 1, newer than v2.11. 8-bit KV, no draft, 4K context per chat. Both speeds count the whole run. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">Test</a></td>
+          </tr>
+          <tr>
             <th scope="row">DeepSeek V4.1 Flash 1214<br><small>UD-IQ2_XXS · one copy</small></th>
             <td>6</td>
             <td>—</td>
@@ -931,14 +945,16 @@ b70 ui</pre>
     </div>
     <ul>
       <li><strong>LFM2.5 24B:</strong> leave the DSpark draft off for long prompts. With it, the 55K prompt took <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-longctx-805-turind8.md">132 seconds</a>, and writing was slower too.</li>
-      <li><strong>Gemma 4 26B-A4B:</strong> UD-Q8_K_XL ran out of memory on one card with a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Two cards read <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-gemma4-26b-tp2-coding-turind8.md">26K tokens</a> in 20.7 seconds, and the next question started in 0.7 to 0.9.</li>
+      <li><strong>Gemma 4 26B-A4B:</strong> v2.11 ran out of memory on one card with UD-Q8_K_XL and a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Two cards read <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-gemma4-26b-tp2-coding-turind8.md">26K tokens</a> in 20.7 seconds, and the next question started in 0.7 to 0.9. Newer code on GitHub <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-1-swa-ring-ai5090.md">needs 3.4 GiB less</a> with twelve 4K chats, but we haven’t rerun the long prompt.</li>
       <li><strong>Slow on v2.11, fixed on GitHub:</strong> in long chats, LFM2.5 24B and MiniCPM-o 5.5 read everything again for each question. With a source build, LFM2.5 took 29.2 seconds on a new 57K prompt, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-817-host-cache-think-tail-steve-b70s.md">0.5 seconds</a> for each next question. MiniCPM-o took 7.1 seconds at 26K, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-24k-host-cache-think-tail-steve-b70s.md">0.4 to 0.5</a>.</li>
+      <li><strong>NemoChonk:</strong> with a source build from January 1, one card takes about 1.5 seconds for the next question in a 24K chat, down from <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-host-prefix-cache-steve-b70s.md">126 seconds</a>. Four cards take about 0.8, down from 69. UD-Q4_K_XL, MTP draft, Lossless.</li>
       <li><strong>Qwen3.8 27B:</strong> v2.11 also reads everything again, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">78 to 81 seconds</a> each time at 24K. The MiniCPM-o fix covers this model too, but we haven’t tested it there.</li>
     </ul>
     </details>
     <details class="result-drawer" id="coding-agents">
       <summary>Coding agents: what works with v2.11</summary>
     <p>We sent the kind of requests that these apps send. We didn’t run the apps themselves. Codex needs the newer server, because v2.11 doesn’t have its API (<code>/v1/responses</code>).</p>
+    <p><strong>Apps made for llama.cpp:</strong> the newer server also answers <code>/props</code>, <code>/slots</code>, <code>/tokenize</code> and <code>/apply-template</code>, and adds llama.cpp’s timings to chat replies. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hp3-reverify-turind8.md">Test</a></p>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Coding agent checks by model">
       <table class="dl-table" id="agent-table" aria-label="Coding agent checks by model">
         <thead><tr><th scope="col">Model</th><th scope="col">v2.11 download<br>Claude Code, OpenCode, Cursor</th><th scope="col">Newer server, on GitHub only<br>the same, plus Codex</th></tr></thead>
@@ -951,11 +967,11 @@ b70 ui</pre>
           <tr><th scope="row">MiniCPM-o 5.5<br><small>Q4_K_M, 1 card</small></th><td>Not tested</td><td><strong>Works.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-wave-hf1-reverify-turind8.md">7 of 7</a> short checks with text</td></tr>
           <tr><th scope="row">Qwen3.8 27B<br><small>Q4_K_M, 1 card</small></th><td><strong>Not reliable.</strong> Tool calls came back <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-qwen38-27b-coding-turind8.md">empty</a> unless the request forced the tool</td><td><strong>Not reliable.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">The same problem</a></td></tr>
           <tr><th scope="row">LFM2.5 24B-A2B<br><small>Q8_0, 1 card</small></th><td>Not tested. A server from just before v2.11 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-card4-plain-warmcache-805-turind8.md">missed its tool calls</a>. v2.11 has a fix</td><td>Not tested</td></tr>
-          <tr><th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL, 4 cards</small></th><td>Runs on one card only, not tested with agents</td><td><strong>Not ready.</strong> The server refuses its draft, tool calls can show raw tags, and thinking can’t be turned on. It reads the whole chat again each time, and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-ep4-coding-agent-e2e-steve-b70s.md">two of three</a> turns in a 24K chat failed</td></tr>
+          <tr><th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL, 4 cards</small></th><td>Runs on one card only, not tested with agents</td><td><strong>Mostly.</strong> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-ep4-v15-tools-mtp-reverify-steve-b70s.md">12 of 13 checks</a> passed, with chats up to 25K tokens. The other reply hit the test’s 256-token limit and was flagged for showing tag names. Needs the newest code</td></tr>
         </tbody>
       </table>
     </div>
-    <p>The 12 checks are three turns of a long coding chat, five Claude Code requests and four Codex requests. All tests ran on December 31 in Balanced mode, except NemoChonk in Lossless. The newer server drove the v2.11 engine, except for NemoChonk, which needs a source build.</p>
+    <p>The 12 checks are three turns of a long coding chat, five Claude Code requests and four Codex requests. All tests ran on December 31 or January 1, in Balanced mode, except NemoChonk in Lossless. The newer server drove the v2.11 engine, except for NemoChonk, which needs a source build.</p>
     <p><strong>Muse Glimmer with its draft:</strong> in Balanced mode, add <code>--spec 7</code> to <code>b70 serve</code>. Without it, the v2.11 server stops at startup with INT4 Q4_K. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-muse-glimmer-15-coding-turind8.md">Test</a></p>
     </details>
   </section>
