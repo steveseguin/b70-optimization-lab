@@ -49,17 +49,9 @@ namespace {
 // ---- Native Inkling-2-Mini (Wave-8V) -----------------------------------------------------------------------------
 // Directory of this executable ("" if unknown).
 std::string self_exe_dir() {
-#if defined(__linux__)
-    char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        std::string p(buf);
-        const auto slash = p.find_last_of('/');
-        if (slash != std::string::npos) return p.substr(0, slash);
-    }
-#endif
-    return "";
+    const std::string p = b70::executable_path();
+    const auto slash = p.find_last_of("/\\");
+    return slash != std::string::npos ? p.substr(0, slash) : std::string();
 }
 
 bool readable_file(const std::string& p) {

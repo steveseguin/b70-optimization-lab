@@ -1,0 +1,253 @@
+{
+  "wave": "HP-7",
+  "timestamp": "2027-01-01T07:41:46.411108+00:00",
+  "engine_base_commit": "f475f1d91f",
+  "host": "AI-5090 (Windows 11, bare PATH, zero oneAPI in PATH)",
+  "gpu": "Intel Arc Pro B70 (BMG-G31, PCI 0000:04:00.0, 31.9 GiB VRAM, WHQL 32.0.101.9261)",
+  "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf (26.3 GB, Q8 KV, P0-1 circular SWA ring ON, VMM paged KV ON)",
+  "scheduler_policy": {
+    "description": "Hybrid WC+WCB: S=1 and full-chunk (>=256 rem) long-prompt interiors stay on WC (preserving M=256 XMX flash-attn); >=2 under-filled (<256 rem) prompt chunks pack fairly up to sum(M_i)<=256 into WCB.",
+    "env_disable": "B70_WIDE_WCB=0",
+    "env_rem_cap": "B70_WIDE_WCB_MAX_SLOT_REM (default 256)"
+  },
+  "unconditional_wcb_ablation_note": {
+    "description": "Before adding the <256-rem full-chunk WC threshold, unconditional WCB on 12x3,663 unique tokens (43,958 total) split 256 rows into 12x21-row non-XMX attention launches (172 WCB steps / 2,028 per-slot launches), regressing FULL-4K wall time from 28.38s (1,549 p-tok/s) to 78.46s (560.3 p-tok/s, 2.76x slower) with 12/12 exact parity. Adding the full-chunk WC threshold recovered FULL-4K to 30.15s (1,457.8 p-tok/s) while keeping the full 293.71 tok/s / 0.530s short-burst WCB win.",
+    "unconditional_full4k_wall_s": 78.459,
+    "unconditional_full4k_prompt_tok_s": 560.3,
+    "unconditional_full4k_wcb_steps": 172,
+    "unconditional_full4k_parity": "12/12"
+  },
+  "runs": {
+    "12x1K_wcb_on": {
+      "ctx": 1024,
+      "slots": 12,
+      "kv": "q8_0",
+      "wcb_enabled": true,
+      "ready_s": 15.86,
+      "b70_vram_after_load_gib": 27.362,
+      "b70_vram_peak_gib": 27.448,
+      "capabilities_wc_batch": "1",
+      "wide_wcb_active": true,
+      "single_slot_tok_per_s": 71.74,
+      "burst_ok_count": 12,
+      "burst_aggregate_tok_per_s": 284.14,
+      "burst_ttft_min_s": 0.4742,
+      "burst_ttft_p50_s": 0.5737,
+      "burst_ttft_p95_s": 0.5751,
+      "burst_ttft_p99_s": 0.5751,
+      "burst_ttft_max_s": 0.5751,
+      "burst_staircase_spread_ratio": 1.21,
+      "burst_per_slot_ttft_s": [
+        0.4742,
+        0.5069,
+        0.5077,
+        0.5732,
+        0.5734,
+        0.5737,
+        0.5737,
+        0.5738,
+        0.5742,
+        0.5751,
+        0.5751,
+        0.5751
+      ],
+      "envelope_wcb_delta": {
+        "wide_wcb": true,
+        "wcb_steps_delta": 3,
+        "wcb_slots_delta": 20,
+        "wcb_tokens_delta": 475
+      },
+      "quality_passed": 1,
+      "quality_total": 1,
+      "dropin_endpoints": {
+        "slots_ok": true,
+        "tokenize_ok": true,
+        "apply_template_ok": true
+      }
+    },
+    "12x4K_wcb_on": {
+      "ctx": 4096,
+      "slots": 12,
+      "kv": "q8_0",
+      "wcb_enabled": true,
+      "ready_s": 15.41,
+      "b70_vram_after_load_gib": 27.591,
+      "b70_vram_peak_gib": 28.147,
+      "capabilities_wc_batch": "1",
+      "wide_wcb_active": true,
+      "single_slot_tok_per_s": 75.79,
+      "burst_ok_count": 12,
+      "burst_aggregate_tok_per_s": 293.71,
+      "burst_ttft_min_s": 0.4361,
+      "burst_ttft_p50_s": 0.5296,
+      "burst_ttft_p95_s": 0.5311,
+      "burst_ttft_p99_s": 0.5312,
+      "burst_ttft_max_s": 0.5312,
+      "burst_staircase_spread_ratio": 1.22,
+      "burst_per_slot_ttft_s": [
+        0.4361,
+        0.4689,
+        0.5292,
+        0.5292,
+        0.5293,
+        0.5296,
+        0.5297,
+        0.5302,
+        0.5304,
+        0.5305,
+        0.531,
+        0.5312
+      ],
+      "envelope_wcb_delta": {
+        "wide_wcb": true,
+        "wcb_steps_delta": 2,
+        "wcb_slots_delta": 20,
+        "wcb_tokens_delta": 432
+      },
+      "quality_passed": 52,
+      "quality_total": 52,
+      "dropin_endpoints": {
+        "slots_ok": true,
+        "tokenize_ok": true,
+        "apply_template_ok": true
+      },
+      "full_4k_stress": {
+        "prompt_tokens_min": 3663,
+        "prompt_tokens_max": 3664,
+        "prompt_tokens_total": 43958,
+        "ok_count": 12,
+        "global_recall_hits": 12,
+        "local_swa_recall_hits": 12,
+        "both_recall_hits": 12,
+        "total_wall_s": 30.154,
+        "agg_prompt_tok_s": 1457.8,
+        "total_completion_tokens": 206,
+        "ttft_min_s": 27.5353,
+        "ttft_p50_s": 29.1673,
+        "ttft_p99_s": 29.4261,
+        "ttft_max_s": 29.4262,
+        "ttft_staircase_spread": 1.069,
+        "ttft_sorted_s": [
+          27.5353,
+          27.5356,
+          27.5363,
+          28.9714,
+          28.9714,
+          28.9721,
+          29.3625,
+          29.3643,
+          29.365,
+          29.4239,
+          29.4256,
+          29.4262
+        ],
+        "wcb_delta": {
+          "wide_wcb": true,
+          "wcb_steps_delta": 5,
+          "wcb_slots_delta": 24,
+          "wcb_tokens_delta": 1058,
+          "chunk_steps_delta": 173,
+          "chunk_tokens_delta": 44066
+        }
+      }
+    },
+    "12x4K_wcb_off": {
+      "ctx": 4096,
+      "slots": 12,
+      "kv": "q8_0",
+      "wcb_enabled": false,
+      "ready_s": 15.36,
+      "b70_vram_after_load_gib": 27.591,
+      "b70_vram_peak_gib": 28.147,
+      "capabilities_wc_batch": "1",
+      "wide_wcb_active": false,
+      "single_slot_tok_per_s": 76.0,
+      "burst_ok_count": 12,
+      "burst_aggregate_tok_per_s": 220.47,
+      "burst_ttft_min_s": 0.3129,
+      "burst_ttft_p50_s": 0.8906,
+      "burst_ttft_p95_s": 1.156,
+      "burst_ttft_p99_s": 1.1726,
+      "burst_ttft_max_s": 1.1768,
+      "burst_staircase_spread_ratio": 3.76,
+      "burst_per_slot_ttft_s": [
+        0.3129,
+        0.4784,
+        0.5675,
+        0.6579,
+        0.7507,
+        0.8445,
+        0.9368,
+        1.0308,
+        1.0674,
+        1.1053,
+        1.139,
+        1.1768
+      ],
+      "envelope_wcb_delta": {
+        "wide_wcb": false,
+        "wcb_steps_delta": 0,
+        "wcb_slots_delta": 0,
+        "wcb_tokens_delta": 0
+      },
+      "quality_passed": 1,
+      "quality_total": 1,
+      "dropin_endpoints": {
+        "slots_ok": true,
+        "tokenize_ok": true,
+        "apply_template_ok": true
+      },
+      "full_4k_stress": {
+        "prompt_tokens_min": 3663,
+        "prompt_tokens_max": 3664,
+        "prompt_tokens_total": 43958,
+        "ok_count": 12,
+        "global_recall_hits": 12,
+        "local_swa_recall_hits": 12,
+        "both_recall_hits": 12,
+        "total_wall_s": 28.353,
+        "agg_prompt_tok_s": 1550.4,
+        "total_completion_tokens": 206,
+        "ttft_min_s": 26.3739,
+        "ttft_p50_s": 27.1826,
+        "ttft_p99_s": 27.6769,
+        "ttft_max_s": 27.6838,
+        "ttft_staircase_spread": 1.05,
+        "ttft_sorted_s": [
+          26.3739,
+          26.5102,
+          26.6504,
+          26.7962,
+          26.9438,
+          27.1042,
+          27.261,
+          27.4272,
+          27.4912,
+          27.5555,
+          27.621,
+          27.6838
+        ],
+        "wcb_delta": {
+          "wide_wcb": false,
+          "wcb_steps_delta": 0,
+          "wcb_slots_delta": 0,
+          "wcb_tokens_delta": 0,
+          "chunk_steps_delta": 180,
+          "chunk_tokens_delta": 44066
+        }
+      }
+    }
+  },
+  "full_4k_wcb_on_vs_off_reply_parity": {
+    "exact_matches": 12,
+    "total": 12,
+    "diffs": []
+  },
+  "verification": {
+    "win11_unit_tests": "22/22 PASS (test_wcb_batch_prefill, test_llama_server_dropin, test_capability_matrix, test_bench_b70_prod_envelope)",
+    "wsl_serving_regression": "322/322 PASS",
+    "portable_zip_bmg_g31_bytes": 98905435,
+    "portable_zip_bmg_g31_sha256": "8b91c5efa553d1624a478af46171e63291d977123325050b6ae073f98569740c",
+    "orphan_processes": 0
+  }
+}

@@ -199,9 +199,7 @@ public:
             std::abs(mscale - cfg.mla_rope_mscale) > 2 * std::numeric_limits<float>::epsilon() * std::abs(mscale))
             throw std::invalid_argument("MLA: inconsistent GGUF YaRN RoPE magnitude");
 
-#if defined(__linux__)
-        setenv("ZES_ENABLE_SYSMAN", "1", 0);  // query live free memory, including allocations by other processes
-#endif
+        b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");  // query live free memory, including allocations by other processes
         const auto gpus = enumerate_intel_gpus();
         devs.reserve(tp);
         for (int card : cards) {

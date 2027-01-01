@@ -207,6 +207,7 @@ capabilities.
 | `W B slot:pos:tok ...` | `@@WTOK <t0> <t1> ... <ms>` with one space-separated prediction per slot. |
 | `WN B slot:pos:tok:need ...` | With `wide_mask=1`, `@@WOK <t0,t1,...> <ms>`. Set `need=0` for non-final prompt rows and `1` where the next token is needed. |
 | `WC <slot> <pos0> <need> <tok,tok,...>` | With `slot_chunk=1`, prefill consecutive positions of one slot. `@@WCOK <next> <ms>` returns `-1` when logits are skipped. |
+| `WCB <S> <slot>:<pos0>:<need>:<tok,tok,...> ...` | With `wc_batch=1`, the `WC` chunks of `S` distinct slots in one pass, at most 256 tokens in all. `@@WCBOK <next0>,<next1>,... <ms>` answers in request order, `-1` where logits are skipped. |
 | `WM B slot:pos:tok:max_new ...` | With `wide_mtp=1`, `@@WMTOK <csv0> <csv1> ... <ms>` gives one verified continuation per slot, each capped by its positive `max_new`. |
 
 A **zero-demand wide tick** such as `WN 2 0:0:10:0 1:0:20:0` still advances both

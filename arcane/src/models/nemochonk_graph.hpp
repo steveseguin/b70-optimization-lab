@@ -77,13 +77,31 @@
 // simply overwritten. Drafts change how many tokens a step yields, never which. All 512 of its experts stay on the card.
 //
 // Lossless runs every projection in VerifyScope, so a row's arithmetic does not depend on the chunk it arrives in.
-// No prefix cache yet: supports_host_prefill() stays false, so no recurrent state is ever restored half-way.
+//
+// Host prefix cache (B70_HOST_CACHE, B70_HOST_CACHE_MB, B70_HOST_CACHE_MIN; on by default in --serve). The state after a prompt and
+// after a request goes to pageable host memory: the K/V and indexer rows, the whole GDP and conv state, and the drafter's rows with
+// its waiting hidden state. Only a snapshot whose tokens are all a prefix of the new prompt is restored, so no recurrent state is ever
+// restored half-way. All of it lives on the master card, whatever the number of cards. Layout: nemochonk_hc_policy.hpp.
 
 #include "model_sampling.hpp"
 #include "device.hpp"
 #include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
+// hc_glue::copy_slice() launches two kernels for VMM-backed memory, and a TU that includes it gets both in its device image, used or
+// not. Nothing here is VMM-backed, so this TU compiles the memcpy-only body, under a name of its own: other TUs of the binary have
+// the full copy_slice(), and the linker keeps one body per name. Whatever hc_glue.hpp includes comes first, with the macro as it is.
+#include "dispatch_m.hpp"
+#include "xe2_host_cache.hpp"
+#include "xe2_xebit4.hpp"
+#include "xebit4_int8_mode.hpp"
+#pragma push_macro("B70_HAS_L0_BCS_INTEROP")
+#undef B70_HAS_L0_BCS_INTEROP
+#define copy_slice copy_slice_memcpy
+#include "hc_glue.hpp"
+#undef copy_slice
+#pragma pop_macro("B70_HAS_L0_BCS_INTEROP")
 #include "nemochonk_ep_policy.hpp"
+#include "nemochonk_hc_policy.hpp"
 #include "nemochonk_ops.hpp"
 #include "nemochonk_q8_fast.hpp"
 #include "ram_integrity.hpp"
@@ -207,6 +225,8 @@ public:
             throw std::invalid_argument("NemoChonk: 1, 2 or 4 cards are supported (got " + std::to_string(cards.size()) + ")");
         const int card = cards.front();
         ep_world = static_cast<int>(cards.size());
+        hc.cache.configure(false, 0);   // until set_serve_mode()
+        hc.on_reset();
         validate_metadata(gguf);
         load(gguf, /*upload=*/false);   // names, shapes and types of every tensor, before a device is opened
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -214,6 +234,7 @@ public:
             throw std::invalid_argument("NemoChonk: context length must be 1.." + std::to_string(kMaxCtx) + " (got " +
                                         std::to_string(max_ctx) + ")");
         if (!mtp_path.empty()) attach_mtp(gguf, mtp_path, spec_k);   // checks the file; upload_mtp() places it
+        think_tail_tokens_ = nemochonk_hc::scan_nemochonk_think_tokens(gguf.file.data, gguf.file.size, cfg.vocab_size);
 
         const auto gpus = enumerate_intel_gpus();
         if (card < 0 || card >= static_cast<int>(gpus.size()))
@@ -324,18 +345,42 @@ public:
             if (!relayout_q8_weights(/*planar=*/true) && (weights_lost || broken != was_broken)) return false;   // more than a refusal
         }
         lossless = mode == 0;
+        hc.last_prompt_snapshot_len = 0;   // snapshots of the other mode have another key
+        last_cut_len_ = 0;
         return true;
     }
+
+    // ---- Host prefix cache -----------------------------------------------------------------------------------------
+    hc_glue::GraphHostCache hc;
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        hc.init("NemoChonk", 1);
+        last_cut_len_ = 0;
+    }
+    bool supports_host_prefill() const override { return hc.active(1); }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override { return nemochonk_prefill(tokens, n, max_chunk); }
 
     bool supports_mtp() const override { return mtp != nullptr; }
     int mtp_draft_count() const override { return mtp ? mtp->k : 0; }
     const char* spec_kind() const override { return mtp ? "nemochonk-mtp" : "none"; }
     void set_spec_stats(bool on) override { spec_stats = on; }
-    void finish_request() override { report_spec(); }
+    void finish_request() override {
+        if (!broken && !last_req_cancelled() && hc.active(1)) {
+            const size_t prot = last_cut_len_ ? last_cut_len_ : hc.last_prompt_snapshot_len;   // issue #811
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (nemochonk_save_snapshot(/*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(current_pos(), finish_keep_ms, prot);
+        }
+        report_spec();
+    }
 
     void reset() override {
         broken = true;   // until the state is known to be zero
         if (weights_lost) throw std::runtime_error("NemoChonk: a failed change of layout left the weights undefined; load the model again");
+        hc.on_reset();   // the snapshots stay
+        last_cut_len_ = 0;
         if (mtp) clear_spec();   // an aborted request never got to report_spec()
         drain();         // a failed step may have left copies behind
         half_copied = {};   // and no later copy may depend on its events
@@ -397,6 +442,7 @@ public:
         cur_pos += M;
         cache_unsure = false;
         broken = false;
+        hc.on_tokens(1, tokens, M);
         return next;
     }
 
@@ -491,6 +537,7 @@ public:
         cur_pos = P + a + 1;
         cache_unsure = false;
         broken = false;
+        hc.on_tokens(1, toks.data(), a + 1);   // the rows kept: cur_tok and the accepted drafts. Does not throw
         step.tokens = a + 1;
         ++mtp->steps;
         mtp->drafted += drafts;
@@ -502,6 +549,218 @@ public:
     }
 
 private:
+    size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
+    nemochonk_hc::ThinkTailTokens think_tail_tokens_{};
+
+    HostCacheKey hc_key() const noexcept {
+        HostCacheKey key = hc_glue::make_key(/*q8_kv=*/false);
+        key.quality_mode = lossless ? 0 : 1;
+        key.has_mtp = mtp != nullptr;
+        // This graph has no decode wire. What else can change the state or how it was computed; the other levers are read once, and the
+        // cache does not outlive the graph.
+        key.decode_wire_req = (!q8_planar.empty() ? 1 : 0) | (opt.mtp_hnorm_post ? 2 : 0) | (ep_active() ? 4 : 0);
+        return key;
+    }
+    // One blob, on the master: the peers hold experts only.
+    static constexpr int hc_ranks() noexcept { return 1; }
+    sycl::queue& hc_queue(int /*r*/) { return dev->q; }
+    void hc_copy(bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes) {
+        hc_glue::copy_slice_memcpy(hc_queue(0), to_dev, dev_ptr, host_ptr, bytes, /*vmm=*/false, nullptr, 0);
+    }
+    nemochonk_hc::Layout hc_layout(int pos, bool include_mtp) const noexcept {
+        using namespace nemochonk;
+        const auto attn = std::count_if(layers.begin(), layers.end(), [](const Layer& L) { return !L.recurrent; });
+        return nemochonk_hc::compute_nemochonk_hc_layout(pos, static_cast<int>(attn), size_t(kHeadDim), size_t(kDsaDim), state_elems, conv_elems,
+                                                         include_mtp, size_t(kEmbd));
+    }
+    // fn(card memory, offset in the blob, bytes) for every slice of hc_layout(pos, include_mtp).
+    template <class Fn> void hc_visit(const nemochonk_hc::Layout& l, bool include_mtp, Fn&& fn) const {
+        size_t base = 0;
+        const auto emit = [&](void* p, const nemochonk_hc::Section& s) {
+            if (s.bytes > 0) fn(p, base + s.offset, s.bytes);
+        };
+        for (const Layer& L : layers) {
+            if (L.recurrent) continue;
+            emit(L.kv_k, l.kv_k);
+            emit(L.kv_v, l.kv_v);
+            emit(L.kv_ix, l.kv_ix);
+            base += l.layer_stride;
+        }
+        base = 0;   // the other offsets count from the start of the blob
+        emit(d_state, l.state);
+        emit(d_conv_state, l.conv_state);
+        if (!include_mtp) return;
+        emit(mtp->blk.kv_k, l.mtp_k);
+        emit(mtp->blk.kv_v, l.mtp_v);
+        emit(mtp->blk.kv_ix, l.mtp_ix);
+        emit(mtp->h, l.mtp_h);
+    }
+
+    // hc_glue::save_snapshot for this graph. The entry holding the first protected_prefix_len tokens is never evicted to make room: the
+    // new snapshot is skipped when the budget cannot hold both. HostCacheEntry::df2_valid_from, which only Qwen4 uses otherwise, says
+    // whether the drafter's state is in the blob: it is not after sampled tokens, when the drafter has stopped following the target.
+    bool nemochonk_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
+        if (broken || weights_lost || last_req_cancelled() || !hc.active(1) || !hc.hist_ok) return false;
+        const int pos = cur_pos;
+        if (pos <= 0 || pos > max_ctx || size_t(pos) < hc.cache.min_tokens() || hc.hist.size() != size_t(pos)) return false;
+        const bool mtp_saved = mtp && mtp->pos == pos - 1;
+        const nemochonk_hc::Layout l = hc_layout(pos, mtp_saved);
+        if (!l.ok || l.total_bytes == 0) return false;
+        const HostCacheKey key = hc_key();
+        HostCacheEntry entry;
+        try {
+            const size_t oversize = hc.cache.skips_oversize(), protect = hc.cache.skips_protected();
+            if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), l.total_bytes, next_tok, protected_prefix_len)) {
+                if (already_present) *already_present = hc.cache.skips_oversize() == oversize && hc.cache.skips_protected() == protect;
+                return false;
+            }
+            entry.key = key;
+            entry.tokens = hc.hist;
+            entry.next_tok = next_tok;
+            entry.df2_valid_from = mtp_saved ? 1 : 0;
+            entry.rank_blobs.resize(size_t(hc_ranks()));
+            entry.rank_blobs[0].resize(l.total_bytes);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        with_host_cache_copy_batch(hc_queue(0), [&] {
+            uint8_t* const blob = entry.rank_blobs[0].data();
+            hc_visit(l, mtp_saved, [&](void* p, size_t off, size_t bytes) { hc_copy(/*to_dev=*/false, p, blob + off, bytes); });
+        });
+        try {
+            return hc.cache.insert(std::move(entry), protected_prefix_len);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    // The sequence becomes entry.tokens. After an exception it is undefined (broken): reset() it.
+    void nemochonk_restore_snapshot(const HostCacheEntry& entry) {
+        if (weights_lost) throw std::runtime_error("NemoChonk: a failed change of layout left the weights undefined; load the model again");
+        broken = true;
+        drain();
+        if (entry.tokens.empty() || entry.tokens.size() > size_t(max_ctx))
+            throw std::runtime_error("NemoChonk host cache: invalid cached prefix length");
+        const int pos = static_cast<int>(entry.tokens.size());
+        const bool restore_mtp = entry.df2_valid_from == 1;
+        const nemochonk_hc::Layout l = hc_layout(pos, restore_mtp);
+        if ((restore_mtp && !mtp) || !l.ok || entry.rank_blobs.size() != size_t(hc_ranks()) || entry.rank_blobs[0].count != l.total_bytes)
+            throw std::runtime_error("NemoChonk host cache: snapshot layout mismatch");
+        with_host_cache_copy_batch(hc_queue(0), [&] {
+            uint8_t* const blob = const_cast<uint8_t*>(entry.rank_blobs[0].data());   // only read
+            hc_visit(l, restore_mtp, [&](void* p, size_t off, size_t bytes) { hc_copy(/*to_dev=*/true, p, blob + off, bytes); });
+        });
+        hc.hist = entry.tokens;
+        hc.hist_ok = true;
+        cur_pos = pos;
+        if (mtp) mtp->pos = restore_mtp ? pos - 1 : -1;   // -1: one token per step, until a reset
+        if (cache_unsure) {   // as in reset(): a slot that a failed step assigned may never have been filled
+            cache.clear();
+            cache_unsure = false;
+        }
+        broken = false;
+    }
+
+    // hc_glue::prefill plus one snapshot at the cut before a think tail, which the next turn's prompt still contains.
+    int32_t nemochonk_prefill(const int32_t* tokens, size_t n, int max_chunk) {
+        hc.last = {};
+        set_last_prefill_cancelled(false);
+        last_cut_len_ = 0;
+        // Clears both lengths on a cancel or an exception, so that finish_request() never protects a stale cut or prompt.
+        struct CutGuard {
+            size_t& cut;
+            size_t& prompt;
+            size_t prompt_len = 0;
+            bool commit = false;
+            ~CutGuard() {
+                if (!commit) cut = 0;
+                prompt = commit ? prompt_len : 0;
+            }
+        } cut_guard{last_cut_len_, hc.last_prompt_snapshot_len};
+        if (!tokens || n == 0) return -1;
+        if (broken) throw std::runtime_error("NemoChonk: the last step failed; reset the sequence first");
+        const int cur = cur_pos;
+        const size_t prev_prompt_len = cur == 0 ? 0 : hc.last_prompt_snapshot_len;
+        if (n > size_t(std::max(0, max_ctx - cur))) throw std::runtime_error("NemoChonk: context limit " + std::to_string(max_ctx) + " exceeded");
+        const size_t eff_chunk = size_t(std::clamp(max_chunk, 1, kMaxChunk));
+        const size_t derived_cut = hc.active(1) && cur == 0
+                                       ? nemochonk_hc::derive_nemochonk_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens())
+                                       : 0;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (hc.active(1) && cur == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    nemochonk_restore_snapshot(*hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        hc.last.restored = restored;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
+            }
+        }
+        // Protect the cut only while its entry is there; otherwise finish_request() falls back to the prompt.
+        if (derived_cut > 0 && restored == derived_cut) {
+            last_cut_len_ = derived_cut;
+        } else if (derived_cut > 0 && restored > derived_cut) {
+            const HostCacheEntry* cut_hit = hc.cache.find_longest_prefix(hc_key(), tokens, derived_cut, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/true);
+            if (cut_hit && cut_hit->tokens.size() == derived_cut) last_cut_len_ = derived_cut;
+        }
+        cut_guard.prompt_len = cur == 0 ? restored : prev_prompt_len;
+        if (restored < n) {
+            const size_t cut = derived_cut > restored ? derived_cut : 0;
+            size_t off = restored;
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
+                const size_t step = nemochonk_hc::next_prefill_chunk_len(off, n, eff_chunk, cut);
+                next_tok = forward_chunk(tokens + off, static_cast<int>(step), off + step == n);
+                off += step;
+                if (cut > 0 && off == cut && size_t(cur_pos) == cut && !cancel_requested()) {
+                    const double t0 = now_s();
+                    bool already_present = false;
+                    const bool saved = nemochonk_save_snapshot(/*next_tok=*/-1, /*protected_prefix_len=*/0, &already_present);
+                    if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    if (saved || already_present) cut_guard.prompt_len = last_cut_len_ = derived_cut;
+                }
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, cur_pos) stay live on the card. No snapshot: its copy would delay the reply.
+                set_last_prefill_cancelled(true);
+                hc.last.restored = restored;
+                hc.last.evaluated = off - restored;
+                return -1;
+            }
+            // A sampled or constrained pick is never stored (next_tok = -1). A stopped schema engine has not advanced the sequence.
+            if (hc.active(1) && size_t(cur_pos) == size_t(cur) + n) {
+                const double t0 = now_s();
+                bool already_present = false;
+                const bool saved = nemochonk_save_snapshot(sampling ? -1 : next_tok, last_cut_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                if (saved || already_present) cut_guard.prompt_len = size_t(cur_pos);
+            }
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        if (!cancel_requested()) cut_guard.commit = true;
+        return next_tok;
+    }
+
     // Whether everything on q is over. A finished launch may still have an error of its own to report; that alone does not count.
     static bool queue_idle(sycl::queue& q) noexcept {
         try {

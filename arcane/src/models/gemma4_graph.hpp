@@ -395,8 +395,15 @@ public:
     ModelConfig cfg;
     int max_ctx = 8192;
     int wide_slots = 1;
-    // Issue #242: opt-in mirrored SWA K/V ring (B70_GEMMA4_SWA_KV_RING=1, gemma4_swa_kv_ring.hpp).
-    b70::gemma4_ring::Config swa_ring_;
+    // Issue #242: circular SWA K/V ring, W + 256 rows per slot, on by default (B70_GEMMA4_SWA_KV_RING=0: linear K/V).
+    b70::gemma4_ring::native::Config swa_ring_;
+    // Where a serial call unwraps its live ring rows for the linear attention kernels: cap rows, one for all SWA layers (TP = 1).
+    sycl::half* d_swa_lin_k16 = nullptr;
+    sycl::half* d_swa_lin_v16 = nullptr;
+    int8_t*     d_swa_lin_k8  = nullptr;
+    int8_t*     d_swa_lin_v8  = nullptr;
+    sycl::half* d_swa_lin_ksc = nullptr;
+    sycl::half* d_swa_lin_vsc = nullptr;
     int slot_ctx = 8192;
     bool q8_kv = false;
     QualityMode quality_mode = QualityMode::Lossless;
@@ -739,20 +746,24 @@ public:
                 if (!whole) lw.n_kv_heads = lw.attn_skip ? 0 : std::max(1, lw.n_kv_heads / tp);
             }
         }
-        bool swa_kv_aligned32 = true;
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            if (layers[l].is_swa && ((layers[l].n_kv_heads * layers[l].head_dim) % 32 != 0)) {
-                swa_kv_aligned32 = false;
-                break;
-            }
+        static_assert(MAX_WIDE_BATCH <= b70::gemma4_ring::native::kMaxSlots &&
+                      MAX_PREFILL_CHUNK <= b70::gemma4_ring::native::kMaxChunk);
+        bool swa_kv_aligned32 = true, swa_head_dim_ok = true, swa_owner = false;
+        for (const Layer& lw : layers) {
+            if (!lw.is_swa) continue;
+            swa_owner |= lw.has_kv && !lw.attn_skip;
+            swa_kv_aligned32 &= (lw.n_kv_heads * lw.head_dim) % 32 == 0;
+            swa_head_dim_ok &= b70::gemma4_ring::native::head_dim_supported(lw.head_dim);
         }
-        swa_ring_ = b70::gemma4_ring::decide(cfg.swa_window, wide_slots, tp, slot_ctx, swa_kv_aligned32);
+        swa_ring_ = b70::gemma4_ring::native::decide(
+            b70::gemma4_ring::native::parse_ring_on(std::getenv("B70_GEMMA4_SWA_KV_RING")),
+            b70::gemma4_ring::native::parse_poison_old_warn(std::getenv("B70_GEMMA4_SWA_RING_POISON_OLD")),
+            swa_owner ? cfg.swa_window : 0, wide_slots, tp, slot_ctx, swa_kv_aligned32, swa_head_dim_ok, all_queues_in_order());
         init_vmm_kv();
 
         int max_q_dim = 0, max_kv_dim = 0, max_ff = tp == 1 ? cfg.n_ff : 0;
         int max_gate_ff = max_ff;   // d_gate holds [gate | up] rows for a fused_gu layer
         const int fuse_gu_mode = env_int("B70_GEMMA4_FUSE_GU", 1);   // 0 off, 1 dispatch-class safe, 2 forced
-        const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         for (int l = 0; l < cfg.n_layers; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
             const auto& gate = gguf.require(pre + "ffn_gate.weight");
@@ -901,8 +912,8 @@ public:
             max_kv_dim = std::max(max_kv_dim, kv_dim);
 
             if (lw.has_kv && !lw.attn_skip) {
-                // Issue #242: an SWA owner under the ring keeps 2*cap rows (never VMM-mapped, see init_vmm_kv).
-                const size_t kv_pos = (swa_ring_.active && lw.is_swa) ? static_cast<size_t>(swa_ring_.rows()) : total_kv_pos;
+                // Issue #242: an SWA owner under the ring keeps rows() rows per slot (never VMM-mapped, see init_vmm_kv).
+                const size_t kv_pos = static_cast<size_t>(wide_slots) * static_cast<size_t>(kv_slot_rows(lw));
                 size_t kv_elems = kv_pos * kv_dim;
                 if (!q8_kv) {
                     if (!lw.k_f16) {
@@ -967,9 +978,26 @@ public:
 #endif
         }
 
+        if (swa_ring_.active) {
+            size_t swa_kv_dim = 0;
+            for (const Layer& lw : layers)
+                if (lw.is_swa) swa_kv_dim = std::max(swa_kv_dim, static_cast<size_t>(lw.n_kv_heads) * lw.head_dim);
+            const size_t elems = static_cast<size_t>(swa_ring_.rows()) * swa_kv_dim, scales = elems / 32;
+            if (elems > 0 && !q8_kv) {
+                d_swa_lin_k16 = dev.alloc_dev<sycl::half>(elems);
+                d_swa_lin_v16 = dev.alloc_dev<sycl::half>(elems);
+                swa_ring_.lin_bytes = 2 * elems * sizeof(sycl::half);
+            } else if (elems > 0) {
+                d_swa_lin_k8  = dev.alloc_dev<int8_t>(elems);
+                d_swa_lin_v8  = dev.alloc_dev<int8_t>(elems);
+                d_swa_lin_ksc = dev.alloc_dev<sycl::half>(scales);
+                d_swa_lin_vsc = dev.alloc_dev<sycl::half>(scales);
+                swa_ring_.lin_bytes = 2 * (elems + scales * sizeof(sycl::half));
+            }
+        }
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-        d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
-        d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_slots  = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);   // rows, not slots: WCB feeds several rows per slot
+        d_pos    = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
         d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_argmax_part_vals = dev.alloc_dev<float>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
         d_argmax_part_ids = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
@@ -1098,8 +1126,9 @@ public:
         if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("startup");
     }
 
-    // Wave-23E (#242 physical-vs-virtual gate): one line with the ring's static bytes and the VMM pool's reserved VA,
-    // mapped and physical bytes. Printed at startup and on reset() when the ring is on or B70_GEMMA4_VMM_STATS=1.
+    // Wave-23E (#242 physical-vs-virtual gate): one line with the ring's static bytes over all slots, the linear K/V they
+    // replace, the linearize scratch, and the VMM pool's reserved VA, mapped and physical bytes. Printed at startup and on
+    // reset() when the ring is on or B70_GEMMA4_VMM_STATS=1.
     const bool vmm_stats_ = env_flag("B70_GEMMA4_VMM_STATS", false);
     void report_swa_ring_vmm(const char* when) const {
         int owners = 0, swa_readers = 0, shared_readers = 0;
@@ -1114,7 +1143,7 @@ public:
             if (!swa_ring_.active || !lw.is_swa || lw.attn_skip) continue;
             ++owners;
             const size_t dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
-            const size_t rows = static_cast<size_t>(swa_ring_.rows());
+            const size_t rows = static_cast<size_t>(wide_slots) * static_cast<size_t>(swa_ring_.rows());   // all slots
             kv_bytes += 2 * rows * dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
             sc_bytes += q8_kv ? 2 * rows * (dim / 32) * sizeof(sycl::half) : 0;
             linear_bytes += 2 * static_cast<size_t>(slot_ctx) * wide_slots *
@@ -1135,7 +1164,8 @@ public:
         std::fprintf(stderr, "[Gemma4] #242 %s: swa_ring=%d swa_ring_owners=%d swa_shared_readers=%d "
                              "shared_kv_readers=%d swa_ring_rows=%d swa_ring_kv_bytes=%zu swa_ring_q8_scale_bytes=%zu "
                              "swa_ring_static_bytes=%zu swa_linear_equiv_bytes=%zu vmm_groups=%zu "
-                             "vmm_reserved_va_bytes=%zu vmm_mapped_bytes=%zu vmm_physical_bytes=%zu\n",
+                             "vmm_reserved_va_bytes=%zu vmm_mapped_bytes=%zu vmm_physical_bytes=%zu slots=%d "
+                             "swa_ring_lin_scratch_bytes=%zu swa_ring_saved_bytes=%lld\n",
                      when, swa_ring_.active ? 1 : 0, owners, swa_readers, shared_readers,
                      swa_ring_.active ? swa_ring_.rows() : 0, kv_bytes, sc_bytes, kv_bytes + sc_bytes, linear_bytes,
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -1143,7 +1173,8 @@ public:
 #else
                      size_t{0},
 #endif
-                     reserved, mapped, physical);
+                     reserved, mapped, physical, wide_slots, swa_ring_.lin_bytes,
+                     static_cast<long long>(linear_bytes) - static_cast<long long>(kv_bytes + sc_bytes + swa_ring_.lin_bytes));
     }
 
     void prepare_kv_append(size_t /*rows*/, int max_new = 0) override {
@@ -1162,6 +1193,7 @@ public:
 #endif
         wide_slot_len.fill(0);
         wide_slot_floor.fill(0);
+        swa_ring_.reset();
         for (auto& st : slot_prefix_) st.reset();
         hc.on_reset();
         // TP > 1: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
@@ -1336,11 +1368,12 @@ public:
         }
     }
     void set_serve_mode(bool serve) override {
-        if (swa_ring_.active && serve) {
+        if (swa_ring_.active) {   // serving or not: hc_visit() cannot read ring rows
             const HostCacheEnvConfig hcfg = parse_host_cache_env(wide_slots, true);
             if (hcfg.raw_flag == "1" || hcfg.raw_flag == "true" || hcfg.raw_flag == "on") {
                 throw std::runtime_error(
-                    "Gemma4 host KV cache (B70_HOST_CACHE=1) is not supported with B70_GEMMA4_SWA_KV_RING=1");
+                    "Gemma4 host KV cache (B70_HOST_CACHE=1) is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
+                    "set B70_GEMMA4_SWA_KV_RING=0 to use it");
             }
             hc.serve_mode = false;
             hc_term_h_.clear();
@@ -1348,7 +1381,8 @@ public:
             if (!hc_swa_logged) {
                 hc_swa_logged = true;
                 std::fprintf(stderr,
-                             "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active\n");
+                             "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active (the default; "
+                             "B70_GEMMA4_SWA_KV_RING=0 brings it back)\n");
             }
             return;
         }
@@ -1573,7 +1607,8 @@ public:
         for (Layer& lw : rank_layers(r)) {
             if (!lw.has_kv || lw.attn_skip) continue;
             if (swa_ring_.active && lw.is_swa)   // [row0, pos) is linear; ring rows are not (Issue #242)
-                throw std::runtime_error("Gemma4 host KV cache is not supported with B70_GEMMA4_SWA_KV_RING=1");
+                throw std::runtime_error("Gemma4 host KV cache is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
+                                         "set B70_GEMMA4_SWA_KV_RING=0");
             const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
             const int row0 = swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim);
             const size_t rows = static_cast<size_t>(pos - row0);
@@ -1750,7 +1785,7 @@ public:
 #endif
         return bytes;
     }
-    bool supports_wide_batch() const override { return tp == 1 && !swa_ring_.active; }
+    bool supports_wide_batch() const override { return tp == 1; }
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
@@ -1852,8 +1887,6 @@ public:
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, const uint8_t* needs_logits,
         int32_t* out_next_tokens
     ) override {
-        if (swa_ring_.active)
-            throw std::runtime_error("Gemma4 wide K/V path is not supported with B70_GEMMA4_SWA_KV_RING=1");
         if (tp > 1) throw std::runtime_error("Gemma4 wide batching runs on one card (TP=" + std::to_string(tp) + ")");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
@@ -1916,7 +1949,7 @@ public:
     }
 
     // ---- Wave-P2A: chunked prompts for one wide slot (serve `WC`) and the slot fork (serve `FK`).
-    bool supports_slot_prefill() const noexcept override { return tp == 1 && wide_slots > 1 && !swa_ring_.active; }
+    bool supports_slot_prefill() const noexcept override { return tp == 1 && wide_slots > 1; }
     // A prompt chunk of one slot, on the kernels and with the bits of forward_chunk(). Greedy, like W. pos0 is at most the slot's
     // length: an earlier one drops the rows from there on, and 0 starts a new sequence.
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
@@ -1953,6 +1986,97 @@ public:
         // The snapshots take a SlotView of their own, and two of them would shift the pointers twice: only from here on.
         wide_prefix::end_chunk(*this, slot, pos0, tokens, M, compute_logits, next);
         return next;
+    }
+
+    // #242 P0-2, serve `WCB`: prompt chunks of several slots as the rows of one wide pass, at most MAX_PREFILL_CHUNK in all. The
+    // kernels are those of W, not of prefill_slot_chunk(), so the K/V may differ from WC's in the last bits. Greedy, like both.
+    // Each scored row goes through the head alone, as in WC.
+    bool supports_prefill_slots_batch() const noexcept override { return supports_slot_prefill(); }
+    void prefill_slots_batch(const SlotPrefillItem* items, int n_items, int32_t* out_next) override {
+        // The whole request is checked before any slot changes.
+        if (!supports_prefill_slots_batch()) throw std::runtime_error("multi-slot prefill batch unsupported");
+        if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
+        if (!items || !out_next) throw std::invalid_argument("Null Gemma4 slot prefill batch buffer");
+        if (n_items < 1 || n_items > wide_slots || n_items > MAX_WIDE_BATCH)
+            throw std::invalid_argument("Gemma4 slot prefill batch: 1.." + std::to_string(std::min(wide_slots, MAX_WIDE_BATCH)) + " slots");
+        std::array<bool, MAX_WIDE_BATCH> seen{};
+        int64_t total = 0;
+        for (int i = 0; i < n_items; ++i) {
+            const SlotPrefillItem& it = items[i];
+            if (it.slot < 0 || it.slot >= wide_slots) throw std::out_of_range("Gemma4 slot prefill batch: slot out of range");
+            if (seen[it.slot]) throw std::invalid_argument("Gemma4 slot prefill batch: duplicate slot");
+            seen[it.slot] = true;
+            if (!it.tokens || it.count < 1 || it.count > MAX_PREFILL_CHUNK || (total += it.count) > MAX_PREFILL_CHUNK)
+                throw std::invalid_argument("Gemma4 slot prefill batch: 1.." + std::to_string(MAX_PREFILL_CHUNK) + " tokens in all");
+            if (it.pos0 < 0 || it.pos0 > wide_slot_len[it.slot] || it.count > slot_ctx - it.pos0)
+                throw std::out_of_range("Gemma4 slot prefill batch: position outside the slot or the context");
+            check_slot_floor(it.slot, it.pos0);
+            if (swa_ring_.active) {
+                try {
+                    swa_ring_.check(it.slot, it.pos0, it.count);
+                } catch (const std::runtime_error& e) {   // as in check_slot_floor(), with the prefix that serve looks for
+                    throw std::invalid_argument("Gemma4 SWA ring: slot " + std::to_string(it.slot) + " refused: " + e.what());
+                }
+            }
+            validate_token_ids(it.tokens, it.count, cfg.vocab_size);
+            for (int j = 0; has_ple && j < it.count; ++j)
+                if (static_cast<int64_t>(it.tokens[j]) >= ple_n_rows)
+                    throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
+        }
+
+        const int R = static_cast<int>(total);
+        std::array<int32_t, MAX_PREFILL_CHUNK> row_tok{};
+        std::array<int, MAX_PREFILL_CHUNK> row_slot{}, row_pos{};
+        std::array<int, MAX_WIDE_BATCH> end_row{};   // one past the last row of an item
+        for (int i = 0, r = 0; i < n_items; ++i) {
+            for (int j = 0; j < items[i].count; ++j, ++r) {
+                row_tok[r] = items[i].tokens[j];
+                row_slot[r] = items[i].slot;
+                row_pos[r] = items[i].pos0 + j;
+            }
+            end_row[i] = r;
+        }
+
+        hc.invalidate();
+#ifndef B70_XE_LPG
+        mtp_h_valid_ = false;
+#endif
+        for (int i = 0; i < n_items; ++i) {
+            wide_prefix::begin_chunk(*this, items[i].slot, items[i].pos0);
+            rewind_slot(items[i].slot, items[i].pos0);
+            if (items[i].slot == 0) sampling_history.clear();
+        }
+        std::array<int32_t, MAX_WIDE_BATCH> staged_next{};
+        std::fill_n(staged_next.begin(), n_items, -1);
+        {
+            struct GreedyScope {   // the sampling half of a SlotView, which would shift the K/V pointers as well
+                sampler::SamplingParams& live;
+                const sampler::SamplingParams saved;
+                explicit GreedyScope(sampler::SamplingParams& p) : live(p), saved(p) { live = {}; }
+                ~GreedyScope() { live = saved; }
+                GreedyScope(const GreedyScope&) = delete;
+                GreedyScope& operator=(const GreedyScope&) = delete;
+            } greedy(sampling_);
+            ProfStep prof_step(this, R == 1 ? prof_decode_ : prof_prefill_, R);
+            run_layers(row_tok.data(), row_slot.data(), row_pos.data(), R, /*wide=*/true, /*kv_only=*/false);
+            bool scored = false;
+            for (int i = 0; i < n_items; ++i) {
+                if (!items[i].compute_logits) continue;
+                launch_rmsnorm(dev.q, d_x + static_cast<size_t>(end_row[i] - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd,
+                               cfg.rms_eps);
+                staged_next[static_cast<size_t>(i)] = score_and_sample_from_d_norm();   // waits: d_norm and d_logits are free for the next item
+                scored = true;
+            }
+            if (!scored) dev.q.wait_and_throw();
+        }
+        for (int i = 0; i < n_items; ++i) wide_slot_len[items[i].slot] = items[i].pos0 + items[i].count;
+        cur_pos = wide_slot_len[0];
+        // Every slot has its length before the first snapshot is taken: a SlotView resets cur_pos from slot 0.
+        // Publish out_next only after all reads of items[]/tokens[] complete (safe even if out_next aliases inputs).
+        for (int i = 0; i < n_items; ++i)
+            wide_prefix::end_chunk(*this, items[i].slot, items[i].pos0, items[i].tokens, items[i].count, items[i].compute_logits,
+                                   staged_next[static_cast<size_t>(i)]);
+        std::copy_n(staged_next.begin(), n_items, out_next);
     }
 
     // See other_fork_slot_kv(). Only the layers that own K/V are copied: the others read an owner's.
@@ -2036,7 +2160,8 @@ public:
         if (vision_) throw std::logic_error("Gemma4: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill requires --slots 1");
         if (swa_ring_.active)   // picture_swa reads SWA K/V linearly over the whole image
-            throw std::invalid_argument("gemma4uv image prefill is not supported with B70_GEMMA4_SWA_KV_RING=1");
+            throw std::invalid_argument("gemma4uv image prefill is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
+                                        "set B70_GEMMA4_SWA_KV_RING=0 for --vision");
         if (has_ple) throw std::invalid_argument("gemma4uv requires a Gemma4 target without per-layer embeddings");
         if (cfg.head_dim_swa != 256 || cfg.swa_window <= 0 || cfg.vocab_size > picture_id0)
             throw std::invalid_argument("Unsupported gemma4uv target attention or vocabulary");
@@ -2157,7 +2282,8 @@ public:
     // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
     void attach_mtp(const std::string& path, int k) {
         if (swa_ring_.active)   // the drafter view reads raw SWA k/v pointers linearly
-            throw std::invalid_argument("Gemma-4 MTP drafting is not supported with B70_GEMMA4_SWA_KV_RING=1");
+            throw std::invalid_argument("Gemma-4 MTP drafting is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
+                                        "set B70_GEMMA4_SWA_KV_RING=0 for --draft");
         if (k < 0 || k > kMaxMtpDraft)
             throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
         if (wide_slots != 1)
@@ -2699,20 +2825,62 @@ private:
     const bool fork_kv_on_ = env_flag("B70_OTHER_FORK_KV", true);   // 0: no fork_kv=1 in @@CAP, and FK is refused
 #endif
     int kv_slot_ = 0;   // whose K/V the serial path maps and writes; not 0 only in a SlotView
+    // K/V rows from one slot to the next in the planes of a layer.
+    int kv_slot_rows(const Layer& lw) const noexcept { return swa_ring_.active && lw.is_swa ? swa_ring_.rows() : slot_ctx; }
+    // Whether launch_gqa_attn_impl runs one SWA row on the generic kernel, whose bits launch_gqa_attn_ring repeats, for any window
+    // length. From 128 keys on it normally runs split-K instead, which adds up in another order.
+    bool ring_serial_is_generic(int head_dim) const noexcept {
+#ifdef B70_XE_LPG
+        (void)head_dim;
+        return true;
+#else
+        const bool splitk = q8_kv ? kernel_plan::ops_dispatch_plan<true>().splitk : kernel_plan::ops_dispatch_plan<false>().splitk;
+        return !splitk || swa_ring_.window < 128 || !detail::gqa_splitk_supported_hd(head_dim);
+#endif
+    }
+    // Test only (B70_GEMMA4_SWA_RING_POISON_OLD): poisons the rows of a slot outside the live window of a call, between the write
+    // of this layer and every attention that reads it. slot_row0: first row of the slot in the layer's planes.
+    void poison_swa_ring(sycl::queue& q, const Layer& kv, size_t slot_row0, int pos0, int M) const {
+        if (swa_ring_.poison == b70::gemma4_ring::PoisonOld::Off) return;
+        const int kv_dim = kv.n_kv_heads * kv.head_dim;
+        const size_t off = slot_row0 * static_cast<size_t>(kv_dim), sc = off / 32;
+        if (!q8_kv) b70::gemma4_ring::native::launch_poison(q, swa_ring_.poison, false, kv.k_f16 + off, kv.v_f16 + off, nullptr, nullptr,
+                                                            pos0, M, swa_ring_.window, swa_ring_.cap, kv_dim);
+        else        b70::gemma4_ring::native::launch_poison(q, swa_ring_.poison, true, kv.k_q8 + off, kv.v_q8 + off, kv.k_sc + sc,
+                                                            kv.v_sc + sc, pos0, M, swa_ring_.window, swa_ring_.cap, kv_dim);
+    }
 
     void check_slot_floor(int slot, int pos) const {
         if (pos != 0 && pos < wide_slot_floor[slot])
             throw std::out_of_range("Gemma4 slot " + std::to_string(slot) + " was forked at " + std::to_string(wide_slot_floor[slot]) +
                                     " positions: it can restart at 0, not rewind to " + std::to_string(pos));
+        if (!swa_ring_.active) return;
+        // Before anything changes: are the window's ring rows still there? If not, the request is refused (invalid_argument: serve
+        // answers "@@ERR bad_wide_args") and every slot stays usable. The same check inside a pass stays a runtime_error.
+        try {
+            swa_ring_.check(slot, pos, 1);
+        } catch (const std::runtime_error& e) {
+            throw std::invalid_argument(e.what());
+        }
     }
     // Before a pass writes rows of the slot from pos on. If the pass fails, the slot still holds the rows before pos.
     void rewind_slot(int slot, int pos) noexcept {
         wide_slot_len[slot] = pos;
+        swa_ring_.rewind_slot(slot, pos);
         if (pos == 0) {
             wide_slot_floor[slot] = 0;
             slot_prefix_[static_cast<size_t>(slot)].write(0, nullptr, 0);   // also if the pass fails and the serial path goes on in slot 0
         }
         if (slot == 0) cur_pos = pos;
+    }
+
+    // fn(first row, rows) for each stretch of a wide batch with one slot and consecutive positions: a row of W, or a chunk of WCB.
+    template <class Fn>
+    static void for_each_wide_run(const int32_t* slots, const int32_t* pos_arr, int M, Fn&& fn) {
+        for (int m = 0, n = 0; m < M; m += n) {
+            for (n = 1; m + n < M && slots[m + n] == slots[m] && pos_arr[m + n] == pos_arr[m] + n; ++n) {}
+            fn(m, n);
+        }
     }
 
     // W has written the row at pos of the slot.
@@ -2722,20 +2890,21 @@ private:
     }
 
     // While it lives, the serial path (TP = 1) works on one slot at pos, greedily: K/V pointers at that slot's rows (kernels capture
-    // them at launch). The slots of a paged K/V plane are slot_ctx rows apart as well, see init_vmm_kv().
+    // them at launch). The slots of a paged K/V plane are slot_ctx rows apart as well, see init_vmm_kv(); those of a ring
+    // plane are ring rows apart. Layers of the shared suffix own no K/V: they read their owner's shifted pointers.
     struct SlotView {
         Gemma4Graph& g;
-        const std::ptrdiff_t rows;
+        const std::ptrdiff_t slot_;
         const sampler::SamplingParams sampling;
         SlotView(Gemma4Graph& graph, int slot, int pos)
-            : g(graph), rows(std::ptrdiff_t(slot) * graph.slot_ctx), sampling(graph.sampling_) {
-            shift(rows);
+            : g(graph), slot_(slot), sampling(graph.sampling_) {
+            shift(slot_);
             g.kv_slot_ = slot;
             g.cur_pos = pos;
             g.sampling_ = {};
         }
         ~SlotView() {
-            shift(-rows);
+            shift(-slot_);
             g.kv_slot_ = 0;
             g.cur_pos = g.wide_slot_len[0];
             g.sampling_ = sampling;
@@ -2744,8 +2913,9 @@ private:
         SlotView& operator=(const SlotView&) = delete;
 
     private:
-        void shift(std::ptrdiff_t n) noexcept {
+        void shift(std::ptrdiff_t slots) noexcept {
             for (Layer& lw : g.layers) {
+                const std::ptrdiff_t n = slots * g.kv_slot_rows(lw);
                 const std::ptrdiff_t values = n * lw.n_kv_heads * lw.head_dim, scales = values / 32;
                 if (lw.k_f16) lw.k_f16 += values;
                 if (lw.v_f16) lw.v_f16 += values;
@@ -2830,14 +3000,14 @@ private:
         size_t static_bytes = 0;
         for (int l = 0; l < n_layer_kv_from_start; ++l) {
             const Layer& lw = layers[l];
-            if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static 2*cap rows
+            if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static, rows() rows per slot
             const size_t dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
             const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
             const size_t scales = q8_kv ? (dim / 32) * sizeof(sycl::half) : 0;
             static_bytes += 2 * (row + scales) * slot_ctx * wide_slots;
             groups[row].owners.push_back(l);
         }
-        if (!forced && static_bytes < (64ULL << 20)) return;
+        if (groups.empty() || (!forced && static_bytes < (64ULL << 20))) return;
         if (!dev.q.is_in_order() || !vmm_supported(dev.q) || !dev.dev.has(sycl::aspect::ext_intel_free_memory)) {
             std::fprintf(stderr, "[Gemma4] VMM KV unavailable; using static KV\n");
             return;
@@ -2995,6 +3165,7 @@ private:
     template<bool Image = false>
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int rows, bool wide,
                     bool kv_only = false, const Picture* picture = nullptr) {
+        namespace ring = b70::gemma4_ring::native;
         const int M = Image ? std::min(rows, MAX_PREFILL_CHUNK) : rows;
         const size_t tile_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
@@ -3003,6 +3174,7 @@ private:
 #endif
         const bool tp1 = tp == 1;
         if (!tp1 && wide) throw std::logic_error("Gemma4: wide batch at TP>1");
+        if (Image && swa_ring_.active) throw std::logic_error("Gemma4: image prefill reads linear SWA K/V");   // attach_vision() refuses
         if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > allreduce_elems)
             throw std::runtime_error("Gemma4: allreduce rows exceed the partial buffer");
 
@@ -3010,6 +3182,11 @@ private:
             for (int m = 0; m < M; ++m) ensure_vmm_kv(slots[m], pos_arr[m] + 1);
         } else {
             ensure_vmm_kv(kv_slot_, cur_pos + rows);
+        }
+        // Once per pass, for all SWA layers: they share one schedule of positions. Throws before any row is written.
+        if (swa_ring_.active) {
+            if (wide) for_each_wide_run(slots, pos_arr, M, [&](int m, int n) { (void)ring::translate(swa_ring_, slots[m], pos_arr[m], n); });
+            else      (void)ring::translate(swa_ring_, kv_slot_, cur_pos, M);
         }
         const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
         const bool prefix_ple = has_ple && trim_ple_token_staging && !wide && kv_only &&
@@ -3145,11 +3322,8 @@ private:
                 const int kv_dim = lw.n_kv_heads * lw.head_dim;
                 const float* rf = lw.is_swa ? nullptr : rk.rope_freqs;
                 const int swa_win = lw.is_swa ? cfg.swa_window : 0;
-                // Issue #242: the ring translates the K/V position by a whole multiple of cap (RoPE keeps pos0).
-                if (swa_ring_.active && lw.is_swa && wide)
-                    throw std::runtime_error("Gemma4 wide K/V path is not supported with B70_GEMMA4_SWA_KV_RING=1");
+                // Issue #242: this layer's K/V rows are circular, in its own planes or its owner's. RoPE keeps the logical position.
                 const bool swa_ring = swa_ring_.active && lw.is_swa;
-                const int kv_pos0 = swa_ring ? b70::gemma4_ring::translate(swa_ring_, pos0, M) : pos0;
 
                 float* attn_out = tp1 ? rk.d_tmp : rk.d_partial;
                 if (lw.attn_skip) {
@@ -3207,11 +3381,31 @@ private:
                         launch_rope_wide(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
                         if (write_kv) {
                             launch_rope_wide(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, rk.d_pos, lw.rope_theta, true, rf);
-                            if (!q8_kv) launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
-                            else        launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                            if (swa_ring) {
+                                if (!q8_kv) prof_emit(ring::launch_kv_write_wide_ring_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots,
+                                                                                          rk.d_pos, swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
+                                else        prof_emit(ring::launch_kv_write_wide_ring_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                                                         M, rk.d_slots, rk.d_pos, swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
+                                // By run, not by row: every row of the batch is written already, and the stale rows of one row
+                                // include the other rows of its run.
+                                for_each_wide_run(slots, pos_arr, M, [&](int m, int n) {
+                                    poison_swa_ring(q, kv_src, static_cast<size_t>(slots[m]) * swa_ring_.rows(), pos_arr[m], n);
+                                });
+                            } else if (!q8_kv) {
+                                launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                            } else {
+                                launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, lw.n_kv_heads, lw.head_dim);
+                            }
                         }
                         phase("attn_core");
-                        if (!q8_kv) {
+                        if (swa_ring) {
+                            if (!q8_kv) prof_emit(ring::launch_gqa_attn_ring_auto<false, true>(
+                                q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M, 0, rk.d_slots, rk.d_pos,
+                                swa_ring_.cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win));
+                            else        prof_emit(ring::launch_gqa_attn_ring_auto<true, true>(
+                                q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, rk.d_attn, M, 0, rk.d_slots, rk.d_pos,
+                                swa_ring_.cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win));
+                        } else if (!q8_kv) {
                             launch_gqa_attn_wide_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                              rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         } else {
@@ -3239,40 +3433,71 @@ private:
                                     q, rk.d_k, rk.d_swa_rope_table, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim));
                             else
                                 launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
-                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, kv_pos0, lw.n_kv_heads, lw.head_dim);
-                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, kv_pos0, lw.n_kv_heads, lw.head_dim);
                             if (swa_ring) {
-                                if (!q8_kv) b70::gemma4_ring::launch_mirror(q, false, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr,
-                                                                            kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
-                                else        b70::gemma4_ring::launch_mirror(q, true, kv_src.k_q8, kv_src.v_q8, kv_src.k_sc, kv_src.v_sc,
-                                                                            kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
-                                // Wave-23E (#242 gate, test only): poison rows outside the live window [lo, pos0 + M)
-                                // on this writer's ring before any attention (its own and its shared readers') runs.
-                                if (swa_ring_.poison != b70::gemma4_ring::PoisonOld::Off) {
-                                    if (!q8_kv) b70::gemma4_ring::launch_poison(q, swa_ring_.poison, false, kv_src.k_f16, kv_src.v_f16,
-                                                                                nullptr, nullptr, pos0, M, swa_ring_.window,
-                                                                                swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
-                                    else        b70::gemma4_ring::launch_poison(q, swa_ring_.poison, true, kv_src.k_q8, kv_src.v_q8,
-                                                                                kv_src.k_sc, kv_src.v_sc, pos0, M, swa_ring_.window,
-                                                                                swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
-                                }
+                                if (!q8_kv) prof_emit(ring::launch_kv_write_ring_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, pos0,
+                                                                                     swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
+                                else        prof_emit(ring::launch_kv_write_ring_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                                                    M, pos0, swa_ring_.cap, lw.n_kv_heads, lw.head_dim));
+                                poison_swa_ring(q, kv_src, 0, pos0, M);   // the pointers are this slot's already (SlotView)
+                            } else if (!q8_kv) {
+                                launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, pos0, lw.n_kv_heads, lw.head_dim);
+                            } else {
+                                launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, pos0, lw.n_kv_heads, lw.head_dim);
                             }
                             // No remaining reader needs this layer's query or residual;
                             // the in-order queue still owns completion of the KV write (TP = 1 only).
                             if (last_write_only) return;
                         }
                         phase("attn_core");
+                        // What the linear attention kernels read. On the ring, while the live rows do not wrap (always below cap
+                        // positions), that is the ring itself at a position rebased by a multiple of cap. When they wrap, the rows go
+                        // to the scratch in order first, per layer. Both give the kernels the same window lengths, so the same
+                        // routes, splits and bits as linear K/V (gemma4_swa_kv_ring.hpp).
+                        struct {
+                            const sycl::half *k_f16, *v_f16;
+                            const int8_t* k_q8;
+                            const sycl::half* k_sc;
+                            const int8_t* v_q8;
+                            const sycl::half* v_sc;
+                        } kv{kv_src.k_f16, kv_src.v_f16, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc};
+                        int kv_pos0 = pos0;
+                        bool on_ring = false;   // attention straight on wrapped rows
+                        if (swa_ring) {
+                            const ring::ReadSpan live = ring::read_span(pos0, M, swa_ring_.window, swa_ring_.cap);
+                            kv_pos0 = live.direct_pos0;
+                            if (live.wraps && M == 1 && ring_serial_is_generic(lw.head_dim)) {
+                                on_ring = true;
+                            } else if (live.wraps) {
+                                if (!q8_kv) {
+                                    prof_emit(ring::launch_linearize_ring_f16(q, kv_src.k_f16, kv_src.v_f16, d_swa_lin_k16, d_swa_lin_v16,
+                                                                              live.lo, live.len, swa_ring_.cap, kv_dim));
+                                    kv.k_f16 = d_swa_lin_k16; kv.v_f16 = d_swa_lin_v16;
+                                } else {
+                                    prof_emit(ring::launch_linearize_ring_q8(q, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                                             d_swa_lin_k8, d_swa_lin_ksc, d_swa_lin_v8, d_swa_lin_vsc,
+                                                                             live.lo, live.len, swa_ring_.cap, kv_dim));
+                                    kv.k_q8 = d_swa_lin_k8; kv.k_sc = d_swa_lin_ksc; kv.v_q8 = d_swa_lin_v8; kv.v_sc = d_swa_lin_vsc;
+                                }
+                                kv_pos0 = pos0 - live.lo;
+                            }
+                        }
                         if (Image && lw.is_swa) {
                             const int end = cur_pos + rows;
                             if (q8_kv) picture_swa<true>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
                             else       picture_swa<false>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
-                        } else
-                        if (!q8_kv) {
-                            launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
+                        } else if (on_ring) {
+                            if (!q8_kv) prof_emit(ring::launch_gqa_attn_ring_auto<false, false>(
+                                q, rk.d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M, pos0, nullptr, nullptr,
+                                swa_ring_.cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win));
+                            else        prof_emit(ring::launch_gqa_attn_ring_auto<true, false>(
+                                q, rk.d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, rk.d_attn, M, pos0, nullptr, nullptr,
+                                swa_ring_.cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win));
+                        } else if (!q8_kv) {
+                            launch_gqa_attn_impl<false>(q, rk.d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                         rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws,
                                                         kernel_plan::ops_dispatch_plan<false>());
                         } else {
-                            launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                            launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc,
                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws,
                                                        kernel_plan::ops_dispatch_plan<true>());
                         }

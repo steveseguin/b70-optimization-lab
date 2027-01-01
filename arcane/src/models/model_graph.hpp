@@ -161,6 +161,15 @@ private:
     }
 };
 
+// One item of ModelGraphBase::prefill_slots_batch(): count contiguous prompt tokens of one wide slot, from position pos0 on.
+struct SlotPrefillItem {
+    int slot = -1;
+    int pos0 = 0;
+    const int32_t* tokens = nullptr;   // not owned
+    int count = 0;
+    bool compute_logits = false;
+};
+
 class ModelGraphBase {
 public:
     ModelGraphBase() noexcept {
@@ -378,6 +387,12 @@ public:
         int* /*out_drafted*/ = nullptr, int* /*out_accepted*/ = nullptr
     ) {
         throw std::runtime_error("Wide-batch MTP not implemented for this graph");
+    }
+    // #242 P0-2, serve `WCB`: the prompt chunks of several distinct slots in one wide pass. out_next[i] is the next token of
+    // item i, -1 without compute_logits. New virtuals go below this line, so the earlier vtable entries keep their places.
+    virtual bool supports_prefill_slots_batch() const noexcept { return false; }
+    virtual void prefill_slots_batch(const SlotPrefillItem* /*items*/, int /*n_items*/, int32_t* /*out_next*/) {
+        throw std::runtime_error("multi-slot prefill batch unsupported");
     }
 
 protected:

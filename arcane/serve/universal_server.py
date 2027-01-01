@@ -28,6 +28,7 @@ import math
 import http.client
 import io
 import ipaddress
+import itertools
 import json
 import json.encoder
 import mmap
@@ -599,6 +600,21 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError("non-finite JSON constant " + name)
 
 
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """object_pairs_hook: reject repeated keys and lone surrogates, which a plain dict would overwrite unseen."""
+    result = {}
+    for key, value in pairs:
+        (key + value if isinstance(value, str) else key).encode("utf-8", "strict")
+        if key in result:
+            raise ValueError("duplicate JSON key " + repr(key))
+        result[key] = value
+    return result
+
+
+def _strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_dup_keys)
+
+
 def _schema_is_string(schema: Any, depth: int = 0) -> bool:
     """True when a JSON schema admits a string: "type" "string" (alone or in a list), or an
     anyOf/oneOf/allOf branch that does (e.g. a nullable string). Such a value stays literal text."""
@@ -1074,9 +1090,17 @@ def _lfm_function_calls(body: str) -> list:
     return calls
 
 
+_MISTRAL_ARGS = "[ARGS]"
+# mistral_common v15 call head: [TOOL_CALLS]<name>[ARGS]{...}. Older templates write [TOOL_CALLS][{...}].
+_MISTRAL_V15_HEAD = re.compile(r"([\w.-]{1,256})\[ARGS\]")
+
+
 def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
-                        closed: bool = True) -> list[dict]:
-    """Decode one complete native payload; reject the whole block if any call is invalid."""
+                        closed: bool = True, *, allow_mistral_v15: bool = False) -> list[dict]:
+    """Decode one complete native payload; reject the whole block if any call is invalid.
+
+    allow_mistral_v15 admits a <name>[ARGS]{...} body, which is a call only after [TOOL_CALLS].
+    """
     raw, body = body, body.strip()
     if dialect == "chatml_qwen":
         # Unstripped: _chatml_calls skips the whitespace between items itself, and the
@@ -1095,17 +1119,23 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             part, found, tail = body[len(begin):].partition(end)
             if not body.startswith(begin) or not found:
                 raise ValueError("incomplete DeepSeek tool group")
-            functions.extend(_tool_call_functions(dialect, part))
+            functions.extend(_tool_call_functions(dialect, part, allow_mistral_v15=False))
             body = tail.strip()
         return functions
+    elif dialect == "mistral_deepseek" and allow_mistral_v15 and (head := _MISTRAL_V15_HEAD.match(body)):
+        # One <name>[ARGS]{...}; _strict_json rejects anything after the object.
+        args = _strict_json(body[head.end():])
+        if not isinstance(args, dict):
+            raise ValueError("Mistral tool arguments must be a JSON object")
+        payload = {"name": head[1], "arguments": args}
     elif dialect == "mistral_deepseek" and "<｜tool▁sep｜>" in body:
         match = re.fullmatch(r"function<｜tool▁sep｜>([\w.-]+)\s*```json\s*(.*?)\s*```", body, re.S)
         if not match:
             raise ValueError("invalid DeepSeek function call")
-        payload = {"name": match[1], "arguments": json.loads(match[2])}
+        payload = {"name": match[1], "arguments": _strict_json(match[2])}
     else:
         try:
-            payload = json.loads(body)
+            payload = _strict_json(body)
         except ValueError:
             if dialect != "lfm3":
                 raise
@@ -1140,11 +1170,15 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             else:
                 args = {}
         if isinstance(args, str):
-            args = json.loads(args)
+            args = _strict_json(args)
         if not isinstance(args, dict):
             raise ValueError("tool arguments must be an object")
-        result.append({"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False,
-                                                                   separators=(",", ":"), allow_nan=False)})
+        canonical = json.dumps(args, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        try:
+            (fn["name"] + canonical).encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:  # an escaped lone surrogate has no UTF-8 form to send to the client
+            raise ValueError("tool arguments contain invalid Unicode surrogate") from exc
+        result.append({"name": fn["name"], "arguments": canonical})
     if not result:
         raise ValueError("empty tool call list")
     return result
@@ -1157,7 +1191,7 @@ _BARE_NAME_LIMIT = 256
 # What may follow a bare <function=name> head (after whitespace) for it to be a call.
 _BARE_ARGS_STARTS = ("<parameter=", "</function>", "{")
 _BARE_ARGS_SPACE_LIMIT = 4096
-_MD_SPECIAL = re.compile(r"[`~\n]")
+_MD_SPECIAL = re.compile(r"[`~\\\n]")
 _PARAMETER_BOUNDARIES = ("</parameter>", "</function>", "<tool_call>", "<function=")
 _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES)))
 
@@ -1165,13 +1199,16 @@ _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES))
 class MarkdownCodeTracker:
     """Incremental Markdown code-context tracker over emitted prose: O(1) state, O(n) total work.
 
-    Fenced blocks: a line that starts (after optional spaces/tabs) with a run of three or more
-    backticks or tildes opens one; a line holding a run of the same character at least as long,
-    and nothing else, closes it. Backticks inside a backtick fence's info string mean the line was
-    an inline span after all. Inline code spans: a backtick run of length n opens one and the next
-    run of exactly n closes it. A blank line or a fence line ends an open inline span (a paragraph
-    or block break, as in CommonMark). An unmatched span counts as code: a bare call is never
-    recognized inside ambiguous markup. Runs split across chunks are carried over.
+    Fenced blocks: a line that starts (after optional spaces/tabs, > blockquote markers and list-item
+    markers) with a run of three or more backticks or tildes opens one; a line holding a run of the
+    same character at least as long, indented less than four columns inside the container, and nothing
+    else, closes it, as does a line that leaves its blockquote or list item.
+    Backticks inside a backtick fence's info string mean the line was an inline span after all.
+    Inline code spans: a backtick run of length n opens one and the next run of exactly n closes it.
+    A blank line or a fence line ends an open inline span (a paragraph or block break, as in
+    CommonMark). Outside code a backslash escapes the next character. An unmatched span counts as
+    code: a bare call is never recognized inside ambiguous markup. Runs split across chunks are
+    carried over.
     """
 
     def __init__(self) -> None:
@@ -1183,12 +1220,27 @@ class MarkdownCodeTracker:
         self.fence_line = False  # still on the opening line (info string) of the open fence
         self.closing = False     # a closing run was seen at line start; the fence closes at end of line
         self.span = 0            # backtick length of the open inline span; 0 = none
+        self.quotes = 0          # blockquote markers (>) that start this line
+        self.fence_quotes = 0    # the same for the opening line of the open fence
+        self.col = 0             # column reached in this line's leading markers and whitespace
+        self.base = 0            # column where the content of the innermost blockquote starts
+        self.quote_gap = False   # just after a >, whose one following space belongs to the marker
+        self.mark = 0            # list marker being read: digits so far, -1 = complete; 0 = none
+        self.item = 0            # column after this line's last list marker, from base; 0 = none
+        self.fence_item = 0      # content column of the list item opened on the fence's own line; 0 = none
+        self.fence_indent = 0    # column a closing fence's indentation is measured from
+        self.escape = False      # a backslash outside code escapes the next character
 
     def _span_run(self, n: int) -> None:
         if not self.span:
             self.span = n
         elif self.span == n:
             self.span = 0
+
+    def _leave_container(self) -> None:
+        """At the first other character of a line: a fence ends with the blockquote or list item that holds it."""
+        if self.bol and self.fence and (self.quotes < self.fence_quotes or self.col - self.base < self.fence_item):
+            self.fence = None
 
     def _end_run(self) -> None:
         c, n, at_bol = self.run_char, self.run_len, self.run_bol
@@ -1203,6 +1255,11 @@ class MarkdownCodeTracker:
                 self.closing = True
         elif at_bol and n >= 3:
             self.fence, self.fence_line, self.span = (c, n), True, 0
+            self.fence_quotes = self.quotes
+            indent = self.col - self.base
+            self.fence_item = indent if self.item else 0
+            # Four or more columns without a marker: the fence sits in a list item opened on an earlier line.
+            self.fence_indent = indent if self.item or indent >= 4 else 0
         elif c == "`":
             self._span_run(n)
 
@@ -1219,23 +1276,63 @@ class MarkdownCodeTracker:
                     i = j
                     continue
                 self._end_run()
+            if self.escape:
+                self.escape = False
+                if ch != "\n":
+                    i += 1
+                    continue
+            if self.mark:
+                if self.mark > 0 and (ch in ".)" or (ch in "0123456789" and self.mark < 9)):
+                    self.mark = -1 if ch in ".)" else self.mark + 1
+                    self.col += 1
+                    i += 1
+                    continue
+                if self.mark < 0 and ch in " \t":
+                    self.item = self.col - self.base
+                else:
+                    self.bol = False  # ordinary text after all
+                self.mark = 0
+            if ch not in " \t\r\n" and not (ch == ">" and self.quotes < self.fence_quotes):
+                self._leave_container()
             if ch == "\n":
-                if self.closing:
+                if self.closing or (self.bol and self.quotes < self.fence_quotes):
                     self.fence = None
-                elif self.bol and not self.fence:
+                if self.bol and not self.fence and not self.item:
                     self.span = 0  # blank line
-                self.closing = self.fence_line = False
+                self.closing = self.fence_line = self.quote_gap = False
                 self.bol = True
+                self.quotes = self.col = self.base = self.item = 0
+                i += 1
+            elif ch == ">" and self.bol and (not self.fence or self.quotes < self.fence_quotes):
+                self.quotes += 1
+                self.col += 1
+                self.base, self.item, self.quote_gap = self.col, 0, True
+                i += 1
+            elif self.bol and not self.fence and ch in "-*+0123456789":
+                self.mark = 1 if ch in "0123456789" else -1
+                self.col += 1
+                self.quote_gap = False
                 i += 1
             elif ch in "`~":
                 self.closing = False
-                self.run_char, self.run_len, self.run_bol = ch, 1, self.bol
+                indent = self.col - self.base - (self.fence_indent if self.fence else self.item)
+                # Under four columns of indentation closes a fence; up to four may follow a list marker.
+                self.run_char, self.run_len = ch, 1
+                self.run_bol = self.bol and (indent < 4 if self.fence else not self.item or indent <= 4)
                 self.bol = False
                 i += 1
             elif ch in " \t\r":
+                if self.bol and ch != "\r":
+                    self.col += 4 - self.col % 4 if ch == "\t" else 1
+                    self.base += self.quote_gap
+                    self.quote_gap = False
                 i += 1
             else:
                 self.bol = self.closing = False
+                if ch == "\\" and not self.fence and not self.span:
+                    self.escape = True
+                    i += 1
+                    continue
                 match = _MD_SPECIAL.search(text, i + 1)
                 i = match.start() if match else size
 
@@ -1243,6 +1340,10 @@ class MarkdownCodeTracker:
         """Whether the next (non-backtick, non-tilde) character lands inside a code span or fence."""
         if self.run_char:
             self._end_run()
+        if self.mark:
+            self.mark, self.bol = 0, False
+        self._leave_container()
+        self.escape = False
         return self.fence is not None or self.span > 0
 
 
@@ -1265,6 +1366,14 @@ class ToolCallParser:
     otherwise that </tool_call> was the close (at the natural end of the
     turn, or when the next <tool_call> shows up), and the text after it is
     parsed again.
+
+    mistral_deepseek accepts both [TOOL_CALLS][{"name": ..., "arguments": ...}] and the
+    Mistral v15 [TOOL_CALLS]name[ARGS]{...}. What follows the marker selects the form; a
+    head that is neither is released as text at once and the rest is scanned again. Any
+    frame, DeepSeek ones included, inside a Markdown code span or fence is an example and
+    stays text. After [ARGS], a JSON array or a "..." or '...' string is released whole,
+    so a marker inside it never opens a call; an object still open at an unquoted
+    [TOOL_CALLS] is released up to that marker.
     """
 
     def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
@@ -1295,6 +1404,7 @@ class ToolCallParser:
         if dialect == "chatml_qwen":
             self.frames.update([_BARE_FUNCTION])
             self.stray_close = _TOOL_FRAMES[dialect][1]
+        if dialect in ("chatml_qwen", "mistral_deepseek"):
             self.markdown = MarkdownCodeTracker()
         self.starts = [*self.frames, *filter(None, [self.stray_close])]
         # The selected schemas also define the allowed names for every dialect.
@@ -1322,6 +1432,9 @@ class ToolCallParser:
         self.pending = ""
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
+        # [TOOL_CALLS] frame phase: "name", "args", the bracket pair of the v15 value being scanned, or "" for the
+        # older JSON form.
+        self.mistral = ""
         self.deferred = None   # index in parts of an ambiguous </tool_call>
         self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
         self.dsml_await_boundary = False
@@ -1343,13 +1456,14 @@ class ToolCallParser:
                     break
         return size
 
-    def _content(self, text: str) -> dict:
+    def _content(self, text: str, markup: str | None = None) -> dict:
+        """Emit text. markup, when given, is what the Markdown tracker sees in its place."""
         if self.empty_marker:
             self.rejected += 1
             text = self.empty_marker + text
             self.empty_marker = ""
         if self.markdown is not None:
-            self.markdown.feed(text)
+            self.markdown.feed(text if markup is None else markup)
         if self.after_call and text and not text.isspace():
             self.after_call = False
         return {"content": text}
@@ -1361,21 +1475,27 @@ class ToolCallParser:
             return f"{self.filtered} tool call(s) excluded by tools or tool_choice"
         return None
 
-    def _json_end(self, text: str) -> int | None:
-        """Find the end of one untagged JSON object/list across arbitrary chunks."""
+    def _json_end(self, text: str, opens: str = "[{", closes: str = "]}") -> int | None:
+        """Find the end of one untagged JSON value across arbitrary chunks. Only opens/closes count as nesting.
+
+        A Mistral frame may be a malformed Python-style dict. Its '...' strings are skipped too, so that a bracket
+        or marker inside one never ends the frame; decoding then rejects the frame whole.
+        """
         for index, ch in enumerate(text):
             if self.quoted:
                 if self.escaped:
                     self.escaped = False
                 elif ch == "\\":
                     self.escaped = True
-                elif ch == '"':
+                elif ch == self.quoted:
                     self.quoted = False
-            elif ch == '"':
-                self.quoted = True
-            elif ch in "[{":
+                    if not self.depth:
+                        return index + 1  # a bare string
+            elif ch == '"' or (ch == "'" and (self.depth or ch in opens) and self.dialect == "mistral_deepseek"):
+                self.quoted = ch  # the character that ends the string
+            elif ch in opens:
                 self.depth += 1
-            elif ch in "]}":
+            elif ch in closes:
                 self.depth -= 1
                 if self.depth <= 0:
                     return index + 1
@@ -1472,12 +1592,16 @@ class ToolCallParser:
             if not _BARE_FUNCTION_NAME.match(body):
                 raise ValueError("invalid bare function name")
             return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
-        return _tool_call_functions(self.dialect, body, self.schemas, closed)
+        return _tool_call_functions(self.dialect, body, self.schemas, closed,
+                                    allow_mistral_v15=prefix == _TOOL_FRAMES["mistral_deepseek"][0])
 
     def _complete(self, end: str, closed: bool = True) -> list[dict]:
         prefix = self.start
         body = "".join(self.parts)
-        self.start = self.bare = ""
+        # The ```json fence of a DeepSeek frame and the strings of a JSON one are frame data: returned as text,
+        # they must not open Markdown code that hides a later call.
+        markup = prefix if self.dialect == "mistral_deepseek" and not self.mistral else None
+        self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1498,14 +1622,14 @@ class ToolCallParser:
                 if self.count > 0:
                     return []
                 return [self._content(body)] if body else []
-            return [self._content(prefix + body + end)]
+            return [self._content(prefix + body + end, markup)]
         if self.restrict_names:
             selected = [fn for fn in functions if fn["name"] in self.schemas]
             self.filtered += len(functions) - len(selected)
             if not selected:
                 if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
                     return [] if self.count > 0 else ([self._content(body)] if body else [])
-                return [self._content(prefix + body + end)]
+                return [self._content(prefix + body + end, markup)]
             functions = selected
         checked_missing: list[dict[str, Any]] = []
         for fn in functions:
@@ -1526,7 +1650,7 @@ class ToolCallParser:
                 self.rejected += 1
                 if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
                     return [self._content(body)] if body else []
-                return [self._content(prefix + body + end)]
+                return [self._content(prefix + body + end, markup)]
         self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
@@ -1547,6 +1671,76 @@ class ToolCallParser:
         self.start = self.bare = ""
         self.parts.clear()
         return self._content(held)
+
+    def _mistral_head(self, text: str) -> tuple[str | None, list[dict]]:
+        """Judge what follows [TOOL_CALLS]: (text still to process or None to wait for more, events)."""
+        marker = self.start
+        if self.mistral == "name":
+            text = "".join(self.parts) + text
+            self.parts.clear()
+            lead = _skip_space(text, 0)
+            again = text.startswith(marker, lead)
+            if lead < len(text) and not again and marker.startswith(text[lead:]):
+                self.parts.append(text)
+                return None, []
+            if lead < len(text) and text[lead] in "{[" and not again:
+                self.mistral = ""  # the JSON form
+                return text, []
+            stop = _BARE_NAME_CHARS.match(text, lead).end()
+            if lead <= _BARE_ARGS_SPACE_LIMIT and stop - lead <= _BARE_NAME_LIMIT:
+                if stop > lead and text.startswith(_MISTRAL_ARGS, stop):
+                    stop += len(_MISTRAL_ARGS)
+                    self.parts.append(text[:stop])
+                    self.mistral = "args"
+                    return text[stop:], []
+                if stop == len(text) or (stop > lead and _MISTRAL_ARGS.startswith(text[stop:])):
+                    self.parts.append(text)
+                    return None, []
+        else:
+            first = _skip_space(text, 0)
+            if first == len(text) or marker.startswith(text[first:]) and text[first:] != marker:
+                self.parts.append(text[:first])
+                self.pending = text[first:]
+                return None, []
+            pair = {"{": "{}", "[": "[]", '"': '""', "'": "''"}.get(text[first])
+            if pair and not text.startswith(marker, first):
+                self.mistral = pair
+                return text, []
+        # Neither form: return the held text and rescan what follows it for a later call.
+        self.mistral = ""
+        self.rejected += 1
+        return text, [self._release_bare("")]
+
+    def _mistral_value(self, text: str) -> tuple[str | None, list[dict]]:
+        """Scan the JSON value after [ARGS]; returns as _mistral_head does."""
+        marker, pair = self.start, self.mistral
+        cut = len(text)
+        if pair == "{}":  # only an object is a call, and only its frame can end early
+            cut = text.find(marker)
+            if cut < 0:
+                cut = len(text) - self._suffix(text, (marker,))
+        end = self._json_end(text[:cut], *pair)
+        if end is not None:
+            self.parts.append(text[:end])
+            if pair == "{}":
+                return text[end:], self._complete("")
+        else:
+            self.parts.append(text[:cut])
+            piece = text[cut:cut + len(marker)]
+            if not piece:
+                return None, []
+            if self.quoted:
+                # Argument text: inside a JSON string, or a '...' string of a Python-style dict.
+                self._json_end(piece, *pair)
+                self.parts.append(piece)
+                return text[cut + len(piece):], []
+            if piece != marker:
+                self.pending = piece
+                return None, []
+            end = cut
+        self.mistral = ""
+        self.rejected += 1
+        return text[end:], [self._release_bare("")]
 
     def feed(self, text: str) -> list[dict]:
         text, self.pending = self.pending + text, ""
@@ -1586,6 +1780,8 @@ class ToolCallParser:
                     continue
                 if self.dialect == "chatml_qwen" and start == _BARE_FUNCTION[0]:
                     self.bare = "name"
+                if self.dialect == "mistral_deepseek" and start == _TOOL_FRAMES["mistral_deepseek"][0]:
+                    self.mistral = "name"
                 self.start = start
                 self.depth = int(self.dialect == "generic_json")
                 self.quoted = self.escaped = False
@@ -1635,6 +1831,14 @@ class ToolCallParser:
                     break
                 events.append(self._release_bare(""))
                 continue  # rescan what followed the head
+            if self.mistral:
+                head = self.mistral in ("name", "args")
+                rest, released = self._mistral_head(text) if head else self._mistral_value(text)
+                events.extend(released)
+                if rest is None:
+                    break
+                text = rest
+                continue
             if self.dialect == "muse_atem" and self.start == _ATEM_INVOKE[0] and not self.parts and text:
                 if not text[0].isspace():
                     start = self.start
@@ -1827,7 +2031,7 @@ class ToolCallParser:
             return events
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
-        self.pending = self.start = self.bare = ""
+        self.pending = self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1857,6 +2061,38 @@ class Utf8StreamDecoder:
     def flush(self) -> str:
         self._clean = True
         return self._dec.decode(b"", final=True)
+
+
+class _ReasoningTokenCounter:
+    """Count the tokens that belong to returned reasoning, tags included, from the raw piece of every token.
+
+    It runs its own splitter, so text that a stop string holds back or joins does not change the count.
+    """
+
+    def __init__(self, splitter: Any) -> None:
+        self.count = 0
+        self._opener_tokens = 0  # uncounted tokens of an opening tag the splitter still holds
+        self._splitter = splitter
+        self._utf8 = Utf8StreamDecoder()
+
+    def _inside(self) -> bool:
+        sp = self._splitter
+        inside = sp.in_think if isinstance(sp, ThinkStreamSplitter) else getattr(sp, "kind", None) == "think"
+        return inside and not sp.suppress_thinking
+
+    def add(self, piece: bytes) -> None:
+        was_inside = self._inside()
+        held = getattr(self._splitter, "_lead_buf", "").lstrip()
+        text = self._utf8.push(piece)
+        reasoning, _ = self._splitter.push(text)
+        counted = bool(was_inside or self._inside() or reasoning)
+        if counted and held and (held + text).startswith(self._splitter._open_tag or "\0"):
+            self.count += self._opener_tokens
+        self.count += counted
+        now = getattr(self._splitter, "_lead_buf", "").lstrip()
+        if not held or now != held + text:
+            self._opener_tokens = 0  # no tag, or another one, is held now
+        self._opener_tokens += bool(now) and not counted
 
 
 class _StopStrings:
@@ -1900,25 +2136,34 @@ class _StopStrings:
 
 def _strip_leading_close_think(text: str) -> str:
     """Strip a stray leading </think> emitted after a prompt that already closed thinking."""
-    stripped = text.lstrip(" \t\r\n")
+    stripped = text.lstrip()
     if stripped.startswith("</think>"):
         return stripped[len("</think>"):].lstrip("\n")
     return text
 
 
 class ThinkStreamSplitter:
-    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
+    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas.
 
-    def __init__(self, in_think: bool, *, strip_leading_close: bool = False) -> None:
+    end_tag replaces </think>. With open_tag, a thinking block may also open as the first non-space text of the
+    output or after an earlier block. suppress_thinking drops the reasoning instead of returning it.
+    """
+
+    def __init__(self, in_think: bool, *, strip_leading_close: bool = False, open_tag: str | None = None,
+                 end_tag: str = "</think>", suppress_thinking: bool = False) -> None:
         self.in_think = in_think
+        self.suppress_thinking = suppress_thinking
         self._buf = ""
-        self._end_tag = "</think>"
+        self._open_tag = open_tag
+        self._end_tag = end_tag
         self._trim_answer_start = False
+        self._strip_close = strip_leading_close
         self._leading_close = strip_leading_close and not in_think
+        self._leading_open = open_tag is not None and not in_think
         self._lead_buf = ""
 
     def can_emit_plain_piece(self) -> bool:
-        return not self.in_think and not self._trim_answer_start and not self._leading_close
+        return not (self.in_think or self._trim_answer_start or self._leading_close or self._leading_open)
 
     def _answer(self, text: str) -> str:
         if self._trim_answer_start:
@@ -1927,65 +2172,86 @@ class ThinkStreamSplitter:
                 self._trim_answer_start = False
         return text
 
-    def _consume_leading_close(self, chunk: str) -> str:
-        self._lead_buf += chunk
-        stripped = self._lead_buf.lstrip(" \t\r\n")
-        if not stripped:
-            if len(self._lead_buf) >= 16:
-                out = self._lead_buf
-                self._lead_buf = ""
-                self._leading_close = False
-                return out
-            return ""
-        if stripped.startswith(self._end_tag):
-            rest = stripped[len(self._end_tag):]
-            self._lead_buf = ""
-            self._leading_close = False
-            self._trim_answer_start = True
-            return self._answer(rest)
-        if self._end_tag.startswith(stripped):
-            return ""
-        out = self._lead_buf
+    def _consume_leading(self, chunk: str, answer: list[str]) -> str:
+        """Hold leading whitespace and a possible tag until a stray close, an opener or answer text decides.
+
+        Returns the text that follows a tag. Whitespace beyond a bound joins answer while the tag is awaited.
+        """
+        buf = self._lead_buf + chunk
         self._lead_buf = ""
-        self._leading_close = False
-        return out
+        rest = buf.lstrip()  # any Unicode whitespace
+        excess = len(buf) - len(rest) - _BARE_ARGS_SPACE_LIMIT
+        if self._leading_open and excess > 0:
+            answer.append(self._answer(buf[:excess]))
+            buf = buf[excess:]
+        if self._leading_close and rest.startswith(self._end_tag):
+            self._leading_close = self._leading_open  # an opener or another stray close may still follow
+            self._trim_answer_start = True
+            return rest[len(self._end_tag):]
+        if self._leading_open and rest.startswith(self._open_tag):
+            self._leading_close = self._leading_open = self._trim_answer_start = False
+            self.in_think = True
+            return rest[len(self._open_tag):]
+        if rest:
+            waiting = ((self._leading_close and self._end_tag.startswith(rest))
+                       or (self._leading_open and self._open_tag.startswith(rest)))
+        else:
+            waiting = self._leading_open or len(buf) < 16
+        if waiting:
+            self._lead_buf = buf
+        else:
+            self._leading_close = self._leading_open = False
+            answer.append(self._answer(buf))
+        return ""
 
     def push(self, chunk: str) -> tuple[str, str]:
-        if not chunk:
-            return "", ""
-        if not self.in_think:
-            if self._leading_close:
-                return "", self._consume_leading_close(chunk)
-            return "", self._answer(chunk)
-        self._buf += chunk
-        idx = self._buf.find(self._end_tag)
-        if idx != -1:
-            rc = self._buf[:idx]
-            rest = self._buf[idx + len(self._end_tag):]
-            self._buf = ""
-            self.in_think = False
-            # Match the non-streaming split even when the separator spans tokens.
-            self._trim_answer_start = True
-            return rc, self._answer(rest)
-        # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
-        keep = len(self._end_tag) - 1
-        if len(self._buf) > keep:
-            emit = self._buf[:-keep]
-            self._buf = self._buf[-keep:]
-            return emit, ""
-        return "", ""
+        reasoning: list[str] = []
+        answer: list[str] = []
+        while chunk:
+            if self.in_think:
+                thought, closed, chunk = (self._buf + chunk).partition(self._end_tag)
+                self._buf = ""
+                if closed:
+                    self.in_think = False
+                    # Match the non-streaming split even when the separator spans tokens.
+                    self._trim_answer_start = True
+                    self._leading_open = self._open_tag is not None  # another block may follow
+                    self._leading_close = self._leading_open and self._strip_close
+                else:
+                    # Keep up to len(end_tag) - 1 trailing chars in case the tag spans two tokens
+                    keep = len(self._end_tag) - 1
+                    thought, self._buf = thought[:-keep], thought[-keep:]
+                if not self.suppress_thinking:
+                    reasoning.append(thought)
+            elif self._leading_close or self._leading_open:
+                chunk = self._consume_leading(chunk, answer)
+            else:
+                answer.append(self._answer(chunk))
+                break
+        return "".join(reasoning), "".join(answer)
 
     def flush(self) -> tuple[str, str]:
         if self._lead_buf:
             rem = self._lead_buf
             self._lead_buf = ""
-            self._leading_close = False
-            return "", rem
+            self._leading_close = self._leading_open = False
+            return "", self._answer(rem)
         if not self._buf:
             return "", ""
         rem = self._buf
         self._buf = ""
-        return (rem, "") if self.in_think else ("", rem)
+        if self.in_think:
+            return "" if self.suppress_thinking else rem, ""
+        return "", rem
+
+
+NEMOCHONK_MARKERS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", _MISTRAL_ARGS)
+
+
+def _make_nemochonk_splitter(started_in_think: bool, suppress_thinking: bool = False) -> ThinkStreamSplitter:
+    """NemoChonk output: an optional leading [THINK]...[/THINK] (opened by the prompt or the model), then the answer."""
+    return ThinkStreamSplitter(started_in_think, strip_leading_close=True, open_tag="[THINK]", end_tag="[/THINK]",
+                               suppress_thinking=suppress_thinking)
 
 
 INKLING_MARKERS = (
@@ -2970,11 +3236,19 @@ def _history_arguments(fn: dict) -> dict:
     args = fn.get("arguments", {})
     if isinstance(args, str):
         try:
-            args = json.loads(args)
+            args = _strict_json(args)
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
         except ValueError as exc:
             raise ChatRequestError("Tool call arguments must be a JSON object") from exc
     if not isinstance(args, dict):
         raise ChatRequestError("Tool call arguments must be a JSON object")
+    try:
+        json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+    except ValueError as exc:
+        raise ChatRequestError("Tool call arguments contain a non-finite number") from exc
     return args
 
 
@@ -3228,6 +3502,9 @@ def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_
     return segs
 
 
+_TOOL_MARK = "\x00ARCANEMARK"  # prefix of every ToolPrompt marker key
+
+
 def _check_tool_history(req: dict, messages: list[dict]) -> bool:
     """Reject legacy function calls and misplaced tool fields. True if the messages have tool calls or results."""
     if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
@@ -3308,6 +3585,25 @@ def _precheck_tools(req: dict, messages: list[dict]) -> None:
             _check_tool_result(m)
 
 
+def _order_tool_results(messages: list[dict], out: list[dict]) -> None:
+    """Sort each run of tool results in out (parallel to messages) into the order of the calls they answer.
+
+    [TOOL_RESULTS] carries no call ID, so order is the only thing that pairs a result with its call.
+    """
+    ids: list[Any] = []
+    start = 0
+    for _, group in itertools.groupby(messages, key=lambda m: m.get("role")):
+        run = list(group)
+        end = start + len(run)
+        if run[0].get("role") == "assistant":
+            ids = [call.get("id") for m in run for call in m.get("tool_calls") or []]
+        elif run[0].get("role") == "tool":
+            rank = {cid: i for i, cid in enumerate(ids) if cid}
+            out[start:end] = sorted(out[start:end], key=lambda m: rank.get(m.get("tool_call_id"), len(ids)))
+            ids = []
+        start = end
+
+
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
@@ -3320,11 +3616,13 @@ class ToolPrompt:
         self.muse_tools: list[dict] = []
         # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
         self.dsml_tools: list[dict] = []
+        # mistral_deepseek on a nemochonk worker: the declared tools that format_chat_segments renders itself.
+        self.mistral_tools: list[dict] | None = None
 
     def marker(self, text: str) -> str:
         if not text:
             return ""
-        key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
+        key = _TOOL_MARK + uuid.uuid4().hex + "\x00"
         self.markers[key] = text
         return key
 
@@ -3360,6 +3658,8 @@ class ToolPrompt:
             body = "[" + name + "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")]"
         elif self.dialect == "inkling2":
             body = _tool_json({"name": name, "args": args})
+        elif left == "[TOOL_CALLS]" and _MISTRAL_ARGS in self.template:
+            body = name + mark(_MISTRAL_ARGS) + _tool_json(args)
         elif left == "[TOOL_CALLS]":
             body = "[" + body + "]"
         elif left == "<｜tool▁call▁begin｜>":
@@ -3418,6 +3718,10 @@ class ToolPrompt:
         # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
         dsml = self.dialect == "deepseek_dsml"
         dsml_native = dsml and arch == "deepseek41"
+        # Mistral v15 templates write [TOOL_CALLS]name[ARGS]{...} per call, not one JSON list. NemoChonk also gets
+        # its tool list and results in the template's own turns, see _format_nemochonk_segments.
+        mistral_v15 = self.dialect == "mistral_deepseek" and (_MISTRAL_ARGS in self.template or arch == "nemochonk")
+        nemochonk_native = self.dialect == "mistral_deepseek" and arch == "nemochonk"
         out = []
         id_names = {}
         for msg in messages:
@@ -3435,7 +3739,16 @@ class ToolPrompt:
                         if not isinstance(cid, str):
                             raise ChatRequestError("Tool call IDs must be strings")
                         id_names[cid] = fn["name"]
-                    if self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
+                    if mistral_v15:
+                        # The template writes an argument string as it is; args above only validated it.
+                        raw = fn.get("arguments")
+                        raw = raw if isinstance(raw, str) else _template_tojson(args)
+                        try:
+                            raw.encode("utf-8", "strict")
+                        except UnicodeEncodeError as exc:
+                            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+                        rendered.append(self.marker("[TOOL_CALLS]") + fn["name"] + self.marker(_MISTRAL_ARGS) + raw)
+                    elif self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
                         entry = {"name": fn["name"], "arguments": args}
                         if cid is not None:
                             entry["id"] = cid
@@ -3450,7 +3763,7 @@ class ToolPrompt:
                         rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
                     elif dsml_calls:
                         rendered = [self.marked(_dsml_calls_segments(dsml_calls))]
-                    elif rendered and self.dialect == "mistral_deepseek":
+                    elif rendered and self.dialect == "mistral_deepseek" and not mistral_v15:
                         rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
                     content = m.get("content") or ""
                     if isinstance(content, list):
@@ -3471,6 +3784,14 @@ class ToolPrompt:
                     m["name"] = name
                 elif dsml_native:
                     pass  # a <tool_result> block of the merged user turn
+                elif nemochonk_native:
+                    # Bare [TOOL_RESULTS]content[/TOOL_RESULTS]. Text and content parts stay as sent; other JSON is
+                    # written as JSON text.
+                    content = m["content"]
+                    if not isinstance(content, str) and not (isinstance(content, list) and all(
+                            isinstance(p, str) or (isinstance(p, dict) and isinstance(p.get("type"), str))
+                            for p in content)):
+                        m["content"] = _template_tojson(content)
                 elif dsml:
                     # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
                     content = m.get("content")
@@ -3513,6 +3834,20 @@ class ToolPrompt:
             out.append(m)
         if muse_native:
             return out  # Keep ATEM history and multimodal results structured until image marking.
+        if nemochonk_native:
+            _order_tool_results(messages, out)
+            if names:
+                self.mistral_tools = list(tools)
+                if choice != "auto":  # The template has no tool_choice; the default renders the tool list alone.
+                    head = out[0] if out and out[0].get("role") in ("system", "developer") else None
+                    content = head.get("content") if head else None
+                    if head is None:
+                        out.insert(0, {"role": "system", "content": instruction})
+                    elif isinstance(content, list):
+                        out[0] = {**head, "content": [*content, {"type": "text", "text": "\n\n" + instruction}]}
+                    else:
+                        out[0] = {**head, "content": content + "\n\n" + instruction if content else instruction}
+            return out
         if names and dsml:
             # The template has no tool_choice; the default (auto) renders the tool list alone.
             note = "" if choice == "auto" else instruction
@@ -3807,6 +4142,65 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
     if effort is not None:
         return effort
     return "off"
+
+
+# The efforts of the NemoChonk template's [MODEL_SETTINGS] block, and the accepted aliases.
+_NEMOCHONK_EFFORTS = {
+    "minimal": "low", "low": "low", "medium": "high", "high": "high", "on": "high", "enabled": "high", "true": "high",
+    "yes": "high", "1": "high", "xhigh": "max", "max": "max",
+}
+
+
+def _resolve_nemochonk_thinking(req: dict[str, Any], json_cmd: bytes | None) -> tuple[str, str, bool]:
+    """(mode, effort, suppress) for one chat request.
+
+    mode is how the prompt ends: "open" ([THINK]), "closed" ([THINK][/THINK]) or "auto" (the bare template, where the
+    model decides). effort is the low|high|max of [MODEL_SETTINGS]. suppress drops reasoning written anyway. An
+    explicit enable_thinking/thinking switch wins over reasoning_effort, as in _resolve_reasoning_effort.
+
+    With no switch and no effort, "auto" deliberately sends effort "low" where the template defaults to "high": it
+    keeps ordinary coding and tool turns fast. Ask for "high" with reasoning_effort or enable_thinking.
+    """
+    closed = ("closed", "low", True)
+    if json_cmd is not None:
+        return closed
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    reasoning = req.get("reasoning")
+    enabled: bool | None = None
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        if source.get(key) is not None:
+            enabled = _parse_thinking_flag(source[key], key)
+            break
+    effort: str | None = None
+    for raw in (ctk.get("reasoning_effort"), req.get("reasoning_effort"),
+                reasoning.get("effort") if isinstance(reasoning, dict) else None):
+        if raw is None or not str(raw).strip():
+            continue
+        level = str(raw).strip().lower()  # True/False and 0/1 spell the switch names
+        if level in _THINKING_EFFORT_OFF:
+            enabled = False if enabled is None else enabled
+        elif level in _THINKING_EFFORT_ON:
+            enabled = True if enabled is None else enabled
+            effort = _NEMOCHONK_EFFORTS[level]
+        else:
+            raise ChatRequestError(f"Unsupported reasoning_effort {raw!r}; expected none/off/disabled/0 or "
+                                   "minimal/low/medium/high/xhigh/max/on/1")
+        break
+    if enabled is None and str(req.get("model") or "").lower().endswith("-chat"):
+        enabled = False
+    if enabled is None:
+        return "auto", "low", False
+    return ("open", effort or "high", False) if enabled else closed
+
+
+def _nemochonk_json_schema(json_cmd: bytes | None) -> dict[str, Any] | None:
+    """The json_schema entry of [MODEL_SETTINGS] for a J command of _parse_structured_output, as in the template."""
+    if json_cmd is None:
+        return None
+    schema = json_cmd.partition(b"J schema_hex ")[2]
+    return json.loads(bytes.fromhex(schema.decode("ascii"))) if schema else {
+        "anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
@@ -4292,6 +4686,123 @@ def _qwen35_chat_framing(value: str) -> str:
     return value
 
 
+def _format_nemochonk_segments(
+    messages: list[dict[str, Any]],
+    effort: str,
+    think_mode: str,
+    tools: list[dict] | None,
+    msg_text: Callable[[dict[str, Any]], str],
+    json_schema: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """The NemoChonk GGUF's chat_template (mistral_common v15, text subset) as (text, allow_special) pairs.
+
+    Consecutive user or assistant messages are one turn, their texts joined by a blank line; an assistant turn ends
+    with all its tool calls and one </s>. Tool results stand outside [INST]. The tool list and [MODEL_SETTINGS]
+    precede the first user turn. Adjacent texts share one segment, so the ids equal those of the flat string.
+    The template has no generation prompt: think_mode "open" appends [THINK], "closed" an empty [THINK][/THINK].
+    A final assistant message with prefix=true is continued instead: no </s> and no think tail follow it.
+    """
+    if think_mode not in ("open", "closed", "auto"):
+        raise ValueError(f"unknown NemoChonk think mode {think_mode!r}")
+    segs: list[tuple[str, bool]] = [("<s>", True)]
+
+    def text(body: str) -> None:
+        if body and not segs[-1][1]:
+            segs[-1] = (segs[-1][0] + body, False)
+        elif body:
+            segs.append((body, False))
+
+    def block(tag: str, body: str) -> None:
+        segs.append((f"[{tag}]", True))
+        text(body)
+        segs.append((f"[/{tag}]", True))
+
+    def role_of(m: dict[str, Any]) -> str:
+        role = str(m.get("role") or "user")
+        return "system" if role == "developer" else role
+
+    first_user = True
+    continued = in_think = False  # the prompt ends in an unfinished assistant turn / in its open [THINK]
+    for role, group in itertools.groupby(messages, key=role_of):
+        turn = list(group)
+        continued = in_think = False
+        if role == "system":
+            for m in turn:
+                block("SYSTEM_PROMPT", msg_text(m))
+        elif role == "user":
+            if first_user:
+                first_user = False
+                if tools:
+                    specs = []
+                    for tool in tools:
+                        fn = tool.get("function", tool)
+                        specs.append({"type": "function", "function": {
+                            "name": fn["name"], "description": fn.get("description") or "",
+                            "parameters": fn.get("parameters") or {}}})
+                    block("AVAILABLE_TOOLS", "[" + ", ".join(map(_template_tojson, specs)) + "]")
+                settings = {} if json_schema is None else {"json_schema": json_schema}
+                block("MODEL_SETTINGS", _template_tojson({**settings, "reasoning_effort": effort}))
+            block("INST", "\n\n".join(filter(None, map(msg_text, turn))))
+        elif role == "assistant":
+            # Runs of ["text", body] and ["think" | "open", thought] per message; "open" has no [/THINK].
+            runs: list[list[list[str]]] = []
+            calls = ""
+            for m in turn:
+                run: list[list[str]] = []
+                thought = m.get("reasoning_content") or m.get("reasoning")
+                if isinstance(thought, str) and thought:
+                    run.append(["think", thought])
+                content = m.get("content")
+                for part in content if isinstance(content, list) else [content]:
+                    if isinstance(part, dict) and part.get("type") == "thinking":
+                        if not isinstance(part.get("thinking"), str):
+                            raise ChatRequestError("A thinking content part needs a thinking string")
+                        run.append(["think" if part.get("closed", True) else "open", part["thinking"]])
+                        continue
+                    # ToolPrompt appended this message's calls to its text. They belong at the end of the whole turn.
+                    body, mark, call = msg_text({"content": [part] if isinstance(content, list) else part}).partition(
+                        _TOOL_MARK)
+                    calls += mark + call
+                    if body and run and run[-1][0] == "text":
+                        run[-1][1] += body
+                    elif body:
+                        run.append(["text", body])
+                runs.append(run)
+            flat = [item for run in runs for item in run]
+            if flat and all(kind == "text" for kind, _ in flat):
+                flat[-1][1] = flat[-1][1].rstrip(" ")
+            after_text = False
+            for run in runs:
+                sep = "\n\n" if after_text else ""
+                for kind, body in run:
+                    after_text = kind == "text"
+                    if after_text:
+                        text(sep + body)
+                    else:
+                        segs.append(("[THINK]", True))
+                        text(body)
+                        if kind == "think":
+                            segs.append(("[/THINK]", True))
+                    sep = ""
+            text(calls)
+            continued = turn[-1].get("prefix") is True
+            in_think = continued and not calls and bool(flat) and flat[-1][0] == "open"
+            if not continued:
+                segs.append(("</s>", True))
+        elif role == "tool":
+            for m in turn:
+                block("TOOL_RESULTS", msg_text(m))
+        else:
+            raise ChatRequestError(f"Unsupported NemoChonk message role {role!r}")
+    if continued:
+        return segs, ["</s>"], in_think
+    if think_mode != "auto":
+        segs.append(("[THINK]", True))
+        if think_mode == "closed":
+            segs.append(("[/THINK]", True))
+    return segs, ["</s>"], think_mode == "open"
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -4300,13 +4811,18 @@ def format_chat_segments(
     reasoning_effort: str | None = None,
     preserve_thinking: bool = True,
     qwen35_chat_framing: str = "preserve",
+    *,
+    mistral_tools: list[dict] | None = None,
+    nemochonk_think_mode: str = "auto",
+    nemochonk_json_schema: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
     """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
 
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
     qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
-    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing.
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing, and only
+    nemochonk uses mistral_tools and the nemochonk_* arguments (see _format_nemochonk_segments).
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -4342,6 +4858,11 @@ def format_chat_segments(
             {"reasoning_effort": reasoning_effort} if reasoning_effort is not None
             else {"enable_thinking": bool(enable_thinking)})
         return _format_deepseek41_segments(messages, thinking=thinking, budget=budget)
+
+    if arch == "nemochonk":
+        level = _NEMOCHONK_EFFORTS.get(str(reasoning_effort or "").strip().lower(), "high" if enable_thinking else "low")
+        return _format_nemochonk_segments(messages, level, nemochonk_think_mode, mistral_tools, _msg_text,
+                                          nemochonk_json_schema)
 
     if arch == "phi3":
         for m in messages:
@@ -5623,6 +6144,8 @@ def _deepseek41_slot_cap() -> tuple[int, str]:
 
 
 def max_slots_for(arch: str) -> int:
+    if arch == "nemochonk":
+        return 1  # NemoChonkGraph keeps one sequence; b70_engine refuses --slots > 1
     return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
@@ -7799,19 +8322,38 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
+# Matches b70_engine.cpp's --spec 1..3 guard for nemochonk (NemoChonkGraph::kDefaultSpec = 3, kMaxSpec = 5 internally).
+NEMOCHONK_MTP_SPEC_MAX = 3
+
+
+def draft_spec_max(arch: str) -> int:
+    """Largest --spec accepted with --draft (the spec_max of validate_inkling_args)."""
+    return (MUSE_DFLASH_SPEC_MAX if arch == "muse-glimmer"
+            else NEMOCHONK_MTP_SPEC_MAX if arch == "nemochonk" else 7)
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot) or the
-    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot)."""
+    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot), the
+    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot) or the NemoChonk MTP GGUF (--spec 1..3,
+    1, 2 or 4 cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 or LFM2.5 MoE DSpark"
-            f" drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1 or LFM2.5 MoE"
-            f" (lfm2moe) model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 / NemoChonk MTP / DeepSeek-V4.1 or"
+            f" LFM2.5 MoE DSpark drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1,"
+            f" LFM2.5 MoE (lfm2moe) or NemoChonk model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
+
+
+def validate_nemochonk_args(arch: str, draft: str, dflash: str, spec: int | None, mtp: int) -> None:
+    """NemoChonk drafts only with --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]; b70_engine refuses the rest."""
+    if arch != "nemochonk":
+        return
+    if mtp > 0:
+        raise ValueError(f"NemoChonk does not take --mtp {mtp}; use --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]")
+    if spec is not None and not (draft or dflash):
+        raise ValueError(f"NemoChonk --spec {spec} needs --draft <mtp-NemoChonk-*.gguf>")
 
 
 def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
@@ -7822,6 +8364,8 @@ def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec
         return f"dspark(k={mtp})"
     if spec_kind == "lookup":
         return f"lookup(k={mtp})"
+    if spec_kind == "nemochonk-mtp":
+        return f"nemochonk-mtp(k={mtp or dflash_spec})"
     return f"{mtp}{'+adaptive' if mtp_adaptive else ''}"
 
 
@@ -8091,6 +8635,397 @@ def _validated_park_timeout(timeout_s: float) -> float:
     return float(timeout_s)
 
 
+class VramBudgetExceededError(RuntimeError):
+    """Raised before launching b70_engine when estimated model + KV + workspace exceeds VRAM budget."""
+
+    def __init__(self, message: str, *, estimate: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.estimate = dict(estimate)
+
+
+_OOM_STDERR_MARKERS = (
+    "out of memory",
+    "out_of_device_memory",
+    "out_of_host_memory",
+    "ur_result_error_out_of",
+    "ze_result_error_out_of",
+    "std::bad_alloc",
+    "bad_alloc",
+    "failed to allocate",
+    "cannot allocate",
+    "vram",
+)
+
+
+def _classify_engine_startup_failure(rc: int | None, stderr_lines: list[str]) -> str:
+    """Build an actionable diagnostic when b70_engine exits before @@READY (never silently swallow OOM)."""
+    tail = [ln.strip() for ln in stderr_lines if ln and ln.strip()][-8:]
+    joined_low = "\n".join(tail).lower()
+    is_oom = any(marker in joined_low for marker in _OOM_STDERR_MARKERS)
+    reason = "out_of_vram" if is_oom else "startup_crash"
+    rc_str = str(rc) if rc is not None else "unknown"
+    msg = f"b70_engine exited before @@READY (rc={rc_str}, reason={reason})"
+    if tail:
+        snippet = " | ".join(tail[-3:])
+        if len(snippet) > 480:
+            snippet = snippet[-480:]
+        msg += f": {snippet}"
+    return msg
+
+
+def _gguf_kv_dims(path: Path) -> dict[str, Any]:
+    """Read GGUF architecture + KV-cache geometry (scalar or per-layer array) for VRAM estimation."""
+    scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    read_u64 = struct.Struct("<Q").unpack_from
+    info: dict[str, Any] = {}
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return info
+        version, _, fields = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            return info
+        pos = 24
+        max_meta_end = min(len(data), 64 * 1024 * 1024)
+        for _ in range(fields):
+            if pos + 12 > max_meta_end:
+                break
+            klen, = read_u64(data, pos)
+            pos += 8
+            if klen > 256 or pos + klen + 4 > max_meta_end:
+                break
+            key_b = data[pos:pos + klen]
+            pos += klen
+            kind, = struct.unpack_from("<I", data, pos)
+            pos += 4
+            is_arr = kind == 9
+            count = 1
+            if is_arr:
+                if pos + 12 > max_meta_end:
+                    break
+                kind, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+            key_s: str | None = None
+            if (key_b == b"general.architecture"
+                    or key_b.endswith((b".block_count", b".embedding_length", b".attention.head_count",
+                                       b".attention.head_count_kv", b".attention.key_length",
+                                       b".attention.value_length", b".attention.key_length_swa",
+                                       b".attention.value_length_swa", b".attention.sliding_window",
+                                       b".attention.sliding_window_pattern", b".attention.shared_kv_layers"))):
+                key_s = key_b.decode("utf-8", errors="replace")
+            if kind == 8:
+                if not is_arr and key_s is not None:
+                    if pos + 8 > max_meta_end:
+                        break
+                    slen, = read_u64(data, pos)
+                    pos += 8
+                    if slen > 4096 or pos + slen > max_meta_end:
+                        break
+                    info[key_s] = data[pos:pos + slen].decode("utf-8", errors="replace")
+                    pos += slen
+                else:
+                    if count > 2_000_000:
+                        break
+                    for _ in range(count):
+                        if pos + 8 > max_meta_end:
+                            return info
+                        slen, = read_u64(data, pos)
+                        if slen > max_meta_end - (pos + 8):
+                            return info
+                        pos += 8 + slen
+            elif kind < len(scalar_sizes) and scalar_sizes[kind]:
+                elem_sz = scalar_sizes[kind]
+                total_sz = count * elem_sz
+                if pos + total_sz > max_meta_end:
+                    break
+                if key_s is not None and kind in _GGUF_INTEGER_KINDS:
+                    fmt = _GGUF_INTEGER_KINDS[kind]
+                    if not is_arr:
+                        info[key_s], = struct.unpack_from(fmt, data, pos)
+                    elif count <= 512:
+                        info[key_s] = [struct.unpack_from(fmt, data, pos + i * elem_sz)[0] for i in range(count)]
+                elif key_s is not None and kind == 7:  # bool or bool array
+                    if not is_arr:
+                        info[key_s] = bool(data[pos])
+                    elif count <= 512:
+                        info[key_s] = [bool(data[pos + i]) for i in range(count)]
+                pos += total_sz
+            else:
+                break
+    return info
+
+
+def _total_gguf_weight_bytes(model_path: Path) -> int:
+    """Sum file size across split GGUF shards (*-00001-of-0000N.gguf) or return single-file size."""
+    try:
+        size = model_path.stat().st_size
+    except OSError:
+        return 0
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", model_path.name, re.IGNORECASE)
+    if not m:
+        return size
+    prefix, _, total_s = m.groups()
+    total = int(total_s)
+    if total <= 1 or total > 64:
+        return size
+    acc = 0
+    for idx in range(1, total + 1):
+        shard = model_path.parent / f"{prefix}-{idx:05d}-of-{total_s}.gguf"
+        try:
+            acc += shard.stat().st_size
+        except OSError:
+            return size
+    return acc
+
+
+def _safetensors_dir_vram_meta(model_dir: Path) -> tuple[int, dict[str, Any]] | None:
+    """Sum *.safetensors (or *.bin) weights and read config.json KV geometry for safetensors directories."""
+    weight_files = sorted(model_dir.glob("*.safetensors"))
+    if not weight_files:
+        weight_files = sorted(model_dir.glob("*.bin"))
+    total_bytes = 0
+    for wf in weight_files:
+        with suppress(OSError):
+            if wf.is_file():
+                total_bytes += wf.stat().st_size
+    if total_bytes < 1024:
+        return None
+    cfg_path = model_dir / "config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
+        except (OSError, ValueError):
+            cfg = {}
+    arch = str(cfg.get("model_type") or "safetensors").lower()
+    n_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 0)
+    n_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or 0)
+    n_kv = int(cfg.get("num_key_value_heads") or n_heads or 0)
+    n_embd = int(cfg.get("hidden_size") or cfg.get("n_embd") or 0)
+    hd = int(cfg.get("head_dim") or (n_embd // n_heads if n_heads > 0 and n_embd > 0 else 128))
+    swa_w = int(cfg.get("sliding_window") or 0)
+    meta: dict[str, Any] = {
+        "general.architecture": arch,
+        f"{arch}.block_count": max(1, n_layers) if n_layers > 0 else 1,
+        f"{arch}.embedding_length": n_embd,
+        f"{arch}.attention.head_count": n_heads,
+        f"{arch}.attention.head_count_kv": n_kv,
+        f"{arch}.attention.key_length": hd,
+        f"{arch}.attention.value_length": hd,
+    }
+    if swa_w > 0:
+        meta[f"{arch}.attention.sliding_window"] = swa_w
+    layer_types = cfg.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        meta[f"{arch}.attention.sliding_window_pattern"] = [
+            isinstance(t, str) and "sliding" in t.lower() for t in layer_types
+        ]
+    return total_bytes, meta
+
+
+def estimate_model_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Estimate per-card VRAM requirement (GiB) from GGUF or safetensors directory before spawning b70_engine.
+
+    Returns None when model_path is missing or lacks readable weight/config metadata (e.g. unit-test stubs).
+    """
+    path = Path(model_path)
+    if path.is_dir():
+        st_res = _safetensors_dir_vram_meta(path)
+        if st_res is None:
+            return None
+        raw_bytes, meta = st_res
+    elif path.is_file():
+        try:
+            raw_bytes = _total_gguf_weight_bytes(path)
+            if raw_bytes < 1024:
+                return None
+            meta = _gguf_kv_dims(path)
+        except (OSError, ValueError, struct.error):
+            return None
+    else:
+        return None
+    arch = str(meta.get("general.architecture") or "").lower()
+    if not arch:
+        return None
+    n_layers = meta.get(f"{arch}.block_count")
+    if not isinstance(n_layers, int) or n_layers <= 0:
+        return None
+
+    n_heads_raw = meta.get(f"{arch}.attention.head_count", 0)
+    n_embd = meta.get(f"{arch}.embedding_length", 0)
+    kv_heads_raw = meta.get(f"{arch}.attention.head_count_kv", n_heads_raw)
+    default_hd = (n_embd // n_heads_raw) if (isinstance(n_embd, int) and isinstance(n_heads_raw, int) and n_heads_raw > 0) else 128
+    k_len = int(meta.get(f"{arch}.attention.key_length") or default_hd)
+    v_len = int(meta.get(f"{arch}.attention.value_length") or k_len)
+    k_len_swa = int(meta.get(f"{arch}.attention.key_length_swa") or k_len)
+    v_len_swa = int(meta.get(f"{arch}.attention.value_length_swa") or k_len_swa)
+    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
+    swa_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
+    shared_kv = int(meta.get(f"{arch}.attention.shared_kv_layers") or 0)
+    owner_layers = max(1, n_layers - max(0, shared_kv))
+
+    kv_low = (kv or "f16").strip().lower()
+    if kv_low in ("q8", "q8_0", "int8"):
+        bytes_per_elem = 1.0 + (2.0 / 32.0)  # int8 + 1 fp16 scale per 32 elems
+    elif kv_low in ("fp4", "q4", "q4_0"):
+        bytes_per_elem = 0.5 + (2.0 / 32.0)
+    else:
+        bytes_per_elem = 2.0
+
+    tp_n = max(1, int(tp))
+    slots_n = max(1, int(slots))
+    ctx_n = max(1, int(ctx))
+
+    def _is_swa_layer(idx: int) -> bool:
+        if swa_window <= 0:
+            return False
+        if isinstance(swa_pat, list) and idx < len(swa_pat):
+            return bool(swa_pat[idx])
+        if isinstance(swa_pat, int) and swa_pat > 1:
+            return ((idx + 1) % swa_pat) != 0
+        if arch == "gemma4":
+            return ((idx + 1) % 6) != 0
+        return False
+
+    def _kv_heads_for(idx: int) -> int:
+        if isinstance(kv_heads_raw, list) and idx < len(kv_heads_raw):
+            return max(0, int(kv_heads_raw[idx]))
+        return max(0, int(kv_heads_raw or 0))
+
+    # Current mirrored ring reserves 2 * next_pow2(W + 256) rows and only activates for slots==1 & tp==1.
+    mirrored_rows = 0
+    if swa_ring and swa_window > 0 and slots_n == 1 and tp_n == 1:
+        cap = 1
+        while cap < swa_window + 256:
+            cap <<= 1
+        mirrored_rows = 2 * cap
+
+    kv_linear_bytes = 0.0
+    kv_ideal_swa_bytes = 0.0
+    swa_owner_count = 0
+    global_owner_count = 0
+    for l in range(owner_layers):
+        kvh = _kv_heads_for(l)
+        if kvh <= 0:
+            continue
+        is_swa = _is_swa_layer(l)
+        kd = k_len_swa if is_swa else k_len
+        vd = v_len_swa if is_swa else v_len
+        row_bytes = kvh * (kd + vd) * bytes_per_elem
+        if is_swa:
+            swa_owner_count += 1
+            actual_rows = mirrored_rows if (mirrored_rows > 0 and mirrored_rows < ctx_n) else (slots_n * ctx_n)
+            ideal_rows = slots_n * min(ctx_n, swa_window)
+            kv_linear_bytes += actual_rows * row_bytes
+            kv_ideal_swa_bytes += ideal_rows * row_bytes
+        else:
+            global_owner_count += 1
+            kv_linear_bytes += (slots_n * ctx_n) * row_bytes
+            kv_ideal_swa_bytes += (slots_n * ctx_n) * row_bytes
+
+    draft_bytes = 0
+    if draft_path:
+        dp = Path(draft_path)
+        if dp.is_file():
+            draft_bytes = _total_gguf_weight_bytes(dp)
+
+    gib = float(1024 ** 3)
+    weights_gib = (raw_bytes + draft_bytes) / gib
+    kv_gib = kv_linear_bytes / gib
+    ideal_kv_gib = kv_ideal_swa_bytes / gib
+    swa_linear_waste_gib = max(0.0, kv_gib - ideal_kv_gib)
+    workspace_gib = 0.65 + 0.05 * slots_n
+    per_card_weights_gib = weights_gib / tp_n
+    per_card_kv_gib = kv_gib / tp_n
+    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib
+    kv_per_slot_gib = (kv_gib / slots_n) / tp_n
+    return {
+        "arch": arch,
+        "layers": n_layers,
+        "kv_owner_layers": owner_layers,
+        "swa_owner_layers": swa_owner_count,
+        "global_owner_layers": global_owner_count,
+        "swa_window": swa_window,
+        "ctx": ctx_n,
+        "slots": slots_n,
+        "kv": kv_low,
+        "tp": tp_n,
+        "weights_gib": round(weights_gib, 3),
+        "kv_gib": round(kv_gib, 3),
+        "ideal_swa_kv_gib": round(ideal_kv_gib, 3),
+        "swa_linear_waste_gib": round(swa_linear_waste_gib, 3),
+        "workspace_gib": round(workspace_gib, 3),
+        "required_per_card_gib": round(required_gib, 3),
+        "kv_per_slot_per_card_gib": round(kv_per_slot_gib, 4),
+    }
+
+
+def _parse_vram_budget_gib_from_env(env: Mapping[str, str]) -> float | None:
+    """Resolve an explicit per-card VRAM budget (GiB) from B70_VRAM_BUDGET_MIB or B70_VRAM_CAP_MIB."""
+    for name in ("B70_VRAM_BUDGET_MIB", "B70_VRAM_CAP_MIB"):
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            continue
+        first = raw.split(",")[0].strip()
+        try:
+            mib = float(first)
+        except ValueError:
+            continue
+        if math.isfinite(mib) and mib > 0:
+            return mib / 1024.0
+    return None
+
+
+def check_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    vram_budget_gib: float | None = None,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Verify estimated per-card VRAM fits vram_budget_gib; raise VramBudgetExceededError if not."""
+    est = estimate_model_vram_budget(
+        model_path, ctx=ctx, slots=slots, kv=kv, tp=tp, swa_ring=swa_ring, draft_path=draft_path,
+    )
+    if est is None:
+        return None
+    if vram_budget_gib is None:
+        return est
+    budget = float(vram_budget_gib)
+    est["available_per_card_gib"] = round(budget, 3)
+    per_slot = est["kv_per_slot_per_card_gib"] + 0.05
+    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65)
+    max_fit = max(0, int(headroom // per_slot)) if per_slot > 0 and headroom > 0 else 0
+    est["max_fitting_slots"] = max_fit
+    if est["required_per_card_gib"] > budget:
+        waste_note = (
+            f" (SWA linear allocation adds +{est['swa_linear_waste_gib']:.2f} GiB over bounded window={est['swa_window']})"
+            if est["swa_linear_waste_gib"] >= 0.25 else ""
+        )
+        raise VramBudgetExceededError(
+            f"Pre-load VRAM budget exceeded for {est['arch']}: need ~{est['required_per_card_gib']:.2f} GiB/card "
+            f"(weights={est['weights_gib']:.2f} GiB, kv={est['kv_gib']:.2f} GiB for {slots}x{ctx} {est['kv']}, "
+            f"workspace={est['workspace_gib']:.2f} GiB) > available {budget:.2f} GiB/card; "
+            f"estimated max fitting slots={max_fit}{waste_note}",
+            estimate=est,
+        )
+    return est
+
+
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
@@ -8208,8 +9143,9 @@ class EngineWorker:
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
-        spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
+        spec_max = draft_spec_max(gguf_architecture(gguf))
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
+        validate_nemochonk_args(gguf_architecture(gguf), draft, dflash, dflash_spec, mtp)
         validate_lookup_args(lookup, slots, dflash, draft, mtp)
         card_spec = cards.strip() if cards.strip() else str(card)
         validate_minicpmo_omni_args(
@@ -8368,12 +9304,28 @@ class EngineWorker:
         self.ready = False
         self._startup_cancel = startup_cancel
         _check_startup(startup_cancel)
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        preflight_mode = (proc_env.get("B70_VRAM_PREFLIGHT") or "auto").strip().lower()
+        if preflight_mode not in ("0", "false", "off", "no"):
+            budget_gib = _parse_vram_budget_gib_from_env(proc_env)
+            if budget_gib is not None:
+                check_vram_budget(
+                    gguf,
+                    ctx=ctx,
+                    slots=self.slots,
+                    kv=kv,
+                    tp=self.requested_tp,
+                    vram_budget_gib=budget_gib,
+                    swa_ring=_env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False),
+                    draft_path=draft or None,
+                )
         self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stderr=subprocess.PIPE,
             env=proc_env,
             text=False,
             bufsize=0,
@@ -8381,6 +9333,7 @@ class EngineWorker:
             # must stay alive to finish queued work and accept its Q command cleanly.
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
         )
+        self._start_stderr_tee()
         try:
             assert self.proc.stdin and self.proc.stdout
             self._in_fd = self.proc.stdin.fileno()
@@ -8406,13 +9359,46 @@ class EngineWorker:
                 print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
             raise
 
+    def _start_stderr_tee(self) -> None:
+        """Forward child stderr live to sys.stderr while retaining a bounded tail for OOM/crash diagnostics."""
+        err_stream = getattr(self.proc, "stderr", None)
+        if err_stream is None or not callable(getattr(err_stream, "readline", None)):
+            return
+        tail = self._stderr_tail
+
+        def _pump() -> None:
+            try:
+                while True:
+                    raw = err_stream.readline()
+                    if not isinstance(raw, (bytes, bytearray)) or not raw:
+                        break
+                    text = raw.decode("utf-8", errors="replace")
+                    tail.append(text.rstrip("\r\n"))
+                    with suppress(Exception):
+                        sys.stderr.write(text)
+                        sys.stderr.flush()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_pump, name=f"engine-stderr-{self.card_spec}", daemon=True)
+        self._stderr_thread = t
+        t.start()
+
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
         self._supports_park = False
+        self.supports_logprobs = False
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
-                raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
+                rc = self.proc.poll()
+                if rc is None and callable(getattr(self.proc, "wait", None)):
+                    with suppress(Exception):
+                        rc = self.proc.wait(timeout=2.0)
+                if self._stderr_thread is not None:
+                    with suppress(Exception):
+                        self._stderr_thread.join(timeout=0.5)
+                raise RuntimeError(_classify_engine_startup_failure(rc, list(self._stderr_tail)))
             line = raw_line.decode("utf-8", errors="replace").strip()
             fields = line.split()
             if fields and fields[0] == "@@CAP":
@@ -8431,6 +9417,8 @@ class EngineWorker:
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
+                self.supports_logprobs = self.capabilities.get("logprobs") == "1"
+                self.supports_wc_batch = self.capabilities.get("wc_batch") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
@@ -9472,6 +10460,46 @@ class EngineWorker:
             raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
         return next_tok
 
+    def wide_chunk_batch_step(self, items: list[tuple[int, int, list[int], bool]]) -> list[int]:
+        """WCB (#242 P0-2): pack S distinct slots' prompt chunks (sum(M_i) <= 256) into one pass.
+
+        Wire format:  WCB <S> <slot>:<pos0>:<0|1>:<tok,tok,...> ...
+        Reply format: @@WCBOK <n0>,<n1>,... <ms>   (-1 where want=0)
+        """
+        if not items:
+            return []
+        seen_slots: set[int] = set()
+        total_rows = 0
+        parts: list[str] = []
+        for slot, pos0, tokens, need in items:
+            if not tokens:
+                raise ValueError("WCB chunk needs at least one token")
+            if slot in seen_slots:
+                raise ValueError(f"WCB duplicate slot {slot}")
+            seen_slots.add(slot)
+            total_rows += len(tokens)
+            if total_rows > 256:
+                raise ValueError(f"WCB total tokens {total_rows} exceeds 256")
+            toks = ",".join(str(int(t)) for t in tokens)
+            parts.append(f"{int(slot)}:{int(pos0)}:{int(bool(need))}:{toks}")
+        cmd = f"WCB {len(items)} {' '.join(parts)}\n".encode("ascii")
+        reply = _exchange_line(self, cmd)
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WCBOK":
+            raise WorkerError(f"Unexpected slot-chunk-batch reply: {line!r}")
+        try:
+            elapsed_ms = float(fields[2])
+            if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+                raise ValueError("non-finite elapsed_ms")
+            next_toks = [int(t) for t in fields[1].split(",")]
+        except ValueError as exc:
+            raise WorkerError(f"Malformed slot-chunk-batch reply: {line!r}") from exc
+        if len(next_toks) != len(items) or any(
+                tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(next_toks, items)):
+            raise WorkerError(f"Invalid slot-chunk-batch reply: {line!r}")
+        return next_toks
+
     def wide_restore_prefix(self, slot: int, tokens: list[int], lcp_hint: int = 0) -> tuple[int, int]:
         """WR (Wave-25C): restore a wide slot's longest cached prefix and arm LCP checkpointing."""
         if len(tokens) < 2:
@@ -10234,11 +11262,15 @@ class EngineWorker:
             self._close_stdout_deferred = True
             return
         stdout = getattr(self.proc, "stdout", None)
+        stderr = getattr(self.proc, "stderr", None)
         if reaped:
             self._close_stdout_deferred = False
             if stdout is not None:
                 with suppress(Exception):
                     stdout.close()
+            if stderr is not None and stderr is not sys.stderr:
+                with suppress(Exception):
+                    stderr.close()
         with self._abort_lock:
             abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
             self._abort_r = self._abort_w = None
@@ -10492,6 +11524,19 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #242 P0-2: WCB packs S >= 2 slots' under-filled prompt chunks (sum(M_i) <= 256) in one pass;
+        # S=1 and full-chunk (>= _wcb_slot_rem_cap) long-prompt interiors stay on WC to keep M=256 XMX flash-attn.
+        self._wc_batch = (
+            caps.get("wc_batch") == "1"
+            and self._prefill_chunk > 0
+            and _env_flag_enabled("B70_WIDE_WCB", True)
+        )
+        self._wcb_max_rows = min(256, max(1, self._prefill_chunk))
+        try:
+            raw_rem_cap = int(os.environ.get("B70_WIDE_WCB_MAX_SLOT_REM", str(self._wcb_max_rows)))
+        except ValueError:
+            raw_rem_cap = self._wcb_max_rows
+        self._wcb_slot_rem_cap = max(2, raw_rem_cap)
         # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
         self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
@@ -10507,6 +11552,9 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_tokens = 0
         self.total_wide_chunk_steps = 0
         self.total_wide_chunk_tokens = 0
+        self.total_wide_wcb_steps = 0
+        self.total_wide_wcb_slots = 0
+        self.total_wide_wcb_tokens = 0
         self.total_wide_cache_restored_tokens = 0
         self.max_batch_seen = 0
         self.max_wide_slot_id_seen = -1
@@ -10876,11 +11924,18 @@ class ContinuousBatchScheduler:
                 else:
                     plain.append(req)
 
-            chunk_req = self._pick_chunk(plain)
-            if chunk_req is not None:
-                plain.remove(chunk_req)
+            chunk_batch = self._pick_chunk_batch(plain)
+            chunk_req: _BatchRequest | None = None
+            if len(chunk_batch) >= 2:
+                for req in chunk_batch:
+                    plain.remove(req)
+            else:
+                chunk_batch = []
+                chunk_req = self._pick_chunk(plain)
+                if chunk_req is not None:
+                    plain.remove(chunk_req)
             if self._chunk_only_prefill or self._wide_cache:
-                # Keep multi-token prefillers on WC so they do not waste 1-token WN ticks or advance past pos=0 before WR.
+                # Keep multi-token prefillers on WC/WCB so they do not waste 1-token WN ticks or advance past pos=0 before WR.
                 plain = [req for req in plain
                          if not (req.phase == "prefill" and len(req.prompt_ids) - req.prompt_idx >= 2)]
 
@@ -10891,15 +11946,26 @@ class ContinuousBatchScheduler:
                 if self._wide_sampling and self._sync_slot_sampling():
                     speculative = [req for req in speculative if self._active.get(req.slot) is req]
                     plain = [req for req in plain if self._active.get(req.slot) is req]
+                    if chunk_batch:
+                        chunk_batch = [req for req in chunk_batch if self._active.get(req.slot) is req]
+                        if len(chunk_batch) == 1:
+                            chunk_req = chunk_batch[0]
+                            chunk_batch = []
                     if chunk_req is not None and self._active.get(chunk_req.slot) is not chunk_req:
                         chunk_req = None
-                # All eligible decoders share one WM, then at most one slot's prompt
-                # chunk (WC), then at most one W/WN before the next admission round.
+                # All eligible decoders share one WM, then prompt chunks (WCB for >=2 slots or WC for S=1),
+                # then at most one W/WN before the next admission round.
                 if speculative:
                     batch = [req for req in speculative if not req.cancel_event.is_set()]
                     if batch:
                         self._step(batch, True)
-                if chunk_req is not None and not chunk_req.cancel_event.is_set():
+                if chunk_batch:
+                    live_batch = [req for req in chunk_batch if not req.cancel_event.is_set()]
+                    if len(live_batch) >= 2:
+                        self._chunk_batch_step(live_batch)
+                    elif len(live_batch) == 1:
+                        self._chunk_step(live_batch[0])
+                elif chunk_req is not None and not chunk_req.cancel_event.is_set():
                     self._chunk_step(chunk_req)
                 if plain:
                     batch = [req for req in self._prioritize_plain(plain) if not req.cancel_event.is_set()]
@@ -11376,6 +12442,210 @@ class ContinuousBatchScheduler:
             i = j
         return min(best_l, max_hint) if best_l >= self._BURST_LCP_MIN_PREFIX else 0
 
+    def _pick_chunk_batch(self, plain: list[_BatchRequest]) -> list[_BatchRequest]:
+        """Select >=2 under-filled prefill slots for one fair round-robin WCB pass (sum(M_i) <= _wcb_max_rows).
+
+        Returns [] when wc_batch=0, when fewer than 2 eligible slots remain (leaving S=1 and full-chunk
+        >= _wcb_slot_rem_cap long-prompt interiors on WC so they keep M=256 XMX flash-attn), or while
+        an active wide_cache LCP leader is checkpointing a shared prefix for peers to restore.
+        """
+        if not self._wc_batch:
+            return []
+        candidates = [
+            req for req in plain
+            if req.phase == "prefill" and not req.cancel_event.is_set()
+            and 2 <= (len(req.prompt_ids) - req.prompt_idx) < self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+        ]
+        if len(candidates) < 2:
+            return []
+        has_full_chunk_peer = any(
+            req.phase == "prefill" and not req.cancel_event.is_set()
+            and (len(req.prompt_ids) - req.prompt_idx) >= self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+            for req in plain
+        )
+        if has_full_chunk_peer:
+            cand_rows = sum(min(len(r.prompt_ids) - r.prompt_idx, self.worker.ctx - r.pos) for r in candidates)
+            if cand_rows < self._wcb_max_rows:
+                return []
+        if self._wide_cache and any(r.wr_checked and r.lcp_target > r.pos for r in candidates):
+            return []
+        ordered = sorted(candidates, key=lambda req: (req.slot <= self._chunk_cursor, req.slot))
+        chosen = ordered[: self._wcb_max_rows]
+        self._leader_streak = 0
+        self._chunk_cursor = chosen[-1].slot
+        return chosen
+
+    @staticmethod
+    def _allocate_wcb_rows(rem_counts: list[int], budget: int) -> list[int]:
+        """Fair water-filling row allocation across S slots with sum(alloc) <= budget and every alloc_i >= 1."""
+        s = len(rem_counts)
+        if s == 0 or budget < s:
+            return []
+        alloc = [0] * s
+        remaining_budget = budget
+        active = list(range(s))
+        while active and remaining_budget > 0:
+            share = max(1, remaining_budget // len(active))
+            next_active: list[int] = []
+            progressed = False
+            for idx in active:
+                if remaining_budget <= 0:
+                    break
+                want_more = rem_counts[idx] - alloc[idx]
+                if want_more <= 0:
+                    continue
+                give = min(want_more, share, remaining_budget)
+                alloc[idx] += give
+                remaining_budget -= give
+                progressed = True
+                if alloc[idx] < rem_counts[idx]:
+                    next_active.append(idx)
+            if not progressed:
+                break
+            active = next_active
+        return alloc
+
+    def _probe_wide_cache(self, req: _BatchRequest) -> bool:
+        """Run one-time WR prefix-cache probe for req when wide_cache is enabled. Returns False if stopped/cancelled."""
+        if not (self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2):
+            return True
+        wr_tokens = req.prompt_ids[:self.worker.ctx]
+        if len(wr_tokens) >= 2:
+            if (len(req.prompt_ids) >= self._LONG_PROMPT
+                    and self._burst_coalesce_s > 0.0
+                    and not req.cancel_event.is_set() and not self._stopped):
+                with self._cond:
+                    if (not self._has_started_active_slot(req)
+                            and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
+                        deadline = time.monotonic() + self._burst_coalesce_s
+                        while True:
+                            if (self._stopped or req.cancel_event.is_set()
+                                    or self._has_started_active_slot(req)
+                                    or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._cond.wait(timeout=rem)
+            if self._stopped:
+                return False
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return False
+            lcp_hint = self._compute_burst_lcp_hint(req)
+            try:
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            except RuntimeError:
+                # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                    raise
+                self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                self._cone_dirty_slots.discard(req.slot)
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            self._cone_dirty_slots.discard(req.slot)
+        else:
+            restored, lcp_target = 0, 0
+        req.wr_checked = True
+        req.pos = restored
+        req.prompt_idx = restored
+        req.restored_tokens = restored
+        req.lcp_target = lcp_target
+        req.out_queue.put(("prefill", restored))
+        if restored > 0:
+            with self._cond:
+                self.total_wide_cache_restored_tokens += restored
+        if req.cancel_event.is_set():
+            self._cancel_active(req.slot)
+            return False
+        return True
+
+    def _chunk_batch_step(self, batch: list[_BatchRequest]) -> None:
+        """Execute one WCB call across >=2 distinct prefill slots and advance every slot fairly."""
+        if self._wide_cache:
+            for req in batch:
+                if not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
+                    if not self._probe_wide_cache(req):
+                        if self._stopped:
+                            return
+                        continue
+                    # If this slot became an LCP leader, let WC checkpoint the shared prefix first
+                    # before probing sibling slots so they can WR-restore it on the next tick.
+                    if req.lcp_target > req.pos:
+                        self._chunk_step(req)
+                        return
+
+        rem_counts: list[int] = []
+        valid_reqs: list[_BatchRequest] = []
+        for req in batch:
+            if req.cancel_event.is_set() or self._active.get(req.slot) is not req:
+                continue
+            rem = min(len(req.prompt_ids) - req.prompt_idx, self.worker.ctx - req.pos)
+            if req.lcp_target > req.pos:
+                rem = min(rem, req.lcp_target - req.pos)
+            if rem >= 1:
+                valid_reqs.append(req)
+                rem_counts.append(rem)
+        if len(valid_reqs) == 1:
+            self._chunk_step(valid_reqs[0])
+            return
+        if len(valid_reqs) < 2:
+            return
+        allocs = self._allocate_wcb_rows(rem_counts, self._wcb_max_rows)
+        items: list[tuple[int, int, list[int], bool]] = []
+        finals: list[bool] = []
+        for req, n in zip(valid_reqs, allocs):
+            final = req.prompt_idx + n >= len(req.prompt_ids)
+            tokens = req.prompt_ids[req.prompt_idx : req.prompt_idx + n]
+            items.append((req.slot, req.pos, tokens, final))
+            finals.append(final)
+            self._cone_dirty_slots.discard(req.slot)
+
+        next_toks = self.worker.wide_chunk_batch_step(items)
+
+        total_rows = sum(allocs)
+        output_tokens = 0
+        max_slot = -1
+        for req, n, final, next_tok in zip(valid_reqs, allocs, finals, next_toks):
+            req.pos += n
+            req.prompt_idx += n
+            max_slot = max(max_slot, req.slot)
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+            elif not final:
+                if req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+            else:
+                req.phase = "decode"
+                if next_tok in req.stop_ids:
+                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    self._release_slot(req.slot)
+                else:
+                    req.cur_tok = next_tok
+                    req.gen_count += 1
+                    req.out_queue.put(("tok", next_tok))
+                    output_tokens += 1
+                    if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                        req.out_queue.put(("done", ("length", req.gen_count)))
+                        self._release_slot(req.slot)
+
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += total_rows
+            self.total_wide_prefill_positions += total_rows
+            self.total_wide_output_tokens += output_tokens
+            self.total_wide_chunk_steps += 1
+            self.total_wide_chunk_tokens += total_rows
+            self.total_wide_wcb_steps += 1
+            self.total_wide_wcb_slots += len(valid_reqs)
+            self.total_wide_wcb_tokens += total_rows
+            self.max_batch_seen = max(self.max_batch_seen, len(valid_reqs))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot)
+
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
         """Give LCP leaders and late WR probes bounded priority over round-robin WC."""
         if self._prefill_chunk <= 0:
@@ -11420,57 +12690,8 @@ class ContinuousBatchScheduler:
         return max(0, end - (req.pos + n))
 
     def _chunk_step(self, req: _BatchRequest) -> None:
-        if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
-            wr_tokens = req.prompt_ids[:self.worker.ctx]
-            if len(wr_tokens) >= 2:
-                if (len(req.prompt_ids) >= self._LONG_PROMPT
-                        and self._burst_coalesce_s > 0.0
-                        and not req.cancel_event.is_set() and not self._stopped):
-                    with self._cond:
-                        if (not self._has_started_active_slot(req)
-                                and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
-                            deadline = time.monotonic() + self._burst_coalesce_s
-                            while True:
-                                if (self._stopped or req.cancel_event.is_set()
-                                        or self._has_started_active_slot(req)
-                                        or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
-                                    break
-                                rem = deadline - time.monotonic()
-                                if rem <= 0:
-                                    break
-                                self._cond.wait(timeout=rem)
-                if self._stopped:
-                    return
-                if req.cancel_event.is_set():
-                    self._cancel_active(req.slot)
-                    return
-                lcp_hint = self._compute_burst_lcp_hint(req)
-                try:
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                except RuntimeError:
-                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
-                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
-                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
-                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
-                        raise
-                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
-                    self._cone_dirty_slots.discard(req.slot)
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                self._cone_dirty_slots.discard(req.slot)
-            else:
-                restored, lcp_target = 0, 0
-            req.wr_checked = True
-            req.pos = restored
-            req.prompt_idx = restored
-            req.restored_tokens = restored
-            req.lcp_target = lcp_target
-            req.out_queue.put(("prefill", restored))
-            if restored > 0:
-                with self._cond:
-                    self.total_wide_cache_restored_tokens += restored
-            if req.cancel_event.is_set():
-                self._cancel_active(req.slot)
-                return
+        if not self._probe_wide_cache(req):
+            return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -11546,6 +12767,10 @@ class ContinuousBatchScheduler:
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "wide_chunk_steps": self.total_wide_chunk_steps,
                 "wide_chunk_tokens": self.total_wide_chunk_tokens,
+                "wide_wcb": self._wc_batch,
+                "wide_wcb_steps": self.total_wide_wcb_steps,
+                "wide_wcb_slots": self.total_wide_wcb_slots,
+                "wide_wcb_tokens": self.total_wide_wcb_tokens,
                 "wide_prefill_chunk": self._prefill_chunk,
                 "wide_prefill_burst_chunk": self._prefill_burst_chunk,
                 "wide_cache": self._wide_cache,
@@ -11555,6 +12780,36 @@ class ContinuousBatchScheduler:
                 "wide_slot_packing": self._pack_slots,
                 "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
             }
+
+    def slot_states(self, *, model_name: str = "", replica_index: int = 0,
+                    id_offset: int = 0) -> list[dict[str, Any]]:
+        """Return llama-server-compatible per-slot telemetry snapshot under the scheduler lock."""
+        n_slots = max(1, int(getattr(self.worker, "slots", 1)))
+        n_ctx = int(getattr(self.worker, "ctx", 0))
+        spec_on = bool(getattr(self.worker, "wide_mtp", False) or getattr(self.worker, "mtp", 0) > 0)
+        with self._cond:
+            active_snap = {slot: (req.pos, req.phase, req.gen_count, req.max_tokens)
+                           for slot, req in self._active.items()}
+        out: list[dict[str, Any]] = []
+        for s in range(n_slots):
+            info = active_snap.get(s)
+            is_proc = info is not None
+            pos, phase, gen_count, max_tok = info if info is not None else (0, "idle", 0, -1)
+            out.append({
+                "id": id_offset + s,
+                "id_task": s if is_proc else -1,
+                "n_ctx": n_ctx,
+                "speculative": spec_on,
+                "is_processing": is_proc,
+                "state": 1 if is_proc else 0,
+                "pos": pos,
+                "phase": phase,
+                "generated_tokens": gen_count,
+                "replica": replica_index,
+                "model": model_name,
+                "params": {"n_predict": max_tok if is_proc else -1},
+            })
+        return out
 
     def close(self) -> None:
         with self._cond:
@@ -11986,6 +13241,39 @@ class ReplicaPool:
             **({"host_cache_budget": host_cache_budget_payload}
                if host_cache_budget_payload is not None else {}),
         }
+
+    def slots_snapshot(self, model_name: str = "") -> list[dict[str, Any]]:
+        """Aggregate llama-server-compatible /slots entries across all replicas."""
+        slots_out: list[dict[str, Any]] = []
+        offset = 0
+        with self.lock:
+            reps = list(self.replicas)
+        for r in reps:
+            n_slots = max(1, int(getattr(r.engine, "slots", 1)))
+            if r.scheduler is not None and callable(getattr(r.scheduler, "slot_states", None)):
+                slots_out.extend(r.scheduler.slot_states(model_name=model_name, replica_index=r.index,
+                                                         id_offset=offset))
+            else:
+                busy = r.in_flight > 0
+                spec_on = bool(getattr(r.engine, "mtp", 0) > 0 or getattr(r.engine, "dflash_spec", 0) > 0)
+                for s in range(n_slots):
+                    is_proc = busy and s == 0
+                    slots_out.append({
+                        "id": offset + s,
+                        "id_task": 0 if is_proc else -1,
+                        "n_ctx": int(getattr(r.engine, "ctx", 0)),
+                        "speculative": spec_on,
+                        "is_processing": is_proc,
+                        "state": 1 if is_proc else 0,
+                        "pos": 0,
+                        "phase": "processing" if is_proc else "idle",
+                        "generated_tokens": 0,
+                        "replica": r.index,
+                        "model": model_name,
+                        "params": {"n_predict": -1},
+                    })
+            offset += n_slots
+        return slots_out
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
         engine = replica.engine
@@ -13797,9 +15085,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
                     help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
                     "1..4 for Gemma-4 or Qwen3.5-family MTP, "
-                    "1..5 for DeepSeek-V4.1 DSpark; default 5)")
+                    "1..5 for DeepSeek-V4.1 DSpark; default 5, 1..3 for NemoChonk MTP (default 3))")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
-                    "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
+                    "compatible Qwen3.5-family dense nextn drafter, DeepSeek-V4.1 DSpark drafter, or NemoChonk MTP GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
@@ -13822,8 +15110,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
                     help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
     ap.add_argument("--allow-private-network", action="store_true",
+                    default=_env_flag_enabled("ARCANE_ALLOW_PRIVATE_NETWORK", False),
                     help="Let the exact --cors-origins pages reach this server from a public site "
-                         "(Chrome Private Network Access); refused with --cors-origins '*'")
+                         "(Chrome Private Network Access; refused with --cors-origins '*'; env ARCANE_ALLOW_PRIVATE_NETWORK=1)")
     ap.add_argument("--auth-token-file", default="", metavar="PATH",
                     help="Require the pairing token in this file as Authorization: Bearer or X-Arcane-Pair-Token. "
                          "A missing file is created with mode 0600. ARCANE_STUDIO_TOKEN takes precedence")
@@ -14654,6 +15943,7 @@ class _ResponsesStream:
         self._open_index = -1
         self._open_id = ""
         self._open_buf: list[str] = []
+        self._space = ""  # whitespace written while no message item was open
 
     def event(self, name: str, data: dict[str, Any]) -> None:
         payload = {"type": name, "sequence_number": self.seq, **data}
@@ -14723,10 +16013,15 @@ class _ResponsesStream:
             "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0, "delta": delta,
         })
 
-    def text(self, delta: str) -> None:
+    def text(self, delta: str, *, final: bool = False) -> None:
         if not delta:
             return
         if self._open_kind != "message":
+            # Whitespace alone opens no message item: around tool calls the non-streaming response has none either.
+            self._space += delta
+            if self._space.isspace() and not final:
+                return
+            delta, self._space = self._space, ""
             self._close_open()
             self._open_kind = "message"
             self._open_index = len(self.output)
@@ -14787,6 +16082,11 @@ class _ResponsesStream:
         *,
         reasoning_tokens: int = 0,
     ) -> None:
+        space, self._space = self._space, ""
+        kinds = {item["type"] for item in self.output}
+        if "message" in kinds or "function_call" not in kinds:
+            # Whitespace after prose, or the whole answer. Around calls alone the non-streaming response drops it too.
+            self.text(space, final=True)
         self._close_open()
         incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
         status = "incomplete" if incomplete is not None else "completed"
@@ -15043,6 +16343,127 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
             # An explicitly timed post-first interval carries its own matching count.
             event.update(timings)
     return event
+
+
+def _llama_timings_obj(
+    clock: _GenerationClock,
+    prompt_tokens: int,
+    eval_count: int,
+    cached_tokens: int | None,
+    native_prefill: bool,
+    observer: _PrefillObserver | None = None,
+) -> dict[str, Any]:
+    """Build a llama.cpp-compatible `timings` object strictly from observed clock timestamps."""
+    end = clock.end if clock.end is not None else time.perf_counter_ns()
+    cache_n = int(cached_tokens or 0)
+    prompt_n = max(0, int(prompt_tokens) - cache_n)
+    out: dict[str, Any] = {
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "prompt_ms": 0.0,
+        "prompt_per_token_ms": 0.0,
+        "prompt_per_second": 0.0,
+        "predicted_n": max(0, int(eval_count)),
+        "predicted_ms": 0.0,
+        "predicted_per_token_ms": 0.0,
+        "predicted_per_second": 0.0,
+    }
+    if clock.gen_start is None:
+        return out
+    boundary = clock.prefill_end if native_prefill and clock.prefill_end is not None else clock.first_token
+    if boundary is None:
+        boundary = end
+    if clock.gen_start <= boundary <= end:
+        prompt_ms = (boundary - clock.gen_start) / 1_000_000.0
+        receipt = observer.receipt if observer is not None else None
+        if receipt is not None:
+            fed_words = receipt[0].split()
+            if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(prompt_tokens).encode()]:
+                w_ns = _worker_ns(fed_words[3])
+                if w_ns > 0:
+                    prompt_ms = w_ns / 1_000_000.0
+        out["prompt_ms"] = round(prompt_ms, 4)
+        if prompt_n > 0 and prompt_ms > 0.0:
+            out["prompt_per_token_ms"] = round(prompt_ms / prompt_n, 4)
+            out["prompt_per_second"] = round(prompt_n * 1000.0 / prompt_ms, 4)
+        pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
+        pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
+        out["predicted_ms"] = round(pred_ms, 4)
+        if eval_count > 0 and pred_ms > 0.0:
+            out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
+            out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
+    return out
+
+
+def _parse_logprobs_request(req: Mapping[str, Any], *, is_chat: bool) -> tuple[bool, int]:
+    """Validate OpenAI logprobs / top_logprobs parameters cleanly across chat and text completions."""
+    raw_lp = req.get("logprobs")
+    raw_top = req.get("top_logprobs")
+    if is_chat:
+        if raw_lp is not None and type(raw_lp) is not bool:
+            raise ChatRequestError("logprobs must be a boolean for /v1/chat/completions")
+        want = bool(raw_lp)
+        if raw_top is not None:
+            if type(raw_top) is not int or not 0 <= raw_top <= 20:
+                raise ChatRequestError("top_logprobs must be an integer between 0 and 20")
+            if not want:
+                raise ChatRequestError("top_logprobs requires logprobs=true")
+            return True, raw_top
+        return want, 0
+    # /v1/completions accepts null, bool, or integer 0..5.
+    if raw_lp is None or raw_lp is False:
+        return False, 0
+    if raw_lp is True:
+        return True, 1
+    if type(raw_lp) is int and 0 <= raw_lp <= 5:
+        return True, raw_lp
+    raise ChatRequestError("logprobs must be an integer between 0 and 5 (or boolean/null) for /v1/completions")
+
+
+def _format_openai_logprobs(
+    records: list[dict[str, Any]],
+    *,
+    is_chat: bool,
+) -> dict[str, Any]:
+    """Format observed per-token logprob records into OpenAI chat or text-completion schema."""
+    if is_chat:
+        content = []
+        for rec in records:
+            tok_str = str(rec.get("token", ""))
+            top_list = [
+                {
+                    "token": str(t.get("token", "")),
+                    "logprob": float(t.get("logprob", 0.0)),
+                    "bytes": list(str(t.get("token", "")).encode("utf-8")),
+                }
+                for t in (rec.get("top_logprobs") or ())
+            ]
+            content.append({
+                "token": tok_str,
+                "logprob": float(rec.get("logprob", 0.0)),
+                "bytes": list(tok_str.encode("utf-8")),
+                "top_logprobs": top_list,
+            })
+        return {"content": content}
+    tokens: list[str] = []
+    token_logprobs: list[float] = []
+    top_logprobs: list[dict[str, float]] = []
+    text_offset: list[int] = []
+    offset = 0
+    for rec in records:
+        tok_str = str(rec.get("token", ""))
+        tokens.append(tok_str)
+        token_logprobs.append(float(rec.get("logprob", 0.0)))
+        top_map = {str(t.get("token", "")): float(t.get("logprob", 0.0)) for t in (rec.get("top_logprobs") or ())}
+        top_logprobs.append(top_map)
+        text_offset.append(offset)
+        offset += len(tok_str)
+    return {
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    }
 
 
 _GENERATION_PATHS = frozenset({
@@ -15340,7 +16761,8 @@ class _RealtimeTurn:
                 stop_strs = ["<|eot|>", "<|end_of_text|>"]
             else:
                 segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
-                                                                 qwen35_chat_framing=framing or "preserve")
+                                                                 qwen35_chat_framing=framing or "preserve",
+                                                                 nemochonk_think_mode="closed")
                 # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
                 # branch, not a model name or a mention of <think> in the history renderer.
                 if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
@@ -15387,9 +16809,9 @@ class _RealtimeTurn:
         splitter: Any = ThinkStreamSplitter(in_think)
         if arch in INKLING2_ARCHS:
             marker_ids, splitter = inkling_marker_ids(tok, worker=eng), InklingStreamSplitter()
-        elif arch == "muse-glimmer":
-            splitter = MuseStreamSplitter()
-            for marker in ("<|start|>", "<|message|>", "<|eom|>"):
+        elif arch in ("muse-glimmer", "nemochonk"):
+            splitter = MuseStreamSplitter() if arch == "muse-glimmer" else _make_nemochonk_splitter(in_think)
+            for marker in ("<|start|>", "<|message|>", "<|eom|>") if arch == "muse-glimmer" else NEMOCHONK_MARKERS:
                 ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                 if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                     marker_ids[ids[0]] = marker
@@ -16194,7 +17616,7 @@ def make_http_handler(
         if native:
             thinking = native == "muse-glimmer" or native in NATIVE_THINKING_FAMILIES
         else:
-            thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
+            thinking = arch in INKLING2_ARCHS or arch in ("deepseek41", "nemochonk") or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
         # Images are either converted to text on the primary's helper path
         # or registered on the destination engine. A mixed pool must be safe
@@ -16260,7 +17682,7 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
-                allowed = "Content-Type, Authorization"
+                allowed = "Content-Type, Authorization, X-Client-Request-Id, X-Request-Id"
                 req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
@@ -16273,7 +17695,7 @@ def make_http_handler(
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
                     allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
-                exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                exposed = ("X-Request-Id, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
                            "X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, "
                            "X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, "
@@ -16736,6 +18158,71 @@ def make_http_handler(
                 return
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if path == "/props":
+                if registry is not None:
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    ready_ent = next((e for e in entries_list if e.state == "ready" and e.pool is not None), None)
+                    p_eng = ready_ent.pool.primary.engine if ready_ent is not None else None
+                    m_alias = ready_ent.spec.id if ready_ent is not None else (entries_list[0].spec.id if entries_list else "")
+                    tpl_s = (ready_ent.chat_template or "") if ready_ent is not None else ""
+                    tot_slots = sum(int(getattr(e.pool.primary.engine, "slots", 1))
+                                    for e in entries_list if e.state == "ready" and e.pool is not None)
+                    n_ctx_v = int(getattr(p_eng, "ctx", 0)) if p_eng is not None else 0
+                    vis_ok = bool(vision_helper is not None or (p_eng is not None and _vision_enabled(p_eng)))
+                    aud_ok = bool(audio_helper)
+                else:
+                    phealth_p = pool.health_summary()
+                    ready_p = phealth_p.get("ready_replicas")
+                    if ready_p is None:
+                        ready_p = int(ReplicaPool._usable(pool.primary))
+                    feats_p = client_features(phealth_p, ready_p)["client_capabilities"]
+                    m_alias = model_name
+                    tpl_s = chat_template or ""
+                    tot_slots = int(phealth_p.get("total_slots", getattr(primary_eng, "slots", 1)))
+                    n_ctx_v = int(getattr(primary_eng, "ctx", 0))
+                    vis_ok = bool(feats_p.get("vision", False))
+                    aud_ok = bool(feats_p.get("audio_input", False))
+                self._json(200, {
+                    "default_generation_settings": {
+                        "n_ctx": n_ctx_v,
+                        "params": {"n_predict": -1},
+                    },
+                    "total_slots": tot_slots,
+                    "model_path": m_alias,
+                    "model_alias": m_alias,
+                    "chat_template": tpl_s,
+                    "modalities": {"vision": vis_ok, "audio": aud_ok},
+                    "build_info": f"arcane-{ARCANE_API_VERSION}",
+                })
+                return
+            if path == "/slots":
+                if registry is not None:
+                    entries_slots: list[dict[str, Any]] = []
+                    offset = 0
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    for ent in entries_list:
+                        if ent.state == "ready" and ent.pool is not None and callable(getattr(ent.pool, "slots_snapshot", None)):
+                            snap = ent.pool.slots_snapshot(model_name=ent.spec.id)
+                            for item in snap:
+                                item["id"] = offset
+                                offset += 1
+                            entries_slots.extend(snap)
+                    self._json(200, entries_slots)
+                    return
+                if callable(getattr(pool, "slots_snapshot", None)):
+                    self._json(200, pool.slots_snapshot(model_name=model_name))
+                else:
+                    n_slots = max(1, int(getattr(primary_eng, "slots", 1)))
+                    self._json(200, [{
+                        "id": s, "id_task": -1, "n_ctx": int(getattr(primary_eng, "ctx", 0)),
+                        "speculative": bool(getattr(primary_eng, "mtp", 0) > 0),
+                        "is_processing": False, "state": 0, "pos": 0, "phase": "idle",
+                        "generated_tokens": 0, "replica": 0, "model": model_name,
+                        "params": {"n_predict": -1},
+                    } for s in range(n_slots)])
                 return
             if registry is not None and path in ("/health", "/v1/models", "/api/tags"):
                 self._studio_get(path)
@@ -17669,7 +19156,10 @@ def make_http_handler(
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
+            tokenize_ep = path == "/tokenize"
+            apply_template_ep = path == "/apply-template"
             if not (ollama or anthropic or responses or transcription or speech or checkpoint
+                    or tokenize_ep or apply_template_ep
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
@@ -17744,6 +19234,86 @@ def make_http_handler(
                 if checkpoint:
                     self._checkpoint(req)
                     return
+                if tokenize_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Tokenize request exceeds 4 MiB"))
+                        return
+                    content = req.get("content") if "content" in req else req.get("text")
+                    if not isinstance(content, str):
+                        raise ChatRequestError("content must be a string")
+                    add_special = _parse_strict_bool(req.get("add_special", False), "add_special")
+                    parse_special = _parse_strict_bool(req.get("parse_special", True), "parse_special")
+                    with_pieces = _parse_strict_bool(req.get("with_pieces", False), "with_pieces")
+                    tok_use = tok
+                    eng_use = primary_eng
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "server_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                    if isinstance(tok_use, NativeEngineTokenizer):
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special), worker=eng_use)
+                    else:
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special))
+                    if with_pieces:
+                        items = []
+                        for tid in ids:
+                            raw_p = tok_use.piece_bytes(tid) if callable(getattr(tok_use, "piece_bytes", None)) else b""
+                            items.append({"id": int(tid), "piece": raw_p.decode("utf-8", errors="replace")})
+                        self._json(200, {"tokens": items}, route_hdrs)
+                    else:
+                        self._json(200, {"tokens": [int(t) for t in ids]}, route_hdrs)
+                    return
+                if apply_template_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Apply-template request exceeds 4 MiB"))
+                        return
+                    tpl_msgs = req.get("messages")
+                    if not isinstance(tpl_msgs, list) or any(not isinstance(m, dict) for m in tpl_msgs):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    add_gen = _parse_strict_bool(req.get("add_generation_prompt", True), "add_generation_prompt")
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        mname_use = ent_t.spec.id
+                        arch_use = (ent_t.pool.primary.engine.arch if ent_t.pool is not None
+                                    else gguf_architecture(ent_t.spec.model_path)) or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    tp_helper = ToolPrompt(dialect_use, tpl_use)
+                    prep_msgs = tp_helper.prepare(req, tpl_msgs, arch=arch_use, native=False)
+                    en_think = _resolve_thinking(arch_use, req, mname_use)
+                    segs, _, _ = format_chat_segments(
+                        arch_use, prep_msgs, mname_use, enable_thinking=en_think,
+                        reasoning_effort=req.get("reasoning_effort"),
+                        qwen35_chat_framing=framing_use or "preserve",
+                    )
+                    segs = tp_helper.segments(segs)
+                    rendered = "".join(t for t, _ in segs)
+                    if not add_gen:
+                        rendered = re.sub(
+                            r"(?:<\|im_start\|>assistant\n(?:<think>\s*(?:</think>\s*)?)?"
+                            r"|<\|turn>model\n(?:<\|thought>\n)?"
+                            r"|<start_of_turn>model\n"
+                            r"|<\|start_header_id\|>assistant<\|end_header_id\|>\n\n)$",
+                            "",
+                            rendered,
+                        )
+                    self._json(200, {"prompt": rendered}, route_hdrs)
+                    return
                 if registry is not None:  # Before the session ID, so that its errors carry the routing headers.
                     routed = self._studio_route(path, req, route_hdrs)
                     if routed is None:
@@ -17786,6 +19356,11 @@ def make_http_handler(
                     if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
                         raise ChatRequestError("Only n=1 is supported")
                     req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                    want_logprobs, top_logprobs_n = _parse_logprobs_request(
+                        req, is_chat=(path == "/v1/chat/completions")
+                    )
+                if ollama or anthropic or responses:
+                    want_logprobs, top_logprobs_n = False, 0
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
                     if registry is None:
@@ -17976,6 +19551,8 @@ def make_http_handler(
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
                 gemma4_chat = is_chat and (eng.arch == "gemma4" or active_dialect == "gemma4") and json_cmd is None
+                nemochonk_chat = is_chat and eng.arch == "nemochonk" and json_cmd is None
+                nc_suppress = False
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -18066,6 +19643,13 @@ def make_http_handler(
                             eng.arch, messages, model_name, enable_thinking=(effort != "off"),
                             reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
                         )
+                    elif eng.arch == "nemochonk":
+                        nc_mode, nc_effort, nc_suppress = _resolve_nemochonk_thinking(req, json_cmd)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=(nc_mode == "open"),
+                            reasoning_effort=nc_effort, mistral_tools=tool_prompt.mistral_tools,
+                            nemochonk_think_mode=nc_mode, nemochonk_json_schema=_nemochonk_json_schema(json_cmd),
+                        )
                     else:
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
@@ -18118,6 +19702,11 @@ def make_http_handler(
                     sampling = validate_sampling(replica)
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
+                if want_logprobs and not getattr(eng, "supports_logprobs", False):
+                    lp_issue = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                    if strict_params:
+                        raise UnsupportedInput(lp_issue)
+                    add_warning(lp_issue)
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
                 vision_meta_obj, vision_hdrs = _build_http_vision_telemetry(registered_pics)
                 if vision_hdrs:
@@ -18164,17 +19753,19 @@ def make_http_handler(
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
-                if tool_parser is not None or muse_chat or gemma4_chat:
-                    # Native vocab exports may leave special-token pieces empty. Muse and Gemma 4
+                if tool_parser is not None or muse_chat or gemma4_chat or nemochonk_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse, Gemma 4 and NemoChonk
                     # still need structural markers when tool_choice disables structured calls.
                     markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
                     if muse_chat:
                         markers += ["<|start|>", "<|message|>", "<|eom|>"]
+                    if nemochonk_chat:
+                        markers += NEMOCHONK_MARKERS
                     if active_dialect == "gemma4" or gemma4_chat:
                         markers += ['<|"|>', "<|tool_call|>", "<|tool_call>", "<tool_call|>",
                                     "<|call>", "<call|>", "<|channel>", "<channel|>"]
                     elif active_dialect == "mistral_deepseek":
-                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>", _MISTRAL_ARGS]
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
                     elif active_dialect == "lfm3":
@@ -18215,6 +19806,22 @@ def make_http_handler(
                     marker = marker_ids.get(tid)
                     return marker.encode("utf-8") if marker is not None else tok.piece_bytes(tid)
 
+                suppress_thinking = nc_suppress if nemochonk_chat else (
+                    (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req))
+
+                def new_splitter() -> Any:
+                    if muse_chat:
+                        return MuseStreamSplitter(suppress_thinking=suppress_thinking)
+                    if inkling_chat:
+                        return InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking)
+                    if gemma4_chat:
+                        return Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
+                    if nemochonk_chat:
+                        return _make_nemochonk_splitter(started_in_think, suppress_thinking)
+                    return ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
+
+                reasoning_tokens = _ReasoningTokenCounter(new_splitter()) if responses else None
+
                 def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
                              on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
                     nonlocal phase
@@ -18227,13 +19834,20 @@ def make_http_handler(
                         if matcher.matched:
                             return
                         consumed += 1
-                        visible = matcher.push(token_piece(tid))
+                        piece = token_piece(tid)
+                        if reasoning_tokens is not None:
+                            reasoning_tokens.add(piece)
+                        visible = matcher.push(piece)
                         if visible:
                             emit_bytes(visible)
                         if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
-                    deliver = filter_token if matcher.stops else on_token
+                    def count_token(tid: int) -> None:
+                        reasoning_tokens.add(token_piece(tid))
+                        on_token(tid)
+
+                    deliver = filter_token if matcher.stops else on_token if reasoning_tokens is None else count_token
 
                     def timed_token(tid: int) -> None:
                         # A token counts unless an earlier one already completed a stop string.
@@ -18292,6 +19906,20 @@ def make_http_handler(
                         t_out["ttft_ms"] = round((clock.first_token - clock.request_start) / 1_000_000.0, 4)
                     return t_out
 
+                def llama_timings(completed: int) -> dict[str, Any]:
+                    native_prefill = (replica.scheduler is None or json_cmd is not None or bool(images)
+                                      or (sampling is not None
+                                          and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
+                    return _llama_timings_obj(clock, len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def _resolve_logprobs_payload() -> dict[str, Any] | None:
+                    if not want_logprobs or not getattr(eng, "supports_logprobs", False):
+                        return None
+                    recs = getattr(eng, "last_token_logprobs", None)
+                    if not isinstance(recs, list):
+                        return None
+                    return _format_openai_logprobs(recs, is_chat=is_chat)
+
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
                         "prompt_tokens": len(prompt_ids),
@@ -18321,20 +19949,7 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
-                    suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
-                    think_split: Any = (
-                        MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
-                        InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
-                        Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
-                        ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
-                    )
-                    stream_reasoning_tokens = 0
-                    token_emitted_rc = False
-
-                    def _in_reasoning_state(sp: Any) -> bool:
-                        if isinstance(sp, ThinkStreamSplitter):
-                            return sp.in_think
-                        return getattr(sp, "kind", None) == "think" and not getattr(sp, "suppress_thinking", False)
+                    think_split: Any = new_splitter()
                     frame_buf: list[bytes] = []
                     anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
@@ -18375,9 +19990,6 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
-                        nonlocal token_emitted_rc
-                        if delta.get("reasoning_content"):
-                            token_emitted_rc = True
                         if anth is not None:
                             if "tool_calls" in delta:
                                 anth.tool_calls(delta["tool_calls"])
@@ -18403,9 +20015,6 @@ def make_http_handler(
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
 
                     def _emit(rc: str, txt: str) -> None:
-                        nonlocal token_emitted_rc
-                        if rc:
-                            token_emitted_rc = True
                         if tool_parser is not None:
                             if rc:
                                 _emit_tool_delta({"reasoning_content": rc})
@@ -18439,29 +20048,13 @@ def make_http_handler(
                             _emit(*think_split.push(piece))
 
                     def emit_bytes(raw: bytes) -> None:
-                        nonlocal stream_reasoning_tokens, token_emitted_rc
-                        if responses:
-                            was_in = _in_reasoning_state(think_split)
-                            token_emitted_rc = False
-                            emit_piece(utf8_dec.push(raw))
-                            if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
-                                stream_reasoning_tokens += 1
-                        else:
-                            emit_piece(utf8_dec.push(raw))
+                        emit_piece(utf8_dec.push(raw))
 
                     def on_tok(tid: int) -> None:
-                        nonlocal stream_reasoning_tokens, token_emitted_rc
                         if marker_ids or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
-                            if responses:
-                                was_in = _in_reasoning_state(think_split)
-                                token_emitted_rc = False
-                                emit_piece(piece)
-                                if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
-                                    stream_reasoning_tokens += 1
-                            else:
-                                emit_piece(piece)
+                            emit_piece(piece)
                             return
                         if (
                             not ollama
@@ -18502,7 +20095,7 @@ def make_http_handler(
                         if resp_stream is not None:
                             resp_stream.write = self.wfile.write
                             resp_stream.finish(finish_reason, usage_obj, stream_warning,
-                                               reasoning_tokens=stream_reasoning_tokens)
+                                               reasoning_tokens=reasoning_tokens.count)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -18525,13 +20118,20 @@ def make_http_handler(
                                 "model": model_name,
                                 "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                             }
+                        if want_logprobs:
+                            end_ev["choices"][0]["logprobs"] = _resolve_logprobs_payload()
+                            if not getattr(eng, "supports_logprobs", False):
+                                lp_warn = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                                stream_warning = f"{stream_warning}; {lp_warn}" if stream_warning else lp_warn
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        lt = llama_timings(gen_n)
                         if is_chat and vision_meta_obj:
                             end_ev["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                end_ev["timings"] = vt
+                                lt.update(vt)
+                        end_ev["timings"] = lt
                         if stream_warning:
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
@@ -18569,21 +20169,12 @@ def make_http_handler(
                             pass
                 else:
                     out_bytes = bytearray()
-                    out_pieces: list[bytes] = []
 
                     def collect(tid: int) -> None:
-                        piece_b = token_piece(tid)
-                        out_bytes.extend(piece_b)
-                        if responses:
-                            out_pieces.append(piece_b)
-
-                    def collect_bytes(chunk_b: bytes) -> None:
-                        out_bytes.extend(chunk_b)
-                        if responses:
-                            out_pieces.append(chunk_b)
+                        out_bytes.extend(token_piece(tid))
 
                     try:
-                        gen_n, finish_reason = generate(collect, collect_bytes)
+                        gen_n, finish_reason = generate(collect, out_bytes.extend)
                     except WorkerUnavailable:
                         if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
                             self.close_connection = True
@@ -18592,7 +20183,6 @@ def make_http_handler(
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
-                        suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
@@ -18621,6 +20211,14 @@ def make_http_handler(
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
+                        elif nemochonk_chat:
+                            # The streaming splitter, so both response modes split identically.
+                            splitter = new_splitter()
+                            reasoning, content = splitter.push(full_text)
+                            r_tail, c_tail = splitter.flush()
+                            msg["content"] = content + c_tail
+                            if reasoning + r_tail:
+                                msg["reasoning_content"] = reasoning + r_tail
                         elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
@@ -18659,58 +20257,49 @@ def make_http_handler(
                                        extra_headers=extra_hdrs)
                             return
                         if responses:
-                            ns_reasoning_tokens = 0
-                            if msg.get("reasoning_content") and out_pieces:
-                                dec = Utf8StreamDecoder()
-                                sp: Any = (
-                                    MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
-                                    InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
-                                    Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
-                                    ThinkStreamSplitter(started_in_think)
-                                )
-                                for piece_b in out_pieces:
-                                    was_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
-                                              else getattr(sp, "kind", None) == "think")
-                                    rc_part, _ = sp.push(dec.push(piece_b))
-                                    now_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
-                                              else getattr(sp, "kind", None) == "think")
-                                    if was_in or now_in or rc_part:
-                                        ns_reasoning_tokens += 1
                             self._json(200, _responses_message(cid, created, model_name, msg, finish_reason,
                                                                usage_obj, responses_meta,
-                                                               reasoning_tokens=ns_reasoning_tokens),
+                                                               reasoning_tokens=reasoning_tokens.count),
                                        extra_headers=extra_hdrs)
                             return
+                        chat_choice: dict[str, Any] = {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            chat_choice["logprobs"] = _resolve_logprobs_payload()
                         chat_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "chat.completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "message": msg,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [chat_choice],
                             "usage": usage_obj,
+                            "timings": llama_timings(gen_n),
                         }
                         if vision_meta_obj:
                             chat_resp["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                chat_resp["timings"] = vt
+                                chat_resp["timings"].update(vt)
                         self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
+                        comp_choice: dict[str, Any] = {
+                            "index": 0,
+                            "text": full_text,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            comp_choice["logprobs"] = _resolve_logprobs_payload()
                         self._json(200, {
                             "id": cid,
                             "object": "text_completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "text": full_text,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [comp_choice],
                             "usage": usage_obj,
+                            "timings": llama_timings(gen_n),
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))
@@ -19152,7 +20741,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
-                              spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+                              spec_max=draft_spec_max(model_arch))
+        validate_nemochonk_args(model_arch, args.draft, args.dflash, args.dflash_spec, args.mtp)
         if model_arch:
             validate_draft_arch(args.draft, model_arch)
         if model_arch == "lfm2moe" and args.draft and args.vision:

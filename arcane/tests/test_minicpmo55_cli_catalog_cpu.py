@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -18,7 +19,7 @@ CLI_DIR = REPO_ROOT / "cli"
 if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
-from b70_cli import catalog, downloader, gguf, hardware, main  # noqa: E402
+from b70_cli import catalog, downloader, gguf, main  # noqa: E402
 
 HF_REPO = "openbmb/MiniCPM-o-5_5-gguf"
 HF_REV = "002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b"
@@ -394,9 +395,15 @@ class TestPullCliFlags(unittest.TestCase):
                 (d / "serve" / "universal_server.py").write_text(
                     'INKLING2_ARCHS = ()\n"--draft"\n', encoding="utf-8"
                 )
+                (d / "manifest.json").write_text(
+                    json.dumps({
+                        "inkling_native_serve": True,
+                        "binaries": {"engine": {"path": "bin/arcane", "sha256": hashlib.sha256(b.read_bytes()).hexdigest()}},
+                    }),
+                    encoding="utf-8",
+                )
             with mock.patch.object(downloader, "get_b70_home", return_value=home), \
-                 mock.patch.object(hardware, "get_b70_home", return_value=home), \
-                 mock.patch.dict(os.environ, {}, clear=True):
+                 mock.patch.dict(os.environ, {"B70_HOME": str(home)}, clear=True):
                 self.assertEqual(
                     downloader.find_installed_universal_engine(),
                     engines / "arcane-v2.10-universal-bmg_g31",

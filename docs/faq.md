@@ -35,8 +35,9 @@ to use local file sizes. See [usable VRAM and ECC](b70-ecc-and-vram.md).
 
 Yes, as a **preview**. [Arcane Desktop](https://neural.download/windows/) lets you
 chat with a local model and ask about your documents. It was tested on a
-Core Ultra 7 265K's built-in graphics. An Arc Pro B70 on Windows is still
-untested, and the v2.11 bundle above is for Linux only. To test or build the
+Core Ultra 7 265K's built-in graphics. A B70 on Windows 11
+[ran Gemma 4](../results/win11-b70-vmm-smoke-and-envelope-ai5090.md) with a build from `main`,
+but no release has a Windows engine bundle yet, and the v2.11 bundle above is for Linux only. To test or build the
 port, follow the [Windows port and validation plan](windows-port-and-validation-plan.md).
 
 ### What about other Intel GPUs?

@@ -285,13 +285,11 @@ public:
             if (want_fp4_kv)
                 throw std::invalid_argument("--kv fp4 is not supported with dynamic packs (use static unified arcane binary)");
 #endif
-#if defined(__linux__)
             // Qwen35 VMM, DeepSeek41 and Muse preflight free memory before committing pages.
             // Request Sysman before TP discovery, honoring an explicit caller setting.
             if ((cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
                 cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
-                setenv("ZES_ENABLE_SYSMAN", "1", 0);
-#endif
+                b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
             const bool dense = cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                                cfg.arch == "phi3" || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5";
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -822,6 +820,17 @@ public:
                                                        compute_logits);
         cur_pos = graph->current_pos();
         return next;
+    }
+
+    // #242 P0-2: prompt chunks of several distinct wide slots in one pass.
+    void prefill_slots_batch(const std::vector<SlotPrefillItem>& items, std::vector<int32_t>& out_next) {
+        if (items.empty() || items.size() > static_cast<size_t>(std::max(1, wide_slots))) {
+            throw std::invalid_argument("prefill_slots_batch: invalid batch size");
+        }
+        std::vector<int32_t> staged(items.size(), -1);
+        graph->prefill_slots_batch(items.data(), static_cast<int>(items.size()), staged.data());
+        out_next.swap(staged);
+        cur_pos = graph->current_pos();
     }
 
     void decode_wide_mtp(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,

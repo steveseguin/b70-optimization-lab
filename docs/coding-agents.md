@@ -2,7 +2,7 @@
 
 Arcane's zero-dependency server (`arcane/serve/universal_server.py`, Python 3 stdlib only) serves **all three coding-agent wire protocols** out of one process:
 
-> **The v2.11 download has two of the three.** `/v1/responses` (Codex) is in this repository's server and in no release yet: v2.11 answers it with a 404. So are the tool-call fixes for Gemma 4 and MiniCPM-o, and turning thinking off for Muse and Inkling. For those, run `arcane/serve/universal_server.py` from a checkout of `main` with the v2.11 `bin/arcane`.
+> **The v2.11 download has two of the three.** `/v1/responses` (Codex) is in this repository's server and in no release yet: v2.11 answers it with a 404. So are the tool-call fixes for Gemma 4 and MiniCPM-o, turning thinking off for Muse and Inkling, and NemoChonk's tool calls, draft and thinking control. For those, run `arcane/serve/universal_server.py` from a checkout of `main` with the v2.11 `bin/arcane`.
 
 - **Anthropic Messages** (`POST /v1/messages`, streaming & non-streaming) — **Claude Code**
 - **OpenAI Responses** (`POST /v1/responses`, streaming & non-streaming SSE + `fc_*`/`call_*` tool calls + `reasoning_tokens`) — **Codex CLI**
@@ -60,7 +60,7 @@ B70_HOST_CACHE_MB=1024 python3 -I -B ./serve/universal_server.py \
 
 ### Windows 11 (build the ZIP yourself)
 
-The v2.11 release has a Linux bundle only. `arcane/scripts/make_windows_release.ps1` packs a Windows build into a portable ZIP (`bin/arcane.exe`, `bin/arcane_tokenizer.exe`, the Intel oneAPI runtime DLLs and the `serve/*.py` modules). Extract that ZIP and launch from any PowerShell window without installing oneAPI:
+The v2.11 release has a Linux bundle only. A ZIP built from `main` ran on a B70 under Windows 11, with Gemma 4 E4B and 26B ([test](../results/win11-b70-vmm-smoke-and-envelope-ai5090.md)). No release has that ZIP yet. `arcane/scripts/make_windows_release.ps1` packs a Windows build into a portable ZIP (`bin/arcane.exe`, `bin/arcane_tokenizer.exe`, the Intel oneAPI runtime DLLs and the `serve/*.py` modules). Extract that ZIP and launch from any PowerShell window without installing oneAPI:
 
 ```powershell
 $env:B70_HOST_CACHE_MB = "1024"
@@ -85,7 +85,7 @@ The measurements below used the shipped `arcane-v2.11-universal` engine (`BMG-G3
 | **Qwen 3.8 27B** (`Q4_K_M`, dense 64L) | `1× B70` (`19.15 GiB`) | `--kv q8_0`, **`B70_HOST_CACHE_MB>=4096`** (`24K` KV = `3,151.1 MiB`) | Requires `>=4096 MiB` host cache to avoid cold `24K` eviction | `17.4 t/s` | `24/24` AST PASS; forced tool call verified | `987ba6d2` |
 | **Gemma 4 26B-A4B** (`UD-Q8_K_XL` `2× TP2`) | `2× B70 TP2` (`15.25 GiB`/card) | `--kv q8_0`, `B70_HOST_CACHE_MB>=1024` (**`2048`** for 32K multi-turn) | `20,704 ms → 708.7 ms` (**`29.21×`**, `98.99%` hit) | **`45.8 t/s`** | Wave HF-1 verified **`10/10`** (`6/6` tool calls, `0` channel leaks) | `5e49dea0`, `23cf74da` |
 | **MiniCPM-o 5.5** (`Q4_K_M` + 4-Tower Omni) | `1× B70` (`20.14 GiB` text / `24.16 GiB` 4-tower) | `--kv f16` (`--omni`), `B70_HOST_CACHE_MB>=2048` (`24K+`) | 1080p WS slice cache **`2.68×`** (`207.6 → 77.5 ms`, `9/9` hits) | **`57.7 t/s`** | Wave HF-1 verified **`8/8`** (`6/6` tools + `python3 -I` `/v1/realtime` `HTTP 101`) | `396c53f6`, `173db7d8`, `23cf74da` |
-| **NemoChonk Nano 95B** (`UD-Q4_K_XL`) | `1× B70` + about `45 GiB` host RAM. `2×` or `4× B70` needs a build from `main` (`0bf8def4`) | `--kv f16`, one chat, no host prefix cache | None: every turn reads the whole chat (`68–71 s` at `24K`) | `120.7 t/s` on `4×` in the engine itself, with its draft | **Not ready for agents:** the server refuses its MTP draft, short tool calls leak raw tags, thinking can't be turned on, and two of three `24K` turns failed | [Agent test](../results/nemochonk-ep4-coding-agent-e2e-steve-b70s.md), [cards](../results/nemochonk-2x-4x-vram-ep-steve-b70s.md) |
+| **NemoChonk Nano 95B** (`UD-Q4_K_XL`) | `1× B70` + about `45 GiB` host RAM. `2×` or `4× B70` needs a build from `main` | `--kv f16`, one chat, `B70_HOST_CACHE_MB=2048` (build from `main`) | `69.8 s → 1.5 s` on `4×`, with thinking off | `106.4 t/s` on `4×` with its draft (`--spec 3`) | Needs the engine and server from `main`. `12/13` checks on `4×`. The other reply hit the 256-token limit and was flagged for showing tag names | [Agent test](../results/nemochonk-ep4-v15-tools-mtp-reverify-steve-b70s.md), [cache](../results/nemochonk-host-prefix-cache-steve-b70s.md), [cards](../results/nemochonk-2x-4x-vram-ep-steve-b70s.md) |
 | **DeepSeek-V4.1-Flash-1214** (`UD-IQ2_XXS` + `DSpark k=5`) | `6× B70 EP6` (`167.25 GiB` total, `~27.8 GiB`/card) | `--kv fp4`, `B70_HOST_CACHE_MB=1024`, `--ctx 65536` | `6,085 ms → 153.1 ms` (**`39.74×`**, `99.17%` hit) | **`155.2 t/s`** (`5.40` tok/step) | **Crown-Jewel `13/13` PASS** (Claude `5/5`, Codex `5/5`, OpenAI `3/3`) | `a5c5f936` |
 
 ---
