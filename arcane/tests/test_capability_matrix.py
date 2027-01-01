@@ -24,7 +24,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "swa_kv_bounded_at_4k_multi_slot": "KNOWN_GAP(P0-1-gemma4-swa-circular-kv)",
         "multi_slot_mtp": "KNOWN_GAP(P0-2-gemma4-multi-slot-mtp)",
         "multi_slot_vision": "KNOWN_GAP(gemma4uv-single-slot-only)",
-        "windows_vmm_paged_kv": "KNOWN_GAP(Wave-HP-2-device-hpp-linux-guard)",
+        "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
         "prefix_cache": "SUPPORTED",
@@ -34,7 +34,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",  # GDN linear-state layers do not grow with ctx
         "multi_slot_mtp": "KNOWN_GAP(qwen35-mtp-single-slot-only)",
         "multi_slot_vision": "SUPPORTED",
-        "windows_vmm_paged_kv": "KNOWN_GAP(Wave-HP-2-device-hpp-linux-guard)",
+        "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
         "prefix_cache": "SUPPORTED",
@@ -44,7 +44,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",
         "multi_slot_mtp": "SUPPORTED",
         "multi_slot_vision": "SUPPORTED",
-        "windows_vmm_paged_kv": "KNOWN_GAP(Wave-HP-2-device-hpp-linux-guard)",
+        "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
         "prefix_cache": "SUPPORTED",
@@ -54,7 +54,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",
         "multi_slot_mtp": "SUPPORTED",
         "multi_slot_vision": "SUPPORTED",
-        "windows_vmm_paged_kv": "KNOWN_GAP(Wave-HP-2-device-hpp-linux-guard)",
+        "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
         "prefix_cache": "SUPPORTED",
@@ -64,7 +64,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",
         "multi_slot_mtp": "KNOWN_GAP(deepseek41-dspark-single-slot-only)",
         "multi_slot_vision": "SUPPORTED",
-        "windows_vmm_paged_kv": "KNOWN_GAP(Wave-HP-2-device-hpp-linux-guard)",
+        "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
         "prefix_cache": "SUPPORTED",
@@ -98,20 +98,15 @@ REQUIRED_FEATURES = (
 LINUX_GUARD_ALLOWLIST: dict[str, str] = {
     "include/runtime/platform.hpp": "OS shim (POSIX/Win32 abstraction)",
     "include/runtime/dense_prefix_ckpt.hpp": "OS mmap/fsync shim",
-    "include/runtime/device.hpp": "TRACKED Wave-HP-2: B70_HAS_L0_BCS_INTEROP currently gated on __linux__",
     "include/runtime/tp_allreduce.hpp": "TRACKED: IPC P2P allreduce uses POSIX/L0 fd exchange",
     "include/runtime/dsv41_ep.hpp": "TRACKED: DeepSeek EP multi-card IPC/Linux host path",
     "include/runtime/dsv41_expert_tier.hpp": "TRACKED: Linux direct I/O expert tier",
     "include/runtime/io_uring_prefetch.hpp": "OS shim: Linux io_uring",
     "include/runtime/host_prefix_disk_tier.hpp": "OS shim: POSIX/Win32 file I/O",
-    "src/engine.hpp": "TRACKED Win32 gap: auto ZES_ENABLE_SYSMAN=1 uses POSIX setenv only (needs _putenv_s)",
     "src/models/deepseek41_dspark.hpp": "TRACKED: Linux-only DSpark IPC/memory helper",
     "src/models/deepseek41_dspark_core.hpp": "TRACKED: Linux-only DSpark core guard",
     "src/models/deepseek41_engram.hpp": "OS shim: Linux O_DIRECT / io_uring",
     "src/models/deepseek41_graph.hpp": "TRACKED: Linux expert tier / EP guards",
-    "src/models/inkling2_tu.cpp": "TRACKED Win32 gap: self_exe_dir() uses /proc/self/exe only (needs GetModuleFileNameA)",
-    "src/models/mla_moe_graph.hpp": "TRACKED Win32 gap: auto ZES_ENABLE_SYSMAN=1 uses POSIX setenv only (needs _putenv_s)",
-    "src/models/muse_glimmer_graph.hpp": "TRACKED Win32 gap: muse-vocab-freq.txt lookup uses /proc/self/exe only",
     "src/models/nemochonk_graph.hpp": "TRACKED: Linux EP/IPC helper guard",
     "src/models/qwen4_graph.hpp": "OS shim: Linux io_uring / mmap PLE prefetch",
     "src/tier_b/tier_b_zebin_abi.hpp": "OS shim: dlopen vs LoadLibraryA",
@@ -176,6 +171,8 @@ class TestCapabilityMatrixAndWindowsParity(unittest.TestCase):
         linux_gated_bcs = bool(
             re.search(r"#if\s+defined\(__linux__\)\s*\n\s*#include\s+<dlfcn\.h>\s*\n\s*#define\s+B70_HAS_L0_BCS_INTEROP", dev_src)
         )
+        self.assertIn("ze_api_compat.hpp", dev_src)
+        self.assertIn("ze_api_compat.hpp", vmm_src)
         if CAPABILITY_MATRIX["gemma4"]["windows_vmm_paged_kv"] == "SUPPORTED":
             self.assertFalse(linux_gated_bcs, "device.hpp still gates B70_HAS_L0_BCS_INTEROP on __linux__")
         else:

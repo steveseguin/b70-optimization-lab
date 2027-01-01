@@ -285,13 +285,11 @@ public:
             if (want_fp4_kv)
                 throw std::invalid_argument("--kv fp4 is not supported with dynamic packs (use static unified arcane binary)");
 #endif
-#if defined(__linux__)
             // Qwen35 VMM, DeepSeek41 and Muse preflight free memory before committing pages.
             // Request Sysman before TP discovery, honoring an explicit caller setting.
             if ((cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
                 cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
-                setenv("ZES_ENABLE_SYSMAN", "1", 0);
-#endif
+                b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
             const bool dense = cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                                cfg.arch == "phi3" || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5";
 #ifdef ARCANE_DYNAMIC_PACKS

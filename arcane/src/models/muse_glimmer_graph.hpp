@@ -1549,12 +1549,13 @@ class MuseGlimmerGraph final : public ModelGraph {
             return why = "cannot read " + wanted, "";
         }
         std::vector<fs::path> at;
-#if defined(__linux__)
-        if (const fs::path exe = fs::read_symlink("/proc/self/exe", ec); !ec && exe.has_parent_path()) {
-            at.push_back(exe.parent_path() / "../share/muse-vocab-freq.txt");
-            at.push_back(exe.parent_path() / "../../arcane/share/muse-vocab-freq.txt");
+        if (const std::string exe_s = b70::executable_path(); !exe_s.empty()) {
+            const fs::path exe(exe_s);
+            if (exe.has_parent_path()) {
+                at.push_back(exe.parent_path() / "../share/muse-vocab-freq.txt");
+                at.push_back(exe.parent_path() / "../../arcane/share/muse-vocab-freq.txt");
+            }
         }
-#endif
         at.push_back("arcane/share/muse-vocab-freq.txt");
         for (const auto& p : at)
             if (fs::is_regular_file(p, ec)) return p.lexically_normal().string();
@@ -2984,9 +2985,7 @@ public:
         }
         if (!draft)
             set_runtime_option("prompt_lookup", slots_ > 1 ? 0 : std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
-#if defined(__linux__)
-        setenv("ZES_ENABLE_SYSMAN", "1", 0);
-#endif
+        b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
         const auto gpus = enumerate_intel_gpus();
         std::array<int, 4> qs{}, ffs{}, outs{};
         devs_.reserve(tp_);
