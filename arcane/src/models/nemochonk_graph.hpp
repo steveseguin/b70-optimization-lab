@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4 .. NC10).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4 .. NC10), or on two or four (EP2, EP4).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -14,6 +14,13 @@
 // A MoE step routes on the shortcut, so its experts are known before the mixer has run: the host queues mixer and shared
 // expert first, reads the ids on the copy queue and copies the missing experts while the card is busy. Every expert kernel
 // gives the bits of the scalar definition, whether its weights come from the cache or from staging.
+//
+// Two or four cards (nemochonk_ep_policy.hpp): cards[0], the master, does all of the above but the experts of the target. Each card holds
+// its share of the 512 experts of every layer for good, so there is no cache, no staging and no expert in host memory. In a MoE step the
+// master routes and projects; every card runs the jobs of its own experts; a peer reads the latent rows from the master's memory and
+// writes its output rows straight back into it (Level Zero IPC). With B70_TP_P2P=0, or when the cards cannot reach each other, both go
+// through pageable host memory. A peer's rows are the bits the master would compute, and the master sums them in rank order as on one card.
+// The levers below that are about the cache, staging, prewarm, host copies or lookahead do nothing there.
 //
 // Environment, read once by the constructor (0 is the Wave-NC1 behaviour). Any other value is an error:
 //   B70_NEMOCHONK_VRAM_EXPERTS_MIB  auto | 0 | MiB   size of the expert cache (auto leaves 2,560 MiB of the card free)
@@ -76,6 +83,7 @@
 #include "device.hpp"
 #include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
+#include "nemochonk_ep_policy.hpp"
 #include "nemochonk_ops.hpp"
 #include "nemochonk_q8_fast.hpp"
 #include "ram_integrity.hpp"
@@ -171,6 +179,14 @@ private:
 #endif
 };
 
+// The planner of nemochonk_ep_policy.hpp writes the tables the expert kernels read.
+static_assert(ep::kMoeLayers == kMoeLayers && ep::kExperts == kExperts && ep::kExpertsUsed == kExpertsUsed && ep::kGroupMax == kGroupMax);
+static_assert(sizeof(ep::EpExpertJob) == sizeof(ExpertJob) && offsetof(ep::EpExpertJob, row) == offsetof(ExpertJob, row) &&
+              offsetof(ep::EpExpertJob, slot) == offsetof(ExpertJob, slot) && offsetof(ep::EpExpertJob, out) == offsetof(ExpertJob, out));
+static_assert(sizeof(ep::EpExpertGroup) == sizeof(ExpertGroup) && offsetof(ep::EpExpertGroup, slot) == offsetof(ExpertGroup, slot) &&
+              offsetof(ep::EpExpertGroup, job_start) == offsetof(ExpertGroup, job_start) &&
+              offsetof(ep::EpExpertGroup, count) == offsetof(ExpertGroup, count));
+
 }  // namespace nemochonk
 
 class NemoChonkGraph final : public ModelGraph {
@@ -182,7 +198,15 @@ public:
 
     // mtp_path: the drafter's GGUF, or empty. spec_k: drafts per step.
     NemoChonkGraph(const GGUFFile& gguf, int card, int ctx_limit, const std::string& mtp_path = {}, int spec_k = kDefaultSpec)
+        : NemoChonkGraph(gguf, std::vector<int>{card}, ctx_limit, mtp_path, spec_k) {}
+    // One card, or two or four with every expert on some card. cards[0] is the master.
+    NemoChonkGraph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, const std::string& mtp_path = {},
+                   int spec_k = kDefaultSpec)
         : cfg(gguf.cfg), opt(Options::from_env()) {
+        if (cards.size() != 1 && cards.size() != 2 && cards.size() != 4)
+            throw std::invalid_argument("NemoChonk: 1, 2 or 4 cards are supported (got " + std::to_string(cards.size()) + ")");
+        const int card = cards.front();
+        ep_world = static_cast<int>(cards.size());
         validate_metadata(gguf);
         load(gguf, /*upload=*/false);   // names, shapes and types of every tensor, before a device is opened
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -194,15 +218,23 @@ public:
         const auto gpus = enumerate_intel_gpus();
         if (card < 0 || card >= static_cast<int>(gpus.size()))
             throw std::runtime_error("Invalid NemoChonk GPU card index " + std::to_string(card));
+        if (ep_active()) check_ep_cards(cards, gpus.size());
         dev = std::make_unique<DeviceContext>(gpus[card], card);
-        apply_vram_cap_from_env(*dev, 0, 1);   // B70_VRAM_CAP_MIB. Before any sizing or allocation.
-        if (opt.prefetch) copy_q.emplace(make_bcs_copy_queue(*dev, dev->prof_enabled));
+        apply_vram_cap_from_env(*dev, 0, cards.size());   // B70_VRAM_CAP_MIB. Before any sizing or allocation.
+        EpLoadGuard ep_guard(*this);   // no destructor runs when a constructor throws
+        if (ep_active()) open_ep_peers(cards, gpus);
+        else if (opt.prefetch) copy_q.emplace(make_bcs_copy_queue(*dev, dev->prof_enabled));
         dev->allocs.reserve(gguf.tensors.size() + 64);
         load(gguf, /*upload=*/true);
         alloc_state();
         alloc_scratch();
         if (mtp) upload_mtp();   // first: the shadow head is built from the file layout of output.weight
         pack_q8_weights();       // leaves output.weight alone, but the order above does not rely on that
+        if (ep_active()) {
+            finish_ep_load();
+            ep_guard.armed = false;
+            return;
+        }
         alloc_expert_cache();   // takes what is left, so everything else comes first
         if (!opt.direct_dma) pool.emplace(kCopyWorkers);
         if (opt.prefetch && opt.l0_h2d && !l0_copy.open(*dev))
@@ -242,7 +274,8 @@ public:
         h2d.reset();
         // Before any buffer goes: is every copy and kernel over? Each check runs, whatever the others say.
         const bool copies_done = l0_copy.close(), copy_q_idle = !copy_q || queue_idle(*copy_q), q_idle = queue_idle(dev->q);
-        if (!copies_done || !copy_q_idle || !q_idle) quarantine();
+        const bool peers_idle = ep_peers_idle();
+        if (!copies_done || !copy_q_idle || !q_idle || !peers_idle || !close_ep_p2p()) quarantine();   // the peers' mappings stay open as well
         try {
             release_sampler_scratch();
             report_spec();
@@ -262,12 +295,21 @@ public:
                          cache.slots(), cache.resident(), (unsigned long long)st.hits, (unsigned long long)st.misses,
                          (unsigned long long)st.evictions, (unsigned long long)st.overflow,
                          100.0 * double(st.hits) / double(lookups), double(h2d_bytes) / double(1u << 20), ahead);
+        if (ep_active() && ep_lookups > 0)   // the line of one card, for the same readers
+            std::fprintf(stderr,
+                         "[nemochonk] expert cache: slots=%d resident=%d hits=%llu misses=0 evictions=0 overflow=0 "
+                         "hit_rate=100.00%% pcie_h2d_MiB=0.0\n",
+                         kEpExperts, kEpExperts, (unsigned long long)ep_lookups);
     }
 
     bool supports_sampling() const override { return true; }
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
-    size_t total_vram_bytes() const override { return dev->total_vram_bytes; }
+    size_t total_vram_bytes() const override {
+        size_t bytes = dev->total_vram_bytes;
+        for (const EpPeer& p : ep_peers) bytes += p.dev->total_vram_bytes;
+        return bytes;
+    }
     int max_prefill_chunk() const override { return kMaxChunk; }
     // False: the mode is unchanged. No exception comes out of here; after a failure half-way through the weights the graph is unusable
     // (weights_lost), and every later call says so.
@@ -299,6 +341,7 @@ public:
         half_copied = {};   // and no later copy may depend on its events
         half_read = {};
         ids_ready = sycl::event{};
+        ep_latent_ready = sycl::event{};
         next_half = 0;
         next_la = 0;
         if (cache_unsure) {   // slots assigned by a failed step were perhaps never filled. Otherwise the weights stay
@@ -473,7 +516,14 @@ private:
     void quarantine() noexcept {
         std::fprintf(stderr,
                      "[nemochonk] the card did not confirm the end of its work: %.1f GiB of card memory and %.1f GiB of host memory stay allocated\n",
-                     double(dev->total_vram_bytes) / double(1u << 30), double(ram_experts.count) / double(1u << 30));
+                     double(total_vram_bytes()) / double(1u << 30), double(ram_experts.count) / double(1u << 30));
+        for (EpPeer& p : ep_peers) {   // all cards: a peer reaches the master's memory, and the master's copies read a peer's host rows
+            (void)p.h_tables.release();
+            (void)p.h_y.release();
+            (void)p.dev.release();
+        }
+        ep_peers.clear();
+        (void)h_ep_latent.release();
         ram_experts.ptr = nullptr;
         ram_experts.count = 0;
         (void)h_stage.release();
@@ -725,7 +775,7 @@ private:
     bool ram_interleaved = false;
 
     // Declared before the host staging buffers: the destructor waits for the queues before any of them goes.
-    std::unique_ptr<DeviceContext> dev;
+    std::unique_ptr<DeviceContext> dev;   // of several cards, the master
     std::optional<sycl::queue> copy_q;   // B70_NEMOCHONK_PREFETCH: in order, same context as dev->q
     // Ordinary pageable host memory on page boundaries. A copy from or into it is finished only once its event is.
     static constexpr std::align_val_t kHostAlign{4096};
@@ -779,6 +829,34 @@ private:
     std::array<HostPages<uint8_t>, 2> h_tables;
     size_t next_tables = 0;
     HostPages<int32_t> h_ids;
+    // Two or four cards. Rank 0 is `dev`, rank r is ep_peers[r - 1].
+    static constexpr int kEpExperts = nemochonk::kMoeLayers * nemochonk::kExperts;
+    static_assert(nemochonk::ep::kMaxChunk == kMaxChunk);
+    struct EpPeer {
+        std::unique_ptr<DeviceContext> dev;
+        uint32_t* d_experts = nullptr;   // [28][count] slots of kExpertDwords, [up | down] each like d_cache
+        uint8_t* d_tables = nullptr;
+        float *d_latent = nullptr, *d_h = nullptr, *d_y = nullptr;   // d_y: only without peer access
+        // The master's d_ep_io in this card's context, while ep_p2p. p2p_base is what Level Zero has to close.
+        void* p2p_base = nullptr;
+        const float* p2p_latent = nullptr;
+        float* p2p_y = nullptr;
+        HostPages<uint8_t> h_tables;
+        HostPages<float> h_y;   // only without peer access
+    };
+    int ep_world = 1;
+    std::vector<EpPeer> ep_peers;
+    nemochonk::ep::EpPartition ep_part;
+    bool ep_p2p = false;
+    uint32_t* d_ep_experts = nullptr;   // the master's own share
+    // One allocation for d_latent and d_y, so that a peer needs one mapping.
+    static constexpr size_t kEpLatentBytes = size_t(kMaxChunk) * nemochonk::kLatent * sizeof(float);
+    static constexpr size_t kEpYBytes = kEpLatentBytes * nemochonk::kExpertsUsed;
+    static constexpr size_t ep_y_offset = (kEpLatentBytes + 63) / 64 * 64, kEpIoBytes = ep_y_offset + kEpYBytes;
+    uint8_t* d_ep_io = nullptr;
+    HostPages<float> h_ep_latent;   // only without peer access
+    sycl::event ep_latent_ready;    // d_latent of the current block
+    uint64_t ep_lookups = 0;        // experts used, counted like the hits and misses of the cache
     HostPages<nemochonk::LaRead> h_la;   // [1] the h2d thread's copy of a guess; only with B70_NEMOCHONK_LOOKAHEAD
     static constexpr size_t kMaxJobs = size_t(kMaxChunk) * nemochonk::kExpertsUsed;
     static constexpr size_t kTableBytes = kMaxJobs * (sizeof(nemochonk::ExpertJob) + sizeof(nemochonk::ExpertGroup)) +
@@ -1194,6 +1272,21 @@ private:
         mtp->file = std::move(file);
     }
 
+    // The staging buffer for the length of a scope. One card has it for good; several have none, since it would take the place of experts.
+    struct StageLoan {
+        NemoChonkGraph& g;
+        std::optional<TempDevice> tmp;
+        explicit StageLoan(NemoChonkGraph& graph) : g(graph) {
+            if (g.d_stage) return;
+            tmp.emplace(*g.dev, 2 * size_t(g.half_slots) * nemochonk::kExpertBytes);
+            if (!tmp->ptr) throw std::runtime_error("NemoChonk: the driver has no memory for a staging buffer");
+            g.d_stage = tmp->ptr;
+        }
+        ~StageLoan() { if (tmp) g.d_stage = nullptr; }   // then tmp waits for the queue and frees it
+        StageLoan(const StageLoan&) = delete;
+        StageLoan& operator=(const StageLoan&) = delete;
+    };
+
     // After alloc_scratch() (it borrows d_stage) and before alloc_expert_cache(). Also before pack_q8_weights(): the shadow head
     // is built from the file layout.
     void upload_mtp() {
@@ -1224,7 +1317,10 @@ private:
                 std::fprintf(stderr, "[nemochonk] shadow head off: %s\n",
                              usable ? "no room on the card" : "output.weight is not a Q8_0 matrix it supports");
         }
-        load_mtp(*t.file, /*upload=*/true);
+        {
+            const StageLoan stage(*this);
+            load_mtp(*t.file, /*upload=*/true);
+        }
         t.blk.kv_k = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
         t.blk.kv_v = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
         t.blk.kv_ix = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kDsaDim);
@@ -1351,7 +1447,7 @@ private:
             broken = cache_unsure = true;                  // an earlier launch failed, so the sequence is unknown: reset() first
             std::rethrow_exception(e);
         }
-        const bool staged = largest <= 2 * size_t(half_slots) * kExpertBytes;
+        const bool staged = d_stage && largest <= 2 * size_t(half_slots) * kExpertBytes;   // several cards have no staging buffer
         const auto refuse = [&](const char* why) {
             std::fprintf(stderr, "[nemochonk] q8_fast: the weights stay in %s order: %s (%zu MiB needed)\n", planar ? "file" : "planar", why,
                          largest >> 20);
@@ -1454,24 +1550,31 @@ private:
         d_router = f(M * kExperts);
         d_ids = dev->alloc_dev<int32_t>(M * kExpertsUsed);
         d_wts = f(M * kExpertsUsed);
-        d_latent = f(M * kLatent);
+        if (ep_active()) {   // side by side: see d_ep_io
+            d_ep_io = dev->alloc_dev_aligned<uint8_t>(64, kEpIoBytes);
+            d_latent = reinterpret_cast<float*>(d_ep_io);
+            d_y = reinterpret_cast<float*>(d_ep_io + ep_y_offset);
+        } else {
+            d_latent = f(M * kLatent);
+        }
         d_tables = dev->alloc_dev<uint8_t>(kTableBytes);
         d_h = f(M * kExpertsUsed * kExpertFF);
-        d_y = f(M * kExpertsUsed * kLatent);
+        if (!ep_active()) d_y = f(M * kExpertsUsed * kLatent);
         half_slots = static_cast<int>(std::clamp<size_t>((opt.stage_mb << 20) / kExpertBytes / 2, 1, kExperts));
-        d_stage = dev->alloc_dev<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
-        if (!opt.direct_dma) h_stage = alloc_host<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
+        if (!ep_active()) d_stage = dev->alloc_dev<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
+        if (!opt.direct_dma && !ep_active()) h_stage = alloc_host<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
         h_ids = alloc_host<int32_t>(M * kExpertsUsed);
-        if (opt.prefetch && opt.async_h2d && opt.lookahead && opt.lookahead_k > 0) h_la = alloc_host<LaRead>(1);
+        if (opt.prefetch && opt.async_h2d && opt.lookahead && opt.lookahead_k > 0 && !ep_active()) h_la = alloc_host<LaRead>(1);
         for (auto& t : h_tables) t = alloc_host<uint8_t>(kTableBytes);
     }
 
     // Most the graph may allocate. kHeadroom is free memory of the (capped) card, the reserve of vram_limit() included;
     // the sampler allocates its scratch from it later.
-    size_t card_budget() const {
+    size_t card_budget() const { return card_budget(*dev); }
+    static size_t card_budget(const DeviceContext& dc) {
         constexpr size_t kHeadroom = size_t(2560) << 20;
-        const size_t total = dev->total_mem();
-        return std::min(dev->vram_limit(), total > kHeadroom ? total - kHeadroom : 0);
+        const size_t total = dc.total_mem();
+        return std::min(dc.vram_limit(), total > kHeadroom ? total - kHeadroom : 0);
     }
 
     // The last allocation: what is left of the budget.
@@ -1694,6 +1797,7 @@ private:
         };
         if (copy_q) wait(*copy_q);
         wait(dev->q);
+        for (EpPeer& p : ep_peers) wait(p.dev->q);
         drop_lookahead();   // of a step that failed: a finished one has used its guesses
         return first;
     }
@@ -1965,10 +2069,11 @@ private:
         // A copy to pageable host memory blocks the calling thread until its queue has reached it (measured: 37.9 ms behind
         // a 37.9 ms kernel), so with prefetch it waits until the mixer is queued and then runs on the copy queue.
         // With the h2d thread nobody here waits for it: the thread takes over while this one queues the mixer.
-        if (!groups && !opt.prefetch) read_ids(dev->q, M);
+        if (!groups && (!opt.prefetch || ep_active())) read_ids(dev->q, M);
         if (!groups && h2d) post_plan(L, M);
         ScopedProfSink sink(prof, label("dense_q8_gemm"));
         gemm(L.latent_down, d_shortcut, d_latent, M);
+        if (!groups && ep_active()) ep_latent_ready = dev->q.ext_oneapi_submit_barrier();   // the peers read d_latent once this is over
     }
     void read_ids(sycl::queue& q, int M) {
         HostTimer t(prof, "routed_wait_submit");
@@ -2028,6 +2133,10 @@ private:
 
     void latent_moe(const Layer& L, int M, const std::optional<Guess>& guess) {
         using namespace nemochonk;
+        if (ep_active()) {
+            latent_moe_ep(L, M);
+            return;
+        }
         sycl::queue& q = dev->q;
         const bool pipelined = h2d_pipe_active();
         SettleOnUnwind settle(pipelined ? h2d.get() : nullptr);   // an error here leaves no job of this block behind
@@ -2507,6 +2616,443 @@ private:
         }
         ScopedProfSink sink(prof, "moe_down", double(end - at) * double(kDownBytes));
         return prof_emit(launch_expert_down(dev->q, base, p.jobs + job0, n, d_h, d_y));
+    }
+
+    // ---- Two or four cards -----------------------------------------------------------------------------------------
+
+    bool ep_active() const { return ep_world > 1; }
+    DeviceContext& ep_dev(int r) { return r == 0 ? *dev : *ep_peers[size_t(r) - 1].dev; }
+    uint32_t*& ep_experts(int r) { return r == 0 ? d_ep_experts : ep_peers[size_t(r) - 1].d_experts; }
+
+    static void check_ep_cards(const std::vector<int>& cards, size_t n_gpus) {
+        for (size_t i = 0; i < cards.size(); ++i) {
+            if (cards[i] < 0 || size_t(cards[i]) >= n_gpus)
+                throw std::runtime_error("Invalid NemoChonk GPU card index " + std::to_string(cards[i]) + " (" + std::to_string(n_gpus) +
+                                         " cards found)");
+            if (std::find(cards.begin(), cards.begin() + std::ptrdiff_t(i), cards[i]) != cards.begin() + std::ptrdiff_t(i))
+                throw std::invalid_argument("NemoChonk: card " + std::to_string(cards[i]) + " is listed twice");
+        }
+    }
+
+    // Whether every peer is done. Each queue is asked, whatever the others say.
+    bool ep_peers_idle() noexcept {
+        bool idle = true;
+        for (EpPeer& p : ep_peers) idle = queue_idle(p.dev->q) && idle;
+        return idle;
+    }
+    // Unmaps the master's memory from the peers. Every queue must be idle, and the memory still allocated.
+    [[nodiscard]] bool close_ep_p2p() noexcept {
+        ep_p2p = false;
+        bool all_closed = true;
+        for (EpPeer& p : ep_peers) {
+            p.p2p_latent = nullptr;
+            p.p2p_y = nullptr;
+            void* const base = p.p2p_base;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (!base) continue;
+            try {
+                const auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(p.dev->ctx);
+                if (const auto rc = L0FastApi::get().close_ipc(ctx, base); rc != ZE_RESULT_SUCCESS) {
+                    std::fprintf(stderr, "[nemochonk] card %d: a peer mapping was not closed (Level Zero 0x%x)\n", p.dev->card_idx, unsigned(rc));
+                    all_closed = false;
+                } else {
+                    p.p2p_base = nullptr;
+                }
+            } catch (...) {
+                all_closed = false;
+            }
+#else
+            (void)base;
+            p.p2p_base = nullptr;
+#endif
+        }
+        return all_closed;
+    }
+    // Waits for every card, then closes the mappings. False: some card does not finish or a mapping fails to close, so nothing it may still reach is freed.
+    [[nodiscard]] bool release_ep_p2p() noexcept {
+        (void)drain_both();
+        const bool master_idle = queue_idle(dev->q), peers_idle = ep_peers_idle();
+        if (!master_idle || !peers_idle) return false;
+        return close_ep_p2p();
+    }
+    // Over the loading of several cards: the destructor does not run for a constructor that throws, and the members would free the
+    // master's memory with the mappings still open.
+    struct EpLoadGuard {
+        NemoChonkGraph& g;
+        bool armed;
+        explicit EpLoadGuard(NemoChonkGraph& graph) : g(graph), armed(graph.ep_active()) {}
+        ~EpLoadGuard() { if (armed && g.dev && !g.release_ep_p2p()) g.quarantine(); }
+        EpLoadGuard(const EpLoadGuard&) = delete;
+        EpLoadGuard& operator=(const EpLoadGuard&) = delete;
+    };
+
+    // A context of its own for every card: a shared one would hold a host copy of each buffer.
+    void open_ep_peers(const std::vector<int>& cards, const std::vector<sycl::device>& gpus) {
+        ep_peers.reserve(cards.size() - 1);
+        for (size_t r = 1; r < cards.size(); ++r) {
+            auto dc = std::make_unique<DeviceContext>(gpus[size_t(cards[r])], cards[r]);
+            apply_vram_cap_from_env(*dc, r, cards.size());
+            ep_peers.emplace_back().dev = std::move(dc);   // never a peer without a device
+        }
+    }
+
+    // The rest of the constructor once the master has everything but experts.
+    void finish_ep_load() {
+        if (opt.vram_experts_mib || opt.prewarm != Prewarm::Off || opt.lookahead)
+            std::fprintf(stderr, "[nemochonk] EP=%d: every expert is on a card; VRAM_EXPERTS_MIB, PREWARM, DIRECT_DMA and LOOKAHEAD do nothing\n",
+                         ep_world);
+        alloc_ep_peer_scratch();
+        init_ep_p2p();
+        alloc_ep_experts();
+        load_ep_experts();
+        reset();
+        print_ep_banner();
+    }
+
+    void alloc_ep_peer_scratch() {
+        using namespace nemochonk;
+        for (EpPeer& p : ep_peers) {
+            p.d_tables = p.dev->alloc_dev<uint8_t>(kTableBytes);
+            p.d_latent = p.dev->alloc_dev<float>(kEpLatentBytes / sizeof(float));
+            p.d_h = p.dev->alloc_dev<float>(kMaxJobs * kExpertFF);
+            p.d_y = p.dev->alloc_dev<float>(kEpYBytes / sizeof(float));   // 1.9 MiB; the self-test uses it as well
+            p.h_tables = alloc_host<uint8_t>(kTableBytes);
+        }
+    }
+
+    // B70_TP_P2P (default 1): the peers reach the master's latent rows and expert outputs directly. Else, or when that does not work, through
+    // host memory: the same bits, slower.
+    void init_ep_p2p() {
+        std::string why = "B70_TP_P2P=0";
+        if (b70::env_flag("B70_TP_P2P", true)) {
+            why = connect_ep_p2p();
+            if (why.empty()) {
+                ep_p2p = true;
+                return;
+            }
+            if (!release_ep_p2p()) throw std::runtime_error("NemoChonk: a card does not finish its work after peer access failed: " + why);
+        }
+        std::fprintf(stderr, "[nemochonk] EP=%d: no direct peer access (%s); latent rows and expert outputs go through host memory\n", ep_world,
+                     why.c_str());
+        h_ep_latent = alloc_host<float>(kEpLatentBytes / sizeof(float));
+        for (EpPeer& p : ep_peers) p.h_y = alloc_host<float>(kEpYBytes / sizeof(float));
+    }
+
+    // Maps d_ep_io into every peer and tries it out. Empty when that worked, else the reason; the caller then closes what is open.
+    std::string connect_ep_p2p() {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        constexpr auto kL0 = sycl::backend::ext_oneapi_level_zero;
+        const L0FastApi& api = L0FastApi::get();
+        if (!api.ipc_ok) return "Level Zero peer/IPC entry points not found";
+        const auto card = [](const DeviceContext& dc) { return "card " + std::to_string(dc.card_idx); };
+        try {
+            for (int r = 0; r < ep_world; ++r)
+                if (ep_dev(r).dev.get_backend() != kL0) return card(ep_dev(r)) + " is not a Level Zero device";
+            const auto ctx0 = sycl::get_native<kL0>(dev->ctx);
+            const auto dev0 = sycl::get_native<kL0>(dev->dev);
+            for (EpPeer& p : ep_peers) {
+                ze_bool_t can = 0;
+                if (api.can_peer(sycl::get_native<kL0>(p.dev->dev), dev0, &can) != ZE_RESULT_SUCCESS || !can)
+                    return card(*p.dev) + " cannot access " + card(*dev);
+            }
+            // The driver exports whole allocations, and SYCL may have cut d_ep_io out of a larger one.
+            void* base = nullptr;
+            size_t size = 0;
+            if (api.addr_range(ctx0, d_ep_io, &base, &size) != ZE_RESULT_SUCCESS || !base) return "zeMemGetAddressRange failed on " + card(*dev);
+            const uintptr_t b = reinterpret_cast<uintptr_t>(base), at = reinterpret_cast<uintptr_t>(d_ep_io);
+            if (at < b || at - b > size || size - (at - b) < kEpIoBytes) return "the exchange buffer is outside its allocation";
+            const size_t off = size_t(at - b);
+            // One export for all peers, and never put back: the driver keys imported mappings by the number of the file descriptor and does
+            // not forget them, so a number that is used again can map an old buffer (TPAllReduce::release_p2p()).
+            ze_ipc_mem_handle_t handle{};
+            if (api.get_ipc(ctx0, base, &handle) != ZE_RESULT_SUCCESS) return "zeMemGetIpcHandle failed on " + card(*dev);
+            for (EpPeer& p : ep_peers) {
+                void* mapped = nullptr;
+                if (api.open_ipc(sycl::get_native<kL0>(p.dev->ctx), sycl::get_native<kL0>(p.dev->dev), handle, 0, &mapped) != ZE_RESULT_SUCCESS ||
+                    !mapped)
+                    return "zeMemOpenIpcHandle failed: " + card(*p.dev) + " <- " + card(*dev);
+                p.p2p_base = mapped;   // from here on close_ep_p2p() closes it
+                if (mapped == base || mapped == static_cast<void*>(d_ep_io)) return "the mapping on " + card(*p.dev) + " has the master's own address";
+                p.p2p_latent = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped) + off);
+                p.p2p_y = reinterpret_cast<float*>(static_cast<uint8_t*>(mapped) + off + ep_y_offset);
+            }
+            return test_ep_p2p();
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+#else
+        return "built without Level Zero interop";
+#endif
+    }
+
+    // Both directions of every mapping, over their whole length. Twice with other values: the second round also fails when a card still
+    // sees what it had read before the other one wrote. Copies only, no kernel of ours. Empty when all is well.
+    std::string test_ep_p2p() {
+        static std::atomic<uint32_t> next_tag{1};   // never the same twice in a process, so an old buffer cannot pass
+        constexpr size_t kWords = kEpYBytes / sizeof(uint32_t);
+        HostPages<uint32_t> want = alloc_host<uint32_t>(kWords), got = alloc_host<uint32_t>(kWords);
+        // If a copy wait throws without confirming completion, wait for all cards before freeing want/got; leak them if any card stays busy.
+        struct Guard {
+            NemoChonkGraph& g;
+            HostPages<uint32_t>& want;
+            HostPages<uint32_t>& got;
+            bool armed = true;
+            Guard(NemoChonkGraph& graph, HostPages<uint32_t>& w, HostPages<uint32_t>& gt) : g(graph), want(w), got(gt) {}
+            ~Guard() {
+                if (!armed) return;
+                (void)g.drain_both();
+                const bool master_idle = queue_idle(g.dev->q), peers_idle = g.ep_peers_idle();
+                if (!master_idle || !peers_idle) {
+                    (void)want.release();
+                    (void)got.release();
+                }
+            }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+        } guard(*this, want, got);
+        const auto fill = [&](size_t bytes) {
+            uint32_t x = next_tag.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B1u;
+            for (size_t i = 0; i < bytes / sizeof(uint32_t); ++i) want[i] = x += 0x6D2B79F5u;
+        };
+        const auto copy = [](sycl::queue& q, void* dst, const void* src, size_t bytes) { q.memcpy(dst, src, bytes).wait_and_throw(); };
+        for (int round = 0; round < 2; ++round) {
+            for (EpPeer& p : ep_peers) {
+                sycl::queue &q = dev->q, &pq = p.dev->q;
+                fill(kEpLatentBytes);
+                copy(q, d_latent, want.get(), kEpLatentBytes);
+                copy(pq, p.d_latent, p.p2p_latent, kEpLatentBytes);   // as latent_moe_ep() does
+                copy(pq, got.get(), p.d_latent, kEpLatentBytes);
+                if (std::memcmp(got.get(), want.get(), kEpLatentBytes) != 0) {
+                    guard.armed = false;
+                    return "self-test: card " + std::to_string(p.dev->card_idx) + " does not read what the master wrote";
+                }
+                fill(kEpYBytes);
+                copy(pq, p.d_y, want.get(), kEpYBytes);
+                copy(pq, p.p2p_y, p.d_y, kEpYBytes);
+                copy(q, d_h, d_y, kEpYBytes);   // read by the card, not by the host
+                copy(q, got.get(), d_h, kEpYBytes);
+                if (std::memcmp(got.get(), want.get(), kEpYBytes) != 0) {
+                    guard.armed = false;
+                    return "self-test: the master does not read what card " + std::to_string(p.dev->card_idx) + " wrote";
+                }
+            }
+        }
+        guard.armed = false;
+        return {};
+    }
+
+    // The last allocation on every card: its share of the experts, as slots of all 28 layers.
+    void alloc_ep_experts() {
+        using namespace nemochonk;
+        std::array<int, ep::kMaxRanks> cap{};
+        for (int r = 0; r < ep_world; ++r) {
+            const DeviceContext& dc = ep_dev(r);
+            const size_t limit = card_budget(dc), room = limit > dc.total_vram_bytes ? limit - dc.total_vram_bytes : 0;
+            cap[size_t(r)] = static_cast<int>(std::min<size_t>(kExperts, room / (size_t(kMoeLayers) * kExpertBytes)));
+        }
+        std::string err;
+        ep_part = ep::compute_ep_partition(ep_world, cap.data(), &err);
+        if (!err.empty())
+            throw std::runtime_error("NemoChonk: the experts do not fit on " + std::to_string(ep_world) + " cards: " + err +
+                                     "; lower --ctx, drop --draft or use more cards");
+        for (int r = 0; r < ep_world; ++r)
+            if (const size_t n = size_t(ep_part.count[size_t(r)]); n > 0)
+                ep_experts(r) = ep_dev(r).alloc_dev<uint32_t>(size_t(kMoeLayers) * n * kExpertDwords);
+    }
+
+    // Every bank in file order, 32 experts at a time: into host memory, to the owners of these experts, into their slots. Neither the
+    // page cache nor this process keeps the banks.
+    void load_ep_experts() {
+        using namespace nemochonk;
+        static_assert(kUpBytes == kDownBytes);
+        constexpr int kBatch = 32;
+        constexpr size_t kBatchBytes = size_t(kBatch) * kUpBytes, kPage = 4096;
+        const std::vector<Bank> banks = banks_in_file_order();
+        if (banks.size() != 2 * size_t(kMoeLayers) || host_expert_bytes != size_t(kEpExperts) * kExpertBytes)
+            throw std::logic_error("NemoChonk: unexpected size of the expert banks");
+        const auto t0 = Clock::now();
+        HostPages<uint8_t> host = alloc_host<uint8_t>(kBatchBytes);
+        std::array<std::optional<TempDevice>, ep::kMaxRanks> stage;
+        for (int r = 0; r < ep_world && opt.xetile16; ++r) {
+            if (ep_part.count[size_t(r)] == 0) continue;
+            stage[size_t(r)].emplace(ep_dev(r), kBatchBytes);
+            if (!stage[size_t(r)]->ptr)
+                throw std::runtime_error("NemoChonk: no memory for a staging buffer on card " + std::to_string(ep_dev(r).card_idx));
+        }
+        // An error waits for all cards before any buffer above goes. If one does not finish, its copies may still read `host`.
+        struct Guard {
+            NemoChonkGraph& g;
+            HostPages<uint8_t>& host;
+            bool armed = true;
+            Guard(NemoChonkGraph& graph, HostPages<uint8_t>& h) : g(graph), host(h) {}
+            ~Guard() {
+                if (!armed) return;
+                (void)g.drain_both();
+                const bool master_idle = queue_idle(g.dev->q), peers_idle = g.ep_peers_idle();
+                if (!master_idle || !peers_idle) (void)host.release();
+            }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+        } guard(*this, host);
+
+        std::unique_ptr<MappedFile> f;
+        for (const Bank& b : banks) {
+            if (!f || f->path != (*b.file)->path) f = open_sequential((*b.file)->path);
+            const int N = b.is_down ? kLatent : kExpertFF, K = b.is_down ? kExpertFF : kLatent;
+            size_t dropped = b.offset / kPage * kPage;
+            for (int e0 = 0; e0 < kExperts; e0 += kBatch) {
+                const int e1 = std::min(e0 + kBatch, kExperts);
+                const size_t end = b.offset + size_t(e1) * kUpBytes;
+                f->read_at(host.get(), size_t(e1 - e0) * kUpBytes, b.offset + size_t(e0) * kUpBytes);
+#ifndef _WIN32
+                // Only a hint: a failure costs memory. Whole pages, so the next range starts with the page this one ends in.
+                (void)::posix_fadvise(f->fd, static_cast<off_t>(dropped), static_cast<off_t>(end - dropped), POSIX_FADV_DONTNEED);
+#endif
+                dropped = end / kPage * kPage;
+                for (int r = 0; r < ep_world; ++r) {
+                    const int lo = std::max(e0, ep_part.begin[size_t(r)]), hi = std::min(e1, ep_part.begin[size_t(r)] + ep_part.count[size_t(r)]);
+                    if (lo >= hi) continue;
+                    sycl::queue& q = ep_dev(r).q;
+                    const uint8_t* const from = host.get() + size_t(lo - e0) * kUpBytes;
+                    uint8_t* const card = opt.xetile16 ? stage[size_t(r)]->ptr : nullptr;
+                    if (card) q.memcpy(card, from, size_t(hi - lo) * kUpBytes);
+                    for (int e = lo; e < hi; ++e) {
+                        uint32_t* const to = ep_experts(r) + size_t(ep_part.local_slot(b.layer->moe_index, e)) * kExpertDwords +
+                                             (b.is_down ? kUpDwords : 0);
+                        if (card) launch_pack_xetile16_mxfp4(q, card + size_t(e - lo) * kUpBytes, to, N, K);
+                        else      q.memcpy(to, from + size_t(e - lo) * kUpBytes, kUpBytes);
+                    }
+                }
+                drain();   // all cards: `host` and the staging buffers are written again
+            }
+        }
+        guard.armed = false;
+        std::fprintf(stderr, "[nemochonk] EP=%d: %.2f GiB of experts onto the cards in %.1f s\n", ep_world,
+                     double(host_expert_bytes) / double(1u << 30), ms_since(t0) / 1000.0);
+        for (Layer& L : layers) {   // nothing reads the files again
+            L.up_exps = L.down_exps = nullptr;
+            L.up_file = L.down_file = nullptr;
+        }
+        expert_files.clear();
+        host_expert_bytes = 0;
+    }
+
+    void print_ep_banner() {
+        using namespace nemochonk;
+        std::string split, vram;
+        int resident = 0;
+        for (int r = 0; r < ep_world; ++r) {
+            const int n = ep_part.count[size_t(r)];
+            char one[64];
+            std::snprintf(one, sizeof one, "%s%d:%d", r ? "," : "", ep_dev(r).card_idx, n);
+            split += one;
+            std::snprintf(one, sizeof one, "%s%d:%.1f", r ? "," : "", ep_dev(r).card_idx, double(ep_dev(r).total_vram_bytes) / double(1u << 20));
+            vram += one;
+            resident += n * kMoeLayers;
+        }
+        std::fprintf(stderr,
+                     "[nemochonk] EP=%d p2p=%d experts=%d/%d experts_per_layer=[%s] vram_gib=%.2f vram_mib=[%s] host_experts=0 kv=f16 "
+                     "xetile16=%d prefetch=%d mtp=%d hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d q8_fuse=%d batched_argmax=%d "
+                     "down_retile=%d hc_fuse=%d fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d mtp_conf_tau=%.4g mqa_v2=%d mtp_tau_cont=%s "
+                     "mtp_tau_verify=%s\n",
+                     ep_world, int(ep_p2p), resident, kEpExperts, split.c_str(), double(total_vram_bytes()) / double(1u << 30), vram.c_str(),
+                     int(opt.xetile16), int(opt.prefetch), mtp_draft_count(), int(mtp && opt.mtp_hnorm_post), int(!q8_planar.empty()),
+                     int(mtp ? mtp->shadow_mode : q8fast::Shadow::off), int(opt.gdp_fuse), int(q8_fused()), int(opt.batched_argmax),
+                     int(opt.down_retile), int(opt.hc_fuse), int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()),
+                     int(hc_v2_active()), double(conf_tau()), int(opt.mqa_v2), tau_text(tau_cont()).c_str(), tau_text(tau_verify()).c_str());
+    }
+
+    // The jobs of one card, whose table `tables` holds on that card: h, then y. acc: the profile, or null for a peer, since the clocks of
+    // two cards do not compare.
+    void run_ep_experts(sycl::queue& q, const uint32_t* experts, const uint8_t* tables, const nemochonk::ep::EpRankPlan& p, const float* latent,
+                        float* h, float* y, int M, ProfAccum* acc) {
+        using namespace nemochonk;
+        const auto* const jobs = reinterpret_cast<const ExpertJob*>(tables);
+        const auto* const groups = reinterpret_cast<const ExpertGroup*>(tables + p.groups_at);
+        const auto* const raw = reinterpret_cast<const uint8_t*>(experts);   // the file layout knows jobs only
+        const double n = opt.xetile16 ? p.n_groups : p.n_experts;            // for the profile, as run_cached() and run_raw() count
+        {
+            ScopedProfSink sink(acc, "moe_up", n * double(kUpBytes));
+            prof_emit(opt.xetile16 ? launch_expert_up_xetile16(q, experts, jobs, groups, p.n_groups, latent, h, kLatent, kExpertFF, M)
+                                   : launch_expert_up(q, raw, jobs, p.n_jobs, latent, h));
+        }
+        ScopedProfSink sink(acc, "moe_down", n * double(kDownBytes));
+        prof_emit(opt.xetile16 ? launch_expert_down_xetile16(q, experts, jobs, groups, p.n_groups, h, y, kExpertFF, kLatent, M, opt.down_retile)
+                               : launch_expert_down(q, raw, jobs, p.n_jobs, h, y));
+    }
+
+    // latent_moe() on several cards. Everything on the master up to here is on dev->q, which is in order: once ids_ready is over, so are the
+    // last block's reads of d_y and its copies out of h_tables and h_y.
+    void latent_moe_ep(const Layer& L, int M) {
+        using namespace nemochonk;
+        sycl::queue& q = dev->q;
+        if (!opt.prefetch) route(L, M);
+        {
+            ScopedProfSink sink(prof, "shexp");
+            dense_ffn(L, d_cur, d_shortcut, M);   // the shortcut has been consumed; it now holds the shared output
+        }
+        {
+            HostTimer t(prof, "routed_wait");
+            ids_ready.wait_and_throw();
+            ep_latent_ready.wait_and_throw();
+        }
+        std::array<ep::EpRankPlan, ep::kMaxRanks> plans;
+        {
+            HostTimer t(prof, "ep_plan");
+            std::array<uint8_t*, ep::kMaxRanks> tables{h_tables[0].get()};
+            for (size_t i = 0; i < ep_peers.size(); ++i) tables[i + 1] = ep_peers[i].h_tables.get();
+            ep::plan_ep_layer<ExpertJob, ExpertGroup>(h_ids.get(), M, L.moe_index, ep_part, tables, plans);
+        }
+        bool any_peer = false;
+        for (int r = 0; r < ep_world; ++r) {
+            ep_lookups += uint64_t(plans[size_t(r)].n_experts);
+            any_peer = any_peer || (r > 0 && plans[size_t(r)].n_experts > 0);
+        }
+        const size_t latent_bytes = size_t(M) * kLatent * sizeof(float), y_bytes = latent_bytes * kExpertsUsed;
+        if (any_peer && !ep_p2p) {
+            HostTimer t(prof, "ep_latent_d2h");
+            q.memcpy(h_ep_latent.get(), d_latent, latent_bytes).wait_and_throw();
+        }
+        for (size_t i = 0; i < ep_peers.size(); ++i) {
+            EpPeer& p = ep_peers[i];
+            const ep::EpRankPlan& plan = plans[i + 1];
+            if (plan.n_experts == 0) continue;
+            sycl::queue& pq = p.dev->q;
+            pq.memcpy(p.d_tables, p.h_tables.get(), plan.table_bytes);
+            pq.memcpy(p.d_latent, ep_p2p ? p.p2p_latent : h_ep_latent.get(), latent_bytes);
+            run_ep_experts(pq, p.d_experts, p.d_tables, plan, p.d_latent, p.d_h, ep_p2p ? p.p2p_y : p.d_y, M, nullptr);
+        }
+        if (const ep::EpRankPlan& own = plans[0]; own.n_experts > 0) {
+            {
+                ScopedProfSink sink(prof, "moe_tables", double(own.table_bytes));
+                prof_emit(q.memcpy(d_tables, h_tables[0].get(), own.table_bytes));
+            }
+            run_ep_experts(q, d_ep_experts, d_tables, own, d_latent, d_h, d_y, M, prof);
+        }
+        // A copy into pageable memory holds this thread until its queue has reached it, so these come after the launches of every card.
+        std::array<sycl::event, ep::kMaxRanks> peer_ev;
+        for (size_t i = 0; i < ep_peers.size(); ++i) {
+            if (plans[i + 1].n_experts == 0) continue;
+            EpPeer& p = ep_peers[i];
+            if (!ep_p2p) p.dev->q.memcpy(p.h_y.get(), p.d_y, y_bytes);
+            peer_ev[i + 1] = p.dev->q.ext_oneapi_submit_barrier();
+        }
+        {
+            HostTimer t(prof, "ep_peer_wait");
+            for (size_t r = 1; r < size_t(ep_world); ++r)
+                if (plans[r].n_experts > 0) peer_ev[r].wait_and_throw();
+        }
+        if (any_peer && !ep_p2p) {   // the rows each peer owns, neighbours in one copy. Every row has one owner
+            const int n = M * kExpertsUsed;
+            for (int j = 0, end; j < n; j = end) {
+                const int r = ep_part.owner_of(h_ids[size_t(j)]);
+                for (end = j + 1; end < n && ep_part.owner_of(h_ids[size_t(end)]) == r;) ++end;
+                if (r == 0) continue;
+                q.memcpy(d_y + size_t(j) * kLatent, ep_peers[size_t(r) - 1].h_y.get() + size_t(j) * kLatent,
+                         size_t(end - j) * kLatent * sizeof(float));
+            }
+        }
+        finish_moe(L, M);
     }
 
     // B70_NEMOCHONK_ASYNC_H2D. route() posts a job that reads the ids, plans the block (cache, uses, first_job, next_job, h_ids and one of

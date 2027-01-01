@@ -91,6 +91,61 @@ def _trailing_non_yaml_lines(text):
     return trailing
 
 
+def _probe_compiler_log(text, exit_code=None, source="log"):
+    from .diagnostics import check_log, parse_compiler_log
+
+    diagnostics, kernels = parse_compiler_log(text, source)
+    error = check_log(text, exit_code)
+    spill_hits = [h for h in diagnostics if h.get("kind") == "spill" and (h.get("bytes") or 0) > 0]
+    scratch_hits = [h for h in diagnostics if h.get("kind") == "scratch" and (h.get("scratch_bytes") or 0) > 0]
+
+    for k in kernels:
+        if (k.get("spill_bytes") or 0) > 0:
+            k["status"] = "fail"
+        elif (k.get("scratch_bytes") or 0) > 0:
+            k["status"] = "warn"
+        else:
+            k["status"] = "pass"
+
+    bad = bool(error or spill_hits)
+    scratch_warns = sum(1 for k in kernels if k["status"] == "warn") if kernels else len(scratch_hits)
+    status = "fail" if bad else ("warn" if scratch_warns else "pass")
+    row = dict(
+        status=status,
+        spills=len(spill_hits),
+        scratch_warnings=scratch_warns,
+        diagnostics=diagnostics,
+    )
+    if kernels:
+        row["kernels"] = kernels
+        row["kernel_count"] = len(kernels)
+    if error:
+        row["error"] = error
+    elif spill_hits:
+        row["error"] = "register spill detected"
+    return int(bad), row
+
+
+def probe_log(blob, exit_code=None):
+    """Scan a raw ocloc or icpx compiler build log (fail-closed on spills, errors, or missing sentinel)."""
+    if isinstance(exit_code, bool) or (exit_code is not None and type(exit_code) is not int):
+        return 5, dict(status="unsupported", spill_bytes=dict(value=None, status="unsupported"),
+                       error="exit_code must be an integer or None, not bool")
+    if exit_code is not None and exit_code != 0:
+        return 1, dict(status="fail", spill_bytes=dict(value=None, status="unsupported"),
+                       spills=0, scratch_warnings=0,
+                       error=f"non-zero compiler exit code {exit_code}")
+    if blob[:4] in (b"\x03\x02\x23\x07", b"\x07\x23\x02\x03") or b"\x7fELF" in blob or b"\0" in blob:
+        return 5, dict(status="unsupported", spill_bytes=dict(value=None, status="unsupported"),
+                       error="binary artifact passed to --log; pass a text compiler build log")
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return 5, dict(status="unsupported", spill_bytes=dict(value=None, status="unsupported"),
+                       error="invalid UTF-8 in compiler log")
+    return _probe_compiler_log(text, exit_code, source="log")
+
+
 def probe(blob, exit_code=None):
     """Scan only data. Spills and invalid SIMD fail; scratch-only usage warns."""
     from .diagnostics import check_log, parse_ocloc_log
@@ -143,13 +198,7 @@ def probe(blob, exit_code=None):
                             compiler_error = "ambiguous or malformed trailing diagnostic in .ze_info artifact"
                             break
         else:
-            hits = parse_ocloc_log(text, "artifact")
-            error = check_log(text, exit_code)
-            spill_hits = [h for h in hits if h["bytes"] > 0]
-            bad = bool(error or spill_hits)
-            row = dict(status="fail" if bad else "pass", spills=len(spill_hits), scratch_warnings=0,
-                       diagnostics=hits, error=error)
-            return int(bad), row
+            return _probe_compiler_log(text, exit_code, source="artifact")
     spill_rows, simd_bad_rows, warn_rows = [], [], []
     for row in rows:
         spilling = bool((row.get("spill_bytes") or 0) > 0 or (row.get("spill_fill_bytes") or 0) > 0)

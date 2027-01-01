@@ -1,0 +1,106 @@
+{
+  "wave": "steve-b70s-qwen38-verify-and-bmg-g21-aot",
+  "host": "steve-b70s",
+  "gpu_topology": "4x Intel Arc Pro B70 32 GiB (BMG-G31; 23:00.0, 27:00.0, 43:00.0, 47:00.0)",
+  "ram_gib": 115,
+  "toolchain": {
+    "icpx": "2026.3.0",
+    "ocloc": "26.44.40734.11",
+    "level_zero": "1.18.40734+11"
+  },
+  "models": {
+    "opus": "none(build-packaging)",
+    "kimi": "k3.2-flash(high,ro-audit)",
+    "astra": "none(build-packaging)",
+    "carbon": "paused(credit-directive)"
+  },
+  "base_commit": "39cbc67a05e2a2511ef67b64cb2a5474a187e057",
+  "part1_qwen38_27b_check": {
+    "status": "skipped_not_mounted",
+    "detail": "Qwen3.8-27B*.gguf is not present under the mounted models directory (only Qwen3.5-9B-Q8_0.gguf was found). Skipped cleanly per dispatch instructions."
+  },
+  "part2_bmg_g21_aot_readiness": {
+    "status": "PASS",
+    "target": "intel_gpu_bmg_g21",
+    "target_hardware": "Intel Arc BMG-G21 (Arc Pro B60 24GB, Arc Pro B50 16GB, Arc B580 12GB, Arc B570)",
+    "build_command_flags": "B70_AOT_TARGET=intel_gpu_bmg_g21 B70_BUILD_LTX25=0 B70_BUILD_MINIMAX_H3=0 B70_COMPILE_JOBS=4 B70_LINK_JOBS=8",
+    "build_rc": 0,
+    "bmg_g21_engine_sha256": "0b91951cceed67ccd1f683917a6a1a053937efb9076e7449dbda6abf74d0f00d",
+    "bmg_g21_engine_size_bytes": 299743504,
+    "bmg_g21_tokenizer_size_bytes": 375440,
+    "elf_target_check": {
+      "has_bmg_g21": true,
+      "has_bmg_g31": false
+    },
+    "bmg_g31_untouched_sha256": "9cc76f5643144dd5f1b516d367b5adcea5566e236e628a8588b549731b74bb0d",
+    "zeinfo_comparison": {
+      "labels": ["images", "kernels", "spills", "private_kernels", "thread_buffer_kernels"],
+      "bmg_g31_tuple": [76, 6590, 19, 17, 42],
+      "bmg_g21_tuple": [76, 6590, 19, 17, 42],
+      "new_or_changed": [],
+      "spill_only_g21": [],
+      "spill_only_g31": [],
+      "spill_value_diffs": 0
+    },
+    "ikc_intel_xe_scan_comparison": {
+      "bmg_g31": {
+        "kernel_count": 6590,
+        "violations": 2850,
+        "spills": 19,
+        "scratch_warnings": 17,
+        "note": "violations=2850 consists of 2,831 ESIMD simd_size=1 kernels + 19 known spills (identical baseline to bmg_g31)"
+      },
+      "bmg_g21": {
+        "kernel_count": 6590,
+        "violations": 2850,
+        "spills": 19,
+        "scratch_warnings": 17
+      },
+      "only_g31": 0,
+      "only_g21": 0,
+      "field_diffs_across_6590_kernels": 0,
+      "fields_compared": ["grf_count", "simd_size", "spill_bytes", "spill_fill_bytes", "private_bytes", "scratch_bytes", "thread_buffer", "status"],
+      "grf_count_histogram_both": {
+        "128": 6454,
+        "256": 136
+      },
+      "simd_size_histogram_both": {
+        "1": 2831,
+        "16": 3565,
+        "32": 194
+      }
+    },
+    "zero_oneapi_release_packaging": {
+      "script": "arcane/scripts/make-release.sh --gpu-target bmg_g21 --version v2.12-g21-readiness",
+      "rc": 0,
+      "tarball_name": "arcane-v2.12-g21-readiness-bmg_g21-ubuntu2404-x86_64.tar.gz",
+      "tarball_size": "85M",
+      "tarball_sha256": "0514a664feb4c0c5f21ec4c41960ad57582ba82787afbf14b2c9b8474673a277",
+      "manifest_sha256": "067675306224fbe9aabb7185732a302bdf01ea2bb8c8e4a58b04f429ea5ea1bc",
+      "manifest_gpu_target": "intel_gpu_bmg_g21",
+      "manifest_gpu_label": "Intel Arc BMG-G21 (Arc Pro B60/B50, Arc B580/B570)",
+      "outer_sha256sums_ok": true,
+      "unpacked_sha256sums_ok": true,
+      "env_i_help_rc": 0,
+      "zero_oneapi_leaks": 1,
+      "leak_count": 0,
+      "smoke_test_passed": true,
+      "packaging_note": "Test invocation passed --tokhelper explicitly which bundled both bin/arcane_tokenizer and bin/tokhelper (identical 375440 B); production bmg_g21 releases should omit --tokhelper so only auto-discovered bin/arcane_tokenizer is bundled."
+    },
+    "script_fix": {
+      "file": "arcane/scripts/build.sh",
+      "lines": "76-80",
+      "fix": "Resolve relative OUT paths against $PWD before subshells cd into $HERE (fixes arcane_ltx25.src_sha256 / arcane_minimax_h3.src_sha256 write failure on relative OUT arguments like arcane/build/b70_engine)."
+    }
+  },
+  "hygiene": {
+    "build_dir_pruned_mb": 663,
+    "dist_dir_pruned_mb": 85,
+    "disk_free_after_prune_gib": 66,
+    "dmesg_faults_before": 2,
+    "dmesg_faults_after": 2,
+    "total_new_gpu_faults": 0,
+    "hardware_execution_note": "No physical BMG-G21 GPU is attached on steve-b70s; this receipt proves Linux AOT cross-compile, .ze_info/IKC parity, and zero-oneAPI tarball packaging readiness only."
+  },
+  "verdict": "PASS — Linux intel_gpu_bmg_g21 AOT cross-compile succeeded cleanly on first attempt (6,590 kernels / 76 images), with 0 field diffs vs bmg_g31 across grf_count, simd_size, spill_bytes, private_bytes, scratch_bytes, thread_buffer, and status; zero-oneAPI 85M tarball verified (SHA256SUMS OK, ZERO_ONEAPI_LEAKS=1, env -i bin/arcane --help rc=0, smoke-test PASS). Qwen3.8-27B GGUF not mounted locally (skipped cleanly). Fixed relative-OUT path bug in arcane/scripts/build.sh."
+}

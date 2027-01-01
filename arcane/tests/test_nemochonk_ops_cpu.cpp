@@ -539,7 +539,7 @@ struct SlowSlru {
     std::map<int, int> slot;
     std::vector<int> pinned;
     uint64_t hits = 0, misses = 0, evictions = 0, overflow = 0;
-    explicit SlowSlru(int slots) : n(size_t(slots)), protected_max(n - (n + 3) / 4) {}
+    explicit SlowSlru(int slots) : n(size_t(slots)), protected_max(n / 2) {}
     void begin_chunk() { pinned.clear(); }
     int find(int key) {
         const auto it = slot.find(key);
@@ -698,6 +698,17 @@ void test_slru(int slots) {
 void test_slru_all() {
     for (int slots : {0, 1, 2, 3, 4, 5, 511, 512, 7500}) test_slru(slots);
     check(nc::ExpertSlru(-1).slots() == 0 && nc::ExpertSlru(1 << 20).slots() == nc::ExpertSlru::kMaxSlots, "slru: size is clamped");
+    // Explicit 1/2 protected / 1/2 probation cap (Wave #821): hitting all slots caps protected at slots / 2.
+    for (int slots : {512, 7116}) {
+        nc::ExpertSlru c(slots);
+        c.begin_chunk();
+        for (int k = 0; k < slots; ++k) check(c.insert(k / nc::kExperts, k % nc::kExperts) == k, "slru half: fill");
+        for (int k = 0; k < slots; ++k) {
+            if (k % 256 == 0) c.begin_chunk();
+            check(c.find(k / nc::kExperts, k % nc::kExperts) >= 0, "slru half: hit all");
+        }
+        check(c.protected_count() == slots / 2 && Probe::consistent(c), "slru half: protected capped at slots / 2");
+    }
 }
 
 void test_expert() {

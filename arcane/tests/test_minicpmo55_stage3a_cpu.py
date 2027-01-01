@@ -209,7 +209,7 @@ class Stage3A(unittest.TestCase):
     def test_lever4_prefill_chunk_attach_mtp_and_lossless_cap(self):
         self.assertIn('env_int("B70_QWEN35_PREFILL_CHUNK", PREFILL_CHUNK_LIMIT)', GRAPH)
         self.assertIn("prefill_chunk_ = MAX_PREFILL_CHUNK;   // d_vnorm holds this many rows", GRAPH)
-        self.assertIn("return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);", GRAPH)
+        self.assertIn("return qwen35_prefill(tokens, n, max_chunk, chunk_cap);", GRAPH)
         self.assertIn("const size_t chunk_size = std::clamp(max_chunk, 1, chunk_cap);", GRAPH)
         self.assertIn("if (M <= 0 || M > prefill_chunk_)", GRAPH)
 

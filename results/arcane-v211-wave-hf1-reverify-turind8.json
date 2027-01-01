@@ -1,0 +1,369 @@
+{
+  "wave": "turind8-wave-hf1-live-reverify",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "Card 4 (0000:a3:00.0) for MiniCPM-o 5.5 Parts 1a/1b; 2x B70 TP2 Cards 4+5 (0000:a3:00.0 + 0000:e3:00.0) for Gemma 4 Part 2",
+  "provenance": {
+    "universal_server_source": "arcane/serve/universal_server.py @ origin/main 5df011971e (Wave HF-1)",
+    "engine_bundle": "shipped arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+    "env_mode": "clean env -i + python3 -I -B (isolated mode tested directly on all 3 sub-runs!)"
+  },
+  "timestamp_utc": "2026-12-31T17:35:53.317684+00:00",
+  "head_commit": "5df011971e25bad7e06f07fa759b1f0ce04b7312",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "checks_passed": 18,
+  "checks_total": 18,
+  "before_vs_after_matrix": {
+    "minicpm_o55_6_tool_calls": "396c53f63: 0/6 parsed (duplicate <function=report_defect>) -> 5df011971e: 6/6 SPOTLESS ['tool_use']/['function_call'] + ARC-8821 round-trip + 20.9 ms SSE TTFT",
+    "minicpm_o55_4tower_python_I_realtime": "173db7d89: HTTP 501 (ImportError under -I) -> 5df011971e: HTTP 101 OK under python3 -I -B (has_video=True, policy='full')",
+    "gemma4_26b_tp2_6_tool_calls": "5e49dea0d: 0/6 parsed ('<|tool_call>' vs '<|tool_call|>') -> 5df011971e: 6/6 SPOTLESS ['tool_use']/['function_call'] + ARC-8821 round-trip + 33.63 ms SSE TTFT",
+    "gemma4_26b_tp2_channel_header_leak": "5e49dea0d: '<|channel>thought\\n<channel|>' leaked on every text output -> 5df011971e: 0/10 leaks across all Anthropic/Codex/OpenAI outputs"
+  },
+  "part1a_minicpm_o55_6tools": {
+    "error": null,
+    "load_s": 10.41,
+    "fdinfo_ready_gib": {
+      "r4": 20.136
+    },
+    "checks": {
+      "anth_stream_tool_auto": {
+        "http_status": 200,
+        "ttft_ms": 183.58,
+        "total_ms": 1347.7,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_stream_tool_forced": {
+        "http_status": 200,
+        "ttft_ms": 115.12,
+        "total_ms": 1222.33,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_nonstream_tool_auto": {
+        "http_status": 200,
+        "total_ms": 1127.58,
+        "block_types": [
+          "tool_use"
+        ],
+        "tool_name": "report_defect",
+        "tool_input": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_ns_tool": {
+        "http_status": 200,
+        "total_ms": 1113.34,
+        "output_item_types": [
+          "function_call"
+        ],
+        "fc_id": "fc_6afbb3a0dee34bd6a2c7ce6e",
+        "call_id": "call_350b43c554454b49adce22ea3c40a463",
+        "fc_id_ok": true,
+        "call_id_ok": true,
+        "exact_match": true,
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_ns_roundtrip": {
+        "http_status": 200,
+        "total_ms": 262.37,
+        "text_preview": "Defect reported successfully. Ticket ARC-8821 created with status open.",
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_sse_tool": {
+        "http_status": 200,
+        "ttft_ms": 20.9,
+        "total_ms": 1127.14,
+        "wire_ok": true,
+        "seq_ok": true,
+        "exact_match": true,
+        "channel_leak": false,
+        "pass": true
+      },
+      "oai_tool_call": {
+        "http_status": 200,
+        "ttft_ms": 1139.56,
+        "total_ms": 1147.03,
+        "finish_reason": "tool_calls",
+        "tool_name": "report_defect",
+        "tool_args": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        },
+        "exact_match": true,
+        "content_preview": "",
+        "channel_leak": false,
+        "pass": true
+      }
+    },
+    "sigterm": {
+      "sigterm_to_exit_s": 0.564,
+      "returncode": 0,
+      "forced_sigkill": false
+    }
+  },
+  "orphans_after_1a": 0,
+  "part1b_minicpm_o55_4tower_isolated_101": {
+    "error": null,
+    "load_s": 32.01,
+    "fdinfo_ready_gib": {
+      "r4": 24.156
+    },
+    "ws_isolated_mode_101": {
+      "http_101_ok": true,
+      "type": "session.created",
+      "has_video": true,
+      "default_video_policy": "full",
+      "pass": true
+    },
+    "sigterm": {
+      "sigterm_to_exit_s": 0.664,
+      "returncode": 0,
+      "forced_sigkill": false
+    }
+  },
+  "orphans_after_1b": 0,
+  "part2_gemma4_26b_tp2": {
+    "error": null,
+    "load_s": 360.9,
+    "fdinfo_ready_gib": {
+      "r4": 13.877,
+      "r5": 13.877
+    },
+    "checks": {
+      "anth_thinking_disabled": {
+        "http_status": 200,
+        "total_ms": 508.62,
+        "thinking_blocks": 0,
+        "text_preview": "KV cache reuse is the technique of storing and re-using previously computed key-value pairs to avoid redundant computations during autoregressive decoding.",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_thinking_enabled": {
+        "http_status": 200,
+        "total_ms": 106.61,
+        "thinking_blocks": 0,
+        "thinking_chars": 0,
+        "text_preview": "391",
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_ns_text": {
+        "http_status": 200,
+        "total_ms": 310.03,
+        "output_item_types": [
+          "message"
+        ],
+        "text_preview": "KV cache reuse is the technique of storing and retrieving previously computed key-value pairs to avoid redundant computations during autoregressive generation.",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_stream_tool_auto": {
+        "http_status": 200,
+        "ttft_ms": 168.07,
+        "total_ms": 1570.78,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "error_code": "ERR-32K-7419-ORBIT",
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_stream_tool_forced": {
+        "http_status": 200,
+        "ttft_ms": 166.33,
+        "total_ms": 1567.64,
+        "unique_events": [
+          "content_block_delta",
+          "content_block_start",
+          "content_block_stop",
+          "message_delta",
+          "message_start",
+          "message_stop"
+        ],
+        "block_types": [
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_name": "report_defect",
+        "tool_input": {
+          "error_code": "ERR-32K-7419-ORBIT",
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "anth_nonstream_tool_auto": {
+        "http_status": 200,
+        "total_ms": 1432.98,
+        "block_types": [
+          "tool_use"
+        ],
+        "tool_name": "report_defect",
+        "tool_input": {
+          "error_code": "ERR-32K-7419-ORBIT",
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k"
+        },
+        "exact_match": true,
+        "raw_text_preview": "",
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_ns_tool": {
+        "http_status": 200,
+        "total_ms": 1410.06,
+        "output_item_types": [
+          "function_call"
+        ],
+        "fc_id": "fc_3cc25bab85e84d5c8b3b2a49",
+        "call_id": "call_07dc1d81ff7b4b4a9bf122643a713e69",
+        "fc_id_ok": true,
+        "call_id_ok": true,
+        "exact_match": true,
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_ns_roundtrip": {
+        "http_status": 200,
+        "total_ms": 1854.28,
+        "text_preview": "The defect `ERR-32K-7419-ORBIT` in `arcane/src/runtime/kv_ring_03.cpp` within the `evict_oldest_slot_32k` symbol has been successfully reported.\n\n**Report Summary:**\n- **Ticket ID:** ARC-8821\n- **File",
+        "channel_leak": false,
+        "pass": true
+      },
+      "resp_sse_tool": {
+        "http_status": 200,
+        "ttft_ms": 33.63,
+        "total_ms": 1435.71,
+        "wire_ok": true,
+        "seq_ok": true,
+        "exact_match": true,
+        "channel_leak": false,
+        "pass": true
+      },
+      "oai_tool_call": {
+        "http_status": 200,
+        "ttft_ms": 1536.72,
+        "total_ms": 1548.38,
+        "finish_reason": "tool_calls",
+        "tool_name": "report_defect",
+        "tool_args": {
+          "error_code": "ERR-32K-7419-ORBIT",
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k"
+        },
+        "exact_match": true,
+        "content_preview": "",
+        "channel_leak": false,
+        "pass": true
+      }
+    },
+    "sigterm": {
+      "sigterm_to_exit_s": 0.764,
+      "returncode": 0,
+      "forced_sigkill": false
+    }
+  },
+  "honest_note_gemma4_anth_on": "On anth_thinking_enabled ('What is 17 * 23? Answer briefly.'), Gemma 4 returned '391' with channel_leak=False and thinking_blocks=0 (the model itself emitted an empty thought block for simple arithmetic \u2014 no raw header leaked).",
+  "hygiene": {
+    "total_process_elapsed_s": 431.98,
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "mem_avail_before_mib": 6157.7,
+    "mem_avail_min_mib": 4200.3,
+    "mem_avail_after_mib": 7366.4,
+    "swap_free_before_mib": 22071.3,
+    "swap_free_after_mib": 22086.6,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user"
+  },
+  "verdict": "18/18 PERFECT PASS LIVE ON B70 SILICON \u2014 AI-5090 WAVE HF-1 (5df011971e) 100% VERIFIED (431.98 s, 0 orphans, 0 GPU faults across all cards)! MiniCPM-o 5.5 went 0/6 -> 6/6 spotless tool calls (+ ARC-8821 round-trip + 20.9 ms SSE TTFT); 4-tower MiniCPM-o under python3 -I -B upgraded /v1/realtime HTTP 101 OK (no 501!); Gemma 4 26B-A4B TP2 (Cards 4+5, 13.877 GiB/card @ ctx=8192) went 0/6 -> 6/6 spotless tool calls (+ ARC-8821 round-trip + 33.63 ms SSE TTFT) with 0/10 <|channel>thought\\n<channel|> header leaks! SIGTERM 0.564/0.664/0.764 s rc=0, mem_min=4,200.3 MiB, mem_after=7,366.4 MiB, journal_fault_delta=0."
+}

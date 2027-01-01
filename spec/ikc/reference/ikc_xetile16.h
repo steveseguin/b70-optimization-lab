@@ -15,9 +15,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#define IKC_XETILE16_Q4_0    UINT32_C(2)
 #define IKC_XETILE16_Q2_K    UINT32_C(10)
 #define IKC_XETILE16_Q3_K    UINT32_C(11)
 #define IKC_XETILE16_Q4_K    UINT32_C(12)
+#define IKC_XETILE16_Q6_K    UINT32_C(14)
 #define IKC_XETILE16_IQ2_XXS UINT32_C(16)
 #define IKC_XETILE16_IQ2_XS  UINT32_C(17)
 #define IKC_XETILE16_IQ3_XXS UINT32_C(18)
@@ -28,11 +30,12 @@
 #define IKC_XETILE16_IQ1_M   UINT32_C(29)
 #define IKC_XETILE16_MXFP4   UINT32_C(39)
 #define IKC_XETILE16_Q2_0    UINT32_C(42)
+#define IKC_XETILE16_MXFP8   UINT32_C(44)
 
 #define IKC_XETILE16_ROWS 16
 #define IKC_XETILE16_COLS 256
 #define IKC_XETILE16_MAX_K INT32_C(1048576)
-#define IKC_XETILE16_MAX_TILE_HW 1152 /* 16 rows x 72 halfwords (Q4_K) */
+#define IKC_XETILE16_MAX_TILE_HW 2112 /* 16 rows x 132 halfwords (MXFP8) */
 #define IKC_XETILE16_INVALID SIZE_MAX
 
 typedef struct ikc_xetile16_pos {
@@ -43,9 +46,11 @@ typedef struct ikc_xetile16_pos {
 /* Bytes of 256 columns of one row. 0 for an unknown type. */
 static inline size_t ikc_xetile16_block_bytes_per_256(uint32_t type) {
     switch (type) {
+        case IKC_XETILE16_Q4_0:    return 144; /* eight 18-byte blocks */
         case IKC_XETILE16_Q2_K:    return 84;
         case IKC_XETILE16_Q3_K:    return 110;
         case IKC_XETILE16_Q4_K:    return 144;
+        case IKC_XETILE16_Q6_K:    return 210;
         case IKC_XETILE16_IQ2_XXS: return 66;
         case IKC_XETILE16_IQ2_XS:  return 74;
         case IKC_XETILE16_IQ3_XXS: return 98;
@@ -56,6 +61,7 @@ static inline size_t ikc_xetile16_block_bytes_per_256(uint32_t type) {
         case IKC_XETILE16_IQ1_M:   return 56;
         case IKC_XETILE16_MXFP4:   return 136; /* eight 17-byte blocks */
         case IKC_XETILE16_Q2_0:    return 72;  /* four 18-byte blocks */
+        case IKC_XETILE16_MXFP8:   return 264; /* eight 33-byte OCP E4M3+E8M0 blocks */
         default:                   return 0;
     }
 }
@@ -76,9 +82,11 @@ static inline size_t ikc_xetile16_tile_dw(uint32_t type) {
 /* 32-bit fields per row slice. The other block_hw - 2 * dword_fields halfwords form the tail. */
 static inline size_t ikc_xetile16_dword_fields(uint32_t type) {
     switch (type) {
+        case IKC_XETILE16_Q4_0:    return 32;
         case IKC_XETILE16_Q2_K:    return 21;
         case IKC_XETILE16_Q3_K:    return 27;
         case IKC_XETILE16_Q4_K:    return 36;
+        case IKC_XETILE16_Q6_K:    return 52;
         case IKC_XETILE16_IQ2_XXS: return 16;
         case IKC_XETILE16_IQ2_XS:  return 18;
         case IKC_XETILE16_IQ3_XXS: return 24;
@@ -89,6 +97,7 @@ static inline size_t ikc_xetile16_dword_fields(uint32_t type) {
         case IKC_XETILE16_IQ1_M:   return 14;
         case IKC_XETILE16_MXFP4:   return 34;
         case IKC_XETILE16_Q2_0:    return 16;
+        case IKC_XETILE16_MXFP8:   return 66;
         default:                   return 0;
     }
 }
@@ -116,8 +125,11 @@ static inline size_t ikc_xetile16_raw_field(uint32_t type, size_t d) {
             return d < 32 ? 4 + 2 * d : 2;
         case IKC_XETILE16_IQ1_M:
         case IKC_XETILE16_MXFP4:
+        case IKC_XETILE16_Q6_K:
+        case IKC_XETILE16_MXFP8:
             return 2 * d;
         case IKC_XETILE16_Q2_0:
+        case IKC_XETILE16_Q4_0:
             return 9 * (d / 4) + 1 + 2 * (d % 4);
         default:
             return IKC_XETILE16_INVALID;
@@ -139,8 +151,8 @@ static inline ikc_xetile16_pos ikc_xetile16_raw_pos(uint32_t type, size_t i) {
     }
     p.row = (i - body) % 16;
     p.field = (i - body) / 16;
-    if (type == IKC_XETILE16_Q3_K) p.field = bhw - 1; /* IQ3_S has the same sizes, but its tail is field 0 */
-    if (type == IKC_XETILE16_Q2_0) p.field *= 9;
+    if (type == IKC_XETILE16_Q3_K || type == IKC_XETILE16_Q6_K) p.field = bhw - 1; /* IQ3_S has the same sizes as Q3_K, but its tail is field 0 */
+    if (type == IKC_XETILE16_Q2_0 || type == IKC_XETILE16_Q4_0) p.field *= 9;
     return p;
 }
 

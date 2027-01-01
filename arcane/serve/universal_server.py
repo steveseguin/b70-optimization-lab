@@ -66,6 +66,14 @@ _FORCE_NON_SELECT_PIPES = False
 _SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT) + ((signal.SIGBREAK,) if os.name == "nt" else ())
 
 
+def _ensure_serve_dir_on_sys_path() -> None:
+    """Ensure universal_server.py's directory is importable even under `python3 -I` isolated mode."""
+    if not __package__:
+        serve_dir = str(Path(__file__).resolve().parent)
+        if serve_dir not in sys.path:
+            sys.path.insert(0, serve_dir)
+
+
 def _residency() -> Any:
     """Studio, pairing-token and private-network support, imported on first use.
 
@@ -74,6 +82,7 @@ def _residency() -> Any:
     if __package__:
         from . import residency
     else:
+        _ensure_serve_dir_on_sys_path()
         import residency
     return residency
 
@@ -83,6 +92,7 @@ def _voice_bridge() -> tuple[Any, Any]:
     if __package__:
         from . import realtime_bridge, ws_stdlib
     else:
+        _ensure_serve_dir_on_sys_path()
         import realtime_bridge
         import ws_stdlib
     return ws_stdlib, realtime_bridge
@@ -94,6 +104,7 @@ def _vision_shm_ring_module() -> Any | None:
         if __package__:
             from . import vision_shm_ring
         else:
+            _ensure_serve_dir_on_sys_path()
             import vision_shm_ring
         return vision_shm_ring
     except ImportError:
@@ -106,6 +117,7 @@ def _omni_vision_policy_module() -> Any | None:
         if __package__:
             from . import omni_vision_policy
         else:
+            _ensure_serve_dir_on_sys_path()
             import omni_vision_policy
         return omni_vision_policy
     except ImportError:
@@ -174,7 +186,7 @@ def detect_tool_dialect(template: str, arch: str = "") -> str:
         return "lfm3"
     if "[TOOL_CALLS]" in template or _DEEPSEEK_FRAME[0] in template:
         return "mistral_deepseek"
-    if "<|tool_call>" in template or "<|call>" in template:
+    if "<|tool_call|>" in template or "<|tool_call>" in template or "<|call>" in template:
         return "gemma4"
     if "<tool_call>" in template or ("<|im_start|>" in template and re.search(r"\btools\b", template)):
         return "chatml_qwen"
@@ -642,6 +654,15 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
     if not head:
         raise ValueError("invalid function tag")
     name, pos = head[1], head.end()
+    # Some checkpoints (e.g. MiniCPM-o 5.5) occasionally stutter the identical
+    # opening <function=NAME> header immediately before the first parameter.
+    while True:
+        next_pos = _skip_space(body, pos)
+        dup = _XML_FUNCTION.match(body, next_pos)
+        if dup and dup[1] == name:
+            pos = dup.end()
+            continue
+        break
     params = (schemas or {}).get(name) or {}
     args: dict[str, Any] = {}
     json_args = False
@@ -1268,7 +1289,7 @@ class ToolCallParser:
         if dialect == "mistral_deepseek":
             self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
         if dialect == "gemma4":
-            self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+            self.frames.update([_TOOL_FRAMES[dialect], ("<|tool_call|>", "<|tool_call|>"), ("<|call>", "<call|>")])
         self.stray_close = ""
         self.markdown: MarkdownCodeTracker | None = None
         if dialect == "chatml_qwen":
@@ -1471,11 +1492,19 @@ class ToolCallParser:
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
             if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
                 self.rejected += 1
+            if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                # Drop trailing malformed/placeholder invoke wrappers once a valid call already decoded;
+                # otherwise fall back to the raw body without leaking <|content_invoke_tool_json|> / <|end_message|>.
+                if self.count > 0:
+                    return []
+                return [self._content(body)] if body else []
             return [self._content(prefix + body + end)]
         if self.restrict_names:
             selected = [fn for fn in functions if fn["name"] in self.schemas]
             self.filtered += len(functions) - len(selected)
             if not selected:
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [] if self.count > 0 else ([self._content(body)] if body else [])
                 return [self._content(prefix + body + end)]
             functions = selected
         checked_missing: list[dict[str, Any]] = []
@@ -1495,6 +1524,8 @@ class ToolCallParser:
             self.missing_required_details.extend(checked_missing)
             if self.strict_required:
                 self.rejected += 1
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [self._content(body)] if body else []
                 return [self._content(prefix + body + end)]
         self.empty_marker = ""
         self.after_call = True
@@ -1662,9 +1693,17 @@ class ToolCallParser:
                 text = text[boundary.end():]
                 continue
             if end:
-                pos = text.find(end)
+                close_markers = (
+                    ("<|tool_call|>", "<tool_call|>")
+                    if self.dialect == "gemma4" and self.start in ("<|tool_call|>", "<|tool_call>")
+                    else (end,)
+                )
+                pos, matched_end = min(
+                    ((i, m) for m in close_markers if (i := text.find(m)) >= 0),
+                    default=(-1, end),
+                )
                 if pos < 0:
-                    keep = self._suffix(text, (end,))
+                    keep = self._suffix(text, close_markers)
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
@@ -1678,6 +1717,7 @@ class ToolCallParser:
                             continue
                     self.pending = text[len(text) - keep:]
                     break
+                end = matched_end
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
@@ -1772,6 +1812,19 @@ class ToolCallParser:
             self.pending = ""
             events.extend(self._complete(close))
             events.extend(self.feed(tail))
+        if self.dialect == "inkling2" and self.start == _TOOL_FRAMES["inkling2"][0]:
+            if finish_reason != "length":
+                self.parts.append(self.pending)
+                self.pending = ""
+                events.extend(self._complete("", closed=False))
+                return events
+            # Length-truncated Inkling invoke: never leak raw <|content_invoke_tool_json|> control token.
+            tail = "".join(self.parts) + self.pending
+            self.parts.clear()
+            self.pending = self.start = self.bare = ""
+            if tail and self.count == 0:
+                events.append(self._content(tail))
+            return events
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
         self.pending = self.start = self.bare = ""
@@ -1845,17 +1898,27 @@ class _StopStrings:
         return data[:keep_from]
 
 
+def _strip_leading_close_think(text: str) -> str:
+    """Strip a stray leading </think> emitted after a prompt that already closed thinking."""
+    stripped = text.lstrip(" \t\r\n")
+    if stripped.startswith("</think>"):
+        return stripped[len("</think>"):].lstrip("\n")
+    return text
+
+
 class ThinkStreamSplitter:
     """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
 
-    def __init__(self, in_think: bool) -> None:
+    def __init__(self, in_think: bool, *, strip_leading_close: bool = False) -> None:
         self.in_think = in_think
         self._buf = ""
         self._end_tag = "</think>"
         self._trim_answer_start = False
+        self._leading_close = strip_leading_close and not in_think
+        self._lead_buf = ""
 
     def can_emit_plain_piece(self) -> bool:
-        return not self.in_think and not self._trim_answer_start
+        return not self.in_think and not self._trim_answer_start and not self._leading_close
 
     def _answer(self, text: str) -> str:
         if self._trim_answer_start:
@@ -1864,10 +1927,35 @@ class ThinkStreamSplitter:
                 self._trim_answer_start = False
         return text
 
+    def _consume_leading_close(self, chunk: str) -> str:
+        self._lead_buf += chunk
+        stripped = self._lead_buf.lstrip(" \t\r\n")
+        if not stripped:
+            if len(self._lead_buf) >= 16:
+                out = self._lead_buf
+                self._lead_buf = ""
+                self._leading_close = False
+                return out
+            return ""
+        if stripped.startswith(self._end_tag):
+            rest = stripped[len(self._end_tag):]
+            self._lead_buf = ""
+            self._leading_close = False
+            self._trim_answer_start = True
+            return self._answer(rest)
+        if self._end_tag.startswith(stripped):
+            return ""
+        out = self._lead_buf
+        self._lead_buf = ""
+        self._leading_close = False
+        return out
+
     def push(self, chunk: str) -> tuple[str, str]:
         if not chunk:
             return "", ""
         if not self.in_think:
+            if self._leading_close:
+                return "", self._consume_leading_close(chunk)
             return "", self._answer(chunk)
         self._buf += chunk
         idx = self._buf.find(self._end_tag)
@@ -1888,6 +1976,11 @@ class ThinkStreamSplitter:
         return "", ""
 
     def flush(self) -> tuple[str, str]:
+        if self._lead_buf:
+            rem = self._lead_buf
+            self._lead_buf = ""
+            self._leading_close = False
+            return "", rem
         if not self._buf:
             return "", ""
         rem = self._buf
@@ -1912,9 +2005,10 @@ class InklingStreamSplitter:
     _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
     _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
 
-    def __init__(self, tool_calls: bool = False) -> None:
+    def __init__(self, tool_calls: bool = False, *, suppress_thinking: bool = False) -> None:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
         self.tool_calls = tool_calls
+        self.suppress_thinking = bool(suppress_thinking)
         self._buf = ""
         self._invoke_quoted = False
         self._invoke_escaped = False
@@ -1934,7 +2028,7 @@ class InklingStreamSplitter:
 
     def _route(self, text: str) -> tuple[str, str]:
         if self.kind == "think":
-            return text, ""
+            return ("", "") if self.suppress_thinking else (text, "")
         if self.kind in ("text", "other", "lead", "invoke"):
             return "", text
         return "", ""
@@ -2005,8 +2099,8 @@ class InklingStreamSplitter:
 class MuseStreamSplitter(InklingStreamSplitter):
     """Reuse the streaming marker scanner for ATEM's per-message recipients."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        super().__init__(suppress_thinking=suppress_thinking)
         self.kind = "head"  # The prompt already includes <|start|>assistant.
         self.header: list[str] = []
 
@@ -2023,7 +2117,8 @@ class MuseStreamSplitter(InklingStreamSplitter):
                     self.kind = None
                 else:
                     self.header.append(text)
-        return (text if self.kind == "think" else "", text if self.kind == "text" else "")
+        rc = "" if self.suppress_thinking else (text if self.kind == "think" else "")
+        return (rc, text if self.kind == "text" else "")
 
     def _marker(self, m: str) -> None:
         if m == "<|start|>":
@@ -2071,9 +2166,146 @@ def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
     return out
 
 
-def split_inkling_output(text: str, tool_calls: bool = False) -> tuple[str, str]:
+def split_inkling_output(text: str, tool_calls: bool = False, *, suppress_thinking: bool = False) -> tuple[str, str]:
     """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
-    sp = InklingStreamSplitter(tool_calls)
+    sp = InklingStreamSplitter(tool_calls, suppress_thinking=suppress_thinking)
+    r1, t1 = sp.push(text)
+    r2, t2 = sp.flush()
+    return r1 + r2, t1 + t2
+
+
+class Gemma4StreamSplitter:
+    """Splits Gemma 4 `<|channel>thought\\n...<channel|>` blocks into (reasoning_content, content).
+
+    Empty or whitespace-only `<|channel>thought\\n<channel|>` headers are stripped cleanly without
+    emitting empty reasoning blocks or leaking raw channel markers; non-empty thought content is
+    routed to reasoning_content unless suppress_thinking is set.
+    """
+
+    _OPEN = "<|channel>"
+    _CLOSE = "<channel|>"
+    _THOUGHT = "thought"
+
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        self.suppress_thinking = bool(suppress_thinking)
+        self.kind: str = "text"  # "text" | "header" | "think_lead" | "think"
+        self._buf = ""
+        self._header_buf = ""
+
+    def can_emit_plain_piece(self) -> bool:
+        return False
+
+    @staticmethod
+    def _suffix(text: str, marker: str) -> int:
+        for n in range(min(len(text), len(marker) - 1), 0, -1):
+            if text.endswith(marker[:n]):
+                return n
+        return 0
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        rc_parts: list[str] = []
+        txt_parts: list[str] = []
+        data = self._buf + chunk
+        self._buf = ""
+
+        while data:
+            if self.kind == "text":
+                idx = data.find(self._OPEN)
+                if idx < 0:
+                    keep = self._suffix(data, self._OPEN)
+                    if len(data) > keep:
+                        txt_parts.append(data[:len(data) - keep])
+                    self._buf = data[len(data) - keep:]
+                    break
+                if idx > 0:
+                    txt_parts.append(data[:idx])
+                data = data[idx + len(self._OPEN):]
+                self.kind = "header"
+                self._header_buf = ""
+                continue
+
+            if self.kind == "header":
+                self._header_buf += data
+                data = ""
+                if self._header_buf.startswith(self._THOUGHT):
+                    rest = self._header_buf[len(self._THOUGHT):]
+                    if not rest:
+                        break
+                    if rest.startswith(("\n", "\r", " ", "\t", "<")):
+                        if rest.startswith("\r\n"):
+                            rest = rest[2:]
+                        elif rest.startswith("\n"):
+                            rest = rest[1:]
+                        self._header_buf = ""
+                        self.kind = "think_lead"
+                        data = rest
+                        continue
+                    txt_parts.append(self._OPEN + self._header_buf)
+                    self._header_buf = ""
+                    self.kind = "text"
+                    break
+                if self._THOUGHT.startswith(self._header_buf):
+                    break
+                txt_parts.append(self._OPEN + self._header_buf)
+                self._header_buf = ""
+                self.kind = "text"
+                break
+
+            idx = data.find(self._CLOSE)
+            if idx >= 0:
+                seg = data[:idx]
+                if self.kind == "think_lead":
+                    if seg.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(seg.lstrip("\r\n"))
+                else:
+                    if seg and not self.suppress_thinking:
+                        rc_parts.append(seg)
+                self.kind = "text"
+                data = data[idx + len(self._CLOSE):]
+                continue
+
+            keep = self._suffix(data, self._CLOSE)
+            emit = data[:len(data) - keep]
+            self._buf = data[len(data) - keep:]
+            data = ""
+            if emit:
+                if self.kind == "think_lead":
+                    if emit.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(emit.lstrip("\r\n"))
+                elif not self.suppress_thinking:
+                    rc_parts.append(emit)
+            break
+
+        return "".join(rc_parts), "".join(txt_parts)
+
+    def flush(self) -> tuple[str, str]:
+        rc, txt = "", ""
+        if self.kind == "text":
+            txt = self._buf
+        elif self.kind == "header":
+            if not self._THOUGHT.startswith(self._header_buf) and self._header_buf != self._THOUGHT:
+                txt = self._OPEN + self._header_buf
+            self._header_buf = ""
+        elif self.kind == "think_lead":
+            if self._buf.strip() and not self.suppress_thinking:
+                rc = self._buf.lstrip("\r\n")
+        elif self.kind == "think":
+            if self._buf and not self.suppress_thinking:
+                rc = self._buf
+        self._buf = ""
+        self.kind = "text"
+        return rc, txt
+
+
+def split_gemma4_output(text: str, *, suppress_thinking: bool = False) -> tuple[str, str]:
+    """Non-streaming Gemma 4 channel split: (reasoning_content, content) with thought tags stripped."""
+    sp = Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
     r1, t1 = sp.push(text)
     r2, t2 = sp.flush()
     return r1 + r2, t1 + t2
@@ -3505,6 +3737,34 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
         if low in ("false", "0", "off", "no"):
             return False
     raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
+
+
+def _thinking_explicitly_disabled(req: dict[str, Any]) -> bool:
+    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / reasoning.effort=none."""
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        val = source.get(key)
+        if val is not None:
+            return not _parse_thinking_flag(val, key)
+    raw_effort: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and str(src).strip():
+            raw_effort = src
+            break
+    if raw_effort is None:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            raw_effort = reasoning.get("effort")
+    if raw_effort is None:
+        return False
+    if isinstance(raw_effort, bool):
+        return not raw_effort
+    if isinstance(raw_effort, (int, float)):
+        return float(raw_effort) == 0.0
+    if isinstance(raw_effort, str):
+        return raw_effort.strip().lower() in _THINKING_EFFORT_OFF
+    return False
 
 
 def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str:
@@ -5533,7 +5793,7 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 
 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
-MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, 1..15)
+MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, and the engine takes 1..15)
 
 
 def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
@@ -8316,7 +8576,8 @@ class EngineWorker:
         if not getattr(self, "draft", ""):
             return
         depth = self.observed_spec_depth
-        if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:
+        if (self.observed_spec_kind == "dflash2" and depth
+                and 1 <= depth <= MUSE_DFLASH_SPEC_MAX and depth == self.dflash_spec):
             return
         raise RuntimeError(
             f"b70_engine did not confirm Muse DFlash-2 (@@READY reported "
@@ -14000,6 +14261,558 @@ class _AnthropicStream:
         self.event("message_stop", {"type": "message_stop"})
 
 
+def _responses_content_parts(content: Any, role: str) -> Any:
+    """Normalize OpenAI Responses message content (string or typed part list) into chat content."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ChatRequestError("Responses message content must be a string or a list of content parts")
+    parts: list[dict[str, Any]] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append({"type": "text", "text": item})
+            continue
+        if not isinstance(item, dict):
+            raise ChatRequestError("Responses content parts must be objects")
+        kind = item.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            parts.append({"type": "text", "text": str(item.get("text") or "")})
+        elif kind == "refusal":
+            parts.append({"type": "text", "text": str(item.get("refusal") or "")})
+        elif kind == "input_image":
+            if role != "user":
+                raise ChatRequestError("input_image parts are only supported on user messages")
+            raw_url = item.get("image_url")
+            url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if not isinstance(url, str) or not url:
+                raise ChatRequestError("input_image parts require an image_url string")
+            img_part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url}}
+            if "max_slice_nums" in item:
+                img_part["max_slice_nums"] = item["max_slice_nums"]
+            parts.append(img_part)
+        elif kind == "image_url" and role == "user":
+            parts.append(item)
+        else:
+            raise ChatRequestError(f"Unsupported Responses content part type {kind!r}")
+    if all(p.get("type") == "text" for p in parts):
+        return "".join(p["text"] for p in parts)
+    return parts
+
+
+def _responses_tool_output(value: Any) -> Any:
+    """Normalize function_call_output.output into chat tool-message content."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = _responses_content_parts(value, "user")
+        return parts
+    if isinstance(value, (dict, int, float, bool)):
+        return json.dumps(value, ensure_ascii=False)
+    raise ChatRequestError("function_call_output.output must be a string, list, or JSON value")
+
+
+def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Map an OpenAI Responses API request (POST /v1/responses) onto Arcane's chat pipeline."""
+    stream = _parse_strict_bool(body.get("stream", False), "stream")
+    req: dict[str, Any] = {"stream": stream}
+    if "model" in body and body["model"] is not None:
+        req["model"] = body["model"]
+
+    max_out = body.get("max_output_tokens")
+    if max_out is not None:
+        if type(max_out) is not int or not 1 <= max_out <= _MAX_GENERATION_TOKENS:
+            raise ChatRequestError(f"max_output_tokens must be an integer between 1 and {_MAX_GENERATION_TOKENS}")
+        req["max_tokens"] = max_out
+
+    for name in (
+        "temperature", "top_p", "top_k", "seed",
+        "presence_penalty", "frequency_penalty",
+        "max_slice_nums", "chat_template_kwargs",
+        "enable_thinking", "reasoning_effort",
+        "parallel_tool_calls", "stop", "stop_token_ids",
+        "strict_tool_call_required",
+    ):
+        if body.get(name) is not None:
+            req[name] = body[name]
+
+    reasoning = body.get("reasoning")
+    if reasoning is not None:
+        if not isinstance(reasoning, dict):
+            raise ChatRequestError("reasoning must be an object")
+        req["reasoning"] = reasoning
+
+    text_cfg = body.get("text")
+    if text_cfg is not None:
+        if not isinstance(text_cfg, dict):
+            raise ChatRequestError("text must be an object")
+        fmt = text_cfg.get("format")
+        if fmt is not None:
+            if not isinstance(fmt, dict):
+                raise ChatRequestError("text.format must be an object")
+            ftype = fmt.get("type")
+            if ftype == "text":
+                pass
+            elif ftype == "json_object":
+                req["response_format"] = {"type": "json_object"}
+            elif ftype == "json_schema":
+                if "json_schema" in fmt and isinstance(fmt["json_schema"], dict):
+                    req["response_format"] = fmt
+                else:
+                    schema_obj = {k: v for k, v in fmt.items() if k != "type"}
+                    req["response_format"] = {"type": "json_schema", "json_schema": schema_obj}
+            else:
+                raise ChatRequestError(f"Unsupported text.format.type {ftype!r}")
+
+    instructions = body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        raise ChatRequestError("instructions must be a string")
+
+    raw_input = body.get("input")
+    if raw_input is None:
+        raise ChatRequestError("input is required")
+
+    messages: list[dict[str, Any]] = []
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    pending_reasoning: list[str] = []
+
+    def _flush_reasoning(msg: dict[str, Any]) -> None:
+        if pending_reasoning:
+            existing = str(msg.get("reasoning_content") or "")
+            msg["reasoning_content"] = existing + "".join(pending_reasoning)
+            pending_reasoning.clear()
+
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if isinstance(item, str):
+                messages.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                raise ChatRequestError("Each item in input must be an object or string")
+            kind = item.get("type")
+            if kind == "function_call":
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    raise ChatRequestError("function_call items require a nonempty name")
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+                raw_args = item.get("arguments", "{}")
+                if isinstance(raw_args, dict):
+                    args_str = _tool_json(raw_args)
+                elif isinstance(raw_args, str):
+                    args_str = raw_args
+                else:
+                    raise ChatRequestError("function_call.arguments must be a JSON string or object")
+                call_obj = {"id": call_id, "type": "function", "function": {"name": name, "arguments": args_str}}
+                if messages and messages[-1].get("role") == "assistant" and "tool_calls" in messages[-1]:
+                    messages[-1]["tool_calls"].append(call_obj)
+                    _flush_reasoning(messages[-1])
+                else:
+                    asst: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": [call_obj]}
+                    _flush_reasoning(asst)
+                    messages.append(asst)
+            elif kind == "function_call_output":
+                call_id = item.get("call_id")
+                if not isinstance(call_id, str) or not call_id:
+                    raise ChatRequestError("function_call_output items require a nonempty call_id")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": _responses_tool_output(item.get("output", "")),
+                })
+            elif kind == "reasoning":
+                summary = item.get("summary")
+                if isinstance(summary, list):
+                    for part in summary:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            pending_reasoning.append(part["text"])
+                elif isinstance(item.get("content"), str):
+                    pending_reasoning.append(item["content"])
+            elif kind in (None, "message"):
+                role = item.get("role")
+                if role not in ("system", "developer", "user", "assistant", "tool"):
+                    raise ChatRequestError(f"Unsupported Responses message role {role!r}")
+                content = _responses_content_parts(item.get("content", ""), role)
+                if role == "tool":
+                    call_id = item.get("tool_call_id") or item.get("call_id")
+                    if not isinstance(call_id, str) or not call_id:
+                        raise ChatRequestError("tool messages require a tool_call_id or call_id")
+                    messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+                else:
+                    msg_obj: dict[str, Any] = {"role": role, "content": content}
+                    if role == "assistant":
+                        _flush_reasoning(msg_obj)
+                    messages.append(msg_obj)
+            else:
+                raise ChatRequestError(f"Unsupported Responses input item type {kind!r}")
+    else:
+        raise ChatRequestError("input must be a string or a list of input items")
+
+    if not messages:
+        raise ChatRequestError("input must contain at least one message or item")
+
+    raw_tools = body.get("tools")
+    normalized_tools_echo: list[dict[str, Any]] = []
+    if raw_tools not in (None, []):
+        if not isinstance(raw_tools, list):
+            raise ChatRequestError("tools must be a list")
+        converted: list[dict[str, Any]] = []
+        for tool in raw_tools:
+            if not isinstance(tool, dict):
+                raise ChatRequestError("Each tool must be an object")
+            ttype = tool.get("type")
+            if ttype != "function":
+                raise ChatRequestError(f"Only function tools are supported on /v1/responses (got {ttype!r})")
+            if isinstance(tool.get("function"), dict):
+                fn_src = tool["function"]
+            else:
+                fn_src = tool
+            name = fn_src.get("name")
+            if not isinstance(name, str) or not name:
+                raise ChatRequestError("Function tools require a nonempty name")
+            params = fn_src.get("parameters")
+            if params is None:
+                params = {"type": "object", "properties": {}}
+            elif not isinstance(params, dict):
+                raise ChatRequestError("Function tool parameters must be a JSON schema object")
+            fn: dict[str, Any] = {"name": name, "parameters": params}
+            if fn_src.get("description") is not None:
+                fn["description"] = str(fn_src["description"])
+            converted.append({"type": "function", "function": fn})
+            echo_tool: dict[str, Any] = {"type": "function", "name": name, "parameters": params}
+            if "description" in fn:
+                echo_tool["description"] = fn["description"]
+            if "strict" in fn_src:
+                echo_tool["strict"] = fn_src["strict"]
+            normalized_tools_echo.append(echo_tool)
+        req["tools"] = converted
+
+    raw_choice = body.get("tool_choice")
+    if raw_choice is not None:
+        if isinstance(raw_choice, str):
+            if raw_choice not in ("auto", "none", "required"):
+                raise ChatRequestError("tool_choice must be auto, none, required, or a function selector")
+            req["tool_choice"] = raw_choice
+        elif isinstance(raw_choice, dict):
+            if raw_choice.get("type") == "function":
+                if isinstance(raw_choice.get("name"), str) and raw_choice["name"]:
+                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"]}}
+                elif isinstance(raw_choice.get("function"), dict) and isinstance(raw_choice["function"].get("name"), str):
+                    req["tool_choice"] = raw_choice
+                else:
+                    raise ChatRequestError("function tool_choice requires a nonempty name")
+            else:
+                raise ChatRequestError("tool_choice object must have type='function'")
+        else:
+            raise ChatRequestError("tool_choice must be a string or object")
+
+    req["messages"] = messages
+    meta = {
+        "instructions": instructions,
+        "max_output_tokens": max_out,
+        "temperature": body.get("temperature"),
+        "top_p": body.get("top_p"),
+        "parallel_tool_calls": body.get("parallel_tool_calls", True),
+        "previous_response_id": body.get("previous_response_id"),
+        "reasoning": reasoning if reasoning is not None else {"effort": None, "summary": None},
+        "tools": normalized_tools_echo,
+        "tool_choice": raw_choice if raw_choice is not None else "auto",
+        "metadata": body.get("metadata") if isinstance(body.get("metadata"), dict) else {},
+    }
+    return req, meta
+
+
+def _responses_usage(usage: dict[str, Any], reasoning_tokens: int = 0) -> dict[str, Any]:
+    cached = 0
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+        cached = details["cached_tokens"]
+    inp = int(usage.get("prompt_tokens") or 0)
+    out = int(usage.get("completion_tokens") or 0)
+    rtoks = max(0, min(out, int(reasoning_tokens or 0)))
+    return {
+        "input_tokens": inp,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": out,
+        "output_tokens_details": {"reasoning_tokens": rtoks},
+        "total_tokens": inp + out,
+    }
+
+
+def _responses_shell(
+    resp_id: str,
+    created_at: int,
+    model: str,
+    meta: dict[str, Any],
+    *,
+    status: str,
+    output: list[dict[str, Any]],
+    usage: dict[str, Any] | None = None,
+    incomplete_details: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "instructions": meta.get("instructions"),
+        "max_output_tokens": meta.get("max_output_tokens"),
+        "model": model,
+        "output": output,
+        "parallel_tool_calls": meta.get("parallel_tool_calls", True),
+        "previous_response_id": meta.get("previous_response_id"),
+        "reasoning": meta.get("reasoning", {"effort": None, "summary": None}),
+        "temperature": meta.get("temperature"),
+        "top_p": meta.get("top_p"),
+        "tools": meta.get("tools", []),
+        "tool_choice": meta.get("tool_choice", "auto"),
+        "usage": usage,
+        "metadata": meta.get("metadata", {}),
+    }
+
+
+def _responses_message(
+    resp_id: str,
+    created_at: int,
+    model: str,
+    msg: dict[str, Any],
+    finish_reason: str,
+    usage: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    reasoning_tokens: int = 0,
+) -> dict[str, Any]:
+    output: list[dict[str, Any]] = []
+    has_reasoning = bool(msg.get("reasoning_content"))
+    if has_reasoning:
+        output.append({
+            "id": f"rs_{uuid.uuid4().hex[:24]}",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": msg["reasoning_content"]}],
+        })
+    if msg.get("content"):
+        output.append({
+            "id": f"msg_{uuid.uuid4().hex[:24]}",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": msg["content"], "annotations": []}],
+        })
+    for call in msg.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        args = fn.get("arguments", "")
+        args_str = args if isinstance(args, str) else _tool_json(args)
+        output.append({
+            "id": f"fc_{uuid.uuid4().hex[:24]}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+            "name": fn.get("name", ""),
+            "arguments": args_str,
+        })
+    incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
+    status = "incomplete" if incomplete is not None else "completed"
+    out_toks = int(usage.get("completion_tokens") or 0)
+    eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
+    return _responses_shell(
+        resp_id, created_at, model, meta,
+        status=status, output=output,
+        usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
+        incomplete_details=incomplete,
+    )
+
+
+class _ResponsesStream:
+    """OpenAI Responses API SSE stream (Codex CLI & OpenAI SDK wire protocol)."""
+
+    def __init__(
+        self,
+        write: Callable[[bytes], Any],
+        resp_id: str,
+        created_at: int,
+        model: str,
+        meta: dict[str, Any],
+    ) -> None:
+        self.write = write
+        self.resp_id = resp_id
+        self.created_at = created_at
+        self.model = model
+        self.meta = meta
+        self.seq = 0
+        self.output: list[dict[str, Any]] = []
+        self._open_kind: str | None = None  # "reasoning" | "message"
+        self._open_index = -1
+        self._open_id = ""
+        self._open_buf: list[str] = []
+
+    def event(self, name: str, data: dict[str, Any]) -> None:
+        payload = {"type": name, "sequence_number": self.seq, **data}
+        self.seq += 1
+        self.write(f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+    def start(self) -> None:
+        shell = _responses_shell(self.resp_id, self.created_at, self.model, self.meta,
+                                 status="in_progress", output=[])
+        self.event("response.created", {"response": shell})
+        self.event("response.in_progress", {"response": shell})
+
+    def _close_open(self) -> None:
+        if self._open_kind is None:
+            return
+        full = "".join(self._open_buf)
+        idx = self._open_index
+        item_id = self._open_id
+        if self._open_kind == "reasoning":
+            part = {"type": "summary_text", "text": full}
+            self.event("response.reasoning_summary_text.done", {
+                "item_id": item_id, "output_index": idx, "summary_index": 0, "text": full,
+            })
+            self.event("response.reasoning_summary_part.done", {
+                "item_id": item_id, "output_index": idx, "summary_index": 0, "part": part,
+            })
+            done_item = {"id": item_id, "type": "reasoning", "status": "completed", "summary": [part]}
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+        elif self._open_kind == "message":
+            part = {"type": "output_text", "text": full, "annotations": []}
+            self.event("response.output_text.done", {
+                "item_id": item_id, "output_index": idx, "content_index": 0, "text": full,
+            })
+            self.event("response.content_part.done", {
+                "item_id": item_id, "output_index": idx, "content_index": 0, "part": part,
+            })
+            done_item = {
+                "id": item_id, "type": "message", "status": "completed",
+                "role": "assistant", "content": [part],
+            }
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+        self._open_kind = None
+        self._open_id = ""
+        self._open_buf = []
+
+    def thinking(self, delta: str) -> None:
+        if not delta:
+            return
+        if self._open_kind != "reasoning":
+            self._close_open()
+            self._open_kind = "reasoning"
+            self._open_index = len(self.output)
+            self._open_id = f"rs_{uuid.uuid4().hex[:24]}"
+            self._open_buf = []
+            self.event("response.output_item.added", {
+                "output_index": self._open_index,
+                "item": {"id": self._open_id, "type": "reasoning", "status": "in_progress", "summary": []},
+            })
+            self.event("response.reasoning_summary_part.added", {
+                "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0,
+                "part": {"type": "summary_text", "text": ""},
+            })
+        self._open_buf.append(delta)
+        self.event("response.reasoning_summary_text.delta", {
+            "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0, "delta": delta,
+        })
+
+    def text(self, delta: str) -> None:
+        if not delta:
+            return
+        if self._open_kind != "message":
+            self._close_open()
+            self._open_kind = "message"
+            self._open_index = len(self.output)
+            self._open_id = f"msg_{uuid.uuid4().hex[:24]}"
+            self._open_buf = []
+            self.event("response.output_item.added", {
+                "output_index": self._open_index,
+                "item": {
+                    "id": self._open_id, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": [],
+                },
+            })
+            self.event("response.content_part.added", {
+                "item_id": self._open_id, "output_index": self._open_index, "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            })
+        self._open_buf.append(delta)
+        self.event("response.output_text.delta", {
+            "item_id": self._open_id, "output_index": self._open_index, "content_index": 0, "delta": delta,
+        })
+
+    def tool_calls(self, calls: list[dict[str, Any]]) -> None:
+        self._close_open()
+        for call in calls:
+            fn = call.get("function") or {}
+            name = fn.get("name", "")
+            args = fn.get("arguments", "")
+            args_str = args if isinstance(args, str) else _tool_json(args)
+            idx = len(self.output)
+            item_id = f"fc_{uuid.uuid4().hex[:24]}"
+            call_id = call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+            self.event("response.output_item.added", {
+                "output_index": idx,
+                "item": {
+                    "id": item_id, "type": "function_call", "status": "in_progress",
+                    "call_id": call_id, "name": name, "arguments": "",
+                },
+            })
+            if args_str:
+                self.event("response.function_call_arguments.delta", {
+                    "item_id": item_id, "output_index": idx, "delta": args_str,
+                })
+            self.event("response.function_call_arguments.done", {
+                "item_id": item_id, "output_index": idx, "name": name, "arguments": args_str,
+            })
+            done_item = {
+                "id": item_id, "type": "function_call", "status": "completed",
+                "call_id": call_id, "name": name, "arguments": args_str,
+            }
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+
+    def finish(
+        self,
+        finish_reason: str,
+        usage: dict[str, Any],
+        warning: str | None = None,
+        *,
+        reasoning_tokens: int = 0,
+    ) -> None:
+        self._close_open()
+        incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
+        status = "incomplete" if incomplete is not None else "completed"
+        has_reasoning = any(item.get("type") == "reasoning" for item in self.output)
+        out_toks = int(usage.get("completion_tokens") or 0)
+        eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
+        final_resp = _responses_shell(
+            self.resp_id, self.created_at, self.model, self.meta,
+            status=status, output=list(self.output),
+            usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
+            incomplete_details=incomplete,
+        )
+        payload: dict[str, Any] = {"response": final_resp}
+        if warning:
+            payload["x_arcane_warning"] = warning
+        self.event("response.incomplete" if incomplete is not None else "response.completed", payload)
+
+    def fail(self, message: str, kind: str = "server_error") -> None:
+        err = {"code": kind, "message": message}
+        failed_resp = _responses_shell(
+            self.resp_id, self.created_at, self.model, self.meta,
+            status="failed", output=list(self.output), error=err,
+        )
+        self.event("response.failed", {"response": failed_resp})
+
+
 _JSON_TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
 _SCHEMA_METADATA = {"title", "description", "$comment", "default", "examples", "$schema", "$id"}
 
@@ -15225,6 +16038,7 @@ def make_http_handler(
     def _ensure_voice_bridge() -> tuple[Any, Any] | None:
         nonlocal ws, bridge
         if ws is None or bridge is None:
+            _ensure_serve_dir_on_sys_path()
             try:
                 ws, bridge = _voice_bridge()
             except ImportError:
@@ -16851,10 +17665,11 @@ def make_http_handler(
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
+            responses = path == "/v1/responses"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
-            if not (ollama or anthropic or transcription or speech or checkpoint
+            if not (ollama or anthropic or responses or transcription or speech or checkpoint
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
@@ -16874,7 +17689,8 @@ def make_http_handler(
 
             def require_json_schema(engine: Any) -> None:
                 if not getattr(engine, "supports_json_schema", False):
-                    field = "format" if ollama else "output_config.format" if anthropic else "response_format"
+                    field = ("format" if ollama else "output_config.format" if anthropic
+                             else "text.format" if responses else "response_format")
                     raise UnsupportedInput(f"{field} is not supported by this model or engine "
                                            "(JSON constrained decoding requires json_schema=1)")
             try:
@@ -16958,11 +17774,14 @@ def make_http_handler(
                                          "capabilities": caps})
                         return
                 body = req
+                responses_meta: dict[str, Any] = {}
                 if ollama:
                     keep_alive = req.get("keep_alive")
                     req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
                 elif anthropic:
                     req = _anthropic_chat_request(req)
+                elif responses:
+                    req, responses_meta = _responses_chat_request(req)
                 else:
                     if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
                         raise ChatRequestError("Only n=1 is supported")
@@ -17036,7 +17855,7 @@ def make_http_handler(
             def log_request_failure(exc: Exception) -> str:
                 # Do not log prompts, request headers, token IDs, or raw exception text.
                 trace_id = cid or f"req-{uuid.uuid4().hex[:12]}"
-                api = "ollama" if ollama else "anthropic" if anthropic else "openai"
+                api = "ollama" if ollama else "anthropic" if anthropic else "responses" if responses else "openai"
                 replica_index = replica.index if replica is not None else None
                 elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
                 print(f"[universal_server] ERROR request_failure id={trace_id} api={api} stream={int(stream)} "
@@ -17057,7 +17876,7 @@ def make_http_handler(
                      checkpoint_eot) = studio_binding(entry, replica)
                     if json_cmd is not None:
                         require_json_schema(primary_eng)
-                is_chat = ollama or anthropic or path == "/v1/chat/completions"
+                is_chat = ollama or anthropic or responses or path == "/v1/chat/completions"
                 framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
                 image_max_slices: dict[str, int] = {}
@@ -17156,6 +17975,7 @@ def make_http_handler(
                 # reasoning delimiter inside a string is ordinary answer content.
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
+                gemma4_chat = is_chat and (eng.arch == "gemma4" or active_dialect == "gemma4") and json_cmd is None
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -17344,14 +18164,15 @@ def make_http_handler(
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
-                if tool_parser is not None or muse_chat:
-                    # Native vocab exports may leave special-token pieces empty. Muse still needs
-                    # recipient markers when tool_choice disables structured calls.
+                if tool_parser is not None or muse_chat or gemma4_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse and Gemma 4
+                    # still need structural markers when tool_choice disables structured calls.
                     markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
                     if muse_chat:
                         markers += ["<|start|>", "<|message|>", "<|eom|>"]
-                    if active_dialect == "gemma4":
-                        markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
+                    if active_dialect == "gemma4" or gemma4_chat:
+                        markers += ['<|"|>', "<|tool_call|>", "<|tool_call>", "<tool_call|>",
+                                    "<|call>", "<call|>", "<|channel>", "<channel|>"]
                     elif active_dialect == "mistral_deepseek":
                         markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
                     elif active_dialect == "deepseek_dsml":
@@ -17368,6 +18189,7 @@ def make_http_handler(
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                             marker_ids[ids[0]] = marker
                 cid = (f"msg_{uuid.uuid4().hex[:24]}" if anthropic
+                       else f"resp_{uuid.uuid4().hex[:24]}" if responses
                        else f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}")
                 created = int(time.time())
 
@@ -17499,14 +18321,28 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
+                    suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                     think_split: Any = (
-                        MuseStreamSplitter() if muse_chat else
-                        InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
+                        MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
+                        InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
+                        Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
+                        ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
                     )
+                    stream_reasoning_tokens = 0
+                    token_emitted_rc = False
+
+                    def _in_reasoning_state(sp: Any) -> bool:
+                        if isinstance(sp, ThinkStreamSplitter):
+                            return sp.in_think
+                        return getattr(sp, "kind", None) == "think" and not getattr(sp, "suppress_thinking", False)
                     frame_buf: list[bytes] = []
                     anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
                         anth.start()
+                    resp_stream = (_ResponsesStream(frame_buf.append, cid, created, model_name, responses_meta)
+                                   if responses else None)
+                    if resp_stream is not None:
+                        resp_stream.start()
                     ollama_calls: list[dict] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
@@ -17539,12 +18375,22 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
+                        nonlocal token_emitted_rc
+                        if delta.get("reasoning_content"):
+                            token_emitted_rc = True
                         if anth is not None:
                             if "tool_calls" in delta:
                                 anth.tool_calls(delta["tool_calls"])
                             else:
                                 anth.thinking(delta.get("reasoning_content") or "")
                                 anth.text(delta.get("content") or "")
+                            return
+                        if resp_stream is not None:
+                            if "tool_calls" in delta:
+                                resp_stream.tool_calls(delta["tool_calls"])
+                            else:
+                                resp_stream.thinking(delta.get("reasoning_content") or "")
+                                resp_stream.text(delta.get("content") or "")
                             return
                         if ollama:
                             if "tool_calls" in delta:
@@ -17557,13 +18403,16 @@ def make_http_handler(
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
 
                     def _emit(rc: str, txt: str) -> None:
+                        nonlocal token_emitted_rc
+                        if rc:
+                            token_emitted_rc = True
                         if tool_parser is not None:
                             if rc:
                                 _emit_tool_delta({"reasoning_content": rc})
                             for delta in tool_parser.feed(txt):
                                 _emit_tool_delta(delta)
                             return
-                        if ollama or anth is not None:
+                        if ollama or anth is not None or resp_stream is not None:
                             if rc or txt:
                                 _emit_tool_delta({"reasoning_content": rc, "content": txt})
                             return
@@ -17590,17 +18439,34 @@ def make_http_handler(
                             _emit(*think_split.push(piece))
 
                     def emit_bytes(raw: bytes) -> None:
-                        emit_piece(utf8_dec.push(raw))
+                        nonlocal stream_reasoning_tokens, token_emitted_rc
+                        if responses:
+                            was_in = _in_reasoning_state(think_split)
+                            token_emitted_rc = False
+                            emit_piece(utf8_dec.push(raw))
+                            if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
+                                stream_reasoning_tokens += 1
+                        else:
+                            emit_piece(utf8_dec.push(raw))
 
                     def on_tok(tid: int) -> None:
+                        nonlocal stream_reasoning_tokens, token_emitted_rc
                         if marker_ids or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
-                            emit_piece(piece)
+                            if responses:
+                                was_in = _in_reasoning_state(think_split)
+                                token_emitted_rc = False
+                                emit_piece(piece)
+                                if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
+                                    stream_reasoning_tokens += 1
+                            else:
+                                emit_piece(piece)
                             return
                         if (
                             not ollama
                             and anth is None
+                            and resp_stream is None
                             and think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
@@ -17631,6 +18497,12 @@ def make_http_handler(
                         if anth is not None:
                             anth.write = self.wfile.write
                             anth.finish(finish_reason, gen_n, stream_warning, matcher.stop_sequence)
+                            self.wfile.flush()
+                            return
+                        if resp_stream is not None:
+                            resp_stream.write = self.wfile.write
+                            resp_stream.finish(finish_reason, usage_obj, stream_warning,
+                                               reasoning_tokens=stream_reasoning_tokens)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -17685,6 +18557,9 @@ def make_http_handler(
                             if anth is not None:
                                 anth.write = self.wfile.write
                                 anth.event("error", error if invalid else error_body(str(exc), "api_error"))
+                            elif resp_stream is not None:
+                                resp_stream.write = self.wfile.write
+                                resp_stream.fail(str(exc), "invalid_request_error" if invalid else "server_error")
                             elif ollama:
                                 self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
                             else:
@@ -17694,12 +18569,21 @@ def make_http_handler(
                             pass
                 else:
                     out_bytes = bytearray()
+                    out_pieces: list[bytes] = []
 
                     def collect(tid: int) -> None:
-                        out_bytes.extend(token_piece(tid))
+                        piece_b = token_piece(tid)
+                        out_bytes.extend(piece_b)
+                        if responses:
+                            out_pieces.append(piece_b)
+
+                    def collect_bytes(chunk_b: bytes) -> None:
+                        out_bytes.extend(chunk_b)
+                        if responses:
+                            out_pieces.append(chunk_b)
 
                     try:
-                        gen_n, finish_reason = generate(collect, out_bytes.extend)
+                        gen_n, finish_reason = generate(collect, collect_bytes)
                     except WorkerUnavailable:
                         if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
                             self.close_connection = True
@@ -17708,25 +18592,32 @@ def make_http_handler(
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
+                        suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
-                            splitter = MuseStreamSplitter()
+                            splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                             deltas = splitter.tool_deltas(full_text, tool_parser)
                             r_tail, c_tail = splitter.flush()
                             deltas.extend(tool_parser.feed(c_tail))
                             reasoning = "".join(d.get("reasoning_content", "") for d in deltas) + r_tail
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
-                        elif inkling_chat or muse_chat:
+                        elif inkling_chat or muse_chat or gemma4_chat:
                             if muse_chat:
-                                splitter = MuseStreamSplitter()
+                                splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                                 reasoning, content = splitter.push(full_text)
                                 r_tail, c_tail = splitter.flush()
                                 reasoning += r_tail
                                 content += c_tail
+                            elif gemma4_chat:
+                                reasoning, content = split_gemma4_output(
+                                    full_text, suppress_thinking=suppress_thinking
+                                )
                             else:
-                                reasoning, content = split_inkling_output(full_text, tool_parser is not None)
+                                reasoning, content = split_inkling_output(
+                                    full_text, tool_parser is not None, suppress_thinking=suppress_thinking
+                                )
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
@@ -17738,13 +18629,15 @@ def make_http_handler(
                             else:
                                 msg["reasoning_content"] = full_text
                                 msg["content"] = ""
+                        elif json_cmd is None:
+                            msg["content"] = _strip_leading_close_think(full_text)
                         if tool_parser is not None:
                             if deltas is None:
                                 deltas = tool_parser.feed(msg["content"])
                             deltas.extend(tool_parser.finish(finish_reason))
                             calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
-                            if calls or muse_atem:
+                            if calls or muse_atem or inkling_chat:
                                 prose = "".join(delta.get("content", "") for delta in deltas)
                                 msg["content"] = None if calls and not prose.strip() else prose
                             if calls:
@@ -17763,6 +18656,29 @@ def make_http_handler(
                         if anthropic:
                             self._json(200, _anthropic_message(cid, model_name, msg, finish_reason, usage_obj,
                                                                matcher.stop_sequence),
+                                       extra_headers=extra_hdrs)
+                            return
+                        if responses:
+                            ns_reasoning_tokens = 0
+                            if msg.get("reasoning_content") and out_pieces:
+                                dec = Utf8StreamDecoder()
+                                sp: Any = (
+                                    MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
+                                    InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
+                                    Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
+                                    ThinkStreamSplitter(started_in_think)
+                                )
+                                for piece_b in out_pieces:
+                                    was_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
+                                              else getattr(sp, "kind", None) == "think")
+                                    rc_part, _ = sp.push(dec.push(piece_b))
+                                    now_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
+                                              else getattr(sp, "kind", None) == "think")
+                                    if was_in or now_in or rc_part:
+                                        ns_reasoning_tokens += 1
+                            self._json(200, _responses_message(cid, created, model_name, msg, finish_reason,
+                                                               usage_obj, responses_meta,
+                                                               reasoning_tokens=ns_reasoning_tokens),
                                        extra_headers=extra_hdrs)
                             return
                         chat_resp: dict[str, Any] = {

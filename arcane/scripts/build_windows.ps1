@@ -114,20 +114,60 @@ if ($BuildMinimaxH3 -and $TokenizerOnly) {
 }
 
 # Optional local deployment for shells without the oneAPI environment.
-# Resolve the release DLLs from the same compiler, never from the system PATH.
+# Resolve the release DLLs from the same oneAPI installation, never from the system PATH.
 if ($StageRuntime) {
     $bin = Split-Path -Parent (Get-Command $Compiler -CommandType Application).Source
+    $oneApiRoot = if ($env:ONEAPI_ROOT) { $env:ONEAPI_ROOT } else { Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $bin)) }
+    $searchDirs = @($bin)
+    foreach ($sub in @('umf\latest\bin', 'tcm\latest\bin')) {
+        $cand = Join-Path $oneApiRoot $sub
+        if (Test-Path -LiteralPath $cand) { $searchDirs += $cand }
+    }
+    $resolveDll = {
+        param([string]$DllName)
+        foreach ($dir in $searchDirs) {
+            $path = Join-Path $dir $DllName
+            if (Test-Path -LiteralPath $path) {
+                $item = Get-Item -LiteralPath $path
+                if ($item.LinkType -and $item.Target) {
+                    $target = @($item.Target)[0]
+                    if (![IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir $target }
+                    return Get-Item -LiteralPath $target
+                }
+                return $item
+            }
+        }
+        throw "Cannot find required Intel runtime DLL '$DllName' under: $($searchDirs -join '; ')"
+    }
+
     $runtime = @('libmmd.dll')
+    $staleDlls = @()
     if (!$TokenizerOnly) {
         $sycl = @(Get-ChildItem -LiteralPath $bin -File -Filter 'sycl*.dll' |
             Where-Object Name -Match '^sycl[0-9]+\.dll$')
         if ($sycl.Count -ne 1) { throw "Expected one release SYCL runtime in $bin" }
-        $runtime += $sycl[0].Name, 'ur_win_proxy_loader.dll', 'ur_adapter_level_zero.dll',
-                    'ur_adapter_level_zero_v2.dll', 'umf.dll', 'libhwloc-15.dll'
+        $runtime += $sycl[0].Name, 'ur_win_proxy_loader.dll'
+        if (Test-Path -LiteralPath (Join-Path $bin 'ur_loader_shared.dll')) {
+            # oneAPI 2026.3+ consolidates Level Zero / OpenCL adapters into ur_loader_shared.dll.
+            $runtime += 'ur_loader_shared.dll'
+            $staleDlls += 'ur_adapter_level_zero.dll', 'ur_adapter_level_zero_v2.dll'
+        } else {
+            # oneAPI <= 2026.2 ships separate Level Zero UR adapter DLLs.
+            $runtime += 'ur_adapter_level_zero.dll', 'ur_adapter_level_zero_v2.dll'
+            $staleDlls += 'ur_loader_shared.dll'
+        }
+        $runtime += 'umf.dll', 'libhwloc-15.dll'
     }
-    $files = foreach ($name in $runtime) {
-        Get-Item -LiteralPath (Join-Path $bin $name)
+    foreach ($stale in $staleDlls) {
+        $stalePath = Join-Path $BuildDir $stale
+        if (Test-Path -LiteralPath $stalePath) { Remove-Item -Force -LiteralPath $stalePath }
     }
-    $files | Copy-Item -Destination $BuildDir
+    $files = foreach ($name in $runtime) { & $resolveDll $name }
+    foreach ($file in $files) {
+        $dst = Join-Path $BuildDir $file.Name
+        Copy-Item -Force -LiteralPath $file.FullName -Destination $dst
+        $staged = Get-Item -LiteralPath $dst
+        if (!$staged.Length) { throw "Staged DLL is empty: $dst" }
+    }
     Write-Host "Staged $($runtime.Count) Intel runtime DLL(s) in $BuildDir"
 }

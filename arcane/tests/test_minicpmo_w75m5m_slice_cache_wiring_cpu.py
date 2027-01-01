@@ -2191,6 +2191,7 @@ struct MockGraph : OptBase {
     std::vector<int> recurrent_snapshots_{5, 6};
     MockAllreduce allreduce;
     MockHc hc;
+    size_t last_cut_len_ = 0;
     std::vector<MockDev> devs{1};
     std::vector<MockRank> ranks;
     uint32_t qk_storage_ = 0;

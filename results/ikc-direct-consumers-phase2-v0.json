@@ -32,13 +32,13 @@
       "deepseek41": 32,
       "inkling2": 11,
       "gemma4": 10,
-      "qwen35": 7,
-      "lfm3": 13,
+      "qwen35": 8,
+      "lfm3": 14,
       "dense": 2,
       "mla_moe": 2,
       "ltx25": 15,
       "minimax_h3": 12,
-      "nemochonk": 4
+      "nemochonk": 5
     },
     "symbol_rule": "Symbols declared at top-level / namespace scope in the header only (functions, structs/classes, enums, typedefs/usings; function-body local variables and block-scope declarations are never extracted; namespace names are not counted as symbol uses). Unqualified tokens are matched per source file only when that file's include closure reaches the header and length >= 5 minus generic blocklist applies. Namespace-qualified references (ns::sym / ::ns::sym after return or other keywords / alias::sym, resolved via namespace aliases and nested namespaces) match declared symbols of the target header namespace including short names like launch and plan_for. Comments, string literals, raw strings, char literals (with C++14 numeric digit separators like 0xAB'CD lexed inside numeric tokens) and member-access selectors are excluded.",
     "reachability_rule": "A family is in direct_symbol_families for header H only when H is in that family's transitive_include_families, and per-file symbol matches require H in that file's own include closure.",

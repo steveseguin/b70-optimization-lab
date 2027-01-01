@@ -254,6 +254,7 @@ struct FakeGraph {
     bool canvas_mrope_on_ = false;
     uint64_t snap_gen_seq_ = 0;
     FakeHc hc;
+    size_t last_cut_len_ = 0;
     std::vector<Dev> devs;
     std::vector<Rank> ranks;
     float* d_vnorm = nullptr;

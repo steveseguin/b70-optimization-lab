@@ -3,7 +3,25 @@
 from functools import wraps
 import json
 import math
+import os
 from pathlib import Path
+import shlex
+
+
+def split_command(raw):
+    """Split an external command string while preserving Windows path separators."""
+    posix = os.name != "nt"
+    parts = shlex.split(raw, posix=posix)
+    if not posix:
+        cleaned = []
+        for token in parts:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+                token = token[1:-1]
+            cleaned.append(token)
+        parts = cleaned
+    if not parts:
+        raise ValueError("--cmd is empty")
+    return parts
 
 
 def unique_keys(pairs):

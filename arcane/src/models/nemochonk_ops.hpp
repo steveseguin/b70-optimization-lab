@@ -535,8 +535,8 @@ template <int MT, class Run> __attribute__((always_inline)) inline void for_grou
     }
 }
 
-// Which expert lives in which slot of the card cache: a segmented LRU (at most 3/4 of the slots protected, the rest on
-// probation) in fixed arrays. A new expert starts on probation; its first hit protects it, so one long prompt cannot wash
+// Which expert lives in which slot of the card cache: a segmented LRU (at most 1/2 of the slots protected, the rest on
+// probation; half-sized probation prevents multi-turn prefill thrashing while retaining scan resistance) in fixed arrays. A new expert starts on probation; its first hit protects it, so one long prompt cannot wash
 // out the experts that keep coming back. Slots touched since begin_chunk() are pinned and never evicted.
 class ExpertSlru {
 public:
@@ -546,7 +546,7 @@ public:
     struct Stats { uint64_t hits = 0, misses = 0, evictions = 0, overflow = 0; };
 
     explicit ExpertSlru(int slots = 0)
-        : n_(std::clamp(slots, 0, kMaxSlots)), protected_max_(n_ - (n_ + 3) / 4), slot_of_(kMaxSlots, kNone),
+        : n_(std::clamp(slots, 0, kMaxSlots)), protected_max_(n_ / 2), slot_of_(kMaxSlots, kNone),
           node_(static_cast<size_t>(n_)) {}
 
     int slots() const { return n_; }
