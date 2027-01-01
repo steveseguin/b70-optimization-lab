@@ -2178,7 +2178,7 @@ static int run_wide_bench(
     for (int b = 0; b < B; ++b) {
         if (!user_prompt.empty()) {
             slot_prompts[static_cast<size_t>(b)] = user_prompt;
-            if (b > 0) {
+            if (b > 0 && !(user_prompt.size() == 1 && eng.cfg.bos_id >= 0 && user_prompt[0] == eng.cfg.bos_id)) {
                 slot_prompts[static_cast<size_t>(b)].back() =
                     safe_tok(static_cast<int64_t>(user_prompt.back()) + static_cast<int64_t>(b) * 7);
             }
@@ -2311,7 +2311,16 @@ static int run_wide_bench(
             eng.reset();
             if (wide_spec && !eng.set_runtime_option(wide_df2 ? "dflash" : "mtp", 0))
                 throw std::runtime_error("cannot disable speculation for the single-sequence greedy reference");
-            int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            int32_t ref_tok = -1;
+            if (eng.cfg.arch == "gemma4" && B >= 2 && B <= 8 && !slot_prompts[static_cast<size_t>(b)].empty()) {
+                // Match decode_wide's tokenwise M=1 prompt replay so reference prompt KV never drifts via XMX prefill.
+                const auto& sp = slot_prompts[static_cast<size_t>(b)];
+                for (size_t p = 0; p < sp.size(); ++p) {
+                    ref_tok = eng.forward_chunk(&sp[p], 1, p + 1 == sp.size());
+                }
+            } else {
+                ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            }
             bool slot_ok = true;
             ++total_toks;
             if (ref_tok == wide_gen[static_cast<size_t>(b)][0]) {
@@ -2358,6 +2367,15 @@ static int run_wide_bench(
     }
     std::printf("\n");
     return parity_failed ? 1 : 0;
+}
+
+// Token ids of a raw --prompt. Gemma-4 needs <bos> first and produces garbage without it. Like llama.cpp, add it even if the
+// GGUF says add_bos_token = false, and never twice. Every other architecture gets the text as written, as before.
+static std::vector<int32_t> encode_raw_prompt(const b70::GGUFTokenizer& tok, std::string_view text) {
+    std::vector<int32_t> ids = tok.encode(text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+    if (tok.arch == "gemma4" && tok.bos_id >= 0 && (ids.empty() || ids.front() != tok.bos_id))
+        ids.insert(ids.begin(), tok.bos_id);
+    return ids;
 }
 
 static std::string path_basename(const char* p) {
@@ -3341,7 +3359,7 @@ int main(int argc, char** argv) {
                 msgs.push_back({"user", chat_text});
                 ids = tok.encode_chat_effort(msgs, chat_effort(tok));
             } else {
-                ids = tok.encode(prompt_text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+                ids = encode_raw_prompt(tok, prompt_text);
             }
             std::printf("TOKENS ");
             for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
@@ -3424,6 +3442,10 @@ int main(int argc, char** argv) {
 #endif
         }
         if (b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+            if (wide_bench > 0 && eng.cfg.arch == "gemma4") {
+                std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+                return 2;
+            }
             if (!eng.graph->supports_sampling()) {
                 std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
                              eng.cfg.arch.c_str());
@@ -3458,7 +3480,7 @@ int main(int argc, char** argv) {
             msgs.push_back({"user", chat_text});
             prompt = tok->encode_chat_effort(msgs, chat_effort(*tok), &chat_stops);
         } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, tok->is_muse_arch() || tok->arch == "nemochonk", true);
+            prompt = encode_raw_prompt(*tok, prompt_text);
             chat_stops = tok->default_stop_ids();
         } else if (!tokens_csv.empty()) {
             prompt = cli_tokens;
@@ -4235,6 +4257,10 @@ int main(int argc, char** argv) {
         p2p_enabled = dsv41_ep_mode != b70::dsv41_ep::EpP2pMode::Off;
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
+    if (wide_bench > 0 && detected_arch == "gemma4" && b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+        std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+        return 2;
+    }
     if (print_dispatch) {
         int muse_disp_spec = spec_k;
         if (detected_arch == "muse-glimmer" && !dflash_dir.empty() && !spec_explicit) {

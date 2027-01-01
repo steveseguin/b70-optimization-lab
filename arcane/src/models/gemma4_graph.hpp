@@ -47,6 +47,7 @@
 #include "gemma4_shared_kv_ops.hpp"
 #include "gemma4_softcap_argmax.hpp"
 #include "gemma4_admission.hpp"
+#include "gemma4_q5_1.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 
 #include <algorithm>
@@ -270,6 +271,20 @@ inline sycl::event launch_gemma4_moe_merge_post_norm_add(
 #endif
 
 class Gemma4Graph final : public ModelGraph {
+    // Q5_1 runs in project() and the MoE down-projection. Name the tensor here if a file uses it anywhere else.
+    static void check_q5_1_weights(const GGUFFile& gguf) {
+        auto check = [&](const std::string& name) {
+            const TensorInfo* ti = gguf.find(name);
+            if (ti && ti->type == GGML_Q5_1)
+                throw std::runtime_error("Gemma4Graph: Q5_1 is supported for dense projections and ffn_down_exps, not for " + name);
+        };
+        check("token_embd.weight");
+        check("per_layer_model_proj.weight");
+        for (int l = 0; l < gguf.cfg.n_layers; ++l)
+            for (const char* name : {"ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps"})
+                check("blk." + std::to_string(l) + "." + name + ".weight");
+    }
+
 #ifdef B70_XE_LPG
     // The Xe2 barrier-based profiler lives in gemma4_mtp.hpp. The SIMD kernels report their own events.
     struct Gemma4ProfSpan : ScopedProfSink {
@@ -619,6 +634,7 @@ public:
         const char* fuse_env = std::getenv("B70_GEMMA4_FUSE_SHARED_KV_NORM");
         fuse_shared_kv_norm = all_queues_in_order() && !(fuse_env && fuse_env[0] == '0' && fuse_env[1] == '\0');
 
+        check_q5_1_weights(gguf);
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         const MappedFile* mf = &gguf.file;
         // Like Qwen35Graph: only the last rank to read a tensor passes the mapping (TP = 1: rank 0 always does).
@@ -645,11 +661,21 @@ public:
         lm_shard = tp > 1 && (cfg.vocab_size % tp) == 0 && (cfg.vocab_size / tp) >= 16384 &&
                    (out_w != nullptr || tied_view_ok) && env_flag("B70_GEMMA4_LM_SHARD", true);
         v_local = lm_shard ? cfg.vocab_size / tp : cfg.vocab_size;
+        auto check_q5_1_dense = [](const TensorInfo& ti, uint64_t min_k, uint64_t min_n, bool exact_k, bool exact_n, const char* name) {
+            if (ti.type != GGML_Q5_1) return;
+            const bool ok = ti.n_dims == 2 &&
+                            (exact_k ? ti.ne[0] == min_k : ti.ne[0] >= min_k) &&
+                            (exact_n ? ti.ne[1] == min_n : ti.ne[1] >= min_n);
+            if (!ok) {
+                throw std::runtime_error(std::string("Gemma-4 Q5_1 dense shape mismatch for ") + name);
+            }
+        };
         if (lm_shard) {
             for (int r = 0; r < tp; ++r) {
                 DevWeight& rlm = r == 0 ? lm_head : peer(r).lm_head;
                 if (r > 0) peer(r).output_norm = devs[r].upload_f32(out_norm_ti);
                 if (out_w) {
+                    check_q5_1_dense(*out_w, static_cast<uint64_t>(cfg.n_embd), static_cast<uint64_t>(cfg.vocab_size), true, true, "output.weight");
                     rlm = devs[r].upload_weight_row_slice(*out_w, r * v_local, v_local, stage, mf);
                 } else {
                     rlm = r == 0 ? tok_embd : peer(r).tok_embd;
@@ -660,6 +686,7 @@ public:
                 }
             }
         } else if (out_w) {
+            check_q5_1_dense(*out_w, static_cast<uint64_t>(cfg.n_embd), static_cast<uint64_t>(cfg.vocab_size), true, true, "output.weight");
             lm_head = dev.upload_weight(*out_w, stage, mf);
         } else {
             lm_head = tok_embd;
@@ -809,6 +836,8 @@ public:
                 const int q_loc = lw.n_heads * lw.head_dim, kv_loc = lw.n_kv_heads * lw.head_dim;
                 const TensorInfo& wq_ti = gguf.require(pre + "attn_q.weight");
                 const TensorInfo& wo_ti = gguf.require(pre + "attn_output.weight");
+                check_q5_1_dense(wq_ti, static_cast<uint64_t>(cfg.n_embd),
+                                 static_cast<uint64_t>(whole ? q_loc : (r + 1) * q_loc), true, whole, "attn_q.weight");
                 lw.wq = whole ? d.upload_weight(wq_ti, stage, mf_r)
                               : d.upload_weight_row_slice(wq_ti, r * q_loc, q_loc, stage, mf_r);
                 if (lw.has_kv) {
@@ -816,10 +845,14 @@ public:
                                                 ? cfg.layer_kv_heads[l] : cfg.n_kv_heads;
                     const bool whole_kv = whole || full_kv_heads == 1;
                     const TensorInfo& wk_ti = gguf.require(pre + "attn_k.weight");
+                    check_q5_1_dense(wk_ti, static_cast<uint64_t>(cfg.n_embd),
+                                     static_cast<uint64_t>(whole_kv ? kv_loc : (r + 1) * kv_loc), true, whole_kv, "attn_k.weight");
                     lw.wk = whole_kv ? d.upload_weight(wk_ti, stage, mf_r)
                                      : d.upload_weight_row_slice(wk_ti, r * kv_loc, kv_loc, stage, mf_r);
                     if (const TensorInfo* wv_ti = gguf.find(pre + "attn_v.weight")) {
                         lw.has_wv = true;
+                        check_q5_1_dense(*wv_ti, static_cast<uint64_t>(cfg.n_embd),
+                                         static_cast<uint64_t>(whole_kv ? kv_loc : (r + 1) * kv_loc), true, whole_kv, "attn_v.weight");
                         lw.wv = whole_kv ? d.upload_weight(*wv_ti, stage, mf_r)
                                          : d.upload_weight_row_slice(*wv_ti, r * kv_loc, kv_loc, stage, mf_r);
                     } else {
@@ -827,6 +860,8 @@ public:
                     }
                     if (const TensorInfo* kn = gguf.find(pre + "attn_k_norm.weight")) lw.k_norm = d.upload_f32(*kn);
                 }
+                check_q5_1_dense(wo_ti, static_cast<uint64_t>(whole ? q_loc : (r + 1) * q_loc),
+                                 static_cast<uint64_t>(cfg.n_embd), whole, true, "attn_output.weight");
                 lw.wo = whole ? d.upload_weight(wo_ti, stage, mf_r)
                               : d.upload_weight_col_slice(wo_ti, r * q_loc, q_loc, stage, mf_r);
                 if (const TensorInfo* qn = gguf.find(pre + "attn_q_norm.weight")) lw.q_norm = d.upload_f32(*qn);
@@ -905,7 +940,16 @@ public:
                             throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape at layer " + std::to_string(l));
                         }
                     }
-                    lw.w_down_exps = upload_exps(gguf.require(pre + "ffn_down_exps.weight"));
+                    const TensorInfo& down_ti = gguf.require(pre + "ffn_down_exps.weight");
+                    if (down_ti.type == GGML_Q5_1) {
+                        if (down_ti.n_dims != 3 ||
+                            down_ti.ne[0] != static_cast<uint64_t>(cfg.expert_ff_len) ||
+                            down_ti.ne[1] != static_cast<uint64_t>(cfg.n_embd) ||
+                            down_ti.ne[2] != static_cast<uint64_t>(cfg.expert_count)) {
+                            throw std::runtime_error("Gemma-4 Q5_1 ffn_down_exps shape mismatch at layer " + std::to_string(l));
+                        }
+                    }
+                    lw.w_down_exps = upload_exps(down_ti);
                 }
             }
 
@@ -1920,6 +1964,10 @@ public:
 #endif
         for (int b = 0; b < B; ++b) rewind_slot(saved_slots[b], saved_pos[b]);
         ProfStep prof_step(this, prof_decode_, B);
+        // Every row is one serial decode step of its slot, so the layers and the head run on the kernels of M = 1, as in
+        // the MTP verify pass. By row count, B >= 4 moves the MoE gate/up of a layer with a Q5_0 down-projection to XMX,
+        // and B >= 2 groups the experts of the other layers: both round differently and can flip a greedy token.
+        const ::b70::VerifyScope serial_rows(B > 1 && B <= ::b70::kVerifyChunkMax);
         run_layers(saved_tok.data(), saved_slots.data(), saved_pos.data(), B, true);
 
         auto& q = dev.q;
@@ -2643,6 +2691,13 @@ private:
         if (quality_mode == QualityMode::Lossless &&
             gemma_xe1::try_project(gemma_tiles, q, w, x, y, N, K, M)) return;
 #endif
+        if (w.type == GGML_Q5_1) {
+            if (w.N != N || w.K != K || w.row_bytes != ggml_row_bytes(GGML_Q5_1, static_cast<uint64_t>(K))) {
+                throw std::invalid_argument("Gemma-4 Q5_1 dense projection shape mismatch");
+            }
+            prof_emit(gemma4_q5_1::launch_gemv(q, w.ptr, x, y, N, K, M));
+            return;
+        }
         b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M, nullptr, false, false, false, std::nullopt,
                          kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
@@ -3619,6 +3674,18 @@ private:
                                 rk.d_norm, ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
                                 cfg.n_embd, cfg.expert_ff_len, M, exp_local);
                         }
+                    } else if (lw.w_down_exps.type == GGML_Q5_1) {
+                        // The two stages launch_moe_ffn runs for a down type without a grouped or XMX kernel (Q5_0).
+                        phase("moe_ffn");
+                        const bool exact_fp32 = lw.w_gate_exps.type == GGML_IQ1_S;
+                        launch_moe_gate_up_act(q, lw.w_gate_exps.type, true,
+                                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
+                                               rk.d_norm, rk.d_exp_ids, rk.d_moe_act, M, cfg.expert_used_count,
+                                               cfg.expert_ff_len, cfg.n_embd, e_lo, e_hi, !exact_fp32,
+                                               kernel_plan::gemv_runtime_plan(), exact_fp32);
+                        prof_emit(gemma4_q5_1::launch_moe_down_reduce(
+                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, moe_out,
+                            M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, e_lo, e_hi));
                     } else {
                         phase("moe_ffn");
                         launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
