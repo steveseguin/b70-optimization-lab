@@ -21,9 +21,11 @@ ARCANE_ROOT = REPO_ROOT / "arcane"
 CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "gemma4": {
         "multi_slot": "SUPPORTED",
-        "swa_kv_bounded_at_4k_multi_slot": "KNOWN_GAP(P0-1-gemma4-swa-circular-kv)",
-        "multi_slot_mtp": "KNOWN_GAP(P0-2-gemma4-multi-slot-mtp)",
-        "multi_slot_vision": "KNOWN_GAP(gemma4uv-single-slot-only)",
+        "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",  # P0-1: circular ring, 1..64 slots
+        # P0-3: --draft and --vision load with --slots 2..64 on one card, but both serve slot 0 through the serial path. No wide
+        # MTP (WM): W / WN / WC / WCB run the target alone. Pictures also need linear SWA K/V (B70_GEMMA4_SWA_KV_RING=0).
+        "multi_slot_mtp": "KNOWN_GAP(gemma4-mtp-drafts-slot0-only-no-wide-mtp)",
+        "multi_slot_vision": "KNOWN_GAP(gemma4uv-slot0-only-linear-swa-kv)",
         "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
         "fp16_kv": "SUPPORTED",
@@ -32,7 +34,7 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "qwen35": {
         "multi_slot": "SUPPORTED",
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",  # GDN linear-state layers do not grow with ctx
-        "multi_slot_mtp": "KNOWN_GAP(qwen35-mtp-single-slot-only)",
+        "multi_slot_mtp": "KNOWN_GAP(qwen35-mtp-slots-clamped-to-1)",  # accepted by the CLI, served as one slot
         "multi_slot_vision": "SUPPORTED",
         "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",
@@ -136,27 +138,27 @@ class TestCapabilityMatrixAndWindowsParity(unittest.TestCase):
         g4_src = _read("src/models/gemma4_graph.hpp")
         eng_src = _read("tools/b70_engine.cpp")
 
-        # 1) SWA bounded KV at 4K multi-slot: verify whether mirrored ring still rejects wide_slots != 1
+        # 1) SWA bounded KV at 4K multi-slot: the ring takes 1..64 slots
         swa_rejects_wide = "wide_slots != 1" in swa_src
         if CAPABILITY_MATRIX["gemma4"]["swa_kv_bounded_at_4k_multi_slot"] == "SUPPORTED":
             self.assertFalse(swa_rejects_wide, "gemma4_swa_kv_ring.hpp still rejects wide_slots != 1")
+            self.assertIn("wide_slots < 1 || wide_slots > kMaxSlots", swa_src)
         else:
             # Verify the tracked gap is genuinely still present (reminds devs to flip to SUPPORTED once fixed!)
             self.assertTrue(swa_rejects_wide or "2 * ring_cap" in swa_src)
 
-        # 2) Gemma-4 multi-slot MTP
-        g4_mtp_single_only = "Gemma-4 MTP drafting runs one sequence" in eng_src
-        if CAPABILITY_MATRIX["gemma4"]["multi_slot_mtp"] == "SUPPORTED":
-            self.assertFalse(g4_mtp_single_only, "b70_engine.cpp still restricts Gemma-4 MTP to --slots 1")
-        else:
-            self.assertTrue(g4_mtp_single_only)
+        # 2) Gemma-4 MTP: only TP > 1 and --wide-bench refuse --slots > 1, in the CLI and in the graph
+        self.assertIn("if (wide_bench > 0 || (cards.size() > 1 && slots != 1)) {", eng_src)
+        self.assertIn("Gemma-4 MTP drafting at TP>1 needs --slots 1", g4_src)
+        self.assertNotIn("Gemma-4 MTP drafting is not supported", g4_src)
+        g4_wide_mtp = "supports_wide_mtp" in g4_src   # the base class says no
+        self.assertEqual(CAPABILITY_MATRIX["gemma4"]["multi_slot_mtp"] == "SUPPORTED", g4_wide_mtp)
 
-        # 3) Gemma-4 multi-slot vision
-        g4_vis_single_only = 'gemma4uv image prefill requires --slots 1' in g4_src
-        if CAPABILITY_MATRIX["gemma4"]["multi_slot_vision"] == "SUPPORTED":
-            self.assertFalse(g4_vis_single_only)
-        else:
-            self.assertTrue(g4_vis_single_only)
+        # 3) Gemma-4 vision: the same, and the ring still refuses pictures
+        self.assertIn('slots == 1 || (detected_arch == "gemma4" && cards.size() == 1)', eng_src)
+        self.assertIn("gemma4uv image prefill at TP>1 requires --slots 1", g4_src)
+        g4_vis_needs_linear = "gemma4uv image prefill is not supported with B70_GEMMA4_SWA_KV_RING=1" in g4_src
+        self.assertEqual(CAPABILITY_MATRIX["gemma4"]["multi_slot_vision"] != "SUPPORTED", g4_vis_needs_linear)
 
     def test_windows_vmm_paged_kv_cell_matches_device_hpp(self) -> None:
         dev_src = _read("include/runtime/device.hpp")
@@ -187,7 +189,9 @@ class TestCapabilityMatrixAndWindowsParity(unittest.TestCase):
         dense_src = _read("src/models/dense_graph.hpp")
 
         if CAPABILITY_MATRIX["qwen35"]["multi_slot_mtp"] != "SUPPORTED":
-            self.assertIn("MTP drafting runs one sequence (--slots 1", eng_src)
+            self.assertIn("MTP runs slot 0 serially; --slots %d is clamped to 1", eng_src)
+            self.assertNotIn("supports_wide_mtp", _read("src/models/qwen35_graph.hpp"))
+            self.assertNotIn("max_wide_slots", _read("src/models/qwen35_graph.hpp"))   # the base class says 1
         if CAPABILITY_MATRIX["deepseek41"]["multi_slot_mtp"] != "SUPPORTED":
             self.assertIn("DSpark --draft requires --slots 1", ds_src)
         if CAPABILITY_MATRIX["dense"]["multi_slot_mtp"] != "SUPPORTED":

@@ -457,6 +457,9 @@ public:
     // from this position or a later one, and it is no source for a shorter or full-prefix fork. 0: every row is there. Cleared on
     // reset(), hc_before_restore(), and whenever a slot restarts at position 0.
     std::array<int, MAX_WIDE_BATCH> wide_slot_floor{};
+    // P0-3: [begin, end) image spans written into each slot (bidirectional image SWA reads future rows of the span, so rewinding or
+    // forking strictly inside a span would leave retained K/V depending on discarded rows). Cleared on reset(), snapshot load, and pos==0.
+    std::array<std::vector<std::pair<int, int>>, MAX_WIDE_BATCH> slot_pic_spans_{};
 
     // devs[r] = card of rank r. Rank 0 owns lm_head, the sampler, the MTP drafter, PLE and the VMM KV; its per-rank
     // state is the plain members below, ranks 1.. live in peers (same member names, see run_layers).
@@ -1193,6 +1196,7 @@ public:
 #endif
         wide_slot_len.fill(0);
         wide_slot_floor.fill(0);
+        for (auto& spans : slot_pic_spans_) spans.clear();
         swa_ring_.reset();
         for (auto& st : slot_prefix_) st.reset();
         hc.on_reset();
@@ -1720,6 +1724,7 @@ public:
         mtp_h_valid_ = false;
 #endif
         rewind_slot(slot, 0);
+        slot_pic_spans_[static_cast<size_t>(slot)].clear();
         slot_prefix_[static_cast<size_t>(slot)].reset();
         with_slot(slot, [&] {
             wide_prefix::copy_to_device(*this, entry);
@@ -2099,6 +2104,12 @@ public:
         if (!copy_swa_tail && floor > 0)
             throw std::invalid_argument("slot fork: slot " + std::to_string(src_slot) +
                                         " is missing earlier sliding-window rows; cannot copy full prefix");
+        for (const auto& [lo, hi] : slot_pic_spans_[static_cast<size_t>(src_slot)]) {
+            if (lo < n_pos && n_pos < hi)
+                throw std::invalid_argument("slot fork: cannot fork slot " + std::to_string(src_slot) +
+                                            " inside image span [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                                            ") at " + std::to_string(n_pos));
+        }
         std::vector<fork_kv::ForkPlane> planes;
         planes.reserve(static_cast<size_t>(n_layer_kv_from_start) * 4);
         for (const Layer& lw : layers) {
@@ -2146,6 +2157,11 @@ public:
         for (int i = 0; i < n_dst; ++i) {
             wide_slot_len[dst_slots[i]] = n_pos;
             wide_slot_floor[dst_slots[i]] = floor;
+            auto& dst_spans = slot_pic_spans_[static_cast<size_t>(dst_slots[i])];
+            dst_spans.clear();
+            for (const auto& span : slot_pic_spans_[static_cast<size_t>(src_slot)]) {
+                if (span.second <= n_pos) dst_spans.push_back(span);
+            }
             slot_prefix_[static_cast<size_t>(dst_slots[i])].copy_from(slot_prefix_[static_cast<size_t>(src_slot)], n_pos);
         }
         cur_pos = wide_slot_len[0];
@@ -2158,7 +2174,8 @@ public:
 
     void attach_vision(const std::string& mmproj) {
         if (vision_) throw std::logic_error("Gemma4: an image encoder is already attached");
-        if (wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill requires --slots 1");
+        // One card takes any slot count: pictures go through the serial path, which is slot 0. W, WN, WC and WCB refuse their IDs.
+        if (tp > 1 && wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill at TP>1 requires --slots 1");
         if (swa_ring_.active)   // picture_swa reads SWA K/V linearly over the whole image
             throw std::invalid_argument("gemma4uv image prefill is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
                                         "set B70_GEMMA4_SWA_KV_RING=0 for --vision");
@@ -2278,16 +2295,15 @@ public:
         if (max_new > 0) out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
     }
 #else
-    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
-    // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
+    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). It drafts for the serial sequence, slot 0;
+    // W, WN, WC and WCB run the target alone on any slot and drop mtp_h_valid_. The drafter reads the target's last SWA and
+    // last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV). That holds on the SWA ring too: the
+    // rejected rows lie less than one verify batch (<= 5 rows) past cur_pos, and the ring has 256 rows to spare.
     void attach_mtp(const std::string& path, int k) {
-        if (swa_ring_.active)   // the drafter view reads raw SWA k/v pointers linearly
-            throw std::invalid_argument("Gemma-4 MTP drafting is not supported with B70_GEMMA4_SWA_KV_RING=1 (the default); "
-                                        "set B70_GEMMA4_SWA_KV_RING=0 for --draft");
         if (k < 0 || k > kMaxMtpDraft)
             throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
-        if (wide_slots != 1)
-            throw std::invalid_argument("Gemma-4 MTP drafting needs --slots 1 (got " + std::to_string(wide_slots) + ")");
+        if (tp > 1 && wide_slots != 1)
+            throw std::invalid_argument("Gemma-4 MTP drafting at TP>1 needs --slots 1 (got " + std::to_string(wide_slots) + ")");
         if (!all_queues_in_order()) throw std::runtime_error("Gemma-4 MTP needs an in-order queue");
         if (tp > 1 && !mtp_kv_rank0)
             throw std::invalid_argument("Gemma-4 MTP at TP>1: the graph was loaded without rank-0 whole drafter K/V layers");
@@ -2306,6 +2322,7 @@ public:
         ti.n_embd = cfg.n_embd;
         ti.vocab = cfg.vocab_size;
         ti.swa_window = cfg.swa_window;
+        ti.swa_ring_cap = swa_ring_.active ? swa_ring_.cap : 0;
         ti.rms_eps = cfg.rms_eps;
         ti.swa_kv = view(cfg.n_layers - 2);
         ti.full_kv = view(cfg.n_layers - 1);
@@ -2338,9 +2355,10 @@ public:
         mtp_k_ = k;
         mtp_h_valid_ = false;
         std::fprintf(stderr, "[Gemma4] spec=gemma4-mtp(k=%d) drafter=%s (assistant n_embd=%d heads=%d ff=%d, "
-                             "shared KV: SWA<-L%d full<-L%d, VRAM total %.2f GiB across %d card(s)) layout: %s\n",
+                             "shared KV: SWA<-L%d full<-L%d, swa_ring_cap=%d, slots=%d, VRAM total %.2f GiB across %d card(s)) "
+                             "layout: %s\n",
                      mtp_k_, path.c_str(), mtp_->n_embd, mtp_->n_heads, mtp_->n_ff, cfg.n_layers - 2, cfg.n_layers - 1,
-                     static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0), tp,
+                     mtp_->swa_ring_cap, wide_slots, static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0), tp,
                      mtp_->layout_summary().c_str());
     }
     bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
@@ -2514,6 +2532,7 @@ private:
         }
         // Validate every span above before committing KV, restoring a snapshot, or submitting any H2D work.
         hc.invalidate();
+        if (cur_pos == 0) slot_pic_spans_[0].clear();
         int32_t next = -1;
         for (const Part& part : parts) {
             if (cancel_requested()) return -1;   // whole parts only; prefill_tokens reports the cancel
@@ -2523,10 +2542,12 @@ private:
                 next = forward_chunk(ids, part.count, last);
                 continue;
             }
+            const int pic_pos0 = cur_pos;
             part.picture->used = ++picture_clock_;
             ProfStep prof_step(this, prof_prefill_, part.count);
             run_layers<true>(ids, nullptr, nullptr, part.count, false, !last && skip_kv_shared_suffix, part.picture);
             next = finish_chunk(ids, part.count, (part.count - 1) % MAX_PREFILL_CHUNK, last);
+            slot_pic_spans_[0].push_back({pic_pos0, pic_pos0 + part.count});
         }
         return next;
     }
@@ -2854,6 +2875,11 @@ private:
         if (pos != 0 && pos < wide_slot_floor[slot])
             throw std::out_of_range("Gemma4 slot " + std::to_string(slot) + " was forked at " + std::to_string(wide_slot_floor[slot]) +
                                     " positions: it can restart at 0, not rewind to " + std::to_string(pos));
+        for (const auto& [lo, hi] : slot_pic_spans_[static_cast<size_t>(slot)]) {
+            if (lo < pos && pos < hi)
+                throw std::out_of_range("Gemma4 slot " + std::to_string(slot) + " cannot rewind inside image span [" +
+                                        std::to_string(lo) + ", " + std::to_string(hi) + ") at pos " + std::to_string(pos));
+        }
         if (!swa_ring_.active) return;
         // Before anything changes: are the window's ring rows still there? If not, the request is refused (invalid_argument: serve
         // answers "@@ERR bad_wide_args") and every slot stays usable. The same check inside a pass stays a runtime_error.
@@ -2869,7 +2895,13 @@ private:
         swa_ring_.rewind_slot(slot, pos);
         if (pos == 0) {
             wide_slot_floor[slot] = 0;
+            slot_pic_spans_[static_cast<size_t>(slot)].clear();
             slot_prefix_[static_cast<size_t>(slot)].write(0, nullptr, 0);   // also if the pass fails and the serial path goes on in slot 0
+        } else {
+            auto& spans = slot_pic_spans_[static_cast<size_t>(slot)];
+            spans.erase(std::remove_if(spans.begin(), spans.end(),
+                                       [pos](const std::pair<int, int>& s) { return s.second > pos; }),
+                        spans.end());
         }
         if (slot == 0) cur_pos = pos;
     }

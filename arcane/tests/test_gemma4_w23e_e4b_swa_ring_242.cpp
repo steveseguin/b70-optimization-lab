@@ -332,6 +332,7 @@ struct Graph : Base {
     int mtp_req_steps_ = 1, mtp_req_drafted_ = 1, mtp_req_accepted_ = 1, mtp_req_tokens_ = 1;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
     std::array<int, MAX_WIDE_BATCH> wide_slot_floor{};
+    std::array<std::vector<std::pair<int, int>>, MAX_WIDE_BATCH> slot_pic_spans_{};
     struct PrefixStub { void reset() {} };
     std::array<PrefixStub, MAX_WIDE_BATCH> slot_prefix_{};
     struct { int resets = 0; void on_reset() { ++resets; } } hc;

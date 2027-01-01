@@ -64,6 +64,7 @@ struct Gemma4Graph : Base {
     sampler::SamplingParams sampling_;
     std::vector<int32_t> sampling_history{7};
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{}, wide_slot_floor{};
+    std::array<std::vector<std::pair<int, int>>, MAX_WIDE_BATCH> slot_pic_spans_{};
     std::array<wide_prefix::SlotState, MAX_WIDE_BATCH> slot_prefix_;
     struct { int vocab_size = 5000, n_embd = 1; float rms_eps = 0; } cfg;
     struct { int invalidated = 0; bool on = false; Cache cache; void invalidate() { ++invalidated; } bool active(int) const { return on; } } hc;

@@ -219,7 +219,7 @@ class Check(unittest.TestCase):
         self.assertIn('native::parse_ring_on(std::getenv("B70_GEMMA4_SWA_KV_RING")),', g)   # unset: on
         self.assertIn("swa_kv_aligned32, swa_head_dim_ok, all_queues_in_order());\n        init_vmm_kv();", g)
         for needle in ("if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static",
-                       "set B70_GEMMA4_SWA_KV_RING=0", "Gemma-4 MTP drafting is not supported",
+                       "set B70_GEMMA4_SWA_KV_RING=0", "ti.swa_ring_cap = swa_ring_.active ? swa_ring_.cap : 0;",
                        "gemma4uv image prefill is not supported", "Gemma4 host KV cache is not supported",
                        "Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active",
                        "static_cast<size_t>(wide_slots) * static_cast<size_t>(kv_slot_rows(lw))",
