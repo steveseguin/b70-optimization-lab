@@ -1124,7 +1124,8 @@ b70 run lfm3-1.7b</pre></div>
         </div>
         <p class="bench-note">Decode speed for one chat with full 16-bit KV and a draft of up to four tokens. Source build from December 14. <a href="downloads.html#release-results">All one-chat speeds</a></p>
         <details class="note-more"><summary>New on GitHub: twelve 4K chats on one card</summary>
-          <p>On Windows 11, a source build from January 1 answered 12 short prompts at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">294 tok/s</a> in total, with a 4K context for each chat and 8-bit KV. All 12 also fit with their context nearly full. v2.11 ran <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">out of memory</a> with ten on Linux. This memory saving doesn’t work with the draft or pictures yet.</p>
+          <p>On Windows 11, a source build from January 1 answered 12 short prompts at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">294 tok/s</a> in total, with a 4K context for each chat and 8-bit KV. All 12 also fit with their context nearly full, even with the draft loaded. v2.11 ran <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">out of memory</a> with ten on Linux.</p>
+          <p>The draft speeds up one chat at a time. Alone, a chat with the draft wrote at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-3-final-ai5090.md">102 tok/s</a>, in the middle of three runs. Chats running together don’t use it. Pictures don’t work with this memory saving yet. The chart above is from Linux with 16-bit KV, so don’t compare the two.</p>
         </details>
       </article>
       <article class="speed-card" id="speed-video">

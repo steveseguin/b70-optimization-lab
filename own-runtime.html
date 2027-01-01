@@ -161,8 +161,8 @@
 
     <figure class="arch-figure">
       <svg class="arch-svg" viewBox="0 0 960 410" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
-        <title id="arch-diagram-title">Arcane architecture: clients and launchers on top, unified arcane engine binary in the middle, Intel Arc GPUs underneath</title>
-        <desc id="arch-diagram-desc">Three ways to use Arcane (b70 CLI on Linux, Arcane Desktop on Windows, or OpenAI/Ollama-compatible apps) all send requests to the single self-contained arcane C++20 SYCL ESIMD binary, which runs on one to six Intel Arc Pro B70 GPUs or experimentally on Xe-LPG and other Arc GPUs.</desc>
+        <title id="arch-diagram-title">Arcane architecture: clients and launchers on top, the Arcane engine in the middle, Intel Arc GPUs underneath</title>
+        <desc id="arch-diagram-desc">Three ways to use Arcane (b70 CLI on Linux, Arcane Desktop on Windows, or OpenAI/Ollama-compatible apps) all send requests to one program, the Arcane engine. It runs on one to six Intel Arc Pro B70 cards, and experimentally on integrated graphics and other Arc cards.</desc>
 
         <!-- Layer 1: Clients / Launchers -->
         <text x="20" y="24" class="arch-band-label">1. How you talk to it (pick one)</text>
@@ -190,26 +190,26 @@
         <polygon points="789,150 801,150 795,162" class="arch-arrow-head"/>
 
         <!-- Layer 2: Unified Engine Binary -->
-        <text x="20" y="182" class="arch-band-label">2. The inference engine (one self-contained binary)</text>
+        <text x="20" y="182" class="arch-band-label">2. The engine (one program)</text>
         <rect x="20" y="194" width="920" height="122" class="arch-engine"/>
         <text x="40" y="226" class="arch-title-lg">arcane</text>
-        <text x="150" y="224" class="arch-sub">C++20 / SYCL / ESIMD · bundles Intel SYCL + Level Zero runtimes (no oneAPI install needed)</text>
+        <text x="150" y="224" class="arch-sub">Runs the model on your cards · brings its own Intel libraries</text>
 
         <rect x="40" y="244" width="208" height="56" class="arch-pill"/>
-        <text x="54" y="268" class="arch-pill-title">Quality Modes</text>
+        <text x="54" y="268" class="arch-pill-title">Quality modes</text>
         <text x="54" y="287" class="arch-pill-sub">Lossless · Balanced · Speed</text>
 
         <rect x="264" y="244" width="212" height="56" class="arch-pill"/>
-        <text x="278" y="268" class="arch-pill-title">Speculative Decoding</text>
-        <text x="278" y="287" class="arch-pill-sub">DFlash-2 · DDTree · MTP · DSpark</text>
+        <text x="278" y="268" class="arch-pill-title">Drafting</text>
+        <text x="278" y="287" class="arch-pill-sub">A helper guesses ahead</text>
 
         <rect x="492" y="244" width="216" height="56" class="arch-pill"/>
-        <text x="506" y="268" class="arch-pill-title">Memory &amp; Multi-GPU</text>
-        <text x="506" y="287" class="arch-pill-sub">2 MiB Paged KV · L0 P2P · TP / EP</text>
+        <text x="506" y="268" class="arch-pill-title">Several cards</text>
+        <text x="506" y="287" class="arch-pill-sub">Cards share work directly</text>
 
         <rect x="724" y="244" width="196" height="56" class="arch-pill"/>
-        <text x="738" y="268" class="arch-pill-title">Multimodal</text>
-        <text x="738" y="287" class="arch-pill-sub">XMX ViT · 3D M-RoPE · ASR</text>
+        <text x="738" y="268" class="arch-pill-title">More than text</text>
+        <text x="738" y="287" class="arch-pill-sub">Images, video and sound</text>
 
         <!-- Arrows 2 -> 3 -->
         <line x1="340" y1="316" x2="340" y2="338" class="arch-arrow"/>
@@ -220,11 +220,11 @@
         <!-- Layer 3: Hardware -->
         <rect x="20" y="348" width="605" height="54" class="arch-hw"/>
         <text x="38" y="373" class="arch-title">1× to 6× Intel Arc Pro B70</text>
-        <text x="38" y="392" class="arch-sub">32 GiB GDDR6 each · Xe2 XMX DPAS · Linux GPU driver (or Windows Level Zero)</text>
+        <text x="38" y="392" class="arch-sub">32 GiB of memory each · needs the Linux GPU driver</text>
 
         <rect x="645" y="348" width="295" height="54" class="arch-hw-exp"/>
         <text x="663" y="373" class="arch-pill-title">Experimental · Other Intel Arc</text>
-        <text x="663" y="392" class="arch-pill-sub">Xe-LPG iGPU &amp; B-series · driver only</text>
+        <text x="663" y="392" class="arch-pill-sub">Integrated graphics and B-series cards</text>
       </svg>
       <figcaption>You only need the Intel GPU driver. Arcane brings its own Intel libraries.</figcaption>
     </figure>
