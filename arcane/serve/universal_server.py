@@ -28,6 +28,7 @@ import math
 import http.client
 import io
 import ipaddress
+import itertools
 import json
 import json.encoder
 import mmap
@@ -599,6 +600,21 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError("non-finite JSON constant " + name)
 
 
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """object_pairs_hook: reject repeated keys and lone surrogates, which a plain dict would overwrite unseen."""
+    result = {}
+    for key, value in pairs:
+        (key + value if isinstance(value, str) else key).encode("utf-8", "strict")
+        if key in result:
+            raise ValueError("duplicate JSON key " + repr(key))
+        result[key] = value
+    return result
+
+
+def _strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_dup_keys)
+
+
 def _schema_is_string(schema: Any, depth: int = 0) -> bool:
     """True when a JSON schema admits a string: "type" "string" (alone or in a list), or an
     anyOf/oneOf/allOf branch that does (e.g. a nullable string). Such a value stays literal text."""
@@ -1074,9 +1090,17 @@ def _lfm_function_calls(body: str) -> list:
     return calls
 
 
+_MISTRAL_ARGS = "[ARGS]"
+# mistral_common v15 call head: [TOOL_CALLS]<name>[ARGS]{...}. Older templates write [TOOL_CALLS][{...}].
+_MISTRAL_V15_HEAD = re.compile(r"([\w.-]{1,256})\[ARGS\]")
+
+
 def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
-                        closed: bool = True) -> list[dict]:
-    """Decode one complete native payload; reject the whole block if any call is invalid."""
+                        closed: bool = True, *, allow_mistral_v15: bool = False) -> list[dict]:
+    """Decode one complete native payload; reject the whole block if any call is invalid.
+
+    allow_mistral_v15 admits a <name>[ARGS]{...} body, which is a call only after [TOOL_CALLS].
+    """
     raw, body = body, body.strip()
     if dialect == "chatml_qwen":
         # Unstripped: _chatml_calls skips the whitespace between items itself, and the
@@ -1095,17 +1119,23 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             part, found, tail = body[len(begin):].partition(end)
             if not body.startswith(begin) or not found:
                 raise ValueError("incomplete DeepSeek tool group")
-            functions.extend(_tool_call_functions(dialect, part))
+            functions.extend(_tool_call_functions(dialect, part, allow_mistral_v15=False))
             body = tail.strip()
         return functions
+    elif dialect == "mistral_deepseek" and allow_mistral_v15 and (head := _MISTRAL_V15_HEAD.match(body)):
+        # One <name>[ARGS]{...}; _strict_json rejects anything after the object.
+        args = _strict_json(body[head.end():])
+        if not isinstance(args, dict):
+            raise ValueError("Mistral tool arguments must be a JSON object")
+        payload = {"name": head[1], "arguments": args}
     elif dialect == "mistral_deepseek" and "<｜tool▁sep｜>" in body:
         match = re.fullmatch(r"function<｜tool▁sep｜>([\w.-]+)\s*```json\s*(.*?)\s*```", body, re.S)
         if not match:
             raise ValueError("invalid DeepSeek function call")
-        payload = {"name": match[1], "arguments": json.loads(match[2])}
+        payload = {"name": match[1], "arguments": _strict_json(match[2])}
     else:
         try:
-            payload = json.loads(body)
+            payload = _strict_json(body)
         except ValueError:
             if dialect != "lfm3":
                 raise
@@ -1140,11 +1170,15 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             else:
                 args = {}
         if isinstance(args, str):
-            args = json.loads(args)
+            args = _strict_json(args)
         if not isinstance(args, dict):
             raise ValueError("tool arguments must be an object")
-        result.append({"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False,
-                                                                   separators=(",", ":"), allow_nan=False)})
+        canonical = json.dumps(args, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        try:
+            (fn["name"] + canonical).encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:  # an escaped lone surrogate has no UTF-8 form to send to the client
+            raise ValueError("tool arguments contain invalid Unicode surrogate") from exc
+        result.append({"name": fn["name"], "arguments": canonical})
     if not result:
         raise ValueError("empty tool call list")
     return result
@@ -1157,7 +1191,7 @@ _BARE_NAME_LIMIT = 256
 # What may follow a bare <function=name> head (after whitespace) for it to be a call.
 _BARE_ARGS_STARTS = ("<parameter=", "</function>", "{")
 _BARE_ARGS_SPACE_LIMIT = 4096
-_MD_SPECIAL = re.compile(r"[`~\n]")
+_MD_SPECIAL = re.compile(r"[`~\\\n]")
 _PARAMETER_BOUNDARIES = ("</parameter>", "</function>", "<tool_call>", "<function=")
 _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES)))
 
@@ -1165,13 +1199,16 @@ _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES))
 class MarkdownCodeTracker:
     """Incremental Markdown code-context tracker over emitted prose: O(1) state, O(n) total work.
 
-    Fenced blocks: a line that starts (after optional spaces/tabs) with a run of three or more
-    backticks or tildes opens one; a line holding a run of the same character at least as long,
-    and nothing else, closes it. Backticks inside a backtick fence's info string mean the line was
-    an inline span after all. Inline code spans: a backtick run of length n opens one and the next
-    run of exactly n closes it. A blank line or a fence line ends an open inline span (a paragraph
-    or block break, as in CommonMark). An unmatched span counts as code: a bare call is never
-    recognized inside ambiguous markup. Runs split across chunks are carried over.
+    Fenced blocks: a line that starts (after optional spaces/tabs, > blockquote markers and list-item
+    markers) with a run of three or more backticks or tildes opens one; a line holding a run of the
+    same character at least as long, indented less than four columns inside the container, and nothing
+    else, closes it, as does a line that leaves its blockquote or list item.
+    Backticks inside a backtick fence's info string mean the line was an inline span after all.
+    Inline code spans: a backtick run of length n opens one and the next run of exactly n closes it.
+    A blank line or a fence line ends an open inline span (a paragraph or block break, as in
+    CommonMark). Outside code a backslash escapes the next character. An unmatched span counts as
+    code: a bare call is never recognized inside ambiguous markup. Runs split across chunks are
+    carried over.
     """
 
     def __init__(self) -> None:
@@ -1183,12 +1220,27 @@ class MarkdownCodeTracker:
         self.fence_line = False  # still on the opening line (info string) of the open fence
         self.closing = False     # a closing run was seen at line start; the fence closes at end of line
         self.span = 0            # backtick length of the open inline span; 0 = none
+        self.quotes = 0          # blockquote markers (>) that start this line
+        self.fence_quotes = 0    # the same for the opening line of the open fence
+        self.col = 0             # column reached in this line's leading markers and whitespace
+        self.base = 0            # column where the content of the innermost blockquote starts
+        self.quote_gap = False   # just after a >, whose one following space belongs to the marker
+        self.mark = 0            # list marker being read: digits so far, -1 = complete; 0 = none
+        self.item = 0            # column after this line's last list marker, from base; 0 = none
+        self.fence_item = 0      # content column of the list item opened on the fence's own line; 0 = none
+        self.fence_indent = 0    # column a closing fence's indentation is measured from
+        self.escape = False      # a backslash outside code escapes the next character
 
     def _span_run(self, n: int) -> None:
         if not self.span:
             self.span = n
         elif self.span == n:
             self.span = 0
+
+    def _leave_container(self) -> None:
+        """At the first other character of a line: a fence ends with the blockquote or list item that holds it."""
+        if self.bol and self.fence and (self.quotes < self.fence_quotes or self.col - self.base < self.fence_item):
+            self.fence = None
 
     def _end_run(self) -> None:
         c, n, at_bol = self.run_char, self.run_len, self.run_bol
@@ -1203,6 +1255,11 @@ class MarkdownCodeTracker:
                 self.closing = True
         elif at_bol and n >= 3:
             self.fence, self.fence_line, self.span = (c, n), True, 0
+            self.fence_quotes = self.quotes
+            indent = self.col - self.base
+            self.fence_item = indent if self.item else 0
+            # Four or more columns without a marker: the fence sits in a list item opened on an earlier line.
+            self.fence_indent = indent if self.item or indent >= 4 else 0
         elif c == "`":
             self._span_run(n)
 
@@ -1219,23 +1276,63 @@ class MarkdownCodeTracker:
                     i = j
                     continue
                 self._end_run()
+            if self.escape:
+                self.escape = False
+                if ch != "\n":
+                    i += 1
+                    continue
+            if self.mark:
+                if self.mark > 0 and (ch in ".)" or (ch in "0123456789" and self.mark < 9)):
+                    self.mark = -1 if ch in ".)" else self.mark + 1
+                    self.col += 1
+                    i += 1
+                    continue
+                if self.mark < 0 and ch in " \t":
+                    self.item = self.col - self.base
+                else:
+                    self.bol = False  # ordinary text after all
+                self.mark = 0
+            if ch not in " \t\r\n" and not (ch == ">" and self.quotes < self.fence_quotes):
+                self._leave_container()
             if ch == "\n":
-                if self.closing:
+                if self.closing or (self.bol and self.quotes < self.fence_quotes):
                     self.fence = None
-                elif self.bol and not self.fence:
+                if self.bol and not self.fence and not self.item:
                     self.span = 0  # blank line
-                self.closing = self.fence_line = False
+                self.closing = self.fence_line = self.quote_gap = False
                 self.bol = True
+                self.quotes = self.col = self.base = self.item = 0
+                i += 1
+            elif ch == ">" and self.bol and (not self.fence or self.quotes < self.fence_quotes):
+                self.quotes += 1
+                self.col += 1
+                self.base, self.item, self.quote_gap = self.col, 0, True
+                i += 1
+            elif self.bol and not self.fence and ch in "-*+0123456789":
+                self.mark = 1 if ch in "0123456789" else -1
+                self.col += 1
+                self.quote_gap = False
                 i += 1
             elif ch in "`~":
                 self.closing = False
-                self.run_char, self.run_len, self.run_bol = ch, 1, self.bol
+                indent = self.col - self.base - (self.fence_indent if self.fence else self.item)
+                # Under four columns of indentation closes a fence; up to four may follow a list marker.
+                self.run_char, self.run_len = ch, 1
+                self.run_bol = self.bol and (indent < 4 if self.fence else not self.item or indent <= 4)
                 self.bol = False
                 i += 1
             elif ch in " \t\r":
+                if self.bol and ch != "\r":
+                    self.col += 4 - self.col % 4 if ch == "\t" else 1
+                    self.base += self.quote_gap
+                    self.quote_gap = False
                 i += 1
             else:
                 self.bol = self.closing = False
+                if ch == "\\" and not self.fence and not self.span:
+                    self.escape = True
+                    i += 1
+                    continue
                 match = _MD_SPECIAL.search(text, i + 1)
                 i = match.start() if match else size
 
@@ -1243,6 +1340,10 @@ class MarkdownCodeTracker:
         """Whether the next (non-backtick, non-tilde) character lands inside a code span or fence."""
         if self.run_char:
             self._end_run()
+        if self.mark:
+            self.mark, self.bol = 0, False
+        self._leave_container()
+        self.escape = False
         return self.fence is not None or self.span > 0
 
 
@@ -1265,6 +1366,14 @@ class ToolCallParser:
     otherwise that </tool_call> was the close (at the natural end of the
     turn, or when the next <tool_call> shows up), and the text after it is
     parsed again.
+
+    mistral_deepseek accepts both [TOOL_CALLS][{"name": ..., "arguments": ...}] and the
+    Mistral v15 [TOOL_CALLS]name[ARGS]{...}. What follows the marker selects the form; a
+    head that is neither is released as text at once and the rest is scanned again. Any
+    frame, DeepSeek ones included, inside a Markdown code span or fence is an example and
+    stays text. After [ARGS], a JSON array or a "..." or '...' string is released whole,
+    so a marker inside it never opens a call; an object still open at an unquoted
+    [TOOL_CALLS] is released up to that marker.
     """
 
     def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
@@ -1295,6 +1404,7 @@ class ToolCallParser:
         if dialect == "chatml_qwen":
             self.frames.update([_BARE_FUNCTION])
             self.stray_close = _TOOL_FRAMES[dialect][1]
+        if dialect in ("chatml_qwen", "mistral_deepseek"):
             self.markdown = MarkdownCodeTracker()
         self.starts = [*self.frames, *filter(None, [self.stray_close])]
         # The selected schemas also define the allowed names for every dialect.
@@ -1322,6 +1432,9 @@ class ToolCallParser:
         self.pending = ""
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
+        # [TOOL_CALLS] frame phase: "name", "args", the bracket pair of the v15 value being scanned, or "" for the
+        # older JSON form.
+        self.mistral = ""
         self.deferred = None   # index in parts of an ambiguous </tool_call>
         self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
         self.dsml_await_boundary = False
@@ -1343,13 +1456,14 @@ class ToolCallParser:
                     break
         return size
 
-    def _content(self, text: str) -> dict:
+    def _content(self, text: str, markup: str | None = None) -> dict:
+        """Emit text. markup, when given, is what the Markdown tracker sees in its place."""
         if self.empty_marker:
             self.rejected += 1
             text = self.empty_marker + text
             self.empty_marker = ""
         if self.markdown is not None:
-            self.markdown.feed(text)
+            self.markdown.feed(text if markup is None else markup)
         if self.after_call and text and not text.isspace():
             self.after_call = False
         return {"content": text}
@@ -1361,21 +1475,27 @@ class ToolCallParser:
             return f"{self.filtered} tool call(s) excluded by tools or tool_choice"
         return None
 
-    def _json_end(self, text: str) -> int | None:
-        """Find the end of one untagged JSON object/list across arbitrary chunks."""
+    def _json_end(self, text: str, opens: str = "[{", closes: str = "]}") -> int | None:
+        """Find the end of one untagged JSON value across arbitrary chunks. Only opens/closes count as nesting.
+
+        A Mistral frame may be a malformed Python-style dict. Its '...' strings are skipped too, so that a bracket
+        or marker inside one never ends the frame; decoding then rejects the frame whole.
+        """
         for index, ch in enumerate(text):
             if self.quoted:
                 if self.escaped:
                     self.escaped = False
                 elif ch == "\\":
                     self.escaped = True
-                elif ch == '"':
+                elif ch == self.quoted:
                     self.quoted = False
-            elif ch == '"':
-                self.quoted = True
-            elif ch in "[{":
+                    if not self.depth:
+                        return index + 1  # a bare string
+            elif ch == '"' or (ch == "'" and (self.depth or ch in opens) and self.dialect == "mistral_deepseek"):
+                self.quoted = ch  # the character that ends the string
+            elif ch in opens:
                 self.depth += 1
-            elif ch in "]}":
+            elif ch in closes:
                 self.depth -= 1
                 if self.depth <= 0:
                     return index + 1
@@ -1472,12 +1592,16 @@ class ToolCallParser:
             if not _BARE_FUNCTION_NAME.match(body):
                 raise ValueError("invalid bare function name")
             return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
-        return _tool_call_functions(self.dialect, body, self.schemas, closed)
+        return _tool_call_functions(self.dialect, body, self.schemas, closed,
+                                    allow_mistral_v15=prefix == _TOOL_FRAMES["mistral_deepseek"][0])
 
     def _complete(self, end: str, closed: bool = True) -> list[dict]:
         prefix = self.start
         body = "".join(self.parts)
-        self.start = self.bare = ""
+        # The ```json fence of a DeepSeek frame and the strings of a JSON one are frame data: returned as text,
+        # they must not open Markdown code that hides a later call.
+        markup = prefix if self.dialect == "mistral_deepseek" and not self.mistral else None
+        self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1498,14 +1622,14 @@ class ToolCallParser:
                 if self.count > 0:
                     return []
                 return [self._content(body)] if body else []
-            return [self._content(prefix + body + end)]
+            return [self._content(prefix + body + end, markup)]
         if self.restrict_names:
             selected = [fn for fn in functions if fn["name"] in self.schemas]
             self.filtered += len(functions) - len(selected)
             if not selected:
                 if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
                     return [] if self.count > 0 else ([self._content(body)] if body else [])
-                return [self._content(prefix + body + end)]
+                return [self._content(prefix + body + end, markup)]
             functions = selected
         checked_missing: list[dict[str, Any]] = []
         for fn in functions:
@@ -1526,7 +1650,7 @@ class ToolCallParser:
                 self.rejected += 1
                 if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
                     return [self._content(body)] if body else []
-                return [self._content(prefix + body + end)]
+                return [self._content(prefix + body + end, markup)]
         self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
@@ -1547,6 +1671,76 @@ class ToolCallParser:
         self.start = self.bare = ""
         self.parts.clear()
         return self._content(held)
+
+    def _mistral_head(self, text: str) -> tuple[str | None, list[dict]]:
+        """Judge what follows [TOOL_CALLS]: (text still to process or None to wait for more, events)."""
+        marker = self.start
+        if self.mistral == "name":
+            text = "".join(self.parts) + text
+            self.parts.clear()
+            lead = _skip_space(text, 0)
+            again = text.startswith(marker, lead)
+            if lead < len(text) and not again and marker.startswith(text[lead:]):
+                self.parts.append(text)
+                return None, []
+            if lead < len(text) and text[lead] in "{[" and not again:
+                self.mistral = ""  # the JSON form
+                return text, []
+            stop = _BARE_NAME_CHARS.match(text, lead).end()
+            if lead <= _BARE_ARGS_SPACE_LIMIT and stop - lead <= _BARE_NAME_LIMIT:
+                if stop > lead and text.startswith(_MISTRAL_ARGS, stop):
+                    stop += len(_MISTRAL_ARGS)
+                    self.parts.append(text[:stop])
+                    self.mistral = "args"
+                    return text[stop:], []
+                if stop == len(text) or (stop > lead and _MISTRAL_ARGS.startswith(text[stop:])):
+                    self.parts.append(text)
+                    return None, []
+        else:
+            first = _skip_space(text, 0)
+            if first == len(text) or marker.startswith(text[first:]) and text[first:] != marker:
+                self.parts.append(text[:first])
+                self.pending = text[first:]
+                return None, []
+            pair = {"{": "{}", "[": "[]", '"': '""', "'": "''"}.get(text[first])
+            if pair and not text.startswith(marker, first):
+                self.mistral = pair
+                return text, []
+        # Neither form: return the held text and rescan what follows it for a later call.
+        self.mistral = ""
+        self.rejected += 1
+        return text, [self._release_bare("")]
+
+    def _mistral_value(self, text: str) -> tuple[str | None, list[dict]]:
+        """Scan the JSON value after [ARGS]; returns as _mistral_head does."""
+        marker, pair = self.start, self.mistral
+        cut = len(text)
+        if pair == "{}":  # only an object is a call, and only its frame can end early
+            cut = text.find(marker)
+            if cut < 0:
+                cut = len(text) - self._suffix(text, (marker,))
+        end = self._json_end(text[:cut], *pair)
+        if end is not None:
+            self.parts.append(text[:end])
+            if pair == "{}":
+                return text[end:], self._complete("")
+        else:
+            self.parts.append(text[:cut])
+            piece = text[cut:cut + len(marker)]
+            if not piece:
+                return None, []
+            if self.quoted:
+                # Argument text: inside a JSON string, or a '...' string of a Python-style dict.
+                self._json_end(piece, *pair)
+                self.parts.append(piece)
+                return text[cut + len(piece):], []
+            if piece != marker:
+                self.pending = piece
+                return None, []
+            end = cut
+        self.mistral = ""
+        self.rejected += 1
+        return text[end:], [self._release_bare("")]
 
     def feed(self, text: str) -> list[dict]:
         text, self.pending = self.pending + text, ""
@@ -1586,6 +1780,8 @@ class ToolCallParser:
                     continue
                 if self.dialect == "chatml_qwen" and start == _BARE_FUNCTION[0]:
                     self.bare = "name"
+                if self.dialect == "mistral_deepseek" and start == _TOOL_FRAMES["mistral_deepseek"][0]:
+                    self.mistral = "name"
                 self.start = start
                 self.depth = int(self.dialect == "generic_json")
                 self.quoted = self.escaped = False
@@ -1635,6 +1831,14 @@ class ToolCallParser:
                     break
                 events.append(self._release_bare(""))
                 continue  # rescan what followed the head
+            if self.mistral:
+                head = self.mistral in ("name", "args")
+                rest, released = self._mistral_head(text) if head else self._mistral_value(text)
+                events.extend(released)
+                if rest is None:
+                    break
+                text = rest
+                continue
             if self.dialect == "muse_atem" and self.start == _ATEM_INVOKE[0] and not self.parts and text:
                 if not text[0].isspace():
                     start = self.start
@@ -1827,7 +2031,7 @@ class ToolCallParser:
             return events
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
-        self.pending = self.start = self.bare = ""
+        self.pending = self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1857,6 +2061,38 @@ class Utf8StreamDecoder:
     def flush(self) -> str:
         self._clean = True
         return self._dec.decode(b"", final=True)
+
+
+class _ReasoningTokenCounter:
+    """Count the tokens that belong to returned reasoning, tags included, from the raw piece of every token.
+
+    It runs its own splitter, so text that a stop string holds back or joins does not change the count.
+    """
+
+    def __init__(self, splitter: Any) -> None:
+        self.count = 0
+        self._opener_tokens = 0  # uncounted tokens of an opening tag the splitter still holds
+        self._splitter = splitter
+        self._utf8 = Utf8StreamDecoder()
+
+    def _inside(self) -> bool:
+        sp = self._splitter
+        inside = sp.in_think if isinstance(sp, ThinkStreamSplitter) else getattr(sp, "kind", None) == "think"
+        return inside and not sp.suppress_thinking
+
+    def add(self, piece: bytes) -> None:
+        was_inside = self._inside()
+        held = getattr(self._splitter, "_lead_buf", "").lstrip()
+        text = self._utf8.push(piece)
+        reasoning, _ = self._splitter.push(text)
+        counted = bool(was_inside or self._inside() or reasoning)
+        if counted and held and (held + text).startswith(self._splitter._open_tag or "\0"):
+            self.count += self._opener_tokens
+        self.count += counted
+        now = getattr(self._splitter, "_lead_buf", "").lstrip()
+        if not held or now != held + text:
+            self._opener_tokens = 0  # no tag, or another one, is held now
+        self._opener_tokens += bool(now) and not counted
 
 
 class _StopStrings:
@@ -1900,25 +2136,34 @@ class _StopStrings:
 
 def _strip_leading_close_think(text: str) -> str:
     """Strip a stray leading </think> emitted after a prompt that already closed thinking."""
-    stripped = text.lstrip(" \t\r\n")
+    stripped = text.lstrip()
     if stripped.startswith("</think>"):
         return stripped[len("</think>"):].lstrip("\n")
     return text
 
 
 class ThinkStreamSplitter:
-    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
+    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas.
 
-    def __init__(self, in_think: bool, *, strip_leading_close: bool = False) -> None:
+    end_tag replaces </think>. With open_tag, a thinking block may also open as the first non-space text of the
+    output or after an earlier block. suppress_thinking drops the reasoning instead of returning it.
+    """
+
+    def __init__(self, in_think: bool, *, strip_leading_close: bool = False, open_tag: str | None = None,
+                 end_tag: str = "</think>", suppress_thinking: bool = False) -> None:
         self.in_think = in_think
+        self.suppress_thinking = suppress_thinking
         self._buf = ""
-        self._end_tag = "</think>"
+        self._open_tag = open_tag
+        self._end_tag = end_tag
         self._trim_answer_start = False
+        self._strip_close = strip_leading_close
         self._leading_close = strip_leading_close and not in_think
+        self._leading_open = open_tag is not None and not in_think
         self._lead_buf = ""
 
     def can_emit_plain_piece(self) -> bool:
-        return not self.in_think and not self._trim_answer_start and not self._leading_close
+        return not (self.in_think or self._trim_answer_start or self._leading_close or self._leading_open)
 
     def _answer(self, text: str) -> str:
         if self._trim_answer_start:
@@ -1927,65 +2172,86 @@ class ThinkStreamSplitter:
                 self._trim_answer_start = False
         return text
 
-    def _consume_leading_close(self, chunk: str) -> str:
-        self._lead_buf += chunk
-        stripped = self._lead_buf.lstrip(" \t\r\n")
-        if not stripped:
-            if len(self._lead_buf) >= 16:
-                out = self._lead_buf
-                self._lead_buf = ""
-                self._leading_close = False
-                return out
-            return ""
-        if stripped.startswith(self._end_tag):
-            rest = stripped[len(self._end_tag):]
-            self._lead_buf = ""
-            self._leading_close = False
-            self._trim_answer_start = True
-            return self._answer(rest)
-        if self._end_tag.startswith(stripped):
-            return ""
-        out = self._lead_buf
+    def _consume_leading(self, chunk: str, answer: list[str]) -> str:
+        """Hold leading whitespace and a possible tag until a stray close, an opener or answer text decides.
+
+        Returns the text that follows a tag. Whitespace beyond a bound joins answer while the tag is awaited.
+        """
+        buf = self._lead_buf + chunk
         self._lead_buf = ""
-        self._leading_close = False
-        return out
+        rest = buf.lstrip()  # any Unicode whitespace
+        excess = len(buf) - len(rest) - _BARE_ARGS_SPACE_LIMIT
+        if self._leading_open and excess > 0:
+            answer.append(self._answer(buf[:excess]))
+            buf = buf[excess:]
+        if self._leading_close and rest.startswith(self._end_tag):
+            self._leading_close = self._leading_open  # an opener or another stray close may still follow
+            self._trim_answer_start = True
+            return rest[len(self._end_tag):]
+        if self._leading_open and rest.startswith(self._open_tag):
+            self._leading_close = self._leading_open = self._trim_answer_start = False
+            self.in_think = True
+            return rest[len(self._open_tag):]
+        if rest:
+            waiting = ((self._leading_close and self._end_tag.startswith(rest))
+                       or (self._leading_open and self._open_tag.startswith(rest)))
+        else:
+            waiting = self._leading_open or len(buf) < 16
+        if waiting:
+            self._lead_buf = buf
+        else:
+            self._leading_close = self._leading_open = False
+            answer.append(self._answer(buf))
+        return ""
 
     def push(self, chunk: str) -> tuple[str, str]:
-        if not chunk:
-            return "", ""
-        if not self.in_think:
-            if self._leading_close:
-                return "", self._consume_leading_close(chunk)
-            return "", self._answer(chunk)
-        self._buf += chunk
-        idx = self._buf.find(self._end_tag)
-        if idx != -1:
-            rc = self._buf[:idx]
-            rest = self._buf[idx + len(self._end_tag):]
-            self._buf = ""
-            self.in_think = False
-            # Match the non-streaming split even when the separator spans tokens.
-            self._trim_answer_start = True
-            return rc, self._answer(rest)
-        # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
-        keep = len(self._end_tag) - 1
-        if len(self._buf) > keep:
-            emit = self._buf[:-keep]
-            self._buf = self._buf[-keep:]
-            return emit, ""
-        return "", ""
+        reasoning: list[str] = []
+        answer: list[str] = []
+        while chunk:
+            if self.in_think:
+                thought, closed, chunk = (self._buf + chunk).partition(self._end_tag)
+                self._buf = ""
+                if closed:
+                    self.in_think = False
+                    # Match the non-streaming split even when the separator spans tokens.
+                    self._trim_answer_start = True
+                    self._leading_open = self._open_tag is not None  # another block may follow
+                    self._leading_close = self._leading_open and self._strip_close
+                else:
+                    # Keep up to len(end_tag) - 1 trailing chars in case the tag spans two tokens
+                    keep = len(self._end_tag) - 1
+                    thought, self._buf = thought[:-keep], thought[-keep:]
+                if not self.suppress_thinking:
+                    reasoning.append(thought)
+            elif self._leading_close or self._leading_open:
+                chunk = self._consume_leading(chunk, answer)
+            else:
+                answer.append(self._answer(chunk))
+                break
+        return "".join(reasoning), "".join(answer)
 
     def flush(self) -> tuple[str, str]:
         if self._lead_buf:
             rem = self._lead_buf
             self._lead_buf = ""
-            self._leading_close = False
-            return "", rem
+            self._leading_close = self._leading_open = False
+            return "", self._answer(rem)
         if not self._buf:
             return "", ""
         rem = self._buf
         self._buf = ""
-        return (rem, "") if self.in_think else ("", rem)
+        if self.in_think:
+            return "" if self.suppress_thinking else rem, ""
+        return "", rem
+
+
+NEMOCHONK_MARKERS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", _MISTRAL_ARGS)
+
+
+def _make_nemochonk_splitter(started_in_think: bool, suppress_thinking: bool = False) -> ThinkStreamSplitter:
+    """NemoChonk output: an optional leading [THINK]...[/THINK] (opened by the prompt or the model), then the answer."""
+    return ThinkStreamSplitter(started_in_think, strip_leading_close=True, open_tag="[THINK]", end_tag="[/THINK]",
+                               suppress_thinking=suppress_thinking)
 
 
 INKLING_MARKERS = (
@@ -2970,11 +3236,19 @@ def _history_arguments(fn: dict) -> dict:
     args = fn.get("arguments", {})
     if isinstance(args, str):
         try:
-            args = json.loads(args)
+            args = _strict_json(args)
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
         except ValueError as exc:
             raise ChatRequestError("Tool call arguments must be a JSON object") from exc
     if not isinstance(args, dict):
         raise ChatRequestError("Tool call arguments must be a JSON object")
+    try:
+        json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+    except ValueError as exc:
+        raise ChatRequestError("Tool call arguments contain a non-finite number") from exc
     return args
 
 
@@ -3228,6 +3502,9 @@ def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_
     return segs
 
 
+_TOOL_MARK = "\x00ARCANEMARK"  # prefix of every ToolPrompt marker key
+
+
 def _check_tool_history(req: dict, messages: list[dict]) -> bool:
     """Reject legacy function calls and misplaced tool fields. True if the messages have tool calls or results."""
     if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
@@ -3308,6 +3585,25 @@ def _precheck_tools(req: dict, messages: list[dict]) -> None:
             _check_tool_result(m)
 
 
+def _order_tool_results(messages: list[dict], out: list[dict]) -> None:
+    """Sort each run of tool results in out (parallel to messages) into the order of the calls they answer.
+
+    [TOOL_RESULTS] carries no call ID, so order is the only thing that pairs a result with its call.
+    """
+    ids: list[Any] = []
+    start = 0
+    for _, group in itertools.groupby(messages, key=lambda m: m.get("role")):
+        run = list(group)
+        end = start + len(run)
+        if run[0].get("role") == "assistant":
+            ids = [call.get("id") for m in run for call in m.get("tool_calls") or []]
+        elif run[0].get("role") == "tool":
+            rank = {cid: i for i, cid in enumerate(ids) if cid}
+            out[start:end] = sorted(out[start:end], key=lambda m: rank.get(m.get("tool_call_id"), len(ids)))
+            ids = []
+        start = end
+
+
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
@@ -3320,11 +3616,13 @@ class ToolPrompt:
         self.muse_tools: list[dict] = []
         # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
         self.dsml_tools: list[dict] = []
+        # mistral_deepseek on a nemochonk worker: the declared tools that format_chat_segments renders itself.
+        self.mistral_tools: list[dict] | None = None
 
     def marker(self, text: str) -> str:
         if not text:
             return ""
-        key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
+        key = _TOOL_MARK + uuid.uuid4().hex + "\x00"
         self.markers[key] = text
         return key
 
@@ -3360,6 +3658,8 @@ class ToolPrompt:
             body = "[" + name + "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")]"
         elif self.dialect == "inkling2":
             body = _tool_json({"name": name, "args": args})
+        elif left == "[TOOL_CALLS]" and _MISTRAL_ARGS in self.template:
+            body = name + mark(_MISTRAL_ARGS) + _tool_json(args)
         elif left == "[TOOL_CALLS]":
             body = "[" + body + "]"
         elif left == "<｜tool▁call▁begin｜>":
@@ -3418,6 +3718,10 @@ class ToolPrompt:
         # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
         dsml = self.dialect == "deepseek_dsml"
         dsml_native = dsml and arch == "deepseek41"
+        # Mistral v15 templates write [TOOL_CALLS]name[ARGS]{...} per call, not one JSON list. NemoChonk also gets
+        # its tool list and results in the template's own turns, see _format_nemochonk_segments.
+        mistral_v15 = self.dialect == "mistral_deepseek" and (_MISTRAL_ARGS in self.template or arch == "nemochonk")
+        nemochonk_native = self.dialect == "mistral_deepseek" and arch == "nemochonk"
         out = []
         id_names = {}
         for msg in messages:
@@ -3435,7 +3739,16 @@ class ToolPrompt:
                         if not isinstance(cid, str):
                             raise ChatRequestError("Tool call IDs must be strings")
                         id_names[cid] = fn["name"]
-                    if self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
+                    if mistral_v15:
+                        # The template writes an argument string as it is; args above only validated it.
+                        raw = fn.get("arguments")
+                        raw = raw if isinstance(raw, str) else _template_tojson(args)
+                        try:
+                            raw.encode("utf-8", "strict")
+                        except UnicodeEncodeError as exc:
+                            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+                        rendered.append(self.marker("[TOOL_CALLS]") + fn["name"] + self.marker(_MISTRAL_ARGS) + raw)
+                    elif self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
                         entry = {"name": fn["name"], "arguments": args}
                         if cid is not None:
                             entry["id"] = cid
@@ -3450,7 +3763,7 @@ class ToolPrompt:
                         rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
                     elif dsml_calls:
                         rendered = [self.marked(_dsml_calls_segments(dsml_calls))]
-                    elif rendered and self.dialect == "mistral_deepseek":
+                    elif rendered and self.dialect == "mistral_deepseek" and not mistral_v15:
                         rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
                     content = m.get("content") or ""
                     if isinstance(content, list):
@@ -3471,6 +3784,14 @@ class ToolPrompt:
                     m["name"] = name
                 elif dsml_native:
                     pass  # a <tool_result> block of the merged user turn
+                elif nemochonk_native:
+                    # Bare [TOOL_RESULTS]content[/TOOL_RESULTS]. Text and content parts stay as sent; other JSON is
+                    # written as JSON text.
+                    content = m["content"]
+                    if not isinstance(content, str) and not (isinstance(content, list) and all(
+                            isinstance(p, str) or (isinstance(p, dict) and isinstance(p.get("type"), str))
+                            for p in content)):
+                        m["content"] = _template_tojson(content)
                 elif dsml:
                     # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
                     content = m.get("content")
@@ -3513,6 +3834,20 @@ class ToolPrompt:
             out.append(m)
         if muse_native:
             return out  # Keep ATEM history and multimodal results structured until image marking.
+        if nemochonk_native:
+            _order_tool_results(messages, out)
+            if names:
+                self.mistral_tools = list(tools)
+                if choice != "auto":  # The template has no tool_choice; the default renders the tool list alone.
+                    head = out[0] if out and out[0].get("role") in ("system", "developer") else None
+                    content = head.get("content") if head else None
+                    if head is None:
+                        out.insert(0, {"role": "system", "content": instruction})
+                    elif isinstance(content, list):
+                        out[0] = {**head, "content": [*content, {"type": "text", "text": "\n\n" + instruction}]}
+                    else:
+                        out[0] = {**head, "content": content + "\n\n" + instruction if content else instruction}
+            return out
         if names and dsml:
             # The template has no tool_choice; the default (auto) renders the tool list alone.
             note = "" if choice == "auto" else instruction
@@ -3807,6 +4142,65 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
     if effort is not None:
         return effort
     return "off"
+
+
+# The efforts of the NemoChonk template's [MODEL_SETTINGS] block, and the accepted aliases.
+_NEMOCHONK_EFFORTS = {
+    "minimal": "low", "low": "low", "medium": "high", "high": "high", "on": "high", "enabled": "high", "true": "high",
+    "yes": "high", "1": "high", "xhigh": "max", "max": "max",
+}
+
+
+def _resolve_nemochonk_thinking(req: dict[str, Any], json_cmd: bytes | None) -> tuple[str, str, bool]:
+    """(mode, effort, suppress) for one chat request.
+
+    mode is how the prompt ends: "open" ([THINK]), "closed" ([THINK][/THINK]) or "auto" (the bare template, where the
+    model decides). effort is the low|high|max of [MODEL_SETTINGS]. suppress drops reasoning written anyway. An
+    explicit enable_thinking/thinking switch wins over reasoning_effort, as in _resolve_reasoning_effort.
+
+    With no switch and no effort, "auto" deliberately sends effort "low" where the template defaults to "high": it
+    keeps ordinary coding and tool turns fast. Ask for "high" with reasoning_effort or enable_thinking.
+    """
+    closed = ("closed", "low", True)
+    if json_cmd is not None:
+        return closed
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    reasoning = req.get("reasoning")
+    enabled: bool | None = None
+    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+        if source.get(key) is not None:
+            enabled = _parse_thinking_flag(source[key], key)
+            break
+    effort: str | None = None
+    for raw in (ctk.get("reasoning_effort"), req.get("reasoning_effort"),
+                reasoning.get("effort") if isinstance(reasoning, dict) else None):
+        if raw is None or not str(raw).strip():
+            continue
+        level = str(raw).strip().lower()  # True/False and 0/1 spell the switch names
+        if level in _THINKING_EFFORT_OFF:
+            enabled = False if enabled is None else enabled
+        elif level in _THINKING_EFFORT_ON:
+            enabled = True if enabled is None else enabled
+            effort = _NEMOCHONK_EFFORTS[level]
+        else:
+            raise ChatRequestError(f"Unsupported reasoning_effort {raw!r}; expected none/off/disabled/0 or "
+                                   "minimal/low/medium/high/xhigh/max/on/1")
+        break
+    if enabled is None and str(req.get("model") or "").lower().endswith("-chat"):
+        enabled = False
+    if enabled is None:
+        return "auto", "low", False
+    return ("open", effort or "high", False) if enabled else closed
+
+
+def _nemochonk_json_schema(json_cmd: bytes | None) -> dict[str, Any] | None:
+    """The json_schema entry of [MODEL_SETTINGS] for a J command of _parse_structured_output, as in the template."""
+    if json_cmd is None:
+        return None
+    schema = json_cmd.partition(b"J schema_hex ")[2]
+    return json.loads(bytes.fromhex(schema.decode("ascii"))) if schema else {
+        "anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
@@ -4292,6 +4686,123 @@ def _qwen35_chat_framing(value: str) -> str:
     return value
 
 
+def _format_nemochonk_segments(
+    messages: list[dict[str, Any]],
+    effort: str,
+    think_mode: str,
+    tools: list[dict] | None,
+    msg_text: Callable[[dict[str, Any]], str],
+    json_schema: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """The NemoChonk GGUF's chat_template (mistral_common v15, text subset) as (text, allow_special) pairs.
+
+    Consecutive user or assistant messages are one turn, their texts joined by a blank line; an assistant turn ends
+    with all its tool calls and one </s>. Tool results stand outside [INST]. The tool list and [MODEL_SETTINGS]
+    precede the first user turn. Adjacent texts share one segment, so the ids equal those of the flat string.
+    The template has no generation prompt: think_mode "open" appends [THINK], "closed" an empty [THINK][/THINK].
+    A final assistant message with prefix=true is continued instead: no </s> and no think tail follow it.
+    """
+    if think_mode not in ("open", "closed", "auto"):
+        raise ValueError(f"unknown NemoChonk think mode {think_mode!r}")
+    segs: list[tuple[str, bool]] = [("<s>", True)]
+
+    def text(body: str) -> None:
+        if body and not segs[-1][1]:
+            segs[-1] = (segs[-1][0] + body, False)
+        elif body:
+            segs.append((body, False))
+
+    def block(tag: str, body: str) -> None:
+        segs.append((f"[{tag}]", True))
+        text(body)
+        segs.append((f"[/{tag}]", True))
+
+    def role_of(m: dict[str, Any]) -> str:
+        role = str(m.get("role") or "user")
+        return "system" if role == "developer" else role
+
+    first_user = True
+    continued = in_think = False  # the prompt ends in an unfinished assistant turn / in its open [THINK]
+    for role, group in itertools.groupby(messages, key=role_of):
+        turn = list(group)
+        continued = in_think = False
+        if role == "system":
+            for m in turn:
+                block("SYSTEM_PROMPT", msg_text(m))
+        elif role == "user":
+            if first_user:
+                first_user = False
+                if tools:
+                    specs = []
+                    for tool in tools:
+                        fn = tool.get("function", tool)
+                        specs.append({"type": "function", "function": {
+                            "name": fn["name"], "description": fn.get("description") or "",
+                            "parameters": fn.get("parameters") or {}}})
+                    block("AVAILABLE_TOOLS", "[" + ", ".join(map(_template_tojson, specs)) + "]")
+                settings = {} if json_schema is None else {"json_schema": json_schema}
+                block("MODEL_SETTINGS", _template_tojson({**settings, "reasoning_effort": effort}))
+            block("INST", "\n\n".join(filter(None, map(msg_text, turn))))
+        elif role == "assistant":
+            # Runs of ["text", body] and ["think" | "open", thought] per message; "open" has no [/THINK].
+            runs: list[list[list[str]]] = []
+            calls = ""
+            for m in turn:
+                run: list[list[str]] = []
+                thought = m.get("reasoning_content") or m.get("reasoning")
+                if isinstance(thought, str) and thought:
+                    run.append(["think", thought])
+                content = m.get("content")
+                for part in content if isinstance(content, list) else [content]:
+                    if isinstance(part, dict) and part.get("type") == "thinking":
+                        if not isinstance(part.get("thinking"), str):
+                            raise ChatRequestError("A thinking content part needs a thinking string")
+                        run.append(["think" if part.get("closed", True) else "open", part["thinking"]])
+                        continue
+                    # ToolPrompt appended this message's calls to its text. They belong at the end of the whole turn.
+                    body, mark, call = msg_text({"content": [part] if isinstance(content, list) else part}).partition(
+                        _TOOL_MARK)
+                    calls += mark + call
+                    if body and run and run[-1][0] == "text":
+                        run[-1][1] += body
+                    elif body:
+                        run.append(["text", body])
+                runs.append(run)
+            flat = [item for run in runs for item in run]
+            if flat and all(kind == "text" for kind, _ in flat):
+                flat[-1][1] = flat[-1][1].rstrip(" ")
+            after_text = False
+            for run in runs:
+                sep = "\n\n" if after_text else ""
+                for kind, body in run:
+                    after_text = kind == "text"
+                    if after_text:
+                        text(sep + body)
+                    else:
+                        segs.append(("[THINK]", True))
+                        text(body)
+                        if kind == "think":
+                            segs.append(("[/THINK]", True))
+                    sep = ""
+            text(calls)
+            continued = turn[-1].get("prefix") is True
+            in_think = continued and not calls and bool(flat) and flat[-1][0] == "open"
+            if not continued:
+                segs.append(("</s>", True))
+        elif role == "tool":
+            for m in turn:
+                block("TOOL_RESULTS", msg_text(m))
+        else:
+            raise ChatRequestError(f"Unsupported NemoChonk message role {role!r}")
+    if continued:
+        return segs, ["</s>"], in_think
+    if think_mode != "auto":
+        segs.append(("[THINK]", True))
+        if think_mode == "closed":
+            segs.append(("[/THINK]", True))
+    return segs, ["</s>"], think_mode == "open"
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -4300,13 +4811,18 @@ def format_chat_segments(
     reasoning_effort: str | None = None,
     preserve_thinking: bool = True,
     qwen35_chat_framing: str = "preserve",
+    *,
+    mistral_tools: list[dict] | None = None,
+    nemochonk_think_mode: str = "auto",
+    nemochonk_json_schema: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
     """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
 
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
     qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
-    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing.
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing, and only
+    nemochonk uses mistral_tools and the nemochonk_* arguments (see _format_nemochonk_segments).
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -4342,6 +4858,11 @@ def format_chat_segments(
             {"reasoning_effort": reasoning_effort} if reasoning_effort is not None
             else {"enable_thinking": bool(enable_thinking)})
         return _format_deepseek41_segments(messages, thinking=thinking, budget=budget)
+
+    if arch == "nemochonk":
+        level = _NEMOCHONK_EFFORTS.get(str(reasoning_effort or "").strip().lower(), "high" if enable_thinking else "low")
+        return _format_nemochonk_segments(messages, level, nemochonk_think_mode, mistral_tools, _msg_text,
+                                          nemochonk_json_schema)
 
     if arch == "phi3":
         for m in messages:
@@ -5623,6 +6144,8 @@ def _deepseek41_slot_cap() -> tuple[int, str]:
 
 
 def max_slots_for(arch: str) -> int:
+    if arch == "nemochonk":
+        return 1  # NemoChonkGraph keeps one sequence; b70_engine refuses --slots > 1
     return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
@@ -7799,19 +8322,38 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
+# Matches b70_engine.cpp's --spec 1..3 guard for nemochonk (NemoChonkGraph::kDefaultSpec = 3, kMaxSpec = 5 internally).
+NEMOCHONK_MTP_SPEC_MAX = 3
+
+
+def draft_spec_max(arch: str) -> int:
+    """Largest --spec accepted with --draft (the spec_max of validate_inkling_args)."""
+    return (MUSE_DFLASH_SPEC_MAX if arch == "muse-glimmer"
+            else NEMOCHONK_MTP_SPEC_MAX if arch == "nemochonk" else 7)
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot) or the
-    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot)."""
+    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot), the
+    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot) or the NemoChonk MTP GGUF (--spec 1..3,
+    1, 2 or 4 cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 or LFM2.5 MoE DSpark"
-            f" drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1 or LFM2.5 MoE"
-            f" (lfm2moe) model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 / NemoChonk MTP / DeepSeek-V4.1 or"
+            f" LFM2.5 MoE DSpark drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1,"
+            f" LFM2.5 MoE (lfm2moe) or NemoChonk model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
+
+
+def validate_nemochonk_args(arch: str, draft: str, dflash: str, spec: int | None, mtp: int) -> None:
+    """NemoChonk drafts only with --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]; b70_engine refuses the rest."""
+    if arch != "nemochonk":
+        return
+    if mtp > 0:
+        raise ValueError(f"NemoChonk does not take --mtp {mtp}; use --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]")
+    if spec is not None and not (draft or dflash):
+        raise ValueError(f"NemoChonk --spec {spec} needs --draft <mtp-NemoChonk-*.gguf>")
 
 
 def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
@@ -7822,6 +8364,8 @@ def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec
         return f"dspark(k={mtp})"
     if spec_kind == "lookup":
         return f"lookup(k={mtp})"
+    if spec_kind == "nemochonk-mtp":
+        return f"nemochonk-mtp(k={mtp or dflash_spec})"
     return f"{mtp}{'+adaptive' if mtp_adaptive else ''}"
 
 
@@ -8208,8 +8752,9 @@ class EngineWorker:
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
-        spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
+        spec_max = draft_spec_max(gguf_architecture(gguf))
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
+        validate_nemochonk_args(gguf_architecture(gguf), draft, dflash, dflash_spec, mtp)
         validate_lookup_args(lookup, slots, dflash, draft, mtp)
         card_spec = cards.strip() if cards.strip() else str(card)
         validate_minicpmo_omni_args(
@@ -13797,9 +14342,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
                     help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
                     "1..4 for Gemma-4 or Qwen3.5-family MTP, "
-                    "1..5 for DeepSeek-V4.1 DSpark; default 5)")
+                    "1..5 for DeepSeek-V4.1 DSpark; default 5, 1..3 for NemoChonk MTP (default 3))")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
-                    "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
+                    "compatible Qwen3.5-family dense nextn drafter, DeepSeek-V4.1 DSpark drafter, or NemoChonk MTP GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
@@ -14654,6 +15199,7 @@ class _ResponsesStream:
         self._open_index = -1
         self._open_id = ""
         self._open_buf: list[str] = []
+        self._space = ""  # whitespace written while no message item was open
 
     def event(self, name: str, data: dict[str, Any]) -> None:
         payload = {"type": name, "sequence_number": self.seq, **data}
@@ -14723,10 +15269,15 @@ class _ResponsesStream:
             "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0, "delta": delta,
         })
 
-    def text(self, delta: str) -> None:
+    def text(self, delta: str, *, final: bool = False) -> None:
         if not delta:
             return
         if self._open_kind != "message":
+            # Whitespace alone opens no message item: around tool calls the non-streaming response has none either.
+            self._space += delta
+            if self._space.isspace() and not final:
+                return
+            delta, self._space = self._space, ""
             self._close_open()
             self._open_kind = "message"
             self._open_index = len(self.output)
@@ -14787,6 +15338,11 @@ class _ResponsesStream:
         *,
         reasoning_tokens: int = 0,
     ) -> None:
+        space, self._space = self._space, ""
+        kinds = {item["type"] for item in self.output}
+        if "message" in kinds or "function_call" not in kinds:
+            # Whitespace after prose, or the whole answer. Around calls alone the non-streaming response drops it too.
+            self.text(space, final=True)
         self._close_open()
         incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
         status = "incomplete" if incomplete is not None else "completed"
@@ -15340,7 +15896,8 @@ class _RealtimeTurn:
                 stop_strs = ["<|eot|>", "<|end_of_text|>"]
             else:
                 segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
-                                                                 qwen35_chat_framing=framing or "preserve")
+                                                                 qwen35_chat_framing=framing or "preserve",
+                                                                 nemochonk_think_mode="closed")
                 # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
                 # branch, not a model name or a mention of <think> in the history renderer.
                 if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
@@ -15387,9 +15944,9 @@ class _RealtimeTurn:
         splitter: Any = ThinkStreamSplitter(in_think)
         if arch in INKLING2_ARCHS:
             marker_ids, splitter = inkling_marker_ids(tok, worker=eng), InklingStreamSplitter()
-        elif arch == "muse-glimmer":
-            splitter = MuseStreamSplitter()
-            for marker in ("<|start|>", "<|message|>", "<|eom|>"):
+        elif arch in ("muse-glimmer", "nemochonk"):
+            splitter = MuseStreamSplitter() if arch == "muse-glimmer" else _make_nemochonk_splitter(in_think)
+            for marker in ("<|start|>", "<|message|>", "<|eom|>") if arch == "muse-glimmer" else NEMOCHONK_MARKERS:
                 ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                 if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                     marker_ids[ids[0]] = marker
@@ -16194,7 +16751,7 @@ def make_http_handler(
         if native:
             thinking = native == "muse-glimmer" or native in NATIVE_THINKING_FAMILIES
         else:
-            thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
+            thinking = arch in INKLING2_ARCHS or arch in ("deepseek41", "nemochonk") or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
         # Images are either converted to text on the primary's helper path
         # or registered on the destination engine. A mixed pool must be safe
@@ -17976,6 +18533,8 @@ def make_http_handler(
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
                 gemma4_chat = is_chat and (eng.arch == "gemma4" or active_dialect == "gemma4") and json_cmd is None
+                nemochonk_chat = is_chat and eng.arch == "nemochonk" and json_cmd is None
+                nc_suppress = False
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -18065,6 +18624,13 @@ def make_http_handler(
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=(effort != "off"),
                             reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
+                        )
+                    elif eng.arch == "nemochonk":
+                        nc_mode, nc_effort, nc_suppress = _resolve_nemochonk_thinking(req, json_cmd)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=(nc_mode == "open"),
+                            reasoning_effort=nc_effort, mistral_tools=tool_prompt.mistral_tools,
+                            nemochonk_think_mode=nc_mode, nemochonk_json_schema=_nemochonk_json_schema(json_cmd),
                         )
                     else:
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
@@ -18164,17 +18730,19 @@ def make_http_handler(
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
-                if tool_parser is not None or muse_chat or gemma4_chat:
-                    # Native vocab exports may leave special-token pieces empty. Muse and Gemma 4
+                if tool_parser is not None or muse_chat or gemma4_chat or nemochonk_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse, Gemma 4 and NemoChonk
                     # still need structural markers when tool_choice disables structured calls.
                     markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
                     if muse_chat:
                         markers += ["<|start|>", "<|message|>", "<|eom|>"]
+                    if nemochonk_chat:
+                        markers += NEMOCHONK_MARKERS
                     if active_dialect == "gemma4" or gemma4_chat:
                         markers += ['<|"|>', "<|tool_call|>", "<|tool_call>", "<tool_call|>",
                                     "<|call>", "<call|>", "<|channel>", "<channel|>"]
                     elif active_dialect == "mistral_deepseek":
-                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>", _MISTRAL_ARGS]
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
                     elif active_dialect == "lfm3":
@@ -18215,6 +18783,22 @@ def make_http_handler(
                     marker = marker_ids.get(tid)
                     return marker.encode("utf-8") if marker is not None else tok.piece_bytes(tid)
 
+                suppress_thinking = nc_suppress if nemochonk_chat else (
+                    (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req))
+
+                def new_splitter() -> Any:
+                    if muse_chat:
+                        return MuseStreamSplitter(suppress_thinking=suppress_thinking)
+                    if inkling_chat:
+                        return InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking)
+                    if gemma4_chat:
+                        return Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
+                    if nemochonk_chat:
+                        return _make_nemochonk_splitter(started_in_think, suppress_thinking)
+                    return ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
+
+                reasoning_tokens = _ReasoningTokenCounter(new_splitter()) if responses else None
+
                 def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
                              on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
                     nonlocal phase
@@ -18227,13 +18811,20 @@ def make_http_handler(
                         if matcher.matched:
                             return
                         consumed += 1
-                        visible = matcher.push(token_piece(tid))
+                        piece = token_piece(tid)
+                        if reasoning_tokens is not None:
+                            reasoning_tokens.add(piece)
+                        visible = matcher.push(piece)
                         if visible:
                             emit_bytes(visible)
                         if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
-                    deliver = filter_token if matcher.stops else on_token
+                    def count_token(tid: int) -> None:
+                        reasoning_tokens.add(token_piece(tid))
+                        on_token(tid)
+
+                    deliver = filter_token if matcher.stops else on_token if reasoning_tokens is None else count_token
 
                     def timed_token(tid: int) -> None:
                         # A token counts unless an earlier one already completed a stop string.
@@ -18321,20 +18912,7 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
-                    suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
-                    think_split: Any = (
-                        MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
-                        InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
-                        Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
-                        ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
-                    )
-                    stream_reasoning_tokens = 0
-                    token_emitted_rc = False
-
-                    def _in_reasoning_state(sp: Any) -> bool:
-                        if isinstance(sp, ThinkStreamSplitter):
-                            return sp.in_think
-                        return getattr(sp, "kind", None) == "think" and not getattr(sp, "suppress_thinking", False)
+                    think_split: Any = new_splitter()
                     frame_buf: list[bytes] = []
                     anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
@@ -18375,9 +18953,6 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
-                        nonlocal token_emitted_rc
-                        if delta.get("reasoning_content"):
-                            token_emitted_rc = True
                         if anth is not None:
                             if "tool_calls" in delta:
                                 anth.tool_calls(delta["tool_calls"])
@@ -18403,9 +18978,6 @@ def make_http_handler(
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
 
                     def _emit(rc: str, txt: str) -> None:
-                        nonlocal token_emitted_rc
-                        if rc:
-                            token_emitted_rc = True
                         if tool_parser is not None:
                             if rc:
                                 _emit_tool_delta({"reasoning_content": rc})
@@ -18439,29 +19011,13 @@ def make_http_handler(
                             _emit(*think_split.push(piece))
 
                     def emit_bytes(raw: bytes) -> None:
-                        nonlocal stream_reasoning_tokens, token_emitted_rc
-                        if responses:
-                            was_in = _in_reasoning_state(think_split)
-                            token_emitted_rc = False
-                            emit_piece(utf8_dec.push(raw))
-                            if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
-                                stream_reasoning_tokens += 1
-                        else:
-                            emit_piece(utf8_dec.push(raw))
+                        emit_piece(utf8_dec.push(raw))
 
                     def on_tok(tid: int) -> None:
-                        nonlocal stream_reasoning_tokens, token_emitted_rc
                         if marker_ids or tool_parser is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
-                            if responses:
-                                was_in = _in_reasoning_state(think_split)
-                                token_emitted_rc = False
-                                emit_piece(piece)
-                                if was_in or _in_reasoning_state(think_split) or token_emitted_rc:
-                                    stream_reasoning_tokens += 1
-                            else:
-                                emit_piece(piece)
+                            emit_piece(piece)
                             return
                         if (
                             not ollama
@@ -18502,7 +19058,7 @@ def make_http_handler(
                         if resp_stream is not None:
                             resp_stream.write = self.wfile.write
                             resp_stream.finish(finish_reason, usage_obj, stream_warning,
-                                               reasoning_tokens=stream_reasoning_tokens)
+                                               reasoning_tokens=reasoning_tokens.count)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -18569,21 +19125,12 @@ def make_http_handler(
                             pass
                 else:
                     out_bytes = bytearray()
-                    out_pieces: list[bytes] = []
 
                     def collect(tid: int) -> None:
-                        piece_b = token_piece(tid)
-                        out_bytes.extend(piece_b)
-                        if responses:
-                            out_pieces.append(piece_b)
-
-                    def collect_bytes(chunk_b: bytes) -> None:
-                        out_bytes.extend(chunk_b)
-                        if responses:
-                            out_pieces.append(chunk_b)
+                        out_bytes.extend(token_piece(tid))
 
                     try:
-                        gen_n, finish_reason = generate(collect, collect_bytes)
+                        gen_n, finish_reason = generate(collect, out_bytes.extend)
                     except WorkerUnavailable:
                         if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
                             self.close_connection = True
@@ -18592,7 +19139,6 @@ def make_http_handler(
                     full_text = out_bytes.decode("utf-8", errors="replace")
                     usage_obj = usage_for(gen_n)
                     if is_chat:
-                        suppress_thinking = (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req)
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
@@ -18621,6 +19167,14 @@ def make_http_handler(
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
+                        elif nemochonk_chat:
+                            # The streaming splitter, so both response modes split identically.
+                            splitter = new_splitter()
+                            reasoning, content = splitter.push(full_text)
+                            r_tail, c_tail = splitter.flush()
+                            msg["content"] = content + c_tail
+                            if reasoning + r_tail:
+                                msg["reasoning_content"] = reasoning + r_tail
                         elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
@@ -18659,26 +19213,9 @@ def make_http_handler(
                                        extra_headers=extra_hdrs)
                             return
                         if responses:
-                            ns_reasoning_tokens = 0
-                            if msg.get("reasoning_content") and out_pieces:
-                                dec = Utf8StreamDecoder()
-                                sp: Any = (
-                                    MuseStreamSplitter(suppress_thinking=suppress_thinking) if muse_chat else
-                                    InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking) if inkling_chat else
-                                    Gemma4StreamSplitter(suppress_thinking=suppress_thinking) if gemma4_chat else
-                                    ThinkStreamSplitter(started_in_think)
-                                )
-                                for piece_b in out_pieces:
-                                    was_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
-                                              else getattr(sp, "kind", None) == "think")
-                                    rc_part, _ = sp.push(dec.push(piece_b))
-                                    now_in = (sp.in_think if isinstance(sp, ThinkStreamSplitter)
-                                              else getattr(sp, "kind", None) == "think")
-                                    if was_in or now_in or rc_part:
-                                        ns_reasoning_tokens += 1
                             self._json(200, _responses_message(cid, created, model_name, msg, finish_reason,
                                                                usage_obj, responses_meta,
-                                                               reasoning_tokens=ns_reasoning_tokens),
+                                                               reasoning_tokens=reasoning_tokens.count),
                                        extra_headers=extra_hdrs)
                             return
                         chat_resp: dict[str, Any] = {
@@ -19152,7 +19689,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
-                              spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+                              spec_max=draft_spec_max(model_arch))
+        validate_nemochonk_args(model_arch, args.draft, args.dflash, args.dflash_spec, args.mtp)
         if model_arch:
             validate_draft_arch(args.draft, model_arch)
         if model_arch == "lfm2moe" and args.draft and args.vision:

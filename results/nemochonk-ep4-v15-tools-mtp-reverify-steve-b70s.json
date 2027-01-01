@@ -1,0 +1,615 @@
+{
+  "wave": "steve-b70s-nemochonk-serve-v15-tools-mtp-and-reverify",
+  "host": "steve-b70s",
+  "gpu_topology": "4x Intel Arc Pro B70 32 GiB (BMG-G31, 0000:23/27/43/47, EP4 p2p=1)",
+  "provenance": {
+    "base_commit": "656ead5d49",
+    "engine_binary_sha256": "78143e088d9e1e973a66ab5c50efcc83738a785b98ad28f35dc3dcdd568623fb",
+    "zero_cpp_rebuilds": true,
+    "pr539_line_range": "5764-6230",
+    "pr539_diff_overlap_hunks": 0,
+    "git_diff_u3_hunks": 67,
+    "git_diff_u0_hunks": 113,
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL (arch=nemochonk, ctx=32768, kv=f16, mode=lossless, slots=1)",
+    "draft": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0 (spec=nemochonk-mtp, k=3)",
+    "env": "B70_HOST_CACHE_MB=2048 B70_HOST_CACHE_STATS=1",
+    "auto_reasoning_effort_override": "deliberate serving default 'low' when omitted (GGUF template defaults to 'high')"
+  },
+  "models_stamp": "opus=claude-opus-5-6(high,impl+audit-fixes) kimi=k3.2-flash(high,tests+ro-audit-v4:PASS-with-notes-0/0/1-stamp) astra=gpt-6.3-astra(xhigh,ro-audit-v4:PASS-with-notes-0/0/2-docs) carbon=none(budget-policy)",
+  "playbook_stamp": "no-change(reuses existing ToolCallParser/ThinkStreamSplitter/DRAFT_ARCHS patterns strictly outside PR #539)",
+  "unit_and_mock_tests": {
+    "new_suite": "arcane/serve/test_nemochonk_v15_serve.py",
+    "new_tests_passed": 41,
+    "new_tests_failed": 0,
+    "regression_tests_added": 13,
+    "full_discover_ran": 1264,
+    "full_discover_passed": 1253,
+    "full_discover_skipped": 11,
+    "full_discover_failed": 0,
+    "opus_targeted_audit_probes_passed": 103,
+    "pre_fix_probe_failures": 75,
+    "opus_fix2_chunk_split_fuzz_iterations": 20000,
+    "jinja2_parity_random_histories": 6000
+  },
+  "e2e_v3_provenance_note": "Live 4x B70 EP4 MTP k=3 E2E v3 ran on the v2 universal_server.py (56 u3 / 88 u0 hunks) before the final residual CPU edge-case fixes (malformed single-quoted dict/scalar, U+00A0 leading/between-block whitespace, blockquoted/list-nested Markdown fences, escaped backticks, mistral_deepseek markdown guard, and duplicate JSON key rejection); final code is verified by full unittest discovery and 20,000 chunk-split fuzz iterations.",
+  "timing_semantics_note": "T3 emits its validated tool call as a single buffered SSE delta (n_delta_events=1), so T3.ttft_ms (1996.52 ms) measures time to tool-call delivery (decode_ms=0.27 ms, decode_tps=None). On /v1/responses SSE, the harness watched response.reasoning_text.delta rather than response.reasoning_summary_text.delta, so stream_tool_call.ttft_ms (665.17 ms) likewise reflects time to buffered tool-call delivery.",
+  "all_pass": false,
+  "live_ep4_mtp_k3_e2e_v3": {
+    "health": {
+      "status": "ready",
+      "error_counts": {
+        "http_400": 0,
+        "http_500": 0,
+        "http_502_503": 0,
+        "context_length_exceeded": 0,
+        "last_error": null,
+        "worker_resets": 0
+      },
+      "model": "b70-model",
+      "version": "0.5.0-arcane",
+      "arch": "nemochonk",
+      "mode": "lossless",
+      "kv": "f16",
+      "requested_kv": "f16",
+      "kv_layout": "f16",
+      "kv_scale": null,
+      "effective_kv": "f16",
+      "max_context": 32768,
+      "prefill_stall_timeout_s": 300.0,
+      "card": 0,
+      "cards": "0,1,2,3",
+      "tp": 4,
+      "p2p": "auto",
+      "mtp": 3,
+      "mtp_adaptive": false,
+      "mtp_tau": null,
+      "mtp_tau_cum": null,
+      "spec": "nemochonk-mtp",
+      "dflash_spec": 3,
+      "draft": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "vision": null,
+      "vision_framing": null,
+      "vision_max_slice_nums_default": 9,
+      "observed_spec_kind": "nemochonk-mtp",
+      "observed_spec_depth": 3,
+      "slots": 1,
+      "tokenizer": "native",
+      "tool_dialect": "mistral_deepseek",
+      "qwen35_chat_framing": null,
+      "vision_helper": false,
+      "audio_helper": false,
+      "audio_transcription": false,
+      "audio_live_input": false,
+      "features": {
+        "audio_transcription": false,
+        "audio_live_input": false
+      },
+      "tts_helper": false,
+      "tts": {
+        "enabled": false
+      },
+      "prefix_checkpoint": {
+        "enabled": false,
+        "dir_configured": false,
+        "max_bytes": 536870912
+      },
+      "video_audio": false,
+      "native_video": false,
+      "omni_video_streaming": false,
+      "vision_shm_ring": false,
+      "multimodal_apis": [
+        "openai",
+        "anthropic",
+        "ollama"
+      ],
+      "capabilities": {
+        "g2": true,
+        "sampling": true,
+        "host_cache": true,
+        "vision": false,
+        "wide_mask": "0",
+        "slot_chunk": "0",
+        "wide_cache": "0",
+        "lookup": false,
+        "video": false,
+        "json_schema": true,
+        "prefix_ckpt": false,
+        "wide_cone": "0",
+        "cancel": true,
+        "wide_sampling": "0",
+        "fork_kv": false,
+        "park": "0",
+        "audio": "0",
+        "tts": "0",
+        "token2wav": "0",
+        "duplex": "0",
+        "kv_layout": true,
+        "shm_ring": false,
+        "pci_bdfs": "0000:23:00.0,0000:27:00.0,0000:43:00.0,0000:47:00.0"
+      },
+      "replicas": 1,
+      "ready_replicas": 1,
+      "total_slots": 1,
+      "in_flight": 0,
+      "sticky_hits": 0,
+      "sticky_fallbacks": 0,
+      "continuous_batching": false,
+      "wide_mtp": false,
+      "wide_mtp_steps": 0,
+      "wide_mtp_rows": 0,
+      "wide_mtp_tokens": 0,
+      "replica_status": [
+        {
+          "index": 0,
+          "cards": "0,1,2,3",
+          "ready": true,
+          "capabilities": {
+            "g2": true,
+            "sampling": true,
+            "host_cache": true,
+            "vision": false,
+            "wide_mask": "0",
+            "slot_chunk": "0",
+            "wide_cache": "0",
+            "lookup": false,
+            "video": false,
+            "json_schema": true,
+            "prefix_ckpt": false,
+            "wide_cone": "0",
+            "cancel": true,
+            "wide_sampling": "0",
+            "fork_kv": false,
+            "park": "0",
+            "audio": "0",
+            "tts": "0",
+            "token2wav": "0",
+            "duplex": "0",
+            "kv_layout": true,
+            "shm_ring": false,
+            "pci_bdfs": "0000:23:00.0,0000:27:00.0,0000:43:00.0,0000:47:00.0"
+          },
+          "kv_layout": "f16",
+          "kv_scale": null,
+          "slots": 1,
+          "in_flight": 0,
+          "requests_total": 0,
+          "tokens_generated": 0,
+          "continuous_batching": false
+        }
+      ],
+      "live_mem_available_mib": 112769,
+      "max_concurrent_generations": 1,
+      "client_capabilities": {
+        "chat": true,
+        "text_parts": true,
+        "sampling": true,
+        "thinking_control": true,
+        "vision": false,
+        "audio_input": false,
+        "json_schema": true,
+        "tts": false,
+        "audio_transcriptions": false,
+        "audio_live_input": false,
+        "realtime": false,
+        "stt_stream_ws": false
+      }
+    },
+    "health_ok": true,
+    "ready_s": 32.59,
+    "anthropic_v1_messages": {
+      "thinking_disabled": {
+        "http": 200,
+        "total_ms": 235.62,
+        "block_types": [
+          "text"
+        ],
+        "text": "OK",
+        "leaks": [],
+        "usage": {
+          "input_tokens": 22,
+          "output_tokens": 1
+        },
+        "pass": true
+      },
+      "thinking_enabled": {
+        "http": 200,
+        "total_ms": 1419.67,
+        "block_types": [
+          "thinking",
+          "text"
+        ],
+        "thinking_len": 326,
+        "thinking_preview": "I need respond compute 17*23 step by step final number. Should think simple. 17*23 = 391. Should show steps perhaps 23*(10+7)=230+161=391. Or 17*20 +17*3 =340+5",
+        "text": "Break 23 into 20 + 3:\n\n- \\(17 \\times 20 = 340\\)\n- \\(17 \\times 3 = 51\\)\n- \\(340 + 51 = 391\\)\n\n**Final answer: 391**",
+        "leaks": [],
+        "usage": {
+          "input_tokens": 31,
+          "output_tokens": 158
+        },
+        "pass": true
+      },
+      "stream_tool_auto": {
+        "http": 200,
+        "ttft_ms": 865.68,
+        "total_ms": 1490.05,
+        "block_types": [
+          "thinking",
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_calls": [
+          {
+            "name": "report_defect",
+            "id": "call_a8237b27911441f7b33afc57a03bed00",
+            "input": {
+              "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+              "symbol": "evict_oldest_slot_32k",
+              "error_code": "ERR-32K-7419-ORBIT",
+              "severity": "P1",
+              "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+            }
+          }
+        ],
+        "raw_text": "",
+        "leaks": [],
+        "exact_5_args": true,
+        "usage": {
+          "output_tokens": 101
+        },
+        "pass": true
+      },
+      "stream_tool_forced": {
+        "http": 200,
+        "ttft_ms": 897.1,
+        "total_ms": 1481.49,
+        "block_types": [
+          "thinking",
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_calls": [
+          {
+            "name": "report_defect",
+            "id": "call_f8821fd0f96a47ecbcc7f8be3ff16ce3",
+            "input": {
+              "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+              "symbol": "evict_oldest_slot_32k",
+              "error_code": "ERR-32K-7419-ORBIT",
+              "severity": "P1",
+              "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+            }
+          }
+        ],
+        "raw_text": "",
+        "leaks": [],
+        "exact_5_args": true,
+        "usage": {
+          "output_tokens": 102
+        },
+        "pass": true
+      },
+      "nonstream_tool_auto": {
+        "http": 200,
+        "total_ms": 672.5,
+        "block_types": [
+          "thinking",
+          "tool_use"
+        ],
+        "stop_reason": "tool_use",
+        "tool_calls": [
+          {
+            "name": "report_defect",
+            "id": "call_0d4a7fdeea58410792650164d547a0dc",
+            "input": {
+              "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+              "symbol": "evict_oldest_slot_32k",
+              "error_code": "ERR-32K-7419-ORBIT",
+              "severity": "P1",
+              "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+            }
+          }
+        ],
+        "raw_text": "",
+        "leaks": [],
+        "exact_5_args": true,
+        "usage": {
+          "input_tokens": 296,
+          "output_tokens": 101
+        },
+        "pass": true
+      }
+    },
+    "openai_v1_responses": {
+      "plain_text": {
+        "http": 200,
+        "total_ms": 26.9,
+        "item_types": [
+          "message"
+        ],
+        "text": "OK",
+        "reasoning_tokens": 0,
+        "leaks": [],
+        "usage": {
+          "input_tokens": 22,
+          "input_tokens_details": {
+            "cached_tokens": 22
+          },
+          "output_tokens": 1,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 23
+        },
+        "pass": true
+      },
+      "reasoning_toggle": {
+        "http": 200,
+        "total_ms": 1281.97,
+        "item_types": [
+          "reasoning",
+          "message"
+        ],
+        "text": "Break 23 into 20 + 3:\n\n- \\(17 \\times 20 = 340\\)\n- \\(17 \\times 3 = 51\\)\n- \\(340 + 51 = 391\\)\n\n**Final answer: 391**",
+        "reasoning_tokens": 108,
+        "leaks": [],
+        "usage": {
+          "input_tokens": 31,
+          "input_tokens_details": {
+            "cached_tokens": 31
+          },
+          "output_tokens": 158,
+          "output_tokens_details": {
+            "reasoning_tokens": 108
+          },
+          "total_tokens": 189
+        },
+        "pass": true
+      },
+      "flat_function_tool_call": {
+        "http": 200,
+        "total_ms": 655.58,
+        "item_types": [
+          "reasoning",
+          "function_call"
+        ],
+        "function_calls": [
+          {
+            "id": "fc_1c57571283664aa39d671fd0",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_72de5d0f1f744037abba0c6e2302ab79",
+            "name": "report_defect",
+            "arguments": "{\"file_path\":\"arcane/src/runtime/kv_ring_03.cpp\",\"symbol\":\"evict_oldest_slot_32k\",\"error_code\":\"ERR-32K-7419-ORBIT\",\"severity\":\"P1\",\"summary\":\"active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp\"}"
+          }
+        ],
+        "raw_text": "",
+        "leaks": [],
+        "reasoning_tokens": 13,
+        "exact_5_args": true,
+        "ids_ok": true,
+        "usage": {
+          "input_tokens": 296,
+          "input_tokens_details": {
+            "cached_tokens": 296
+          },
+          "output_tokens": 101,
+          "output_tokens_details": {
+            "reasoning_tokens": 13
+          },
+          "total_tokens": 397
+        },
+        "pass": true
+      },
+      "multiturn_function_call_output": {
+        "http": 200,
+        "total_ms": 806.44,
+        "item_types": [
+          "reasoning",
+          "message"
+        ],
+        "text": "Ticket ARC-8821 is open.",
+        "extra_function_calls": 0,
+        "leaks": [],
+        "reasoning_tokens": 41,
+        "usage": {
+          "input_tokens": 412,
+          "input_tokens_details": {
+            "cached_tokens": 296
+          },
+          "output_tokens": 49,
+          "output_tokens_details": {
+            "reasoning_tokens": 41
+          },
+          "total_tokens": 461
+        },
+        "pass": true
+      },
+      "stream_tool_call": {
+        "http": 200,
+        "ttft_ms": 665.17,
+        "total_ms": 665.3,
+        "item_types": [
+          "reasoning",
+          "function_call"
+        ],
+        "function_calls": [
+          {
+            "id": "fc_129f2128b35440cfbfd8698a",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_b0913fb6755940b784366c87ccddd715",
+            "name": "report_defect",
+            "arguments": "{\"file_path\":\"arcane/src/runtime/kv_ring_03.cpp\",\"symbol\":\"evict_oldest_slot_32k\",\"error_code\":\"ERR-32K-7419-ORBIT\",\"severity\":\"P1\",\"summary\":\"active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp\"}"
+          }
+        ],
+        "raw_text": "",
+        "leaks": [],
+        "exact_5_args": true,
+        "reasoning_tokens": 13,
+        "req_ok": true,
+        "seq_ok": true,
+        "saw_delta": true,
+        "saw_usage": true,
+        "usage": {
+          "input_tokens": 296,
+          "input_tokens_details": {
+            "cached_tokens": 296
+          },
+          "output_tokens": 101,
+          "output_tokens_details": {
+            "reasoning_tokens": 13
+          },
+          "total_tokens": 397
+        },
+        "pass": true
+      }
+    },
+    "openai_v1_chat_24k": {
+      "T1_cold": {
+        "http": 200,
+        "prompt_tokens": 24236,
+        "cached_tokens": 0,
+        "cache_pct": 0.0,
+        "completion_tokens": 256,
+        "ttft_ms": 69835.83,
+        "total_ms": 72746.7,
+        "decode_ms": 2910.86,
+        "decode_tps": 87.6,
+        "finish_reason": "length",
+        "text": "- **Host prefix cache (NemoChonk):** A pure host C++20 policy computes a contiguous, overflow-checked snapshot blob layout (per-layer FP16 KV/indexer caches, FP32 recurrent/conv states, optional MTP/drafter caches), scans GGUF v2/v3 headers to locate unique `[THINK]`/`[/THINK]` token IDs, derives a think-tail cut so prefill chunks never cross it, and integrates with `HostPrefixCache` for MTP-aware save/restore, protected-prefix eviction, exact-match rules, and key isolation.\n- **EP (expert parallelism) policy:** Fixed-size POD types (`EpExpertJob`, `EpExpertGroup`, `EpPartition`, `EpRankPlan`) describe a deterministic even-split-then-spill partition of 512 experts across up to 4 ranks, with `owner_of`/`local_slot` mapping experts to bijective local slots per MoE layer; invalid arguments fail closed with an error string.\n- **Testing:** Standalone CPU-only test suites (ASan/UBSan/TSan) validate layout arithmetic and overflow rejection, malformed-GGUF fail-closed scanning, chunk/cut edge cases, cache integration contracts, and 4-thread stress",
+        "reasoning_content": "",
+        "tool_calls": [],
+        "leaks": [
+          "[THINK]",
+          "[/THINK]"
+        ],
+        "n_delta_events": 256,
+        "pass": false
+      },
+      "T2_warm_shard_allocator": {
+        "http": 200,
+        "prompt_tokens": 24581,
+        "cached_tokens": 24234,
+        "cache_pct": 98.59,
+        "completion_tokens": 237,
+        "ttft_ms": 1456.74,
+        "total_ms": 3675.43,
+        "decode_ms": 2218.69,
+        "decode_tps": 106.37,
+        "finish_reason": "stop",
+        "text": "```cpp\n#include <vector>\n#include <cstddef>\n#include <stdexcept>\n\nclass ShardAllocator {\npublic:\n    explicit ShardAllocator(size_t capacity_bytes) : capacity_(capacity_bytes) {}\n\n    size_t allocate(size_t bytes) {\n        if (bytes == 0) return 0;\n        if (bytes > capacity_ - used_) throw std::bad_alloc();\n        size_t offset = used_;\n        used_ += bytes;\n        return offset;\n    }\n\n    void free(size_t offset, size_t bytes) {\n        if (offset > capacity_ || bytes > capacity_ - offset || bytes > used_)\n            throw std::out_of_range(\"free: invalid range\");\n        // Simple bump allocator: only support freeing the most recent allocation.\n        if (offset + bytes != used_) throw std::logic_error(\"free: only LIFO frees supported\");\n        used_ -= bytes;\n    }\n\n    size_t used() const { return used_; }\n\nprivate:\n    size_t capacity_;\n    size_t used_ = 0;\n    std::vector<char> storage_; // reserved capacity, unused for bookkeeping\n};\n```",
+        "reasoning_content": "",
+        "tool_calls": [],
+        "leaks": [],
+        "n_delta_events": 237,
+        "structural_passed": 24,
+        "structural_total": 24,
+        "structural_checks": {
+          "has_code_block_or_class": true,
+          "has_struct_or_public": true,
+          "has_constructor": true,
+          "has_allocate": true,
+          "has_free_or_deallocate": true,
+          "has_capacity": true,
+          "has_used_or_offset": true,
+          "has_shard_or_block": true,
+          "has_size_t": true,
+          "has_vector_or_array_or_map": true,
+          "has_bounds_check": true,
+          "has_return": true,
+          "has_const_method": true,
+          "has_member_semicolon": true,
+          "balanced_braces": true,
+          "balanced_parens": true,
+          "has_class_end_semi": true,
+          "has_no_python_def": true,
+          "has_private_or_member": true,
+          "min_10_lines": true,
+          "max_120_lines": true,
+          "has_alignment_or_bytes_or_count": true,
+          "has_no_raw_leak": true,
+          "has_no_system_tag": true
+        },
+        "cpp20_syntax_ok": true,
+        "cpp20_syntax_err": "",
+        "speedup_vs_t1": 47.94,
+        "pass": true
+      },
+      "T3_warm_report_defect": {
+        "http": 200,
+        "prompt_tokens": 24922,
+        "cached_tokens": 24579,
+        "cache_pct": 98.62,
+        "completion_tokens": 88,
+        "ttft_ms": 1996.52,
+        "total_ms": 1996.79,
+        "decode_ms": 0.27,
+        "decode_tps": null,
+        "finish_reason": "tool_calls",
+        "text": "",
+        "reasoning_content": "",
+        "tool_calls": [
+          {
+            "id": "call_62aa97f93939436c94975c55b2638c88",
+            "type": "function",
+            "function": {
+              "name": "report_defect",
+              "arguments": "{\"file_path\":\"arcane/src/runtime/kv_ring_03.cpp\",\"symbol\":\"evict_oldest_slot_32k\",\"error_code\":\"ERR-32K-7419-ORBIT\",\"severity\":\"P1\",\"summary\":\"active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp\"}"
+            }
+          }
+        ],
+        "leaks": [],
+        "n_delta_events": 1,
+        "exact_5_args": true,
+        "speedup_vs_t1": 34.98,
+        "pass": true
+      }
+    },
+    "teardown": {
+      "total_elapsed_s": 120.68,
+      "sigterm_s": 0.714,
+      "returncode": 0,
+      "forced_sigkill": false,
+      "orphans": 0,
+      "mem_avail_before_mib": 113259.8,
+      "mem_avail_min_mib": 111031.7,
+      "mem_avail_after_mib": 113002.3,
+      "dmesg_rc": 0,
+      "dmesg_fault_delta": 0,
+      "dmesg_fault_lines": []
+    },
+    "log_highlights": {
+      "mtp_lines": [
+        "[nemochonk] mtp=3 spec=nemochonk-mtp(k=3) hnorm_post=1 draft=<model-dir>/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf: 1953.2 MiB on the card (dense 84.64, 512 experts 1632.00, kv 40.00, rollback 90.56)",
+        "[nemochonk] mtp=3 request: steps=1 drafted=3 accepted=0 (0.00%) tok/step=1.000",
+        "[nemochonk] mtp=3 request: steps=57 drafted=171 accepted=101 (59.06%) tok/step=2.772",
+        "[nemochonk] mtp=3 request: steps=29 drafted=87 accepted=72 (82.76%) tok/step=3.483",
+        "[nemochonk] mtp=3 request: steps=27 drafted=81 accepted=75 (92.59%) tok/step=3.778",
+        "[nemochonk] mtp=3 request: steps=29 drafted=87 accepted=72 (82.76%) tok/step=3.483",
+        "[nemochonk] mtp=3 request: steps=1 drafted=3 accepted=0 (0.00%) tok/step=1.000",
+        "[nemochonk] mtp=3 request: steps=57 drafted=171 accepted=101 (59.06%) tok/step=2.772",
+        "[nemochonk] mtp=3 request: steps=29 drafted=87 accepted=72 (82.76%) tok/step=3.483",
+        "[nemochonk] mtp=3 request: steps=21 drafted=63 accepted=28 (44.44%) tok/step=2.333",
+        "[nemochonk] mtp=3 request: steps=29 drafted=87 accepted=72 (82.76%) tok/step=3.483",
+        "[nemochonk] mtp=3 request: steps=109 drafted=326 accepted=146 (44.79%) tok/step=2.339",
+        "[nemochonk] mtp=3 request: steps=83 drafted=249 accepted=154 (61.85%) tok/step=2.855",
+        "[nemochonk] mtp=3 request: steps=23 drafted=69 accepted=65 (94.20%) tok/step=3.826"
+      ],
+      "expert_lines": [
+        "[NemoChonk-HC] req_done: pos=397 restored=296 eval=0 restore_ms=4.13 keep_ms=0.00 finish_keep_ms=0.00 entries=10 used_bytes=336463360 max_bytes=2147483648 hits=1 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=296",
+        "[NemoChonk-HC] req_done: pos=23 restored=22 eval=0 restore_ms=2.39 keep_ms=0.00 finish_keep_ms=0.00 entries=10 used_bytes=336463360 max_bytes=2147483648 hits=3 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=20",
+        "[NemoChonk-HC] req_done: pos=189 restored=31 eval=0 restore_ms=2.18 keep_ms=0.00 finish_keep_ms=0.00 entries=10 used_bytes=336463360 max_bytes=2147483648 hits=5 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=30",
+        "[NemoChonk-HC] req_done: pos=397 restored=296 eval=0 restore_ms=2.95 keep_ms=0.00 finish_keep_ms=0.00 entries=10 used_bytes=336463360 max_bytes=2147483648 hits=6 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=296",
+        "[NemoChonk-HC] req_done: pos=461 restored=296 eval=116 restore_ms=2.69 keep_ms=15.62 finish_keep_ms=15.75 entries=12 used_bytes=409850112 max_bytes=2147483648 hits=7 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=412",
+        "[NemoChonk-HC] req_done: pos=397 restored=296 eval=0 restore_ms=2.53 keep_ms=0.00 finish_keep_ms=0.00 entries=12 used_bytes=409850112 max_bytes=2147483648 hits=8 misses=4 evictions=0 skips_oversize=0 skips_protected=0 prot_len=296",
+        "[NemoChonk-HC] req_done: pos=24491 restored=0 eval=24236 restore_ms=0.00 keep_ms=269.66 finish_keep_ms=130.36 entries=15 used_bytes=1345355520 max_bytes=2147483648 hits=8 misses=5 evictions=0 skips_oversize=0 skips_protected=0 prot_len=24234",
+        "[NemoChonk-HC] req_done: pos=24818 restored=24234 eval=347 restore_ms=25.04 keep_ms=257.59 finish_keep_ms=142.66 entries=13 used_bytes=2125301248 max_bytes=2147483648 hits=9 misses=5 evictions=5 skips_oversize=0 skips_protected=0 prot_len=24579",
+        "[NemoChonk-HC] req_done: pos=25010 restored=24579 eval=343 restore_ms=17.87 keep_ms=317.96 finish_keep_ms=156.05 entries=6 used_bytes=1904510976 max_bytes=2147483648 hits=10 misses=5 evictions=15 skips_oversize=0 skips_protected=0 prot_len=24920",
+        "[nemochonk] expert cache: slots=14336 resident=14336 hits=2201685 misses=0 evictions=0 overflow=0 hit_rate=100.00% pcie_h2d_MiB=0.0"
+      ],
+      "hc_lines": [
+        "[NemoChonk] Host prefix cache enabled (budget=2048 MiB, min_tokens=16, pageable)"
+      ]
+    }
+  }
+}
