@@ -6335,18 +6335,31 @@ def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int
 
 
 def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int,
-                          *, spec_max: int = 7) -> None:
-    """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
+                          *, spec_max: int = 7, arch: str = "", cards_per_replica: int = 1) -> None:
+    """Validate --draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>.
 
     --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
     Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4), the
     DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp) or the LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7,
     one card, one slot, no --vision). The depth is given once; b70_engine applies the arch-specific range (and
-    ignores --mtp for Inkling-2, which has no MTP head)."""
+    ignores --mtp for Inkling-2, which has no MTP head).
+
+    P0-3 single-card multi-slot rules (matching b70_engine.cpp):
+    - gemma4 on 1 card/replica accepts --draft or --vision with --slots 2..64 (slot 0 serial; wide text on all slots).
+    - qwen35 / qwen35moe on 1 card/replica accepts --draft with --slots > 1 (engine clamps to slot 0 with a NOTE).
+    - Multi-card TP (cards_per_replica > 1) and all other architectures still require --slots 1."""
+    arch_low = (arch or "").strip().lower()
+    single_card = cards_per_replica <= 1
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
-        if slots != 1:
+        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", "qwen35", "qwen35moe"))
+        if not draft_slots_ok:
+            if arch_low in ("gemma4", "qwen35", "qwen35moe") and not single_card:
+                raise ValueError(
+                    f"{arch_low} --draft with --slots > 1 requires 1 card per replica "
+                    f"(got {cards_per_replica} cards, --slots {slots})"
+                )
             raise ValueError(f"--draft requires --slots 1 (got {slots})")
         if mtp < -1 or mtp > DRAFT_MTP_MAX:
             raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
@@ -6355,7 +6368,14 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
         if spec is not None and (spec < 1 or spec > spec_max):
             raise ValueError(f"Invalid --spec {spec}; expected 1..{spec_max} with --draft")
     if vision and slots > 1:
-        raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
+        vision_slots_ok = single_card and arch_low == "gemma4"
+        if not vision_slots_ok:
+            if arch_low == "gemma4" and not single_card:
+                raise ValueError(
+                    f"gemma4 --vision with --slots > 1 requires 1 card per replica "
+                    f"(got {cards_per_replica} cards, --slots {slots})"
+                )
+            raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
 
 
 def validate_minicpmo_omni_args(
@@ -9143,14 +9163,19 @@ class EngineWorker:
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
-        spec_max = draft_spec_max(gguf_architecture(gguf))
-        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
-        validate_nemochonk_args(gguf_architecture(gguf), draft, dflash, dflash_spec, mtp)
-        validate_lookup_args(lookup, slots, dflash, draft, mtp)
+        model_arch = gguf_architecture(gguf)
         card_spec = cards.strip() if cards.strip() else str(card)
+        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
+        spec_max = draft_spec_max(model_arch)
+        validate_inkling_args(
+            draft, vision, dflash, dflash_spec, mtp, slots,
+            spec_max=spec_max, arch=model_arch, cards_per_replica=max(1, len(card_list)),
+        )
+        validate_nemochonk_args(model_arch, draft, dflash, dflash_spec, mtp)
+        validate_lookup_args(lookup, slots, dflash, draft, mtp)
         validate_minicpmo_omni_args(
             audio, tts, token2wav,
-            arch=gguf_architecture(gguf),
+            arch=model_arch,
             card_groups=[card_spec],
             slots=slots,
             draft=draft,
@@ -9160,7 +9185,6 @@ class EngineWorker:
             lookup=lookup,
         )
 
-        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
         extra: list[str] = []
         _validate_prefix_cache(prefix_cache_dir, prefix_cache_max_bytes)
@@ -20739,9 +20763,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.slots < 1 or args.slots > max_slots:
         ap.error(f"--slots must be 1..{max_slots} (got {args.slots})")
     try:
+        card_groups = parse_replica_card_groups(
+            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
+        )
+        max_cards_per_replica = max((len([c for c in g.split(",") if c.strip()]) for g in card_groups), default=1)
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
-        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
-                              spec_max=draft_spec_max(model_arch))
+        validate_inkling_args(
+            args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
+            spec_max=draft_spec_max(model_arch), arch=model_arch, cards_per_replica=max_cards_per_replica,
+        )
         validate_nemochonk_args(model_arch, args.draft, args.dflash, args.dflash_spec, args.mtp)
         if model_arch:
             validate_draft_arch(args.draft, model_arch)
@@ -20753,9 +20783,6 @@ def main(argv: list[str] | None = None) -> int:
             kind, target = parse_tts_helper_spec(args.tts_helper)
             if kind == "tts" and not Path(target[1]).is_file():
                 raise ValueError("--tts-helper tts requires tts_helper_server.py beside universal_server.py")
-        card_groups = parse_replica_card_groups(
-            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
-        )
         validate_minicpmo_omni_args(
             args.audio, args.tts, args.token2wav,
             arch=model_arch,

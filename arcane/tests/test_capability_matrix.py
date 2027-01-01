@@ -197,6 +197,51 @@ class TestCapabilityMatrixAndWindowsParity(unittest.TestCase):
         if CAPABILITY_MATRIX["dense"]["multi_slot_mtp"] != "SUPPORTED":
             self.assertIn("bool supports_prompt_lookup() const override { return wide_slots == 1; }", dense_src)
 
+    def test_p0_1_p0_2_p0_3_capabilities_and_launcher_gates_locked(self) -> None:
+        """Lock P0-1 (SWA ring), P0-2 (WCB wc_batch=1 + server wiring), and P0-3 (--version + single-card slots>1)."""
+        import sys
+        eng_src = _read("tools/b70_engine.cpp")
+        srv_src = _read("serve/universal_server.py")
+        planner_src = (REPO_ROOT / "cli" / "b70_cli" / "planner.py").read_text(encoding="utf-8", errors="replace")
+
+        # P0-2: WCB wire command + @@CAP wc_batch=1 + server wiring + <256-rem WC threshold
+        self.assertIn("wc_batch=1", eng_src)
+        self.assertIn('cmd == "WCB"', eng_src)
+        self.assertIn("wide_chunk_batch_step", srv_src)
+        self.assertIn("B70_WIDE_WCB", srv_src)
+        self.assertIn("_wcb_slot_rem_cap", srv_src)
+
+        # P0-3: b70_engine --version/-V + launcher-side single-card vs multi-card slots>1 parity
+        self.assertIn("--version", eng_src)
+        self.assertIn("ARCANE_VERSION", eng_src)
+        self.assertIn("single_card_per_replica", planner_src)
+
+        serve_dir = str(ARCANE_ROOT / "serve")
+        if serve_dir not in sys.path:
+            sys.path.insert(0, serve_dir)
+        import universal_server as srv  # noqa: E402
+
+        # Single-card gemma4: --draft and --vision allowed with --slots > 1
+        srv.validate_inkling_args("mtp-gemma4.gguf", "", "", None, -1, 12, arch="gemma4", cards_per_replica=1)
+        srv.validate_inkling_args("", "mmproj-gemma4.gguf", "", None, -1, 12, arch="gemma4", cards_per_replica=1)
+        # Multi-card gemma4 (TP>1): still rejected with --slots > 1
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            srv.validate_inkling_args("mtp-gemma4.gguf", "", "", None, -1, 12, arch="gemma4", cards_per_replica=2)
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            srv.validate_inkling_args("", "mmproj-gemma4.gguf", "", None, -1, 12, arch="gemma4", cards_per_replica=2)
+        # Single-card qwen35/qwen35moe: --draft allowed with --slots > 1 (engine clamps to 1), --vision still rejected
+        srv.validate_inkling_args("mtp-qwen35.gguf", "", "", None, -1, 8, arch="qwen35", cards_per_replica=1)
+        srv.validate_inkling_args("mtp-qwen35.gguf", "", "", None, -1, 8, arch="qwen35moe", cards_per_replica=1)
+        with self.assertRaisesRegex(ValueError, "1 card per replica"):
+            srv.validate_inkling_args("mtp-qwen35.gguf", "", "", None, -1, 8, arch="qwen35", cards_per_replica=2)
+        with self.assertRaisesRegex(ValueError, "--vision requires --slots 1"):
+            srv.validate_inkling_args("", "mmproj-qwen35.gguf", "", None, -1, 8, arch="qwen35", cards_per_replica=1)
+        # Non-eligible arch (inkling2 / muse-glimmer / lfm2moe): still require --slots 1
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            srv.validate_inkling_args("dflash.gguf", "", "", 7, 0, 4, arch="inkling2", cards_per_replica=1)
+        with self.assertRaisesRegex(ValueError, "--vision requires --slots 1"):
+            srv.validate_inkling_args("", "mmproj.gguf", "", None, -1, 4, arch="qwen4exp", cards_per_replica=1)
+
     def test_no_untracked_linux_only_guards_in_arcane_sources(self) -> None:
         """Fail CI if any new `#if.*__linux__` guard appears outside tracked OS shims/allowlist."""
         pat = re.compile(r"^\s*#\s*(?:if|ifdef|elif)\b[^\n]*\b__linux__\b")

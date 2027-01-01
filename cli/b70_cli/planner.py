@@ -2945,8 +2945,16 @@ class B70UniversalAdapter:
         if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
             if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
                 raise ValueError("MTP requires a qwen4exp model, embedded Qwen3.5 nextn layers or --draft")
-            if eff_mtp > DRAFT_MTP_MAX or eff_slots != 1:
-                raise ValueError(f"Embedded Qwen3.5 MTP requires --mtp 1..{DRAFT_MTP_MAX} and --slots 1")
+            if eff_mtp > DRAFT_MTP_MAX:
+                raise ValueError(f"Embedded Qwen3.5 MTP requires --mtp 1..{DRAFT_MTP_MAX} (got {eff_mtp})")
+            if eff_slots != 1 and (
+                (opts.gpus is not None and opts.gpus > 1)
+                or (opts.cards is not None and len(opts.cards) > max(1, opts.replicas))
+                or (opts.replica_cards and any(len(g.split(",")) > 1 for g in opts.replica_cards.split(";")))
+            ):
+                raise ValueError(
+                    f"Embedded Qwen3.5 MTP with --slots > 1 requires 1 card per replica (got --slots {eff_slots})"
+                )
 
         engine_dir = _universal_bundle(entry, opts)
 
@@ -3105,6 +3113,15 @@ class B70UniversalAdapter:
         default_ctx = {"single": 8192, "concurrent": opts.ctx_per_session, "long-ctx": 32768}[opts.profile]
         eff_ctx = opts.ctx or default_ctx
 
+        replica_widths = [len(g.split(",")) for g in replica_groups] if replica_groups else [len(cards)]
+        single_card_per_replica = all(w <= 1 for w in replica_widths)
+        if (eff_mtp and draft_path is None and arch_low in QWEN35_EMBEDDED_MTP_ARCHS
+                and not opts.lookup and eff_slots != 1 and not single_card_per_replica):
+            raise ValueError(
+                f"Embedded Qwen3.5 MTP with --slots > 1 requires 1 card per replica "
+                f"(got {max(replica_widths)} cards, --slots {eff_slots})"
+            )
+
         engine_bin = universal_engine_binary(engine_dir)
         # Auto-MTP is optional. Older bundles still serve the plain Qwen target.
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
@@ -3210,7 +3227,15 @@ class B70UniversalAdapter:
         if eff_slots > 1:
             cmd.extend(["--slots", str(eff_slots)])
         if draft_path is not None:
-            if eff_slots != 1:
+            draft_slots_ok = (eff_slots == 1) or (
+                single_card_per_replica and arch_low in ("gemma4", "qwen35", "qwen35moe")
+            )
+            if not draft_slots_ok:
+                if arch_low in ("gemma4", "qwen35", "qwen35moe") and not single_card_per_replica:
+                    raise ValueError(
+                        f"{arch_low} --draft with --slots > 1 requires 1 card per replica "
+                        f"(got {max(replica_widths)} cards, --slots {eff_slots})."
+                    )
                 raise ValueError(
                     f"--draft runs one sequence per replica (--slots 1); got {eff_slots} slots. "
                     "Use --profile single/long-ctx, or --slots 1."
@@ -3260,7 +3285,13 @@ class B70UniversalAdapter:
             eligible=native_vision and eff_slots == 1 and not (arch_low in LFM_DSPARK_ARCHS and draft_path is not None),
         )
         if projector:
-            if eff_slots != 1:
+            vision_slots_ok = (eff_slots == 1) or (single_card_per_replica and arch_low == "gemma4")
+            if not vision_slots_ok:
+                if arch_low == "gemma4" and not single_card_per_replica:
+                    raise ValueError(
+                        f"gemma4 --vision with --slots > 1 requires 1 card per replica "
+                        f"(got {max(replica_widths)} cards, --slots {eff_slots})."
+                    )
                 raise ValueError(
                     f"--vision runs one sequence per replica (--slots 1); got {eff_slots} slots. "
                     "Use --profile single/long-ctx, or --slots 1 (with --replicas for parallel requests)."
