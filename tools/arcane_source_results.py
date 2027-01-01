@@ -249,29 +249,29 @@ def build(root):
 
 
 def table(data, is_html):
-    columns = ["Model and weights", "B70s", "Read 512", "First token", "Target only", "1st 100", "Full reply", "Gain"]
+    columns = ["Model and weights", "B70s", "Prefill", "Decode, no draft", "Decode, with draft", "Whole reply, with draft"]
     rows = data["rows"]
     if is_html:
         headers = "".join(f'<th scope="col">{c}</th>' for c in columns)
         result = ['<table class="source-table">',
-                  '  <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. '
-                  'First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token.</caption>',
+                  '  <caption class="visually-hidden">Lossless speeds in tokens per second on 12 tasks. Both decode columns '
+                  'cover the first 100 tokens of each reply.</caption>',
                   f'  <thead><tr>{headers}</tr></thead>', '  <tbody>']
     else:
-        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for r in rows:
         label = f'{r["model"]} · {r["quant"]}'
         count = str(r["cards"])
         if r["offload"]:
             count += " + NVMe"
-        metrics = [count, f'{r["prefill_tok_s"]:,.1f}', f'{r["ttft_ms"]:,.0f} ms']
+        metrics = [count, f'{r["prefill_tok_s"]:,.1f}']
         if not r["answers_pass"]:
-            metrics[1:] = ["Held", "—"]
+            metrics[1:] = ["Held"]
         if r["gain_pct"] is None:
-            metrics += ["—", "—", "—", "—"]
+            metrics += ["—", "—", "—"]
         else:
             full_s = f'{r["full_reply_tok_s"]:.2f}' if r.get("full_reply_tok_s") is not None else "—"
-            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', full_s, f'{r["gain_pct"]:+.1f}%']
+            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', full_s]
         if is_html:
             name = html.escape(r["model"])
             quant = html.escape(r["quant"])
@@ -281,7 +281,7 @@ def table(data, is_html):
             result.extend(['    <tr>',
                            f'      <th scope="row">{name} <small>{quant}</small> <small>{data}</small></th>'])
             for col, value in zip(columns[1:], metrics, strict=True):
-                if col in ("1st 100", "Full reply"):
+                if col == "Decode, with draft":
                     value = f'<strong>{value}</strong>'
                 result.append(f'      <td data-label="{col}">{value}</td>')
             result.append('    </tr>')

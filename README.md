@@ -276,16 +276,16 @@ The [12-task test](#glimmer-15-and-deepseek-flash-1214) below also shows speeds 
 <summary>Show the results</summary>
 
 <!-- ARCANE_LIVE_DATA:START native -->
-| Model and weights | B70s | Read 512 | First token | Target only | 1st 100 | Full reply | Gain |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_1_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1 | 488.1 | 1,049 ms | 31.54 | 63.19 | 48.51 | +100.4% |
-| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_2_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 2 | 719.0 | 712 ms | 48.45 | 100.28 | 76.89 | +107.0% |
-| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_4_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 4 | 901.7 | 568 ms | 66.36 | 131.92 | 101.94 | +98.8% |
-| DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS<br>JSON: [replies](data/2026-12-19-arcane-lossless/iq2_6_suite.json), [checks](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 6 | 234.9 | 2,180 ms | 32.26 | 48.55 | 45.91 | +50.5% |
+| Model and weights | B70s | Prefill | Decode, no draft | Decode, with draft | Whole reply, with draft |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_1_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1 | 488.1 | 31.54 | 63.19 | 48.51 |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_2_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 2 | 719.0 | 48.45 | 100.28 | 76.89 |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_4_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 4 | 901.7 | 66.36 | 131.92 | 101.94 |
+| DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS<br>JSON: [replies](data/2026-12-19-arcane-lossless/iq2_6_suite.json), [checks](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 6 | 234.9 | 32.26 | 48.55 | 45.91 |
 <!-- ARCANE_LIVE_DATA:END -->
 
-Rates are in tokens/s. **Read 512** and **First token** use a separate 512-token prompt. **1st 100** covers the first 100
-tokens of a reply and **Full reply** covers all of it. Thinking and control tokens count. Loading the model does not.
+Speeds are in tokens/s, and prefill uses a 512-token prompt. Both decode columns cover the first 100 tokens of each
+reply, and the last column covers the whole reply. Thinking and control tokens count. Loading the model does not.
 
 </details>
 

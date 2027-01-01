@@ -522,7 +522,7 @@ Style genome (duotone-hixffp):
   .source-table thead th { font: 700 12px/1.25 var(--mono); text-transform: uppercase; border-bottom: 2px solid var(--border-strong); }
   .source-table tbody th { font-size: 15px; line-height: 1.35; }
   .source-table small { display: block; margin-top: 3px; font: 12px/1.3 var(--mono); color: var(--muted); }
-  .source-table td:nth-child(6) { background: var(--accent-tint-strong); color: var(--spot-dark); }
+  .source-table td:nth-child(5) { background: var(--accent-tint-strong); color: var(--spot-dark); }
   .source-table td { white-space: nowrap; }
   .source-table th:last-child, .source-table td:last-child { padding-right: 0; }
   #source-runs .source-method { font-size: 15px; color: var(--muted); }
@@ -1159,53 +1159,45 @@ b70 run lfm3-1.7b</pre></div>
     <p>One chat at a time on 12 writing, coding and analysis tasks. Lossless, with 16-bit KV. Speeds are in tokens per second.</p>
     <!-- ARCANE_LIVE_DATA:START native -->
     <table class="source-table">
-      <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token.</caption>
-      <thead><tr><th scope="col">Model and weights</th><th scope="col">B70s</th><th scope="col">Read 512</th><th scope="col">First token</th><th scope="col">Target only</th><th scope="col">1st 100</th><th scope="col">Full reply</th><th scope="col">Gain</th></tr></thead>
+      <caption class="visually-hidden">Lossless speeds in tokens per second on 12 tasks. Both decode columns cover the first 100 tokens of each reply.</caption>
+      <thead><tr><th scope="col">Model and weights</th><th scope="col">B70s</th><th scope="col">Prefill</th><th scope="col">Decode, no draft</th><th scope="col">Decode, with draft</th><th scope="col">Whole reply, with draft</th></tr></thead>
       <tbody>
         <tr>
           <th scope="row">Muse Glimmer 1.5 30B <small>INT4 Q4_K</small> <small>JSON: <a href="data/2026-12-20-glimmer-lossless/muse_1_suite.json" aria-label="Replies data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70">replies</a>, <a href="data/2026-12-20-glimmer-lossless/muse_1_quality.json" aria-label="Checks data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 1 B70">checks</a></small></th>
           <td data-label="B70s">1</td>
-          <td data-label="Read 512">488.1</td>
-          <td data-label="First token">1,049 ms</td>
-          <td data-label="Target only">31.54</td>
-          <td data-label="1st 100"><strong>63.19</strong></td>
-          <td data-label="Full reply"><strong>48.51</strong></td>
-          <td data-label="Gain">+100.4%</td>
+          <td data-label="Prefill">488.1</td>
+          <td data-label="Decode, no draft">31.54</td>
+          <td data-label="Decode, with draft"><strong>63.19</strong></td>
+          <td data-label="Whole reply, with draft">48.51</td>
         </tr>
         <tr>
           <th scope="row">Muse Glimmer 1.5 30B <small>INT4 Q4_K</small> <small>JSON: <a href="data/2026-12-20-glimmer-lossless/muse_2_suite.json" aria-label="Replies data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s">replies</a>, <a href="data/2026-12-20-glimmer-lossless/muse_2_quality.json" aria-label="Checks data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 2 B70s">checks</a></small></th>
           <td data-label="B70s">2</td>
-          <td data-label="Read 512">719.0</td>
-          <td data-label="First token">712 ms</td>
-          <td data-label="Target only">48.45</td>
-          <td data-label="1st 100"><strong>100.28</strong></td>
-          <td data-label="Full reply"><strong>76.89</strong></td>
-          <td data-label="Gain">+107.0%</td>
+          <td data-label="Prefill">719.0</td>
+          <td data-label="Decode, no draft">48.45</td>
+          <td data-label="Decode, with draft"><strong>100.28</strong></td>
+          <td data-label="Whole reply, with draft">76.89</td>
         </tr>
         <tr>
           <th scope="row">Muse Glimmer 1.5 30B <small>INT4 Q4_K</small> <small>JSON: <a href="data/2026-12-20-glimmer-lossless/muse_4_suite.json" aria-label="Replies data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s">replies</a>, <a href="data/2026-12-20-glimmer-lossless/muse_4_quality.json" aria-label="Checks data (JSON), Muse Glimmer 1.5 30B INT4 Q4_K, 4 B70s">checks</a></small></th>
           <td data-label="B70s">4</td>
-          <td data-label="Read 512">901.7</td>
-          <td data-label="First token">568 ms</td>
-          <td data-label="Target only">66.36</td>
-          <td data-label="1st 100"><strong>131.92</strong></td>
-          <td data-label="Full reply"><strong>101.94</strong></td>
-          <td data-label="Gain">+98.8%</td>
+          <td data-label="Prefill">901.7</td>
+          <td data-label="Decode, no draft">66.36</td>
+          <td data-label="Decode, with draft"><strong>131.92</strong></td>
+          <td data-label="Whole reply, with draft">101.94</td>
         </tr>
         <tr>
           <th scope="row">DeepSeek V4.1 Flash 1214 <small>UD-IQ2_XXS</small> <small>JSON: <a href="data/2026-12-19-arcane-lossless/iq2_6_suite.json" aria-label="Replies data (JSON), DeepSeek V4.1 Flash 1214 UD-IQ2_XXS, 6 B70s">replies</a>, <a href="data/2026-12-19-arcane-lossless/iq2_6_quality.json" aria-label="Checks data (JSON), DeepSeek V4.1 Flash 1214 UD-IQ2_XXS, 6 B70s">checks</a></small></th>
           <td data-label="B70s">6</td>
-          <td data-label="Read 512">234.9</td>
-          <td data-label="First token">2,180 ms</td>
-          <td data-label="Target only">32.26</td>
-          <td data-label="1st 100"><strong>48.55</strong></td>
-          <td data-label="Full reply"><strong>45.91</strong></td>
-          <td data-label="Gain">+50.5%</td>
+          <td data-label="Prefill">234.9</td>
+          <td data-label="Decode, no draft">32.26</td>
+          <td data-label="Decode, with draft"><strong>48.55</strong></td>
+          <td data-label="Whole reply, with draft">45.91</td>
         </tr>
       </tbody>
     </table>
     <!-- ARCANE_LIVE_DATA:END -->
-    <p class="source-method"><strong>Target only</strong> is the speed without a draft. <strong>Read 512</strong> and <strong>First token</strong> use a 512-token prompt. <strong>1st 100</strong> covers the first 100 tokens of a reply. Glimmer drafts up to three tokens at a time with DFlash-2, and DeepSeek up to five with DSpark.</p>
+    <p class="source-method">Speeds are in tokens per second, and prefill uses a 512-token prompt. Both decode columns cover the first 100 tokens of each reply. The last column covers the whole reply. Glimmer drafts up to three tokens at a time with DFlash-2, and DeepSeek up to five with DSpark.</p>
     <p class="source-links">
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">Lab replay and checks →</a>
       <a href="data/arcane-live-benchmarks.json">Raw data (JSON)</a>
