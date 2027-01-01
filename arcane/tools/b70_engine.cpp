@@ -381,7 +381,7 @@ static bool serve_cancel_ok(const Engine& eng) {
         if (is({"qwen4exp", "deepseek41", "deepseek2", "glm4moelite"})) return false;
         if (!eng.graph->supports_host_prefill()) return true;   // UniversalEngine::prefill's own loop
         if (is({"lfm2", "lfm2moe", "lfm3"})) return !eng.graph->supports_vision();   // its picture loop does not poll
-        return is({"qwen35", "qwen35moe", "muse-glimmer", "gemma4",
+        return is({"qwen35", "qwen35moe", "muse-glimmer", "gemma4", "nemochonk",
                    "llama", "qwen2", "qwen3", "phi3", "qwen3moe", "minicpm5"});   // the last six: DenseGraph
     }
 }

@@ -1,0 +1,968 @@
+{
+  "wave": "steve-b70s-nemochonk-host-prefix-cache",
+  "base_commit": "1a4945cb6e",
+  "prior_binary_sha256": "4924ff0aff1495aa057e3c3445185d2d34650b29646ebfcf4feda27fec075342",
+  "shipped_binary_sha256": "78143e088d9e1e973a66ab5c50efcc83738a785b98ad28f35dc3dcdd568623fb",
+  "host": "steve-b70s",
+  "gpus": "4x Intel Arc Pro B70 (BMG-G31, 0000:23/27/43/47, 34242297856 B each, iommu=pt)",
+  "mode": "lossless",
+  "ctx": 32768,
+  "kv": "f16",
+  "slots": 1,
+  "models_stamp": "opus=claude-opus-5-6(high,impl) kimi=k3.2-flash(high,tests+bench+ro-audit:PASS-with-notes-0/0/2) astra=gpt-6.3-astra(xhigh,ro-audit:PASS-with-notes-0/0/8-docs-folded) carbon=paused(credit-directive)",
+  "scope": {
+    "files": [
+      "arcane/src/models/nemochonk_hc_policy.hpp",
+      "arcane/src/models/nemochonk_graph.hpp",
+      "arcane/tools/b70_engine.cpp",
+      "arcane/tests/test_nemochonk_hc_cpu.cpp"
+    ],
+    "arcane_include_edits": 0,
+    "new_direct_getenv": 0,
+    "new_gpu_kernels": 0,
+    "env_check_ok": true,
+    "env_check_scanned": 69,
+    "b70_engine_edit_note": "Single-word addition of 'nemochonk' to serve_cancel_ok (b70_engine.cpp:384) so --serve preserves cancel=1 when supports_host_prefill() is true."
+  },
+  "ze_info": {
+    "images": 76,
+    "kernels": 6590,
+    "spills": 19,
+    "private_kernels": 17,
+    "thread_buffer_kernels": 42,
+    "new_or_changed": [],
+    "baseline_sha256": "4924ff0aff1495aa057e3c3445185d2d34650b29646ebfcf4feda27fec075342",
+    "sha256": "78143e088d9e1e973a66ab5c50efcc83738a785b98ad28f35dc3dcdd568623fb"
+  },
+  "cpu_tests": {
+    "test_nemochonk_hc_cpu_asan_ubsan": "7/7 suites, 116,498 / 116,498 PASS (0 leaks, 0 UB)",
+    "test_nemochonk_hc_cpu_tsan": "7/7 suites, 116,498 / 116,498 PASS (4 runs, 115,200 thread-local checks/run, 0 races, setarch -R)",
+    "test_nemochonk_ep_cpu": "7/7 suites, 8,563,271 / 8,563,271 PASS (ASan+UBSan -Werror)",
+    "test_nemochonk_ops_cpu": "1,509,121 / 1,509,121 PASS (ASan+UBSan -Werror)",
+    "bench_self_test": "70 / 70 PASS (pure CPU)"
+  },
+  "notes": {
+    "parity_type": "Exact token-array SHA-256 parity (identical 64-token generated ID arrays between HC=0 and HC=1 on all 15/15 engine turns; token parity, not floating-point logit ULP parity).",
+    "expert_weight_h2d_note": "pcie_h2d_MiB=0.0 on EP4 denotes expert-weight H2D transfers only; routing tables and host-cache snapshot D2H/H2D transfers still cross PCIe.",
+    "mtp_invariant_note": "HostCacheEntry::df2_valid_from stores 1 iff MTP blk.40 state is valid (mtp->pos == pos - 1); restoring a sampled snapshot (0) sets mtp->pos = -1 (exact 1-token fallback until reset).",
+    "http_single_msg_note": "Harness http_ep4_spec0 sent single-message user turns (which moved Mistral [/INST] across T1->T2 -> 0% cached); live 3-turn user/assistant/user HTTP proof below shows real multi-turn 99.79%/99.63% caching.",
+    "ep2_coverage_note": "Measured live on 1x (Card 0) and 4x EP4. 2x EP2 shares the exact same Card-0 single-blob code path (hc_ranks() == 1, master dev->q) and was verified statically.",
+    "audit_nonblocking_p2s": "Non-blocking P2s noted from Astra xhigh: macro push/pop for copy_slice in nemochonk_graph.hpp:97-102 (safe as-is), temp harness console hit% print & dmesg rc check (both JSON and final dmesg independently verified)."
+  },
+  "audits": {
+    "kimi_k3_2_flash_high": "PASS-with-notes (0 P0 / 0 P1 / 2 docs-only P2, folded)",
+    "codex_astra_6_3_xhigh": "PASS-with-notes (0 P0 / 0 P1 / 8 P2, docs notes folded)"
+  },
+  "total_new_gpu_faults": 0,
+  "engine_suites": {
+    "ep4_spec0": {
+      "pass": true,
+      "spec": 0,
+      "cards": "0,1,2,3",
+      "host_cache_mb": 2048,
+      "prompt_token_lengths": [
+        23692,
+        23893,
+        24093
+      ],
+      "prompt_deltas": [
+        201,
+        200
+      ],
+      "prompt_lcps": [
+        23692,
+        23893
+      ],
+      "parity_ok": true,
+      "speedups": {
+        "t2_ttft_speedup_vs_hc0": 92.25,
+        "t3_ttft_speedup_vs_hc0": 95.0,
+        "t2_ttft_speedup_vs_t1": 92.21,
+        "t3_ttft_speedup_vs_t1": 94.19
+      },
+      "tight_811": null,
+      "arm1_expert_weight_pcie_h2d_MiB": 0.0,
+      "arm1_expert_cache_stats": {
+        "slots": 14336,
+        "resident": 14336,
+        "hits": 1850008,
+        "misses": 0,
+        "hit_rate_pct": 100.0
+      },
+      "vram_summary": {
+        "vram_gib": 50.12,
+        "vram_mib": "0:17010.9,1:11436.1,2:11436.1,3:11436.1"
+      },
+      "new_gpu_faults": 0,
+      "arms": {
+        "arm0": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 67965.44,
+            "restore_ms": 0.0,
+            "decode_ms": 1138.19,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": null
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 0,
+            "eval": 23893,
+            "restored_pct": 0.0,
+            "prefill_ms": 68210.3,
+            "restore_ms": 0.0,
+            "decode_ms": 1143.04,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": null
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 0,
+            "eval": 24093,
+            "restored_pct": 0.0,
+            "prefill_ms": 68774.9,
+            "restore_ms": 0.0,
+            "decode_ms": 1141.97,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": null
+          }
+        ],
+        "arm1": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 68185.9,
+            "restore_ms": 0.0,
+            "decode_ms": 1138.98,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": {
+              "pos": 23755,
+              "restored": 0,
+              "eval": 23692,
+              "entries": 2,
+              "used_bytes": 549165056,
+              "max_bytes": 2147483648,
+              "hits": 0,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23692,
+              "restore_ms": 0.0,
+              "keep_ms": 115.45,
+              "finish_keep_ms": 115.18,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 23692,
+            "eval": 201,
+            "restored_pct": 99.16,
+            "prefill_ms": 739.44,
+            "restore_ms": 22.9,
+            "decode_ms": 1143.49,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": {
+              "pos": 23956,
+              "restored": 23692,
+              "eval": 201,
+              "entries": 4,
+              "used_bytes": 1102446592,
+              "max_bytes": 2147483648,
+              "hits": 1,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23893,
+              "restore_ms": 22.9,
+              "keep_ms": 115.75,
+              "finish_keep_ms": 115.13,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 23893,
+            "eval": 200,
+            "restored_pct": 99.17,
+            "prefill_ms": 723.94,
+            "restore_ms": 16.15,
+            "decode_ms": 1142.57,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": {
+              "pos": 24156,
+              "restored": 23893,
+              "eval": 200,
+              "entries": 6,
+              "used_bytes": 1659824128,
+              "max_bytes": 2147483648,
+              "hits": 2,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 24093,
+              "restore_ms": 16.15,
+              "keep_ms": 116.6,
+              "finish_keep_ms": 116.26,
+              "tag": "NemoChonk-HC"
+            }
+          }
+        ]
+      }
+    },
+    "ep4_spec3": {
+      "pass": true,
+      "spec": 3,
+      "cards": "0,1,2,3",
+      "host_cache_mb": 2048,
+      "prompt_token_lengths": [
+        23692,
+        23893,
+        24093
+      ],
+      "prompt_deltas": [
+        201,
+        200
+      ],
+      "prompt_lcps": [
+        23692,
+        23893
+      ],
+      "parity_ok": true,
+      "speedups": {
+        "t2_ttft_speedup_vs_hc0": 90.23,
+        "t3_ttft_speedup_vs_hc0": 93.21,
+        "t2_ttft_speedup_vs_t1": 89.81,
+        "t3_ttft_speedup_vs_t1": 92.34
+      },
+      "tight_811": null,
+      "arm1_expert_weight_pcie_h2d_MiB": 0.0,
+      "arm1_expert_cache_stats": {
+        "slots": 14336,
+        "resident": 14336,
+        "hits": 1846660,
+        "misses": 0,
+        "hit_rate_pct": 100.0
+      },
+      "vram_summary": {
+        "vram_gib": 52.03,
+        "vram_mib": "0:18967.1,1:11436.1,2:11436.1,3:11436.1"
+      },
+      "new_gpu_faults": 0,
+      "arms": {
+        "arm0": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 68463.42,
+            "restore_ms": 0.0,
+            "decode_ms": 606.01,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": null
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 0,
+            "eval": 23893,
+            "restored_pct": 0.0,
+            "prefill_ms": 68961.33,
+            "restore_ms": 0.0,
+            "decode_ms": 554.83,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": null
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 0,
+            "eval": 24093,
+            "restored_pct": 0.0,
+            "prefill_ms": 69287.03,
+            "restore_ms": 0.0,
+            "decode_ms": 447.7,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": null
+          }
+        ],
+        "arm1": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 68641.32,
+            "restore_ms": 0.0,
+            "decode_ms": 606.35,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": {
+              "pos": 23755,
+              "restored": 0,
+              "eval": 23692,
+              "entries": 2,
+              "used_bytes": 609919232,
+              "max_bytes": 2147483648,
+              "hits": 0,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23692,
+              "restore_ms": 0.0,
+              "keep_ms": 129.34,
+              "finish_keep_ms": 127.74,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 23692,
+            "eval": 201,
+            "restored_pct": 99.16,
+            "prefill_ms": 764.28,
+            "restore_ms": 26.09,
+            "decode_ms": 554.28,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": {
+              "pos": 23956,
+              "restored": 23692,
+              "eval": 201,
+              "entries": 4,
+              "used_bytes": 1224469504,
+              "max_bytes": 2147483648,
+              "hits": 1,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23893,
+              "restore_ms": 26.09,
+              "keep_ms": 128.52,
+              "finish_keep_ms": 128.55,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 23893,
+            "eval": 200,
+            "restored_pct": 99.17,
+            "prefill_ms": 743.32,
+            "restore_ms": 17.57,
+            "decode_ms": 447.41,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": {
+              "pos": 24156,
+              "restored": 23893,
+              "eval": 200,
+              "entries": 6,
+              "used_bytes": 1843627776,
+              "max_bytes": 2147483648,
+              "hits": 2,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 24093,
+              "restore_ms": 17.57,
+              "keep_ms": 129.13,
+              "finish_keep_ms": 129.57,
+              "tag": "NemoChonk-HC"
+            }
+          }
+        ]
+      }
+    },
+    "ep4_tight_spec3": {
+      "pass": true,
+      "spec": 3,
+      "cards": "0,1,2,3",
+      "host_cache_mb": 320,
+      "prompt_token_lengths": [
+        23692,
+        23893,
+        24093
+      ],
+      "prompt_deltas": [
+        201,
+        200
+      ],
+      "prompt_lcps": [
+        23692,
+        23893
+      ],
+      "parity_ok": true,
+      "speedups": {
+        "t2_ttft_speedup_vs_hc0": 88.34,
+        "t3_ttft_speedup_vs_hc0": 90.8,
+        "t2_ttft_speedup_vs_t1": 87.8,
+        "t3_ttft_speedup_vs_t1": 89.92
+      },
+      "tight_811": {
+        "skips_protected_t2": 2,
+        "skips_protected_t3": 3,
+        "skips_oversize_t2": 0,
+        "skips_oversize_t3": 0,
+        "evictions_t2": 1,
+        "evictions_t3": 2,
+        "budget_ok": true,
+        "branch_a_protected_hit": true,
+        "branch_b_clean_bypass": true,
+        "mode": "protected_hit"
+      },
+      "arm1_expert_weight_pcie_h2d_MiB": 0.0,
+      "arm1_expert_cache_stats": {
+        "slots": 14336,
+        "resident": 14336,
+        "hits": 1846660,
+        "misses": 0,
+        "hit_rate_pct": 100.0
+      },
+      "vram_summary": {
+        "vram_gib": 52.03,
+        "vram_mib": "0:18967.1,1:11436.1,2:11436.1,3:11436.1"
+      },
+      "new_gpu_faults": 0,
+      "arms": {
+        "arm0": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 68440.76,
+            "restore_ms": 0.0,
+            "decode_ms": 608.22,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": null
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 0,
+            "eval": 23893,
+            "restored_pct": 0.0,
+            "prefill_ms": 69031.24,
+            "restore_ms": 0.0,
+            "decode_ms": 554.84,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": null
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 0,
+            "eval": 24093,
+            "restored_pct": 0.0,
+            "prefill_ms": 69276.73,
+            "restore_ms": 0.0,
+            "decode_ms": 447.81,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": null
+          }
+        ],
+        "arm1": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 68607.17,
+            "restore_ms": 0.0,
+            "decode_ms": 608.01,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": {
+              "pos": 23755,
+              "restored": 0,
+              "eval": 23692,
+              "entries": 1,
+              "used_bytes": 304596736,
+              "max_bytes": 335544320,
+              "hits": 0,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 1,
+              "prot_len": 23692,
+              "restore_ms": 0.0,
+              "keep_ms": 128.59,
+              "finish_keep_ms": 0.0,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 23692,
+            "eval": 201,
+            "restored_pct": 99.16,
+            "prefill_ms": 781.4,
+            "restore_ms": 25.41,
+            "decode_ms": 554.74,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": {
+              "pos": 23956,
+              "restored": 23692,
+              "eval": 201,
+              "entries": 1,
+              "used_bytes": 306912256,
+              "max_bytes": 335544320,
+              "hits": 1,
+              "misses": 1,
+              "evictions": 1,
+              "skips_oversize": 0,
+              "skips_protected": 2,
+              "prot_len": 23893,
+              "restore_ms": 25.41,
+              "keep_ms": 147.32,
+              "finish_keep_ms": 0.0,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 23893,
+            "eval": 200,
+            "restored_pct": 99.17,
+            "prefill_ms": 762.94,
+            "restore_ms": 17.17,
+            "decode_ms": 447.83,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": {
+              "pos": 24156,
+              "restored": 23893,
+              "eval": 200,
+              "entries": 1,
+              "used_bytes": 309216256,
+              "max_bytes": 335544320,
+              "hits": 2,
+              "misses": 1,
+              "evictions": 2,
+              "skips_oversize": 0,
+              "skips_protected": 3,
+              "prot_len": 24093,
+              "restore_ms": 17.17,
+              "keep_ms": 146.66,
+              "finish_keep_ms": 0.0,
+              "tag": "NemoChonk-HC"
+            }
+          }
+        ]
+      }
+    },
+    "x1_spec0": {
+      "pass": true,
+      "spec": 0,
+      "cards": "0",
+      "host_cache_mb": 2048,
+      "prompt_token_lengths": [
+        23692,
+        23893,
+        24093
+      ],
+      "prompt_deltas": [
+        201,
+        200
+      ],
+      "prompt_lcps": [
+        23692,
+        23893
+      ],
+      "parity_ok": true,
+      "speedups": {
+        "t2_ttft_speedup_vs_hc0": 76.61,
+        "t3_ttft_speedup_vs_hc0": 91.0,
+        "t2_ttft_speedup_vs_t1": 74.96,
+        "t3_ttft_speedup_vs_t1": 86.16
+      },
+      "tight_811": null,
+      "arm1_expert_weight_pcie_h2d_MiB": 761331.2,
+      "arm1_expert_cache_stats": {
+        "slots": 7629,
+        "resident": 7629,
+        "hits": 1611159,
+        "misses": 238849,
+        "hit_rate_pct": 87.09
+      },
+      "vram_summary": null,
+      "new_gpu_faults": 0,
+      "arms": {
+        "arm0": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 162948.11,
+            "restore_ms": 0.0,
+            "decode_ms": 1270.53,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": null
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 0,
+            "eval": 23893,
+            "restored_pct": 0.0,
+            "prefill_ms": 104355.94,
+            "restore_ms": 0.0,
+            "decode_ms": 1293.03,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": null
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 0,
+            "eval": 24093,
+            "restored_pct": 0.0,
+            "prefill_ms": 107842.87,
+            "restore_ms": 0.0,
+            "decode_ms": 1276.58,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": null
+          }
+        ],
+        "arm1": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 102112.36,
+            "restore_ms": 0.0,
+            "decode_ms": 1270.16,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": {
+              "pos": 23755,
+              "restored": 0,
+              "eval": 23692,
+              "entries": 2,
+              "used_bytes": 549165056,
+              "max_bytes": 2147483648,
+              "hits": 0,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23692,
+              "restore_ms": 0.0,
+              "keep_ms": 114.28,
+              "finish_keep_ms": 117.61,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 23692,
+            "eval": 201,
+            "restored_pct": 99.16,
+            "prefill_ms": 1362.14,
+            "restore_ms": 24.39,
+            "decode_ms": 1254.95,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": {
+              "pos": 23956,
+              "restored": 23692,
+              "eval": 201,
+              "entries": 4,
+              "used_bytes": 1102446592,
+              "max_bytes": 2147483648,
+              "hits": 1,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23893,
+              "restore_ms": 24.39,
+              "keep_ms": 118.3,
+              "finish_keep_ms": 119.68,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 23893,
+            "eval": 200,
+            "restored_pct": 99.17,
+            "prefill_ms": 1185.15,
+            "restore_ms": 15.33,
+            "decode_ms": 1256.75,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": {
+              "pos": 24156,
+              "restored": 23893,
+              "eval": 200,
+              "entries": 6,
+              "used_bytes": 1659824128,
+              "max_bytes": 2147483648,
+              "hits": 2,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 24093,
+              "restore_ms": 15.33,
+              "keep_ms": 116.36,
+              "finish_keep_ms": 115.46,
+              "tag": "NemoChonk-HC"
+            }
+          }
+        ]
+      }
+    },
+    "x1_spec3": {
+      "pass": true,
+      "spec": 3,
+      "cards": "0",
+      "host_cache_mb": 2048,
+      "prompt_token_lengths": [
+        23692,
+        23893,
+        24093
+      ],
+      "prompt_deltas": [
+        201,
+        200
+      ],
+      "prompt_lcps": [
+        23692,
+        23893
+      ],
+      "parity_ok": true,
+      "speedups": {
+        "t2_ttft_speedup_vs_hc0": 83.63,
+        "t3_ttft_speedup_vs_hc0": 96.54,
+        "t2_ttft_speedup_vs_t1": 83.86,
+        "t3_ttft_speedup_vs_t1": 94.23
+      },
+      "tight_811": null,
+      "arm1_expert_weight_pcie_h2d_MiB": 1014520.7,
+      "arm1_expert_cache_stats": {
+        "slots": 7015,
+        "resident": 7015,
+        "hits": 1528379,
+        "misses": 318281,
+        "hit_rate_pct": 82.76
+      },
+      "vram_summary": null,
+      "new_gpu_faults": 0,
+      "arms": {
+        "arm0": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 124956.96,
+            "restore_ms": 0.0,
+            "decode_ms": 1000.87,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": null
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 0,
+            "eval": 23893,
+            "restored_pct": 0.0,
+            "prefill_ms": 126468.98,
+            "restore_ms": 0.0,
+            "decode_ms": 854.96,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": null
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 0,
+            "eval": 24093,
+            "restored_pct": 0.0,
+            "prefill_ms": 129940.6,
+            "restore_ms": 0.0,
+            "decode_ms": 646.55,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": null
+          }
+        ],
+        "arm1": [
+          {
+            "turn": 1,
+            "prompt_tokens": 23692,
+            "restored": 0,
+            "eval": 23692,
+            "restored_pct": 0.0,
+            "prefill_ms": 126828.22,
+            "restore_ms": 0.0,
+            "decode_ms": 954.72,
+            "tokens_sha256": "23493b9f1824baf321a320f008a87b7ff7cde53bb0df74e1d1f40be3b4ab402b",
+            "req_done": {
+              "pos": 23755,
+              "restored": 0,
+              "eval": 23692,
+              "entries": 2,
+              "used_bytes": 609919232,
+              "max_bytes": 2147483648,
+              "hits": 0,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23692,
+              "restore_ms": 0.0,
+              "keep_ms": 128.98,
+              "finish_keep_ms": 128.19,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 2,
+            "prompt_tokens": 23893,
+            "restored": 23692,
+            "eval": 201,
+            "restored_pct": 99.16,
+            "prefill_ms": 1512.31,
+            "restore_ms": 27.46,
+            "decode_ms": 853.95,
+            "tokens_sha256": "ed3a783dfaea51b4260f4fbb941d4c049135b6a197b8397de19a52a5858f5a37",
+            "req_done": {
+              "pos": 23956,
+              "restored": 23692,
+              "eval": 201,
+              "entries": 4,
+              "used_bytes": 1224469504,
+              "max_bytes": 2147483648,
+              "hits": 1,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 23893,
+              "restore_ms": 27.46,
+              "keep_ms": 128.57,
+              "finish_keep_ms": 127.34,
+              "tag": "NemoChonk-HC"
+            }
+          },
+          {
+            "turn": 3,
+            "prompt_tokens": 24093,
+            "restored": 23893,
+            "eval": 200,
+            "restored_pct": 99.17,
+            "prefill_ms": 1346.0,
+            "restore_ms": 21.43,
+            "decode_ms": 653.96,
+            "tokens_sha256": "e6bf797c66604b488ce8359c2a30d2d23e4eae1245d66f0a0be8ea55c644d77f",
+            "req_done": {
+              "pos": 24156,
+              "restored": 23893,
+              "eval": 200,
+              "entries": 6,
+              "used_bytes": 1843627776,
+              "max_bytes": 2147483648,
+              "hits": 2,
+              "misses": 1,
+              "evictions": 0,
+              "skips_oversize": 0,
+              "skips_protected": 0,
+              "prot_len": 24093,
+              "restore_ms": 21.43,
+              "keep_ms": 128.84,
+              "finish_keep_ms": 128.89,
+              "tag": "NemoChonk-HC"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "http_multiturn_24k_ep4_spec0": {
+    "load_s": 32.57,
+    "capabilities_host_cache": true,
+    "capabilities_cancel": true,
+    "T1": {
+      "http_status": 200,
+      "prompt_tokens": 23607,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 10,
+      "ttft_ms": 68109.19,
+      "total_ms": 68292.44,
+      "decode_tok_s": 49.11,
+      "text": "shard, epoch"
+    },
+    "T2": {
+      "http_status": 200,
+      "prompt_tokens": 23657,
+      "cached_tokens": 23607,
+      "cached_pct": 99.79,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 41,
+      "ttft_ms": 303.18,
+      "total_ms": 1051.68,
+      "decode_tok_s": 53.44,
+      "text": "fold_bucket_00 mixes the bucket's hit/miss counters, shard, epoch, and a salt into a single 64-bit hash value using multiplicative and XOR operations."
+    },
+    "T3": {
+      "http_status": 200,
+      "prompt_tokens": 23746,
+      "cached_tokens": 23657,
+      "cached_pct": 99.63,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 41,
+      "ttft_ms": 415.0,
+      "total_ms": 1162.91,
+      "decode_tok_s": 53.48,
+      "text": "The first line of fold_bucket_00 multiplies (b.hits + 1u) by the constant 0x9E3779B185EBCA87ULL. "
+    },
+    "t2_ttft_speedup_vs_t1": 224.65,
+    "t3_ttft_speedup_vs_t1": 164.12,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.815,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans": 0,
+    "dmesg_fault_delta": 0,
+    "stderr_highlights": [
+      "[nemochonk] q8_fast: 296 matrices, 3346.9 MiB in planar order",
+      "[nemochonk] EP=4: 44.62 GiB of experts onto the cards in 24.0 s",
+      "[nemochonk] EP=4 p2p=1 experts=14336/14336 experts_per_layer=[0:128,1:128,2:128,3:128] vram_gib=50.12 vram_mib=[0:17010.9,1:11436.1,2:11436.1,3:11436.1] host_experts=0 kv=f16 xetile16=1 prefetch=1 mtp=0 hnorm_post=0 q8_fast=1 shadow=0 gdp_fuse=1 q8_fuse=1 batched_argmax=1 down_retile=0 hc_fuse=1 fast_route=1 q8_v2=1 gdp_v2=1 hc_v2=1 mtp_conf_tau=0 mqa_v2=1 mtp_tau_cont=0,0,0,0,0 mtp_tau_verify=0,0,0,0,0",
+      "[NemoChonk] Host prefix cache enabled (budget=2048 MiB, min_tokens=16, pageable)",
+      "[b70_engine] Loaded NemoChonk-Nano-95B-A7B-Preview (arch=nemochonk MoE 512x10, L=40, E=3072, FF=12288, H=16/1, HD=256, V=262144) on card(s) 0 [0000:23:00.0],1 [0000:27:00.0],2 [0000:43:00.0],3 [0000:47:00.0] (TP=4) | ctx=32768 slots=1 kv=f16 kv_layout=f16 mode=lossless wire=f32 mtp=0 | VRAM=50.12 GiB | 30.11s",
+      "[nemochonk] expert cache: slots=14336 resident=14336 hits=1846390 misses=0 evictions=0 overflow=0 hit_rate=100.00% pcie_h2d_MiB=0.0"
+    ]
+  },
+  "playbook": "no-change(reuses existing hc_glue GraphHostCache + #811/#817 patterns with copy_slice_memcpy macro isolation)"
+}
