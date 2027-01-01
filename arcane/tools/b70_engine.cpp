@@ -2828,7 +2828,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft, FP16 KV default),\n"
-                "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts),\n"
+                "                 nemochonk (NemoChonk-Nano-95B-A7B: 1/2/4 cards, --slots 1, FP16 KV, MXFP4 experts in host RAM on 1 card or VRAM on 2/4),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
@@ -3895,11 +3895,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Wave-NC1: one card, one sequence, FP16 KV in every mode. Wave-NC4: --draft <mtp-NemoChonk-*.gguf> (blk.40).
+    // Wave-NC1: one sequence, FP16 KV in every mode. One card, or two or four with every expert on a card (EP2, EP4).
+    // Wave-NC4: --draft <mtp-NemoChonk-*.gguf> (blk.40).
     int nemochonk_mtp_k = 0;
     if (detected_arch == "nemochonk") {
-        if (cards.size() != 1 || requested_slots != 1 || slots != 1 || force_wide || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: nemochonk needs one card and one sequence (--card N --slots 1, no --wide / --wide-bench)\n");
+        if ((cards.size() != 1 && cards.size() != 2 && cards.size() != 4) || requested_slots != 1 || slots != 1 ||
+            force_wide || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: nemochonk needs 1, 2 or 4 cards and one sequence (--slots 1, no --wide / --wide-bench)\n");
             return 2;
         }
         q8_kv = kv_explicit && q8_kv;
@@ -4161,12 +4163,13 @@ int main(int argc, char** argv) {
     }
 #endif
     if (cards.size() > 1 && !p2p_enabled) {
-        const std::string tag = (detected_arch == "deepseek41" ? "EP=" : "TP=") + std::to_string(cards.size());
+        const bool ep_arch = detected_arch == "deepseek41" || detected_arch == "nemochonk";
+        const std::string tag = (ep_arch ? "EP=" : "TP=") + std::to_string(cards.size());
         std::fprintf(stderr, "[b70_engine] %s P2P disabled (%s); using %s\n",
                      tag.c_str(),
                      p2p_explicit ? "--p2p off / --no-p2p"
                                   : (detected_arch == "deepseek41" ? "B70_TP_P2P=0 / B70_DSV41_EP_P2P=0|off" : "B70_TP_P2P=0"),
-                     detected_arch == "deepseek41" ? "host-staged EP transport" : "host-staging AllReduce");
+                     ep_arch ? "host-staged EP transport" : "host-staging AllReduce");
     }
     // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
     // On TP=2/4, per-step TP AllReduce is fixed overhead while marginal verify cost per extra draft
