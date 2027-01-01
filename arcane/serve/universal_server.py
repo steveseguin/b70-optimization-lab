@@ -8635,6 +8635,344 @@ def _validated_park_timeout(timeout_s: float) -> float:
     return float(timeout_s)
 
 
+class VramBudgetExceededError(RuntimeError):
+    """Raised before launching b70_engine when estimated model + KV + workspace exceeds VRAM budget."""
+
+    def __init__(self, message: str, *, estimate: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.estimate = dict(estimate)
+
+
+_OOM_STDERR_MARKERS = (
+    "out of memory",
+    "out_of_device_memory",
+    "out_of_host_memory",
+    "ur_result_error_out_of",
+    "ze_result_error_out_of",
+    "std::bad_alloc",
+    "bad_alloc",
+    "failed to allocate",
+    "cannot allocate",
+    "vram",
+)
+
+
+def _classify_engine_startup_failure(rc: int | None, stderr_lines: list[str]) -> str:
+    """Build an actionable diagnostic when b70_engine exits before @@READY (never silently swallow OOM)."""
+    tail = [ln.strip() for ln in stderr_lines if ln and ln.strip()][-8:]
+    joined_low = "\n".join(tail).lower()
+    is_oom = any(marker in joined_low for marker in _OOM_STDERR_MARKERS)
+    reason = "out_of_vram" if is_oom else "startup_crash"
+    rc_str = str(rc) if rc is not None else "unknown"
+    msg = f"b70_engine exited before @@READY (rc={rc_str}, reason={reason})"
+    if tail:
+        snippet = " | ".join(tail[-3:])
+        if len(snippet) > 480:
+            snippet = snippet[-480:]
+        msg += f": {snippet}"
+    return msg
+
+
+def _gguf_kv_dims(path: Path) -> dict[str, Any]:
+    """Read GGUF architecture + KV-cache geometry (scalar or per-layer array) for VRAM estimation."""
+    scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    read_u64 = struct.Struct("<Q").unpack_from
+    info: dict[str, Any] = {}
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return info
+        version, _, fields = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            return info
+        pos = 24
+        max_meta_end = min(len(data), 64 * 1024 * 1024)
+        for _ in range(fields):
+            if pos + 12 > max_meta_end:
+                break
+            klen, = read_u64(data, pos)
+            pos += 8
+            if klen > 256 or pos + klen + 4 > max_meta_end:
+                break
+            key_b = data[pos:pos + klen]
+            pos += klen
+            kind, = struct.unpack_from("<I", data, pos)
+            pos += 4
+            is_arr = kind == 9
+            count = 1
+            if is_arr:
+                if pos + 12 > max_meta_end:
+                    break
+                kind, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+            key_s: str | None = None
+            if (key_b == b"general.architecture"
+                    or key_b.endswith((b".block_count", b".embedding_length", b".attention.head_count",
+                                       b".attention.head_count_kv", b".attention.key_length",
+                                       b".attention.value_length", b".attention.key_length_swa",
+                                       b".attention.value_length_swa", b".attention.sliding_window",
+                                       b".attention.sliding_window_pattern", b".attention.shared_kv_layers"))):
+                key_s = key_b.decode("utf-8", errors="replace")
+            if kind == 8:
+                if not is_arr and key_s is not None:
+                    if pos + 8 > max_meta_end:
+                        break
+                    slen, = read_u64(data, pos)
+                    pos += 8
+                    if slen > 4096 or pos + slen > max_meta_end:
+                        break
+                    info[key_s] = data[pos:pos + slen].decode("utf-8", errors="replace")
+                    pos += slen
+                else:
+                    if count > 2_000_000:
+                        break
+                    for _ in range(count):
+                        if pos + 8 > max_meta_end:
+                            return info
+                        slen, = read_u64(data, pos)
+                        if slen > max_meta_end - (pos + 8):
+                            return info
+                        pos += 8 + slen
+            elif kind < len(scalar_sizes) and scalar_sizes[kind]:
+                elem_sz = scalar_sizes[kind]
+                total_sz = count * elem_sz
+                if pos + total_sz > max_meta_end:
+                    break
+                if key_s is not None and kind in _GGUF_INTEGER_KINDS:
+                    fmt = _GGUF_INTEGER_KINDS[kind]
+                    if not is_arr:
+                        info[key_s], = struct.unpack_from(fmt, data, pos)
+                    elif count <= 512:
+                        info[key_s] = [struct.unpack_from(fmt, data, pos + i * elem_sz)[0] for i in range(count)]
+                elif key_s is not None and kind == 7:  # bool or bool array
+                    if not is_arr:
+                        info[key_s] = bool(data[pos])
+                    elif count <= 512:
+                        info[key_s] = [bool(data[pos + i]) for i in range(count)]
+                pos += total_sz
+            else:
+                break
+    return info
+
+
+def _total_gguf_weight_bytes(model_path: Path) -> int:
+    """Sum file size across split GGUF shards (*-00001-of-0000N.gguf) or return single-file size."""
+    try:
+        size = model_path.stat().st_size
+    except OSError:
+        return 0
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", model_path.name, re.IGNORECASE)
+    if not m:
+        return size
+    prefix, _, total_s = m.groups()
+    total = int(total_s)
+    if total <= 1 or total > 64:
+        return size
+    acc = 0
+    for idx in range(1, total + 1):
+        shard = model_path.parent / f"{prefix}-{idx:05d}-of-{total_s}.gguf"
+        try:
+            acc += shard.stat().st_size
+        except OSError:
+            return size
+    return acc
+
+
+def estimate_model_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Estimate per-card VRAM requirement (GiB) from GGUF geometry before spawning b70_engine.
+
+    Returns None when model_path is missing, non-GGUF, or lacks block_count (e.g. unit-test stubs).
+    """
+    path = Path(model_path)
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = _total_gguf_weight_bytes(path)
+        if raw_bytes < 1024:
+            return None
+        meta = _gguf_kv_dims(path)
+    except (OSError, ValueError, struct.error):
+        return None
+    arch = str(meta.get("general.architecture") or "").lower()
+    if not arch:
+        return None
+    n_layers = meta.get(f"{arch}.block_count")
+    if not isinstance(n_layers, int) or n_layers <= 0:
+        return None
+
+    n_heads_raw = meta.get(f"{arch}.attention.head_count", 0)
+    n_embd = meta.get(f"{arch}.embedding_length", 0)
+    kv_heads_raw = meta.get(f"{arch}.attention.head_count_kv", n_heads_raw)
+    default_hd = (n_embd // n_heads_raw) if (isinstance(n_embd, int) and isinstance(n_heads_raw, int) and n_heads_raw > 0) else 128
+    k_len = int(meta.get(f"{arch}.attention.key_length") or default_hd)
+    v_len = int(meta.get(f"{arch}.attention.value_length") or k_len)
+    k_len_swa = int(meta.get(f"{arch}.attention.key_length_swa") or k_len)
+    v_len_swa = int(meta.get(f"{arch}.attention.value_length_swa") or k_len_swa)
+    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
+    swa_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
+    shared_kv = int(meta.get(f"{arch}.attention.shared_kv_layers") or 0)
+    owner_layers = max(1, n_layers - max(0, shared_kv))
+
+    kv_low = (kv or "f16").strip().lower()
+    if kv_low in ("q8", "q8_0", "int8"):
+        bytes_per_elem = 1.0 + (2.0 / 32.0)  # int8 + 1 fp16 scale per 32 elems
+    elif kv_low in ("fp4", "q4", "q4_0"):
+        bytes_per_elem = 0.5 + (2.0 / 32.0)
+    else:
+        bytes_per_elem = 2.0
+
+    tp_n = max(1, int(tp))
+    slots_n = max(1, int(slots))
+    ctx_n = max(1, int(ctx))
+
+    def _is_swa_layer(idx: int) -> bool:
+        if swa_window <= 0:
+            return False
+        if isinstance(swa_pat, list) and idx < len(swa_pat):
+            return bool(swa_pat[idx])
+        if isinstance(swa_pat, int) and swa_pat > 1:
+            return ((idx + 1) % swa_pat) != 0
+        if arch == "gemma4":
+            return ((idx + 1) % 6) != 0
+        return False
+
+    def _kv_heads_for(idx: int) -> int:
+        if isinstance(kv_heads_raw, list) and idx < len(kv_heads_raw):
+            return max(0, int(kv_heads_raw[idx]))
+        return max(0, int(kv_heads_raw or 0))
+
+    # Current mirrored ring reserves 2 * next_pow2(W + 256) rows and only activates for slots==1 & tp==1.
+    mirrored_rows = 0
+    if swa_ring and swa_window > 0 and slots_n == 1 and tp_n == 1:
+        cap = 1
+        while cap < swa_window + 256:
+            cap <<= 1
+        mirrored_rows = 2 * cap
+
+    kv_linear_bytes = 0.0
+    kv_ideal_swa_bytes = 0.0
+    swa_owner_count = 0
+    global_owner_count = 0
+    for l in range(owner_layers):
+        kvh = _kv_heads_for(l)
+        if kvh <= 0:
+            continue
+        is_swa = _is_swa_layer(l)
+        kd = k_len_swa if is_swa else k_len
+        vd = v_len_swa if is_swa else v_len
+        row_bytes = kvh * (kd + vd) * bytes_per_elem
+        if is_swa:
+            swa_owner_count += 1
+            actual_rows = mirrored_rows if (mirrored_rows > 0 and mirrored_rows < ctx_n) else (slots_n * ctx_n)
+            ideal_rows = slots_n * min(ctx_n, swa_window)
+            kv_linear_bytes += actual_rows * row_bytes
+            kv_ideal_swa_bytes += ideal_rows * row_bytes
+        else:
+            global_owner_count += 1
+            kv_linear_bytes += (slots_n * ctx_n) * row_bytes
+            kv_ideal_swa_bytes += (slots_n * ctx_n) * row_bytes
+
+    draft_bytes = 0
+    if draft_path:
+        dp = Path(draft_path)
+        if dp.is_file():
+            draft_bytes = _total_gguf_weight_bytes(dp)
+
+    gib = float(1024 ** 3)
+    weights_gib = (raw_bytes + draft_bytes) / gib
+    kv_gib = kv_linear_bytes / gib
+    ideal_kv_gib = kv_ideal_swa_bytes / gib
+    swa_linear_waste_gib = max(0.0, kv_gib - ideal_kv_gib)
+    workspace_gib = 0.65 + 0.05 * slots_n
+    per_card_weights_gib = weights_gib / tp_n
+    per_card_kv_gib = kv_gib / tp_n
+    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib
+    kv_per_slot_gib = (kv_gib / slots_n) / tp_n
+    return {
+        "arch": arch,
+        "layers": n_layers,
+        "kv_owner_layers": owner_layers,
+        "swa_owner_layers": swa_owner_count,
+        "global_owner_layers": global_owner_count,
+        "swa_window": swa_window,
+        "ctx": ctx_n,
+        "slots": slots_n,
+        "kv": kv_low,
+        "tp": tp_n,
+        "weights_gib": round(weights_gib, 3),
+        "kv_gib": round(kv_gib, 3),
+        "ideal_swa_kv_gib": round(ideal_kv_gib, 3),
+        "swa_linear_waste_gib": round(swa_linear_waste_gib, 3),
+        "workspace_gib": round(workspace_gib, 3),
+        "required_per_card_gib": round(required_gib, 3),
+        "kv_per_slot_per_card_gib": round(kv_per_slot_gib, 4),
+    }
+
+
+def _parse_vram_budget_gib_from_env(env: Mapping[str, str]) -> float | None:
+    """Resolve an explicit per-card VRAM budget (GiB) from B70_VRAM_BUDGET_MIB or B70_VRAM_CAP_MIB."""
+    for name in ("B70_VRAM_BUDGET_MIB", "B70_VRAM_CAP_MIB"):
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            continue
+        first = raw.split(",")[0].strip()
+        try:
+            mib = float(first)
+        except ValueError:
+            continue
+        if math.isfinite(mib) and mib > 0:
+            return mib / 1024.0
+    return None
+
+
+def check_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    vram_budget_gib: float | None = None,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Verify estimated per-card VRAM fits vram_budget_gib; raise VramBudgetExceededError if not."""
+    est = estimate_model_vram_budget(
+        model_path, ctx=ctx, slots=slots, kv=kv, tp=tp, swa_ring=swa_ring, draft_path=draft_path,
+    )
+    if est is None:
+        return None
+    if vram_budget_gib is None:
+        return est
+    budget = float(vram_budget_gib)
+    est["available_per_card_gib"] = round(budget, 3)
+    per_slot = est["kv_per_slot_per_card_gib"] + 0.05
+    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65)
+    max_fit = max(0, int(headroom // per_slot)) if per_slot > 0 and headroom > 0 else 0
+    est["max_fitting_slots"] = max_fit
+    if est["required_per_card_gib"] > budget:
+        waste_note = (
+            f" (SWA linear allocation adds +{est['swa_linear_waste_gib']:.2f} GiB over bounded window={est['swa_window']})"
+            if est["swa_linear_waste_gib"] >= 0.25 else ""
+        )
+        raise VramBudgetExceededError(
+            f"Pre-load VRAM budget exceeded for {est['arch']}: need ~{est['required_per_card_gib']:.2f} GiB/card "
+            f"(weights={est['weights_gib']:.2f} GiB, kv={est['kv_gib']:.2f} GiB for {slots}x{ctx} {est['kv']}, "
+            f"workspace={est['workspace_gib']:.2f} GiB) > available {budget:.2f} GiB/card; "
+            f"estimated max fitting slots={max_fit}{waste_note}",
+            estimate=est,
+        )
+    return est
+
+
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
@@ -8913,12 +9251,28 @@ class EngineWorker:
         self.ready = False
         self._startup_cancel = startup_cancel
         _check_startup(startup_cancel)
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        preflight_mode = (proc_env.get("B70_VRAM_PREFLIGHT") or "auto").strip().lower()
+        if preflight_mode not in ("0", "false", "off", "no"):
+            budget_gib = _parse_vram_budget_gib_from_env(proc_env)
+            if budget_gib is not None:
+                check_vram_budget(
+                    gguf,
+                    ctx=ctx,
+                    slots=self.slots,
+                    kv=kv,
+                    tp=self.requested_tp,
+                    vram_budget_gib=budget_gib,
+                    swa_ring=_env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False),
+                    draft_path=draft or None,
+                )
         self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stderr=subprocess.PIPE,
             env=proc_env,
             text=False,
             bufsize=0,
@@ -8926,6 +9280,7 @@ class EngineWorker:
             # must stay alive to finish queued work and accept its Q command cleanly.
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
         )
+        self._start_stderr_tee()
         try:
             assert self.proc.stdin and self.proc.stdout
             self._in_fd = self.proc.stdin.fileno()
@@ -8951,13 +9306,46 @@ class EngineWorker:
                 print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
             raise
 
+    def _start_stderr_tee(self) -> None:
+        """Forward child stderr live to sys.stderr while retaining a bounded tail for OOM/crash diagnostics."""
+        err_stream = getattr(self.proc, "stderr", None)
+        if err_stream is None or not callable(getattr(err_stream, "readline", None)):
+            return
+        tail = self._stderr_tail
+
+        def _pump() -> None:
+            try:
+                while True:
+                    raw = err_stream.readline()
+                    if not isinstance(raw, (bytes, bytearray)) or not raw:
+                        break
+                    text = raw.decode("utf-8", errors="replace")
+                    tail.append(text.rstrip("\r\n"))
+                    with suppress(Exception):
+                        sys.stderr.write(text)
+                        sys.stderr.flush()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_pump, name=f"engine-stderr-{self.card_spec}", daemon=True)
+        self._stderr_thread = t
+        t.start()
+
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
         self._supports_park = False
+        self.supports_logprobs = False
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
-                raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
+                rc = self.proc.poll()
+                if rc is None and callable(getattr(self.proc, "wait", None)):
+                    with suppress(Exception):
+                        rc = self.proc.wait(timeout=2.0)
+                if self._stderr_thread is not None:
+                    with suppress(Exception):
+                        self._stderr_thread.join(timeout=0.5)
+                raise RuntimeError(_classify_engine_startup_failure(rc, list(self._stderr_tail)))
             line = raw_line.decode("utf-8", errors="replace").strip()
             fields = line.split()
             if fields and fields[0] == "@@CAP":
@@ -8976,6 +9364,7 @@ class EngineWorker:
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
+                self.supports_logprobs = self.capabilities.get("logprobs") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
@@ -10779,11 +11168,15 @@ class EngineWorker:
             self._close_stdout_deferred = True
             return
         stdout = getattr(self.proc, "stdout", None)
+        stderr = getattr(self.proc, "stderr", None)
         if reaped:
             self._close_stdout_deferred = False
             if stdout is not None:
                 with suppress(Exception):
                     stdout.close()
+            if stderr is not None and stderr is not sys.stderr:
+                with suppress(Exception):
+                    stderr.close()
         with self._abort_lock:
             abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
             self._abort_r = self._abort_w = None
@@ -12101,6 +12494,36 @@ class ContinuousBatchScheduler:
                 "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
             }
 
+    def slot_states(self, *, model_name: str = "", replica_index: int = 0,
+                    id_offset: int = 0) -> list[dict[str, Any]]:
+        """Return llama-server-compatible per-slot telemetry snapshot under the scheduler lock."""
+        n_slots = max(1, int(getattr(self.worker, "slots", 1)))
+        n_ctx = int(getattr(self.worker, "ctx", 0))
+        spec_on = bool(getattr(self.worker, "wide_mtp", False) or getattr(self.worker, "mtp", 0) > 0)
+        with self._cond:
+            active_snap = {slot: (req.pos, req.phase, req.gen_count, req.max_tokens)
+                           for slot, req in self._active.items()}
+        out: list[dict[str, Any]] = []
+        for s in range(n_slots):
+            info = active_snap.get(s)
+            is_proc = info is not None
+            pos, phase, gen_count, max_tok = info if info is not None else (0, "idle", 0, -1)
+            out.append({
+                "id": id_offset + s,
+                "id_task": s if is_proc else -1,
+                "n_ctx": n_ctx,
+                "speculative": spec_on,
+                "is_processing": is_proc,
+                "state": 1 if is_proc else 0,
+                "pos": pos,
+                "phase": phase,
+                "generated_tokens": gen_count,
+                "replica": replica_index,
+                "model": model_name,
+                "params": {"n_predict": max_tok if is_proc else -1},
+            })
+        return out
+
     def close(self) -> None:
         with self._cond:
             self._stopped = True
@@ -12531,6 +12954,39 @@ class ReplicaPool:
             **({"host_cache_budget": host_cache_budget_payload}
                if host_cache_budget_payload is not None else {}),
         }
+
+    def slots_snapshot(self, model_name: str = "") -> list[dict[str, Any]]:
+        """Aggregate llama-server-compatible /slots entries across all replicas."""
+        slots_out: list[dict[str, Any]] = []
+        offset = 0
+        with self.lock:
+            reps = list(self.replicas)
+        for r in reps:
+            n_slots = max(1, int(getattr(r.engine, "slots", 1)))
+            if r.scheduler is not None and callable(getattr(r.scheduler, "slot_states", None)):
+                slots_out.extend(r.scheduler.slot_states(model_name=model_name, replica_index=r.index,
+                                                         id_offset=offset))
+            else:
+                busy = r.in_flight > 0
+                spec_on = bool(getattr(r.engine, "mtp", 0) > 0 or getattr(r.engine, "dflash_spec", 0) > 0)
+                for s in range(n_slots):
+                    is_proc = busy and s == 0
+                    slots_out.append({
+                        "id": offset + s,
+                        "id_task": 0 if is_proc else -1,
+                        "n_ctx": int(getattr(r.engine, "ctx", 0)),
+                        "speculative": spec_on,
+                        "is_processing": is_proc,
+                        "state": 1 if is_proc else 0,
+                        "pos": 0,
+                        "phase": "processing" if is_proc else "idle",
+                        "generated_tokens": 0,
+                        "replica": r.index,
+                        "model": model_name,
+                        "params": {"n_predict": -1},
+                    })
+            offset += n_slots
+        return slots_out
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
         engine = replica.engine
@@ -15601,6 +16057,120 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
     return event
 
 
+def _llama_timings_obj(
+    clock: _GenerationClock,
+    prompt_tokens: int,
+    eval_count: int,
+    cached_tokens: int | None,
+    native_prefill: bool,
+    observer: _PrefillObserver | None = None,
+) -> dict[str, Any]:
+    """Build a llama.cpp-compatible `timings` object strictly from observed clock timestamps."""
+    end = clock.end if clock.end is not None else time.perf_counter_ns()
+    cache_n = int(cached_tokens or 0)
+    prompt_n = max(0, int(prompt_tokens) - cache_n)
+    out: dict[str, Any] = {
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "predicted_n": max(0, int(eval_count)),
+    }
+    if clock.gen_start is None:
+        return out
+    boundary = clock.prefill_end if native_prefill and clock.prefill_end is not None else clock.first_token
+    if boundary is not None and clock.gen_start <= boundary <= end:
+        prompt_ms = (boundary - clock.gen_start) / 1_000_000.0
+        receipt = observer.receipt if observer is not None else None
+        if receipt is not None:
+            fed_words = receipt[0].split()
+            if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(prompt_tokens).encode()]:
+                w_ns = _worker_ns(fed_words[3])
+                if w_ns > 0:
+                    prompt_ms = w_ns / 1_000_000.0
+        out["prompt_ms"] = round(prompt_ms, 4)
+        if prompt_n > 0 and prompt_ms > 0.0:
+            out["prompt_per_token_ms"] = round(prompt_ms / prompt_n, 4)
+            out["prompt_per_second"] = round(prompt_n * 1000.0 / prompt_ms, 4)
+        pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
+        pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
+        if eval_count > 0:
+            out["predicted_ms"] = round(pred_ms, 4)
+            if pred_ms > 0.0:
+                out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
+                out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
+    return out
+
+
+def _parse_logprobs_request(req: Mapping[str, Any], *, is_chat: bool) -> tuple[bool, int]:
+    """Validate OpenAI logprobs / top_logprobs parameters cleanly across chat and text completions."""
+    raw_lp = req.get("logprobs")
+    raw_top = req.get("top_logprobs")
+    if is_chat:
+        if raw_lp is not None and type(raw_lp) is not bool:
+            raise ChatRequestError("logprobs must be a boolean for /v1/chat/completions")
+        want = bool(raw_lp)
+        if raw_top is not None:
+            if type(raw_top) is not int or not 0 <= raw_top <= 20:
+                raise ChatRequestError("top_logprobs must be an integer between 0 and 20")
+            if not want:
+                raise ChatRequestError("top_logprobs requires logprobs=true")
+            return True, raw_top
+        return want, 0
+    # /v1/completions accepts null, bool, or integer 0..5.
+    if raw_lp is None or raw_lp is False:
+        return False, 0
+    if raw_lp is True:
+        return True, 1
+    if type(raw_lp) is int and 0 <= raw_lp <= 5:
+        return True, raw_lp
+    raise ChatRequestError("logprobs must be an integer between 0 and 5 (or boolean/null) for /v1/completions")
+
+
+def _format_openai_logprobs(
+    records: list[dict[str, Any]],
+    *,
+    is_chat: bool,
+) -> dict[str, Any]:
+    """Format observed per-token logprob records into OpenAI chat or text-completion schema."""
+    if is_chat:
+        content = []
+        for rec in records:
+            tok_str = str(rec.get("token", ""))
+            top_list = [
+                {
+                    "token": str(t.get("token", "")),
+                    "logprob": float(t.get("logprob", 0.0)),
+                    "bytes": list(str(t.get("token", "")).encode("utf-8")),
+                }
+                for t in (rec.get("top_logprobs") or ())
+            ]
+            content.append({
+                "token": tok_str,
+                "logprob": float(rec.get("logprob", 0.0)),
+                "bytes": list(tok_str.encode("utf-8")),
+                "top_logprobs": top_list,
+            })
+        return {"content": content}
+    tokens: list[str] = []
+    token_logprobs: list[float] = []
+    top_logprobs: list[dict[str, float]] = []
+    text_offset: list[int] = []
+    offset = 0
+    for rec in records:
+        tok_str = str(rec.get("token", ""))
+        tokens.append(tok_str)
+        token_logprobs.append(float(rec.get("logprob", 0.0)))
+        top_map = {str(t.get("token", "")): float(t.get("logprob", 0.0)) for t in (rec.get("top_logprobs") or ())}
+        top_logprobs.append(top_map)
+        text_offset.append(offset)
+        offset += len(tok_str)
+    return {
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    }
+
+
 _GENERATION_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages",
     "/api/chat", "/api/generate", "/v1/translate/live",
@@ -17294,6 +17864,33 @@ def make_http_handler(
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
                 return
+            if path == "/slots":
+                if registry is not None:
+                    entries_slots: list[dict[str, Any]] = []
+                    offset = 0
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    for ent in entries_list:
+                        if ent.state == "ready" and ent.pool is not None and callable(getattr(ent.pool, "slots_snapshot", None)):
+                            snap = ent.pool.slots_snapshot(model_name=ent.spec.id)
+                            for item in snap:
+                                item["id"] = offset
+                                offset += 1
+                            entries_slots.extend(snap)
+                    self._json(200, entries_slots)
+                    return
+                if callable(getattr(pool, "slots_snapshot", None)):
+                    self._json(200, pool.slots_snapshot(model_name=model_name))
+                else:
+                    n_slots = max(1, int(getattr(primary_eng, "slots", 1)))
+                    self._json(200, [{
+                        "id": s, "id_task": -1, "n_ctx": int(getattr(primary_eng, "ctx", 0)),
+                        "speculative": bool(getattr(primary_eng, "mtp", 0) > 0),
+                        "is_processing": False, "state": 0, "pos": 0, "phase": "idle",
+                        "generated_tokens": 0, "replica": 0, "model": model_name,
+                        "params": {"n_predict": -1},
+                    } for s in range(n_slots)])
+                return
             if registry is not None and path in ("/health", "/v1/models", "/api/tags"):
                 self._studio_get(path)
                 return
@@ -18226,7 +18823,10 @@ def make_http_handler(
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
+            tokenize_ep = path == "/tokenize"
+            apply_template_ep = path == "/apply-template"
             if not (ollama or anthropic or responses or transcription or speech or checkpoint
+                    or tokenize_ep or apply_template_ep
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
@@ -18301,6 +18901,83 @@ def make_http_handler(
                 if checkpoint:
                     self._checkpoint(req)
                     return
+                if tokenize_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Tokenize request exceeds 4 MiB"))
+                        return
+                    content = req.get("content") if "content" in req else req.get("text")
+                    if not isinstance(content, str):
+                        raise ChatRequestError("content must be a string")
+                    add_special = _parse_strict_bool(req.get("add_special", False), "add_special")
+                    parse_special = _parse_strict_bool(req.get("parse_special", True), "parse_special")
+                    with_pieces = _parse_strict_bool(req.get("with_pieces", False), "with_pieces")
+                    tok_use = tok
+                    eng_use = primary_eng
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "server_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                    if isinstance(tok_use, NativeEngineTokenizer):
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special), worker=eng_use)
+                    else:
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special))
+                    if with_pieces:
+                        items = []
+                        for tid in ids:
+                            raw_p = tok_use.piece_bytes(tid) if callable(getattr(tok_use, "piece_bytes", None)) else b""
+                            items.append({"id": int(tid), "piece": raw_p.decode("utf-8", errors="replace")})
+                        self._json(200, {"tokens": items}, route_hdrs)
+                    else:
+                        self._json(200, {"tokens": [int(t) for t in ids]}, route_hdrs)
+                    return
+                if apply_template_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Apply-template request exceeds 4 MiB"))
+                        return
+                    tpl_msgs = req.get("messages")
+                    if not isinstance(tpl_msgs, list) or any(not isinstance(m, dict) for m in tpl_msgs):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    add_gen = _parse_strict_bool(req.get("add_generation_prompt", True), "add_generation_prompt")
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        mname_use = ent_t.spec.id
+                        arch_use = (ent_t.pool.primary.engine.arch if ent_t.pool is not None
+                                    else gguf_architecture(ent_t.spec.model_path)) or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    tp_helper = ToolPrompt(dialect_use, tpl_use)
+                    prep_msgs = tp_helper.prepare(req, tpl_msgs, arch=arch_use, native=False)
+                    en_think = _resolve_thinking(arch_use, req, mname_use)
+                    segs, _, _ = format_chat_segments(
+                        arch_use, prep_msgs, mname_use, enable_thinking=en_think,
+                        reasoning_effort=req.get("reasoning_effort"),
+                        qwen35_chat_framing=framing_use or "preserve",
+                    )
+                    segs = tp_helper.segments(segs)
+                    rendered = "".join(t for t, _ in segs)
+                    if not add_gen:
+                        for tail_marker in ("<|im_start|>assistant\n", "<|turn>model\n",
+                                            "<start_of_turn>model\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"):
+                            if rendered.endswith(tail_marker):
+                                rendered = rendered[:-len(tail_marker)]
+                                break
+                    self._json(200, {"prompt": rendered}, route_hdrs)
+                    return
                 if registry is not None:  # Before the session ID, so that its errors carry the routing headers.
                     routed = self._studio_route(path, req, route_hdrs)
                     if routed is None:
@@ -18343,6 +19020,11 @@ def make_http_handler(
                     if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
                         raise ChatRequestError("Only n=1 is supported")
                     req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                    want_logprobs, top_logprobs_n = _parse_logprobs_request(
+                        req, is_chat=(path == "/v1/chat/completions")
+                    )
+                if ollama or anthropic or responses:
+                    want_logprobs, top_logprobs_n = False, 0
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
                     if registry is None:
@@ -18684,6 +19366,11 @@ def make_http_handler(
                     sampling = validate_sampling(replica)
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
+                if want_logprobs and not getattr(eng, "supports_logprobs", False):
+                    lp_issue = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                    if strict_params:
+                        raise UnsupportedInput(lp_issue)
+                    add_warning(lp_issue)
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
                 vision_meta_obj, vision_hdrs = _build_http_vision_telemetry(registered_pics)
                 if vision_hdrs:
@@ -18883,6 +19570,20 @@ def make_http_handler(
                         t_out["ttft_ms"] = round((clock.first_token - clock.request_start) / 1_000_000.0, 4)
                     return t_out
 
+                def llama_timings(completed: int) -> dict[str, Any]:
+                    native_prefill = (replica.scheduler is None or json_cmd is not None or bool(images)
+                                      or (sampling is not None
+                                          and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
+                    return _llama_timings_obj(clock, len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def _resolve_logprobs_payload() -> dict[str, Any] | None:
+                    if not want_logprobs or not getattr(eng, "supports_logprobs", False):
+                        return None
+                    recs = getattr(eng, "last_token_logprobs", None)
+                    if not isinstance(recs, list):
+                        return None
+                    return _format_openai_logprobs(recs, is_chat=is_chat)
+
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
                         "prompt_tokens": len(prompt_ids),
@@ -19081,13 +19782,17 @@ def make_http_handler(
                                 "model": model_name,
                                 "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                             }
+                        if want_logprobs:
+                            end_ev["choices"][0]["logprobs"] = _resolve_logprobs_payload()
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        lt = llama_timings(gen_n)
                         if is_chat and vision_meta_obj:
                             end_ev["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                end_ev["timings"] = vt
+                                lt.update(vt)
+                        end_ev["timings"] = lt
                         if stream_warning:
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
@@ -19218,36 +19923,44 @@ def make_http_handler(
                                                                reasoning_tokens=reasoning_tokens.count),
                                        extra_headers=extra_hdrs)
                             return
+                        chat_choice: dict[str, Any] = {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            chat_choice["logprobs"] = _resolve_logprobs_payload()
                         chat_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "chat.completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "message": msg,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [chat_choice],
                             "usage": usage_obj,
+                            "timings": llama_timings(gen_n),
                         }
                         if vision_meta_obj:
                             chat_resp["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                chat_resp["timings"] = vt
+                                chat_resp["timings"].update(vt)
                         self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
+                        comp_choice: dict[str, Any] = {
+                            "index": 0,
+                            "text": full_text,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            comp_choice["logprobs"] = _resolve_logprobs_payload()
                         self._json(200, {
                             "id": cid,
                             "object": "text_completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "text": full_text,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [comp_choice],
                             "usage": usage_obj,
+                            "timings": llama_timings(gen_n),
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))

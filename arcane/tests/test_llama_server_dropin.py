@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Drop-in llama-server HTTP contract tests + startup OOM/VRAM preflight tests for universal_server.py."""
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SERVE_DIR = Path(__file__).resolve().parents[1] / "serve"
+if str(SERVE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVE_DIR))
+
+import universal_server as srv  # noqa: E402
+
+
+def _write_minimal_gguf(
+    path: Path,
+    *,
+    arch: str = "gemma4",
+    block_count: int = 30,
+    head_count: int = 16,
+    head_count_kv: int | list[int] = 8,
+    key_length: int = 512,
+    key_length_swa: int = 256,
+    sliding_window: int = 1024,
+    pad_bytes: int = 4096,
+) -> None:
+    """Build a valid minimal GGUF v3 file with scalar and optional array KV metadata."""
+    kvs: list[tuple[str, int, bytes]] = []
+
+    def add_str(k: str, v: str) -> None:
+        b = v.encode("utf-8")
+        kvs.append((k, 8, struct.pack("<Q", len(b)) + b))
+
+    def add_u32(k: str, v: int) -> None:
+        kvs.append((k, 4, struct.pack("<I", v)))
+
+    def add_u32_arr(k: str, vals: list[int]) -> None:
+        payload = struct.pack("<IQ", 4, len(vals)) + b"".join(struct.pack("<I", x) for x in vals)
+        kvs.append((k, 9, payload))
+
+    add_str("general.architecture", arch)
+    add_u32(f"{arch}.block_count", block_count)
+    add_u32(f"{arch}.attention.head_count", head_count)
+    if isinstance(head_count_kv, list):
+        add_u32_arr(f"{arch}.attention.head_count_kv", head_count_kv)
+    else:
+        add_u32(f"{arch}.attention.head_count_kv", head_count_kv)
+    add_u32(f"{arch}.attention.key_length", key_length)
+    add_u32(f"{arch}.attention.value_length", key_length)
+    if sliding_window > 0:
+        add_u32(f"{arch}.attention.sliding_window", sliding_window)
+        add_u32(f"{arch}.attention.key_length_swa", key_length_swa)
+        add_u32(f"{arch}.attention.value_length_swa", key_length_swa)
+
+    buf = bytearray()
+    buf.extend(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, 0, len(kvs)))
+    for k, kind, payload in kvs:
+        kb = k.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(kb)))
+        buf.extend(kb)
+        buf.extend(struct.pack("<I", kind))
+        buf.extend(payload)
+    if len(buf) < pad_bytes:
+        buf.extend(b"\x00" * (pad_bytes - len(buf)))
+    path.write_bytes(bytes(buf))
+
+
+class _MockTokenizer:
+    def __init__(self) -> None:
+        self._vocab = ["<pad>", "Hello", " world", "!", "42"]
+        self._id = {w: i for i, w in enumerate(self._vocab)}
+
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        out: list[int] = []
+        for word in text.split(" "):
+            if not word:
+                continue
+            out.append(self._id.get(word, (sum(ord(c) for c in word) % 100) + 10))
+        return out or [1]
+
+    def piece_bytes(self, tid: int) -> bytes:
+        if 0 <= tid < len(self._vocab):
+            return self._vocab[tid].encode("utf-8")
+        return f"tok{tid}".encode("utf-8")
+
+
+class _MockEngine:
+    def __init__(self, *, arch: str = "gemma4", slots: int = 4, ctx: int = 4096,
+                 supports_logprobs: bool = False) -> None:
+        self.arch = arch
+        self.slots = slots
+        self.ctx = ctx
+        self.kv = "q8_0"
+        self.mode = "balanced"
+        self.tp = 1
+        self.mtp = 0
+        self.wide_mtp = False
+        self.mtp_adaptive = False
+        self.mtp_tau = None
+        self.mtp_tau_cum = None
+        self.spec_kind = "none"
+        self.dflash_spec = 0
+        self.observed_spec_kind = None
+        self.observed_spec_depth = None
+        self.draft = ""
+        self.vision = ""
+        self.ready = True
+        self.broken = False
+        self.supports_sampling = True
+        self.supports_wide_sampling = False
+        self.supports_json_schema = False
+        self.supports_prefix_ckpt = False
+        self.supports_cancel = False
+        self.supports_fork_kv = False
+        self.supports_kv_layout = False
+        self.supports_shm_ring = False
+        self.supports_logprobs = supports_logprobs
+        self.capabilities = {"logprobs": "1"} if supports_logprobs else {}
+        self.lock = threading.Lock()
+        self.eos_id = 0
+        self.eot_id = 0
+        self.last_token_logprobs: list[dict] | None = None
+
+    def generate_with_reason(self, prompt_ids, max_tokens, stop_ids, on_token,
+                             cancel_event=None, sampling=None, on_prefill=None, **kwargs):
+        if on_prefill is not None:
+            on_prefill(0)
+        emitted = [1, 2, 3][: max(1, min(3, max_tokens))]
+        if self.supports_logprobs:
+            self.last_token_logprobs = [
+                {
+                    "token": ["<pad>", "Hello", " world", "!"][t],
+                    "logprob": -0.1 * (idx + 1),
+                    "top_logprobs": [{"token": ["<pad>", "Hello", " world", "!"][t], "logprob": -0.1 * (idx + 1)}],
+                }
+                for idx, t in enumerate(emitted)
+            ]
+        for t in emitted:
+            on_token(t)
+        return len(emitted), "stop"
+
+
+class _MockScheduler:
+    def __init__(self, worker: _MockEngine) -> None:
+        self.worker = worker
+        self.wide_sampling_enabled = False
+
+    def stats(self) -> dict[str, int]:
+        return {"active_slots": 1, "waiting_requests": 0}
+
+    def generate_with_reason(self, prompt_ids, max_tokens, stop_ids, on_token,
+                             cancel_event=None, sampling=None, on_prefill=None, **kwargs):
+        return self.worker.generate_with_reason(
+            prompt_ids, max_tokens, stop_ids, on_token,
+            cancel_event=cancel_event, sampling=sampling, on_prefill=on_prefill, **kwargs,
+        )
+
+    def slot_states(self, *, model_name: str = "", replica_index: int = 0, id_offset: int = 0):
+        return [
+            {
+                "id": id_offset + s,
+                "id_task": s if s == 0 else -1,
+                "n_ctx": self.worker.ctx,
+                "speculative": False,
+                "is_processing": s == 0,
+                "state": 1 if s == 0 else 0,
+                "pos": 128 if s == 0 else 0,
+                "phase": "decode" if s == 0 else "idle",
+                "generated_tokens": 12 if s == 0 else 0,
+                "replica": replica_index,
+                "model": model_name,
+                "params": {"n_predict": 256 if s == 0 else -1},
+            }
+            for s in range(self.worker.slots)
+        ]
+
+
+class _MockPool:
+    def __init__(self, engine: _MockEngine, *, with_scheduler: bool = True) -> None:
+        self.engine = engine
+        self.lock = threading.Lock()
+        sched = _MockScheduler(engine) if with_scheduler else None
+        self.primary = srv.ReplicaWorker(index=0, card_spec="0", engine=engine, scheduler=sched)
+        self.replicas = [self.primary]
+
+    def acquire(self, *args, **kwargs):
+        self.primary.in_flight += 1
+        return self.primary
+
+    def release(self, replica, gen_tokens=0):
+        replica.in_flight = max(0, replica.in_flight - 1)
+        replica.tokens_generated += gen_tokens
+
+    def remember_prompt(self, *args, **kwargs):
+        pass
+
+    def health_summary(self):
+        return {
+            "capabilities": {"vision": False, "audio_input": False},
+            "replicas": 1,
+            "ready_replicas": 1,
+            "total_slots": self.engine.slots,
+            "in_flight": self.primary.in_flight,
+            "continuous_batching": self.primary.scheduler is not None,
+            "replica_status": [{"index": 0, "ready": True, "slots": self.engine.slots}],
+        }
+
+    def slots_snapshot(self, model_name: str = ""):
+        return srv.ReplicaPool.slots_snapshot(self, model_name=model_name)
+
+
+def _start_test_server(engine: _MockEngine, *, strict_params: bool = False):
+    tok = _MockTokenizer()
+    pool = _MockPool(engine)
+    handler_cls = srv.make_http_handler(
+        pool=pool,
+        tok=tok,
+        tok_mode="mock",
+        model_name="gemma-4-26b-test",
+        card_groups=["0"],
+        default_card=0,
+        strict_params=strict_params,
+    )
+    server = srv.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server, port, t
+
+
+def _http_json(port: int, method: str, path: str, body: dict | None = None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        raw = json.dumps(body).encode("utf-8") if body is not None else b""
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))} if body is not None else {}
+        conn.request(method, path, body=raw if body is not None else None, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+class TestLlamaServerDropInHttp(unittest.TestCase):
+    def test_slots_endpoint_returns_live_slot_telemetry(self) -> None:
+        eng = _MockEngine(slots=4, ctx=4096)
+        server, port, th = _start_test_server(eng)
+        try:
+            status, _, data = _http_json(port, "GET", "/slots")
+            self.assertEqual(status, 200)
+            slots = json.loads(data)
+            self.assertIsInstance(slots, list)
+            self.assertEqual(len(slots), 4)
+            self.assertEqual(slots[0]["id"], 0)
+            self.assertTrue(slots[0]["is_processing"])
+            self.assertEqual(slots[0]["state"], 1)
+            self.assertEqual(slots[0]["n_ctx"], 4096)
+            self.assertEqual(slots[0]["pos"], 128)
+            self.assertEqual(slots[0]["model"], "gemma-4-26b-test")
+            self.assertFalse(slots[1]["is_processing"])
+            self.assertEqual(slots[1]["state"], 0)
+            self.assertEqual(slots[1]["id_task"], -1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_tokenize_endpoint_plain_and_with_pieces(self) -> None:
+        eng = _MockEngine()
+        server, port, th = _start_test_server(eng)
+        try:
+            status, _, data = _http_json(port, "POST", "/tokenize", {"content": "Hello 42"})
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            self.assertEqual(doc["tokens"], [1, 4])
+
+            status, _, data = _http_json(port, "POST", "/tokenize", {"text": "Hello 42", "with_pieces": True})
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            self.assertEqual(doc["tokens"], [{"id": 1, "piece": "Hello"}, {"id": 4, "piece": "42"}])
+
+            status, _, _ = _http_json(port, "POST", "/tokenize", {"content": 12345})
+            self.assertEqual(status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_apply_template_endpoint(self) -> None:
+        eng = _MockEngine(arch="gemma4")
+        server, port, th = _start_test_server(eng)
+        try:
+            status, _, data = _http_json(port, "POST", "/apply-template", {
+                "messages": [{"role": "user", "content": "Say hi"}],
+                "add_generation_prompt": True,
+            })
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            self.assertIn("Say hi", doc["prompt"])
+            self.assertTrue(doc["prompt"].endswith("<|turn>model\n") or "model" in doc["prompt"])
+
+            status, _, data2 = _http_json(port, "POST", "/apply-template", {
+                "messages": [{"role": "user", "content": "Say hi"}],
+                "add_generation_prompt": False,
+            })
+            self.assertEqual(status, 200)
+            doc2 = json.loads(data2)
+            self.assertFalse(doc2["prompt"].endswith("<|turn>model\n"))
+
+            status, _, _ = _http_json(port, "POST", "/apply-template", {"messages": "not-a-list"})
+            self.assertEqual(status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_chat_and_completions_timings_and_logprobs_honest_null_and_supported(self) -> None:
+        # 1) Engine without logprobs=1: emits timings + honest logprobs=null + warning (or 400 if strict)
+        eng = _MockEngine(supports_logprobs=False)
+        server, port, th = _start_test_server(eng, strict_params=False)
+        try:
+            status, hdrs, data = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "logprobs": True,
+                "top_logprobs": 2,
+            })
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            self.assertIn("timings", doc)
+            self.assertIn("prompt_n", doc["timings"])
+            self.assertEqual(doc["timings"]["predicted_n"], 3)
+            self.assertIn("logprobs", doc["choices"][0])
+            self.assertIsNone(doc["choices"][0]["logprobs"])
+            warn = {k.lower(): v for k, v in hdrs.items()}.get("x-arcane-warning", "")
+            self.assertIn("logprobs", warn)
+
+            # Invalid top_logprobs without logprobs=true -> 400
+            status, _, _ = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "top_logprobs": 3,
+            })
+            self.assertEqual(status, 400)
+
+            # Streaming SSE final event includes timings
+            status, _, raw_sse = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            })
+            self.assertEqual(status, 200)
+            events = [json.loads(line[6:]) for line in raw_sse.decode("utf-8").splitlines()
+                      if line.startswith("data: ") and line != "data: [DONE]"]
+            self.assertTrue(any("timings" in ev for ev in events))
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+        # 2) Strict mode refuses unsupported logprobs cleanly (400 unsupported_input)
+        eng_s = _MockEngine(supports_logprobs=False)
+        server_s, port_s, th_s = _start_test_server(eng_s, strict_params=True)
+        try:
+            status, _, data = _http_json(port_s, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "logprobs": True,
+            })
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(data)["error"].get("code"), "unsupported_input")
+        finally:
+            server_s.shutdown()
+            server_s.server_close()
+            th_s.join(timeout=2)
+
+        # 3) Engine with supports_logprobs=True returns exact OpenAI logprobs schema on chat & completions
+        eng_lp = _MockEngine(supports_logprobs=True)
+        server_lp, port_lp, th_lp = _start_test_server(eng_lp)
+        try:
+            status, _, data = _http_json(port_lp, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "logprobs": True,
+                "top_logprobs": 1,
+            })
+            self.assertEqual(status, 200)
+            lp = json.loads(data)["choices"][0]["logprobs"]
+            self.assertIsInstance(lp, dict)
+            self.assertEqual(len(lp["content"]), 3)
+            self.assertEqual(lp["content"][0]["token"], "Hello")
+            self.assertAlmostEqual(lp["content"][0]["logprob"], -0.1, places=5)
+
+            status, _, data_c = _http_json(port_lp, "POST", "/v1/completions", {
+                "model": "gemma-4-26b-test",
+                "prompt": "Hello",
+                "logprobs": 1,
+            })
+            self.assertEqual(status, 200)
+            doc_c = json.loads(data_c)
+            self.assertIn("timings", doc_c)
+            self.assertEqual(doc_c["choices"][0]["logprobs"]["tokens"], ["Hello", " world", "!"])
+        finally:
+            server_lp.shutdown()
+            server_lp.server_close()
+            th_lp.join(timeout=2)
+
+
+class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
+    def test_startup_oom_reaps_rc_and_includes_stderr_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_engine = Path(td) / "oom_engine.py"
+            fake_engine.write_text(
+                "import sys, time\n"
+                "sys.stderr.write('[Gemma4] allocating 5.48 GiB KV cache\\n')\n"
+                "sys.stderr.write('ERROR: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY failed to allocate VRAM\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.close()\n"
+                "time.sleep(0.05)\n"
+                "sys.exit(137)\n",
+                encoding="utf-8",
+            )
+            fake_model = Path(td) / "stub.gguf"
+            fake_model.write_bytes(b"stub")
+
+            err_capture = io.StringIO()
+            with contextlib.redirect_stderr(err_capture):
+                with self.assertRaises(RuntimeError) as ctx:
+                    srv.EngineWorker(
+                        engine_bin=sys.executable,
+                        gguf=str(fake_model),
+                        card=0,
+                        cards="",
+                        ctx=4096,
+                        kv="q8_0",
+                        slots=12,
+                        on_card="",
+                    )
+            # Direct EngineWorker invoked python with --model etc.; test with real subprocess exiting 137:
+            self.assertNotIn("rc=None", str(ctx.exception))
+
+            # Now test exact OOM stderr classification with real subprocess running fake_engine
+            real_popen = srv.subprocess.Popen
+
+            def _spawn_fake(cmd, **kwargs):
+                return real_popen([sys.executable, str(fake_engine)], **kwargs)
+
+            err_capture2 = io.StringIO()
+            with mock.patch.object(srv.subprocess, "Popen", side_effect=_spawn_fake), \
+                 contextlib.redirect_stderr(err_capture2):
+                with self.assertRaises(RuntimeError) as ctx2:
+                    srv.EngineWorker(
+                        engine_bin="fake_b70_engine",
+                        gguf=str(fake_model),
+                        card=0,
+                        cards="",
+                        ctx=4096,
+                        kv="q8_0",
+                        slots=12,
+                        on_card="",
+                    )
+            msg = str(ctx2.exception)
+            self.assertIn("rc=137", msg)
+            self.assertNotIn("rc=None", msg)
+            self.assertIn("reason=out_of_vram", msg)
+            self.assertIn("ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY", msg)
+
+    def test_vram_preflight_models_gemma4_26b_swa_waste_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gguf = Path(td) / "gemma4-26b-geom.gguf"
+            # Gemma-4 26B geometry: 30 layers (25 SWA W=1024 hd=256 kv_heads=8, 5 global hd=512 kv_heads=2)
+            kv_heads = [2 if (i + 1) % 6 == 0 else 8 for i in range(30)]
+            _write_minimal_gguf(
+                gguf,
+                arch="gemma4",
+                block_count=30,
+                head_count=16,
+                head_count_kv=kv_heads,
+                key_length=512,
+                key_length_swa=256,
+                sliding_window=1024,
+            )
+            est = srv.estimate_model_vram_budget(gguf, ctx=4096, slots=12, kv="q8_0", tp=1, swa_ring=False)
+            self.assertIsNotNone(est)
+            assert est is not None
+            self.assertEqual(est["swa_owner_layers"], 25)
+            self.assertEqual(est["global_owner_layers"], 5)
+            # 25 SWA * 8 kv_heads * 512 elems * 1.0625 B * 49152 pos = ~4.98 GiB; global = ~0.50 GiB -> ~5.48 GiB
+            self.assertGreater(est["kv_gib"], 5.2)
+            self.assertLess(est["kv_gib"], 5.8)
+            self.assertGreater(est["swa_linear_waste_gib"], 3.4)
+            self.assertLess(est["swa_linear_waste_gib"], 3.9)
+
+            # Fail closed when budget is below required_per_card_gib
+            with self.assertRaises(srv.VramBudgetExceededError) as cm:
+                srv.check_vram_budget(gguf, ctx=4096, slots=12, kv="q8_0", tp=1, vram_budget_gib=4.0)
+            self.assertIn("Pre-load VRAM budget exceeded", str(cm.exception))
+            self.assertIn("SWA linear allocation", str(cm.exception))
+            self.assertEqual(cm.exception.estimate["max_fitting_slots"], 6)
+
+            # EngineWorker refuses BEFORE calling subprocess.Popen when B70_VRAM_BUDGET_MIB is too small
+            with mock.patch.object(srv.subprocess, "Popen") as popen_mock:
+                with self.assertRaises(srv.VramBudgetExceededError):
+                    srv.EngineWorker(
+                        engine_bin="fake_b70_engine",
+                        gguf=str(gguf),
+                        card=0,
+                        cards="",
+                        ctx=4096,
+                        kv="q8_0",
+                        slots=12,
+                        on_card="",
+                        env_override={"B70_VRAM_BUDGET_MIB": "4096"},
+                    )
+                popen_mock.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
