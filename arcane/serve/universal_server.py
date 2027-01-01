@@ -9418,6 +9418,7 @@ class EngineWorker:
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_logprobs = self.capabilities.get("logprobs") == "1"
+                self.supports_wc_batch = self.capabilities.get("wc_batch") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
@@ -10459,6 +10460,46 @@ class EngineWorker:
             raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
         return next_tok
 
+    def wide_chunk_batch_step(self, items: list[tuple[int, int, list[int], bool]]) -> list[int]:
+        """WCB (#242 P0-2): pack S distinct slots' prompt chunks (sum(M_i) <= 256) into one pass.
+
+        Wire format:  WCB <S> <slot>:<pos0>:<0|1>:<tok,tok,...> ...
+        Reply format: @@WCBOK <n0>,<n1>,... <ms>   (-1 where want=0)
+        """
+        if not items:
+            return []
+        seen_slots: set[int] = set()
+        total_rows = 0
+        parts: list[str] = []
+        for slot, pos0, tokens, need in items:
+            if not tokens:
+                raise ValueError("WCB chunk needs at least one token")
+            if slot in seen_slots:
+                raise ValueError(f"WCB duplicate slot {slot}")
+            seen_slots.add(slot)
+            total_rows += len(tokens)
+            if total_rows > 256:
+                raise ValueError(f"WCB total tokens {total_rows} exceeds 256")
+            toks = ",".join(str(int(t)) for t in tokens)
+            parts.append(f"{int(slot)}:{int(pos0)}:{int(bool(need))}:{toks}")
+        cmd = f"WCB {len(items)} {' '.join(parts)}\n".encode("ascii")
+        reply = _exchange_line(self, cmd)
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WCBOK":
+            raise WorkerError(f"Unexpected slot-chunk-batch reply: {line!r}")
+        try:
+            elapsed_ms = float(fields[2])
+            if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+                raise ValueError("non-finite elapsed_ms")
+            next_toks = [int(t) for t in fields[1].split(",")]
+        except ValueError as exc:
+            raise WorkerError(f"Malformed slot-chunk-batch reply: {line!r}") from exc
+        if len(next_toks) != len(items) or any(
+                tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(next_toks, items)):
+            raise WorkerError(f"Invalid slot-chunk-batch reply: {line!r}")
+        return next_toks
+
     def wide_restore_prefix(self, slot: int, tokens: list[int], lcp_hint: int = 0) -> tuple[int, int]:
         """WR (Wave-25C): restore a wide slot's longest cached prefix and arm LCP checkpointing."""
         if len(tokens) < 2:
@@ -11483,6 +11524,19 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #242 P0-2: WCB packs S >= 2 slots' under-filled prompt chunks (sum(M_i) <= 256) in one pass;
+        # S=1 and full-chunk (>= _wcb_slot_rem_cap) long-prompt interiors stay on WC to keep M=256 XMX flash-attn.
+        self._wc_batch = (
+            caps.get("wc_batch") == "1"
+            and self._prefill_chunk > 0
+            and _env_flag_enabled("B70_WIDE_WCB", True)
+        )
+        self._wcb_max_rows = min(256, max(1, self._prefill_chunk))
+        try:
+            raw_rem_cap = int(os.environ.get("B70_WIDE_WCB_MAX_SLOT_REM", str(self._wcb_max_rows)))
+        except ValueError:
+            raw_rem_cap = self._wcb_max_rows
+        self._wcb_slot_rem_cap = max(2, raw_rem_cap)
         # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
         self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
@@ -11498,6 +11552,9 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_tokens = 0
         self.total_wide_chunk_steps = 0
         self.total_wide_chunk_tokens = 0
+        self.total_wide_wcb_steps = 0
+        self.total_wide_wcb_slots = 0
+        self.total_wide_wcb_tokens = 0
         self.total_wide_cache_restored_tokens = 0
         self.max_batch_seen = 0
         self.max_wide_slot_id_seen = -1
@@ -11867,11 +11924,18 @@ class ContinuousBatchScheduler:
                 else:
                     plain.append(req)
 
-            chunk_req = self._pick_chunk(plain)
-            if chunk_req is not None:
-                plain.remove(chunk_req)
+            chunk_batch = self._pick_chunk_batch(plain)
+            chunk_req: _BatchRequest | None = None
+            if len(chunk_batch) >= 2:
+                for req in chunk_batch:
+                    plain.remove(req)
+            else:
+                chunk_batch = []
+                chunk_req = self._pick_chunk(plain)
+                if chunk_req is not None:
+                    plain.remove(chunk_req)
             if self._chunk_only_prefill or self._wide_cache:
-                # Keep multi-token prefillers on WC so they do not waste 1-token WN ticks or advance past pos=0 before WR.
+                # Keep multi-token prefillers on WC/WCB so they do not waste 1-token WN ticks or advance past pos=0 before WR.
                 plain = [req for req in plain
                          if not (req.phase == "prefill" and len(req.prompt_ids) - req.prompt_idx >= 2)]
 
@@ -11882,15 +11946,26 @@ class ContinuousBatchScheduler:
                 if self._wide_sampling and self._sync_slot_sampling():
                     speculative = [req for req in speculative if self._active.get(req.slot) is req]
                     plain = [req for req in plain if self._active.get(req.slot) is req]
+                    if chunk_batch:
+                        chunk_batch = [req for req in chunk_batch if self._active.get(req.slot) is req]
+                        if len(chunk_batch) == 1:
+                            chunk_req = chunk_batch[0]
+                            chunk_batch = []
                     if chunk_req is not None and self._active.get(chunk_req.slot) is not chunk_req:
                         chunk_req = None
-                # All eligible decoders share one WM, then at most one slot's prompt
-                # chunk (WC), then at most one W/WN before the next admission round.
+                # All eligible decoders share one WM, then prompt chunks (WCB for >=2 slots or WC for S=1),
+                # then at most one W/WN before the next admission round.
                 if speculative:
                     batch = [req for req in speculative if not req.cancel_event.is_set()]
                     if batch:
                         self._step(batch, True)
-                if chunk_req is not None and not chunk_req.cancel_event.is_set():
+                if chunk_batch:
+                    live_batch = [req for req in chunk_batch if not req.cancel_event.is_set()]
+                    if len(live_batch) >= 2:
+                        self._chunk_batch_step(live_batch)
+                    elif len(live_batch) == 1:
+                        self._chunk_step(live_batch[0])
+                elif chunk_req is not None and not chunk_req.cancel_event.is_set():
                     self._chunk_step(chunk_req)
                 if plain:
                     batch = [req for req in self._prioritize_plain(plain) if not req.cancel_event.is_set()]
@@ -12367,6 +12442,210 @@ class ContinuousBatchScheduler:
             i = j
         return min(best_l, max_hint) if best_l >= self._BURST_LCP_MIN_PREFIX else 0
 
+    def _pick_chunk_batch(self, plain: list[_BatchRequest]) -> list[_BatchRequest]:
+        """Select >=2 under-filled prefill slots for one fair round-robin WCB pass (sum(M_i) <= _wcb_max_rows).
+
+        Returns [] when wc_batch=0, when fewer than 2 eligible slots remain (leaving S=1 and full-chunk
+        >= _wcb_slot_rem_cap long-prompt interiors on WC so they keep M=256 XMX flash-attn), or while
+        an active wide_cache LCP leader is checkpointing a shared prefix for peers to restore.
+        """
+        if not self._wc_batch:
+            return []
+        candidates = [
+            req for req in plain
+            if req.phase == "prefill" and not req.cancel_event.is_set()
+            and 2 <= (len(req.prompt_ids) - req.prompt_idx) < self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+        ]
+        if len(candidates) < 2:
+            return []
+        has_full_chunk_peer = any(
+            req.phase == "prefill" and not req.cancel_event.is_set()
+            and (len(req.prompt_ids) - req.prompt_idx) >= self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+            for req in plain
+        )
+        if has_full_chunk_peer:
+            cand_rows = sum(min(len(r.prompt_ids) - r.prompt_idx, self.worker.ctx - r.pos) for r in candidates)
+            if cand_rows < self._wcb_max_rows:
+                return []
+        if self._wide_cache and any(r.wr_checked and r.lcp_target > r.pos for r in candidates):
+            return []
+        ordered = sorted(candidates, key=lambda req: (req.slot <= self._chunk_cursor, req.slot))
+        chosen = ordered[: self._wcb_max_rows]
+        self._leader_streak = 0
+        self._chunk_cursor = chosen[-1].slot
+        return chosen
+
+    @staticmethod
+    def _allocate_wcb_rows(rem_counts: list[int], budget: int) -> list[int]:
+        """Fair water-filling row allocation across S slots with sum(alloc) <= budget and every alloc_i >= 1."""
+        s = len(rem_counts)
+        if s == 0 or budget < s:
+            return []
+        alloc = [0] * s
+        remaining_budget = budget
+        active = list(range(s))
+        while active and remaining_budget > 0:
+            share = max(1, remaining_budget // len(active))
+            next_active: list[int] = []
+            progressed = False
+            for idx in active:
+                if remaining_budget <= 0:
+                    break
+                want_more = rem_counts[idx] - alloc[idx]
+                if want_more <= 0:
+                    continue
+                give = min(want_more, share, remaining_budget)
+                alloc[idx] += give
+                remaining_budget -= give
+                progressed = True
+                if alloc[idx] < rem_counts[idx]:
+                    next_active.append(idx)
+            if not progressed:
+                break
+            active = next_active
+        return alloc
+
+    def _probe_wide_cache(self, req: _BatchRequest) -> bool:
+        """Run one-time WR prefix-cache probe for req when wide_cache is enabled. Returns False if stopped/cancelled."""
+        if not (self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2):
+            return True
+        wr_tokens = req.prompt_ids[:self.worker.ctx]
+        if len(wr_tokens) >= 2:
+            if (len(req.prompt_ids) >= self._LONG_PROMPT
+                    and self._burst_coalesce_s > 0.0
+                    and not req.cancel_event.is_set() and not self._stopped):
+                with self._cond:
+                    if (not self._has_started_active_slot(req)
+                            and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
+                        deadline = time.monotonic() + self._burst_coalesce_s
+                        while True:
+                            if (self._stopped or req.cancel_event.is_set()
+                                    or self._has_started_active_slot(req)
+                                    or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._cond.wait(timeout=rem)
+            if self._stopped:
+                return False
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return False
+            lcp_hint = self._compute_burst_lcp_hint(req)
+            try:
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            except RuntimeError:
+                # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                    raise
+                self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                self._cone_dirty_slots.discard(req.slot)
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            self._cone_dirty_slots.discard(req.slot)
+        else:
+            restored, lcp_target = 0, 0
+        req.wr_checked = True
+        req.pos = restored
+        req.prompt_idx = restored
+        req.restored_tokens = restored
+        req.lcp_target = lcp_target
+        req.out_queue.put(("prefill", restored))
+        if restored > 0:
+            with self._cond:
+                self.total_wide_cache_restored_tokens += restored
+        if req.cancel_event.is_set():
+            self._cancel_active(req.slot)
+            return False
+        return True
+
+    def _chunk_batch_step(self, batch: list[_BatchRequest]) -> None:
+        """Execute one WCB call across >=2 distinct prefill slots and advance every slot fairly."""
+        if self._wide_cache:
+            for req in batch:
+                if not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
+                    if not self._probe_wide_cache(req):
+                        if self._stopped:
+                            return
+                        continue
+                    # If this slot became an LCP leader, let WC checkpoint the shared prefix first
+                    # before probing sibling slots so they can WR-restore it on the next tick.
+                    if req.lcp_target > req.pos:
+                        self._chunk_step(req)
+                        return
+
+        rem_counts: list[int] = []
+        valid_reqs: list[_BatchRequest] = []
+        for req in batch:
+            if req.cancel_event.is_set() or self._active.get(req.slot) is not req:
+                continue
+            rem = min(len(req.prompt_ids) - req.prompt_idx, self.worker.ctx - req.pos)
+            if req.lcp_target > req.pos:
+                rem = min(rem, req.lcp_target - req.pos)
+            if rem >= 1:
+                valid_reqs.append(req)
+                rem_counts.append(rem)
+        if len(valid_reqs) == 1:
+            self._chunk_step(valid_reqs[0])
+            return
+        if len(valid_reqs) < 2:
+            return
+        allocs = self._allocate_wcb_rows(rem_counts, self._wcb_max_rows)
+        items: list[tuple[int, int, list[int], bool]] = []
+        finals: list[bool] = []
+        for req, n in zip(valid_reqs, allocs):
+            final = req.prompt_idx + n >= len(req.prompt_ids)
+            tokens = req.prompt_ids[req.prompt_idx : req.prompt_idx + n]
+            items.append((req.slot, req.pos, tokens, final))
+            finals.append(final)
+            self._cone_dirty_slots.discard(req.slot)
+
+        next_toks = self.worker.wide_chunk_batch_step(items)
+
+        total_rows = sum(allocs)
+        output_tokens = 0
+        max_slot = -1
+        for req, n, final, next_tok in zip(valid_reqs, allocs, finals, next_toks):
+            req.pos += n
+            req.prompt_idx += n
+            max_slot = max(max_slot, req.slot)
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+            elif not final:
+                if req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+            else:
+                req.phase = "decode"
+                if next_tok in req.stop_ids:
+                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    self._release_slot(req.slot)
+                else:
+                    req.cur_tok = next_tok
+                    req.gen_count += 1
+                    req.out_queue.put(("tok", next_tok))
+                    output_tokens += 1
+                    if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                        req.out_queue.put(("done", ("length", req.gen_count)))
+                        self._release_slot(req.slot)
+
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += total_rows
+            self.total_wide_prefill_positions += total_rows
+            self.total_wide_output_tokens += output_tokens
+            self.total_wide_chunk_steps += 1
+            self.total_wide_chunk_tokens += total_rows
+            self.total_wide_wcb_steps += 1
+            self.total_wide_wcb_slots += len(valid_reqs)
+            self.total_wide_wcb_tokens += total_rows
+            self.max_batch_seen = max(self.max_batch_seen, len(valid_reqs))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot)
+
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
         """Give LCP leaders and late WR probes bounded priority over round-robin WC."""
         if self._prefill_chunk <= 0:
@@ -12411,57 +12690,8 @@ class ContinuousBatchScheduler:
         return max(0, end - (req.pos + n))
 
     def _chunk_step(self, req: _BatchRequest) -> None:
-        if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
-            wr_tokens = req.prompt_ids[:self.worker.ctx]
-            if len(wr_tokens) >= 2:
-                if (len(req.prompt_ids) >= self._LONG_PROMPT
-                        and self._burst_coalesce_s > 0.0
-                        and not req.cancel_event.is_set() and not self._stopped):
-                    with self._cond:
-                        if (not self._has_started_active_slot(req)
-                                and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
-                            deadline = time.monotonic() + self._burst_coalesce_s
-                            while True:
-                                if (self._stopped or req.cancel_event.is_set()
-                                        or self._has_started_active_slot(req)
-                                        or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
-                                    break
-                                rem = deadline - time.monotonic()
-                                if rem <= 0:
-                                    break
-                                self._cond.wait(timeout=rem)
-                if self._stopped:
-                    return
-                if req.cancel_event.is_set():
-                    self._cancel_active(req.slot)
-                    return
-                lcp_hint = self._compute_burst_lcp_hint(req)
-                try:
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                except RuntimeError:
-                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
-                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
-                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
-                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
-                        raise
-                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
-                    self._cone_dirty_slots.discard(req.slot)
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                self._cone_dirty_slots.discard(req.slot)
-            else:
-                restored, lcp_target = 0, 0
-            req.wr_checked = True
-            req.pos = restored
-            req.prompt_idx = restored
-            req.restored_tokens = restored
-            req.lcp_target = lcp_target
-            req.out_queue.put(("prefill", restored))
-            if restored > 0:
-                with self._cond:
-                    self.total_wide_cache_restored_tokens += restored
-            if req.cancel_event.is_set():
-                self._cancel_active(req.slot)
-                return
+        if not self._probe_wide_cache(req):
+            return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -12537,6 +12767,10 @@ class ContinuousBatchScheduler:
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "wide_chunk_steps": self.total_wide_chunk_steps,
                 "wide_chunk_tokens": self.total_wide_chunk_tokens,
+                "wide_wcb": self._wc_batch,
+                "wide_wcb_steps": self.total_wide_wcb_steps,
+                "wide_wcb_slots": self.total_wide_wcb_slots,
+                "wide_wcb_tokens": self.total_wide_wcb_tokens,
                 "wide_prefill_chunk": self._prefill_chunk,
                 "wide_prefill_burst_chunk": self._prefill_burst_chunk,
                 "wide_cache": self._wide_cache,
