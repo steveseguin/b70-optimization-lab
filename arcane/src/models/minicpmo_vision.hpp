@@ -900,6 +900,152 @@ struct WindowAttentionKernel : ::b70::vit_xe2::EsimdProps {
     }
 };
 
+// Balanced Q/K/V projection into the packed tiles of FullAttentionPrepacked<72>: the bytes of
+// vit_xe2::GemmPrepackedQkv<72, 4, 2, true, false, 2> with 108 channel slots instead of 144. A 72-wide head is not a
+// multiple of 32, so that kernel spends a whole thread on the last 8 channels of every head. Here a thread owns 32
+// contiguous output channels (1152 = 36 x 32: never two of Q, K and V) x 32 rows of one chunk, and heads are split only
+// when storing. 72 = 9 x 8, so each of its four 8-channel pieces lies in one head and in one half of a 16-channel tile.
+// Every channel keeps its inputs, its K order and its DPAS chain, so only the lane that computes it changes (0 ULP).
+// Two threads may write different halves of one cache line: the stores keep the default cache hints.
+struct QkvPrepack72Kernel : ::b70::vit_xe2::EsimdProps {
+    static constexpr int MT = 4, NT = 2, PF_DIST = 2;
+    static constexpr int N = 3 * C, SLOT = 16 * NT, SLOTS = N / SLOT, KB_PER_THREAD = MT / 2, TILES = (HD + 15) / 16;
+    static_assert(HD == 72 && C % SLOT == 0 && SLOTS == 108 && TILES == 5);
+    const hf *w, *x;             // [3 C][C], [batch * n_chunk][C]
+    hf *pq, *pk, *pv;
+    const float* bias;
+    size_t chunk_stride_hf;      // from a chunk's tiles to the next chunk's, in each of pq, pk and pv
+    int n_chunk, q_blocks, k_blocks;
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace vit = ::b70::vit_xe2;
+        const int c0 = int(it.get_global_id(0)) * SLOT, kb0 = int(it.get_global_id(1)) * KB_PER_THREAD;
+        const size_t chunk = it.get_global_id(2);
+        if (c0 >= N || kb0 >= k_blocks) return;
+        const hf* xc = x + chunk * size_t(n_chunk) * size_t(C);   // rows past the chunk read as zero, not as its neighbour
+        es::simd<float, 128> acc[MT][NT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int r = 0; r < NT; ++r) acc[m][r] = 0.0f;
+        for (int k = 0; k < C; k += 16) {
+            vit::prefetch_weight_tiles<NT, PF_DIST>(w, N, C, k, c0);
+            es::simd<hf, 128> a[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) a[m] = vit::load_activation_tile<hf>(xc, n_chunk, C, k, kb0 * 16 + 8 * m);
+#pragma unroll
+            for (int r = 0; r < NT; ++r) {
+                es::simd<hf, 256> b = vit::load_weight_tile(w, N, C, k, c0 + 16 * r);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[m][r] = vit::xmx::dpas<8, 8, float>(acc[m][r], b, a[m]);
+            }
+        }
+
+        const size_t base = chunk * chunk_stride_hf;
+        const int part = c0 / C;
+#pragma unroll
+        for (int r = 0; r < NT; ++r) {
+            const int c = c0 + 16 * r;
+            es::simd<float, 16> biasv = 0.0f;
+            if (bias) biasv = es::block_load<float, 16>(bias + c);
+#pragma unroll
+            for (int off = 0; off < KB_PER_THREAD; ++off) {
+                const int kb = kb0 + off;
+                if (kb < k_blocks) {
+                    es::simd<hf, 128> left = hf(0.0f), right = hf(0.0f);   // channels c.. and c + 8.. of 16 rows
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        if (kb * 16 + i < n_chunk) {
+                            es::simd<float, 16> v = acc[off * 2 + i / 8][r].template select<16, 1>(i % 8 * 16).read();
+                            v = vit::clamp_f16<16>(v + biasv);
+                            es::simd<hf, 16> row = es::convert<hf>(v);
+                            left.template select<8, 1>(i * 8) = row.template select<8, 1>(0);
+                            right.template select<8, 1>(i * 8) = row.template select<8, 1>(8);
+                        }
+                    }
+                    store_piece(left, base, part, c % C, kb);
+                    store_piece(right, base, part, c % C + 8, kb);
+                }
+            }
+        }
+    }
+
+    // rows: [16 rows from 16 kb][channels pc .. pc + 7] of Q, K or V (part 0, 1, 2). d == 64 is the last, half empty tile
+    // of a head: no other piece writes its upper 8 channels, so this one stores the whole tile with zeros there.
+    ESIMD_INLINE void store_piece(es::simd<hf, 128> rows, size_t base, int part, int pc, int kb) const SYCL_ESIMD_FUNCTION {
+        const int head = pc / HD, d = pc % HD, dt = d / 16, h = d % 16 / 8;
+        const bool last = d == 64;
+        const size_t kv_tile = base + ((size_t(head) * k_blocks + kb) * TILES + dt) * 256;
+        if (part == 0) {          // Q: [query][channel], 8 queries per tile
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int qb = kb * 2 + half;
+                if (qb < q_blocks) {
+                    hf* tile = pq + base + ((size_t(head) * q_blocks + qb) * TILES + dt) * 128;
+                    es::simd<hf, 64> q8 = rows.template select<64, 1>(half * 64).read();
+                    if (last) {
+                        es::simd<hf, 128> full = hf(0.0f);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) full.template select<8, 1>(i * 16) = q8.template select<8, 1>(i * 8);
+                        es::block_store(tile, full);
+                    } else {      // scatter takes [dword][row]
+                        es::simd<uint32_t, 32> in = q8.template bit_cast_view<uint32_t>().read(), out;
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) out.template select<8, 1>(e * 8) = in.template select<8, 4>(e);
+                        const es::simd<uint32_t, 8> at(uint32_t(h * 16), 32u);
+                        es::scatter<uint32_t, 32, 4>(reinterpret_cast<uint32_t*>(tile), at, out);
+                    }
+                }
+            }
+        } else if (part == 1) {   // K: [channel pair][key][2], a piece is 4 whole channel pairs
+            es::simd<uint32_t, 64> in = rows.template bit_cast_view<uint32_t>().read(), out;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) out.template select<16, 1>(p * 16) = in.template select<16, 4>(p);
+            if (last) {
+                es::simd<uint32_t, 128> full = 0u;
+                full.template select<64, 1>(0) = out;
+                es::block_store(pk + kv_tile, full.template bit_cast_view<hf>().read());
+            } else {
+                es::block_store(pk + kv_tile + h * 128, out.template bit_cast_view<hf>().read());
+            }
+        } else {                  // V: [key pair][channel][2]
+            if (last) {
+                es::simd<hf, 256> full = hf(0.0f);
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    full.template select<8, 2>(i / 2 * 32 + i % 2) = rows.template select<8, 1>(i * 8);
+                es::block_store(pv + kv_tile, full);
+            } else {              // scatter takes [dword = channel][key pair]
+                es::simd<hf, 128> out;
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) out.template select<8, 2>(e * 16 + t) = rows.template select<8, 16>(t * 8 + e);
+                const es::simd<uint32_t, 8> at(uint32_t(h * 32), 64u);
+                es::scatter<uint32_t, 64, 8>(reinterpret_cast<uint32_t*>(pv + kv_tile), at,
+                                             out.template bit_cast_view<uint32_t>().read());
+            }
+        }
+    }
+};
+
+// Launches QkvPrepack72Kernel for `batch` chunks of n_chunk rows, with the argument checks of matmul_prepacked_qkv<72>.
+inline sycl::event launch_qkv_prepack72(sycl::queue& q, const hf* w, const hf* x, hf* pq, hf* pk, hf* pv,
+                                        const float* bias, size_t chunk_stride_hf, int n_chunk, int batch) {
+    using Kernel = QkvPrepack72Kernel;
+    if (batch <= 0) throw std::invalid_argument("invalid ViT attention dimensions");
+    ::b70::vit_xe2::check_raw_gemm(q, w, x, sizeof(hf), pq, bias, Kernel::N, C, n_chunk);
+    const int qb = 1 + (n_chunk - 1) / 8, kb = 1 + (n_chunk - 1) / 16;
+    const size_t min_stride = size_t(NH) * Kernel::TILES * (size_t(qb) * 128 + 2 * size_t(kb) * 256);
+    static_assert(C * sizeof(hf) % 64 == 0, "every chunk's rows start on a 64-byte boundary");
+    if ((batch > 1 && (chunk_stride_hf % 8 || chunk_stride_hf < min_stride)) ||
+        ((reinterpret_cast<uintptr_t>(pk) | reinterpret_cast<uintptr_t>(pv)) & 15u) != 0)
+        throw std::invalid_argument("invalid ViT packed Q/K/V layout");
+    const size_t items = (size_t(kb) + Kernel::KB_PER_THREAD - 1) / Kernel::KB_PER_THREAD;
+    return q.parallel_for(sycl::nd_range<3>({size_t(Kernel::SLOTS), (items + 1) / 2 * 2, size_t(batch)}, {4, 2, 1}),
+                          Kernel{{}, w, x, pq, pk, pv, bias, chunk_stride_hf, n_chunk, qb, kb});
+}
+
 // Lays the weights out in one allocation. The same load code runs twice: without a base it only adds up sizes, with a
 // base it uploads. Offsets are therefore identical in both passes.
 class Arena {
@@ -1682,7 +1828,7 @@ private:
         };
         const size_t row = p * C * sizeof(float);
         // [P][FF] also holds [P / 4][DS_FF], [P / 16][CAT] and the packed Q/K/V tiles of launch_attention. [P][3 C] also
-        // holds the packed tiles of matmul_prepacked_qkv and the normalized [P / 4][CAT] and [P / 16][CAT] rows.
+        // holds the packed tiles of launch_qkv_prepack72 and the normalized [P / 4][CAT] and [P / 16][CAT] rows.
         static_assert(FF * WIN >= DS_FF && FF * MERGE * MERGE >= CAT);
         const size_t hidden = p * FF * sizeof(float);
         const size_t pix = take(p * KP_PAD * sizeof(float)), x = take(row), xn = take(row), att = take(row);
@@ -1937,8 +2083,7 @@ private:
             hf* pq = reinterpret_cast<hf*>(d_qkv);
             hf *pk = pq + chunk_q, *pv = pk + chunk_kv;
             hf* att16 = reinterpret_cast<hf*>(att);   // att holds FP16 rows here
-            ::b70::vit_xe2::matmul_prepacked_qkv<HD>(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk,
-                                                     batch, NH, C, /*two_pass=*/false);
+            detail::launch_qkv_prepack72(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk, batch);
             ::b70::vit_xe2::launch_attention_prepacked_batched<HD>(q, pq, pk, pv, att16, chunk_stride, n_chunk, batch,
                                                                    NH, attention_scale());
             ::b70::vit_xe2::matmul_raw_f16_in(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,

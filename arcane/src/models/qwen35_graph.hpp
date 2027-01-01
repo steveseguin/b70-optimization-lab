@@ -31,6 +31,8 @@
 //   - Wave-75M5K, chunks of M >= 32 rows: raw Q4_K gate / up with Q4_K or Q6_K down experts run the expert-major teams of
 //     qwen35_dense_prefill_fast.hpp (moe_pf) in balanced and speed modes. Lossless, B70_MOE_XMX=0, B70_XMX_PREFILL=0 and a
 //     forced B70_MOE_MT keep launch_moe_ffn().
+//   - B70_PREFILL_WARMUP (default 1): one throwaway prefill chunk at the end of the load, then reset(), so that the first
+//     request does not pay for loading the device code (warmup_prefill_kernels).
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -83,6 +85,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -1977,6 +1980,7 @@ public:
         allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
         release_speech();
         if (prof_on_) {
+            prof_prefill_first_.report(stderr);
             prof_prefill_.report(stderr);
             prof_decode_.report(stderr);
         }
@@ -2281,7 +2285,12 @@ public:
     // Snapshot before the think tail of the generation prompt (qwen35_host_cache_policy.hpp).
     qwen35_hc::ThinkTailTokens think_tail_tokens_{};
     size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); last_cut_len_ = 0; }
+    void set_serve_mode(bool serve) override {
+        warmup_prefill_kernels();   // the engine's last call of a load: attachments and the --mode weight layout are final
+        hc.serve_mode = serve;
+        hc.init("Qwen35", 1);
+        last_cut_len_ = 0;
+    }
     bool supports_host_prefill() const override {
         return hc.active(1) || vision_ || minicpmo_vision_ || minicpmo_audio_;
     }
@@ -4818,7 +4827,10 @@ private:
     // (fused kernel, or conv1d + L2 norm + gdn_step), gdn_norm (unfused), gdn_out. Together: the former gdn_step row.
     // MoE FFN halves: moe_router (input norm + router), moe_route, moe_gu + moe_down (packed banks) or moe_gu_down (raw
     // banks), moe_shexp_gu, moe_shexp_down, moe_shexp_gate. Together: the former ffn row of these layers.
+    // The first M > 1 forward after the load has its own bucket: whatever is still cold stays out of the averages.
     const bool prof_on_ = b70_prof_enabled();
+    ProfAccum prof_prefill_first_{"qwen35_prefill_first", prof_on_};
+    bool prof_prefill_first_done_ = false;   // set once such a step was collected; one that threw does not count
     ProfAccum prof_prefill_{"qwen35_prefill", prof_on_};
     ProfAccum prof_decode_{"qwen35_decode", prof_on_};
     ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_trunk and the MTP calls read it
@@ -4830,7 +4842,8 @@ private:
         int uncaught = 0;
         ProfStep(Qwen35Graph* gg, ProfAccum& a, int toks) : g(gg), tokens(toks) {
             if (!a.on || gg->active_prof_) return;   // a nested forward (MTP fallback) joins the outer step
-            acc = &a;
+            if (gg->prefill_warmup_active_) return;  // the load-time warmup is in no bucket
+            acc = &a == &gg->prof_prefill_ && !gg->prof_prefill_first_done_ ? &gg->prof_prefill_first_ : &a;
             gg->active_prof_ = acc;
             uncaught = std::uncaught_exceptions();
             t0 = std::chrono::steady_clock::now();
@@ -4846,6 +4859,7 @@ private:
                 for (auto& d : g->devs) d.q.wait();
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 acc->collect(ms, tokens);
+                if (acc == &g->prof_prefill_first_) g->prof_prefill_first_done_ = true;
             } catch (...) {
                 acc->pending.clear();
             }
@@ -4865,6 +4879,53 @@ private:
     };
     // ProfAccum is single-threaded: only rank 0's worker records.
     ProfAccum* leaf_prof(int r) const noexcept { return r == 0 ? active_prof_ : nullptr; }
+
+    // ---- Load-time prefill warmup (B70_PREFILL_WARMUP, default on).
+    // The Level Zero runtime loads the device code when a kernel is launched for the first time, whatever its row count,
+    // and the launchers choose their kernels by row count. So the rows only have to select the kernels of a long prompt.
+    // The last row thresholds on this graph's paths:
+    //   M > 32   launch_gemm leaves the SIMT and K-split wide-batch kernels (B70_SIMD_WIDE_MAX) for the prefill XMX ones
+    //   M >= 32  GDN XMX, GqaFlashAttn256, the dense prefill teams, the expert-major MoE
+    //   M >= 64  raw IQ XMX GEMMs;  M > 64  grouped small-M MoE with an exact FP32 (IQ1_S) bank
+    //   M >= 128 MoeRoute256EsimdKernel, the router of a 256-expert model
+    // Not covered: GdnXmxChunkPrepGrouped2Kernel (M >= 384), which has the kernel properties of the ordinary chunk prep
+    // that runs here, and the growth of the scratch pools to a larger chunk.
+    static constexpr int PREFILL_WARMUP_ROWS = 128;
+    bool prefill_warmup_done_ = false, prefill_warmup_active_ = false;
+
+    // Not in the constructor: the drafter and the encoders attach after it, and it always leaves the Lossless layout.
+    void warmup_prefill_kernels() {
+        if (std::exchange(prefill_warmup_done_, true) || !b70::env_flag("B70_PREFILL_WARMUP", true)) return;
+        const int rows = std::min({PREFILL_WARMUP_ROWS, max_ctx, max_prefill_chunk()});
+        // Only on a fresh graph: reset() below must not end a sequence, and no sampler or tap may see these rows.
+        if (rows < 2 || cur_pos != 0 || hidden_sink_ || logits_selection_active()) return;
+        // Fail loudly on a broken layout or pre-existing async load error instead of catching it as a warmup warning.
+        require_valid_weight_layout();
+        for (auto& d : devs) d.q.wait_and_throw();
+        const int32_t id = cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size ? cfg.bos_id : 0;
+        const std::vector<int32_t> tokens(static_cast<size_t>(rows), id);
+        const double t0 = now_s();
+        bool ok = false;
+        prefill_warmup_active_ = true;
+        try {
+            (void)forward_chunk(tokens.data(), rows, true);
+            for (auto& d : devs) d.q.wait_and_throw();
+            ok = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Qwen35] WARN: prefill warmup failed (%s); the first prompt will be slower\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[Qwen35] WARN: prefill warmup failed; the first prompt will be slower\n");
+        }
+        prefill_warmup_active_ = false;
+        if (!ok)   // drain every card and take its late errors here, so that reset() sees only its own
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+        // Position 0, zero GDN state, P2P phase 0, no mapped VMM pages, fresh drafter and host cache history; it waits for
+        // every queue. Outside the try: if it throws, the state is unknown and the load has to fail.
+        reset();
+        if (ok)
+            std::fprintf(stderr, "[Qwen35] prefill warmup: %d rows, %.1f ms (B70_PREFILL_WARMUP=0 disables)\n", rows,
+                         (now_s() - t0) * 1e3);
+    }
 
     enum class GdnPass { Forward, Verify, Replay };
 
