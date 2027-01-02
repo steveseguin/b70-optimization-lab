@@ -326,6 +326,11 @@ public:
     uint32_t n_heads() const { return n_heads_; }
     uint32_t n_kv_heads() const { return n_kv_heads_; }
     uint32_t head_dim() const { return head_dim_; }
+    uint32_t q_dim() const { return n_heads_ * head_dim_; }
+    uint32_t n_experts() const { return n_experts_; }
+    uint32_t top_k() const { return top_k_; }
+    uint32_t expert_ffn_dim() const { return expert_ffn_dim_; }
+    bool is_moe() const { return n_experts_ > 0u; }
     uint32_t vocab_size() const { return vocab_size_; }
     float rms_eps() const { return rms_eps_; }
     float rope_theta() const { return rope_theta_; }
@@ -362,15 +367,21 @@ public:
             uint64_t wb = 0;
             for (const IkcRealTensorDesc* t : layer_tensors(d)) wb += t->bytes;
             uint64_t macs = 0;
-            for (const IkcRealTensorDesc* t : {&d.wq, &d.wk, &d.wv, &d.wo, &d.w_gate, &d.w_up, &d.w_down})
-                macs += uint64_t{t->rows} * t->cols;
+            if (n_experts_ > 0u) {
+                for (const IkcRealTensorDesc* t : {&d.wq, &d.wk, &d.wv, &d.wo, &d.ffn_router})
+                    macs += uint64_t{t->rows} * t->cols;
+                macs += uint64_t{top_k_} * (2ULL * expert_ffn_dim_ * hidden_ + uint64_t{hidden_} * expert_ffn_dim_);
+            } else {
+                for (const IkcRealTensorDesc* t : {&d.wq, &d.wk, &d.wv, &d.wo, &d.w_gate, &d.w_up, &d.w_down})
+                    macs += uint64_t{t->rows} * t->cols;
+            }
             LayerProfile lp;
             lp.layer_idx = l;
             lp.weight_bytes = wb;
             lp.kv_bytes_per_token = kv_bpt;
             lp.compute_flops_per_token = 2.0 * static_cast<double>(macs) + 8.0 * hidden_;
             lp.is_swa = false;
-            lp.is_moe = false;
+            lp.is_moe = (n_experts_ > 0u);
             m.layers[l] = lp;
         }
         return m;
@@ -683,8 +694,9 @@ private:
         tokenizer_model_ = std::move(o.tokenizer_model_);
         n_layers_ = o.n_layers_; hidden_ = o.hidden_; ffn_dim_ = o.ffn_dim_;
         n_heads_ = o.n_heads_; n_kv_heads_ = o.n_kv_heads_; head_dim_ = o.head_dim_;
+        n_experts_ = o.n_experts_; top_k_ = o.top_k_; expert_ffn_dim_ = o.expert_ffn_dim_;
         vocab_size_ = o.vocab_size_; rms_eps_ = o.rms_eps_; rope_theta_ = o.rope_theta_;
-        rope_neox_ = o.rope_neox_; bos_id_ = o.bos_id_; eos_id_ = o.eos_id_; add_bos_ = o.add_bos_;
+        rope_neox_ = o.rope_neox_; moe_renorm_ = o.moe_renorm_; bos_id_ = o.bos_id_; eos_id_ = o.eos_id_; add_bos_ = o.add_bos_;
         has_bos_ = o.has_bos_; has_eos_ = o.has_eos_;
         token_embd_ = o.token_embd_; output_norm_ = o.output_norm_; lm_head_ = o.lm_head_;
         layers_ = std::move(o.layers_);
@@ -699,10 +711,11 @@ private:
         specials_ = std::move(o.specials_); special_ids_ = std::move(o.special_ids_);
     }
 
-    static std::array<const IkcRealTensorDesc*, 14> layer_tensors(const IkcRealLayerDesc& d) {
+    static std::array<const IkcRealTensorDesc*, 18> layer_tensors(const IkcRealLayerDesc& d) {
         return {&d.attn_norm, &d.wq, &d.bq, &d.wk, &d.bk, &d.wv, &d.bv,
                 &d.wo, &d.ffn_norm, &d.w_gate, &d.w_up, &d.w_down,
-                &d.attn_q_norm, &d.attn_k_norm};
+                &d.attn_q_norm, &d.attn_k_norm,
+                &d.ffn_router, &d.ffn_gate_exps, &d.ffn_up_exps, &d.ffn_down_exps};
     }
 
     static bool supported_type(uint32_t t) {
@@ -715,7 +728,8 @@ private:
         m.struct_size = sizeof(IkcRealWeightManifest);
         m.magic = IKC_REAL_MANIFEST_MAGIC;
         m.version = IKC_REAL_MANIFEST_VERSION;
-        m.flags = rope_neox_ ? IKC_REAL_FLAG_ROPE_NEOX : 0u;
+        m.flags = (rope_neox_ ? IKC_REAL_FLAG_ROPE_NEOX : 0u) |
+                  (moe_renorm_ ? IKC_REAL_FLAG_MOE_RENORM_TOPK : 0u);
         m.n_layers = n_layers_;
         m.hidden = hidden_;
         m.ffn_dim = ffn_dim_;
@@ -724,6 +738,10 @@ private:
         m.head_dim = head_dim_;
         m.rms_eps = rms_eps_;
         m.rope_theta = rope_theta_;
+        m.n_experts = n_experts_;
+        m.top_k = top_k_;
+        m.expert_ffn_dim = expert_ffn_dim_;
+        m.reserved_moe = 0u;
     }
 
     const IkcRealTensorDesc& required_tensor(const std::string& name) const {
@@ -882,9 +900,16 @@ private:
             if (rt.n_dims == 1u) {
                 td.rows = static_cast<uint32_t>(rt.ne[0]);
                 td.cols = 1u;
-            } else {
+            } else if (rt.n_dims == 2u) {
                 td.cols = static_cast<uint32_t>(rt.ne[0]);
                 td.rows = static_cast<uint32_t>(rt.ne[1]);
+            } else if (rt.n_dims == 3u) {
+                if (rt.ne[1] > UINT32_MAX / rt.ne[2])
+                    throw std::runtime_error("GGUF 3D tensor flattened rows overflow UINT32_MAX: " + rt.name);
+                td.cols = static_cast<uint32_t>(rt.ne[0]);
+                td.rows = static_cast<uint32_t>(rt.ne[1] * rt.ne[2]);
+            } else {
+                throw std::runtime_error("GGUF unsupported 4D tensor: " + rt.name);
             }
             td.reserved = 0;
             if (!tensor_map_.emplace(rt.name, td).second)
@@ -893,7 +918,7 @@ private:
 
         // Model metadata fields.
         arch_ = m_str_.count("general.architecture") ? m_str_.at("general.architecture") : "";
-        if (arch_ != "llama" && arch_ != "qwen2" && arch_ != "qwen3")
+        if (arch_ != "llama" && arch_ != "qwen2" && arch_ != "qwen3" && arch_ != "qwen3moe")
             throw std::runtime_error("GGUF unsupported or missing general.architecture: " + arch_);
         model_name_ = m_str_.count("general.name") ? m_str_.at("general.name") : arch_;
         const std::string p = arch_ + ".";
@@ -906,19 +931,36 @@ private:
         };
         n_layers_ = need_u32(p + "block_count");
         hidden_ = need_u32(p + "embedding_length");
-        ffn_dim_ = need_u32(p + "feed_forward_length");
+        const bool is_moe_arch = (arch_ == "qwen3moe");
+        ffn_dim_ = m_int_.count(p + "feed_forward_length") ? need_u32(p + "feed_forward_length")
+                                                           : (is_moe_arch ? 0u : need_u32(p + "feed_forward_length"));
         n_heads_ = need_u32(p + "attention.head_count");
         n_kv_heads_ = m_int_.count(p + "attention.head_count_kv")
                           ? need_u32(p + "attention.head_count_kv") : n_heads_;
-        if (hidden_ % n_heads_ != 0u) throw std::runtime_error("GGUF hidden not divisible by head_count");
-        head_dim_ = m_int_.count(p + "attention.key_length")
-                        ? need_u32(p + "attention.key_length")
-                        : (m_int_.count(p + "attention.head_dim")
-                               ? need_u32(p + "attention.head_dim") : (hidden_ / n_heads_));
-        if (head_dim_ == 0u || (head_dim_ % 2u) != 0u || uint64_t{n_heads_} * head_dim_ != hidden_)
-            throw std::runtime_error("GGUF invalid head_dim");
+        if (m_int_.count(p + "attention.key_length")) {
+            head_dim_ = need_u32(p + "attention.key_length");
+        } else if (m_int_.count(p + "attention.head_dim")) {
+            head_dim_ = need_u32(p + "attention.head_dim");
+        } else {
+            if (hidden_ % n_heads_ != 0u) throw std::runtime_error("GGUF hidden not divisible by head_count");
+            head_dim_ = hidden_ / n_heads_;
+        }
+        const uint64_t q_dim64 = uint64_t{n_heads_} * head_dim_;
+        if (head_dim_ == 0u || (head_dim_ % 2u) != 0u || head_dim_ > 512u || q_dim64 == 0u || q_dim64 > 32768u)
+            throw std::runtime_error("GGUF invalid head_dim / q_dim");
+        if (!is_moe_arch && q_dim64 != hidden_)
+            throw std::runtime_error("GGUF dense model requires n_heads * head_dim == hidden");
         if (n_kv_heads_ == 0u || n_heads_ % n_kv_heads_ != 0u)
             throw std::runtime_error("GGUF invalid n_kv_heads");
+        if (is_moe_arch) {
+            n_experts_ = need_u32(p + "expert_count");
+            top_k_ = need_u32(p + "expert_used_count");
+            expert_ffn_dim_ = need_u32(p + "expert_feed_forward_length");
+            moe_renorm_ = true;  // Qwen3-MoE normalizes selected top-k router probs.
+            if (n_experts_ < 2u || n_experts_ > 256u || top_k_ < 1u || top_k_ > 16u ||
+                top_k_ > n_experts_ || expert_ffn_dim_ == 0u || expert_ffn_dim_ > 65536u)
+                throw std::runtime_error("GGUF invalid MoE hyperparameters");
+        }
 
         auto get_flt = [&](const std::string& key, float def) -> float {
             auto it = m_flt_.find(key);
@@ -929,8 +971,8 @@ private:
         };
         rms_eps_ = get_flt(p + "attention.layer_norm_rms_epsilon", 1e-5f);
         rope_theta_ = get_flt(p + "rope.freq_base",
-                              (arch_ == "qwen2" || arch_ == "qwen3") ? 1000000.0f : 10000.0f);
-        rope_neox_ = (arch_ == "qwen2" || arch_ == "qwen3");
+                              (arch_ == "qwen2" || arch_ == "qwen3" || is_moe_arch) ? 1000000.0f : 10000.0f);
+        rope_neox_ = (arch_ == "qwen2" || arch_ == "qwen3" || is_moe_arch);
         tokenizer_model_ = m_str_.count("tokenizer.ggml.model") ? m_str_.at("tokenizer.ggml.model") : "";
         add_bos_ = m_int_.count("tokenizer.ggml.add_bos_token") ? (m_int_.at("tokenizer.ggml.add_bos_token") != 0) : false;
 
@@ -962,6 +1004,7 @@ private:
         eos_id_ = token_id_meta("tokenizer.ggml.eos_token_id", has_eos_);
 
         layers_.resize(n_layers_);
+        const uint32_t q_dim = n_heads_ * head_dim_;
         const uint32_t kv_dim = n_kv_heads_ * head_dim_;
         for (uint32_t l = 0; l < n_layers_; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
@@ -975,24 +1018,40 @@ private:
             d.bv = optional_bias(b + "attn_v.bias");
             d.wo = required_tensor(b + "attn_output.weight");
             d.ffn_norm = required_tensor(b + "ffn_norm.weight");
-            d.w_gate = required_tensor(b + "ffn_gate.weight");
-            d.w_up = required_tensor(b + "ffn_up.weight");
-            d.w_down = required_tensor(b + "ffn_down.weight");
-            d.attn_q_norm = (arch_ == "qwen3") ? required_tensor(b + "attn_q_norm.weight")
-                                              : optional_bias(b + "attn_q_norm.weight");
-            d.attn_k_norm = (arch_ == "qwen3") ? required_tensor(b + "attn_k_norm.weight")
-                                              : optional_bias(b + "attn_k_norm.weight");
+            d.attn_q_norm = (arch_ == "qwen3" || is_moe_arch) ? required_tensor(b + "attn_q_norm.weight")
+                                                              : optional_bias(b + "attn_q_norm.weight");
+            d.attn_k_norm = (arch_ == "qwen3" || is_moe_arch) ? required_tensor(b + "attn_k_norm.weight")
+                                                              : optional_bias(b + "attn_k_norm.weight");
 
             expect_1d_f32(d.attn_norm, hidden_, "attn_norm.weight");
             expect_1d_f32(d.ffn_norm, hidden_, "ffn_norm.weight");
-            expect_2d(d.wq, hidden_, hidden_, "attn_q.weight");
+            expect_2d(d.wq, q_dim, hidden_, "attn_q.weight");
             expect_2d(d.wk, kv_dim, hidden_, "attn_k.weight");
             expect_2d(d.wv, kv_dim, hidden_, "attn_v.weight");
-            expect_2d(d.wo, hidden_, hidden_, "attn_output.weight");
-            expect_2d(d.w_gate, ffn_dim_, hidden_, "ffn_gate.weight");
-            expect_2d(d.w_up, ffn_dim_, hidden_, "ffn_up.weight");
-            expect_2d(d.w_down, hidden_, ffn_dim_, "ffn_down.weight");
-            if (!ikc_real_opt_bias_valid(&d.bq, hidden_) || !ikc_real_opt_bias_valid(&d.bk, kv_dim) ||
+            expect_2d(d.wo, hidden_, q_dim, "attn_output.weight");
+            if (is_moe_arch) {
+                d.w_gate = IkcRealTensorDesc{};
+                d.w_up = IkcRealTensorDesc{};
+                d.w_down = IkcRealTensorDesc{};
+                d.ffn_router = required_tensor(b + "ffn_gate_inp.weight");
+                d.ffn_gate_exps = required_tensor(b + "ffn_gate_exps.weight");
+                d.ffn_up_exps = required_tensor(b + "ffn_up_exps.weight");
+                d.ffn_down_exps = required_tensor(b + "ffn_down_exps.weight");
+                if (!ikc_real_tensor_valid(&d.ffn_router, n_experts_, hidden_, 1))
+                    throw std::runtime_error("GGUF invalid ffn_gate_inp.weight");
+                if (!ikc_real_moe_tensor_valid(&d.ffn_gate_exps, n_experts_, expert_ffn_dim_, hidden_) ||
+                    !ikc_real_moe_tensor_valid(&d.ffn_up_exps, n_experts_, expert_ffn_dim_, hidden_) ||
+                    !ikc_real_moe_tensor_valid(&d.ffn_down_exps, n_experts_, hidden_, expert_ffn_dim_))
+                    throw std::runtime_error("GGUF invalid MoE expert tensor shape/type/bytes");
+            } else {
+                d.w_gate = required_tensor(b + "ffn_gate.weight");
+                d.w_up = required_tensor(b + "ffn_up.weight");
+                d.w_down = required_tensor(b + "ffn_down.weight");
+                expect_2d(d.w_gate, ffn_dim_, hidden_, "ffn_gate.weight");
+                expect_2d(d.w_up, ffn_dim_, hidden_, "ffn_up.weight");
+                expect_2d(d.w_down, hidden_, ffn_dim_, "ffn_down.weight");
+            }
+            if (!ikc_real_opt_bias_valid(&d.bq, q_dim) || !ikc_real_opt_bias_valid(&d.bk, kv_dim) ||
                 !ikc_real_opt_bias_valid(&d.bv, kv_dim))
                 throw std::runtime_error("GGUF invalid attention bias tensor");
             if (d.attn_q_norm.data) expect_1d_f32(d.attn_q_norm, head_dim_, "attn_q_norm.weight");
@@ -1435,8 +1494,9 @@ private:
 
     std::string arch_, model_name_, tokenizer_model_;
     uint32_t n_layers_ = 0, hidden_ = 0, ffn_dim_ = 0, n_heads_ = 0, n_kv_heads_ = 0, head_dim_ = 0, vocab_size_ = 0;
+    uint32_t n_experts_ = 0, top_k_ = 0, expert_ffn_dim_ = 0;
     float rms_eps_ = 0.0f, rope_theta_ = 0.0f;
-    bool rope_neox_ = false, add_bos_ = false;
+    bool rope_neox_ = false, moe_renorm_ = false, add_bos_ = false;
     bool has_bos_ = false, has_eos_ = false;
     uint32_t bos_id_ = 0, eos_id_ = 0;
 

@@ -19,11 +19,12 @@ extern "C" {
 #endif
 
 #define IKC_REAL_MANIFEST_MAGIC   UINT32_C(0x57524B49) /* "IKRW" */
-#define IKC_REAL_MANIFEST_VERSION UINT32_C(3)
+#define IKC_REAL_MANIFEST_VERSION UINT32_C(4)
 #define IKC_STAGE_MODE_REAL_TF    UINT32_C(2)
 #define IKC_REAL_LAYOUT_TAG       UINT32_C(0x5245414C) /* "REAL" */
 
-#define IKC_REAL_FLAG_ROPE_NEOX   UINT32_C(1) /* 1=split-half (Qwen2), 0=interleaved (Llama) */
+#define IKC_REAL_FLAG_ROPE_NEOX       UINT32_C(1) /* 1=split-half (Qwen2/3), 0=interleaved (Llama) */
+#define IKC_REAL_FLAG_MOE_RENORM_TOPK UINT32_C(2) /* 1=renormalize top-k router probs (Qwen3-MoE) */
 
 /* GGML tensor type IDs supported for real GGUF execution */
 #define IKC_GGML_TYPE_F32   UINT32_C(0)
@@ -56,14 +57,18 @@ typedef struct IkcRealLayerDesc {
     IkcRealTensorDesc w_gate;       /* [ffn_dim, hidden] */
     IkcRealTensorDesc w_up;         /* [ffn_dim, hidden] */
     IkcRealTensorDesc w_down;       /* [hidden, ffn_dim] */
-    IkcRealTensorDesc attn_q_norm;  /* optional F32 [head_dim] (Qwen3), or data=NULL,bytes=0 */
-    IkcRealTensorDesc attn_k_norm;  /* optional F32 [head_dim] (Qwen3), or data=NULL,bytes=0 */
+    IkcRealTensorDesc attn_q_norm;  /* optional F32 [head_dim] (Qwen3/Qwen3MoE), or data=NULL,bytes=0 */
+    IkcRealTensorDesc attn_k_norm;  /* optional F32 [head_dim] (Qwen3/Qwen3MoE), or data=NULL,bytes=0 */
+    IkcRealTensorDesc ffn_router;   /* MoE only: F32 [n_experts, hidden] */
+    IkcRealTensorDesc ffn_gate_exps;/* MoE only: [n_experts * expert_ffn_dim, hidden] */
+    IkcRealTensorDesc ffn_up_exps;  /* MoE only: [n_experts * expert_ffn_dim, hidden] */
+    IkcRealTensorDesc ffn_down_exps;/* MoE only: [n_experts * hidden, expert_ffn_dim] */
 } IkcRealLayerDesc;
 
 typedef struct IkcRealWeightManifest {
     uint32_t struct_size;
     uint32_t magic;       /* IKC_REAL_MANIFEST_MAGIC */
-    uint32_t version;     /* IKC_REAL_MANIFEST_VERSION == 3 */
+    uint32_t version;     /* IKC_REAL_MANIFEST_VERSION == 4 */
     uint32_t flags;       /* bitmask of IKC_REAL_FLAG_* */
     uint32_t n_layers;    /* total model layers */
     uint32_t hidden;
@@ -77,6 +82,10 @@ typedef struct IkcRealWeightManifest {
     uint64_t layer_count;
     IkcRealTensorDesc output_norm;  /* optional F32 [hidden], or data=NULL,bytes=0 */
     IkcRealTensorDesc lm_head;      /* optional [vocab_size, hidden] (F32/F16/Q5_0/Q5_1/Q8_0/Q4_K/Q6_K), or data=NULL,bytes=0 */
+    uint32_t n_experts;             /* 0 for dense; 2..256 for MoE */
+    uint32_t top_k;                 /* 0 for dense; 1..16 and <= n_experts for MoE */
+    uint32_t expert_ffn_dim;        /* 0 for dense; 1..65536 for MoE */
+    uint32_t reserved_moe;          /* must be 0 */
 } IkcRealWeightManifest;
 
 #define IKC_LM_HEAD_CAP_KEY "lm_head_v1"
@@ -270,21 +279,57 @@ static inline int ikc_real_is_finite_pos(float x) {
     return u >= 1u && u < 0x7F800000u;
 }
 
+static inline int ikc_real_tensor_absent(const IkcRealTensorDesc *t) {
+    return t && t->data == NULL && t->bytes == 0u && t->reserved == 0u;
+}
+
+static inline int ikc_real_moe_tensor_valid(const IkcRealTensorDesc *t, uint32_t n_experts,
+                                            uint32_t rows_per_exp, uint32_t cols) {
+    size_t rb = 0;
+    uint64_t total_rows, need;
+    if (!t || !n_experts || !rows_per_exp || !cols || t->reserved != 0u || !t->data) return 0;
+    if ((uint64_t)n_experts > UINT32_MAX / (uint64_t)rows_per_exp) return 0;
+    total_rows = (uint64_t)n_experts * (uint64_t)rows_per_exp;
+    if (t->rows != (uint32_t)total_rows || t->cols != cols) return 0;
+    if (t->ggml_type != IKC_GGML_TYPE_F32 && t->ggml_type != IKC_GGML_TYPE_F16 &&
+        t->ggml_type != IKC_GGML_TYPE_Q5_0 && t->ggml_type != IKC_GGML_TYPE_Q5_1 &&
+        t->ggml_type != IKC_GGML_TYPE_Q8_0 && t->ggml_type != IKC_GGML_TYPE_Q4_K &&
+        t->ggml_type != IKC_GGML_TYPE_Q6_K) {
+        return 0;
+    }
+    if (!ikc_real_row_bytes(t->ggml_type, cols, &rb)) return 0;
+    if (total_rows > UINT64_MAX / (uint64_t)rb) return 0;
+    need = total_rows * (uint64_t)rb;
+    return t->bytes == need;
+}
+
 static inline int ikc_real_manifest_header_valid(const IkcRealWeightManifest *m,
                                                  uint32_t layer_begin, uint32_t layer_end,
                                                  uint32_t hidden, uint32_t kv_heads,
                                                  uint32_t head_dim, uint32_t kv_dtype) {
+    uint64_t q_dim;
     if (!m) return 0;
     if (m->struct_size != sizeof(*m) || m->magic != IKC_REAL_MANIFEST_MAGIC ||
         m->version != IKC_REAL_MANIFEST_VERSION) return 0;
-    if ((m->flags & ~IKC_REAL_FLAG_ROPE_NEOX) != 0u) return 0;
+    if ((m->flags & ~(IKC_REAL_FLAG_ROPE_NEOX | IKC_REAL_FLAG_MOE_RENORM_TOPK)) != 0u) return 0;
+    if (m->reserved_moe != 0u) return 0;
     if (!(layer_begin < layer_end) || layer_end > m->n_layers) return 0;
     if (m->hidden != hidden || m->n_kv_heads != kv_heads || m->head_dim != head_dim) return 0;
     if (!(m->hidden > 0u && m->hidden <= 32768u)) return 0;
-    if (!(m->ffn_dim > 0u && m->ffn_dim <= 65536u)) return 0;
     if (!(m->head_dim >= 2u && (m->head_dim % 2u) == 0u && m->head_dim <= 512u)) return 0;
     if (!(m->n_heads > 0u && m->n_kv_heads > 0u && (m->n_heads % m->n_kv_heads) == 0u)) return 0;
-    if ((uint64_t)m->n_heads * (uint64_t)m->head_dim != (uint64_t)m->hidden) return 0;
+    q_dim = (uint64_t)m->n_heads * (uint64_t)m->head_dim;
+    if (q_dim == 0u || q_dim > 32768u) return 0;
+    if (m->n_experts == 0u) {
+        if (m->top_k != 0u || m->expert_ffn_dim != 0u) return 0;
+        if ((m->flags & IKC_REAL_FLAG_MOE_RENORM_TOPK) != 0u) return 0;
+        if (!(m->ffn_dim > 0u && m->ffn_dim <= 65536u)) return 0;
+    } else {
+        if (m->n_experts < 2u || m->n_experts > 256u) return 0;
+        if (m->top_k < 1u || m->top_k > 16u || m->top_k > m->n_experts) return 0;
+        if (!(m->expert_ffn_dim > 0u && m->expert_ffn_dim <= 65536u)) return 0;
+        if (m->ffn_dim > 65536u) return 0;
+    }
     if (kv_dtype != 1u && kv_dtype != 2u) return 0;
     if (!ikc_real_is_finite_pos(m->rms_eps) || !ikc_real_is_finite_pos(m->rope_theta)) return 0;
     return 1;

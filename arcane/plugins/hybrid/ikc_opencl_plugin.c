@@ -130,7 +130,7 @@ typedef struct Object {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel kernels[48];
+    cl_kernel kernels[64];
     uint32_t n_kernels;
     int use_sg16;
     cl_event event;
@@ -147,7 +147,7 @@ typedef struct Object {
     uint32_t lm_out_host[3]; /* persistent 12-byte host staging for lm_head readback */
     int in_flight_quarantined, lm_busy;
     uint32_t vocab_size, has_lm_head, lm_groups, lm_head_type;
-    uint32_t ffn_dim, n_heads, rope_neox, real_flags;
+    uint32_t ffn_dim, n_heads, rope_neox, real_flags, q_dim, n_experts, top_k, expert_ffn_dim;
     float rms_eps, rope_theta;
     ArcStageDesc desc;
 } Object;
@@ -159,6 +159,9 @@ enum {
     K_REAL_Q5_0_MV, K_REAL_Q5_1_MV, K_REAL_Q4_K_MV, K_REAL_Q6_K_MV, K_REAL_QK_NORM,
     K_LM_RMSNORM, K_LM_ARGMAX, K_LM_REDUCE_FINAL,
     K_MOE_ROUTER_TOPK, K_MOE_MV_Q4_K, K_MOE_MV_Q6_K, K_MOE_WEIGHTED_ADD,
+    K_REAL_MOE_ROUTER_TOPK,
+    K_REAL_MOE_MV_Q4_K, K_REAL_MOE_MV_Q6_K, K_REAL_MOE_MV_Q8_0,
+    K_REAL_MOE_MV_Q5_0, K_REAL_MOE_MV_Q5_1, K_REAL_MOE_MV_F16, K_REAL_MOE_MV_F32,
     K_TOTAL
 };
 
@@ -1393,6 +1396,385 @@ static const char kernel_source[] =
 "    x[i] = x[i] + sel_w[(size_t)(i / H) * top_k + slot_j] * down[i];\n"
 "}\n"
 "\n"
+/* IKRW v4 MoE router + expert-indexed 4x16 matvecs (E <= 256, top_k <= 16). */
+"__kernel void ikc_real_moe_router_topk(__global const float *xn, __global const float *router,\n"
+"                                      __global uint *sel_id, __global float *sel_w,\n"
+"                                      uint E, uint top_k, uint H, uint rows, uint renorm) {\n"
+"    __local float logits[256];\n"
+"    const uint r = get_global_id(1), lid = get_local_id(0);\n"
+"    if (r < rows) {\n"
+"        for (uint e = lid; e < E; e += 64u) {\n"
+"            const __global float *rw = router + (size_t)e * (size_t)H;\n"
+"            const __global float *xr = xn + (size_t)r * (size_t)H;\n"
+"            float dot = 0.0f;\n"
+"            for (uint k = 0u; k < H; ++k) dot += rw[k] * xr[k];\n"
+"            logits[e] = dot;\n"
+"        }\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (r < rows && lid == 0u) {\n"
+"        uchar used[256];\n"
+"        float sel_p[16];\n"
+"        uint sel_e[16];\n"
+"        float m_max = as_float(0xff800000u), denom = 0.0f, wsum = 0.0f;\n"
+"        uint fail = 0u;\n"
+"        for (uint e = 0u; e < 256u; ++e) used[e] = (uchar)0;\n"
+"        for (uint e = 0u; e < E; ++e) {\n"
+"            float l = logits[e];\n"
+"            if (!isfinite(l)) fail = 1u;\n"
+"            if (l > m_max) m_max = l;\n"
+"        }\n"
+"        for (uint e = 0u; e < E; ++e) {\n"
+"            float p = fail ? 0.0f : exp(logits[e] - m_max);\n"
+"            if (!isfinite(p)) fail = 1u;\n"
+"            logits[e] = p;\n"
+"            denom += p;\n"
+"        }\n"
+"        if (!isfinite(denom) || !(denom > 0.0f)) fail = 1u;\n"
+"        if (!fail) {\n"
+"            for (uint e = 0u; e < E; ++e) {\n"
+"                logits[e] = logits[e] / denom;\n"
+"                if (!isfinite(logits[e])) fail = 1u;\n"
+"            }\n"
+"        }\n"
+"        for (uint j = 0u; j < top_k && j < 16u; ++j) {\n"
+"            float best = -1.0f;\n"
+"            uint best_e = 0xffffffffu;\n"
+"            for (uint e = 0u; e < E; ++e) {\n"
+"                if (used[e]) continue;\n"
+"                if (best_e == 0xffffffffu || logits[e] > best) { best = logits[e]; best_e = e; }\n"
+"            }\n"
+"            if (best_e == 0xffffffffu || !isfinite(best)) { fail = 1u; best_e = 0u; best = 0.0f; }\n"
+"            used[best_e] = (uchar)1;\n"
+"            sel_e[j] = best_e;\n"
+"            sel_p[j] = best;\n"
+"            wsum += best;\n"
+"        }\n"
+"        if (renorm != 0u) {\n"
+"            if (!isfinite(wsum) || !(wsum > 0.0f)) fail = 1u;\n"
+"            else {\n"
+"                for (uint j = 0u; j < top_k && j < 16u; ++j) {\n"
+"                    sel_p[j] = sel_p[j] / wsum;\n"
+"                    if (!isfinite(sel_p[j])) fail = 1u;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"        for (uint j = 0u; j < top_k; ++j) {\n"
+"            sel_id[(size_t)r * (size_t)top_k + j] = fail ? 0u : sel_e[j];\n"
+"            sel_w[(size_t)r * (size_t)top_k + j] = fail ? as_float(0x7fc00000u) : sel_p[j];\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_q4_k(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = k_in / 256u;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in / 256u * 144u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_q6_k(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = k_in / 256u;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in / 256u * 210u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_q8_0(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = k_in / 32u;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in / 32u * 34u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q8_0_lane_sb(row_w + (size_t)sb * 34u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q8_0_lane_sb(row_w + (size_t)sb * 34u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_q5_0(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = k_in / 32u;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in / 32u * 22u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_0_lane_sb(row_w + (size_t)sb * 22u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_0_lane_sb(row_w + (size_t)sb * 22u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_q5_1(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = k_in / 32u;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in / 32u * 24u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_1_lane_sb(row_w + (size_t)sb * 24u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global uchar *row_w = row_ptr;\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_1_lane_sb(row_w + (size_t)sb * 24u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_f16(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in * 2u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        const __global ushort *wrow = (const __global ushort *)row_ptr;\n"
+"        for (uint k = lane; k < k_in; k += 16u) acc += decode_scale(wrow[k]) * xr[k];\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        const __global ushort *wrow = (const __global ushort *)row_ptr;\n"
+"        for (uint k = lane; k < k_in; k += 16u) acc += decode_scale(wrow[k]) * xr[k];\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_moe_matvec_f32(__global const uchar *exps,\n"
+"                                               __global const float *in_mat,\n"
+"                                               __global float *out_mat,\n"
+"                                               __global const uint *sel_id,\n"
+"                                               uint top_k, uint slot_j,\n"
+"                                               uint n_out, uint k_in, uint rows,\n"
+"                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (n_out + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"    const __global uchar *row_ptr = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(k_in * 4u);\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= n_out) return;\n"
+"    {\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        const __global float *wrow = (const __global float *)row_ptr;\n"
+"        for (uint k = lane; k < k_in; k += 16u) acc += wrow[k] * xr[k];\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) out_mat[(size_t)r * (size_t)n_out + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < n_out) {\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        const __global float *wrow = (const __global float *)row_ptr;\n"
+"        for (uint k = lane; k < k_in; k += 16u) acc += wrow[k] * xr[k];\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
 "__kernel void ikc_real_rope(__global float *buf, uint stride, uint heads,\n"
 "                           uint head_dim, uint rows, ulong position,\n"
 "                           float theta, uint neox) {\n"
@@ -1632,7 +2014,11 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_real_matvec_q5_0", "ikc_real_matvec_q5_1", "ikc_real_matvec_q4_k",
     "ikc_real_matvec_q6_k", "ikc_real_qk_norm",
     "ikc_lm_rmsnorm", "ikc_lm_argmax", "ikc_lm_reduce_final",
-    "ikc_moe_router_topk", "ikc_moe_matvec_q4_k", "ikc_moe_matvec_q6_k", "ikc_moe_weighted_add"
+    "ikc_moe_router_topk", "ikc_moe_matvec_q4_k", "ikc_moe_matvec_q6_k", "ikc_moe_weighted_add",
+    "ikc_real_moe_router_topk",
+    "ikc_real_moe_matvec_q4_k", "ikc_real_moe_matvec_q6_k", "ikc_real_moe_matvec_q8_0",
+    "ikc_real_moe_matvec_q5_0", "ikc_real_moe_matvec_q5_1", "ikc_real_moe_matvec_f16",
+    "ikc_real_moe_matvec_f32"
 };
 
 /* Whitespace-delimited exact OpenCL extension token match. */
@@ -2132,7 +2518,11 @@ static IkcRealTensorDesc *real_slot(IkcRealLayerDesc *L, unsigned idx) {
     case 10: return &L->w_up;
     case 11: return &L->w_down;
     case 12: return &L->attn_q_norm;
-    default: return &L->attn_k_norm;
+    case 13: return &L->attn_k_norm;
+    case 14: return &L->ffn_router;
+    case 15: return &L->ffn_gate_exps;
+    case 16: return &L->ffn_up_exps;
+    default: return &L->ffn_down_exps;
 }
 }
 
@@ -2159,27 +2549,42 @@ static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
     return (t->rows == 1u && t->cols == hidden) || (t->rows == hidden && t->cols == 1u);
 }
 
-static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn,
-                            uint32_t head_dim) {
-    return real_norm_valid(&L->attn_norm, H) &&
-           ikc_real_tensor_valid(&L->wq, H, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bq, H) &&
-           ikc_real_tensor_valid(&L->wk, kv_dim, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bk, kv_dim) &&
-           ikc_real_tensor_valid(&L->wv, kv_dim, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bv, kv_dim) &&
-           ikc_real_tensor_valid(&L->wo, H, H, 0) &&
-           real_norm_valid(&L->ffn_norm, H) &&
-           ikc_real_tensor_valid(&L->w_gate, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_up, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_down, H, ffn, 0) &&
-           ikc_real_opt_norm_valid(&L->attn_q_norm, head_dim) &&
-           ikc_real_opt_norm_valid(&L->attn_k_norm, head_dim);
+static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t q_dim,
+                            uint32_t kv_dim, uint32_t ffn, uint32_t head_dim,
+                            uint32_t n_experts, uint32_t expert_ffn_dim) {
+    if (!real_norm_valid(&L->attn_norm, H) ||
+        !ikc_real_tensor_valid(&L->wq, q_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bq, q_dim) ||
+        !ikc_real_tensor_valid(&L->wk, kv_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bk, kv_dim) ||
+        !ikc_real_tensor_valid(&L->wv, kv_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bv, kv_dim) ||
+        !ikc_real_tensor_valid(&L->wo, H, q_dim, 0) ||
+        !real_norm_valid(&L->ffn_norm, H) ||
+        !ikc_real_opt_norm_valid(&L->attn_q_norm, head_dim) ||
+        !ikc_real_opt_norm_valid(&L->attn_k_norm, head_dim))
+        return 0;
+    if (n_experts == 0u) {
+        return ikc_real_tensor_valid(&L->w_gate, ffn, H, 0) &&
+               ikc_real_tensor_valid(&L->w_up, ffn, H, 0) &&
+               ikc_real_tensor_valid(&L->w_down, H, ffn, 0) &&
+               ikc_real_tensor_absent(&L->ffn_router) &&
+               ikc_real_tensor_absent(&L->ffn_gate_exps) &&
+               ikc_real_tensor_absent(&L->ffn_up_exps) &&
+               ikc_real_tensor_absent(&L->ffn_down_exps);
+    }
+    return ikc_real_tensor_absent(&L->w_gate) &&
+           ikc_real_tensor_absent(&L->w_up) &&
+           ikc_real_tensor_absent(&L->w_down) &&
+           ikc_real_tensor_valid(&L->ffn_router, n_experts, H, 1) &&
+           ikc_real_moe_tensor_valid(&L->ffn_gate_exps, n_experts, expert_ffn_dim, H) &&
+           ikc_real_moe_tensor_valid(&L->ffn_up_exps, n_experts, expert_ffn_dim, H) &&
+           ikc_real_moe_tensor_valid(&L->ffn_down_exps, n_experts, H, expert_ffn_dim);
 }
 
 static int real_layer_host_ranges_valid(const IkcRealLayerDesc *L) {
     unsigned j;
-    for (j = 0; j < 14u; ++j) {
+    for (j = 0; j < 18u; ++j) {
         const IkcRealTensorDesc *t = real_slot((IkcRealLayerDesc *)L, j);
         if (t->data && !valid_host_range(t->data, t->bytes)) return 0;
     }
@@ -2324,6 +2729,10 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
         o->n_heads = rm.n_heads;
         o->rope_neox = (rm.flags & IKC_REAL_FLAG_ROPE_NEOX) ? 1u : 0u;
         o->real_flags = rm.flags;
+        o->q_dim = rm.n_heads * rm.head_dim;
+        o->n_experts = rm.n_experts;
+        o->top_k = rm.top_k;
+        o->expert_ffn_dim = rm.expert_ffn_dim;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
     } else if (is_moe) {
@@ -2581,13 +2990,20 @@ moe_gen_fail:
 
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
-        uint32_t max_dim = ffn > H ? ffn : H, j, lm_groups = 0;
-        uint64_t wbytes = 0, scr_one, scr_total, total_all, lm_extra = 0;
+        uint32_t q_dim = rm.n_heads * rm.head_dim, max_dim = H, j, lm_groups = 0;
+        uint32_t tk_alloc = rm.top_k ? rm.top_k : 1u;
+        uint64_t wbytes = 0, scr_one, scr_total, moe_scr_b, total_all, lm_extra = 0;
+        if (q_dim > max_dim) max_dim = q_dim;
+        if (ffn > max_dim) max_dim = ffn;
+        if (rm.expert_ffn_dim > max_dim) max_dim = rm.expert_ffn_dim;
         if (!ikc_real_opt_lm_head_valid(&rm))
             FAIL(ARC_INVALID, "invalid IKRW output_norm/lm_head pair");
         if (pool->mode != IKC_STAGE_MODE_REAL_TF || pool->layout != IKC_REAL_LAYOUT_TAG ||
-            pool->seed != 0u || pool->ffn_dim != ffn)
-            FAIL(ARC_INVALID, "IKRW pool mode/layout/ffn_dim mismatch");
+            pool->seed != 0u || pool->ffn_dim != ffn || pool->n_heads != rm.n_heads ||
+            pool->real_flags != rm.flags || pool->n_experts != rm.n_experts ||
+            pool->top_k != rm.top_k || pool->expert_ffn_dim != rm.expert_ffn_dim ||
+            pool->rms_eps != rm.rms_eps || pool->rope_theta != rm.rope_theta)
+            FAIL(ARC_INVALID, "IKRW pool/stage manifest mismatch");
         if (!rm.layers || rm.layer_count != (uint64_t)count ||
             !valid_host_range(rm.layers, (uint64_t)count * sizeof(IkcRealLayerDesc)))
             FAIL(ARC_INVALID, "IKRW stage requires layer_count == stage layer count");
@@ -2605,9 +3021,11 @@ moe_gen_fail:
         }
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *L = &rm.layers[i];
-            if (!real_layer_valid(L, H, kv_dim, ffn, d->head_dim) || !real_layer_host_ranges_valid(L))
+            if (!real_layer_valid(L, H, q_dim, kv_dim, ffn, d->head_dim,
+                                  rm.n_experts, rm.expert_ffn_dim) ||
+                !real_layer_host_ranges_valid(L))
                 FAIL(ARC_INVALID, "invalid IKRW tensor descriptor");
-            for (j = 0; j < 14u; ++j) {
+            for (j = 0; j < 18u; ++j) {
                 const IkcRealTensorDesc *ts = real_slot((IkcRealLayerDesc *)L, j);
                 if (ts->data) {
                     if (ts->bytes > UINT64_MAX - wbytes) FAIL(ARC_OOM, "IKRW weight bytes overflow");
@@ -2615,9 +3033,13 @@ moe_gen_fail:
                 }
             }
         }
-        scr_one = (uint64_t)d->max_rows * max_dim * (uint64_t)sizeof(float);
-        if (scr_one > SIZE_MAX / 7u) FAIL(ARC_OOM, "IKRW scratch overflow");
-        scr_total = scr_one * 7u;
+        scr_one = (uint64_t)d->max_rows * (uint64_t)max_dim * (uint64_t)sizeof(float);
+        moe_scr_b = ((uint64_t)d->max_rows * (uint64_t)H +
+                     2u * (uint64_t)d->max_rows * (uint64_t)tk_alloc) * (uint64_t)sizeof(float);
+        if (moe_scr_b > (uint64_t)SIZE_MAX || scr_one > (UINT64_MAX - moe_scr_b) / 7u ||
+            scr_one > ((uint64_t)SIZE_MAX - moe_scr_b) / 7u)
+            FAIL(ARC_OOM, "IKRW scratch overflow");
+        scr_total = scr_one * 7u + moe_scr_b;
         if (wbytes > UINT64_MAX - scr_total || lm_extra > UINT64_MAX - wbytes - scr_total ||
             wbytes + scr_total + lm_extra > SIZE_MAX)
             FAIL(ARC_OOM, "IKRW stage byte total overflow");
@@ -2637,19 +3059,24 @@ moe_gen_fail:
         o->n_heads = rm.n_heads;
         o->rope_neox = (rm.flags & IKC_REAL_FLAG_ROPE_NEOX) ? 1u : 0u;
         o->real_flags = rm.flags;
+        o->q_dim = q_dim;
+        o->n_experts = rm.n_experts;
+        o->top_k = rm.top_k;
+        o->expert_ffn_dim = rm.expert_ffn_dim;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
-        o->layers = calloc((size_t)count * 14u, sizeof(cl_mem));
-        o->scratch = calloc(7u, sizeof(cl_mem));
+        o->layers = calloc((size_t)count * 18u, sizeof(cl_mem));
+        o->scratch = calloc(10u, sizeof(cl_mem));
         o->real_layers = calloc((size_t)count, sizeof(IkcRealLayerDesc));
         if (!o->layers || !o->scratch || !o->real_layers) {
             if (dispose(o)) g_quarantined = 1;
             FAIL(ARC_OOM, "IKRW stage arrays allocation failed");
         }
-        /* Upload weights/norms first, then scratch, so dispose releases in strict reverse order. */
+        /* Upload weights/norms (incl. router + 3 expert banks) first, then scratch,
+         * so dispose() releases cl_mem objects in strict reverse order. */
         for (i = 0; i < count; ++i) {
             o->real_layers[i] = rm.layers[i];
-            for (j = 0; j < 14u; ++j) {
+            for (j = 0; j < 18u; ++j) {
                 IkcRealTensorDesc *dst = real_slot(&o->real_layers[i], j);
                 if (dst->data) {
                     cl_mem cm = cl.CreateBuffer(owner->context,
@@ -2665,8 +3092,11 @@ moe_gen_fail:
                 }
             }
         }
-        for (i = 0; i < 7u; ++i) {
-            cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)scr_one, NULL, &rc);
+        for (i = 0; i < 10u; ++i) {
+            size_t bsz = i < 7u ? (size_t)scr_one :
+                         (i == 7u ? (size_t)d->max_rows * (size_t)H * sizeof(float) :
+                          (size_t)d->max_rows * (size_t)tk_alloc * sizeof(float));
+            cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, bsz, NULL, &rc);
             if (cm) o->scratch[o->scratch_count++] = cm;
             if (rc || !cm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW scratch");
         }
@@ -2996,16 +3426,18 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
                                     uint32_t rows, uint32_t slot, uint64_t position) {
     const ArcStageDesc *d = &o->desc;
     const uint32_t H = d->hidden, hd = d->head_dim, kv_heads = d->kv_heads, ffn = o->ffn_dim;
-    const uint32_t kv_dim = kv_heads * hd, n_heads = o->n_heads;
+    const uint32_t kv_dim = kv_heads * hd, n_heads = o->n_heads, q_dim = o->q_dim;
+    const uint32_t top_k = o->top_k, eeff = o->expert_ffn_dim;
     const uint32_t is_fp16 = d->kv_dtype == ARC_DT_FP16 ? 1u : 0u;
     const cl_ulong k_total_elems = (cl_ulong)(o->pool->bytes / 4u);
     cl_mem sxn = o->scratch[0], sq = o->scratch[1], sk = o->scratch[2], sv = o->scratch[3];
     cl_mem sattn = o->scratch[4], sg = o->scratch[5], su = o->scratch[6];
+    cl_mem moe_acc = o->scratch[7], sel_id = o->scratch[8], sel_w = o->scratch[9];
     cl_mem x = b->mem, pool_mem = o->pool->mem;
     cl_kernel kern;
     cl_event ev = NULL;
     cl_int rc = 0;
-    cl_uint l;
+    cl_uint l, j;
 #define KARG(k, i, val) do { if (!rc) rc = cl.SetKernelArg((k), (cl_uint)(i), sizeof(val), &(val)); } while (0)
 #define RUN1(k, nwork) do { \
         size_t _g[1]; _g[0] = (size_t)(nwork); \
@@ -3051,11 +3483,39 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
             RUN1(kern, (size_t)stride_ * rows_u); \
         } \
     } while (0)
+#define REAL_MOE_MV(TDESC, INM, OUTM, NOUT, KIN, SJ) do { \
+        const IkcRealTensorDesc *td_ = (TDESC); \
+        uint32_t gt_ = td_->ggml_type; \
+        size_t rb_ = 0; \
+        cl_mem wm_ = (cl_mem)td_->data, inm_ = (INM), outm_ = (OUTM), sid_ = sel_id; \
+        cl_uint top_k_ = (cl_uint)top_k, sj_ = (SJ), nout_ = (NOUT), kin_ = (KIN); \
+        cl_uint rows_mv_ = rows_u, din_ = 0u; \
+        cl_ulong eb_; \
+        (void)ikc_real_row_bytes(gt_, (uint32_t)kin_, &rb_); \
+        eb_ = (cl_ulong)nout_ * (cl_ulong)rb_; \
+        kern = o->owner->kernels[gt_ == IKC_GGML_TYPE_Q4_K ? K_REAL_MOE_MV_Q4_K : \
+                                gt_ == IKC_GGML_TYPE_Q6_K ? K_REAL_MOE_MV_Q6_K : \
+                                gt_ == IKC_GGML_TYPE_Q8_0 ? K_REAL_MOE_MV_Q8_0 : \
+                                gt_ == IKC_GGML_TYPE_Q5_0 ? K_REAL_MOE_MV_Q5_0 : \
+                                gt_ == IKC_GGML_TYPE_Q5_1 ? K_REAL_MOE_MV_Q5_1 : \
+                                gt_ == IKC_GGML_TYPE_F16 ? K_REAL_MOE_MV_F16 : K_REAL_MOE_MV_F32]; \
+        KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); KARG(kern, 3, sid_); \
+        KARG(kern, 4, top_k_); KARG(kern, 5, sj_); KARG(kern, 6, nout_); KARG(kern, 7, kin_); \
+        KARG(kern, 8, rows_mv_); KARG(kern, 9, eb_); KARG(kern, 10, din_); \
+        SETERR(); \
+        { \
+            size_t _g3[2] = {16u, (size_t)rows * (size_t)((nout_ + 3u) >> 2u) * 4u}, _l3[2] = {16u, 4u}; \
+            if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g3, _l3, 0, NULL, NULL); \
+            if (rc) return driver_error(rc, "IKRW MoE matvec EnqueueNDRangeKernel"); \
+        } \
+    } while (0)
 
     for (l = 0; l < d->layer_end - d->layer_begin; ++l) {
         const IkcRealLayerDesc *L = &o->real_layers[l];
         const cl_uint h_u = H, hd_u = hd, kv_heads_u = kv_heads, rows_u = rows, kv_dim_u = kv_dim;
-        const cl_uint ffn_u = ffn, kvt_u = d->kv_tokens, neox_u = o->rope_neox;
+        const cl_uint q_dim_u = q_dim, ffn_u = ffn, eeff_u = eeff, kvt_u = d->kv_tokens, neox_u = o->rope_neox;
+        const cl_uint top_k_u = top_k, e_u = o->n_experts;
+        const cl_uint renorm_u = (o->real_flags & IKC_REAL_FLAG_MOE_RENORM_TOPK) ? 1u : 0u;
         const cl_ulong pos_ul = (cl_ulong)position, layer_off_ul = (cl_ulong)l * d->slots * d->kv_tokens * kv_dim;
         const float eps_f = o->rms_eps, theta_f = o->rope_theta;
         const cl_mem an = (cl_mem)L->attn_norm.data, fn = (cl_mem)L->ffn_norm.data;
@@ -3067,11 +3527,11 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR();
         RUN64(kern, rows_u);
 
-        /* 2. Q/K/V projections + optional bias */
-        MV_RUN(&L->wq, sxn, sq, h_u, h_u);
+        /* 2. Q/K/V projections + optional bias (wq [q_dim, hidden], bq [q_dim]) */
+        MV_RUN(&L->wq, sxn, sq, q_dim_u, h_u);
         MV_RUN(&L->wk, sxn, sk, kv_dim_u, h_u);
         MV_RUN(&L->wv, sxn, sv, kv_dim_u, h_u);
-        BIAS_RUN(&L->bq, sq, h_u);
+        BIAS_RUN(&L->bq, sq, q_dim_u);
         BIAS_RUN(&L->bk, sk, kv_dim_u);
         BIAS_RUN(&L->bv, sv, kv_dim_u);
 
@@ -3080,7 +3540,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
             cl_mem qn = (cl_mem)L->attn_q_norm.data;
             cl_uint n_heads_u = n_heads;
             kern = o->owner->kernels[K_REAL_QK_NORM];
-            KARG(kern, 0, sq); KARG(kern, 1, qn); KARG(kern, 2, h_u); KARG(kern, 3, hd_u);
+            KARG(kern, 0, sq); KARG(kern, 1, qn); KARG(kern, 2, q_dim_u); KARG(kern, 3, hd_u);
             KARG(kern, 4, n_heads_u); KARG(kern, 5, rows_u); KARG(kern, 6, eps_f);
             SETERR();
             RUN64(kern, (size_t)rows * n_heads);
@@ -3096,7 +3556,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
 
         /* 3. RoPE on Q and K */
         kern = o->owner->kernels[K_REAL_ROPE];
-        KARG(kern, 0, sq); KARG(kern, 1, h_u); KARG(kern, 2, n_heads); KARG(kern, 3, hd_u);
+        KARG(kern, 0, sq); KARG(kern, 1, q_dim_u); KARG(kern, 2, n_heads); KARG(kern, 3, hd_u);
         KARG(kern, 4, rows_u); KARG(kern, 5, pos_ul); KARG(kern, 6, theta_f); KARG(kern, 7, neox_u);
         SETERR();
         RUN1(kern, (size_t)rows * n_heads * (hd / 2u));
@@ -3113,17 +3573,17 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR();
         RUN1(kern, (size_t)rows * kv_dim);
 
-        /* 5. Causal GQA online softmax */
+        /* 5. Causal GQA online softmax (ikc_tf_gqa derives n_heads = q_dim / head_dim) */
         kern = o->owner->kernels[K_TF_GQA];
-        KARG(kern, 0, sq); KARG(kern, 1, pool_mem); KARG(kern, 2, sattn); KARG(kern, 3, h_u);
+        KARG(kern, 0, sq); KARG(kern, 1, pool_mem); KARG(kern, 2, sattn); KARG(kern, 3, q_dim_u);
         KARG(kern, 4, hd_u); KARG(kern, 5, kv_heads_u); KARG(kern, 6, rows_u); KARG(kern, 7, pos_ul);
         KARG(kern, 8, slot); KARG(kern, 9, kvt_u); KARG(kern, 10, kv_dim_u); KARG(kern, 11, layer_off_ul);
         KARG(kern, 12, k_total_elems); KARG(kern, 13, is_fp16);
         SETERR();
         RUN64(kern, (size_t)rows * n_heads);
 
-        /* 6. O projection + residual */
-        MV_RUN(&L->wo, sattn, sg, h_u, h_u);
+        /* 6. O projection [hidden, q_dim] + residual */
+        MV_RUN(&L->wo, sattn, sg, h_u, q_dim_u);
         kern = o->owner->kernels[K_TF_RESID];
         {
             cl_uint count_u = rows * H;
@@ -3139,24 +3599,69 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR();
         RUN64(kern, rows_u);
 
-        /* 8. SwiGLU + residual (real ffn_dim) */
-        MV_RUN(&L->w_gate, sxn, sg, ffn_u, h_u);
-        MV_RUN(&L->w_up, sxn, su, ffn_u, h_u);
-        kern = o->owner->kernels[K_TF_SWIGLU];
-        {
-            cl_uint count_u = rows * ffn;
-            KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
+        if (o->n_experts == 0u) {
+            /* 8. Dense SwiGLU + residual (real ffn_dim) */
+            MV_RUN(&L->w_gate, sxn, sg, ffn_u, h_u);
+            MV_RUN(&L->w_up, sxn, su, ffn_u, h_u);
+            kern = o->owner->kernels[K_TF_SWIGLU];
+            {
+                cl_uint count_u = rows * ffn;
+                KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
+            }
+            SETERR();
+            RUN1(kern, (size_t)rows * ffn);
+            MV_RUN(&L->w_down, sg, sattn, h_u, ffn_u);
+            kern = o->owner->kernels[K_TF_RESID];
+            {
+                cl_uint count_u = rows * H;
+                KARG(kern, 0, x); KARG(kern, 1, sattn); KARG(kern, 2, count_u);
+            }
+            SETERR();
+            RUN1(kern, (size_t)rows * H);
+        } else {
+            /* 8a. Router logits + stable softmax + top-k (E <= 256, top_k <= 16) */
+            const float zf = 0.0f;
+            const cl_mem router_w = (cl_mem)L->ffn_router.data;
+            kern = o->owner->kernels[K_REAL_MOE_ROUTER_TOPK];
+            KARG(kern, 0, sxn); KARG(kern, 1, router_w); KARG(kern, 2, sel_id); KARG(kern, 3, sel_w);
+            KARG(kern, 4, e_u); KARG(kern, 5, top_k_u); KARG(kern, 6, h_u);
+            KARG(kern, 7, rows_u); KARG(kern, 8, renorm_u);
+            SETERR();
+            RUN64(kern, rows_u);
+
+            /* 8b. Ordered expert SwiGLU + weighted accumulation (zero host sync) */
+            if (!rc) rc = cl.EnqueueFillBuffer(s->queue, moe_acc, &zf, sizeof(zf), 0,
+                                              (size_t)rows * (size_t)H * sizeof(float),
+                                              0, NULL, NULL);
+            if (rc) return driver_error(rc, "IKRW MoE moe_acc fill");
+            for (j = 0u; j < top_k_u; ++j) {
+                REAL_MOE_MV(&L->ffn_gate_exps, sxn, sg, eeff_u, h_u, j);
+                REAL_MOE_MV(&L->ffn_up_exps, sxn, su, eeff_u, h_u, j);
+                kern = o->owner->kernels[K_TF_SWIGLU];
+                {
+                    cl_uint count_u = rows * eeff;
+                    KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
+                }
+                SETERR();
+                RUN1(kern, (size_t)rows * eeff);
+                REAL_MOE_MV(&L->ffn_down_exps, sg, sattn, h_u, eeff_u, j);
+                kern = o->owner->kernels[K_MOE_WEIGHTED_ADD];
+                {
+                    cl_uint h_ = h_u, tk_ = top_k_u, j_ = j, count_u = rows * H;
+                    KARG(kern, 0, moe_acc); KARG(kern, 1, sel_w); KARG(kern, 2, sattn);
+                    KARG(kern, 3, h_); KARG(kern, 4, tk_); KARG(kern, 5, j_); KARG(kern, 6, count_u);
+                }
+                SETERR();
+                RUN1(kern, (size_t)rows * H);
+            }
+            kern = o->owner->kernels[K_TF_RESID];
+            {
+                cl_uint count_u = rows * H;
+                KARG(kern, 0, x); KARG(kern, 1, moe_acc); KARG(kern, 2, count_u);
+            }
+            SETERR();
+            RUN1(kern, (size_t)rows * H);
         }
-        SETERR();
-        RUN1(kern, (size_t)rows * ffn);
-        MV_RUN(&L->w_down, sg, sattn, h_u, ffn_u);
-        kern = o->owner->kernels[K_TF_RESID];
-        {
-            cl_uint count_u = rows * H;
-            KARG(kern, 0, x); KARG(kern, 1, sattn); KARG(kern, 2, count_u);
-        }
-        SETERR();
-        RUN1(kern, (size_t)rows * H);
     }
 #undef KARG
 #undef RUN1
@@ -3164,6 +3669,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
 #undef SETERR
 #undef MV_RUN
 #undef BIAS_RUN
+#undef REAL_MOE_MV
     rc = cl.EnqueueMarkerWithWaitList(s->queue, 0, NULL, &ev);
     if (rc) return driver_error(rc, "IKRW stage completion");
     return record(s, e, ev);
@@ -3355,6 +3861,8 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     REQUIRE((uint64_t)rows * d->hidden <= b->bytes / sizeof(float));
     if (o->mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t max_dim = o->ffn_dim > d->hidden ? o->ffn_dim : d->hidden;
+        if (o->q_dim > max_dim) max_dim = o->q_dim;
+        if (o->expert_ffn_dim > max_dim) max_dim = o->expert_ffn_dim;
         if (o->layout != IKC_REAL_LAYOUT_TAG || o->pool->layout != IKC_REAL_LAYOUT_TAG)
             FAIL(ARC_INVALID, "IKRW stage or pool layout invalid");
         if ((uint64_t)rows * max_dim > UINT32_MAX)

@@ -923,6 +923,7 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 struct Report {
     std::string arch, model_name, tokenizer_model, kv_dtype = "bf16";
     uint32_t n_layers = 0, hidden = 0, ffn_dim = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0, vocab_size = 0;
+    uint32_t q_dim = 0, n_experts = 0, top_k = 0, expert_ffn_dim = 0;
     uint32_t ctx = 0, max_tokens = 0, split_layers = 0;
     float rms_eps = 0.0f, rope_theta = 0.0f;
     bool rope_neox = false, two_stage = false, chat = false, ignore_eos = false, has_qk_norm = false;
@@ -970,7 +971,10 @@ struct Report {
         o << sub << "\"model_name\": " << json_escape(model_name) << ",\n";
         o << sub << "\"tokenizer_model\": " << json_escape(tokenizer_model) << ",\n";
         o << sub << "\"n_layers\": " << n_layers << ", \"hidden\": " << hidden
-          << ", \"ffn_dim\": " << ffn_dim << ", \"n_heads\": " << n_heads
+          << ", \"ffn_dim\": " << ffn_dim << ", \"q_dim\": " << q_dim
+          << ", \"n_experts\": " << n_experts << ", \"top_k\": " << top_k
+          << ", \"expert_ffn_dim\": " << expert_ffn_dim
+          << ", \"n_heads\": " << n_heads
           << ", \"n_kv_heads\": " << n_kv_heads << ", \"head_dim\": " << head_dim
           << ", \"vocab_size\": " << vocab_size << ",\n";
         o << sub << "\"rms_eps\": " << jnum(rms_eps) << ", \"rope_theta\": " << jnum(rope_theta)
@@ -2189,6 +2193,10 @@ int main(int argc, char** argv) {
         rep.n_layers = model.n_layers();
         rep.hidden = model.hidden();
         rep.ffn_dim = model.ffn_dim();
+        rep.q_dim = model.q_dim();
+        rep.n_experts = model.n_experts();
+        rep.top_k = model.top_k();
+        rep.expert_ffn_dim = model.expert_ffn_dim();
         rep.n_heads = model.n_heads();
         rep.n_kv_heads = model.n_kv_heads();
         rep.head_dim = model.head_dim();
@@ -2200,8 +2208,9 @@ int main(int argc, char** argv) {
             if (ld.attn_q_norm.data || ld.attn_k_norm.data) rep.has_qk_norm = true;
         }
 
-        std::printf("model: %s arch=%s layers=%u hidden=%u ffn=%u heads=%u/%u hd=%u vocab=%u\n",
+        std::printf("model: %s arch=%s layers=%u hidden=%u ffn=%u q_dim=%u experts=%u top_k=%u exp_ffn=%u heads=%u/%u hd=%u vocab=%u\n",
                     rep.model_name.c_str(), rep.arch.c_str(), rep.n_layers, rep.hidden, rep.ffn_dim,
+                    rep.q_dim, rep.n_experts, rep.top_k, rep.expert_ffn_dim,
                     rep.n_heads, rep.n_kv_heads, rep.head_dim, rep.vocab_size);
         std::printf("tokenizer=%s rope_theta=%g rms_eps=%g rope_neox=%d has_qk_norm=%d bos=%u eos=%u add_bos=%d\n",
                     rep.tokenizer_model.c_str(), static_cast<double>(rep.rope_theta),

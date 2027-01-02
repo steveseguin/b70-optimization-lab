@@ -133,9 +133,10 @@ typedef struct Object {
     IkcRealLayerDesc *real_layers; /* OBJ_STAGE mode 2: descriptors holding owned device pointers */
     uint32_t real_layer_count;
     uint32_t ffn_dim, n_heads, rope_neox, real_flags;
+    uint32_t n_experts, top_k, expert_ffn_dim, q_dim;
     float rms_eps, rope_theta;
-    IkcRealTensorDesc lm_output_norm; /* IKRW v3: optional device output_norm (data=NULL if absent) */
-    IkcRealTensorDesc lm_head_dev;    /* IKRW v3: optional device lm_head (data=NULL if absent) */
+    IkcRealTensorDesc lm_output_norm; /* IKRW v4: optional device output_norm (data=NULL if absent) */
+    IkcRealTensorDesc lm_head_dev;    /* IKRW v4: optional device lm_head (data=NULL if absent) */
     void *lm_xn, *lm_part_val, *lm_part_id, *lm_part_bad, *lm_out;
     uint32_t *lm_out_host;            /* persistent pinned D2H staging: id, logit bits, bad */
     cudaEvent_t lm_read_ev;           /* stage-owned reusable disable-timing read event */
@@ -226,7 +227,11 @@ static IkcRealTensorDesc *real_slot(IkcRealLayerDesc *L, unsigned idx) {
     case 10: return &L->w_up;
     case 11: return &L->w_down;
     case 12: return &L->attn_q_norm;
-    default: return &L->attn_k_norm;
+    case 13: return &L->attn_k_norm;
+    case 14: return &L->ffn_router;
+    case 15: return &L->ffn_gate_exps;
+    case 16: return &L->ffn_up_exps;
+    default: return &L->ffn_down_exps;
     }
 }
 
@@ -317,7 +322,7 @@ static cudaError_t free_object(Object *o) {
                 if (o->layers[i].dev_packed) release(cudaFree(o->layers[i].dev_packed));
             free(o->layers);
         }
-        /* IKRW v3 lm_head buffers are allocated after scratch: free in reverse. */
+        /* IKRW v4 lm_head buffers are allocated after scratch: free in reverse. */
         if (o->lm_read_ev) release(cudaEventDestroy(o->lm_read_ev));
         if (o->lm_out_host) release(cudaFreeHost(o->lm_out_host));
         if (o->lm_out) release(cudaFree(o->lm_out));
@@ -331,9 +336,9 @@ static cudaError_t free_object(Object *o) {
         if (o->norms_dev) release(cudaFree(o->norms_dev));
         if (o->real_layers) {
             uint32_t l, j;
-            for (l = 0; l < o->real_layer_count; ++l)
-                for (j = 0; j < 14u; ++j) {
-                    void *rp = (void *)real_slot(&o->real_layers[l], j)->data;
+            for (l = o->real_layer_count; l > 0u; --l)
+                for (j = 18u; j > 0u; --j) {
+                    void *rp = (void *)real_slot(&o->real_layers[l - 1u], j - 1u)->data;
                     if (rp) release(cudaFree(rp));
                 }
             free(o->real_layers);
@@ -985,6 +990,377 @@ static __global__ void ikc_real_rope(
     buf[off2] = __fadd_rn(__fmul_rn(q0, sn), __fmul_rn(q1, cs));
 }
 
+/* Non-FMA sequential dot-product helpers shared by IKRW v4 expert matvecs. */
+static __device__ __forceinline__ float ikc_real_dot_f32(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const float *w = (const float *)row_w;
+    float acc = 0.0f;
+    for (uint32_t k = 0; k < K; ++k)
+        acc = __fadd_rn(acc, __fmul_rn(w[k], x_row[k]));
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_f16(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    float acc = 0.0f;
+    for (uint32_t k = 0; k < K; ++k) {
+        uint16_t hb = (uint16_t)((uint16_t)row_w[2u * k] | ((uint16_t)row_w[2u * k + 1u] << 8));
+        float w = ikc_fp16_bits_to_f32(hb);
+        acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+    }
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_q8_0(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const uint32_t blocks_per_row = K / 32u;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < blocks_per_row; ++b) {
+        const uint8_t *blk = row_w + (size_t)b * 34u;
+        uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const int8_t *qs = (const int8_t *)(blk + 2u);
+        for (uint32_t j = 0; j < 32u; ++j) {
+            float w = __fmul_rn(d, (float)qs[j]);
+            uint32_t k = b * 32u + j;
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+        }
+    }
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_q5_0(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const uint32_t blocks_per_row = K / 32u;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < blocks_per_row; ++b) {
+        const uint8_t *blk = row_w + (size_t)b * 22u;
+        uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const uint32_t qh = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8) |
+                            ((uint32_t)blk[4] << 16) | ((uint32_t)blk[5] << 24);
+        const uint8_t *qs = blk + 6u;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh0 = ((qh >> j) & 1u) << 4;
+            float w = __fmul_rn(d, (float)((int)((qs[j] & 15u) | xh0) - 16));
+            uint32_t k = b * 32u + j;
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+        }
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+            float w = __fmul_rn(d, (float)((int)((qs[j] >> 4u) | xh1) - 16));
+            uint32_t k = b * 32u + 16u + j;
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+        }
+    }
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_q5_1(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const uint32_t blocks_per_row = K / 32u;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < blocks_per_row; ++b) {
+        const uint8_t *blk = row_w + (size_t)b * 24u;
+        uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+        uint16_t mh = (uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const float m = ikc_fp16_bits_to_f32(mh);
+        const uint32_t qh = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) |
+                            ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+        const uint8_t *qs = blk + 8u;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh0 = ((qh >> j) & 1u) << 4;
+            float w = __fadd_rn(__fmul_rn(d, (float)((qs[j] & 15u) | xh0)), m);
+            uint32_t k = b * 32u + j;
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+        }
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+            float w = __fadd_rn(__fmul_rn(d, (float)((qs[j] >> 4u) | xh1)), m);
+            uint32_t k = b * 32u + 16u + j;
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+        }
+    }
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_q4_k(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const uint32_t blocks_per_row = K / IKC_Q4_K_BLOCK_ELEMS;
+    float acc = 0.0f;
+    for (uint32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t *blk = row_w + (size_t)sb * IKC_Q4_K_BLOCK_BYTES;
+        const uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+        const uint16_t mh = (uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const float dmin = ikc_fp16_bits_to_f32(mh);
+        const uint8_t *sc = blk + 4;
+        const uint8_t *qs = blk + 16;
+        for (uint32_t g = 0; g < 8u; ++g) {
+            uint32_t scale, mn;
+            if (g < 4u) {
+                scale = sc[g] & 63u;
+                mn = sc[g + 4u] & 63u;
+            } else {
+                scale = (sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6) << 4);
+                mn = (sc[g + 4u] >> 4) | ((sc[g] >> 6) << 4);
+            }
+            const float a = __fmul_rn(d, (float)scale);
+            const float b = __fmul_rn(dmin, (float)mn);
+            for (uint32_t l = 0; l < 32u; ++l) {
+                const uint32_t k = sb * IKC_Q4_K_BLOCK_ELEMS + g * IKC_Q4_K_SUBBLOCK_ELEMS + l;
+                const uint32_t q = ((uint32_t)qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;
+                const float w = __fsub_rn(__fmul_rn(a, (float)q), b);
+                acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+            }
+        }
+    }
+    return acc;
+}
+
+static __device__ __forceinline__ float ikc_real_dot_q6_k(
+    const uint8_t *row_w, const float *x_row, uint32_t K) {
+    const uint32_t blocks_per_row = K / IKC_Q6_K_BLOCK_ELEMS;
+    float acc = 0.0f;
+    for (uint32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t *blk = row_w + (size_t)sb * IKC_Q6_K_BLOCK_BYTES;
+        const uint16_t dh = (uint16_t)((uint16_t)blk[208] | ((uint16_t)blk[209] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const uint8_t *qh = blk + 128u;
+        const int8_t *sc = (const int8_t *)(blk + 192u);
+        for (uint32_t j = 0; j < 256u; ++j) {
+            uint32_t half_blk = (j >> 7u);
+            uint32_t sub = (j >> 5u) & 3u;
+            uint32_t l = j & 31u;
+            uint32_t is = l >> 4u;
+            uint32_t ql_idx = 64u * half_blk + ((sub & 1u) ? (l + 32u) : l);
+            uint32_t q6, sc_idx;
+            int q, scale;
+            float w;
+            if (sub == 0u) {
+                q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 0u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 0u;
+            } else if (sub == 1u) {
+                q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 2u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 2u;
+            } else if (sub == 2u) {
+                q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 4u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 4u;
+            } else {
+                q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 6u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 6u;
+            }
+            scale = (int)sc[sc_idx];
+            q = (int)q6 - 32;
+            w = __fmul_rn(__fmul_rn(d, (float)scale), (float)q);
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[sb * 256u + j]));
+        }
+    }
+    return acc;
+}
+
+/* Expert-indexed IKRW v4 matvecs: row r reads expert sel_id[r*top_k + slot_j]
+ * from packed_all at 64-bit byte stride expert_bytes. */
+static __global__ void ikc_real_moe_matvec_f32(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_f32(exp_base + (size_t)n * (size_t)K * 4u, x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_f16(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_f16(exp_base + (size_t)n * (size_t)K * 2u, x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_q5_0(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_q5_0(exp_base + (size_t)n * (size_t)(K / 32u) * 22u, x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_q5_1(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_q5_1(exp_base + (size_t)n * (size_t)(K / 32u) * 24u, x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_q8_0(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_q8_0(exp_base + (size_t)n * (size_t)(K / 32u) * 34u, x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_q4_k(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_q4_k(exp_base + (size_t)n * (size_t)(K / IKC_Q4_K_BLOCK_ELEMS) * IKC_Q4_K_BLOCK_BYTES,
+                          x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+static __global__ void ikc_real_moe_matvec_q6_k(
+    const uint8_t *__restrict__ packed_all, const float *__restrict__ x,
+    float *__restrict__ y, const uint32_t *__restrict__ sel_id,
+    uint32_t top_k, uint32_t slot_j, int N, int K,
+    uint64_t expert_bytes, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    uint32_t e;
+    const uint8_t *exp_base;
+    if (n >= (uint32_t)N) return;
+    e = sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];
+    exp_base = packed_all + (size_t)e * (size_t)expert_bytes;
+    y[(size_t)r * (size_t)N + (size_t)n] =
+        ikc_real_dot_q6_k(exp_base + (size_t)n * (size_t)(K / IKC_Q6_K_BLOCK_ELEMS) * IKC_Q6_K_BLOCK_BYTES,
+                          x + (size_t)r * (size_t)K, (uint32_t)K);
+}
+
+/* IKRW v4 MoE router + top-K: 1 block (256 threads) per row. Thread t < E
+ * computes expert t logit sequentially into s_log[t]; thread 0 computes stable
+ * FP32 softmax, lowest-ID top-K via uint8_t used[256] with strict '>', and
+ * optional renormalization. Nonfinite values write sel_id=0, sel_w=NaN. */
+static __global__ void ikc_real_moe_router_topk(
+    const float *__restrict__ x, const float *__restrict__ router_w,
+    uint32_t *__restrict__ sel_id, float *__restrict__ sel_w,
+    uint32_t hidden, uint32_t n_experts, uint32_t top_k, uint32_t flags) {
+    __shared__ float s_log[256];
+    const uint32_t t = threadIdx.x;
+    const size_t r = (size_t)blockIdx.x;
+    if (t < n_experts && n_experts <= 256u) {
+        const float *w_row = router_w + (size_t)t * (size_t)hidden;
+        const float *x_row = x + r * (size_t)hidden;
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < hidden; ++k)
+            acc = __fadd_rn(acc, __fmul_rn(w_row[k], x_row[k]));
+        s_log[t] = acc;
+    }
+    __syncthreads();
+    if (t == 0u) {
+        float prob[16], best_p;
+        uint32_t ids[16], e, j;
+        uint8_t used[256];
+        uint32_t bad = 0u;
+        const uint32_t k_out = (top_k >= 1u && top_k <= 16u) ? top_k : 0u;
+        float m_max = -__uint_as_float(0x7F800000u), denom = 0.0f, wsum = 0.0f;
+        for (e = 0u; e < 256u; ++e) used[e] = 0u;
+        if (top_k < 1u || top_k > 16u || n_experts < 2u || n_experts > 256u || top_k > n_experts)
+            bad = 1u;
+        if (!bad) {
+            for (e = 0u; e < n_experts; ++e) {
+                const float v = s_log[e];
+                if (ikc_lm_nonfinite_f32(v)) bad = 1u;
+                if (v > m_max) m_max = v;
+            }
+            if (!bad) {
+                for (e = 0u; e < n_experts; ++e) {
+                    const float ex = expf(__fsub_rn(s_log[e], m_max));
+                    if (ikc_lm_nonfinite_f32(ex)) bad = 1u;
+                    s_log[e] = ex;
+                    denom = __fadd_rn(denom, ex);
+                }
+                if (ikc_lm_nonfinite_f32(denom) || !(denom > 0.0f)) bad = 1u;
+            }
+            if (!bad) {
+                for (e = 0u; e < n_experts; ++e)
+                    s_log[e] = __fdiv_rn(s_log[e], denom);
+                for (j = 0u; j < top_k; ++j) {
+                    int best = -1;
+                    best_p = 0.0f;
+                    for (e = 0u; e < n_experts; ++e) {
+                        if (used[e]) continue;
+                        if (best < 0 || s_log[e] > best_p) {
+                            best = (int)e;
+                            best_p = s_log[e];
+                        }
+                    }
+                    if (best < 0 || ikc_lm_nonfinite_f32(best_p)) { bad = 1u; break; }
+                    used[(uint32_t)best] = 1u;
+                    ids[j] = (uint32_t)best;
+                    prob[j] = best_p;
+                    wsum = __fadd_rn(wsum, best_p);
+                }
+            }
+            if (!bad && (flags & IKC_REAL_FLAG_MOE_RENORM_TOPK)) {
+                if (ikc_lm_nonfinite_f32(wsum) || !(wsum > 0.0f)) bad = 1u;
+                for (j = 0u; !bad && j < top_k; ++j) {
+                    prob[j] = __fdiv_rn(prob[j], wsum);
+                    if (ikc_lm_nonfinite_f32(prob[j])) bad = 1u;
+                }
+            }
+        }
+        for (j = 0u; j < k_out; ++j) {
+            if (bad) {
+                sel_id[r * top_k + j] = 0u;
+                sel_w[r * top_k + j] = __uint_as_float(0x7FC00000u);
+            } else {
+                sel_id[r * top_k + j] = ids[j];
+                sel_w[r * top_k + j] = prob[j];
+            }
+        }
+    }
+}
+
 static __device__ __forceinline__ uint16_t dev_to_bf16_rne(float f) {
     uint32_t u = __float_as_uint(f);
     if (((u >> 23) & 255u) == 255u && (u & 0x7FFFFFu) != 0u)
@@ -1516,27 +1892,43 @@ static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
     return (t->rows == 1u && t->cols == hidden) || (t->rows == hidden && t->cols == 1u);
 }
 
-static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn,
-                            uint32_t head_dim) {
-    return real_norm_valid(&L->attn_norm, H) &&
-           ikc_real_tensor_valid(&L->wq, H, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bq, H) &&
-           ikc_real_tensor_valid(&L->wk, kv_dim, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bk, kv_dim) &&
-           ikc_real_tensor_valid(&L->wv, kv_dim, H, 0) &&
-           ikc_real_opt_bias_valid(&L->bv, kv_dim) &&
-           ikc_real_tensor_valid(&L->wo, H, H, 0) &&
-           real_norm_valid(&L->ffn_norm, H) &&
-           ikc_real_tensor_valid(&L->w_gate, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_up, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_down, H, ffn, 0) &&
-           ikc_real_opt_norm_valid(&L->attn_q_norm, head_dim) &&
-           ikc_real_opt_norm_valid(&L->attn_k_norm, head_dim);
+static int real_layer_valid(const IkcRealLayerDesc *L, const IkcRealWeightManifest *m, uint32_t kv_dim) {
+    const uint32_t H = m->hidden, hd = m->head_dim, efd = m->expert_ffn_dim;
+    const uint32_t q_dim = (uint32_t)((uint64_t)m->n_heads * (uint64_t)hd);
+    if (!q_dim) return 0;
+    if (!real_norm_valid(&L->attn_norm, H) ||
+        !ikc_real_tensor_valid(&L->wq, q_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bq, q_dim) ||
+        !ikc_real_tensor_valid(&L->wk, kv_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bk, kv_dim) ||
+        !ikc_real_tensor_valid(&L->wv, kv_dim, H, 0) ||
+        !ikc_real_opt_bias_valid(&L->bv, kv_dim) ||
+        !ikc_real_tensor_valid(&L->wo, H, q_dim, 0) ||
+        !real_norm_valid(&L->ffn_norm, H) ||
+        !ikc_real_opt_norm_valid(&L->attn_q_norm, hd) ||
+        !ikc_real_opt_norm_valid(&L->attn_k_norm, hd))
+        return 0;
+    if (m->n_experts == 0u) {
+        return ikc_real_tensor_valid(&L->w_gate, m->ffn_dim, H, 0) &&
+               ikc_real_tensor_valid(&L->w_up, m->ffn_dim, H, 0) &&
+               ikc_real_tensor_valid(&L->w_down, H, m->ffn_dim, 0) &&
+               ikc_real_tensor_absent(&L->ffn_router) &&
+               ikc_real_tensor_absent(&L->ffn_gate_exps) &&
+               ikc_real_tensor_absent(&L->ffn_up_exps) &&
+               ikc_real_tensor_absent(&L->ffn_down_exps);
+    }
+    return ikc_real_tensor_absent(&L->w_gate) &&
+           ikc_real_tensor_absent(&L->w_up) &&
+           ikc_real_tensor_absent(&L->w_down) &&
+           ikc_real_tensor_valid(&L->ffn_router, m->n_experts, H, 1) &&
+           ikc_real_moe_tensor_valid(&L->ffn_gate_exps, m->n_experts, efd, H) &&
+           ikc_real_moe_tensor_valid(&L->ffn_up_exps, m->n_experts, efd, H) &&
+           ikc_real_moe_tensor_valid(&L->ffn_down_exps, m->n_experts, H, efd);
 }
 
 static int real_layer_host_ranges_valid(const IkcRealLayerDesc *L) {
     unsigned j;
-    for (j = 0; j < 14u; ++j) {
+    for (j = 0; j < 18u; ++j) {
         const IkcRealTensorDesc *t = real_slot((IkcRealLayerDesc *)L, j);
         if (t->data && !valid_host_range(t->data, t->bytes)) return 0;
     }
@@ -1998,7 +2390,7 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
         if (!ikc_real_opt_lm_head_valid(&rm))
-            FAIL(ARC_INVALID, "invalid IKRW v3 output_norm/lm_head manifest pair");
+            FAIL(ARC_INVALID, "invalid IKRW v4 output_norm/lm_head manifest pair");
         if (rm.layers) {
             if (rm.layer_count != (uint64_t)count ||
                 !valid_host_range(rm.layers, (uint64_t)count * sizeof(IkcRealLayerDesc)))
@@ -2041,8 +2433,12 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     if (is_real) {
         o->ffn_dim = rm.ffn_dim;
         o->n_heads = rm.n_heads;
+        o->q_dim = (uint32_t)((uint64_t)rm.n_heads * (uint64_t)rm.head_dim);
         o->rope_neox = (rm.flags & IKC_REAL_FLAG_ROPE_NEOX) ? 1u : 0u;
         o->real_flags = rm.flags;
+        o->n_experts = rm.n_experts;
+        o->top_k = rm.top_k;
+        o->expert_ffn_dim = rm.expert_ffn_dim;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
     }
@@ -2169,7 +2565,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
         if (!ikc_real_opt_lm_head_valid(&rm))
-            FAIL(ARC_INVALID, "invalid IKRW v3 output_norm/lm_head manifest pair");
+            FAIL(ARC_INVALID, "invalid IKRW v4 output_norm/lm_head manifest pair");
     } else {
         if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
     }
@@ -2195,13 +2591,18 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
 
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, hd = d->head_dim, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
+        uint32_t q_dim = rm.n_heads * hd, efd = rm.expert_ffn_dim;
         uint32_t max_dim = ffn > H ? ffn : H, j, neox = (rm.flags & IKC_REAL_FLAG_ROPE_NEOX) ? 1u : 0u;
         uint64_t wbytes = 0, scr_elems, scr_total, total_all, lm_wbytes = 0, lm_scr_bytes = 0;
         uint32_t lm_g = 0;
         void *scr_ptr = NULL;
+        if (q_dim > max_dim) max_dim = q_dim;
+        if (efd > max_dim) max_dim = efd;
         if (pool->mode != IKC_STAGE_MODE_REAL_TF || pool->layout != IKC_REAL_LAYOUT_TAG ||
-            pool->seed != 0u || pool->ffn_dim != ffn || pool->n_heads != rm.n_heads ||
-            pool->rope_neox != neox || pool->real_flags != rm.flags ||
+            pool->seed != 0u || pool->ffn_dim != ffn || pool->q_dim != q_dim ||
+            pool->n_heads != rm.n_heads || pool->rope_neox != neox || pool->real_flags != rm.flags ||
+            pool->n_experts != rm.n_experts || pool->top_k != rm.top_k ||
+            pool->expert_ffn_dim != rm.expert_ffn_dim ||
             pool->rms_eps != rm.rms_eps || pool->rope_theta != rm.rope_theta)
             FAIL(ARC_INVALID, "IKRW pool mode/layout/manifest mismatch");
         if (!rm.layers || rm.layer_count != (uint64_t)count ||
@@ -2209,9 +2610,9 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
             FAIL(ARC_INVALID, "IKRW stage requires layer_count == stage layer count");
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *L = &rm.layers[i];
-            if (!real_layer_valid(L, H, kv_dim, ffn, hd) || !real_layer_host_ranges_valid(L))
+            if (!real_layer_valid(L, &rm, kv_dim) || !real_layer_host_ranges_valid(L))
                 FAIL(ARC_INVALID, "invalid IKRW tensor descriptor");
-            for (j = 0; j < 14u; ++j) {
+            for (j = 0; j < 18u; ++j) {
                 const IkcRealTensorDesc *ts = real_slot((IkcRealLayerDesc *)L, j);
                 if (ts->data) {
                     if (ts->bytes > UINT64_MAX - wbytes)
@@ -2220,10 +2621,11 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                 }
             }
         }
-        if ((uint64_t)d->max_rows > UINT64_MAX / (uint64_t)max_dim / 7u / sizeof(float))
+        if (max_dim == 0u || (uint64_t)d->max_rows > (uint64_t)SIZE_MAX / (uint64_t)(max_dim * 32u + 256u))
             FAIL(ARC_OOM, "IKRW scratch size overflow");
         scr_elems = (uint64_t)d->max_rows * max_dim;
-        scr_total = scr_elems * 7u * (uint64_t)sizeof(float);
+        scr_total = (scr_elems * 7u + (uint64_t)d->max_rows * ((uint64_t)H + 2u * rm.top_k)) *
+                    (uint64_t)sizeof(float);
         if (rm.lm_head.data) {
             const uint64_t norm_b = (uint64_t)H * (uint64_t)sizeof(float);
             const uint32_t vocab = rm.lm_head.rows;
@@ -2232,7 +2634,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                 !valid_host_range(rm.output_norm.data, norm_b) ||
                 !valid_host_range(rm.lm_head.data, rm.lm_head.bytes) ||
                 rm.lm_head.bytes > (uint64_t)SIZE_MAX - norm_b)
-                FAIL(ARC_INVALID, "invalid IKRW v3 lm_head/output_norm tensor descriptors");
+                FAIL(ARC_INVALID, "invalid IKRW v4 lm_head/output_norm tensor descriptors");
             lm_g = vocab < 2048u ? vocab : 2048u;
             lm_scr_bytes = norm_b + (uint64_t)lm_g * 12u + 12u;
             lm_wbytes = rm.lm_head.bytes + norm_b;
@@ -2256,8 +2658,12 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         o->mode = mode;
         o->ffn_dim = ffn;
         o->n_heads = rm.n_heads;
+        o->q_dim = q_dim;
         o->rope_neox = neox;
         o->real_flags = rm.flags;
+        o->n_experts = rm.n_experts;
+        o->top_k = rm.top_k;
+        o->expert_ffn_dim = efd;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
         o->scratch_elems = scr_elems;
@@ -2272,7 +2678,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *src_layer = &rm.layers[i];
             IkcRealLayerDesc *dst_layer = &o->real_layers[i];
-            for (j = 0; j < 14u; ++j) {
+            for (j = 0; j < 18u; ++j) {
                 const IkcRealTensorDesc *src_t = real_slot((IkcRealLayerDesc *)src_layer, j);
                 IkcRealTensorDesc *dst_t = real_slot(dst_layer, j);
                 IkcRealTensorDesc tmp = *src_t;
@@ -2704,12 +3110,14 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *pool, Object *s,
 }
 
 /* Non-FMA IKRW (mode 2) Transformer stack over real GGUF tensors. Seven scratch
- * regions of max_rows*max(hidden, ffn_dim) FP32 elements each. */
+ * regions of max_rows*max(hidden, q_dim, ffn_dim, expert_ffn_dim) FP32 elements
+ * each, followed by moe_acc [max_rows*hidden], sel_w and sel_id [max_rows*top_k]. */
 static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *s, Object *e,
                                     uint32_t rows, uint32_t slot, uint64_t position) {
     const ArcStageDesc *d = &o->desc;
     const uint32_t H = d->hidden, hd = d->head_dim, kv_heads = d->kv_heads, ffn = o->ffn_dim;
     const uint32_t kv_dim = kv_heads * hd, n_heads = o->n_heads;
+    const uint32_t q_dim = o->q_dim, n_experts = o->n_experts, top_k = o->top_k, efd = o->expert_ffn_dim;
     const uint32_t is_fp16 = d->kv_dtype == ARC_DT_FP16 ? 1u : 0u;
     const uint64_t row_elems = kv_dim, k_total_elems = pool->bytes / 4u;
     const size_t seg = (size_t)o->scratch_elems;
@@ -2717,6 +3125,9 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *
     float *x = (float *)b->data;
     float *xn = base + 0u * seg, *q = base + 1u * seg, *k = base + 2u * seg, *v = base + 3u * seg;
     float *attn = base + 4u * seg, *g = base + 5u * seg, *u = base + 6u * seg;
+    float *moe_acc = base + 7u * seg;
+    float *sel_w = moe_acc + (size_t)d->max_rows * (size_t)H;
+    uint32_t *sel_id = (uint32_t *)(sel_w + (size_t)d->max_rows * (size_t)top_k);
     cudaStream_t stream = s->stream;
 #define CHECK_L() do { cudaError_t lrc_ = cudaGetLastError(); \
         if (lrc_ != cudaSuccess) { (void)cudaStreamSynchronize(stream); \
@@ -2748,6 +3159,36 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *
         } \
         CHECK_L(); \
     } while (0)
+#define MOE_MV_RUN(TDESC, INP, OUTP, NOUT, KIN, EB, SJ) do { \
+        const IkcRealTensorDesc *td_ = (TDESC); \
+        const uint32_t _n = (uint32_t)(NOUT), _k = (uint32_t)(KIN), _blk = 128u; \
+        const uint32_t _gx = (_n + _blk - 1u) / _blk; \
+        const uint8_t *wp_ = (const uint8_t *)td_->data; \
+        const uint32_t _sj = (uint32_t)(SJ); \
+        const uint64_t _eb = (uint64_t)(EB); \
+        for (uint32_t _ro = 0; _ro < rows; _ro += 65535u) { \
+            const uint32_t _rem = rows - _ro, _chunk = _rem < 65535u ? _rem : 65535u; \
+            dim3 _grid(_gx, _chunk); \
+            switch (td_->ggml_type) { \
+            case IKC_GGML_TYPE_F32: \
+                ikc_real_moe_matvec_f32<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            case IKC_GGML_TYPE_F16: \
+                ikc_real_moe_matvec_f16<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            case IKC_GGML_TYPE_Q5_0: \
+                ikc_real_moe_matvec_q5_0<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            case IKC_GGML_TYPE_Q5_1: \
+                ikc_real_moe_matvec_q5_1<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            case IKC_GGML_TYPE_Q8_0: \
+                ikc_real_moe_matvec_q8_0<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            case IKC_GGML_TYPE_Q4_K: \
+                ikc_real_moe_matvec_q4_k<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            default: \
+                ikc_real_moe_matvec_q6_k<<<_grid, _blk, 0, stream>>>(wp_, (INP), (OUTP), sel_id, top_k, _sj, (int)_n, (int)_k, _eb, _ro); break; \
+            } \
+        } \
+        CHECK_L(); \
+    } while (0)
+
 #define BIAS_RUN(BDESC, BUF, STRIDE) do { \
         const IkcRealTensorDesc *bd_ = (BDESC); \
         if (bd_->data) { \
@@ -2794,21 +3235,21 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *
         RMSNORM_RUN(L->attn_norm.data, x, xn);
 
         /* 2. Q/K/V projections + optional bias */
-        MV_RUN(&L->wq, xn, q, H, H);
+        MV_RUN(&L->wq, xn, q, q_dim, H);
         MV_RUN(&L->wk, xn, k, kv_dim, H);
         MV_RUN(&L->wv, xn, v, kv_dim, H);
-        BIAS_RUN(&L->bq, q, H);
+        BIAS_RUN(&L->bq, q, q_dim);
         BIAS_RUN(&L->bk, k, kv_dim);
         BIAS_RUN(&L->bv, v, kv_dim);
 
         /* 2b. Optional per-head QK RMSNorm before RoPE */
-        QK_NORM_RUN(&L->attn_q_norm, q, H, n_heads);
+        QK_NORM_RUN(&L->attn_q_norm, q, q_dim, n_heads);
         QK_NORM_RUN(&L->attn_k_norm, k, kv_dim, kv_heads);
 
         /* 3. RoPE on Q and K */
         n1 = (uint64_t)rows * n_heads * (hd / 2u);
         ikc_real_rope<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(
-            q, H, n_heads, hd, rows, position, o->rope_theta, o->rope_neox);
+            q, q_dim, n_heads, hd, rows, position, o->rope_theta, o->rope_neox);
         CHECK_L();
         n1 = (uint64_t)rows * kv_heads * (hd / 2u);
         ikc_real_rope<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(
@@ -2825,12 +3266,12 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *
         /* 5. Causal GQA online softmax */
         n1 = (uint64_t)rows * n_heads;
         ikc_tf_gqa_kernel<<<grid_1d_u32(n1, 128u), 128u, 0, stream>>>(
-            q, (const uint16_t *)pool->data, attn, H, hd, kv_heads, rows, position, slot,
+            q, (const uint16_t *)pool->data, attn, q_dim, hd, kv_heads, rows, position, slot,
             d->kv_tokens, kv_dim, layer_off, k_total_elems, is_fp16);
         CHECK_L();
 
         /* 6. O projection + residual */
-        MV_RUN(&L->wo, attn, g, H, H);
+        MV_RUN(&L->wo, attn, g, H, q_dim);
         n1 = (uint64_t)rows * H;
         ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, g, n1);
         CHECK_L();
@@ -2838,20 +3279,55 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *pool, Object *
         /* 7. Pre-FFN RMSNorm */
         RMSNORM_RUN(L->ffn_norm.data, x, xn);
 
-        /* 8. SwiGLU + residual with real ffn_dim */
-        MV_RUN(&L->w_gate, xn, g, ffn, H);
-        MV_RUN(&L->w_up, xn, u, ffn, H);
-        n1 = (uint64_t)rows * ffn;
-        ikc_tf_swiglu_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(g, u, n1);
-        CHECK_L();
-        MV_RUN(&L->w_down, g, attn, H, ffn);
-        n1 = (uint64_t)rows * H;
-        ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, attn, n1);
-        CHECK_L();
+        if (n_experts == 0u) {
+            /* 8a. Dense SwiGLU + residual with real ffn_dim */
+            MV_RUN(&L->w_gate, xn, g, ffn, H);
+            MV_RUN(&L->w_up, xn, u, ffn, H);
+            n1 = (uint64_t)rows * ffn;
+            ikc_tf_swiglu_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(g, u, n1);
+            CHECK_L();
+            MV_RUN(&L->w_down, g, attn, H, ffn);
+            n1 = (uint64_t)rows * H;
+            ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, attn, n1);
+            CHECK_L();
+        } else {
+            /* 8b. MoE router + ordered top-k expert SwiGLU accumulation */
+            size_t gate_rb = 0, up_rb = 0, down_rb = 0;
+            uint64_t gate_eb, up_eb, down_eb;
+            (void)ikc_real_row_bytes(L->ffn_gate_exps.ggml_type, H, &gate_rb);
+            (void)ikc_real_row_bytes(L->ffn_up_exps.ggml_type, H, &up_rb);
+            (void)ikc_real_row_bytes(L->ffn_down_exps.ggml_type, efd, &down_rb);
+            gate_eb = (uint64_t)gate_rb * (uint64_t)efd;
+            up_eb = (uint64_t)up_rb * (uint64_t)efd;
+            down_eb = (uint64_t)down_rb * (uint64_t)H;
+            ikc_real_moe_router_topk<<<rows, 256u, 0, stream>>>(
+                xn, (const float *)L->ffn_router.data, sel_id, sel_w, H, n_experts, top_k, o->real_flags);
+            CHECK_L();
+            if (cudaMemsetAsync(moe_acc, 0, (size_t)rows * H * sizeof(float), stream) != cudaSuccess) {
+                (void)cudaStreamSynchronize(stream);
+                FAIL(ARC_KERNEL, "IKRW moe_acc memset failed");
+            }
+            for (uint32_t slot_j = 0; slot_j < top_k; ++slot_j) {
+                MOE_MV_RUN(&L->ffn_gate_exps, xn, g, efd, H, gate_eb, slot_j);
+                MOE_MV_RUN(&L->ffn_up_exps, xn, u, efd, H, up_eb, slot_j);
+                n1 = (uint64_t)rows * efd;
+                ikc_tf_swiglu_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(g, u, n1);
+                CHECK_L();
+                MOE_MV_RUN(&L->ffn_down_exps, g, attn, H, efd, down_eb, slot_j);
+                n1 = (uint64_t)rows * H;
+                ikc_moe_weighted_add_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(
+                    moe_acc, attn, sel_w, top_k, slot_j, H, rows);
+                CHECK_L();
+            }
+            n1 = (uint64_t)rows * H;
+            ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, moe_acc, n1);
+            CHECK_L();
+        }
     }
 #undef RMSNORM_RUN
 #undef QK_NORM_RUN
 #undef BIAS_RUN
+#undef MOE_MV_RUN
 #undef MV_RUN
 #undef CHECK_L
     CUDA_CHECK(cudaEventRecord(e->event, stream));
@@ -3032,6 +3508,8 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     }
     if (o->mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t max_dim = o->ffn_dim > d->hidden ? o->ffn_dim : d->hidden;
+        if (o->q_dim > max_dim) max_dim = o->q_dim;
+        if (o->expert_ffn_dim > max_dim) max_dim = o->expert_ffn_dim;
         if (o->layout != IKC_REAL_LAYOUT_TAG || pool->layout != IKC_REAL_LAYOUT_TAG)
             FAIL(ARC_INVALID, "IKRW stage or pool layout invalid");
         if ((uint64_t)rows * max_dim > UINT32_MAX)
