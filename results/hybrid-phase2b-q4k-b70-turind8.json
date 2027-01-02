@@ -1,0 +1,237 @@
+{
+  "phase": "Hybrid 2b",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "95b74a7799b20c590217494bfc1071b2d734aa88",
+  "scope": "Warm IKC Q4_K (layout 3, 144 B / 256 elems) correctness fixture, OpenCL layers [0,5) and CPU layers [5,8), plus backward-compatible q8_0-planar smoke and negative checks.",
+  "models": "Deterministic IKC Q4_K fixture with FP32 activations and 16-bit BF16 KV storage",
+  "playbook": "no-change(Q4_K layout support across 4 hybrid ABI plugins + CPU half-open pin-range fix)",
+  "pci_bdf": "0000:03:00.0",
+  "opencl_global_mem_gib_rounded": 30.3,
+  "opencl": {
+    "loader": "libOpenCL.so.1",
+    "binding": "dlopen + dlsym",
+    "build_time_sdk_dependencies": [],
+    "kernel_standard": "CL1.2",
+    "fp_contract": "off"
+  },
+  "manifest_convention": {
+    "struct": "RefIkcWeightManifest { uint32_t struct_size=16, magic=0x4D434B49, seed, reserved }",
+    "null_manifest": "layout=1 (ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0), seed=0",
+    "reserved_0": "layout=1 (ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0)",
+    "reserved_3": "layout=3 (ARCANE_IKC_LAYOUT_Q4_K_PACKED), requires hidden % 256 == 0",
+    "other_reserved": "ARC_INVALID"
+  },
+  "live_rc": 0,
+  "q8_regression_live_rc": 0,
+  "journal_fault_delta": 0,
+  "dmesg_fault_delta": null,
+  "run_context": "Physical Intel Arc Pro B70 on PCI 0000:03:00.0. Built with gcc/g++ -ffp-contract=off (no icpx/ocloc). Unprivileged dmesg access restricted; journalctl -k fault delta was 0.",
+  "sanitizers": {
+    "asan_ubsan": {
+      "exit_code": 0,
+      "detect_leaks": false,
+      "plugin_or_test_errors": 0
+    },
+    "lsan": {
+      "exit_code": 0,
+      "detect_leaks": true,
+      "bytes": 102,
+      "allocations": 3,
+      "direct_bytes": 48,
+      "indirect_bytes": [
+        48,
+        6
+      ],
+      "first_caller_of_malloc": "<unknown module>",
+      "attribution": "Identical 102B/3-alloc signature as Phase 2A from <unknown module> frames under PluginRegistry::load_plugin (possible OpenCL ICD/driver-global state, ownership unresolved). Zero new leaks introduced by Phase 2B."
+    }
+  },
+  "codex_audit": {
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "sandbox": "read-only",
+    "verdict": "PASS",
+    "p0": 0,
+    "p1": 0,
+    "p2": 4,
+    "p2_notes": [
+      "Pass -ffp-contract=off explicitly on CPU plugin builds (default GNU dialect with -march=haswell can emit vfmadd231ss).",
+      "CUDA/HIP existing launch path assigns rows directly to grid.y; validate against device grid limits or chunk.",
+      "Test FP64 oracle shares production half/scale helpers; add independently decoded golden blocks and explicit unmatched pin-endpoint case.",
+      "README precision: n*(hidden/256)*144 is row n byte offset (total layer bytes = hidden*(hidden/256)*144); document -Iarcane/plugins/hybrid for live test."
+    ]
+  },
+  "fp64_limits": {
+    "relative_L2": 0.0001,
+    "max_abs_err": 0.001
+  },
+  "fp32_max_ulp": 0,
+  "measurement": "Host wall clock in ms. Stage 0 includes upload, boundary ring ends at producer DMA wait completion, stage 1 includes consumption and output. Medians computed independently over 10 iterations after 2 warmups.",
+  "fixes": {
+    "valid_host_range_cpu": "Fixed ref_ikc_cpu_plugin.c:152 from p <= end to half-open p < end with deferred at_pin_end rejection so adjacent zero-gap pins resolve to the second pin in any list order while dangling pin+bytes remains ARC_INVALID (preserving test_hybrid_runtime.cpp:135).",
+    "q4_k_common_header": "Added arcane/plugins/hybrid/ikc_q4_k_common.h (C99/C++20, 144B/256-elem layout matching IKC_XETILE16_Q4_K and GGML dequantize_row_q4_K, overflow-safe shape/byte helpers, exact FP16 decode, deterministic row generator).",
+    "all_4_plugins": "Extended ref_ikc_cpu_plugin.c, ikc_opencl_plugin.c, ikc_cuda_plugin.cu, and ikc_hip_plugin.cpp with layout gating, pool->layout == layout check, Q4_K forward execution (sequential non-FMA FP32), and supported_layouts_mask bit."
+  },
+  "pending_backends": {
+    "ikc_cuda_plugin.cu": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "syntax_check": "g++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror with host stub header",
+      "requires": "nvcc and proprietary NVIDIA driver"
+    },
+    "ikc_hip_plugin.cpp": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "syntax_check": "g++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror with host stub header",
+      "requires": "hipcc and compatible AMD ROCm drivers"
+    }
+  },
+  "q8_regression": {
+    "test": "tests/hybrid/test_hybrid_b70_opencl_live.cpp",
+    "live_rc": 0,
+    "cases": [
+      {
+        "H": 128,
+        "M": 4,
+        "N_layers": 8,
+        "split": [
+          5,
+          3
+        ],
+        "fp64_relative_L2": 5.18327327e-07,
+        "fp64_max_abs_err": 4.36362601e-05,
+        "fp32_byte_exact": true,
+        "stage0_gpu_ms_median": 0.035791,
+        "boundary_ring_ms_median": 0.007835,
+        "stage1_cpu_ms_median": 0.737119,
+        "total_ms_median": 0.78105
+      },
+      {
+        "H": 512,
+        "M": 8,
+        "N_layers": 8,
+        "split": [
+          5,
+          3
+        ],
+        "fp64_relative_L2": 1.12576462e-06,
+        "fp64_max_abs_err": 0.000104325881,
+        "fp32_byte_exact": true,
+        "stage0_gpu_ms_median": 0.681439,
+        "boundary_ring_ms_median": 0.00874,
+        "stage1_cpu_ms_median": 21.996246,
+        "total_ms_median": 22.73211
+      }
+    ]
+  },
+  "evidence_sha256": {
+    "live_results.json": "542e6c28f292a2b923998df5d9873515f2a2f92986fd605ef824b1fdd08d68ac",
+    "live_lsan_stderr.log": "ba47b98a832776efcb41d2debf6a39b11b660399025fcbb735fb16a5ab44985f"
+  },
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "vram_bytes": 32530182144,
+  "warmups": 2,
+  "iterations": 10,
+  "cases": [
+    {
+      "H": 256,
+      "M": 4,
+      "N_layers": 8,
+      "input_scale": 7.450580596923828e-09,
+      "layout": 3,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "fp64_oracle": {
+        "relative_L2": 2.415851922608559e-07,
+        "max_abs_err": 1.840093330152115e-06,
+        "pass": true
+      },
+      "monolithic_cpu_fp32": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "pass": true
+      },
+      "fp32_byte_exact": true,
+      "kv_snapshot_pass": true,
+      "cancel_pass": true,
+      "teardown_pass": true,
+      "q8_compat_pass": true,
+      "negative_checks_pass": true,
+      "timings": {
+        "stage0_gpu_ms": {
+          "median": 0.20446599999999998,
+          "mean": 0.21395029999999998
+        },
+        "boundary_ring_ms": {
+          "median": 0.008615000000000001,
+          "mean": 0.009718000000000001
+        },
+        "stage1_cpu_ms": {
+          "median": 7.140804,
+          "mean": 7.1425093
+        },
+        "total_ms": {
+          "median": 7.3496855,
+          "mean": 7.3661775999999985
+        }
+      },
+      "pass": true
+    },
+    {
+      "H": 512,
+      "M": 8,
+      "N_layers": 8,
+      "input_scale": 2.9103830456733704e-11,
+      "layout": 3,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "fp64_oracle": {
+        "relative_L2": 3.3380466124401193e-07,
+        "max_abs_err": 1.564594898306737e-06,
+        "pass": true
+      },
+      "monolithic_cpu_fp32": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "pass": true
+      },
+      "fp32_byte_exact": true,
+      "kv_snapshot_pass": true,
+      "cancel_pass": true,
+      "teardown_pass": true,
+      "q8_compat_pass": true,
+      "negative_checks_pass": true,
+      "timings": {
+        "stage0_gpu_ms": {
+          "median": 0.82458,
+          "mean": 0.8243520999999999
+        },
+        "boundary_ring_ms": {
+          "median": 0.0086205,
+          "mean": 0.0089101
+        },
+        "stage1_cpu_ms": {
+          "median": 56.754101500000004,
+          "mean": 56.766335500000004
+        },
+        "total_ms": {
+          "median": 57.591802,
+          "mean": 57.59959769999999
+        }
+      },
+      "pass": true
+    }
+  ],
+  "q8_compat_pass": true,
+  "negative_checks_pass": true,
+  "unloaded": true,
+  "pass": true
+}

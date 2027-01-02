@@ -8376,6 +8376,57 @@ def validate_nemochonk_args(arch: str, draft: str, dflash: str, spec: int | None
         raise ValueError(f"NemoChonk --spec {spec} needs --draft <mtp-NemoChonk-*.gguf>")
 
 
+_LORA_SCALE_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _parse_lora_spec(spec: str) -> tuple[str, float]:
+    """Parse a --lora PATH[:SCALE] value; default scale is 1.0.
+
+    Splits on the last ':' strictly after the last '/' or '\\'. Scale must be an ASCII
+    decimal float representable as a finite non-underflowing float32 (0.0 and negative
+    scales are allowed). Path must not start with '-' (matching b70_engine's --lora guard)
+    or contain control characters. Like --draft and --vision, file existence and GGUF
+    contents are validated by b70_engine rather than here.
+    """
+    if not isinstance(spec, str) or not spec:
+        raise ValueError("--lora requires a non-empty PATH[:SCALE]")
+    last_sep = max(spec.rfind("/"), spec.rfind("\\"))
+    last_colon = spec.rfind(":")
+    path = spec
+    scale = 1.0
+    if last_colon > last_sep:
+        path = spec[:last_colon]
+        scale_text = spec[last_colon + 1:]
+        if not _LORA_SCALE_RE.fullmatch(scale_text):
+            raise ValueError(f"Invalid --lora scale in {spec!r}; expected an ASCII decimal float")
+        mantissa = scale_text.split("e", 1)[0].split("E", 1)[0]
+        nonzero_text = any(ch in "123456789" for ch in mantissa)
+        try:
+            scale = float(scale_text)
+            if not math.isfinite(scale):
+                raise ValueError
+            scale_f32 = struct.unpack("<f", struct.pack("<f", scale))[0]
+            if not math.isfinite(scale_f32) or (nonzero_text and scale_f32 == 0.0):
+                raise ValueError
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Invalid --lora scale in {spec!r}; scale must be a finite float32-representable value"
+            ) from exc
+    if not path:
+        raise ValueError(f"--lora path must not be empty in {spec!r}")
+    if path.startswith("-"):
+        raise ValueError(f"--lora path must not start with '-' (use ./ or an absolute path): {path!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"--lora path must not contain newline or control characters: {spec!r}")
+    return path, scale
+
+
+def validate_lora_args(lora_specs) -> None:
+    """Validate repeatable --lora values before spawning workers (b70_engine checks the files)."""
+    for spec in lora_specs or ():
+        _parse_lora_spec(spec)
+
+
 def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
     """The mtp= field of the Ready line: the speculative method and its depth."""
     if spec_kind == "dflash2":
@@ -9130,6 +9181,7 @@ class EngineWorker:
         audio: str = "",
         tts: str = "",
         token2wav: str = "",
+        lora: list[str] | None = None,
         mtp_weights: str | None = None,
         lookup: int | None = None,
         startup_cancel: threading.Event | None = None,
@@ -9232,6 +9284,10 @@ class EngineWorker:
             extra.extend(["--tts", tts])
         if token2wav:
             extra.extend(["--token2wav", token2wav])
+        lora_items = list(lora or [])
+        validate_lora_args(lora_items)
+        for lora_spec in lora_items:
+            extra.extend(["--lora", lora_spec])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -13739,6 +13795,7 @@ def _spawn_replicas(
     audio: str = "",
     tts: str = "",
     token2wav: str = "",
+    lora: list[str] | None = None,
     mtp_weights: str | None = None,
     lookup: int | None = None,
     startup_cancel: threading.Event | None = None,
@@ -13869,6 +13926,7 @@ def _spawn_replicas(
             audio=audio,
             tts=tts,
             token2wav=token2wav,
+            lora=lora,
             lookup=lookup,
             startup_cancel=startup_cancel,
             prefix_cache_dir=prefix_cache_dir,
@@ -15121,6 +15179,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="MiniCPM-o 5.5 native TTS talker GGUF (--slots 1, one card, no drafter).")
     ap.add_argument("--token2wav", default="", metavar="DIR",
                     help="MiniCPM-o 5.5 native token2wav GGUF directory (--slots 1, one card, no drafter).")
+    ap.add_argument("--lora", action="append", default=[], metavar="PATH[:SCALE]",
+                    help="GGUF LoRA adapter PATH with optional scale (repeatable; stacks in given order). "
+                         "Default scale is 1.0; effective scale is scale * alpha / rank. Files are loaded by b70_engine.")
     ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
                     metavar="1..9",
                     help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
@@ -20435,6 +20496,7 @@ _SINGLE_MODEL_FLAGS = (
     "speed_delta", "decode_wire", "p2p", "embed_host", "moe_host_gb", "xeh", "prefill_borrow", "mtp", "lookup",
     "mtp_adaptive", "mtp_tau", "mtp_tau_cum", "slots", "dflash", "dflash_spec", "draft", "vision",
     "prefix_cache_dir", "prefix_cache_max_bytes", "vision_helper", "video_model_dir", "video_minimax_h3_model_dir",
+    "lora",
 )
 
 
@@ -20778,6 +20840,7 @@ def main(argv: list[str] | None = None) -> int:
         if model_arch == "lfm2moe" and args.draft and args.vision:
             raise ValueError("LFM2.5 MoE (lfm2moe) --draft cannot be combined with --vision")
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+        validate_lora_args(args.lora)
         _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
         if args.tts_helper is not None:
             kind, target = parse_tts_helper_spec(args.tts_helper)
@@ -20904,6 +20967,7 @@ def main(argv: list[str] | None = None) -> int:
             audio=args.audio,
             tts=args.tts,
             token2wav=args.token2wav,
+            lora=args.lora,
             lookup=args.lookup,
             startup_cancel=stop,
             prefix_cache_dir=args.prefix_cache_dir,

@@ -13,6 +13,7 @@
 // to the model TUs, even when the build driver enables SYCL for all sources.
 #define B70_GGUF_METADATA_ONLY
 #include "../src/engine.hpp"
+#include "../include/loaders/lora.hpp"   // --lora specs: the host part only, no device code
 #undef B70_GGUF_METADATA_ONLY
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
@@ -2178,7 +2179,7 @@ static int run_wide_bench(
     for (int b = 0; b < B; ++b) {
         if (!user_prompt.empty()) {
             slot_prompts[static_cast<size_t>(b)] = user_prompt;
-            if (b > 0) {
+            if (b > 0 && !(user_prompt.size() == 1 && eng.cfg.bos_id >= 0 && user_prompt[0] == eng.cfg.bos_id)) {
                 slot_prompts[static_cast<size_t>(b)].back() =
                     safe_tok(static_cast<int64_t>(user_prompt.back()) + static_cast<int64_t>(b) * 7);
             }
@@ -2311,7 +2312,16 @@ static int run_wide_bench(
             eng.reset();
             if (wide_spec && !eng.set_runtime_option(wide_df2 ? "dflash" : "mtp", 0))
                 throw std::runtime_error("cannot disable speculation for the single-sequence greedy reference");
-            int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            int32_t ref_tok = -1;
+            if (eng.cfg.arch == "gemma4" && B >= 2 && B <= 8 && !slot_prompts[static_cast<size_t>(b)].empty()) {
+                // Match decode_wide's tokenwise M=1 prompt replay so reference prompt KV never drifts via XMX prefill.
+                const auto& sp = slot_prompts[static_cast<size_t>(b)];
+                for (size_t p = 0; p < sp.size(); ++p) {
+                    ref_tok = eng.forward_chunk(&sp[p], 1, p + 1 == sp.size());
+                }
+            } else {
+                ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            }
             bool slot_ok = true;
             ++total_toks;
             if (ref_tok == wide_gen[static_cast<size_t>(b)][0]) {
@@ -2358,6 +2368,15 @@ static int run_wide_bench(
     }
     std::printf("\n");
     return parity_failed ? 1 : 0;
+}
+
+// Token ids of a raw --prompt. Gemma-4 needs <bos> first and produces garbage without it. Like llama.cpp, add it even if the
+// GGUF says add_bos_token = false, and never twice. Every other architecture gets the text as written, as before.
+static std::vector<int32_t> encode_raw_prompt(const b70::GGUFTokenizer& tok, std::string_view text) {
+    std::vector<int32_t> ids = tok.encode(text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+    if (tok.arch == "gemma4" && tok.bos_id >= 0 && (ids.empty() || ids.front() != tok.bos_id))
+        ids.insert(ids.begin(), tok.bos_id);
+    return ids;
 }
 
 static std::string path_basename(const char* p) {
@@ -2471,7 +2490,7 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
 #ifndef ARCANE_VERSION
-#define ARCANE_VERSION "v2.10-universal"   // as VERSION in scripts/make-release.sh
+#define ARCANE_VERSION "v2.12-universal"   // as VERSION in scripts/make-release.sh
 #endif
 
 int main(int argc, char** argv) {
@@ -2484,6 +2503,7 @@ int main(int argc, char** argv) {
     unset_env_var("B70_QWEN35_AUDIO_PATH");
     unset_env_var("B70_QWEN35_TTS_PATH");
     unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
+    unset_env_var(b70::lora::kSpecsEnv);
     unset_env_var("B70_GEMMA4_VISION_PATH");
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
@@ -2512,6 +2532,7 @@ int main(int argc, char** argv) {
     std::string vision_path;
     std::string audio_path;   // Wave-75M4A2: MiniCPM-o 5.5 audio encoder GGUF
     std::string tts_path, token2wav_dir;   // Wave-75M4B2: MiniCPM-o 5.5 Talker GGUF and token2wav directory
+    std::vector<b70::lora::LoraSpec> lora_specs;   // --lora <adapter.gguf>[:scale], repeatable: the deltas add up
     std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
     // Wave-18N (#416): Dense --serve exact-prefix checkpoint directory and byte budget (PC save|load).
     std::string prefix_cache_dir;
@@ -2672,6 +2693,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
             out = argv[++i];
+        }
+        else if (a == "--lora") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: --lora needs <adapter.gguf>[:scale]\n");
+                return 2;
+            }
+            b70::lora::LoraSpec spec;
+            if (const std::string err = b70::lora::parse_lora_spec(argv[++i], spec); !err.empty()) {
+                std::fprintf(stderr, "ERROR: --lora: %s\n", err.c_str());
+                return 2;
+            }
+            if (spec.path.find('\n') != std::string::npos) {   // the factory handoff holds one adapter per line
+                std::fprintf(stderr, "ERROR: --lora: the path must not contain a newline\n");
+                return 2;
+            }
+            lora_specs.push_back(std::move(spec));
         }
         else if (a == "--prefix-cache-dir") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
@@ -2953,6 +2990,8 @@ int main(int argc, char** argv) {
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--audio <audio.gguf>]   (qwen35: MiniCPM-o 5.5; one sequence, no --draft, --spec, --mtp or --lookup)\n"
+                "                  [--lora <adapter.gguf>[:scale]]   (qwen35 / qwen35moe on one card; default scale 1.0; repeatable, adapters\n"
+                "                    add up; works with --vision and MTP; an adapter tensor without a matching projection is an error)\n"
                 "                  [--tts <tts.gguf>] [--token2wav <directory>]   (MiniCPM-o 5.5 speech output; one card, limits as --audio)\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; one sequence, more --slots are clamped to 1; default k=3)\n"
@@ -3102,6 +3141,7 @@ int main(int argc, char** argv) {
         if (!tts_path.empty()) out.push_back(tts_path);
         if (!token2wav_dir.empty())
             for (auto& file : token2wav_files(token2wav_dir)) out.push_back(std::move(file));
+        for (const auto& spec : lora_specs) out.push_back(spec.path);
         return out;
     };
     if (!dump_logits_path.empty() || !dump_hidden_path.empty()) {
@@ -3265,7 +3305,7 @@ int main(int argc, char** argv) {
             }
         } else if (!tokenize_only && b70::is_safetensors_dir(model_path)) {
             if (!mtp_weights.empty() || !vision_path.empty() || !audio_path.empty() || !tts_path.empty() ||
-                !token2wav_dir.empty() || print_dispatch || lookup_explicit)
+                !token2wav_dir.empty() || !lora_specs.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only) {
             detected_arch = peek_gguf_architecture(model_path);
@@ -3341,7 +3381,7 @@ int main(int argc, char** argv) {
                 msgs.push_back({"user", chat_text});
                 ids = tok.encode_chat_effort(msgs, chat_effort(tok));
             } else {
-                ids = tok.encode(prompt_text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+                ids = encode_raw_prompt(tok, prompt_text);
             }
             std::printf("TOKENS ");
             for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
@@ -3424,6 +3464,10 @@ int main(int argc, char** argv) {
 #endif
         }
         if (b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+            if (wide_bench > 0 && eng.cfg.arch == "gemma4") {
+                std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+                return 2;
+            }
             if (!eng.graph->supports_sampling()) {
                 std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
                              eng.cfg.arch.c_str());
@@ -3458,7 +3502,7 @@ int main(int argc, char** argv) {
             msgs.push_back({"user", chat_text});
             prompt = tok->encode_chat_effort(msgs, chat_effort(*tok), &chat_stops);
         } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, tok->is_muse_arch() || tok->arch == "nemochonk", true);
+            prompt = encode_raw_prompt(*tok, prompt_text);
             chat_stops = tok->default_stop_ids();
         } else if (!tokens_csv.empty()) {
             prompt = cli_tokens;
@@ -3617,6 +3661,32 @@ int main(int argc, char** argv) {
         (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
         std::fprintf(stderr, "ERROR: --lookup cannot be combined with --mtp > 0, --dflash, or --draft\n");
         return 2;
+    }
+
+    // Checked before any architecture branch, so no model silently ignores --lora. The graph reads the files and refuses
+    // an adapter that does not fit the model (std::invalid_argument, exit 2).
+    std::string lora_disp, lora_handoff;
+    if (!lora_specs.empty()) {
+#ifdef B70_XE_LPG
+        constexpr bool lora_xe_lpg = true;
+#else
+        constexpr bool lora_xe_lpg = false;
+#endif
+        std::string err = b70::cli::check_lora_target(detected_arch, cards.size(), lora_xe_lpg);
+        if (err.empty() && b70::is_safetensors_dir(model_path)) err = "--lora requires a GGUF model";
+        if (!err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        for (const auto& spec : lora_specs) {
+            if (!readable_nonempty_file(spec.path)) {
+                std::fprintf(stderr, "ERROR: --lora %s must be a readable, non-empty regular file\n", spec.path.c_str());
+                return 2;
+            }
+            const std::string item = b70::lora::format_lora_spec(spec);
+            lora_disp += (lora_disp.empty() ? " lora=" : ",") + item;
+            lora_handoff += (lora_handoff.empty() ? "" : "\n") + item;
+        }
     }
 
     // Wave-75M4A2: checked before any architecture branch, so no model silently ignores --audio.
@@ -4235,6 +4305,10 @@ int main(int argc, char** argv) {
         p2p_enabled = dsv41_ep_mode != b70::dsv41_ep::EpP2pMode::Off;
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
+    if (wide_bench > 0 && detected_arch == "gemma4" && b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+        std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+        return 2;
+    }
     if (print_dispatch) {
         int muse_disp_spec = spec_k;
         if (detected_arch == "muse-glimmer" && !dflash_dir.empty() && !spec_explicit) {
@@ -4253,7 +4327,7 @@ int main(int argc, char** argv) {
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
             : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s tts=%d token2wav=%d lookup=%d%s",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s tts=%d token2wav=%d lookup=%d%s%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"), serve ? 1 : 0,
@@ -4262,7 +4336,7 @@ int main(int argc, char** argv) {
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
                     audio_path.empty() ? "none" : audio_path.c_str(), tts_path.empty() ? 0 : 1, token2wav_dir.empty() ? 0 : 1,
-                    effective_lookup_k, prefix_disp.c_str());
+                    effective_lookup_k, prefix_disp.c_str(), lora_disp.c_str());
         if (lfm_dspark_k > 0) std::printf(" draft=%s", draft_path.c_str());
         if (detected_arch == "deepseek41") {
             std::printf(" ep=%zu", cards.size());
@@ -4424,7 +4498,8 @@ int main(int argc, char** argv) {
             const char* key;
             ~EnvClearGuard() { if (key) unset_env_var(key); }
         } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"}, audio_path_guard{"B70_QWEN35_AUDIO_PATH"},
-          tts_path_guard{"B70_QWEN35_TTS_PATH"}, token2wav_dir_guard{"B70_QWEN35_TOKEN2WAV_DIR"};
+          tts_path_guard{"B70_QWEN35_TTS_PATH"}, token2wav_dir_guard{"B70_QWEN35_TOKEN2WAV_DIR"},
+          lora_guard{b70::lora::kSpecsEnv};
         unset_env_var("B70_QWEN35_AUDIO_PATH");
         if (!audio_path.empty() && !set_env_var("B70_QWEN35_AUDIO_PATH", audio_path.c_str()))
             throw std::runtime_error("failed to pass --audio path to model factory");
@@ -4434,6 +4509,9 @@ int main(int argc, char** argv) {
         unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
         if (!token2wav_dir.empty() && !set_env_var("B70_QWEN35_TOKEN2WAV_DIR", token2wav_dir.c_str()))
             throw std::runtime_error("failed to pass --token2wav path to model factory");
+        unset_env_var(b70::lora::kSpecsEnv);
+        if (!lora_handoff.empty() && !set_env_var(b70::lora::kSpecsEnv, lora_handoff.c_str()))
+            throw std::runtime_error("failed to pass --lora to model factory");
         unset_env_var("B70_DSV41_INITIAL_MODE");
         if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
             throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");
@@ -4443,6 +4521,12 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
+        // The graph clears the handoff once the adapters are in place. An older dynamic pack never reads it: refuse to run
+        // the base model as if it were adapted.
+        if (!lora_handoff.empty() && std::getenv(b70::lora::kSpecsEnv) != nullptr) {
+            unset_env_var(b70::lora::kSpecsEnv);
+            throw std::runtime_error("loaded model pack did not consume --lora (incompatible dynamic pack)");
+        }
         if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
             !err.empty()) {
             throw std::runtime_error(err);

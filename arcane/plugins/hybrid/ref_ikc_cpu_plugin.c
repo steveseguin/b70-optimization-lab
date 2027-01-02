@@ -1,0 +1,814 @@
+/*
+ * ref_ikc_cpu_plugin.c — Phase 2 reference ArcBackendV1 plugin executing real IKC
+ * q8_0-planar quantized matrix-vector products on host CPU.
+ *
+ * Compile two differently branded builds to emulate heterogeneous backends:
+ *   -DREF_IKC_VENDOR_ENUM=ARCANE_VENDOR_NVIDIA_CUDA \
+ *   -DREF_IKC_BACKEND_NAME='"ref_ikc_cuda"' -DREF_IKC_DEVICE_NAME='"Mock-IKC-CUDA"'
+ *   -DREF_IKC_VENDOR_ENUM=ARCANE_VENDOR_AMD_HIP \
+ *   -DREF_IKC_BACKEND_NAME='"ref_ikc_hip"' -DREF_IKC_DEVICE_NAME='"Mock-IKC-HIP"'
+ *
+ * PHASE 2 CUDA / HIP PLUGIN SKELETON MAP
+ * -------------------------------------
+ * Section 1 (identity & capabilities): probe, device_info, mem_info, query_capabilities.
+ *   Replace vendor/VRAM/BDF strings with cuDeviceGet / hipDeviceGet and native name.
+ * Section 2 (handle table): mutex-protected opaque 64-bit integer tokens. Forged
+ *   pointers are looked up by integer ID and kind and NEVER dereferenced.
+ * Section 3 (device lifecycle): open / close (close fails while children exist).
+ * Section 4 (memory & pinned host): alloc / free / host_pin_alloc / host_pin_free.
+ *   Replace posix_memalign/calloc with cuMemAlloc / hipMalloc and cuMemHostAlloc.
+ * Section 5 (stream / event): stream_create/destroy, event_create/destroy/record,
+ *   stream_wait_event, event_wait, synchronize. Work is synchronous here and marks
+ *   the submitted event complete, matching the V1 submission contract.
+ * Section 6 (DMA): h2d_async / d2h_async copy between tracked device buffers and
+ *   host memory, bounds-checking any overlapping tracked pinned allocation, then
+ *   mark the event recorded.
+ * Section 7 (KV pool + snapshots): 16-bit KV pools (BF16/FP16 only), snapshot via
+ *   query_capabilities("kv_snapshot_v1") returning ArcKvSnapshotV1 (bytes/save/restore).
+ * Section 8 (stage weights & quantized forward): stage_open copies ArcStageDesc and
+ *   packs per-layer [N][K] weights with ikc_q8_0_planar_pack into packed layout
+ *   ([N][K] int8 codes at offset 0, [N][K/32] FP16 scales at offset N*K).
+ *   stage_forward validates shape/stride/bounds and computes, per layer in
+ *   [layer_begin, layer_end), the in-place matvec:
+ *     y[n] = sum_k dequant_fp16(scale[n, k/32]) * qs[n, k] * x[k]
+ *   using exact FP16->FP32 conversion (normals, subnormals, zero, +-Inf, NaN).
+ *
+ * Optional ArcStageDesc.weight_manifest convention (extra_params registration):
+ *   NULL manifest with weight_manifest_bytes == 0 selects deterministic built-in
+ *   weights seeded by global layer index and hidden size. Non-NULL manifest must
+ *   have weight_manifest_bytes == sizeof(RefIkcWeightManifest), magic == 'IKCM'
+ *   (0x4D434B49) and struct_size == sizeof(RefIkcWeightManifest); its seed field
+ *   XORs the per-layer seed, and reserved selects the layout (0 = q8_0-planar,
+ *   ARCANE_IKC_LAYOUT_Q4_K_PACKED (3) = row-major Q4_K super-blocks; hidden % 256
+ *   == 0 required for Q4_K). The manifest bytes are copied/consumed at open.
+ */
+#define _POSIX_C_SOURCE 200809L
+#define ARCANE_BACKEND_BUILD_PLUGIN
+#include "arcane_backend_abi.h"
+#include "ikc_q8_0_planar.h"
+#include "ikc_q4_k_common.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef REF_IKC_VENDOR_ENUM
+#define REF_IKC_VENDOR_ENUM ARCANE_VENDOR_MOCK
+#endif
+#ifndef REF_IKC_BACKEND_NAME
+#define REF_IKC_BACKEND_NAME "ref_ikc_cpu"
+#endif
+#ifndef REF_IKC_DEVICE_NAME
+#define REF_IKC_DEVICE_NAME "Ref-IKC-CPU"
+#endif
+#ifndef REF_IKC_DEVICE_VRAM_GIB
+#define REF_IKC_DEVICE_VRAM_GIB 16
+#endif
+#ifndef REF_IKC_BANDWIDTH_GBPS
+/* Vendor tags are C enum constants, not preprocessor macros. */
+#define REF_IKC_BANDWIDTH_GBPS (REF_IKC_VENDOR_ENUM == ARCANE_VENDOR_NVIDIA_CUDA ? 600u : \
+                               REF_IKC_VENDOR_ENUM == ARCANE_VENDOR_AMD_HIP ? 512u : 450u)
+#endif
+
+#define REF_IKC_TOTAL_BYTES (UINT64_C(1024) * 1024 * 1024 * (uint64_t)(REF_IKC_DEVICE_VRAM_GIB))
+#define REF_IKC_CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | \
+                      ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16)
+#define REF_IKC_LAYOUTS (ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0) | \
+                         ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED) | \
+                         ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_ROW_MAJOR))
+#define REF_IKC_MANIFEST_MAGIC 0x4D434B49u /* "IKCM" */
+#define REF_IKC_MAX_KV_POOL_BYTES (UINT64_C(512) << 20)
+
+typedef struct RefIkcWeightManifest {
+    uint32_t struct_size;
+    uint32_t magic;
+    uint32_t seed;
+    uint32_t reserved;
+} RefIkcWeightManifest;
+
+enum ObjKind { OBJ_DEVICE = 1, OBJ_STREAM, OBJ_EVENT, OBJ_BUFFER, OBJ_PIN, OBJ_POOL, OBJ_STAGE };
+
+typedef struct LayerPacked {
+    uint8_t *packed; /* [N][K] int8 codes, then [N][K/32] uint16 LE FP16 scales */
+    size_t bytes;
+} LayerPacked;
+
+typedef struct Object {
+    enum ObjKind kind;
+    uint64_t id, owner, bytes;
+    void *data; /* device/pool bytes, pinned host memory, or per-kind aux struct */
+    ArcStageDesc desc;
+    LayerPacked *layers;
+    uint32_t layer_count;
+    ArcKvPool pool;
+    uint32_t seed;
+    uint32_t layout;
+    int recorded;
+    struct Object *next;
+} Object;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static Object *g_objects;
+static uint64_t g_next_token = UINT64_C(0x100000);
+static __thread char g_error[256];
+
+static const char *last_error(void) {
+    return g_error[0] ? g_error : "";
+}
+
+static ArcStatus finish(ArcStatus st, const char *msg) {
+    if (st == ARC_OK) {
+        g_error[0] = '\0';
+    } else if (msg) {
+        snprintf(g_error, sizeof(g_error), "%s", msg);
+    } else {
+        snprintf(g_error, sizeof(g_error), "status %u", (unsigned)st);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return st;
+}
+
+#define LOCK() ((void)pthread_mutex_lock(&g_lock))
+#define FAIL(code, msg) return finish((code), (msg))
+#define DONE() return finish(ARC_OK, NULL)
+#define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
+
+static Object *lookup(uint64_t id, enum ObjKind kind) {
+    Object *o;
+    if (!id) return NULL;
+    for (o = g_objects; o; o = o->next)
+        if (o->id == id && o->kind == kind) return o;
+    return NULL;
+}
+
+/* Unregistered host buffers are caller-owned. Check all tracked pins,
+ * including those allocated by a different open of the same backend. */
+static int valid_host_range(const void *ptr, uint64_t n) {
+    const Object *o;
+    uintptr_t p = (uintptr_t)ptr;
+    int at_pin_end = 0;
+    if (!ptr || !n || n > UINTPTR_MAX - p) return 0;
+    for (o = g_objects; o; o = o->next) {
+        uintptr_t base, end;
+        if (o->kind != OBJ_PIN) continue;
+        base = (uintptr_t)o->data;
+        end = base + o->bytes;
+        if (p >= base && p < end) return n <= end - p;
+        if (p < base && p + n > base) return 0;
+        /* A pointer equal to pin A's end may still be pin B's base when two
+         * pins are adjacent: defer rejection until every pin was checked so
+         * list order never rejects a valid range inside pin B. */
+        if (p == end) at_pin_end = 1;
+    }
+    return !at_pin_end;
+}
+
+static void free_object(Object *o) {
+    Object **link = &g_objects;
+    uint32_t i;
+    while (*link && *link != o) link = &(*link)->next;
+    if (*link) *link = o->next;
+    if (o->layers) {
+        for (i = 0; i < o->layer_count; ++i) free(o->layers[i].packed);
+        free(o->layers);
+    }
+    free(o->data);
+    free(o);
+}
+
+static uint64_t available_vram(void) {
+    uint64_t used = 0;
+    Object *o;
+    for (o = g_objects; o; o = o->next)
+        if ((o->kind == OBJ_BUFFER || o->kind == OBJ_POOL || o->kind == OBJ_STAGE) && o->bytes <= UINT64_MAX - used)
+            used += o->bytes;
+    return used >= REF_IKC_TOTAL_BYTES ? 0 : REF_IKC_TOTAL_BYTES - used;
+}
+
+static Object *new_object(enum ObjKind kind, ArcDevice owner, uint64_t bytes, int zero) {
+    Object *o;
+    if (bytes > SIZE_MAX) return NULL;
+    o = (Object *)calloc(1, sizeof(*o));
+    if (!o) return NULL;
+    if (bytes) {
+        o->data = zero ? calloc(1, (size_t)bytes) : malloc((size_t)bytes);
+        if (!o->data) { free(o); return NULL; }
+        if (!zero) memset(o->data, 0, (size_t)bytes);
+    }
+    o->kind = kind;
+    o->owner = owner;
+    o->bytes = bytes;
+    o->id = g_next_token++;
+    o->next = g_objects;
+    g_objects = o;
+    return o;
+}
+
+/* IEEE-754 binary16 (uint16 bits) -> binary32 float: normals, subnormals,
+ * signed zero, +-Inf and quiet NaN (payload preserved, quieted). */
+static float ref_fp16_to_fp32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    float out;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            int shift = 0;
+            while ((m & 0x400u) == 0u) { m <<= 1; ++shift; }
+            m &= 0x3FFu;
+            bits = s | ((uint32_t)(127 - 14 - shift) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+        if (m) bits |= 0x00400000u;
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/* SplitMix64-style deterministic PRNG step. */
+static uint64_t mix64(uint64_t x) {
+    x += UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
+/* Build raw [N][K/32] 34-byte blocks (2-byte FP16 scale + 32 int8 codes) then pack
+ * with ikc_q8_0_planar_pack. Scale range ~0.047..0.061 and codes in [-4, 4] keep
+ * multi-layer activation magnitudes O(1). */
+static uint8_t *build_packed_layer(uint32_t layer_idx, uint32_t hidden, uint32_t seed, size_t *bytes_out) {
+    static const uint16_t scale_choices[8] = {
+        0x2A00u, 0x2A40u, 0x2A80u, 0x2AC0u, 0x2B00u, 0x2B40u, 0x2B80u, 0x2BC0u
+    };
+    int32_t n = (int32_t)hidden, k = (int32_t)hidden;
+    size_t raw_bytes, packed_bytes, b, blocks;
+    uint8_t *raw = NULL, *packed = NULL;
+    uint64_t state = (uint64_t)layer_idx * UINT64_C(0x9E3779B1) ^
+                     ((uint64_t)hidden << 32) ^ ((uint64_t)seed << 1) ^ UINT64_C(0x51ED270B);
+
+    *bytes_out = 0;
+    if (!ikc_q8_0_planar_shape_valid(n, k) || hidden > 32768u) return NULL;
+    if (!ikc_q8_0_planar_packed_bytes(n, k, &packed_bytes)) return NULL;
+    blocks = packed_bytes / IKC_Q8_0_PLANAR_BLOCK_BYTES;
+    raw_bytes = blocks * IKC_Q8_0_PLANAR_BLOCK_BYTES;
+    raw = (uint8_t *)malloc(raw_bytes);
+    packed = (uint8_t *)malloc(packed_bytes);
+    if (!raw || !packed) { free(raw); free(packed); return NULL; }
+    for (b = 0; b < blocks; ++b) {
+        uint8_t *blk = raw + b * IKC_Q8_0_PLANAR_BLOCK_BYTES;
+        uint16_t sh;
+        int j;
+        state = mix64(state + b);
+        sh = scale_choices[state & 7u];
+        blk[0] = (uint8_t)(sh & 0xFFu);
+        blk[1] = (uint8_t)(sh >> 8);
+        for (j = 0; j < IKC_Q8_0_PLANAR_BLOCK_ELEMS; ++j) {
+            state = mix64(state + (uint64_t)j + 17u);
+            /* Triangular-ish code in [-4, 4] with exact small ints. */
+            int code = (int)((state >> 32) % 9u) - 4;
+            blk[2 + j] = (uint8_t)(int8_t)code;
+        }
+    }
+    if (!ikc_q8_0_planar_pack(raw, packed, n, k)) {
+        free(raw);
+        free(packed);
+        return NULL;
+    }
+    free(raw);
+    *bytes_out = packed_bytes;
+    return packed;
+}
+
+static uint8_t *build_q4_k_layer(uint32_t layer_idx, uint32_t hidden, uint32_t seed, size_t *bytes_out) {
+    size_t bytes = 0, row_bytes;
+    uint8_t *packed;
+    uint32_t n;
+    *bytes_out = 0;
+    if (!ikc_q4_k_layer_bytes(hidden, hidden, &bytes)) return NULL;
+    packed = (uint8_t *)malloc(bytes);
+    if (!packed) return NULL;
+    row_bytes = (size_t)(hidden / IKC_Q4_K_BLOCK_ELEMS) * IKC_Q4_K_BLOCK_BYTES;
+    for (n = 0; n < hidden; ++n) {
+        if (!ikc_q4_k_fill_layer(packed + (size_t)n * row_bytes, layer_idx, hidden,
+                                 seed ^ (n * 0x85EBCA6Bu))) {
+            free(packed);
+            return NULL;
+        }
+    }
+    *bytes_out = bytes;
+    return packed;
+}
+
+static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out, uint32_t *layout_out) {
+    RefIkcWeightManifest m;
+    *seed_out = 0;
+    *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    if (!d->weight_manifest) return d->weight_manifest_bytes == 0;
+    if (d->weight_manifest_bytes != sizeof(m) ||
+        !valid_host_range(d->weight_manifest, sizeof(m))) return 0;
+    memcpy(&m, d->weight_manifest, sizeof(m));
+    if (m.struct_size != sizeof(m) || m.magic != REF_IKC_MANIFEST_MAGIC) return 0;
+    if (m.reserved == 0u) *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    else if (m.reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED) *layout_out = ARCANE_IKC_LAYOUT_Q4_K_PACKED;
+    else return 0;
+    *seed_out = m.seed;
+    return 1;
+}
+
+static int layout_hidden_valid(uint32_t layout, uint32_t hidden) {
+    if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+        return ikc_q4_k_shape_valid(1u, hidden);
+    return hidden != 0u && hidden % IKC_Q8_0_PLANAR_K_MULTIPLE == 0u && hidden <= 32768u;
+}
+
+static int layout_layer_bytes(uint32_t layout, uint32_t hidden, size_t *bytes_out) {
+    if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+        return ikc_q4_k_layer_bytes(hidden, hidden, bytes_out);
+    return ikc_q8_0_planar_packed_bytes((int32_t)hidden, (int32_t)hidden, bytes_out);
+}
+
+/* ---------------- Section 1: identity & capabilities ---------------- */
+
+static const char *device_bdf(void) {
+    if (REF_IKC_VENDOR_ENUM == ARCANE_VENDOR_NVIDIA_CUDA) return "0000:43:00.0";
+    if (REF_IKC_VENDOR_ENUM == ARCANE_VENDOR_AMD_HIP) return "0000:83:00.0";
+    return "0000:01:00.0";
+}
+
+static ArcStatus probe(uint32_t *count) {
+    LOCK();
+    REQUIRE(count);
+    *count = 1;
+    DONE();
+}
+
+static ArcStatus device_info(uint32_t index, ArcDeviceInfo *out) {
+    uint64_t free_bytes;
+    LOCK();
+    REQUIRE(index == 0 && out && out->struct_size == sizeof(*out));
+    free_bytes = available_vram();
+    out->device_index = 0;
+    out->name = REF_IKC_DEVICE_NAME;
+    out->pci_bdf = device_bdf();
+    out->driver_version = "ref-ikc-driver-1";
+    out->backend_version = "ref-ikc-1.0";
+    out->vram_total = REF_IKC_TOTAL_BYTES;
+    out->vram_free = free_bytes;
+    out->vram_bandwidth_gbps = (uint64_t)REF_IKC_BANDWIDTH_GBPS;
+    out->capability_flags = REF_IKC_CAPS;
+    DONE();
+}
+
+/* ---------------- Section 3: device lifecycle ---------------- */
+
+static ArcStatus open_device(uint32_t index, ArcDevice *out) {
+    Object *o;
+    LOCK();
+    REQUIRE(index == 0 && out);
+    o = new_object(OBJ_DEVICE, 0, 0, 1);
+    if (!o) FAIL(ARC_OOM, "device allocation failed");
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus close_device(ArcDevice dev) {
+    Object *o, *c;
+    LOCK();
+    o = lookup(dev, OBJ_DEVICE);
+    REQUIRE(o);
+    for (c = g_objects; c; c = c->next)
+        if (c->owner == dev) FAIL(ARC_INVALID, "device still has live child handles");
+    free_object(o);
+    DONE();
+}
+
+static ArcStatus mem_info(ArcDevice dev, uint64_t *total, uint64_t *free_bytes) {
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && total && free_bytes);
+    *total = REF_IKC_TOTAL_BYTES;
+    *free_bytes = available_vram();
+    DONE();
+}
+
+/* ---------------- Section 4: memory & pinned host ---------------- */
+
+static ArcStatus allocate(ArcDevice dev, uint64_t bytes, uint64_t alignment, ArcBuffer *out) {
+    Object *o;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && out && bytes > 0);
+    REQUIRE(!alignment || !(alignment & (alignment - 1)));
+    if (alignment > SIZE_MAX || alignment > REF_IKC_TOTAL_BYTES) FAIL(ARC_INVALID, "invalid alignment");
+    if (bytes > REF_IKC_TOTAL_BYTES || bytes > available_vram()) FAIL(ARC_OOM, "device VRAM exhausted");
+    if (bytes > SIZE_MAX) FAIL(ARC_OOM, "buffer exceeds host address space");
+    o = new_object(OBJ_BUFFER, dev, 0, 1);
+    if (!o) FAIL(ARC_OOM, "device buffer allocation failed");
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    if (posix_memalign(&o->data, (size_t)alignment, (size_t)bytes) != 0) {
+        free_object(o);
+        FAIL(ARC_OOM, "aligned device buffer allocation failed");
+    }
+    memset(o->data, 0, (size_t)bytes);
+    o->bytes = bytes;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus deallocate(ArcDevice dev, ArcBuffer buf) {
+    Object *o;
+    LOCK();
+    o = lookup(buf, OBJ_BUFFER);
+    REQUIRE(o && o->owner == dev);
+    free_object(o);
+    DONE();
+}
+
+static ArcStatus pin_alloc(ArcDevice dev, uint64_t bytes, void **out) {
+    Object *o;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && out && bytes > 0);
+    if (bytes > PTRDIFF_MAX || bytes > REF_IKC_TOTAL_BYTES) FAIL(ARC_OOM, "pin exceeds host address space");
+    o = new_object(OBJ_PIN, dev, bytes, 1);
+    if (!o) FAIL(ARC_OOM, "pinned host allocation failed");
+    *out = o->data;
+    DONE();
+}
+
+static ArcStatus pin_free(ArcDevice dev, void *ptr) {
+    Object *o;
+    LOCK();
+    REQUIRE(ptr != NULL);
+    for (o = g_objects; o; o = o->next)
+        if (o->kind == OBJ_PIN && o->owner == dev && o->data == ptr) {
+            free_object(o);
+            DONE();
+        }
+    FAIL(ARC_INVALID, "pointer is not an owned pinned allocation base");
+}
+
+/* ---------------- Section 5: stream / event ---------------- */
+
+static ArcStatus make_child(ArcDevice dev, enum ObjKind kind, uint64_t *out) {
+    Object *o;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && out);
+    o = new_object(kind, dev, 0, 1);
+    if (!o) FAIL(ARC_OOM, "handle allocation failed");
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus destroy_simple(uint64_t id, enum ObjKind kind) {
+    Object *o, *c;
+    LOCK();
+    o = lookup(id, kind);
+    REQUIRE(o);
+    if (kind == OBJ_POOL)
+        for (c = g_objects; c; c = c->next)
+            if (c->kind == OBJ_STAGE && c->pool == id)
+                FAIL(ARC_INVALID, "KV pool still borrowed by a stage");
+    free_object(o);
+    DONE();
+}
+
+static ArcStatus stream_create(ArcDevice d, ArcStream *s) { return make_child(d, OBJ_STREAM, s); }
+static ArcStatus event_create(ArcDevice d, ArcEvent *e) { return make_child(d, OBJ_EVENT, e); }
+static ArcStatus stream_destroy(ArcStream s) { return destroy_simple(s, OBJ_STREAM); }
+static ArcStatus event_destroy(ArcEvent e) { return destroy_simple(e, OBJ_EVENT); }
+static ArcStatus pool_destroy(ArcKvPool p) { return destroy_simple(p, OBJ_POOL); }
+
+static ArcStatus event_record(ArcStream stream, ArcEvent event) {
+    Object *s, *e;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(s && e && s->owner == e->owner);
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
+    Object *s, *e;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(s && e && s->owner == e->owner && e->recorded);
+    DONE();
+}
+
+static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
+    Object *e;
+    (void)timeout_ns;
+    LOCK();
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(e && e->recorded);
+    DONE();
+}
+
+static ArcStatus synchronize(ArcStream stream, uint64_t timeout_ns) {
+    (void)timeout_ns;
+    LOCK();
+    REQUIRE(lookup(stream, OBJ_STREAM));
+    DONE();
+}
+
+/* ---------------- Section 6: DMA ---------------- */
+
+static ArcStatus copy_dma(ArcStream stream, ArcBuffer buf, const void *host,
+                          uint64_t bytes, ArcEvent done, int to_host) {
+    Object *s, *b, *e;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    b = lookup(buf, OBJ_BUFFER);
+    e = lookup(done, OBJ_EVENT);
+    REQUIRE(s && b && e && s->owner == e->owner && b->owner == s->owner);
+    REQUIRE(host && bytes > 0 && bytes <= b->bytes);
+    REQUIRE(valid_host_range(host, bytes));
+    if (to_host) memcpy((void *)host, b->data, (size_t)bytes);
+    else memcpy(b->data, host, (size_t)bytes);
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus h2d(ArcStream s, ArcBuffer b, const void *p, uint64_t n, ArcEvent e) {
+    return copy_dma(s, b, p, n, e, 0);
+}
+static ArcStatus d2h(ArcStream s, void *p, ArcBuffer b, uint64_t n, ArcEvent e) {
+    return copy_dma(s, b, p, n, e, 1);
+}
+
+/* ---------------- Section 7: KV pool + snapshots ---------------- */
+
+static int kv_pool_size(const ArcStageDesc *d, uint64_t *bytes_out) {
+    uint64_t factors[7], bytes = 1;
+    size_t i;
+    *bytes_out = 0;
+    if (!d || d->struct_size != sizeof(*d)) return 0;
+    if (!(d->layer_begin < d->layer_end) || !d->hidden || d->hidden > 32768u ||
+        d->hidden % IKC_Q8_0_PLANAR_K_MULTIPLE != 0 || !d->max_rows || !d->kv_heads ||
+        !d->head_dim || !d->slots || !d->kv_tokens) return 0;
+    if (d->kv_dtype != ARC_DT_BF16 && d->kv_dtype != ARC_DT_FP16) return 0;
+    if (d->wire_dtype != ARC_DT_FP32) return 0;
+    factors[0] = d->layer_end - d->layer_begin;
+    factors[1] = d->slots;
+    factors[2] = d->kv_tokens;
+    factors[3] = d->kv_heads;
+    factors[4] = d->head_dim;
+    factors[5] = 2u; /* 16-bit KV element bytes */
+    factors[6] = 2u; /* K and V planes */
+    for (i = 0; i < 7; ++i) {
+        if (factors[i] && bytes > REF_IKC_MAX_KV_POOL_BYTES / factors[i]) return 0;
+        bytes *= factors[i];
+    }
+    *bytes_out = bytes;
+    return 1;
+}
+
+static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool *out) {
+    Object *o;
+    uint64_t bytes;
+    uint32_t seed, layout;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && out && d);
+    if (!kv_pool_size(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
+    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!layout_hidden_valid(layout, d->hidden))
+        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
+    if (bytes > available_vram()) FAIL(ARC_OOM, "insufficient free VRAM for KV pool");
+    o = new_object(OBJ_POOL, dev, bytes, 1);
+    if (!o) FAIL(ARC_OOM, "KV pool allocation failed");
+    o->desc = *d;
+    o->desc.weight_manifest = NULL;
+    o->seed = seed;
+    o->layout = layout;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus snap_bytes(ArcKvPool pool, uint64_t *out) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && out);
+    *out = o->bytes;
+    DONE();
+}
+
+static ArcStatus snap_save(ArcKvPool pool, void *dst, uint64_t bytes) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && bytes == o->bytes && valid_host_range(dst, bytes));
+    memcpy(dst, o->data, (size_t)bytes);
+    DONE();
+}
+
+static ArcStatus snap_restore(ArcKvPool pool, const void *src, uint64_t bytes) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && bytes == o->bytes && valid_host_range(src, bytes));
+    memcpy(o->data, src, (size_t)bytes);
+    DONE();
+}
+
+/* ---------------- Section 8: stage open & q8_0-planar forward ---------------- */
+
+static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *out) {
+    Object *pool, *o;
+    const ArcStageDesc *d;
+    uint32_t i, count, seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    LOCK();
+    REQUIRE(out && args && args->struct_size == sizeof(*args));
+    d = args->desc;
+    pool = lookup(args->kv_pool, OBJ_POOL);
+    REQUIRE(pool && pool->owner == dev && d && d->struct_size == sizeof(*d));
+    if (!kv_pool_size(d, &(uint64_t){0})) FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
+    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!layout_hidden_valid(layout, d->hidden))
+        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
+    if (d->model_family != pool->desc.model_family || d->layer_begin != pool->desc.layer_begin ||
+        d->layer_end != pool->desc.layer_end || d->hidden != pool->desc.hidden ||
+        d->max_rows != pool->desc.max_rows || d->slots != pool->desc.slots ||
+        d->kv_tokens != pool->desc.kv_tokens || d->kv_heads != pool->desc.kv_heads ||
+        d->head_dim != pool->desc.head_dim || d->kv_dtype != pool->desc.kv_dtype ||
+        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed || pool->layout != layout)
+        FAIL(ARC_INVALID, "stage descriptor does not match KV pool descriptor");
+
+    size_t layer_bytes;
+    count = d->layer_end - d->layer_begin;
+    if (!layout_layer_bytes(layout, d->hidden, &layer_bytes) ||
+        layer_bytes > available_vram() / count) FAIL(ARC_OOM, "insufficient VRAM for stage weights");
+    o = new_object(OBJ_STAGE, dev, 0, 1);
+    if (!o) FAIL(ARC_OOM, "stage handle allocation failed");
+    o->layers = (LayerPacked *)calloc(count, sizeof(LayerPacked));
+    if (!o->layers) { free_object(o); FAIL(ARC_OOM, "stage layer table allocation failed"); }
+    o->bytes = (uint64_t)layer_bytes * count;
+    o->layer_count = count;
+    o->desc = *d;
+    o->desc.weight_manifest = NULL;
+    o->pool = pool->id;
+    o->seed = seed;
+    o->layout = layout;
+    for (i = 0; i < count; ++i) {
+        size_t bytes = 0;
+        uint8_t *packed = layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED
+            ? build_q4_k_layer(d->layer_begin + i, d->hidden, seed, &bytes)
+            : build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes);
+        if (!packed || bytes != layer_bytes) {
+            free(packed);
+            free_object(o);
+            FAIL(ARC_OOM, "stage weight generation failed");
+        }
+        o->layers[i].packed = packed;
+        o->layers[i].bytes = bytes;
+    }
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus stage_close(ArcStage s) { return destroy_simple(s, OBJ_STAGE); }
+
+/* In-place multi-layer q8_0-planar matvec over packed [N][K] codes + [N][K/32] scales. */
+static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t rows,
+                               uint32_t slot, uint64_t position, ArcStream stream, ArcEvent done) {
+    Object *o, *b, *s, *e, *pool;
+    const ArcStageDesc *d;
+    float *x = NULL, *y = NULL;
+    size_t count;
+    uint32_t l, r, k;
+    LOCK();
+    o = lookup(stage, OBJ_STAGE);
+    b = lookup(activations, OBJ_BUFFER);
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(done, OBJ_EVENT);
+    pool = lookup(o ? o->pool : 0, OBJ_POOL);
+    REQUIRE(o && b && s && e && pool);
+    REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
+    d = &o->desc;
+    if (d->wire_dtype != ARC_DT_FP32) FAIL(ARC_INVALID, "stage wire_dtype must be FP32");
+    if (!layout_hidden_valid(o->layout, d->hidden) || !pool->layout || pool->layout != o->layout)
+        FAIL(ARC_INVALID, "hidden_size or stage layout is incompatible");
+    if (!rows || rows > d->max_rows) FAIL(ARC_INVALID, "rows out of [1, max_rows] bounds");
+    if (slot >= d->slots) FAIL(ARC_INVALID, "slot out of bounds");
+    if (position > d->kv_tokens || rows > d->kv_tokens - position)
+        FAIL(ARC_INVALID, "position + rows exceeds kv_tokens bounds");
+    if ((uint64_t)rows * d->hidden > SIZE_MAX / sizeof(float))
+        FAIL(ARC_INVALID, "activation byte count overflow");
+    count = (size_t)rows * (size_t)d->hidden;
+    if (b->bytes < count * sizeof(float)) FAIL(ARC_INVALID, "activation buffer smaller than rows*hidden*4");
+    x = (float *)malloc(count * sizeof(float));
+    y = (float *)malloc(count * sizeof(float));
+    if (!x || !y) { free(x); free(y); FAIL(ARC_OOM, "matvec scratch allocation failed"); }
+    memcpy(x, b->data, count * sizeof(float));
+
+    for (l = 0; l < o->layer_count; ++l) {
+        const uint8_t *base = o->layers[l].packed;
+        const size_t row_bytes = (size_t)o->layers[l].bytes / d->hidden;
+        for (r = 0; r < rows; ++r) {
+            float *xr = x + (size_t)r * d->hidden;
+            float *yr = y + (size_t)r * d->hidden;
+            uint32_t n;
+            if (o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED) {
+                for (n = 0; n < d->hidden; ++n) {
+                    const uint8_t *row_w = base + (size_t)n * row_bytes;
+                    float acc = 0.0f;
+                    for (k = 0; k < d->hidden; ++k) {
+                        const uint8_t *blk = row_w + (size_t)(k / IKC_Q4_K_BLOCK_ELEMS) * IKC_Q4_K_BLOCK_BYTES;
+                        float w = ikc_q4_k_dequant_elem(blk, k % IKC_Q4_K_BLOCK_ELEMS);
+                        acc += w * xr[k];
+                    }
+                    yr[n] = acc;
+                }
+            } else {
+                const uint8_t *scales = base + (size_t)d->hidden * (size_t)d->hidden;
+                const size_t blocks_per_row = (size_t)d->hidden / IKC_Q8_0_PLANAR_BLOCK_ELEMS;
+                for (n = 0; n < d->hidden; ++n) {
+                    float acc = 0.0f;
+                    const int8_t *qs_row = (const int8_t *)(base + (size_t)n * d->hidden);
+                    const uint8_t *sc_row = scales + (size_t)n * blocks_per_row * IKC_Q8_0_PLANAR_SCALE_BYTES;
+                    for (k = 0; k < d->hidden; ++k) {
+                        uint16_t hbits;
+                        float w;
+                        const uint8_t *scale = sc_row + (size_t)(k / IKC_Q8_0_PLANAR_BLOCK_ELEMS) *
+                                                         IKC_Q8_0_PLANAR_SCALE_BYTES;
+                        hbits = (uint16_t)(scale[0] | ((uint16_t)scale[1] << 8));
+                        w = ref_fp16_to_fp32(hbits) * (float)qs_row[k];
+                        acc += w * xr[k];
+                    }
+                    yr[n] = acc;
+                }
+            }
+        }
+        memcpy(x, y, count * sizeof(float));
+
+        /* Write deterministic K/V observations into this layer's K and V regions. */
+        {
+            const uint64_t row_elems = (uint64_t)d->kv_heads * d->head_dim;
+            const uint64_t k_total_elems = pool->bytes / 4u; /* half of uint16 pool is K */
+            const uint64_t layer_off = (uint64_t)l * d->slots * d->kv_tokens * row_elems;
+            uint32_t t, q;
+            for (t = 0; t < rows; ++t) {
+                uint64_t tok_base = layer_off + ((uint64_t)slot * d->kv_tokens + position + t) * row_elems;
+                for (q = 0; q < row_elems && tok_base + q < k_total_elems; ++q) {
+                    uint16_t kval, vval;
+                    uint16_t raw_f;
+                    memcpy(&raw_f, &x[(size_t)t * d->hidden + (q % d->hidden)], sizeof(raw_f));
+                    kval = (uint16_t)(raw_f ^ (uint16_t)(0xA500u + l * 131u + q * 7u));
+                    vval = (uint16_t)(raw_f ^ (uint16_t)(0x5A3Cu + position + t + q * 13u));
+                    memcpy((uint8_t *)pool->data + (tok_base + q) * 2u, &kval, 2);
+                    memcpy((uint8_t *)pool->data + (k_total_elems + tok_base + q) * 2u, &vval, 2);
+                }
+            }
+        }
+    }
+    memcpy(b->data, x, count * sizeof(float));
+    free(x);
+    free(y);
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *bytes) {
+    static const ArcKvSnapshotV1 snapshots = {
+        sizeof(ArcKvSnapshotV1), ARCANE_BACKEND_ABI_V1, snap_bytes, snap_save, snap_restore
+    };
+    static const uint32_t vendor = REF_IKC_VENDOR_ENUM;
+    static const uint64_t caps = REF_IKC_CAPS;
+    const uint64_t layouts = REF_IKC_LAYOUTS;
+    const void *src = NULL;
+    uint32_t n = 0;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && key && bytes);
+    if (strcmp(key, "vendor") == 0) { src = &vendor; n = sizeof(vendor); }
+    else if (strcmp(key, "capability_flags") == 0) { src = &caps; n = sizeof(caps); }
+    else if (strcmp(key, "supported_layouts_mask") == 0) { src = &layouts; n = sizeof(layouts); }
+    else if (strcmp(key, "kv_snapshot_v1") == 0) { src = &snapshots; n = sizeof(snapshots); }
+    else FAIL(ARC_UNSUPPORTED, "unknown capability key");
+    if (value && *bytes < n) {
+        *bytes = n;
+        FAIL(ARC_INVALID, "short capability buffer");
+    }
+    *bytes = n;
+    if (value) memcpy(value, src, n);
+    DONE();
+}
+
+static const ArcBackendV1 g_table = {
+    ARCANE_BACKEND_ABI_V1, sizeof(ArcBackendV1), REF_IKC_BACKEND_NAME,
+    probe, device_info, open_device, close_device, mem_info, allocate, deallocate,
+    pin_alloc, pin_free, h2d, d2h, stream_create, stream_destroy, event_create,
+    event_destroy, event_record, stream_wait_event, event_wait, synchronize,
+    kv_pool_create, pool_destroy, stage_open, stage_close, stage_forward, query, last_error
+};
+
+ARCANE_BACKEND_EXPORT const ArcBackendV1 *arcane_backend_get_v1(uint32_t requested_abi) {
+    return requested_abi == ARCANE_BACKEND_ABI_V1 ? &g_table : NULL;
+}
