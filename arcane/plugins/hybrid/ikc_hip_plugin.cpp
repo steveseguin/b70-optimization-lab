@@ -52,6 +52,7 @@
 #define ARCANE_BACKEND_BUILD_PLUGIN
 #include "arcane_backend_abi.h"
 #include "ikc_q8_0_planar.h"
+#include "ikc_q4_k_common.h"
 
 #include <hip/hip_runtime.h>
 #include <pthread.h>
@@ -76,6 +77,7 @@
 #define IKC_HIP_CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | \
                       ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16)
 #define IKC_HIP_LAYOUTS (ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0) | \
+                         ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED) | \
                          ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_ROW_MAJOR))
 
 typedef struct RefIkcWeightManifest {
@@ -109,6 +111,7 @@ typedef struct Object {
     uint32_t layer_count;
     ArcKvPool pool;
     uint32_t seed;
+    uint32_t layout;
     int recorded;
     struct Object *next;
 } Object;
@@ -312,6 +315,48 @@ static __global__ void ikc_q8_0_planar_gemv_f32_kernel(
     y[(size_t)r * (size_t)N + (size_t)n] = acc;
 }
 
+/* Q4_K (block_q4_K, 144 bytes per 256 columns): one thread per output y[r][n],
+ * sequential k-ascending FP32 math without FMA contraction. */
+static __global__ void ikc_q4_k_forward(
+    const uint8_t *__restrict__ packed, const float *__restrict__ x,
+    float *__restrict__ y, int N, int K) {
+    const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int r = (int)blockIdx.y;
+    if (n >= N) return;
+    const uint32_t blocks_per_row = (uint32_t)K / IKC_Q4_K_BLOCK_ELEMS;
+    const uint8_t *row_w = packed + (size_t)n * blocks_per_row * IKC_Q4_K_BLOCK_BYTES;
+    const float *x_row = x + (size_t)r * (size_t)K;
+    float acc = 0.0f;
+    for (uint32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t *blk = row_w + sb * IKC_Q4_K_BLOCK_BYTES;
+        const uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+        const uint16_t mh = (uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const float dmin = ikc_fp16_bits_to_f32(mh);
+        const uint8_t *sc = blk + 4;
+        const uint8_t *qs = blk + 16;
+        for (uint32_t g = 0; g < 8u; ++g) {
+            uint32_t scale, mn;
+            if (g < 4u) {
+                scale = sc[g] & 63u;
+                mn = sc[g + 4u] & 63u;
+            } else {
+                scale = (sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6) << 4);
+                mn = (sc[g + 4u] >> 4) | ((sc[g] >> 6) << 4);
+            }
+            const float a = __fmul_rn(d, (float)scale);
+            const float b = __fmul_rn(dmin, (float)mn);
+            for (uint32_t l = 0; l < 32u; ++l) {
+                const uint32_t k = sb * IKC_Q4_K_BLOCK_ELEMS + g * IKC_Q4_K_SUBBLOCK_ELEMS + l;
+                const uint32_t q = ((uint32_t)qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;
+                const float w = __fsub_rn(__fmul_rn(a, (float)q), b);
+                acc = __fadd_rn(acc, __fmul_rn(w, x_row[k]));
+            }
+        }
+    }
+    y[(size_t)r * (size_t)N + (size_t)n] = acc;
+}
+
 /* Deterministic 16-bit K/V observations in the exact layout and XOR pattern of
  * ref_ikc_cpu_plugin.c. */
 static __global__ void ikc_kv_observe_f32_kernel(
@@ -402,16 +447,52 @@ static uint8_t *build_packed_layer(uint32_t layer_idx, uint32_t hidden, uint32_t
     return packed;
 }
 
-static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out) {
+static uint8_t *build_q4_k_layer(uint32_t layer_idx, uint32_t hidden, uint32_t seed, size_t *bytes_out) {
+    size_t bytes = 0, row_bytes;
+    uint8_t *packed;
+    uint32_t n;
+    *bytes_out = 0;
+    if (!ikc_q4_k_layer_bytes(hidden, hidden, &bytes)) return NULL;
+    packed = (uint8_t *)malloc(bytes);
+    if (!packed) return NULL;
+    row_bytes = (size_t)(hidden / IKC_Q4_K_BLOCK_ELEMS) * IKC_Q4_K_BLOCK_BYTES;
+    for (n = 0; n < hidden; ++n) {
+        if (!ikc_q4_k_fill_layer(packed + (size_t)n * row_bytes, layer_idx, hidden,
+                                 seed ^ (n * 0x85EBCA6Bu))) {
+            free(packed);
+            return NULL;
+        }
+    }
+    *bytes_out = bytes;
+    return packed;
+}
+
+static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out, uint32_t *layout_out) {
     RefIkcWeightManifest m;
     *seed_out = 0;
+    *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
     if (!d->weight_manifest) return d->weight_manifest_bytes == 0;
     if (d->weight_manifest_bytes != sizeof(m) ||
         !valid_host_range(d->weight_manifest, sizeof(m))) return 0;
     memcpy(&m, d->weight_manifest, sizeof(m)); /* unaligned-safe */
     if (m.struct_size != sizeof(m) || m.magic != IKC_HIP_MANIFEST_MAGIC) return 0;
+    if (m.reserved == 0u) *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    else if (m.reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED) *layout_out = ARCANE_IKC_LAYOUT_Q4_K_PACKED;
+    else return 0;
     *seed_out = m.seed;
     return 1;
+}
+
+static int layout_hidden_valid(uint32_t layout, uint32_t hidden) {
+    if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+        return ikc_q4_k_shape_valid(1u, hidden);
+    return hidden != 0u && hidden % IKC_Q8_0_PLANAR_K_MULTIPLE == 0u && hidden <= IKC_HIP_MAX_HIDDEN;
+}
+
+static int layout_layer_bytes(uint32_t layout, uint32_t hidden, size_t *bytes_out) {
+    if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+        return ikc_q4_k_layer_bytes(hidden, hidden, bytes_out);
+    return ikc_q8_0_planar_packed_bytes((int32_t)hidden, (int32_t)hidden, bytes_out);
 }
 
 static int valid_kv_desc(const ArcStageDesc *d, uint64_t *bytes_out) {
@@ -790,13 +871,15 @@ static ArcStatus d2h(ArcStream s, void *p, ArcBuffer b, uint64_t n, ArcEvent e) 
 static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool *out) {
     Object *owner, *o;
     uint64_t bytes;
-    uint32_t seed = 0;
+    uint32_t seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
     void *ptr = NULL;
     LOCK();
     owner = lookup(dev, OBJ_DEVICE);
     REQUIRE(owner && out && d);
     if (!valid_kv_desc(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
-    if (!valid_manifest(d, &seed)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!layout_hidden_valid(layout, d->hidden))
+        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
     if (bytes > available_vram(owner->dev_index, owner->vram_total))
         FAIL(ARC_OOM, "insufficient free VRAM for KV pool");
     HIP_CHECK(hipSetDevice(owner->dev_index));
@@ -814,6 +897,7 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     o->desc = *d;
     o->desc.weight_manifest = NULL;
     o->seed = seed;
+    o->layout = layout;
     *out = o->id;
     DONE();
 }
@@ -855,7 +939,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     Object *owner, *pool, *o;
     const ArcStageDesc *d;
     size_t layer_bytes, scratch_bytes;
-    uint32_t i, count, seed = 0;
+    uint32_t i, count, seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
     uint64_t kv_bytes;
     LOCK();
     REQUIRE(out && args && args->struct_size == sizeof(*args));
@@ -865,8 +949,10 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     REQUIRE(owner && pool && pool->owner == dev && d && d->struct_size == sizeof(*d));
     if (!valid_kv_desc(d, &kv_bytes))
         FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
-    if (!valid_manifest(d, &seed)) FAIL(ARC_INVALID, "invalid weight manifest");
-    /* IKC offline profile gate: NULL/empty uses the default q8_0-planar stage path;
+    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!layout_hidden_valid(layout, d->hidden))
+        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
+    /* IKC offline profile gate: NULL/empty uses the default stage path;
      * an explicit offline profile must target AMD ROCm/HIP (amd-rocm). */
     if (args->ikc_profile && args->ikc_profile[0] &&
         strcmp(args->ikc_profile, "amd-rocm") != 0)
@@ -876,12 +962,12 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         d->max_rows != pool->desc.max_rows || d->slots != pool->desc.slots ||
         d->kv_tokens != pool->desc.kv_tokens || d->kv_heads != pool->desc.kv_heads ||
         d->head_dim != pool->desc.head_dim || d->kv_dtype != pool->desc.kv_dtype ||
-        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed)
+        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed || pool->layout != layout)
         FAIL(ARC_INVALID, "stage descriptor does not match KV pool descriptor");
 
     count = d->layer_end - d->layer_begin;
-    if (!ikc_q8_0_planar_packed_bytes((int32_t)d->hidden, (int32_t)d->hidden, &layer_bytes))
-        FAIL(ARC_INVALID, "invalid q8_0-planar weight dimensions");
+    if (!layout_layer_bytes(layout, d->hidden, &layer_bytes))
+        FAIL(ARC_INVALID, "invalid stage weight dimensions");
     if ((uint64_t)d->max_rows > (uint64_t)SIZE_MAX / ((uint64_t)d->hidden * sizeof(float)))
         FAIL(ARC_OOM, "stage activation scratch overflow");
     scratch_bytes = (size_t)((uint64_t)d->max_rows * d->hidden * sizeof(float));
@@ -908,14 +994,17 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     o->desc.weight_manifest = NULL;
     o->pool = pool->id;
     o->seed = seed;
+    o->layout = layout;
 
     for (i = 0; i < count; ++i) {
         size_t bytes = 0;
-        uint8_t *packed = build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes);
+        uint8_t *packed = layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED
+            ? build_q4_k_layer(d->layer_begin + i, d->hidden, seed, &bytes)
+            : build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes);
         if (!packed || bytes != layer_bytes) {
             free(packed);
             free_object(o);
-            FAIL(ARC_OOM, "q8_0 planar weight generation failed");
+            FAIL(ARC_OOM, "stage weight generation failed");
         }
         void *dev_ptr = NULL;
         hipError_t rc = hipMalloc(&dev_ptr, layer_bytes);
@@ -952,8 +1041,8 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
     d = &o->desc;
     if (d->wire_dtype != ARC_DT_FP32) FAIL(ARC_INVALID, "stage wire_dtype must be FP32");
-    if (!d->hidden || d->hidden % IKC_Q8_0_PLANAR_K_MULTIPLE != 0 || d->hidden > IKC_HIP_MAX_HIDDEN)
-        FAIL(ARC_INVALID, "hidden_size must be a multiple of 64");
+    if (!layout_hidden_valid(o->layout, d->hidden) || pool->layout != o->layout)
+        FAIL(ARC_INVALID, "hidden_size or stage layout is incompatible");
     if (!rows || rows > d->max_rows) FAIL(ARC_INVALID, "rows out of [1, max_rows] bounds");
     if (slot >= d->slots) FAIL(ARC_INVALID, "slot out of bounds");
     if (position > d->kv_tokens || rows > d->kv_tokens - position)
@@ -976,8 +1065,12 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
         const uint32_t block = 128u;
         const uint32_t gx = (n + block - 1u) / block;
         dim3 grid(gx, rows);
-        ikc_q8_0_planar_gemv_f32_kernel<<<grid, block, 0, s->stream>>>(
-            (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
+        if (o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+            ikc_q4_k_forward<<<grid, block, 0, s->stream>>>(
+                (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
+        else
+            ikc_q8_0_planar_gemv_f32_kernel<<<grid, block, 0, s->stream>>>(
+                (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
         hipError_t lrc = hipGetLastError();
         if (lrc != hipSuccess) {
             (void)hipStreamSynchronize(s->stream);

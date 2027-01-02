@@ -17,8 +17,9 @@ Cross-vendor activation and KV byte parity remain unverified.
 | `ikc_cuda_plugin.cu` | `ikc_cuda` (`ikc-cuda-1.0`) | `ARCANE_VENDOR_NVIDIA_CUDA` (2) | CUDA runtime, libc, libpthread | `libarcane_backend_cuda.so` |
 | `ikc_hip_plugin.cpp` | `ikc_hip` (`ikc-hip-1.0`) | `ARCANE_VENDOR_AMD_HIP` (3) | HIP runtime, libc, libpthread | `libarcane_backend_hip.so` |
 
-All four target the same IKC layout `q8_0-planar` (`ikc:layout/q8_0-planar@1`) and advertise
-`ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0)` (plus `ARCANE_IKC_LAYOUT_ROW_MAJOR` on
+All four support `q8_0-planar` (`ikc:layout/q8_0-planar@1`) and packed `Q4_K` super-blocks, and advertise
+`ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0)` and
+`ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED)` (plus `ARCANE_IKC_LAYOUT_ROW_MAJOR` on
 the CPU/CUDA/HIP tables) via `query_capabilities("supported_layouts_mask", ...)`. Capabilities
 include `ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT |
 ARCANE_CAP_STAGE_FORWARD`.
@@ -111,8 +112,9 @@ Both GPU sources accept `-DIKC_PLUGIN_ENABLE_XETILE16_Q4K` to compile and wire
 `K % 256 == 0`). It is **not** advertised in `supported_layouts_mask` until a stage descriptor
 selects that layout and the compiled artifact passes the offline IKC admission gates (`scan`
 on the ptxas log `--profile nvidia-cuda` or HSACO `--profile amd-rocm`, `check-layout xetile16`,
-`check-oracle xetile16_q4_k_gemv_fp32_v0`, plus target/module-hash evidence). Until then the
-advertised quantized layout is `q8_0-planar` only.
+`check-oracle xetile16_q4_k_gemv_fp32_v0`, plus target/module-hash evidence). The `xetile16` tiled
+format is never advertised by that hook; the separately supported `Q4_K_PACKED` layout uses plain
+row-major 144-byte `block_q4_K` super-blocks instead (see `Q4_K` below).
 
 ## `ARCANE_BACKEND_ABI_V1` Contract
 
@@ -191,10 +193,10 @@ advertised quantized layout is `q8_0-planar` only.
   ```
   - `weight_manifest == NULL` **and** `weight_manifest_bytes == 0`: valid, uses seed `0`.
   - Non-NULL `weight_manifest`: valid only when `weight_manifest_bytes == 16`, `struct_size == 16`,
-    `magic == 0x4D434B49u`, and the pointer range is safe (partial overlap with a tracked pinned host
-    allocation is rejected). The plugins read it with `memcpy`, so unaligned pointers are legal.
-    The GPU plugins use half-open ranges `[base, end)` for adjacent pins. The CPU reference
-    still uses `p <= end` at line 152 and needs a separate fix.
+    `magic == 0x4D434B49u`, `reserved` in `{0, 3}` (see Q4_K below), and the pointer range is safe
+    (partial overlap with a tracked pinned host allocation is rejected). The plugins read it with
+    `memcpy`, so unaligned pointers are legal. All four plugins use half-open ranges `[base, end)`
+    for tracked pins, so adjacent pinned allocations never cause false boundary rejections.
   - Any size/magic/struct mismatch returns `ARC_INVALID` in `kv_pool_create` and `stage_open`. The
     same manifest seed must be used for the KV pool and the stage opened on it, and it is consumed at
     open time (the descriptor copy stored internally clears `weight_manifest`).
@@ -214,6 +216,38 @@ advertised quantized layout is `q8_0-planar` only.
   `{ struct_size, abi_version = ARCANE_BACKEND_ABI_V1, bytes, save, restore }` for raw 16-bit pool
   bytes. `bytes(pool, &n)` reports the exact pool size; `save` and `restore` require exact byte-count
   equality and valid host ranges and copy the full K and V halves byte-for-byte.
+
+### `Q4_K` (`ARCANE_IKC_LAYOUT_Q4_K_PACKED = 3`)
+
+All four plugins accept GGML-style `Q4_K` super-blocks (`block_q4_K`) alongside `q8_0-planar`:
+
+- **Manifest selection.** Layout is chosen by `RefIkcWeightManifest.reserved` in both
+  `kv_pool_create` and `stage_open`:
+  - `weight_manifest == NULL` with `weight_manifest_bytes == 0`: `q8_0-planar` (`1`), seed `0`
+    (100% backward compatible with callers that never pass a manifest).
+  - Valid 16-byte manifest (`struct_size == 16`, `magic == 0x4D434B49u`): `reserved == 0` selects
+    `q8_0-planar` (`1`); `reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED` (`3`) selects `Q4_K`;
+    any other `reserved` value returns `ARC_INVALID`.
+  - A stage's `layout` must equal its borrowed pool's `layout` (`pool->layout == layout`), and its
+    manifest seed must match the pool seed, otherwise `stage_open` returns `ARC_INVALID`.
+- **Shape.** `Q4_K` requires `hidden % 256 == 0` and `1 <= hidden <= 32768` (`hidden = 128` is
+  rejected with `ARC_INVALID`). `q8_0-planar` keeps its existing `hidden % 64 == 0` rule.
+- **Weight bytes (`144` per 256-element super-block).** Row `n` stores `hidden / 256` consecutive
+  144-byte super-blocks (`n * (hidden/256) * 144` bytes per layer):
+  - bytes `[0..1]`: little-endian IEEE-754 FP16 `d` (super-scale);
+  - bytes `[2..3]`: little-endian IEEE-754 FP16 `dmin` (super-min);
+  - bytes `[4..15]`: `scales[12]`, packed 6-bit `scale`/`min` for 8 groups of 32 elements
+    (`g < 4`: `scale = sc[g] & 63`, `min = sc[g+4] & 63`; `g >= 4`:
+    `scale = (sc[g+4] & 15) | ((sc[g-4] >> 6) << 4)`,
+    `min = (sc[g+4] >> 4) | ((sc[g] >> 6) << 4)`);
+  - bytes `[16..143]`: `qs[128]`, packed 4-bit unsigned nibbles (`q = (qs[(g/2)*32 + l] >> (4*(g&1))) & 15`).
+  - Weight `w[32*g + l] = (d * scale) * q - (dmin * min)` (decoded with exact software FP16→FP32,
+    no `cl_khr_fp16` extension). All layouts execute sequential `k = 0..hidden-1` FP32 accumulation
+    `acc += w * x[k]`; the `Q4_K` kernels disable FP contraction (`#pragma OPENCL FP_CONTRACT OFF`
+    with `-cl-std=CL1.2` on OpenCL; non-FMA `__fmul_rn`/`__fadd_rn`/`__fsub_rn` intrinsics on CUDA/HIP)
+    and reuse the same 16-bit KV observation writes and snapshots. This `Q4_K_PACKED` row-major
+    format is distinct from the optional tiled `xetile16` hook described above.
+    Deterministic built-in `Q4_K` weights use `ikc_q4_k_common.h:ikc_q4_k_fill_layer`.
 
 ## Runtime dependencies
 
