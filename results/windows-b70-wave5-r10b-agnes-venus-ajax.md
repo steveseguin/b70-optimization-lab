@@ -1,0 +1,63 @@
+# Round 10B — Wave-5 Win11 9-Tuple Receipts (`ee42a70693` / `arcane.exe A93B15B2`)
+
+**Source report SHA-256:** `8c44d9e8dd4ff6d677d7c263ab9b772c3ddb53e9f695b53d2667674f8e0eb54d` (hostname redacted and local temp log link removed for public archive)  
+**Machine:** Dell Pro Max Tower T2 FCT2250 (hostname redacted; Core Ultra 5 235 14C/14T, 15.5 GiB RAM, Intel Arc Pro B70 32 GiB `PCI\VEN_8086&DEV_E223`, driver `32.0.101.8976`, `ze_loader.dll 1.32.0.0`, Windows 11 Home build 26300)  
+**Binary:** `arcane.exe` `Arcane v2.12-universal` (`A93B15B24345151A03BC2D1F3C3F9B72BA10E03D6B6225F6A7885B87847B1ED4`, R10 ZIP `d4b39af4…0468f`, commit `ee42a70693`)  
+**Environment:** Bare `PATH=C:\Windows\System32;C:\Windows`, `ONEAPI_ROOT`, `SYCL_DEVICE_FILTER`, `ONEAPI_DEVICE_SELECTOR` cleared; zero system Python, zero oneAPI, zero `dotnet`.  
+**Protocol:** Greedy **`T=0`**, `--serve` with deterministic **`3,148`-token** stdin (`long3148.stdin.txt`, `16,239` B, `vocab=248320` shared IDs, `R / F <3148> / G 64 / R / Q`) for 8K/32K rows; `--chat` (`--gen 128`) for `mtp=2` vs `mtp=0`; `--wide-bench 2/4` (`--gen 64`, `slot_ctx=2048` clamped, `mtp=0`). Raw log: `r10b-results.json` (`22/22` `rc=0`, retained on test host, not committed in-repo).
+
+> **Methodology caveat:** R8C/R8D's original `long.stdin.txt` files were not retained on disk, so R10B used a fresh deterministic `3,148`-token repeated-ID prompt (`long3148.stdin.txt`). Different prompt tokens can shift `mtp=2` draft acceptance rates slightly in `--serve` rows; `s1 --chat` and `--wide-bench` prompts are **100% identical** to R8C/R8D.
+
+## 1. Exact Model Artifacts (Verified SHA-256 & Sizes)
+
+| Model | File | Bytes | GiB | SHA-256 |
+|---|---|---:|---:|---|
+| Venus Q4_K_M | `Agent-Venus-35BA3B-Q4_K_M.gguf` | `35,184,587,584` | `32.768` | `874cf2eb5d62506f8e6233d2efe3e75aed4f3a9a8c1f15cffe31d85cdc26191e` |
+| Agnes Q4_K_M | `Agnes-3.1-Flash-Q4_K_M.gguf` | `38,742,420,832` | `36.082` | `061654ce221a73874615d5ede66f7c393c60d05d060743d656fd8f16dec060ed` |
+| Ajax-9B Q4_K_M | `ajax-base-Q4_K_M.gguf` | `5,780,098,720` | `5.383` | `0484bdb9ce47c5ffc3f2bdee86c1a7a6a91ae3b31a1563baf73d707160b63723` |
+| Ajax-9B LoRA | `ajax-adapter-f32.gguf` | `346,260,896` | `0.322` | `9829109f27c7cd01a9ab11e3e9a1a4d8ed1b000d776d373aad05aec43428184f` |
+
+## 2. Full 9-Tuple Receipts (`22/22` `rc=0`, `pfAlloc=2,944→2,944 MiB` post-exit on every run)
+
+### 2.1 `Agent-Venus-35BA3B-Q4_K_M` (`qwen4exp MoE 256x8`, `L=41`)
+| Tag | `ctx` / `kv` / `mode` / `mtp` | `prompt_n` | Load (s) | VRAM | PF (tok/s) | DC (tok/s) | vs R8C PF / DC | Commit `pre→peak/lim` (MiB) | `minFR` (MiB) |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|
+| `v-s1-chat-mtp2` | `4096 / f16 / lossless / 2` | `35` | `24.51` | `23.41 GiB` | `506.5` | **`131.13`** (`1.85 tok/st`, `42.4%`) | `-2.9%` DC (`135.01`) | `6,739→31,837/32,237` | `192.0` |
+| `v-s1-chat-mtp0` | `4096 / f16 / lossless / 0` | `35` | `25.45` | `22.52 GiB` | `645.1` | **`113.88`** (`mtp=2`: `+15.1%`) | `-1.6%` DC (`115.77`) | `6,752→30,902/31,222` | `191.6` |
+| `v-ll-f16-8k` | `8192 / f16 / lossless / 2` | `3,148` | `26.41` | `23.50 GiB` | `1,926.8` | `152.92` | `+0.9%` / `-7.6%`\* | `6,772→32,164/33,309` | `186.4` |
+| `v-bal-f16-8k` | `8192 / f16 / balanced / 2` | `3,148` | `26.74` | `23.50 GiB` | `2,796.8` | `145.62` | `+0.3%` / `+1.2%` | `6,744→32,059/33,338` | `165.5` |
+| `v-bal-q8-8k` | `8192 / q8_0 / balanced / 2` | `3,148` | `27.78` | `23.42 GiB` | `2,851.5` | `144.73` | `+0.5%` / `-1.2%` | `6,743→31,914/33,277` | `186.3` |
+| `v-ll-f16-32k` | `32768 / f16 / lossless / 2` | `3,148` | `27.22` | `22.94 GiB` | `1,874.1` | `154.92` | `+1.3%` / `+0.6%` | `6,683→31,544/32,259` | `193.2` |
+| `v-bal-q8-32k` | `32768 / q8_0 / balanced / 2` | `3,148` | `26.86` | `22.97 GiB` | `2,761.8` | `147.45` | `+0.9%` / `-1.7%` | `6,678→31,456/32,255` | `188.9` |
+| `v-wide2` | `2048×2 / f16 / lossless / 0` | `P=4×2` | `25.73` | `22.07 GiB` | `108.5 agg` | **`175.10 agg`** (`130/130 EXACT`) | `+4.1%` / **`-2.9%`** (`180.29`) | `6,707→30,262/31,268` | `192.1` |
+| `v-wide4` | `2048×4 / f16 / lossless / 0` | `P=4×4` | `25.96` | `22.28 GiB` | `196.1 agg` | **`261.82 agg`** (`260/260 EXACT`) | `+6.8%` / **`-3.6%`** (`271.49`) | `6,689→30,421/31,197` | `196.8` |
+
+\*Different `3,148t` stdin affects `mtp=2` acceptance rate on Venus `--serve` rows.
+
+### 2.2 `Agnes-3.1-Flash-Q4_K_M` (`qwen4exp MoE 256x8`, `L=49`)
+| Tag | `ctx` / `kv` / `mode` / `mtp` | `prompt_n` | Load (s) | VRAM | PF (tok/s) | DC (tok/s) | vs R8D PF / DC | Commit `pre→peak/lim` (MiB) | `minFR` (MiB) |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|
+| `a-s1-chat-mtp2` | `4096 / f16 / lossless / 2` | `35` | `30.97` | `26.73 GiB` | `514.7` | **`137.12`** (`2.09 tok/st`, `54.4%`) | `-3.6%` DC (`142.22`) | `6,653→35,322/36,424` | `188.6` |
+| `a-s1-chat-mtp0` | `4096 / f16 / lossless / 0` | `35` | `29.48` | `25.87 GiB` | `645.8` | **`93.07`** (`mtp=2`: `+47.3%`) | `0.0%` DC (`93.08`) | `6,686→34,327/35,351` | `193.4` |
+| `a-ll-f16-8k` | `8192 / f16 / lossless / 2` | `3,148` | `31.12` | `26.84 GiB` | `2,968.8` | `196.69` | `+2.2%` / `+0.9%` | `6,669→35,490/36,399` | `194.1` |
+| **`a-bal-f16-8k`** | `8192 / f16 / balanced / 2` | `3,148` | `31.37` | `26.85 GiB` | **`5,477.7`** | **`197.02`** | **`+5.1%` / `+39.8%`!** | `6,661→35,368/36,406` | `190.9` |
+| **`a-bal-q8-8k`** | `8192 / q8_0 / balanced / 2` | `3,148` | `31.13` | `26.75 GiB` | **`5,672.2`** | **`196.48`** | **`+3.3%` / `+40.2%`!** | `6,675→35,315/36,371` | `195.0` |
+| `a-ll-f16-32k` | `32768 / f16 / lossless / 2` | `3,148` | `30.33` | `26.26 GiB` | `2,827.1` | `198.41` | `+3.1%` / `+1.0%` | `6,658→35,018/35,373` | `193.6` |
+| **`a-bal-q8-32k`** | `32768 / q8_0 / balanced / 2` | `3,148` | `30.84` | `26.29 GiB` | **`5,382.4`** | **`195.09`** | *(new row)* | `6,659→34,850/35,377` | `192.6` |
+| `a-wide2` | `2048×2 / f16 / lossless / 0` | `P=4×2` | `29.15` | `25.43 GiB` | `103.9 agg` | **`151.36 agg`** (`130/130 EXACT`) | `+8.3%` / **`-0.9%`** (`152.77`) | `6,677→33,750/34,283` | `192.9` |
+| `a-wide4` | `2048×4 / f16 / lossless / 0` | `P=4×4` | `30.11` | `25.67 GiB` | `181.2 agg` | **`260.95 agg`** (`260/260 EXACT`) | `+5.5%` / **`-0.8%`** (`263.07`) | `6,675→34,013/34,322` | `192.3` |
+
+### 2.3 `Ajax-9B` + LoRA (`qwen35`, `L=33`, `gdn_stack=24` default on ALL 4 runs)
+| Tag | `ctx` / `kv` / `mode` / `mtp` | `prompt_n` | Load (s) | VRAM | PF (tok/s) | DC (tok/s) | Commit `pre→peak/lim` (MiB) | `minFR` (MiB) |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| `x-ll-f16-8k` | `8192 / f16 / lossless / 0` | `3,148` | `8.21` | `5.96 GiB` | `1,577.6` | `60.08` | `6,663→13,552/18,771` | `6,837.9` |
+| `x-bal-f16-8k` | `8192 / f16 / balanced / 0` | `3,148` | `4.70` | `5.96 GiB` | **`1,650.1`** | `58.97` | `6,664→13,548/18,771` | `7,290.3` |
+| `x-bal-q8-8k` | `8192 / q8_0 / balanced / 0` | `3,148` | `4.72` | `5.84 GiB` | **`1,639.8`** | `57.65` | `6,654→13,395/18,771` | `6,912.0` |
+| `x-ll-f16-32k` | `32768 / f16 / lossless / 0` | `3,148` | `4.73` | `6.71 GiB` | `1,578.1` | `60.17` | `6,663→14,352/18,771` | `6,574.7` |
+
+## 3. Key Wave-5 Deltas & Telemetry
+1. **Huge headline win — `Agnes` `balanced` decode `+39.8% / +40.2%`:** `bal-f16-8k` jumped `140.90 → 197.02 tok/s` (`5,477.7` PF, `+5.1%`); `bal-q8-8k` jumped `140.11 → 196.48 tok/s` (`5,672.2` PF, `+3.3%`). `lossless` moved only `+0.9–1.0%`, confirming the `balanced` decode recovery is real.
+2. **Wave-5 `wide2` / `wide4` A/B (default flags, no extra env var, `100.00% EXACT PASS`):** wide **prefill rose `+4.1–8.3%`** across all 4 rows, while wide **decode drifted slightly `-0.8%` to `-3.6%`** (`v-wide2`: `180.29→175.10`, `v-wide4`: `271.49→261.82`, `a-wide2`: `152.77→151.36`, `a-wide4`: `263.07→260.95`).
+3. **`Ajax-9B` + LoRA:** `gdn_stack=24` held across all 4 modes (`balanced f16` `1,650.1` PF, `q8_0` `1,639.8` PF, `lossless 32K` `1,578.1` PF / `60.17` DC, `minFR >= 6.57 GiB`).
+4. **Pagefile / Commit:** `pfAlloc` stayed **`2,944→2,944 MiB` flat post-exit on all 22 runs** (auto-grow dynamically expanded `commit_lim` up to `36,424 MiB` during Agnes `s1` and reclaimed cleanly after exit).
+5. **WHEA Event 17 delta during R10B:** **`6` corrected events** (`RecordId=14017..14022`, `09:02:51Z–09:08:43Z`, `0:6.0` `8086:AE4D`, `UncorrectableErrorStatus=0x0`, `5× BadTLP 0x40` + `1× BadDLLP 0x80`). Cumulative since `2027-01-01`: **`11,836`** (`11,829` R1–R10B + `7` pre-R1, `0` uncorrectable).

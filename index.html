@@ -571,7 +571,7 @@ Style genome (duotone-hixffp):
       <div class="hero-actions">
         <a class="button light" href="downloads.html#cli-install">Install b70 for Linux →</a>
         <a class="button outline-light" href="windows/">Windows Desktop · Preview</a>
-        <span class="more"><a href="#supported-models">Supported models</a><a href="#recent-benchmarks">Speeds</a></span>
+        <span class="more"><a href="can-my-pc-run-this.html">Check my PC</a><a href="#supported-models">Supported models</a><a href="#recent-benchmarks">Speeds</a></span>
       </div>
     </div>
     <form class="launch-picker" action="downloads.html#configurator" method="get" aria-label="Start a B70 configuration">
@@ -628,7 +628,11 @@ Style genome (duotone-hixffp):
       </table>
     </div>
     <p class="bench-note"><strong>3 simple steps:</strong> (1) Check your card above · (2) Open <a href="windows/">Arcane Desktop</a> (or run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code>) · (3) Start chatting offline.</p>
-    <p class="section-actions"><a class="button" href="can-my-pc-run-this.html">Try the interactive &ldquo;Can My PC Run This?&rdquo; checker &rarr;</a></p>
+    <div class="callout key">
+      <span class="tag">Free · no tracking</span>
+      <p><strong>Not sure which model fits your PC?</strong> Pick your graphics card and memory (RAM). We&rsquo;ll show what fits and how fast it feels.</p>
+      <p class="section-actions"><a class="button" href="can-my-pc-run-this.html">Check my PC&nbsp;&rarr;</a><a href="downloads.html#configurator">Build a launch command</a><a href="models/">Browse all models</a></p>
+    </div>
   </div>
 </section>
 
@@ -642,7 +646,7 @@ Style genome (duotone-hixffp):
         <tbody>
             <tr><th scope="row"><a href="models/ajax-9b-pewdsiepie.html">Ajax-9B (PewDiePie)</a><small>Chat, vision, Odysseus tool-use. <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> auto-pulls &amp; auto-attaches LoRA (<strong>~45 words/sec</strong> / <code>61.2 tok/s</code> Linux, <code>82.9 tok/s</code> base + <code>13 ms</code> vision Win11)</small></th><td><ul><li>Q4_K_M + auto LoRA + mmproj · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="downloads.html?model=venus&amp;cards=1#configurator">Agent-Venus-35BA3B</a><small><code>netprojects</code> (<code>qwen4exp</code>). Win11 <code>165.6 tok/s</code> Lossless, <code>2,837 tok/s</code> prefill, <code>271.5 tok/s</code> wide-4, <code>20 ms</code> vision (host-mapped PLE → <code>23.5 GiB</code> VRAM)</small></th><td><ul><li>Q4_K_M (Win11), IQ2_XS (Linux <code>110.6 tok/s</code>) · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
-            <tr><th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><small><code>Preyazz</code>. Win11 <code>Q4_K_M</code> (<code>R8D</code> live run, receipt pending): <code>194.90</code> (8K) / <code>196.40</code> (32K) tok/s Lossless (~145–150 words/sec), <code>5,489.4</code> Bal q8 PF, <code>263.07</code> wide-4, <code>20 ms</code> vision, <code>0</code> <code>WHEA 17</code>. Linux <code>IQ2_S</code>: <code>151.0 tok/s</code> (<code>79.2%</code> accept)</small></th><td><ul><li>Q4_K_M (Win11), IQ2_S (Linux) · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Runs</td></tr>
+            <tr><th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><small><code>Preyazz</code>. Win11 <code>Q4_K_M</code> (<a href="results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>R10B</code> Wave 5 receipt</a>): <code>196.69</code> (8K) / <code>198.41</code> (32K) tok/s Lossless, <code>197.02 DC / 5,477.7 PF</code> Bal <code>f16</code> 8K (<strong>+39.8%</strong> DC vs R8D), <code>196.48 DC / 5,672.2 PF</code> Bal <code>q8</code> 8K (<strong>+40.2%</strong>), <code>260.95</code> wide-4 exact, <code>0</code> uncorr. <code>WHEA 17</code>. Linux <code>IQ2_S</code>: <code>151.0 tok/s</code> (<code>79.2%</code> accept)</small></th><td><ul><li>Q4_K_M (Win11), IQ2_S (Linux) · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Runs</td></tr>
             <tr><th scope="row"><a href="#speed-video">MiniMax-H3</a><small>Video + stereo sound</small></th><td><ul><li>BF16 (pruned) with an INT8 text encoder · <strong>2 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-video">LTX 2.5 22B</a><small>Video + stereo sound</small></th><td><ul><li>BF16 distilled · <strong>4 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
             <tr><th scope="row"><a href="minicpm-o.html">MiniCPM-o 5.5</a><small>Chat, live 1080p vision (<code>5.12 FPS</code> Bal / <code>2.72 FPS</code> LL E2E), audio in &amp; speech out, with interruptions. Current v2.11 includes Stage 5 speech &amp; Waves 1–7 vision. <a href="learn/minicpm-o-55-omni.html">Live omni guide</a></small></th><td><ul><li>Q4_K_M with F16 vision, audio, TTS &amp; F32 Token2Wav · <strong>1 card</strong></li></ul></td><td></td><td>Deep</td></tr>

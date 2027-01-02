@@ -206,6 +206,7 @@
   <p>On Linux, the <code>b70</code> command sets everything up. On Windows, try the Arcane Desktop preview.</p>
   <div class="run-links">
     <a class="windows-link" href="windows/">Windows Desktop · 0.13.0 preview →</a>
+    <a href="can-my-pc-run-this.html">Check my PC</a>
     <a href="#cli-install">Quickstart (b70 CLI)</a>
     <a href="#universal-release">Manual tarball download</a>
     <a href="index.html#supported-models">Supported models</a>
@@ -223,7 +224,11 @@
       <h2 id="t-configurator">B70 command builder</h2>
       <a id="cfg-link" href="#configurator" hidden>Link to this setup ↗</a>
     </div>
-    <p>Not sure if your graphics card or RAM fits? <a href="can-my-pc-run-this.html">Try the 10-second &ldquo;Can My PC Run This?&rdquo; hardware checker &rarr;</a></p>
+    <div class="callout key">
+      <span class="tag">10-second check · runs in your browser · no tracking</span>
+      <p><strong>Not sure if your graphics card or memory (RAM) fits?</strong> Check compatibility and everyday reading speed in words per second before you download anything.</p>
+      <p><a class="button" href="can-my-pc-run-this.html">Check my PC&nbsp;&rarr;</a></p>
+    </div>
     <noscript>Turn on JavaScript to generate a command, or follow the <a href="#cli-install">CLI examples</a> and <a href="#release-results">benchmark tables</a> below.</noscript>
     <div id="cfg-builder" hidden>
       <div class="cfg-shell">
@@ -685,10 +690,10 @@ b70 ui</pre>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a></td>
           </tr>
           <tr data-speed="agnesq4-1">
-            <th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><br><small>Q4_K_M, Win11 1× B70 (<code>R8D</code> live run; 263.07 wide-4, 20 ms vision, 0 <code>WHEA 17</code>)</small></th>
-            <td>1×</td><td>5,489.4<br><small>Bal q8 PF</small></td>
-            <td><strong>194.90</strong> / 196.40<br><small>LL 8K / 32K</small></td><td>—</td><td>—</td>
-            <td><a href="models/agnes-3-1-flash.html">R8D (receipt pending)</a></td>
+            <th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><br><small>Q4_K_M, Win11 1× B70 (<code>R10B</code> Wave 5; 197.02 Bal <code>f16</code> / 196.48 Bal <code>q8</code> [+40% vs R8D], 260.95 wide-4 exact, 0 uncorr. <code>WHEA 17</code>)</small></th>
+            <td>1×</td><td>2,968.8 / 5,672.2<br><small>LL f16 / Bal q8 PF</small></td>
+            <td><strong>196.69</strong> / 198.41<br><small>LL 8K / 32K</small></td><td><strong>197.02</strong><br><small>Bal f16 8K</small></td><td>—</td>
+            <td><a href="results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a></td>
           </tr>
           <tr data-speed="agnesiq2-1">
             <th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><br><small>IQ2_S, MTP=2, Linux 1× B70 (<code>15.38 GiB</code> VRAM, 79.2% accept)</small></th>
@@ -962,8 +967,8 @@ b70 ui</pre>
         basis:'12.55 GiB live VRAM measured on TurinD8 Linux 1× B70 (lossless, mtp=2, 110.64 tok/s).'}
     }},
     agnes: {name:'Agnes-3.1-Flash', media:images, single:true, weights:{
-      agnesq4:{label:'Q4_K_M (Win11 R8D measured)', gib:null, id:'agnes-3.1-flash-q4-k-m', file:'Agnes-3.1-Flash-Q4_K_M.gguf',
-        basis:'36.08 GiB main GGUF (38,742,420,832 B) + 0.84 GiB BF16 mmproj (902,822,272 B); host-mapped PLE fits 1× B70 32 GiB (Win11 R8D live run, receipt pending: 194.90/196.40 tok/s Lossless, 5,489.4 Bal q8 PF, 263.07 wide-4, 20 ms vision, 0 WHEA 17).'},
+      agnesq4:{label:'Q4_K_M (Win11 R10B Wave 5)', gib:null, id:'agnes-3.1-flash-q4-k-m', file:'Agnes-3.1-Flash-Q4_K_M.gguf',
+        basis:'36.082 GiB main GGUF (38,742,420,832 B, SHA-256 061654ce…60ed) + 0.84 GiB BF16 mmproj (902,822,272 B); host-mapped PLE fits 1× B70 32 GiB (R10B Wave 5 receipt: 2,968.8 PF / 196.69 DC LL 8K, 198.41 LL 32K, 5,477.7 PF / 197.02 DC Bal f16 [+39.8% vs R8D], 5,672.2 PF / 196.48 DC Bal q8 [+40.2%], 260.95 wide-4 exact, 0 uncorrectable WHEA 17, 2,944 MiB flat pagefile).'},
       agnesiq2:{label:'IQ2_S (Linux verified)', gib:24.84, id:'agnes-3.1-flash-iq2-s', file:'Agnes-3.1-Flash-IQ2_S.gguf',
         basis:'24.84 GiB main GGUF (26,673,311,072 B). TurinD8 Linux 1× B70: 150.97 tok/s lossless mtp=2 (79.2% accept, 15.38 GiB VRAM).'}
     }},
@@ -1201,7 +1206,7 @@ claude --model ${id}`);
     const kv = lossy && !['inkling', 'muse'].includes(model) ? 'Q8_0' : 'FP16';
     set('fidelity', lossy ? `Lossy · ${kv} KV. Answers can change.` : 'FP16 KV · Verified drafts at the chosen precision.');
     field('fidelity').toggleAttribute('data-warning', lossy);
-    set('fit', !knownGib ? 'Host-mapped PLE · fits 1× B70 (Win11 R8D)'
+    set('fit', !knownGib ? 'Host-mapped PLE · fits 1× B70 (Win11 R10B Wave 5)'
       : `${tooBig ? 'Over capacity' : 'Likely fits'} · ${budget.toFixed(1)} / 32 GiB`);
     field('used').style.width = knownGib ? `${Math.min(100, budget / 32 * 100)}%` : '0%';
     for (const key of ['fit','used']) field(key).toggleAttribute('data-warning', tooBig);

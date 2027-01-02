@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ajax-9B (pewdsiepie) on one Intel Arc Pro B70 — 61.2 tok/s w/ LoRA — neural.download</title>
-<meta name="description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, 82.92 tok/s base / 61.2 tok/s w/ LoRA, 561.5 tok/s prefill, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
+<meta name="description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, R10B Wave 5 Win11 (gdn_stack=24: 1,577.6 PF / 60.08 DC lossless 8K, 1,650.1 PF / 58.97 DC balanced f16 8K), Linux 61.17 tok/s w/ LoRA / 84.08 base, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -106,10 +106,11 @@
 
   <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
   <div class="measured"><span class="big">61.2</span><span class="unit">tok/s writing speed w/ --lora</span></div>
-  <p class="scope">Headline reflects the required <code>--lora ajax-adapter-f32.gguf</code> adapter loaded at scale <code>1.0</code> (exact receipt: <strong>61.17 tok/s</strong> on <code>steve-b70s</code> Linux <code>1× B70</code>). Without LoRA, <code>ajax-base-Q4_K_M.gguf</code> alone is untuned <code>Qwen3.5-9B</code> (<strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, <strong>13 ms</strong> vision on Dell T2 Windows 11 Home). <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a></p>
+  <p class="scope">Headline reflects the required <code>--lora ajax-adapter-f32.gguf</code> adapter loaded at scale <code>1.0</code> (exact Linux receipt: <strong>61.17 tok/s</strong> on <code>steve-b70s</code>; <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a>). <strong>Dell T2 Windows 11 Home (<code>R10B</code> Wave 5, <code>gdn_stack=24</code> default):</strong> <strong>1,577.6 PF / 60.08 DC</strong> lossless <code>f16 8K</code>, <strong>1,650.1 PF / 58.97 DC</strong> balanced <code>f16 8K</code>, <strong>1,639.8 PF / 57.65 DC</strong> balanced <code>q8_0 8K</code>, and <strong>1,578.1 PF / 60.17 DC</strong> lossless <code>32K</code> (<code>0</code> uncorrectable <code>WHEA 17</code>, flat <code>2,944 MiB</code> pagefile; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>). Without LoRA, <code>ajax-base-Q4_K_M.gguf</code> alone is untuned <code>Qwen3.5-9B</code> (<strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, <strong>13 ms</strong> vision on Win11).</p>
 
   <div class="actions">
     <a class="button" href="../learn/windows-ajax-9b-odysseus.html">Open Win11 &amp; Odysseus guide</a>
+    <a class="button secondary" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>
     <button type="button" class="copy-md" data-copy-markdown="../results/ajax9b-gguf-lora-steve-b70s.md" aria-label="Copy the Linux receipt Markdown" aria-live="polite">Copy Markdown</button>
     <a class="button secondary" href="https://huggingface.co/pewdsiepie/Ajax-9B-GGUF">Hugging Face repo</a>
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Ajax-9B%20(pewdsiepie)%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
@@ -138,7 +139,8 @@
   <div class="missing">
     <p class="missing-tag">Scope &amp; receipt boundaries</p>
     <ul>
-      <li>The <strong>61.2 tok/s</strong> (exact <strong>61.17 tok/s</strong>) <code>--lora ...:1.0</code> measurement is backed by the Linux <code>steve-b70s</code> receipt (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md"><code>ajax9b-gguf-lora-steve-b70s.md</code></a>); Dell T2 Win11 Home reference numbers recorded here are <strong>82.92 tok/s</strong> base decode, <strong>561.5 tok/s</strong> prefill, and <strong>13 ms</strong> vision encode.</li>
+      <li><strong>Win11 <code>R10B</code> Wave 5 archived (<code>gdn_stack=24</code> default):</strong> All 4 <code>--lora</code> runs passed on Dell T2 Win11 Home (<code>60.08 DC / 1,577.6 PF</code> lossless 8K, <code>58.97 DC / 1,650.1 PF</code> balanced <code>f16</code> 8K, <code>57.65 DC / 1,639.8 PF</code> balanced <code>q8_0</code> 8K, <code>60.17 DC / 1,578.1 PF</code> lossless 32K; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>).</li>
+      <li>The <strong>61.2 tok/s</strong> (exact <strong>61.17 tok/s</strong>) Linux <code>--lora ...:1.0</code> measurement is backed by <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md"><code>ajax9b-gguf-lora-steve-b70s.md</code></a>. Earlier Win11 base-only reference figures are <strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, and <strong>13 ms</strong> vision encode.</li>
       <li>Studio multi-model mode rejects <code>--lora</code> before startup; run Ajax-9B on the standard single-model server (<code>TP=1</code>).</li>
       <li>Windows portable executables remain unsigned until Authenticode signing lands; verify archive SHA-256 checksums before launch.</li>
     </ul>
@@ -168,12 +170,44 @@
       </thead>
       <tbody>
         <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Lossless <code>f16 8K</code> (<code>R10B</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num best">60.08</td>
+          <td class="num">1,577.6 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">Wave 5 <code>gdn_stack=24</code> default, <code>3,148t</code> stdin, <code>5.96 GiB</code> VRAM, <code>minFR 6,837.9 MiB</code> (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">receipt</a>).</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Balanced <code>f16 8K</code> (<code>R10B</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num">58.97</td>
+          <td class="num best">1,650.1 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">Wave 5 <code>gdn_stack=24</code> default, <code>4.70 s</code> load, <code>5.96 GiB</code> VRAM (keep separate from Lossless).</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Balanced <code>q8_0 8K</code> (<code>R10B</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num">57.65</td>
+          <td class="num">1,639.8 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">Wave 5 <code>gdn_stack=24</code> default, <code>4.72 s</code> load, <code>5.84 GiB</code> VRAM.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Lossless <code>f16 32K</code> (<code>R10B</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num best">60.17</td>
+          <td class="num">1,578.1 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">Wave 5 <code>gdn_stack=24</code> default, <code>6.71 GiB</code> VRAM, <code>minFR 6,574.7 MiB</code>.</td>
+        </tr>
+        <tr>
           <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:1.0</code> (required)</th>
-          <td>Dell T2 Win11 Home / Linux ref</td>
-          <td class="num best">61.2</td>
-          <td class="num">561.5 tok/s</td>
-          <td class="num">13 ms</td>
-          <td class="wrap-cell">Target Ajax-9B speed. <code>61.17 tok/s</code> exact on Linux <code>steve-b70s</code> receipt (<code>eff_scale=2.0</code>, <code>330.2 MiB</code> LoRA VRAM); Win11 Home ref reports <code>561.5 tok/s</code> PF and <code>13 ms</code> vision encode.</td>
+          <td><code>steve-b70s</code> Linux (1× B70)</td>
+          <td class="num best">61.17</td>
+          <td class="num">54.76 ms (25 tok)</td>
+          <td class="num">13 ms (Win11 ref)</td>
+          <td class="wrap-cell">Target Ajax-9B Linux receipt (<code>eff_scale=2.0</code>, <code>330.2 MiB</code> LoRA VRAM, <code>V3_LORA_ONE_DIFF_CONFIRMED=PASS</code>).</td>
         </tr>
         <tr>
           <th scope="row"><code>Q4_K_M</code> base only (no LoRA)</th>
@@ -207,14 +241,6 @@
           <td class="num">—</td>
           <td class="wrap-cell"><code>330.2 MiB</code> LoRA VRAM; smooth divergence from base.</td>
         </tr>
-        <tr>
-          <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:1.0</code> (v3)</th>
-          <td><code>steve-b70s</code> Linux (1× B70)</td>
-          <td class="num best">61.17</td>
-          <td class="num">54.76 ms (25 tok)</td>
-          <td class="num">—</td>
-          <td class="wrap-cell"><code>330.2 MiB</code> LoRA VRAM; <code>V3_LORA_ONE_DIFF_CONFIRMED=PASS</code>.</td>
-        </tr>
       </tbody>
     </table>
   </div>
@@ -222,50 +248,66 @@
   <details class="profile" open>
     <summary>Decode speed comparison · with vs without mandatory LoRA <small>· 1× Intel Arc Pro B70</small></summary>
     <figure class="chart">
-      <svg class="dense-plot" viewBox="0 0 640 242" width="100%" role="img" aria-label="Horizontal bar chart comparing Ajax-9B decode speed with and without the mandatory LoRA adapter on one Intel Arc Pro B70" xmlns="http://www.w3.org/2000/svg">
-        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · blue = Ajax-9B (--lora loaded), muted = base / 0.0 control</text>
-        <line x1="248" y1="30" x2="248" y2="202" stroke="var(--ink)" stroke-width="2"></line>
-        <line x1="248" y1="202" x2="560" y2="202" stroke="var(--line)" stroke-width="1"></line>
+      <svg class="dense-plot" viewBox="0 0 640 306" width="100%" role="img" aria-label="Horizontal bar chart comparing Ajax-9B decode speed with and without the mandatory LoRA adapter across Linux and Win11 R10B Wave 5 on one Intel Arc Pro B70" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · blue = LoRA LL, orange = LoRA Bal, muted = base / 0.0 control</text>
+        <line x1="248" y1="30" x2="248" y2="274" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="274" x2="560" y2="274" stroke="var(--line)" stroke-width="1"></line>
 
-        <text x="240" y="53" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux :0.0 control</text>
-        <rect x="248" y="39" width="292.8" height="20" fill="var(--muted)"><title>steve-b70s Linux + --lora :0.0 (bit-exact base): 84.46 tok/s</title></rect>
-        <text x="568" y="53" font-size="12" font-family="var(--mono)" fill="var(--ink)">84.46</text>
+        <text x="240" y="51" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux :0.0 control</text>
+        <rect x="248" y="38" width="292.8" height="18" fill="var(--muted)"><title>steve-b70s Linux + --lora :0.0 (bit-exact base): 84.46 tok/s</title></rect>
+        <text x="568" y="51" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">84.46</text>
 
-        <text x="240" y="87" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux base (no LoRA)</text>
-        <rect x="248" y="73" width="291.5" height="20" fill="var(--muted)"><title>steve-b70s Linux base only (Qwen3.5-9B): 84.08 tok/s</title></rect>
-        <text x="568" y="87" font-size="12" font-family="var(--mono)" fill="var(--ink)">84.08</text>
+        <text x="240" y="81" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux base (no LoRA)</text>
+        <rect x="248" y="68" width="291.5" height="18" fill="var(--muted)"><title>steve-b70s Linux base only (Qwen3.5-9B): 84.08 tok/s</title></rect>
+        <text x="568" y="81" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">84.08</text>
 
-        <text x="240" y="121" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Win11 base (no LoRA)</text>
-        <rect x="248" y="107" width="287.5" height="20" fill="var(--muted)"><title>Dell T2 Win11 Home base only (Qwen3.5-9B): 82.92 tok/s</title></rect>
-        <text x="568" y="121" font-size="12" font-family="var(--mono)" fill="var(--ink)">82.92</text>
+        <text x="240" y="111" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 base (no LoRA)</text>
+        <rect x="248" y="98" width="287.5" height="18" fill="var(--muted)"><title>Dell T2 Win11 Home base only (Qwen3.5-9B): 82.92 tok/s</title></rect>
+        <text x="568" y="111" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">82.92</text>
 
-        <text x="240" y="155" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux --lora :1.0</text>
-        <rect x="248" y="141" width="212.1" height="20" fill="var(--spot)"><title>steve-b70s Linux + --lora :1.0 (Ajax-9B): 61.17 tok/s</title></rect>
-        <text x="568" y="155" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">61.17</text>
+        <text x="240" y="141" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux --lora :1.0</text>
+        <rect x="248" y="128" width="212.1" height="18" fill="var(--spot)"><title>steve-b70s Linux + --lora :1.0 (Ajax-9B): 61.17 tok/s</title></rect>
+        <text x="568" y="141" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">61.17</text>
 
-        <text x="240" y="189" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux --lora :0.5 (v1)</text>
-        <rect x="248" y="175" width="211.8" height="20" fill="var(--spot)"><title>steve-b70s Linux + --lora :0.5 (v1): 61.09 tok/s</title></rect>
-        <text x="568" y="189" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">61.09</text>
+        <text x="240" y="171" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux --lora :0.5 (v1)</text>
+        <rect x="248" y="158" width="211.8" height="18" fill="var(--spot)"><title>steve-b70s Linux + --lora :0.5 (v1): 61.09 tok/s</title></rect>
+        <text x="568" y="171" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">61.09</text>
 
-        <text x="248" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
-        <text x="352" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">30</text>
-        <text x="456" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">60</text>
-        <text x="560" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">90 tok/s</text>
+        <text x="240" y="201" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 R10B LL 32K</text>
+        <rect x="248" y="188" width="208.6" height="18" fill="var(--spot)"><title>Dell T2 Win11 Home R10B Wave 5 + LoRA lossless f16 32K (gdn_stack=24): 60.17 tok/s</title></rect>
+        <text x="568" y="201" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">60.17</text>
+
+        <text x="240" y="231" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 R10B LL 8K</text>
+        <rect x="248" y="218" width="208.3" height="18" fill="var(--spot)"><title>Dell T2 Win11 Home R10B Wave 5 + LoRA lossless f16 8K (gdn_stack=24): 60.08 tok/s</title></rect>
+        <text x="568" y="231" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">60.08</text>
+
+        <text x="240" y="261" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 R10B Bal f16 8K</text>
+        <rect x="248" y="248" width="204.4" height="18" fill="var(--s2)"><title>Dell T2 Win11 Home R10B Wave 5 + LoRA balanced f16 8K (gdn_stack=24): 58.97 tok/s</title></rect>
+        <text x="568" y="261" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">58.97</text>
+
+        <text x="248" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="352" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">30</text>
+        <text x="456" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">60</text>
+        <text x="560" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">90 tok/s</text>
       </svg>
       <p class="graph-scroll-hint">Scroll sideways for the full graph.</p>
-      <figcaption>Base-only bars reflect untuned <code>Qwen3.5-9B</code>; the runtime low-rank delta path (248 projections, <code>330.2 MiB</code> VRAM) accounts for the difference from ~84 tok/s to 61.17 tok/s. <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Receipt on GitHub</a></figcaption>
+      <figcaption>Base-only bars reflect untuned <code>Qwen3.5-9B</code>; the runtime low-rank delta path (248 projections, <code>330.2 MiB</code> VRAM) accounts for the difference from ~84 tok/s to ~60–61 tok/s. <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">Win11 R10B Wave 5 receipt</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a></figcaption>
     </figure>
     <details class="exact-values">
       <summary>Exact measured values</summary>
       <div class="table-scroll">
         <table>
-          <thead><tr><th scope="col">Series</th><th scope="col">Decode (tok/s)</th><th scope="col">LoRA VRAM</th></tr></thead>
+          <thead><tr><th scope="col">Series</th><th scope="col">Decode (tok/s)</th><th scope="col">Prefill / LoRA VRAM</th></tr></thead>
           <tbody>
             <tr><td>Linux <code>--lora :0.0</code> control</td><td>84.46</td><td>0.0 MiB</td></tr>
             <tr><td>Linux base only</td><td>84.08</td><td>—</td></tr>
-            <tr><td>Dell T2 Win11 Home base only</td><td>82.92</td><td>—</td></tr>
+            <tr><td>Dell T2 Win11 Home base only</td><td>82.92</td><td>561.5 PF</td></tr>
             <tr><td>Linux <code>--lora :1.0</code> (v3, rounded 61.2)</td><td>61.17</td><td>330.2 MiB</td></tr>
             <tr><td>Linux <code>--lora :0.5</code> (v1)</td><td>61.09</td><td>330.2 MiB</td></tr>
+            <tr><td>Win11 R10B Lossless <code>f16 32K</code> (<code>gdn_stack=24</code>)</td><td>60.17</td><td>1,578.1 PF · 6.71 GiB VRAM</td></tr>
+            <tr><td>Win11 R10B Lossless <code>f16 8K</code> (<code>gdn_stack=24</code>)</td><td>60.08</td><td>1,577.6 PF · 5.96 GiB VRAM</td></tr>
+            <tr><td>Win11 R10B Balanced <code>f16 8K</code> (<code>gdn_stack=24</code>)</td><td>58.97</td><td>1,650.1 PF · 5.96 GiB VRAM</td></tr>
+            <tr><td>Win11 R10B Balanced <code>q8_0 8K</code> (<code>gdn_stack=24</code>)</td><td>57.65</td><td>1,639.8 PF · 5.84 GiB VRAM</td></tr>
           </tbody>
         </table>
       </div>

@@ -97,7 +97,7 @@
     <h2 id="three-steps">2. Connect in 3 simple steps</h2>
     <div class="metrics" aria-label="Three simple steps to connect an app">
       <div class="metric"><b>Step 1</b><span><strong>Start Arcane.</strong> Open Arcane, load the AI you want to use, and keep its window running in the background.</span></div>
-      <div class="metric"><b>Step 2</b><span><strong>Pick your app.</strong> Choose from the cards below — or click <strong>Connect Apps</strong> on Arcane’s status page to download a ready-made setup file.</span></div>
+      <div class="metric"><b>Step 2</b><span><strong>Pick your app.</strong> Choose a card below, or click <strong>Connect Apps</strong> on Arcane’s status page.</span></div>
       <div class="metric"><b>Step 3</b><span><strong>Paste address + password.</strong> Paste the local address into your app’s settings. Type <code>arcane-local</code> — or your real secret password if you set one up.</span></div>
     </div>
 
@@ -198,13 +198,35 @@
       </ul>
     </aside>
 
+    <aside class="callout key"><strong class="tag">Optional: for command-line users</strong>
+      <p>Already using the <code>b70</code> command? Run <code>b70 connect</code> (on Windows portable, <code>.\b70-cli.cmd connect</code>) to print ready-to-paste settings for all six active apps — or add an app name like <code>b70 connect claude_code</code>. See <a href="#endpoints">All addresses cheat sheet</a> below for all options.</p>
+    </aside>
+
     <h2 id="extras">Extra &amp; setup details</h2>
     <p>Click any box below to open copy-paste settings, exact local addresses, password options, streaming extras, or fixes for common snags. You only need to open the box for the app you’re hooking up.</p>
 
     <details class="archive" id="endpoints">
       <summary>All addresses cheat sheet (full developer table)</summary>
       <p>One local Arcane server on <code>http://127.0.0.1:8001</code> speaks Anthropic, OpenAI Responses, Chat Completions, Ollama, live TTS, and <code>/v1/realtime</code> Omni voice — with <code>preserve_thinking</code> on by default.</p>
-      <p><strong>Live 1-click config exporter (<code>GET /v1/connect/exporters</code>):</strong> Arcane’s offline <code>/ui</code> console includes a live <strong>Connect Apps (1-Click Local Configs)</strong> panel backed by stdlib-only <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/connect_exporters.py"><code>arcane/serve/connect_exporters.py</code></a> and <code>GET /v1/connect/exporters</code>. It generates CSP-clean downloadable config bundles for all six active integrations (<code>codex</code>, <code>claude_code</code>, <code>opencode</code>, <code>cline</code>, <code>odysseus</code>, <code>ssn</code>), runs a built-in secret/wildcard-bind audit, and intentionally excludes dead tools (<code>roo_code</code>, <code>continue</code>).</p>
+      <p><strong>Live 1-click config exporter (<code>GET /v1/connect/exporters</code> &amp; <code>b70 connect</code>):</strong> Arcane’s offline <code>/ui</code> console includes a live <strong>Connect Apps (1-Click Local Configs)</strong> panel backed by stdlib-only <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/connect_exporters.py"><code>arcane/serve/connect_exporters.py</code></a> and <code>GET /v1/connect/exporters</code>. It generates CSP-clean downloadable config bundles for all six active integrations (<code>codex</code>, <code>claude_code</code>, <code>opencode</code>, <code>cline</code>, <code>odysseus</code>, <code>ssn</code>), runs a built-in secret/wildcard-bind audit, and intentionally excludes dead tools (<code>roo_code</code>, <code>continue</code>).</p>
+      <h3>CLI exporter: <code>b70 connect</code> (<code>4ca12270d9</code> on <code>main</code>, preparing v2.12)</h3>
+      <p>On a repository checkout, the unified Windows 11 portable ZIP (<code>.\b70-cli.cmd connect</code>, which bundles <code>serve/connect_exporters.py</code>), or Linux with <code>B70_ENGINE_DIR</code> pointing at a matching engine bundle, generate audited configs straight from the terminal. <em>(<code>v2.11</code> remains the latest published GitHub Release tag.)</em></p>
+      <pre class="command"><code># Print all 6 active app configs (codex, claude_code, opencode, cline, odysseus, ssn)
+b70 connect
+
+# Single app as machine-readable JSON
+b70 connect claude_code --model qwen3-coder-30b-a3b --ctx 64k --json
+
+# Write the complete audited bundle to a folder
+b70 connect --write-dir ./arcane-connect-configs --model ajax-9b --ctx 8k
+
+# Windows 11 unified portable ZIP (substitute .\b70-cli.cmd)
+.\b70-cli.cmd connect odysseus --auth-required --honor-think-false</code></pre>
+      <ul>
+        <li><strong>App selector (optional positional):</strong> <code>codex</code>, <code>claude_code</code>, <code>opencode</code>, <code>cline</code>, <code>odysseus</code>, or <code>ssn</code>. Omit it to emit all 6 active apps.</li>
+        <li><strong>Common flags:</strong> <code>--host</code> (default <code>127.0.0.1</code>; wildcard binds such as <code>0.0.0.0</code> are rejected), <code>--port</code> (default <code>8001</code>), <code>--scheme</code> (<code>http</code>/<code>https</code>), <code>--model</code> (default <code>ajax-9b</code>), <code>--ctx</code> (default <code>8192</code>; accepts <code>8k</code>, <code>64k</code>), <code>--max-output-tokens</code> (default <code>16384</code>; set it below <code>--ctx</code>, especially for <code>cline</code>), <code>--api-key-env</code> (default <code>ARCANE_API_KEY</code>), <code>--auth-required</code>, <code>--include-vdoninja-mcp</code>, <code>--honor-think-false</code>, <code>--docker-host-alias</code> (default <code>host.docker.internal</code>), <code>--obs-lan-host</code>, <code>--json</code>, and <code>--write-dir DIR</code>.</li>
+        <li><strong>Address rule:</strong> keep <code>/v1</code>: <code>http://127.0.0.1:8001/v1</code> for <code>codex</code>, <code>opencode</code>, <code>cline</code>, and <code>ssn</code>; Odysseus in Docker uses <code>http://host.docker.internal:8001/v1</code>. Use the root URL with <strong>NO <code>/v1</code></strong> (<code>http://127.0.0.1:8001</code>) for <code>claude_code</code> and Ollama clients.</li>
+      </ul>
       <p><strong>Quick benchmark context:</strong> port <code>8001</code> (single local server port), <strong>12</strong> concurrent 4K slots on a 32 GiB Intel Arc Pro B70, <strong>52/52</strong> quality on <code>12×4K --draft</code>, and <strong>28.58 GiB</strong> peak VRAM with <code>--draft</code> and Q8 KV. See the Social Stream Ninja box below for the full receipts.</p>
       <p><strong>Most apps: <code>http://127.0.0.1:8001/v1</code>. Claude Code and Ollama apps: leave off <code>/v1</code>.</strong></p>
       <div class="scroller" role="region" aria-label="Drop-in API endpoints for active tools" tabindex="0">
@@ -230,7 +252,7 @@
       <aside class="callout warn"><strong class="tag">Do not append /v1</strong>
         <p>Claude Code appends <code>/v1/messages?beta=true</code> itself, so <code>ANTHROPIC_BASE_URL</code> must stay <code>http://127.0.0.1:8001</code>. Always set a non-empty <code>ANTHROPIC_AUTH_TOKEN</code>, otherwise Claude Code falls back to Anthropic cloud quota.</p>
       </aside>
-      <p>Edit <code>~/.claude/settings.json</code> (Windows: <code>%USERPROFILE%\.claude\settings.json</code>) — or download it from <code>http://127.0.0.1:8001/ui</code> under <strong>Connect Apps</strong> (<code>GET /v1/connect/exporters</code>):</p>
+      <p>Edit <code>~/.claude/settings.json</code> (Windows: <code>%USERPROFILE%\.claude\settings.json</code>) — print it with <code>b70 connect claude_code</code> (<code>.\b70-cli.cmd connect claude_code</code> on Windows portable), or download it from <code>http://127.0.0.1:8001/ui</code> under <strong>Connect Apps</strong> (<code>GET /v1/connect/exporters</code>):</p>
       <pre class="command"><code>{
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8001",
@@ -250,7 +272,7 @@
 
     <details class="archive" id="codex">
       <summary>Codex CLI (v0.118+) setup (/v1/responses)</summary>
-      <p>Codex CLI removed <code>wire_api = "chat"</code> and requires <code>POST /v1/responses</code>, user-level <code>~/.codex/config.toml</code> (project-level <code>.codex/config.toml</code> ignores custom <code>model_providers</code>), freeform <code>apply_patch</code>, and real JSON SSE keepalives. Save to <code>~/.codex/config.toml</code> (Windows: <code>%USERPROFILE%\.codex\config.toml</code>):</p>
+      <p>Codex CLI removed <code>wire_api = "chat"</code> and requires <code>POST /v1/responses</code>, user-level <code>~/.codex/config.toml</code> (project-level <code>.codex/config.toml</code> ignores custom <code>model_providers</code>), freeform <code>apply_patch</code>, and real JSON SSE keepalives. Print yours with <code>b70 connect codex</code> (add <code>--include-vdoninja-mcp</code> if needed) and save to <code>~/.codex/config.toml</code> (Windows: <code>%USERPROFILE%\.codex\config.toml</code>):</p>
       <pre class="command"><code>model = "qwen3-coder-30b-a3b"
 model_provider = "arcane"
 
@@ -273,7 +295,7 @@ apply_patch_freeform = true</code></pre>
     <details class="archive" id="opencode-cline">
       <summary>OpenCode &amp; Cline setup (config files)</summary>
       <h3>OpenCode (<code>opencode.jsonc</code>)</h3>
-      <p>OpenCode only auto-scans ports <code>11434</code>, <code>1234</code>, and <code>8000</code>, so declare port <code>8001</code> and your exact loaded context limit explicitly (avoids OpenCode’s 200K fallback OOM):</p>
+      <p>OpenCode only auto-scans ports <code>11434</code>, <code>1234</code>, and <code>8000</code>, so declare port <code>8001</code> and your exact loaded context limit explicitly (avoids OpenCode’s 200K fallback OOM). Shortcut: <code>b70 connect opencode --ctx 64k</code>.</p>
       <pre class="command"><code>{
   "$schema": "https://opencode.ai/config.json",
   "update": "disable",
@@ -310,7 +332,7 @@ apply_patch_freeform = true</code></pre>
 }</code></pre>
 
       <h3>Cline (VS Code, Cline Desktop &amp; CLI)</h3>
-      <p>Use OpenAI Compatible BYOK mode with <strong>Use Compact Prompt</strong> enabled so 8B–32B local models fit comfortably inside 64K contexts (MCP servers live separately in <code>~/.cline/data/settings/cline_mcp_settings.json</code>):</p>
+      <p>Use OpenAI Compatible BYOK mode with <strong>Use Compact Prompt</strong> enabled so 8B–32B local models fit comfortably inside 64K contexts (MCP servers live separately in <code>~/.cline/data/settings/cline_mcp_settings.json</code>). Shortcut: <code>b70 connect cline --ctx 64k</code>.</p>
       <pre class="command"><code>{
   "cline.apiProvider": "openai",
   "cline.openAiBaseUrl": "http://127.0.0.1:8001/v1",
@@ -334,7 +356,7 @@ apply_patch_freeform = true</code></pre>
 
     <details class="archive" id="odysseus-ollama">
       <summary>Odysseus (Docker setup) &amp; Ollama clients</summary>
-      <p>For Docker-hosted Odysseus (<code>&gt;= v1.0.9</code>), point at <code>http://host.docker.internal:8001/v1</code> with <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> and start <code>arcane-serve.cmd</code> (<code>universal_server.py</code>) with its real flags: <code>--vision</code>, <code>--lora</code>, <code>--model-name</code>, and <code>--auth-token-file C:\Arcane\token.txt</code> (paste that file’s contents as the API key in Odysseus; see <a href="windows-ajax-9b-odysseus.html#odysseus">Guide 11</a> for the full Ajax-9B + <code>--lora</code> setup). Strict OpenAI tool calls honor <code>tool_choice</code> directly, while reasoning toggles normalize both <code>think: false</code> and <code>reasoning_effort: "none"</code>.</p>
+      <p>For Docker-hosted Odysseus (<code>&gt;= v1.0.9</code>), point at <code>http://host.docker.internal:8001/v1</code> with <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> and start <code>arcane-serve.cmd</code> (<code>universal_server.py</code>) with its real flags: <code>--vision</code>, <code>--lora</code>, <code>--model-name</code>, and <code>--auth-token-file C:\Arcane\token.txt</code> (paste that file’s contents as the API key in Odysseus; see <a href="windows-ajax-9b-odysseus.html#odysseus">Guide 11</a> for the full Ajax-9B + <code>--lora</code> setup). Shortcut: <code>b70 connect odysseus --auth-required --honor-think-false</code>. Strict OpenAI tool calls honor <code>tool_choice</code> directly, while reasoning toggles normalize both <code>think: false</code> and <code>reasoning_effort: "none"</code>.</p>
       <pre class="command"><code># In docker-compose.yml (odysseus service):
 extra_hosts:
   - "host.docker.internal:host-gateway"
@@ -355,7 +377,7 @@ extra_hosts:
 
     <details class="archive" id="ssn">
       <summary>Social Stream Ninja, OBS, PNA/CORS, MCP &amp; 12×4K receipts</summary>
-      <p id="ssn-advanced">To let a browser dock reach Arcane, start it with <code>--allow-private-network --cors-origins https://your-dock-origin</code>. Private Network Access (PNA) is off by default and refused when <code>--cors-origins</code> is wildcard <code>*</code>.</p>
+      <p id="ssn-advanced">To let a browser dock reach Arcane, start it with <code>--allow-private-network --cors-origins https://your-dock-origin</code>. Private Network Access (PNA) is off by default and refused when <code>--cors-origins</code> is wildcard <code>*</code>. Shortcut: <code>b70 connect ssn --obs-lan-host 192.168.1.50</code>.</p>
       <ul>
         <li><strong>Custom LLM Chat URL:</strong> <code>http://127.0.0.1:8001/v1/chat/completions</code></li>
         <li><strong>OBS Browser Source TTS URL</strong> (replace <code>192.168.1.50</code> with your PC’s LAN IP if OBS runs on a second streaming PC):</li>

@@ -52,7 +52,10 @@ b70 serve ajax-9b --port 8001
 only for the unadapted base). For a smaller model, use `qwen3.5-4b --vision` or `lfm3-1.7b`.
 `run` accepts `--prompt "..."` for one-shot replies or opens interactive chat (`/exit` to quit).
 While `serve` runs, open [the `/ui` Oversight Console](http://127.0.0.1:8001/ui) or check
-[worker health](http://127.0.0.1:8001/health). Stop with **Ctrl+C**.
+[worker health](http://127.0.0.1:8001/health). On `main` (`4ca12270d9`, preparing v2.12), run
+`b70 connect` (`.\b70-cli.cmd connect` on the unified Windows 11 portable ZIP) to print or write
+audited configs for your coding agent, Odysseus, or Social Stream Ninja — see
+[Client config generator](#client-config-generator-b70-connect). Stop with **Ctrl+C**.
 
 Try OpenAI, Ollama, or Anthropic chat requests in a second terminal against the current server.
 
@@ -334,6 +337,31 @@ the calls streamed as `delta.tool_calls`.
 | `POST /v1/audio/speech`, `GET /v1/audio/voices` | [Synthesize speech](#speech-output) or list voices. Both paths also work without `/v1`. |
 | `POST /v1/sessions/checkpoints` | [Inspect or manage disk checkpoints](#switching-sessions-over-http) on the primary worker. |
 | `GET /ui` | The **Oversight / Management / Config Console** (`GPUs`/VRAM, active model/`--lora`/KV/mode, `/v1/fit`, `GET /v1/doctor`, Connect Apps via `GET /v1/connect/exporters`, and a compact hidden smoke-test drawer — for daily chat, use [Arcane Desktop](https://github.com/steveseguin/arcane-desktop)). |
+
+### Client config generator (`b70 connect`)
+
+On `main` (`4ca12270d9`, preparing v2.12; `v2.11` remains the latest published GitHub Release tag),
+`b70 connect [app]` (`.\b70-cli.cmd connect [app]` on the unified Windows 11 portable ZIP) loads
+[`serve/connect_exporters.py`](serve/connect_exporters.py) from `../serve`, `B70_ENGINE_DIR/serve`,
+or a repository checkout to emit audited configs for all six active apps: **`claude_code`**,
+**`codex`**, **`opencode`**, **`cline`**, **`odysseus`**, and **`ssn`** (omit `app` to export all
+six). Wildcard `--host` binds (such as `0.0.0.0`) are rejected.
+
+```bash
+b70 connect
+b70 connect claude_code --model ajax-9b --ctx 8k --json
+b70 connect --write-dir ./arcane-connect-configs --model ajax-9b --ctx 8k
+# Windows 11 unified portable ZIP:
+.\b70-cli.cmd connect ssn --obs-lan-host 192.168.1.50
+```
+
+**Address rule:** keep **`/v1`**: `http://127.0.0.1:8001/v1` for `codex`, `opencode`, `cline`, and
+`ssn`; Odysseus in Docker uses `http://host.docker.internal:8001/v1`. Use the root URL with **NO
+`/v1`** (`http://127.0.0.1:8001`) for **`claude_code`** (appends `/v1/messages`) and **Ollama**
+clients (append `/api/*`). Other useful flags: `--host`, `--port`, `--scheme`, `--max-output-tokens`
+(default `16384`; set it below `--ctx`, especially for `cline`), `--api-key-env`, `--auth-required`,
+`--include-vdoninja-mcp`, `--honor-think-false`, and `--docker-host-alias`. See the
+[Connect Your Favorite Apps guide](https://neural.download/learn/connect-agents-and-ssn.html).
 
 ### Limit running and queued requests
 
