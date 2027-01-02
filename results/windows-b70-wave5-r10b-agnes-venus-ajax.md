@@ -61,3 +61,22 @@
 3. **`Ajax-9B` + LoRA:** `gdn_stack=24` held across all 4 modes (`balanced f16` `1,650.1` PF, `q8_0` `1,639.8` PF, `lossless 32K` `1,578.1` PF / `60.17` DC, `minFR >= 6.57 GiB`).
 4. **Pagefile / Commit:** `pfAlloc` stayed **`2,944→2,944 MiB` flat post-exit on all 22 runs** (auto-grow dynamically expanded `commit_lim` up to `36,424 MiB` during Agnes `s1` and reclaimed cleanly after exit).
 5. **WHEA Event 17 delta during R10B:** **`6` corrected events** (`RecordId=14017..14022`, `09:02:51Z–09:08:43Z`, `0:6.0` `8086:AE4D`, `UncorrectableErrorStatus=0x0`, `5× BadTLP 0x40` + `1× BadDLLP 0x80`). Cumulative since `2027-01-01`: **`11,836`** (`11,829` R1–R10B + `7` pre-R1, `0` uncorrectable).
+
+## R10C Follow-Up — `64K` Context Allocated & Live Vision (`mmproj 224×224`)
+
+Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), Windows 11 Home build 26300, 1× Intel Arc Pro B70 32 GiB, and R10 `arcane.exe` binary (`A93B15B2`, commit `ee42a70693`). Suite result: **`6/6 PASS`** across the 6 rows below, **`0` WHEA Event 17 delta** (`0` uncorrectable; cumulative since `2027-01-01` unchanged at **`11,836`**), and **`pfAlloc` flat at `2,944 MiB`** post-exit across all 6 runs. Note: `64K` refers to allocated context window (prompt token count was not logged separately in the R10C summary; do not interpret as a filled 64K-token prompt). Raw logs retained on test host (not committed in-repo; zero PII).
+
+| Model (`Q4_K_M`) | Workload / config | PF (tok/s) | DC (tok/s) / Vision | VRAM | Status |
+|---|---|---:|---:|---:|---|
+| `Agent-Venus-35BA3B` | `64K` ctx `ll-f16` (`lossless` / `f16`) | `1,870.0` | **`152.16`** | `23.00 GiB` | PASS |
+| `Agent-Venus-35BA3B` | `64K` ctx `bal-q8` (`balanced` / `q8_0`) | **`2,749.9`** | `146.20` | `23.04 GiB` | PASS |
+| `Agent-Venus-35BA3B` | Live `mmproj 224×224` (`BF16`) | — | **`19 ms`** | `24.62 GiB` | PASS |
+| `Agnes-3.1-Flash` | `64K` ctx `ll-f16` (`lossless` / `f16`) | `2,794.6` | **`197.00`** | `26.32 GiB` | PASS |
+| `Agnes-3.1-Flash` | `64K` ctx `bal-q8` (`balanced` / `q8_0`) | **`5,392.7`** | **`197.63`** | `26.37 GiB` | PASS |
+| `Agnes-3.1-Flash` | Live `mmproj 224×224` (`F16` as reported)\* | — | **`20 ms`** | `27.94 GiB` | PASS |
+
+\*The pinned catalog projector for Agnes-3.1-Flash is `BF16` (`861.0 MiB`); the R10C summary reported `F16` — retain the exact summary label until the host projector file hash is confirmed.
+
+### R10C Takeaways
+1. **`64K` context allocated vs `32K`:** On `Agent-Venus-35BA3B`, `64K` ctx `ll-f16` (`1,870.0 PF / 152.16 DC`, `23.00 GiB`) and `bal-q8` (`2,749.9 PF / 146.20 DC`, `23.04 GiB`) stay close to R10B `32K` (`1,874.1 / 154.92` and `2,761.8 / 147.45`). On `Agnes-3.1-Flash`, `64K` ctx `ll-f16` (`2,794.6 PF / 197.00 DC`, `26.32 GiB`) and `bal-q8` (`5,392.7 PF / 197.63 DC`, `26.37 GiB`) stay close to R10B `32K` (`2,827.1 / 198.41` and `5,382.4 / 195.09`).
+2. **Live `mmproj 224×224` vision verified on R10 `A93B15B2`:** `Agent-Venus-35BA3B` (`BF16`) encoded in **`19 ms`** (`24.62 GiB` VRAM) and `Agnes-3.1-Flash` (`F16` as reported) encoded in **`20 ms`** (`27.94 GiB` VRAM), with `0` WHEA 17 delta and flat `2,944 MiB` post-exit `pfAlloc`.

@@ -1,0 +1,197 @@
+{
+  "comgr_version": "3.0",
+  "isa": "amdgcn-amd-amdhsa--gfx1200",
+  "compile_opts": [
+    "-O3",
+    "-ffp-contract=off"
+  ],
+  "hsaco_bytes": 50688,
+  "ikc_cli_cmd": "python -B ikc/ikc.pyz scan <temp>/flash_gqa_gfx1200.hsaco --profile amd-rocm --json",
+  "ikc_cli_returncode": 0,
+  "comgr_meta": {
+    "kernels": {
+      "legacy_tf_gqa": {
+        "vgpr_count": 25,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 43,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 512,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_hd64_bc32": {
+        "vgpr_count": 40,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 31,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 8192,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_hd128_bc16": {
+        "vgpr_count": 46,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 32,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 8192,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_hd128_bc32": {
+        "vgpr_count": 46,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 32,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 16384,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_splitk_hd64": {
+        "vgpr_count": 29,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 30,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 0,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_splitk_hd128": {
+        "vgpr_count": 35,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 30,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 0,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_splitk_g4_hd128": {
+        "vgpr_count": 39,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 26,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 8192,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      },
+      "flash_gqa_splitk_reduce": {
+        "vgpr_count": 7,
+        "vgpr_spill_count": 0,
+        "sgpr_count": 22,
+        "sgpr_spill_count": 0,
+        "group_segment_fixed_size": 0,
+        "private_segment_fixed_size": 0,
+        "wavefront_size": 32
+      }
+    },
+    "scratch_inst_count": 0
+  },
+  "ikc_scan_report": {
+    "status": "pass",
+    "spill_bytes": {
+      "value": 0,
+      "status": "pass"
+    },
+    "spill_registers": 0,
+    "sgpr_spill_count": 0,
+    "vgpr_spill_count": 0,
+    "scratch_bytes": 0,
+    "spills": 0,
+    "scratch_warnings": 0,
+    "spill_kernels": [],
+    "scratch_warning_kernels": [],
+    "kernels": [
+      {
+        "name": "legacy_tf_gqa",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_hd64_bc32",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_hd128_bc16",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_hd128_bc32",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_splitk_hd64",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_splitk_hd128",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_splitk_g4_hd128",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      },
+      {
+        "name": "flash_gqa_splitk_reduce",
+        "spill_bytes": 0,
+        "spill_status": "pass",
+        "scratch_bytes": 0,
+        "scratch_reported": true,
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "status": "pass"
+      }
+    ],
+    "kernel_count": 8,
+    "violating_kernels": 0,
+    "profile_id": "amd-rocm",
+    "sha256": "a88bdffbf6a422781600bd075de48f51bb9b32909e4d9bc00dd7825a271c4bd4"
+  }
+}

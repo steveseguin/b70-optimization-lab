@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agnes-3.1-Flash on one Intel Arc Pro B70 — 196.69–198.41 tok/s Lossless / 197.02 Balanced (+40%) Q4_K_M (Win11) — neural.download</title>
-<meta name="description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Windows 11 Home R10B Wave 5 Q4_K_M verified 196.69 (8K) / 198.41 (32K) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile. TurinD8 Linux IQ2_S: 150.97 tok/s (79.2% MTP accept).">
+<meta name="description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Windows 11 Home R10B/R10C Wave 5 Q4_K_M verified 196.69 (8K) / 198.41 (32K) / 197.00 (64K ctx allocated) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 197.63 DC / 5,392.7 PF Balanced q8 64K ctx, 20 ms live mmproj 224×224 vision (F16 as reported), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile. TurinD8 Linux IQ2_S: 150.97 tok/s (79.2% MTP accept).">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/agnes-3-1-flash.html">
 <meta property="og:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 196.69–198.41 tok/s Lossless / 197.02 Balanced (Win11)">
-<meta property="og:description" content="Dell T2 Win11 Home R10B Wave 5 Q4_K_M: 196.69 (8K) / 198.41 (32K) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17. Linux IQ2_S: 150.97 tok/s.">
+<meta property="og:description" content="Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M: 196.69 (8K) / 198.41 (32K) / 197.00 (64K ctx) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 197.63 DC / 5,392.7 PF Balanced q8 64K ctx, 20 ms vision, 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17. Linux IQ2_S: 150.97 tok/s.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/agnes-3-1-flash.html">
 <meta name="twitter:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 196.69–198.41 tok/s Lossless / 197.02 Balanced (Win11)">
-<meta name="twitter:description" content="Dell T2 Win11 Home R10B Wave 5 Q4_K_M: 196.69 (8K) / 198.41 (32K) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17. Linux IQ2_S: 150.97 tok/s.">
+<meta name="twitter:description" content="Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M: 196.69 (8K) / 198.41 (32K) / 197.00 (64K ctx) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 197.63 DC / 5,392.7 PF Balanced q8 64K ctx, 20 ms vision, 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17. Linux IQ2_S: 150.97 tok/s.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="Agnes-3.1-Flash on one Intel Arc Pro B70: 196.69–198.41 tok/s Lossless and 197.02 tok/s Balanced Q4_K_M on Win11 Home R10B Wave 5 and 150.97 tok/s IQ2_S on TurinD8 Linux — neural.download">
 <script type="application/ld+json">
-{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agnes-3.1-Flash on one Intel Arc Pro B70", "description": "Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B Wave 5 Q4_K_M verified 196.69 (8K) / 198.41 (32K) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile. TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept.", "url": "https://neural.download/models/agnes-3-1-flash.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agnes-3.1-Flash", "Intel Arc Pro B70", "Q4_K_M", "IQ2_S", "MTP", "Windows 11", "local LLM inference"]}
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agnes-3.1-Flash on one Intel Arc Pro B70", "description": "Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M verified 196.69 (8K) / 198.41 (32K) / 197.00 (64K ctx allocated) tok/s Lossless, 197.02 DC / 5,477.7 PF Balanced f16 8K (+39.8% vs R8D), 196.48 DC / 5,672.2 PF Balanced q8 8K (+40.2%), 197.63 DC / 5,392.7 PF Balanced q8 64K ctx, 20 ms live mmproj 224x224 vision (F16 as reported), 151.36 wide2 / 260.95 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile. TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept.", "url": "https://neural.download/models/agnes-3-1-flash.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agnes-3.1-Flash", "Intel Arc Pro B70", "Q4_K_M", "IQ2_S", "MTP", "Windows 11", "local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Agnes-3.1-Flash on one Intel Arc Pro B70", "item": "https://neural.download/models/agnes-3-1-flash.html"}]}
@@ -105,7 +105,7 @@
 
   <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
   <div class="measured"><span class="big">198.41</span><span class="unit">tok/s lossless 32K · 197.02 Balanced 8K (+40% vs R8D) · Win11 Q4_K_M</span></div>
-  <p class="scope"><strong>Dell T2 Windows 11 Home (<code>R10B</code> Wave 5, <code>1× Intel Arc Pro B70 32 GiB</code>, <code>Q4_K_M</code>, <code>22/22 rc=0</code>):</strong> <strong>196.69 tok/s</strong> lossless 8K (<code>2,968.8</code> PF), <strong>198.41 tok/s</strong> lossless 32K, <strong>197.02 DC / 5,477.7 PF</strong> Balanced <code>f16</code> 8K (<strong>+39.8%</strong> decode vs R8D <code>140.90</code>), <strong>196.48 DC / 5,672.2 PF</strong> Balanced <code>q8_0</code> 8K (<strong>+40.2%</strong> decode vs R8D <code>140.11</code>), <strong>151.36</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>260.95</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>20 ms</strong> vision (R8D), <strong>0 uncorrectable <code>WHEA 17</code></strong> (<code>6</code> corrected during R10B), and flat <strong>2,944 MiB</strong> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>). <strong>TurinD8 Linux (<code>IQ2_S</code>, lossless <code>mtp=2</code>):</strong> <strong>150.97 tok/s</strong> decode with <strong>79.2%</strong> MTP draft acceptance (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
+  <p class="scope"><strong>Dell T2 Windows 11 Home (<code>R10B</code>/<code>R10C</code> Wave 5, <code>1× Intel Arc Pro B70 32 GiB</code>, <code>Q4_K_M</code>; shared suite totals <code>R10B 22/22 rc=0</code>, <code>R10C 6/6 PASS</code>):</strong> <strong>196.69 tok/s</strong> decode / <code>2,968.8</code> prefill (PF) lossless 8K (synthetic <code>3,148t</code> repeated-ID prompt), <strong>198.41 tok/s</strong> lossless 32K, <strong>197.00 DC / 2,794.6 PF</strong> lossless <code>64K ctx</code> (allocated; <code>26.32 GiB</code>), <strong>197.02 DC / 5,477.7 PF</strong> Balanced <code>f16</code> 8K (<strong>+39.8%</strong> decode vs R8D <code>140.90</code>), <strong>196.48 DC / 5,672.2 PF</strong> Balanced <code>q8_0</code> 8K (<strong>+40.2%</strong> decode vs R8D <code>140.11</code>), <strong>197.63 DC / 5,392.7 PF</strong> Balanced <code>q8_0 64K ctx</code> (allocated; <code>26.37 GiB</code>), <strong>137.12</strong> (<code>mtp=2</code>) / <strong>93.07</strong> (<code>mtp=0</code>) <code>s1 --chat</code>, <strong>151.36</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>260.95</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>20 ms</strong> live <code>mmproj 224×224</code> (<code>F16</code> as reported in R10C, <code>27.94 GiB</code>; pinned catalog projector is <code>BF16</code>), <strong>0 uncorrectable <code>WHEA 17</code></strong> (<code>6</code> corrected in R10B; <strong><code>0</code> delta in R10C</strong>), and flat <strong>2,944 MiB</strong> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B/R10C Wave 5 receipt</a>). <strong>TurinD8 Linux (<code>IQ2_S</code>, lossless <code>mtp=2</code>):</strong> <strong>150.97 tok/s</strong> decode with <strong>79.2%</strong> MTP draft acceptance (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
 
   <div class="actions">
     <a class="button" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>
@@ -121,10 +121,10 @@
   <dl class="facts">
     <div><dt>Model</dt><dd>Agnes-3.1-Flash (<code>qwen4exp</code>)</dd></div>
     <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF"><code>Preyazz/Agnes-3.1-Flash-GGUF</code></a></dd></div>
-    <div><dt>Win11 Q4_K_M (R10B Wave 5)</dt><dd><strong>196.69</strong> (8K) / <strong>198.41</strong> (32K) tok/s Lossless · <strong>197.02 / 5,477.7</strong> Bal <code>f16</code> · <strong>196.48 / 5,672.2</strong> Bal <code>q8_0</code> · <strong>260.95</strong> wide4</dd></div>
+    <div><dt>Win11 Q4_K_M (R10B/R10C Wave 5)</dt><dd><strong>196.69</strong> (8K) / <strong>198.41</strong> (32K) / <strong>197.00</strong> (64K ctx) tok/s Lossless · <strong>197.02 DC / 5,477.7 PF</strong> Bal <code>f16</code> 8K · <strong>197.63 DC / 5,392.7 PF</strong> Bal <code>q8</code> 64K ctx · <strong>260.95</strong> wide4 agg</dd></div>
     <div><dt>Linux IQ2_S (Phase 4C)</dt><dd><strong>150.97 tok/s</strong> lossless <code>mtp=2</code> · <strong>79.2%</strong> accept · <code>15.38 GiB</code> VRAM</dd></div>
-    <div><dt>Vision encode</dt><dd><strong>20 ms</strong> (<code>0.02 s</code>) on Win11 Home <code>1× B70</code> (<code>Q4_K_M</code>, R8D)</dd></div>
-    <div><dt>Stability (Win11 R10B)</dt><dd><strong>0 uncorrectable</strong> <code>WHEA 17</code> (<code>6</code> corrected) · <code>pfAlloc 2,944 MiB</code> flat</dd></div>
+    <div><dt>Vision encode (R10C)</dt><dd><strong>20 ms</strong> (<code>0.02 s</code>) live <code>mmproj 224×224</code> (<code>F16</code> as reported, <code>27.94 GiB</code> VRAM; catalog projector is <code>BF16</code>)</dd></div>
+    <div><dt>Stability (Win11 R10B/R10C)</dt><dd><strong>0 uncorrectable</strong> <code>WHEA 17</code> (<code>6</code> corrected R10B; <code>0</code> delta R10C) · <code>pfAlloc 2,944 MiB</code> flat</dd></div>
     <div><dt>Pinned SHA-256 &amp; sizes</dt><dd><code>Q4_K_M</code>: <code>36.082 GiB</code> (38,742,420,832 B, <code>061654ce…60ed</code>) · <code>IQ2_S</code>: <code>24.84 GiB</code> (26,673,311,072 B) · <code>mmproj</code> BF16: <code>861.0 MiB</code> (902,822,272 B)</dd></div>
     <div><dt>CLI pull IDs</dt><dd><code>b70 pull agnes-3.1-flash-q4-k-m</code> or <code>b70 pull agnes</code> (<code>IQ2_S</code>)</dd></div>
     <div><dt>Other GPUs</dt><dd><code>B580</code> / <code>Pro B50</code> / <code>Pro B60</code> / <code>B65 Super</code>: <strong>N/A</strong> (awaiting community silicon receipts)</dd></div>
@@ -134,7 +134,7 @@
   <div class="missing">
     <p class="missing-tag">Scope &amp; remaining coverage</p>
     <ul>
-      <li><strong>Win11 Home <code>Q4_K_M</code> receipt archived:</strong> <code>R10B</code> Wave 5 (<code>ee42a70693</code> / <code>arcane.exe A93B15B2</code>, <code>22/22 rc=0</code>) is committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
+      <li><strong>Win11 Home <code>Q4_K_M</code> receipt archived:</strong> <code>R10B</code> Wave 5 (<code>ee42a70693</code> / <code>arcane.exe A93B15B2</code>, suite: <code>22/22 rc=0</code>) plus <code>R10C</code> <code>64K</code> context allocated &amp; live <code>20 ms</code> vision (shared <code>R10C</code> suite across Venus &amp; Agnes: <code>6/6 PASS</code>, <code>0</code> WHEA 17 delta) are committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
       <li><strong>Linux receipt:</strong> <code>TurinD8</code> Linux <code>IQ2_S</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>15.38 GiB</code> VRAM, <code>319.9 tok/s</code> short prefill).</li>
       <li><strong>Not yet measured:</strong> <code>IQ4_XS</code>, <code>Q8_0</code>, and Arc <code>B580</code> / <code>Pro B50</code> / <code>Pro B60</code> / <code>B65 Super</code> remain <code>N/A</code>.</li>
     </ul>
@@ -145,13 +145,14 @@
     <ul>
       <li>Keep quality modes and batch counts separate: do not compare Balanced <code>8K</code> prefill (<strong>5,477.7</strong> <code>f16</code> / <strong>5,672.2</strong> <code>q8_0</code> tok/s) or multi-slot <code>wide2</code>/<code>wide4</code> aggregates (<strong>151.36</strong> / <strong>260.95 tok/s</strong>) directly against Lossless single-stream decode (<strong>196.69</strong> / <strong>198.41 tok/s</strong>).</li>
       <li>R10B used a fresh deterministic <code>3,148</code>-token repeated-ID stdin (<code>long3148.stdin.txt</code>) because R8C/R8D’s original <code>long.stdin.txt</code> was not retained; <code>s1 --chat</code> and <code>--wide-bench</code> prompts are identical to R8D.</li>
-      <li>R10B logged <code>6</code> corrected <code>WHEA 17</code> events with <strong><code>0</code> uncorrectable</strong> (vs <code>0</code> total during R8D).</li>
+      <li>R10B logged <code>6</code> corrected <code>WHEA 17</code> events and R10C logged <code>0</code> delta — both with <strong><code>0</code> uncorrectable</strong> (vs <code>0</code> total during R8D).</li>
     </ul>
   </div>
 
   <h2 id="results">Platform status &amp; measurements</h2>
-  <div class="scroller" role="region" aria-label="Agnes-3.1-Flash platform measurements across Windows 11 Home Q4_K_M R10B Wave 5 and TurinD8 Linux IQ2_S" tabindex="0">
+  <div class="scroller" role="region" aria-label="Agnes-3.1-Flash platform measurements across Windows 11 Home Q4_K_M R10B/R10C Wave 5 and TurinD8 Linux IQ2_S" tabindex="0">
     <table class="data">
+      <caption>Agnes-3.1-Flash throughput (<code>R10C</code> <code>64K</code> rows reflect allocated context; prompt token count was not logged separately in the R10C summary).</caption>
       <thead>
         <tr>
           <th scope="col">Host / OS</th>
@@ -206,9 +207,25 @@
         <tr>
           <th scope="row">Dell T2 Win11 Home (1× B70)</th>
           <td><code>Q4_K_M</code></td>
+          <td>Lossless <code>f16 64K ctx</code> (R10C, alloc.)</td>
+          <td class="num">197.00</td>
+          <td class="num">2,794.6 tok/s PF</td>
+          <td class="wrap-cell"><code>26.32 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>198.41</code>).</td>
+        </tr>
+        <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
+          <td>Balanced <code>q8_0 64K ctx</code> (R10C, alloc.)</td>
+          <td class="num best">197.63</td>
+          <td class="num">5,392.7 tok/s PF</td>
+          <td class="wrap-cell"><code>26.37 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>195.09</code>).</td>
+        </tr>
+        <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
           <td><code>s1 --chat</code> (<code>mtp=2</code> / <code>mtp=0</code>)</td>
           <td class="num">137.12 / 93.07</td>
-          <td class="num">514.7 / 645.8 PF · 20 ms vision (R8D)</td>
+          <td class="num">514.7 / 645.8 tok/s PF</td>
           <td class="wrap-cell"><code>mtp=2</code>: <code>+47.3%</code> (<code>2.09 tok/st</code>, <code>54.4%</code> accept). Identical prompt to R8D.</td>
         </tr>
         <tr>
@@ -234,6 +251,33 @@
           <td class="num muted">N/A</td>
           <td class="num muted">N/A</td>
           <td class="wrap-cell">Awaiting community silicon receipts (<a class="inline" href="../learn/intel-b580-b50-b60-testing.html">Guide 16</a>).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="scroller" role="region" aria-label="Agnes-3.1-Flash live vision and Windows stability summary" tabindex="0">
+    <table class="data">
+      <caption>Live vision &amp; host stability (<code>R10B</code> / <code>R10C</code> Wave 5)</caption>
+      <thead>
+        <tr>
+          <th scope="col">Check</th>
+          <th scope="col">Config</th>
+          <th scope="col">Measured result</th>
+          <th scope="col">Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">Live <code>mmproj 224×224</code> (R10C)</th>
+          <td><code>F16</code> as reported (catalog is <code>BF16</code>)</td>
+          <td><strong>20 ms</strong> encode (<code>27.94 GiB</code> VRAM)</td>
+          <td class="wrap-cell">Verify host projector file hash against pinned <code>BF16</code> <code>861.0 MiB</code> entry.</td>
+        </tr>
+        <tr>
+          <th scope="row">Windows stability</th>
+          <td><code>R10B</code> (<code>22/22</code>) / <code>R10C</code> (<code>6/6</code>)</td>
+          <td><strong>0 uncorrectable <code>WHEA 17</code></strong></td>
+          <td class="wrap-cell"><code>6</code> corrected in R10B, <code>0</code> delta in R10C; flat <code>2,944 MiB</code> post-exit pagefile.</td>
         </tr>
       </tbody>
     </table>
@@ -281,7 +325,7 @@
         <rect x="248" y="257" width="245.5" height="16" fill="var(--good)"><title>TurinD8 Linux IQ2_S lossless mtp=2 draft acceptance: 79.2%</title></rect>
         <text x="566" y="270" font-size="11.5" font-family="var(--mono)" fill="var(--good)">79.2%</text>
       </svg>
-      <figcaption>Win11 Home <code>Q4_K_M</code> figures come from the archived <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a> (<code>22/22 rc=0</code>). MTP acceptance tracks exact lossless verification at <code>mtp=2</code> on <code>TurinD8</code> Linux.</figcaption>
+      <figcaption>Win11 Home <code>Q4_K_M</code> figures come from the archived <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B/R10C Wave 5 receipt</a> (shared suite totals: <code>R10B 22/22 rc=0</code>, <code>R10C 6/6 PASS</code>; <code>64K ctx</code> allocated measured <code>197.00</code> LL / <code>197.63</code> Bal <code>q8_0</code>). MTP acceptance tracks exact lossless verification at <code>mtp=2</code> on <code>TurinD8</code> Linux.</figcaption>
     </figure>
     <details class="exact-values">
       <summary>Exact measured values</summary>
@@ -294,9 +338,11 @@
             <tr><td>Win11 Balanced <code>f16 8K</code></td><td>5,477.7 PF / 197.02 DC</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10B Wave 5 (<code>+39.8%</code> DC vs R8D <code>140.90</code>)</td></tr>
             <tr><td>Win11 Balanced <code>q8_0 8K</code></td><td>5,672.2 PF / 196.48 DC</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10B Wave 5 (<code>+40.2%</code> DC vs R8D <code>140.11</code>)</td></tr>
             <tr><td>Win11 Balanced <code>q8_0 32K</code></td><td>5,382.4 PF / 195.09 DC</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10B Wave 5</td></tr>
+            <tr><td>Win11 Lossless <code>f16 64K ctx</code> (alloc.)</td><td>2,794.6 PF / 197.00 DC</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10C Wave 5 (<code>26.32 GiB</code> VRAM)</td></tr>
+            <tr><td>Win11 Balanced <code>q8_0 64K ctx</code> (alloc.)</td><td>5,392.7 PF / 197.63 DC</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10C Wave 5 (<code>26.37 GiB</code> VRAM)</td></tr>
             <tr><td>Win11 <code>wide2</code> / <code>wide4</code> aggregate</td><td>151.36 / 260.95 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · <code>130/130</code> &amp; <code>260/260 EXACT</code></td></tr>
             <tr><td>Win11 <code>s1 --chat</code> (<code>mtp=2</code> / <code>mtp=0</code>)</td><td>137.12 / 93.07 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · R10B Wave 5 (<code>+47.3%</code> MTP)</td></tr>
-            <tr><td>Win11 vision encode / WHEA 17</td><td>20 ms (R8D) / 0 uncorrectable (6 corr.)</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · <code>pfAlloc 2,944 MiB</code> flat</td></tr>
+            <tr><td>Win11 live vision / WHEA 17</td><td>20 ms <code>mmproj 224×224</code> (<code>F16</code> as reported, <code>27.94 GiB</code>) / 0 uncorrectable</td><td>R10B: <code>6</code> corrected · R10C: <code>0</code> delta · <code>pfAlloc 2,944 MiB</code> flat</td></tr>
             <tr><td>Linux decode speed</td><td>150.97 tok/s</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
             <tr><td>Linux MTP draft accept</td><td>79.2%</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
           </tbody>

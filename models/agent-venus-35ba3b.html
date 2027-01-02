@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5) — neural.download</title>
-<meta name="description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B Wave 5 Q4_K_M (152.92 tok/s / 1,926.8 PF lossless f16 8K, 144.73 / 2,851.5 PF balanced q8 8K, 154.92 lossless 32K, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile), R8C history, and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
+<meta name="description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M (152.92 tok/s lossless f16 8K, 144.73 / 2,851.5 PF balanced q8 8K, 154.92 lossless 32K, 152.16 lossless / 146.20 bal q8 at 64K ctx allocated, 19 ms live mmproj 224×224 BF16, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile) and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/agent-venus-35ba3b.html">
 <meta property="og:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5)">
-<meta property="og:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, 2,851.5 PF / 144.73 DC balanced q8 8K, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
+<meta property="og:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, 1,870.0 PF / 152.16 DC lossless 64K ctx, 2,749.9 PF / 146.20 DC balanced q8 64K ctx, 19 ms vision, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/agent-venus-35ba3b.html">
 <meta name="twitter:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5)">
-<meta name="twitter:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, 2,851.5 PF / 144.73 DC balanced q8 8K, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
+<meta name="twitter:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B/R10C Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, 1,870.0 PF / 152.16 DC lossless 64K ctx, 2,749.9 PF / 146.20 DC balanced q8 64K ctx, 19 ms vision, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: R10B Wave 5 Win11 Home Q4_K_M and TurinD8 Linux IQ2_XS — neural.download">
 <script type="application/ld+json">
-{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "description": "netprojects/Agent-Venus-35BA3B-GGUF measured on Dell T2 Windows 11 Home (R10B Wave 5 Q4_K_M archived, plus R8C/R8C-2 reference) and TurinD8 Linux (IQ2_XS) on 1× Intel Arc Pro B70, including /v1/fit PLE accounting fix and IQ2_S mixed gate/up backlog.", "url": "https://neural.download/models/agent-venus-35ba3b.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agent-Venus-35BA3B", "Intel Arc Pro B70", "Q4_K_M", "IQ2_XS", "local LLM inference"]}
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "description": "netprojects/Agent-Venus-35BA3B-GGUF measured on Dell T2 Windows 11 Home (R10B/R10C Wave 5 Q4_K_M archived incl. 64K context and 19 ms live mmproj 224x224 BF16 vision, plus R8C/R8C-2 reference) and TurinD8 Linux (IQ2_XS) on 1× Intel Arc Pro B70, including /v1/fit PLE accounting fix and IQ2_S mixed gate/up backlog.", "url": "https://neural.download/models/agent-venus-35ba3b.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agent-Venus-35BA3B", "Intel Arc Pro B70", "Q4_K_M", "IQ2_XS", "local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Qwen3.6 35B A3B", "item": "https://neural.download/models/qwen-35b.html"}, {"@type": "ListItem", "position": 4, "name": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "item": "https://neural.download/models/agent-venus-35ba3b.html"}]}
@@ -106,7 +106,7 @@
 
   <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
   <div class="measured"><span class="big">152.92</span><span class="unit">tok/s lossless f16 8K (R10B Wave 5) · 261.82 wide4 exact</span></div>
-  <p class="scope">Dell T2 Windows 11 Home (<strong><code>R10B</code> Wave 5</strong>, <code>Q4_K_M</code>, <code>1× B70</code>, <code>22/22 rc=0</code>): <strong>1,926.8 PF / 152.92 DC</strong> lossless <code>f16 8K</code>, <strong>2,851.5 PF / 144.73 DC</strong> balanced <code>q8_0 8K</code>, <strong>154.92 DC</strong> lossless <code>32K</code>, <strong>175.10</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>261.82</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>131.13</strong> <code>s1 --chat mtp=2</code> (<code>113.88 mtp=0</code>), <strong>0 uncorrectable <code>WHEA 17</code></strong> (<code>6</code> corrected), flat <strong>2,944 MiB</strong> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>). Prior <code>R8C</code> ref: <code>165.56</code> LL 8K, <code>271.49</code> wide4, <code>20 ms</code> vision. Separate <code>TurinD8</code> Linux <code>IQ2_XS</code> run: <strong>110.64 tok/s</strong> (<strong>50%</strong> MTP accept, <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
+  <p class="scope">Dell T2 Windows 11 Home (<strong><code>R10B</code>/<code>R10C</code> Wave 5</strong>, <code>Q4_K_M</code>, <code>1× B70</code>; shared suite totals <code>R10B 22/22 rc=0</code>, <code>R10C 6/6 PASS</code>): <strong>1,926.8 PF (prefill) / 152.92 DC (decode)</strong> lossless <code>f16 8K</code>, <strong>2,851.5 PF / 144.73 DC</strong> balanced <code>q8_0 8K</code>, <strong>154.92 DC</strong> lossless <code>32K</code>, <strong>1,870.0 PF / 152.16 DC</strong> lossless <code>f16 64K ctx</code> (allocated; <code>23.00 GiB</code>), <strong>2,749.9 PF / 146.20 DC</strong> balanced <code>q8_0 64K ctx</code> (allocated; <code>23.04 GiB</code>), <strong>19 ms</strong> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code>), <strong>175.10</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>261.82</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>131.13</strong> <code>s1 --chat mtp=2</code> (<code>113.88 mtp=0</code>), <strong>0 uncorrectable <code>WHEA 17</code></strong> (<code>6</code> corrected in R10B; <strong><code>0</code> delta in R10C</strong>), flat <strong>2,944 MiB</strong> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B/R10C Wave 5 receipt</a>). Prior <code>R8C</code> ref: <code>165.56</code> LL 8K, <code>271.49</code> wide4, <code>20 ms</code> vision. Separate <code>TurinD8</code> Linux <code>IQ2_XS</code> run: <strong>110.64 tok/s</strong> (<strong>50%</strong> MTP accept, <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
 
   <div class="actions">
     <a class="button" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>
@@ -128,8 +128,8 @@
     <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB</dd></div>
     <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>TurinD8</code>)</dd></div>
     <div><dt>Pinned Q4_K_M SHA-256</dt><dd><code>32.768 GiB</code> (35,184,587,584 B) · <code>874cf2eb…191e</code></dd></div>
-    <div><dt>Stability (Win11 R10B)</dt><dd><code>0</code> uncorrectable <code>WHEA 17</code> (<code>6</code> corr.) · flat <code>2,944 MiB</code> pagefile</dd></div>
-    <div><dt>Vision encode</dt><dd><code>20 ms</code> (Dell T2 Win11 Home <code>Q4_K_M</code>, R8C ref)</dd></div>
+    <div><dt>Stability (Win11 R10B/R10C)</dt><dd><code>0</code> uncorrectable <code>WHEA 17</code> (<code>6</code> corrected R10B; <code>0</code> delta R10C) · flat <code>2,944 MiB</code> pagefile</dd></div>
+    <div><dt>Vision encode (R10C)</dt><dd><code>19 ms</code> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code> VRAM)</dd></div>
     <div><dt>Good for</dt><dd><span class="use-chip">agents</span> <span class="use-chip">coding</span> <span class="use-chip">long context</span> <span class="use-chip">vision</span></dd></div>
     <div><dt>Open backlog</dt><dd><code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> kernel (<code>ikc_iq_lut_ref</code>)</dd></div>
     <div><dt>Public receipt archive</dt><dd>Win11: <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5</a> · Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md">Arch screen</a></dd></div>
@@ -138,7 +138,7 @@
   <div class="missing">
     <p class="missing-tag">Remaining checks &amp; artifacts</p>
     <ul>
-      <li><strong>Win11 <code>R10B</code> Wave 5 receipt archived:</strong> Full 9-tuple <code>Q4_K_M</code> results (<code>22/22 rc=0</code>) are committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
+      <li><strong>Win11 <code>R10B</code>/<code>R10C</code> Wave 5 receipt archived:</strong> Full 9-tuple <code>Q4_K_M</code> results (<code>R10B</code> suite: <code>22/22 rc=0</code>) plus <code>R10C</code> <code>64K</code> context allocated &amp; live <code>19 ms</code> vision (shared <code>R10C</code> suite across Venus &amp; Agnes: <code>6/6 PASS</code>, <code>0</code> WHEA 17 delta) are committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
       <li><code>TurinD8</code> Linux <code>IQ2_XS</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>12.55 GiB</code> VRAM), and the <code>qwen4exp</code> metadata/PLE screen is in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md"><code>agent-venus-663-intake-screen.md</code></a>.</li>
       <li>The <code>/v1/fit</code> host-mapped PLE separation patch landed in <code>693e2373c0</code>; re-run <code>GET /v1/fit</code> on current <code>main</code> to verify preflight sizing.</li>
       <li><code>IQ2_S</code> with mixed <code>gate</code>/<code>up</code> tensor formats remains in the backlog (<code>N/A</code>).</li>
@@ -154,9 +154,10 @@
     </ul>
   </div>
 
-  <h2 id="win11-r10b">Dell T2 Windows 11 Home · <code>Q4_K_M</code> (<code>R10B</code> Wave 5)</h2>
-  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Dell T2 Windows 11 Home R10B Wave 5 Q4_K_M measurements" tabindex="0">
+  <h2 id="win11-r10b">Dell T2 Windows 11 Home · <code>Q4_K_M</code> (<code>R10B</code> / <code>R10C</code> Wave 5)</h2>
+  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Dell T2 Windows 11 Home R10B and R10C Wave 5 Q4_K_M measurements" tabindex="0">
     <table class="data">
+      <caption>Dell T2 Windows 11 Home <code>Q4_K_M</code> throughput measurements (<code>R10C</code> <code>64K</code> rows reflect allocated context; prompt token count was not logged separately in the R10C summary).</caption>
       <thead>
         <tr>
           <th scope="col">Run / mode</th>
@@ -231,11 +232,45 @@
           <td class="wrap-cell"><strong>260/260 EXACT</strong> (<code>+6.8%</code> PF / <code>-3.6%</code> DC vs R8C <code>271.49</code>).</td>
         </tr>
         <tr>
+          <th scope="row"><code>v-ll-f16-64k</code> (R10C, ctx alloc.)</th>
+          <td><code>f16</code> · <code>64K ctx</code> · <code>lossless</code></td>
+          <td class="num">1,870.0</td>
+          <td class="num">152.16</td>
+          <td class="wrap-cell"><code>23.00 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>154.92</code>).</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>v-bal-q8-64k</code> (R10C, ctx alloc.)</th>
+          <td><code>q8_0</code> · <code>64K ctx</code> · <code>balanced</code></td>
+          <td class="num">2,749.9</td>
+          <td class="num">146.20</td>
+          <td class="wrap-cell"><code>23.04 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>147.45</code>).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B live vision and Windows stability summary" tabindex="0">
+    <table class="data">
+      <caption>Live vision &amp; host stability (<code>R10B</code> / <code>R10C</code> Wave 5)</caption>
+      <thead>
+        <tr>
+          <th scope="col">Check</th>
+          <th scope="col">Config</th>
+          <th scope="col">Measured result</th>
+          <th scope="col">Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row"><code>mmproj 224×224</code> (R10C)</th>
+          <td><code>BF16</code> live vision</td>
+          <td><strong>19 ms</strong> encode (<code>24.62 GiB</code> VRAM)</td>
+          <td class="wrap-cell">Prior R8C reference was <code>20 ms</code>.</td>
+        </tr>
+        <tr>
           <th scope="row">Windows stability</th>
-          <td><code>R10B</code> Wave 5</td>
-          <td class="num">20 ms vision (R8C)</td>
-          <td class="num">0 uncorr. WHEA 17</td>
-          <td class="wrap-cell"><code>6</code> corrected events (<code>UncorrectableErrorStatus=0x0</code>); flat <code>2,944 MiB</code> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">receipt</a>).</td>
+          <td><code>R10B</code> (<code>22/22</code>) / <code>R10C</code> (<code>6/6</code>)</td>
+          <td><strong>0 uncorrectable <code>WHEA 17</code></strong></td>
+          <td class="wrap-cell"><code>6</code> corrected in R10B (<code>UncorrectableErrorStatus=0x0</code>), <code>0</code> delta in R10C; flat <code>2,944 MiB</code> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">receipt</a>).</td>
         </tr>
       </tbody>
     </table>
@@ -329,6 +364,9 @@
             <tr><td><code>wide4</code> (260/260 exact)</td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>261.82</td></tr>
             <tr><td><code>wide2</code> (130/130 exact)</td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>175.10</td></tr>
             <tr><td><code>3148-tok</code> lossless <code>f16</code> <code>32K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>154.92</td></tr>
+            <tr><td><code>64K ctx</code> lossless <code>f16</code> (alloc.)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>152.16 (1,870.0 PF, 23.00 GiB)</td></tr>
+            <tr><td><code>64K ctx</code> balanced <code>q8_0</code> (alloc.)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>146.20 (2,749.9 PF, 23.04 GiB)</td></tr>
+            <tr><td>Live <code>mmproj 224×224</code> (<code>BF16</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>19 ms (24.62 GiB VRAM)</td></tr>
             <tr><td><code>3148-tok</code> lossless <code>f16</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>152.92</td></tr>
             <tr><td><code>3148-tok</code> balanced <code>f16</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>145.62</td></tr>
             <tr><td><code>3148-tok</code> balanced <code>q8_0</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>144.73</td></tr>
