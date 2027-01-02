@@ -1,0 +1,1048 @@
+/*
+ * ikc_hip_plugin.cpp — ARCANE_BACKEND_ABI_V1 plugin executing real IKC
+ * q8_0-planar (ikc:layout/q8_0-planar@1) quantized matvec on AMD HIP GPUs.
+ *
+ * Backend ID: "ikc_hip". Vendor query: ARCANE_VENDOR_AMD_HIP (3).
+ *
+ * Build (from repository root; produces libarcane_backend_hip.so per RFC §3.1):
+ *   hipcc -O2 -std=c++17 -fPIC -shared -lpthread \
+ *     -Iarcane/include/hybrid -Ispec/ikc/reference \
+ *     arcane/plugins/hybrid/ikc_hip_plugin.cpp -o libarcane_backend_hip.so
+ * Optional explicit targets (RDNA2/3/4 or CDNA, e.g. gfx90a, gfx1100, gfx1200):
+ *   --offload-arch=gfx1100,gfx1200
+ * The FP16 scale decoder is a bit-exact software IEEE-754 binary16->binary32
+ * helper (normals, subnormals, signed zero, +-Inf, quieted NaN with payload),
+ * using only uint32 bit operations so it behaves identically across RDNA2/3/4
+ * and CDNA without depending on native FP16 conversion instructions.
+ *
+ * Wire & manifest contract (identical to ref_ikc_cpu_plugin.c):
+ *   - q8_0-planar packed layer: [N][K] int8 codes at byte offset 0, then
+ *     [N][K/32] little-endian FP16 scales at byte offset N*K (K % 64 == 0),
+ *     packed from raw 34-byte Q8_0 blocks with ikc_q8_0_planar_pack().
+ *   - Optional ArcStageDesc.weight_manifest: 16-byte struct { uint32_t
+ *     struct_size (=16), magic ('IKCM' = 0x4D434B49), seed, reserved };
+ *     NULL manifest with weight_manifest_bytes == 0 uses seed 0. Non-NULL
+ *     manifest is validated via memcpy (unaligned pointers are legal) and its
+ *     seed XORs the deterministic per-layer generator seed. Built-in layer
+ *     weights are seeded by global layer index, hidden size and manifest seed,
+ *     byte-identical to ref_ikc_cpu_plugin.c.
+ *   - Wire dtype is FP32 (ARC_DT_FP32); KV pool dtype is BF16 or FP16 (16-bit
+ *     raw storage). KV pool layout, per-layer K/V observation writes, and
+ *     snapshot bytes/save/restore semantics match ref_ikc_cpu_plugin.c.
+ *
+ * Q4_K / xetile16_v0 integration point (RFC §5.3):
+ *   examples/ikc/cuda/xetile16_q4_k_gemv.cu is a dual nvcc/hipcc reference
+ *   consumer exporting `ikc_xetile16_q4_k_gemv_f32` (16x256 tiles, N % 16 == 0,
+ *   K % 256 == 0, 36 uint32 fields per tile per 16 lanes). It is wired below
+ *   under -DIKC_PLUGIN_ENABLE_XETILE16_Q4K as launch_xetile16_q4k_gemv(). It is
+ *   NOT advertised in supported_layouts_mask by this stage executor until a
+ *   stage descriptor selects that layout and the target HIP artifact passes
+ *   the offline IKC gates: `scan <hsaco> --profile amd-rocm` on compiled HSACO
+ *   (unsupported artifacts exit unsupported rather than passing), ISA/target
+ *   and loaded module hash evidence, `check-layout xetile16`, and
+ *   `check-oracle xetile16_q4_k_gemv_fp32_v0`. Offline IKC profile gating in
+ *   stage_open accepts ikc_profile == NULL/"" or "amd-rocm" and rejects foreign
+ *   profile names with ARC_UNSUPPORTED.
+ *
+ * Portability: this library depends only on HIP, libc and libpthread — zero
+ * oneAPI / SYCL / Level Zero dependency. Host binary `bin/arcane` never links
+ * HIP/ROCm; it loads this .so with dlopen(RTLD_NOW | RTLD_LOCAL) and dlsym
+ * "arcane_backend_get_v1".
+ */
+#define ARCANE_BACKEND_BUILD_PLUGIN
+#include "arcane_backend_abi.h"
+#include "ikc_q8_0_planar.h"
+
+#include <hip/hip_runtime.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(IKC_PLUGIN_ENABLE_XETILE16_Q4K)
+#include "../../../examples/ikc/cuda/xetile16_q4_k_gemv.cu"
+#endif
+
+#define IKC_HIP_BACKEND_NAME "ikc_hip"
+#define IKC_HIP_BACKEND_VERSION "ikc-hip-1.0"
+#define IKC_HIP_VENDOR_ENUM ARCANE_VENDOR_AMD_HIP
+#define IKC_HIP_MANIFEST_MAGIC 0x4D434B49u /* "IKCM" */
+#define IKC_HIP_MAX_HIDDEN 32768u
+#define IKC_HIP_MAX_DEVICES 64u
+#define IKC_HIP_MAX_KV_POOL_BYTES (UINT64_C(512) << 20)
+
+#define IKC_HIP_CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | \
+                      ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16)
+#define IKC_HIP_LAYOUTS (ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0) | \
+                         ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_ROW_MAJOR))
+
+typedef struct RefIkcWeightManifest {
+    uint32_t struct_size;
+    uint32_t magic;
+    uint32_t seed;
+    uint32_t reserved;
+} RefIkcWeightManifest;
+
+enum ObjKind { OBJ_DEVICE = 1, OBJ_STREAM, OBJ_EVENT, OBJ_BUFFER, OBJ_PIN, OBJ_POOL, OBJ_STAGE };
+
+typedef struct LayerPacked {
+    void *dev_packed; /* device [N][K] int8 codes, then [N][K/32] uint16 LE FP16 scales */
+    size_t bytes;
+} LayerPacked;
+
+typedef struct Object {
+    enum ObjKind kind;
+    uint64_t id, owner, bytes;
+    void *data;        /* OBJ_BUFFER: (possibly aligned) device pointer; OBJ_POOL: device pointer;
+                          OBJ_PIN: pinned host pointer */
+    void *alloc_base;  /* OBJ_BUFFER: base pointer returned by hipMalloc */
+    int dev_index;     /* physical HIP ordinal for this object and its siblings */
+    uint64_t vram_total;
+    hipStream_t stream;
+    hipEvent_t event;
+    void *scratch;     /* OBJ_STAGE: device FP32 ping-pong scratch */
+    uint64_t scratch_elems;
+    ArcStageDesc desc;
+    LayerPacked *layers;
+    uint32_t layer_count;
+    ArcKvPool pool;
+    uint32_t seed;
+    int recorded;
+    struct Object *next;
+} Object;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static Object *g_objects;
+static uint64_t g_next_token = UINT64_C(0x100000);
+static thread_local char g_error[256];
+
+/* Plugin-owned identity strings, valid until library unload. */
+static char g_dev_name[IKC_HIP_MAX_DEVICES][256];
+static char g_dev_bdf[IKC_HIP_MAX_DEVICES][64];
+static char g_dev_driver[IKC_HIP_MAX_DEVICES][64];
+static int g_dev_info_cached[IKC_HIP_MAX_DEVICES];
+
+static const char *last_error(void) {
+    return g_error[0] ? g_error : "";
+}
+
+static ArcStatus finish(ArcStatus st, const char *msg) {
+    if (st == ARC_OK) {
+        g_error[0] = '\0';
+    } else if (msg) {
+        snprintf(g_error, sizeof(g_error), "%s", msg);
+    } else {
+        snprintf(g_error, sizeof(g_error), "status %u", (unsigned)st);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return st;
+}
+
+/* Must be called with g_lock held. */
+static ArcStatus fail_hip(ArcStatus st, const char *op, hipError_t rc) {
+    snprintf(g_error, sizeof(g_error), "%s: %s", op, hipGetErrorString(rc));
+    pthread_mutex_unlock(&g_lock);
+    return st;
+}
+
+static ArcStatus status_for_hip(hipError_t rc) {
+    return rc == hipErrorOutOfMemory ? ARC_OOM : ARC_DRIVER;
+}
+
+#define LOCK() ((void)pthread_mutex_lock(&g_lock))
+#define FAIL(code, msg) return finish((code), (msg))
+#define DONE() return finish(ARC_OK, NULL)
+#define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
+#define HIP_CHECK(call) do { hipError_t _rc = (call); \
+    if (_rc != hipSuccess) return fail_hip(status_for_hip(_rc), #call, _rc); } while (0)
+
+static Object *lookup(uint64_t id, enum ObjKind kind) {
+    Object *o;
+    if (!id) return NULL;
+    for (o = g_objects; o; o = o->next)
+        if (o->id == id && o->kind == kind) return o;
+    return NULL;
+}
+
+/* Unregistered host buffers are caller-owned (pageable or pinned). Tracked pin
+ * allocations must be wholly contained and never partially overlapped. */
+static int valid_host_range(const void *ptr, uint64_t n) {
+    const Object *o;
+    uintptr_t p = (uintptr_t)ptr;
+    if (!ptr || !n || n > UINTPTR_MAX - p) return 0;
+    for (o = g_objects; o; o = o->next) {
+        uintptr_t base, end;
+        if (o->kind != OBJ_PIN) continue;
+        base = (uintptr_t)o->data;
+        end = base + o->bytes;
+        if (p >= base && p < end) return n <= end - p;
+        if (p < base && p + n > base) return 0;
+    }
+    return 1;
+}
+
+/* Drop the token once, but report the first failed release so the host
+ * can quarantine the library instead of unloading live resources. */
+static hipError_t free_object(Object *o) {
+    hipError_t first = hipSuccess;
+    auto release = [&](hipError_t rc) {
+        if (first == hipSuccess) first = rc;
+    };
+    Object **link = &g_objects;
+    uint32_t i;
+    while (*link && *link != o) link = &(*link)->next;
+    if (*link) *link = o->next;
+
+    if (o->kind == OBJ_STAGE) {
+        if (o->layers) {
+            for (i = 0; i < o->layer_count; ++i)
+                if (o->layers[i].dev_packed) release(hipFree(o->layers[i].dev_packed));
+            free(o->layers);
+        }
+        if (o->scratch) release(hipFree(o->scratch));
+    } else if (o->kind == OBJ_PIN) {
+        if (o->data) release(hipHostFree(o->data));
+    } else {
+        if (o->kind == OBJ_BUFFER) {
+            if (o->alloc_base) release(hipFree(o->alloc_base));
+        } else if (o->kind == OBJ_POOL) {
+            if (o->data) release(hipFree(o->data));
+        } else if (o->kind == OBJ_STREAM && o->stream) {
+            release(hipStreamDestroy(o->stream));
+        } else if (o->kind == OBJ_EVENT && o->event) {
+            release(hipEventDestroy(o->event));
+        }
+    }
+    free(o);
+    return first;
+}
+
+static ArcStatus release_object(Object *o) {
+    HIP_CHECK(hipSetDevice(o->dev_index));
+    hipError_t rc = free_object(o);
+    if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "resource release", rc);
+    DONE();
+}
+
+static uint64_t used_vram_for_index(int dev_index) {
+    uint64_t used = 0;
+    Object *o;
+    for (o = g_objects; o; o = o->next)
+        if (o->dev_index == dev_index &&
+            (o->kind == OBJ_BUFFER || o->kind == OBJ_POOL || o->kind == OBJ_STAGE) &&
+            o->bytes <= UINT64_MAX - used)
+            used += o->bytes;
+    return used;
+}
+
+static uint64_t available_vram(int dev_index, uint64_t vram_total) {
+    uint64_t used = used_vram_for_index(dev_index);
+    return used >= vram_total ? 0 : vram_total - used;
+}
+
+static Object *new_object(enum ObjKind kind, ArcDevice owner, int dev_index, uint64_t bytes) {
+    Object *o = (Object *)calloc(1, sizeof(*o));
+    if (!o) return NULL;
+    o->kind = kind;
+    o->owner = owner;
+    o->dev_index = dev_index;
+    o->bytes = bytes;
+    o->id = g_next_token++;
+    if (!o->id) o->id = g_next_token++;
+    o->next = g_objects;
+    g_objects = o;
+    return o;
+}
+
+/* ---------------- Device kernels ---------------- */
+
+/* Exact IEEE-754 binary16 (uint16 bits) -> binary32 float in pure uint32 math;
+ * identical behavior across RDNA2/3/4 and CDNA. */
+static __device__ __forceinline__ float ikc_fp16_bits_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (uint32_t)(h >> 10) & 0x1Fu;
+    uint32_t m = (uint32_t)h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            uint32_t e_shift = 113u;
+            while ((m & 0x400u) == 0u) { m <<= 1; --e_shift; }
+            bits = s | (e_shift << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+        if (m) bits |= 0x00400000u;
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    return __uint_as_float(bits);
+}
+
+/* Input and output buffers are distinct (caller ping-pongs between activation
+ * buffer and stage scratch). One thread computes y[r][n] with sequential
+ * k-ascending FP32 FMA accumulation. */
+static __global__ void ikc_q8_0_planar_gemv_f32_kernel(
+    const uint8_t *__restrict__ packed, const float *__restrict__ x,
+    float *__restrict__ y, int N, int K) {
+    const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int r = (int)blockIdx.y;
+    const int blocks_per_row = K >> 5;
+    if (n >= N) return;
+    const uint8_t *q_row = packed + (size_t)n * (size_t)K;
+    const uint8_t *sc_row = packed + (size_t)N * (size_t)K +
+                            (size_t)n * (size_t)blocks_per_row * IKC_Q8_0_PLANAR_SCALE_BYTES;
+    const float *x_row = x + (size_t)r * (size_t)K;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_row; ++b) {
+        const uint16_t hb = (uint16_t)((uint16_t)sc_row[2 * b] |
+                                      ((uint16_t)sc_row[2 * b + 1] << 8));
+        const float scale = ikc_fp16_bits_to_f32(hb);
+        const uint8_t *qb = q_row + (b << 5);
+        const float *xb = x_row + (b << 5);
+        #pragma unroll
+        for (int c = 0; c < 32; ++c) {
+            const float w = scale * (float)(int8_t)qb[c];
+            acc = fmaf(w, xb[c], acc);
+        }
+    }
+    y[(size_t)r * (size_t)N + (size_t)n] = acc;
+}
+
+/* Deterministic 16-bit K/V observations in the exact layout and XOR pattern of
+ * ref_ikc_cpu_plugin.c. */
+static __global__ void ikc_kv_observe_f32_kernel(
+    uint16_t *__restrict__ kv, const float *__restrict__ x,
+    uint64_t pool_bytes, uint64_t row_elems, uint64_t layer_off,
+    uint64_t slot, uint64_t kv_tokens, uint64_t position,
+    uint32_t rows, uint32_t hidden, uint32_t local_layer) {
+    const uint64_t total = (uint64_t)rows * row_elems;
+    const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t k_total_elems = pool_bytes / 4u;
+    uint64_t t, q, tok_base;
+    float xv;
+    uint16_t raw_f, kval, vval;
+    if (idx >= total) return;
+    t = idx / row_elems;
+    q = idx % row_elems;
+    tok_base = layer_off + ((slot * kv_tokens + position + t) * row_elems);
+    if (tok_base + q >= k_total_elems) return;
+    xv = x[(size_t)t * hidden + (size_t)(q % hidden)];
+    raw_f = (uint16_t)(__float_as_uint(xv) & 0xFFFFu);
+    kval = (uint16_t)(raw_f ^ (uint16_t)(0xA500u + local_layer * 131u + (uint32_t)q * 7u));
+    vval = (uint16_t)(raw_f ^ (uint16_t)(0x5A3Cu + (uint32_t)position + (uint32_t)t + (uint32_t)q * 13u));
+    kv[tok_base + q] = kval;
+    kv[k_total_elems + tok_base + q] = vval;
+}
+
+#if defined(IKC_PLUGIN_ENABLE_XETILE16_Q4K)
+/* Integration wrapper for examples/ikc/cuda/xetile16_q4_k_gemv.cu compiled by hipcc.
+ * Launch config required by the reference kernel: block multiple of 16. */
+static hipError_t launch_xetile16_q4k_gemv(const uint32_t *w_tiled_dw, const float *x,
+                                          float *y, int32_t N, int32_t K,
+                                          hipStream_t stream) {
+    const uint32_t block = 32u;
+    const uint32_t grid = ((uint32_t)N + block - 1u) / block;
+    ikc_xetile16_q4_k_gemv_f32<<<grid, block, 0, stream>>>(w_tiled_dw, x, y, N, K);
+    return hipGetLastError();
+}
+#endif
+
+/* ---------------- Host weight generation & validation (byte-identical to ref) ---------------- */
+
+static uint64_t mix64(uint64_t x) {
+    x += UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
+static uint8_t *build_packed_layer(uint32_t layer_idx, uint32_t hidden, uint32_t seed, size_t *bytes_out) {
+    static const uint16_t scale_choices[8] = {
+        0x2A00u, 0x2A40u, 0x2A80u, 0x2AC0u, 0x2B00u, 0x2B40u, 0x2B80u, 0x2BC0u
+    };
+    int32_t n = (int32_t)hidden, k = (int32_t)hidden;
+    size_t raw_bytes, packed_bytes, b, blocks;
+    uint8_t *raw = NULL, *packed = NULL;
+    uint64_t state = (uint64_t)layer_idx * UINT64_C(0x9E3779B1) ^
+                     ((uint64_t)hidden << 32) ^ ((uint64_t)seed << 1) ^ UINT64_C(0x51ED270B);
+
+    *bytes_out = 0;
+    if (!ikc_q8_0_planar_shape_valid(n, k) || hidden > IKC_HIP_MAX_HIDDEN) return NULL;
+    if (!ikc_q8_0_planar_packed_bytes(n, k, &packed_bytes)) return NULL;
+    blocks = packed_bytes / IKC_Q8_0_PLANAR_BLOCK_BYTES;
+    raw_bytes = blocks * IKC_Q8_0_PLANAR_BLOCK_BYTES;
+    raw = (uint8_t *)malloc(raw_bytes);
+    packed = (uint8_t *)malloc(packed_bytes);
+    if (!raw || !packed) { free(raw); free(packed); return NULL; }
+    for (b = 0; b < blocks; ++b) {
+        uint8_t *blk = raw + b * IKC_Q8_0_PLANAR_BLOCK_BYTES;
+        uint16_t sh;
+        int j;
+        state = mix64(state + b);
+        sh = scale_choices[state & 7u];
+        blk[0] = (uint8_t)(sh & 0xFFu);
+        blk[1] = (uint8_t)(sh >> 8);
+        for (j = 0; j < IKC_Q8_0_PLANAR_BLOCK_ELEMS; ++j) {
+            state = mix64(state + (uint64_t)j + 17u);
+            int code = (int)((state >> 32) % 9u) - 4;
+            blk[2 + j] = (uint8_t)(int8_t)code;
+        }
+    }
+    if (!ikc_q8_0_planar_pack(raw, packed, n, k)) {
+        free(raw);
+        free(packed);
+        return NULL;
+    }
+    free(raw);
+    *bytes_out = packed_bytes;
+    return packed;
+}
+
+static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out) {
+    RefIkcWeightManifest m;
+    *seed_out = 0;
+    if (!d->weight_manifest) return d->weight_manifest_bytes == 0;
+    if (d->weight_manifest_bytes != sizeof(m) ||
+        !valid_host_range(d->weight_manifest, sizeof(m))) return 0;
+    memcpy(&m, d->weight_manifest, sizeof(m)); /* unaligned-safe */
+    if (m.struct_size != sizeof(m) || m.magic != IKC_HIP_MANIFEST_MAGIC) return 0;
+    *seed_out = m.seed;
+    return 1;
+}
+
+static int valid_kv_desc(const ArcStageDesc *d, uint64_t *bytes_out) {
+    uint64_t factors[7], bytes = 1;
+    size_t i;
+    *bytes_out = 0;
+    if (!d || d->struct_size != sizeof(*d)) return 0;
+    if (!(d->layer_begin < d->layer_end) || !d->hidden || d->hidden > IKC_HIP_MAX_HIDDEN ||
+        d->hidden % IKC_Q8_0_PLANAR_K_MULTIPLE != 0 || !d->max_rows || !d->kv_heads ||
+        !d->head_dim || !d->slots || !d->kv_tokens) return 0;
+    if (d->kv_dtype != ARC_DT_BF16 && d->kv_dtype != ARC_DT_FP16) return 0;
+    if (d->wire_dtype != ARC_DT_FP32) return 0;
+    factors[0] = d->layer_end - d->layer_begin;
+    factors[1] = d->slots;
+    factors[2] = d->kv_tokens;
+    factors[3] = d->kv_heads;
+    factors[4] = d->head_dim;
+    factors[5] = 2u; /* 16-bit KV element bytes */
+    factors[6] = 2u; /* K and V planes */
+    for (i = 0; i < 7; ++i) {
+        if (factors[i] && bytes > IKC_HIP_MAX_KV_POOL_BYTES / factors[i]) return 0;
+        bytes *= factors[i];
+    }
+    *bytes_out = bytes;
+    return 1;
+}
+
+/* ---------------- Identity, device info & capabilities ---------------- */
+
+static int cache_device_strings(uint32_t index) {
+    hipDeviceProp_t prop;
+    char bdf[64];
+    int ver = 0;
+    if (index >= IKC_HIP_MAX_DEVICES) return 0;
+    if (hipGetDeviceProperties(&prop, (int)index) != hipSuccess) return 0;
+    if (hipDeviceGetPCIBusId(bdf, (int)sizeof(bdf), (int)index) != hipSuccess) return 0;
+    hipRuntimeGetVersion(&ver);
+    snprintf(g_dev_name[index], sizeof(g_dev_name[index]), "%s", prop.name);
+    snprintf(g_dev_bdf[index], sizeof(g_dev_bdf[index]), "%s", bdf);
+    snprintf(g_dev_driver[index], sizeof(g_dev_driver[index]), "hip-runtime-%d", ver);
+    g_dev_info_cached[index] = 1;
+    return 1;
+}
+
+static ArcStatus probe(uint32_t *count) {
+    int n = 0;
+    hipError_t rc;
+    LOCK();
+    REQUIRE(count);
+    rc = hipGetDeviceCount(&n);
+    if (rc == hipErrorNoDevice) {
+        *count = 0;
+        DONE();
+    }
+    if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipGetDeviceCount", rc);
+    if (n < 0) n = 0;
+    if ((uint32_t)n > IKC_HIP_MAX_DEVICES) FAIL(ARC_DRIVER, "too many HIP devices");
+    *count = (uint32_t)n;
+    DONE();
+}
+
+static ArcStatus device_info(uint32_t index, ArcDeviceInfo *out) {
+    hipDeviceProp_t prop;
+    int count = 0;
+    uint64_t bw_gbps;
+    LOCK();
+    REQUIRE(out && out->struct_size == sizeof(*out));
+    if (index >= IKC_HIP_MAX_DEVICES ||
+        hipGetDeviceCount(&count) != hipSuccess || index >= (uint32_t)(count < 0 ? 0 : count))
+        FAIL(ARC_INVALID, "device index out of range");
+    if (!g_dev_info_cached[index] && !cache_device_strings(index))
+        FAIL(ARC_DRIVER, "failed to read HIP device properties or PCI BDF");
+    if (hipGetDeviceProperties(&prop, (int)index) != hipSuccess)
+        FAIL(ARC_DRIVER, "hipGetDeviceProperties failed");
+    bw_gbps = (uint64_t)((double)prop.memoryClockRate * (double)prop.memoryBusWidth / 4.0e6);
+    out->device_index = index;
+    out->name = g_dev_name[index];
+    out->pci_bdf = g_dev_bdf[index];
+    out->driver_version = g_dev_driver[index];
+    out->backend_version = IKC_HIP_BACKEND_VERSION;
+    out->vram_total = (uint64_t)prop.totalGlobalMem;
+    out->vram_free = available_vram((int)index, out->vram_total);
+    out->vram_bandwidth_gbps = bw_gbps ? bw_gbps : 512u;
+    out->capability_flags = IKC_HIP_CAPS;
+    DONE();
+}
+
+/* ---------------- Device lifecycle ---------------- */
+
+static ArcStatus open_device(uint32_t index, ArcDevice *out) {
+    hipDeviceProp_t prop;
+    Object *o;
+    int count = 0;
+    LOCK();
+    REQUIRE(out);
+    if (index >= IKC_HIP_MAX_DEVICES ||
+        hipGetDeviceCount(&count) != hipSuccess || index >= (uint32_t)(count < 0 ? 0 : count))
+        FAIL(ARC_INVALID, "device index out of range");
+    HIP_CHECK(hipSetDevice((int)index));
+    HIP_CHECK(hipGetDeviceProperties(&prop, (int)index));
+    if (!g_dev_info_cached[index] && !cache_device_strings(index))
+        FAIL(ARC_DRIVER, "failed to cache HIP device identity strings");
+    o = new_object(OBJ_DEVICE, 0, (int)index, 0);
+    if (!o) FAIL(ARC_OOM, "device handle allocation failed");
+    o->vram_total = (uint64_t)prop.totalGlobalMem;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus close_device(ArcDevice dev) {
+    Object *o, *c;
+    LOCK();
+    o = lookup(dev, OBJ_DEVICE);
+    REQUIRE(o);
+    for (c = g_objects; c; c = c->next)
+        if (c->owner == dev) FAIL(ARC_INVALID, "device still has live child handles");
+    free_object(o);
+    DONE();
+}
+
+static ArcStatus mem_info(ArcDevice dev, uint64_t *total, uint64_t *free_bytes) {
+    Object *o;
+    LOCK();
+    o = lookup(dev, OBJ_DEVICE);
+    REQUIRE(o && total && free_bytes);
+    *total = o->vram_total;
+    *free_bytes = available_vram(o->dev_index, o->vram_total);
+    DONE();
+}
+
+/* ---------------- Memory & pinned host memory ---------------- */
+
+static ArcStatus allocate(ArcDevice dev, uint64_t bytes, uint64_t alignment, ArcBuffer *out) {
+    Object *owner, *o;
+    uint64_t alloc_bytes, align, addr, base_addr;
+    void *base = NULL, *aligned = NULL;
+    LOCK();
+    owner = lookup(dev, OBJ_DEVICE);
+    REQUIRE(owner && out && bytes > 0);
+    REQUIRE(!alignment || !(alignment & (alignment - 1)));
+    if (alignment > (UINT64_C(1) << 30)) FAIL(ARC_INVALID, "alignment exceeds 1 GiB");
+    if (bytes > owner->vram_total || bytes > available_vram(owner->dev_index, owner->vram_total))
+        FAIL(ARC_OOM, "device VRAM exhausted or request exceeds total VRAM");
+    align = alignment < 256u ? 256u : alignment; /* hipMalloc guarantees >= 256-byte alignment */
+    alloc_bytes = bytes + align;
+    if (alloc_bytes < bytes || alloc_bytes > SIZE_MAX)
+        FAIL(ARC_OOM, "buffer size overflow");
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    {
+        hipError_t rc = hipMalloc(&base, (size_t)alloc_bytes);
+        if (rc != hipSuccess) return fail_hip(status_for_hip(rc), "hipMalloc", rc);
+    }
+    base_addr = (uint64_t)(uintptr_t)base;
+    addr = (base_addr + (align - 1u)) & ~(align - 1u);
+    aligned = (void *)(uintptr_t)addr;
+    if (hipMemset(aligned, 0, (size_t)bytes) != hipSuccess) {
+        hipFree(base);
+        FAIL(ARC_DRIVER, "hipMemset failed");
+    }
+    o = new_object(OBJ_BUFFER, dev, owner->dev_index, bytes);
+    if (!o) {
+        hipFree(base);
+        FAIL(ARC_OOM, "buffer handle allocation failed");
+    }
+    o->data = aligned;
+    o->alloc_base = base;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus deallocate(ArcDevice dev, ArcBuffer buf) {
+    Object *o;
+    LOCK();
+    o = lookup(buf, OBJ_BUFFER);
+    REQUIRE(o && o->owner == dev);
+    return release_object(o);
+}
+
+static ArcStatus pin_alloc(ArcDevice dev, uint64_t bytes, void **out) {
+    Object *owner, *o;
+    void *ptr = NULL;
+    LOCK();
+    owner = lookup(dev, OBJ_DEVICE);
+    REQUIRE(owner && out && bytes > 0);
+    if (bytes > (uint64_t)PTRDIFF_MAX) FAIL(ARC_OOM, "pin size exceeds host address space");
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    {
+        hipError_t rc = hipHostMalloc(&ptr, (size_t)bytes, hipHostMallocDefault);
+        if (rc != hipSuccess) return fail_hip(status_for_hip(rc), "hipHostMalloc", rc);
+    }
+    memset(ptr, 0, (size_t)bytes);
+    o = new_object(OBJ_PIN, dev, owner->dev_index, bytes);
+    if (!o) { hipHostFree(ptr); FAIL(ARC_OOM, "pin handle allocation failed"); }
+    o->data = ptr;
+    *out = ptr;
+    DONE();
+}
+
+static ArcStatus pin_free(ArcDevice dev, void *ptr) {
+    Object *o;
+    LOCK();
+    REQUIRE(ptr != NULL);
+    for (o = g_objects; o; o = o->next)
+        if (o->kind == OBJ_PIN && o->owner == dev && o->data == ptr) {
+            return release_object(o);
+        }
+    FAIL(ARC_INVALID, "pointer is not an owned pinned allocation base");
+}
+
+/* ---------------- Streams & events ---------------- */
+
+static ArcStatus stream_create(ArcDevice dev, ArcStream *out) {
+    Object *owner, *o;
+    hipStream_t stream = NULL;
+    LOCK();
+    owner = lookup(dev, OBJ_DEVICE);
+    REQUIRE(owner && out);
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    HIP_CHECK(hipStreamCreate(&stream));
+    o = new_object(OBJ_STREAM, dev, owner->dev_index, 0);
+    if (!o) { hipStreamDestroy(stream); FAIL(ARC_OOM, "stream handle allocation failed"); }
+    o->stream = stream;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus event_create(ArcDevice dev, ArcEvent *out) {
+    Object *owner, *o;
+    hipEvent_t event = NULL;
+    LOCK();
+    owner = lookup(dev, OBJ_DEVICE);
+    REQUIRE(owner && out);
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    HIP_CHECK(hipEventCreate(&event));
+    o = new_object(OBJ_EVENT, dev, owner->dev_index, 0);
+    if (!o) { hipEventDestroy(event); FAIL(ARC_OOM, "event handle allocation failed"); }
+    o->event = event;
+    o->recorded = 0;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus destroy_simple(uint64_t id, enum ObjKind kind) {
+    Object *o, *c;
+    LOCK();
+    o = lookup(id, kind);
+    REQUIRE(o);
+    if (kind == OBJ_POOL)
+        for (c = g_objects; c; c = c->next)
+            if (c->kind == OBJ_STAGE && c->pool == id)
+                FAIL(ARC_INVALID, "KV pool still borrowed by a stage");
+    return release_object(o);
+}
+
+static ArcStatus stream_destroy(ArcStream s) { return destroy_simple(s, OBJ_STREAM); }
+static ArcStatus event_destroy(ArcEvent e) { return destroy_simple(e, OBJ_EVENT); }
+static ArcStatus pool_destroy(ArcKvPool p) { return destroy_simple(p, OBJ_POOL); }
+
+static ArcStatus event_record(ArcStream stream, ArcEvent event) {
+    Object *s, *e;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(s && e && s->owner == e->owner);
+    HIP_CHECK(hipEventRecord(e->event, s->stream));
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
+    Object *s, *e;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(s && e && s->owner == e->owner && e->recorded);
+    HIP_CHECK(hipStreamWaitEvent(s->stream, e->event, 0));
+    DONE();
+}
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void sleep_ns(uint64_t ns) {
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ns / UINT64_C(1000000000));
+    req.tv_nsec = (long)(ns % UINT64_C(1000000000));
+    while (nanosleep(&req, &rem) != 0) req = rem;
+}
+
+static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
+    Object *e;
+    hipError_t rc;
+    uint64_t start, deadline = UINT64_MAX;
+    LOCK();
+    e = lookup(event, OBJ_EVENT);
+    REQUIRE(e && e->recorded);
+    if (timeout_ns == UINT64_MAX) {
+        rc = hipEventSynchronize(e->event);
+        if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipEventSynchronize", rc);
+        DONE();
+    }
+    start = monotonic_ns();
+    deadline = timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
+    for (;;) {
+        rc = hipEventQuery(e->event);
+        if (rc == hipSuccess) DONE();
+        if (rc != hipErrorNotReady) return fail_hip(ARC_DRIVER, "hipEventQuery", rc);
+        if (monotonic_ns() >= deadline) FAIL(ARC_TIMEOUT, "event wait timed out");
+        sleep_ns(UINT64_C(200000)); /* 0.2 ms backoff */
+    }
+}
+
+static ArcStatus synchronize(ArcStream stream, uint64_t timeout_ns) {
+    Object *s;
+    hipError_t rc;
+    uint64_t start, deadline = UINT64_MAX;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    REQUIRE(s);
+    if (timeout_ns == UINT64_MAX) {
+        rc = hipStreamSynchronize(s->stream);
+        if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipStreamSynchronize", rc);
+        DONE();
+    }
+    start = monotonic_ns();
+    deadline = timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
+    for (;;) {
+        rc = hipStreamQuery(s->stream);
+        if (rc == hipSuccess) DONE();
+        if (rc != hipErrorNotReady) return fail_hip(ARC_DRIVER, "hipStreamQuery", rc);
+        if (monotonic_ns() >= deadline) FAIL(ARC_TIMEOUT, "stream synchronize timed out");
+        sleep_ns(UINT64_C(200000));
+    }
+}
+
+/* ---------------- Asynchronous DMA ---------------- */
+
+static ArcStatus copy_dma(ArcStream stream, ArcBuffer buf, void *host_dst, const void *host_src,
+                          uint64_t bytes, ArcEvent done, hipMemcpyKind dir) {
+    Object *s, *b, *e;
+    const void *src = host_src;
+    void *dst = host_dst;
+    hipError_t rc;
+    LOCK();
+    s = lookup(stream, OBJ_STREAM);
+    b = lookup(buf, OBJ_BUFFER);
+    e = lookup(done, OBJ_EVENT);
+    REQUIRE(s && b && e && s->owner == b->owner && s->owner == e->owner);
+    if (dir == hipMemcpyHostToDevice) {
+        REQUIRE(host_src && bytes > 0 && bytes <= b->bytes && valid_host_range(host_src, bytes));
+        dst = b->data;
+    } else {
+        REQUIRE(host_dst && bytes > 0 && bytes <= b->bytes && valid_host_range(host_dst, bytes));
+        src = b->data;
+    }
+    rc = hipMemcpyAsync(dst, src, (size_t)bytes, dir, s->stream);
+    if (rc != hipSuccess) return fail_hip(status_for_hip(rc), "hipMemcpyAsync", rc);
+    rc = hipEventRecord(e->event, s->stream);
+    if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipEventRecord after DMA", rc);
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus h2d(ArcStream s, ArcBuffer b, const void *p, uint64_t n, ArcEvent e) {
+    return copy_dma(s, b, NULL, p, n, e, hipMemcpyHostToDevice);
+}
+static ArcStatus d2h(ArcStream s, void *p, ArcBuffer b, uint64_t n, ArcEvent e) {
+    return copy_dma(s, b, p, NULL, n, e, hipMemcpyDeviceToHost);
+}
+
+/* ---------------- KV pool & snapshot extension ---------------- */
+
+static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool *out) {
+    Object *owner, *o;
+    uint64_t bytes;
+    uint32_t seed = 0;
+    void *ptr = NULL;
+    LOCK();
+    owner = lookup(dev, OBJ_DEVICE);
+    REQUIRE(owner && out && d);
+    if (!valid_kv_desc(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
+    if (!valid_manifest(d, &seed)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (bytes > available_vram(owner->dev_index, owner->vram_total))
+        FAIL(ARC_OOM, "insufficient free VRAM for KV pool");
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    {
+        hipError_t rc = hipMalloc(&ptr, (size_t)bytes);
+        if (rc != hipSuccess) return fail_hip(status_for_hip(rc), "hipMalloc KV pool", rc);
+    }
+    if (hipMemset(ptr, 0, (size_t)bytes) != hipSuccess) {
+        hipFree(ptr);
+        FAIL(ARC_DRIVER, "hipMemset KV pool failed");
+    }
+    o = new_object(OBJ_POOL, dev, owner->dev_index, bytes);
+    if (!o) { hipFree(ptr); FAIL(ARC_OOM, "KV pool handle allocation failed"); }
+    o->data = ptr;
+    o->desc = *d;
+    o->desc.weight_manifest = NULL;
+    o->seed = seed;
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus snap_bytes(ArcKvPool pool, uint64_t *out) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && out);
+    *out = o->bytes;
+    DONE();
+}
+
+static ArcStatus snap_save(ArcKvPool pool, void *dst, uint64_t bytes) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && bytes == o->bytes && valid_host_range(dst, bytes));
+    HIP_CHECK(hipSetDevice(o->dev_index));
+    HIP_CHECK(hipMemcpyAsync(dst, o->data, (size_t)bytes, hipMemcpyDeviceToHost, (hipStream_t)0));
+    HIP_CHECK(hipStreamSynchronize((hipStream_t)0));
+    DONE();
+}
+
+static ArcStatus snap_restore(ArcKvPool pool, const void *src, uint64_t bytes) {
+    Object *o;
+    LOCK();
+    o = lookup(pool, OBJ_POOL);
+    REQUIRE(o && bytes == o->bytes && valid_host_range(src, bytes));
+    HIP_CHECK(hipSetDevice(o->dev_index));
+    HIP_CHECK(hipMemcpyAsync(o->data, src, (size_t)bytes, hipMemcpyHostToDevice, (hipStream_t)0));
+    HIP_CHECK(hipStreamSynchronize((hipStream_t)0));
+    DONE();
+}
+
+/* ---------------- Stage open, close & forward ---------------- */
+
+static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *out) {
+    Object *owner, *pool, *o;
+    const ArcStageDesc *d;
+    size_t layer_bytes, scratch_bytes;
+    uint32_t i, count, seed = 0;
+    uint64_t kv_bytes;
+    LOCK();
+    REQUIRE(out && args && args->struct_size == sizeof(*args));
+    owner = lookup(dev, OBJ_DEVICE);
+    d = args->desc;
+    pool = lookup(args->kv_pool, OBJ_POOL);
+    REQUIRE(owner && pool && pool->owner == dev && d && d->struct_size == sizeof(*d));
+    if (!valid_kv_desc(d, &kv_bytes))
+        FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
+    if (!valid_manifest(d, &seed)) FAIL(ARC_INVALID, "invalid weight manifest");
+    /* IKC offline profile gate: NULL/empty uses the default q8_0-planar stage path;
+     * an explicit offline profile must target AMD ROCm/HIP (amd-rocm). */
+    if (args->ikc_profile && args->ikc_profile[0] &&
+        strcmp(args->ikc_profile, "amd-rocm") != 0)
+        FAIL(ARC_UNSUPPORTED, "ikc_profile is not amd-rocm");
+    if (d->model_family != pool->desc.model_family || d->layer_begin != pool->desc.layer_begin ||
+        d->layer_end != pool->desc.layer_end || d->hidden != pool->desc.hidden ||
+        d->max_rows != pool->desc.max_rows || d->slots != pool->desc.slots ||
+        d->kv_tokens != pool->desc.kv_tokens || d->kv_heads != pool->desc.kv_heads ||
+        d->head_dim != pool->desc.head_dim || d->kv_dtype != pool->desc.kv_dtype ||
+        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed)
+        FAIL(ARC_INVALID, "stage descriptor does not match KV pool descriptor");
+
+    count = d->layer_end - d->layer_begin;
+    if (!ikc_q8_0_planar_packed_bytes((int32_t)d->hidden, (int32_t)d->hidden, &layer_bytes))
+        FAIL(ARC_INVALID, "invalid q8_0-planar weight dimensions");
+    if ((uint64_t)d->max_rows > (uint64_t)SIZE_MAX / ((uint64_t)d->hidden * sizeof(float)))
+        FAIL(ARC_OOM, "stage activation scratch overflow");
+    scratch_bytes = (size_t)((uint64_t)d->max_rows * d->hidden * sizeof(float));
+    if (layer_bytes > UINT64_MAX / count || (uint64_t)layer_bytes * count > SIZE_MAX - scratch_bytes)
+        FAIL(ARC_OOM, "stage weight byte count overflow");
+    {
+        uint64_t total_needed = (uint64_t)layer_bytes * count + (uint64_t)scratch_bytes;
+        if (total_needed > available_vram(owner->dev_index, owner->vram_total))
+            FAIL(ARC_OOM, "insufficient VRAM for stage weights and scratch");
+    }
+
+    HIP_CHECK(hipSetDevice(owner->dev_index));
+    o = new_object(OBJ_STAGE, dev, owner->dev_index, (uint64_t)layer_bytes * count + scratch_bytes);
+    if (!o) FAIL(ARC_OOM, "stage handle allocation failed");
+    o->layers = (LayerPacked *)calloc(count, sizeof(LayerPacked));
+    if (!o->layers) { free_object(o); FAIL(ARC_OOM, "stage layer table allocation failed"); }
+    if (hipMalloc(&o->scratch, scratch_bytes) != hipSuccess) {
+        free_object(o);
+        FAIL(ARC_OOM, "stage scratch hipMalloc failed");
+    }
+    o->scratch_elems = (uint64_t)d->max_rows * d->hidden;
+    o->layer_count = count;
+    o->desc = *d;
+    o->desc.weight_manifest = NULL;
+    o->pool = pool->id;
+    o->seed = seed;
+
+    for (i = 0; i < count; ++i) {
+        size_t bytes = 0;
+        uint8_t *packed = build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes);
+        if (!packed || bytes != layer_bytes) {
+            free(packed);
+            free_object(o);
+            FAIL(ARC_OOM, "q8_0 planar weight generation failed");
+        }
+        void *dev_ptr = NULL;
+        hipError_t rc = hipMalloc(&dev_ptr, layer_bytes);
+        if (rc == hipSuccess)
+            rc = hipMemcpy(dev_ptr, packed, layer_bytes, hipMemcpyHostToDevice);
+        free(packed);
+        if (rc != hipSuccess) {
+            if (dev_ptr) hipFree(dev_ptr);
+            free_object(o);
+            FAIL(ARC_OOM, "stage weight hipMalloc/hipMemcpy failed");
+        }
+        o->layers[i].dev_packed = dev_ptr;
+        o->layers[i].bytes = layer_bytes;
+    }
+    *out = o->id;
+    DONE();
+}
+
+static ArcStatus stage_close(ArcStage s) { return destroy_simple(s, OBJ_STAGE); }
+
+static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t rows,
+                               uint32_t slot, uint64_t position, ArcStream stream, ArcEvent done) {
+    Object *o, *b, *s, *e, *pool;
+    const ArcStageDesc *d;
+    size_t count;
+    uint8_t *in_ptr, *out_ptr, *scratch_ptr;
+    LOCK();
+    o = lookup(stage, OBJ_STAGE);
+    b = lookup(activations, OBJ_BUFFER);
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(done, OBJ_EVENT);
+    pool = lookup(o ? o->pool : 0, OBJ_POOL);
+    REQUIRE(o && b && s && e && pool);
+    REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
+    d = &o->desc;
+    if (d->wire_dtype != ARC_DT_FP32) FAIL(ARC_INVALID, "stage wire_dtype must be FP32");
+    if (!d->hidden || d->hidden % IKC_Q8_0_PLANAR_K_MULTIPLE != 0 || d->hidden > IKC_HIP_MAX_HIDDEN)
+        FAIL(ARC_INVALID, "hidden_size must be a multiple of 64");
+    if (!rows || rows > d->max_rows) FAIL(ARC_INVALID, "rows out of [1, max_rows] bounds");
+    if (slot >= d->slots) FAIL(ARC_INVALID, "slot out of bounds");
+    if (position > d->kv_tokens || rows > d->kv_tokens - position)
+        FAIL(ARC_INVALID, "position + rows exceeds kv_tokens bounds");
+    if ((uint64_t)rows * d->hidden > SIZE_MAX / sizeof(float))
+        FAIL(ARC_INVALID, "activation byte count overflow");
+    count = (size_t)rows * (size_t)d->hidden;
+    if (b->bytes < count * sizeof(float))
+        FAIL(ARC_INVALID, "activation buffer smaller than rows*hidden*4");
+    if ((uint64_t)rows * d->hidden > o->scratch_elems)
+        FAIL(ARC_INVALID, "stage scratch capacity exceeded");
+
+    HIP_CHECK(hipSetDevice(s->dev_index));
+    scratch_ptr = (uint8_t *)o->scratch;
+    in_ptr = (uint8_t *)b->data;
+    out_ptr = scratch_ptr;
+
+    for (uint32_t l = 0; l < o->layer_count; ++l) {
+        const uint32_t n = d->hidden;
+        const uint32_t block = 128u;
+        const uint32_t gx = (n + block - 1u) / block;
+        dim3 grid(gx, rows);
+        ikc_q8_0_planar_gemv_f32_kernel<<<grid, block, 0, s->stream>>>(
+            (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
+        hipError_t lrc = hipGetLastError();
+        if (lrc != hipSuccess) {
+            (void)hipStreamSynchronize(s->stream);
+            FAIL(ARC_KERNEL, hipGetErrorString(lrc));
+        }
+
+        const uint64_t row_elems = (uint64_t)d->kv_heads * d->head_dim;
+        const uint64_t layer_off = (uint64_t)l * d->slots * d->kv_tokens * row_elems;
+        const uint64_t kv_items = (uint64_t)rows * row_elems;
+        const uint32_t kv_block = 256u;
+        const uint32_t kv_grid = (uint32_t)((kv_items + kv_block - 1u) / kv_block);
+        ikc_kv_observe_f32_kernel<<<kv_grid, kv_block, 0, s->stream>>>(
+            (uint16_t *)pool->data, (const float *)out_ptr, pool->bytes, row_elems, layer_off,
+            (uint64_t)slot, d->kv_tokens, position, rows, d->hidden, l);
+        lrc = hipGetLastError();
+        if (lrc != hipSuccess) {
+            (void)hipStreamSynchronize(s->stream);
+            FAIL(ARC_KERNEL, hipGetErrorString(lrc));
+        }
+
+        in_ptr = out_ptr;
+        out_ptr = (out_ptr == scratch_ptr) ? (uint8_t *)b->data : scratch_ptr;
+    }
+    if (in_ptr != (uint8_t *)b->data) {
+        HIP_CHECK(hipMemcpyAsync(b->data, in_ptr, count * sizeof(float),
+                                 hipMemcpyDeviceToDevice, s->stream));
+    }
+    HIP_CHECK(hipEventRecord(e->event, s->stream));
+    e->recorded = 1;
+    DONE();
+}
+
+static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *bytes) {
+    static const ArcKvSnapshotV1 snapshots = {
+        sizeof(ArcKvSnapshotV1), ARCANE_BACKEND_ABI_V1, snap_bytes, snap_save, snap_restore
+    };
+    static const uint32_t vendor = IKC_HIP_VENDOR_ENUM;
+    static const uint64_t caps = IKC_HIP_CAPS;
+    static const uint64_t layouts = IKC_HIP_LAYOUTS;
+    const void *src = NULL;
+    uint32_t n = 0;
+    LOCK();
+    REQUIRE(lookup(dev, OBJ_DEVICE) && key && bytes);
+    if (strcmp(key, "vendor") == 0) { src = &vendor; n = sizeof(vendor); }
+    else if (strcmp(key, "capability_flags") == 0) { src = &caps; n = sizeof(caps); }
+    else if (strcmp(key, "supported_layouts_mask") == 0) { src = &layouts; n = sizeof(layouts); }
+    else if (strcmp(key, "kv_snapshot_v1") == 0) { src = &snapshots; n = sizeof(snapshots); }
+    else FAIL(ARC_UNSUPPORTED, "unknown capability key");
+    if (value && *bytes < n) {
+        *bytes = n;
+        FAIL(ARC_INVALID, "short capability buffer");
+    }
+    *bytes = n;
+    if (value) memcpy(value, src, n);
+    DONE();
+}
+
+static const ArcBackendV1 g_table = {
+    ARCANE_BACKEND_ABI_V1, sizeof(ArcBackendV1), IKC_HIP_BACKEND_NAME,
+    probe, device_info, open_device, close_device, mem_info, allocate, deallocate,
+    pin_alloc, pin_free, h2d, d2h, stream_create, stream_destroy, event_create,
+    event_destroy, event_record, stream_wait_event, event_wait, synchronize,
+    kv_pool_create, pool_destroy, stage_open, stage_close, stage_forward, query, last_error
+};
+
+ARCANE_BACKEND_EXPORT const ArcBackendV1 *arcane_backend_get_v1(uint32_t requested_abi) {
+    return requested_abi == ARCANE_BACKEND_ABI_V1 ? &g_table : NULL;
+}
