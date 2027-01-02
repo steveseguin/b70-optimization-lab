@@ -1470,7 +1470,7 @@ public:
     }
     bool supports_host_prefill() const override { return vision_ || hc.active(hc_wide_slots()); }
     int supports_host_cache() const override { return hc.active(hc_wide_slots()) && !swa_ring_.active ? 1 : 0; }
-    size_t min_uncommitted_kv_bytes_per_rank([[maybe_unused]] size_t rank = 0) const override {
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (rank != 0 || vmm_groups.empty()) return 0;
         const size_t rows = static_cast<size_t>(std::max(1, std::min(slot_ctx, 256)));
