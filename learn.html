@@ -34,7 +34,7 @@
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to run local AI on Intel Arc","description":"Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.","url":"https://neural.download/learn.html","dateModified":"2026-12-23","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to run local AI on Intel Arc","description":"Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.","url":"https://neural.download/learn.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <link rel="stylesheet" href="site.css">
 </head>
@@ -56,7 +56,7 @@
     <p class="eyebrow">Learn hub · Intel Arc Pro B70</p>
     <h1>What sets your tokens per second?</h1>
     <p>Reading a document and writing a reply put different demands on your GPU. Learn how to measure both and choose an Arcane setup for your workload.</p>
-    <div class="actions"><a href="#setup">Explore 13 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
+    <div class="actions"><a href="#setup">Explore 17 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
   </div>
   <figure class="sample">
     <p class="eyebrow">Arcane · Decode in tok/s</p>
@@ -83,6 +83,8 @@
     <a href="learn/speculative-methods.html#sampling">Repeatable random answers</a>
     <a href="learn/models.html#multimodal">Pictures, video and audio</a>
     <a href="guides.html#api">Connect your apps</a>
+    <a href="learn/windows-quickstart-ui.html">Run natively on Windows 11</a>
+    <a href="learn/hybrid-multi-gpu-p2p.html">Pool mixed GPUs &amp; P2P</a>
   </div>
 </section>
 
@@ -171,6 +173,32 @@
       <span class="gc-n">Guide 10b</span>
       <h3>Host stability</h3>
       <span class="gc-body">Separate memory pressure, hardware errors and driver faults using the logs.</span>
+    </a>
+  </div>
+</section>
+
+<section class="shelf" aria-labelledby="win11-agents-hybrid">
+  <h2 id="win11-agents-hybrid">Windows, apps and mixed GPUs</h2>
+  <div class="guide-cards">
+    <a class="guide-card" href="learn/windows-quickstart-ui.html">
+      <span class="gc-n">Guide 12</span>
+      <h3>Windows 11 quick start &amp; /ui</h3>
+      <span class="gc-body">Run GGUF models on Intel Arc with no WSL2, oneAPI or Python install. Verify checksums, launch <code>arcane-serve.cmd</code> and check <code>/ui</code>.</span>
+    </a>
+    <a class="guide-card" href="learn/windows-ajax-9b-odysseus.html">
+      <span class="gc-n">Guide 11</span>
+      <h3>Ajax-9B &amp; Odysseus on Windows 11</h3>
+      <span class="gc-body">Load all three Ajax-9B files with <code>--lora</code> and <code>--vision</code>, then connect Docker Odysseus using <code>--auth-token-file</code>.</span>
+    </a>
+    <a class="guide-card" href="learn/connect-agents-and-ssn.html">
+      <span class="gc-n">Guide 13</span>
+      <h3>Coding agents &amp; Social Stream Ninja</h3>
+      <span class="gc-body">Point Claude Code, Codex CLI, OpenCode, Cline, Odysseus, Ollama apps and OBS overlays at one local port 8001 server.</span>
+    </a>
+    <a class="guide-card" href="learn/hybrid-multi-gpu-p2p.html">
+      <span class="gc-n">Guide 14</span>
+      <h3>Hybrid GPU pooling &amp; P2P</h3>
+      <span class="gc-body">Experimental: pool Intel B70 and AMD RX 9060 XT, or share a home GPU with a laptop via <code>arcane_p2p_bridge.py</code>.</span>
     </a>
   </div>
 </section>

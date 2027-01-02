@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid multi-vendor GPU pooling &amp; P2P — neural.download</title>
+<meta name="description" content="Experimental: pool an Intel Arc Pro B70 and AMD Radeon RX 9060 XT (2–8% faster on models that already fit, 48 GiB combined pool) via arcane_hybrid_run, or share a home GPU with tools/arcane_p2p_bridge.py.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/hybrid-multi-gpu-p2p.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/hybrid-multi-gpu-p2p.html">
+<meta property="og:title" content="Hybrid multi-vendor GPU pooling &amp; P2P — neural.download">
+<meta property="og:description" content="Experimental: pool an Intel Arc Pro B70 and AMD Radeon RX 9060 XT (2–8% faster on models that already fit, 48 GiB combined pool) via arcane_hybrid_run, or share a home GPU with tools/arcane_p2p_bridge.py.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/hybrid-multi-gpu-p2p.html">
+<meta name="twitter:title" content="Hybrid multi-vendor GPU pooling &amp; P2P — neural.download">
+<meta name="twitter:description" content="Experimental: pool an Intel Arc Pro B70 and AMD Radeon RX 9060 XT (2–8% faster on models that already fit, 48 GiB combined pool) via arcane_hybrid_run, or share a home GPU with tools/arcane_p2p_bridge.py.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Hybrid multi-vendor GPU pooling & P2P","description":"Experimental: pool an Intel Arc Pro B70 and AMD Radeon RX 9060 XT (2–8% faster on models that already fit, 48 GiB combined pool) via arcane_hybrid_run, or share a home GPU with tools/arcane_p2p_bridge.py.","url":"https://neural.download/learn/hybrid-multi-gpu-p2p.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Hybrid multi-vendor GPU pooling & P2P","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Hybrid multi-vendor GPU pooling & P2P","item":"https://neural.download/learn/hybrid-multi-gpu-p2p.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 14 <span>/</span> Experimental · Hybrid &amp; P2P</p>
+  <h1>Hybrid multi-vendor GPU pooling &amp; P2P</h1>
+  <p><strong>Experimental:</strong> pooling an Intel Arc Pro B70 and an AMD RX 9060 XT runs <strong>2–8% faster</strong> on models that already fit one card and forms a <strong>48 GiB</strong> combined memory pool (not yet published on a model requiring both). It uses <code>arcane_hybrid_run</code>, not the normal server. Below, you can also share a home GPU with a laptop via <code>tools/arcane_p2p_bridge.py</code>.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#pool">1. What pooling gives you</a>
+    <a href="#receipts">2. Measured Win11 results</a>
+    <a href="#p2p">3. Remote access (ninja-p2p)</a>
+    <a href="#caveats">4. Privacy &amp; safety rules</a>
+    <a href="#engineering-notes">5. Engineering notes</a>
+  </aside>
+  <article class="prose">
+  <div class="metrics">
+    <div class="metric"><b>2–8%</b><span>Faster on models that already fit</span></div>
+    <div class="metric"><b>48</b><span>GiB combined B70 + AMD pool</span></div>
+    <div class="metric"><b>38.95</b><span>tok/s Qwen3-8B · 24/24 exact</span></div>
+    <div class="metric"><b>26.35</b><span>tok/s 30B MoE · 24/24 exact</span></div>
+  </div>
+
+  <aside class="callout warn"><strong class="tag">Experimental runner</strong>
+    <p>Multi-vendor pooling runs through the standalone <code>arcane_hybrid_run</code> binary (<code>tools/hybrid/arcane_hybrid_run.cpp</code>), <strong>not</strong> the normal <code>arcane-serve.cmd</code> / <code>universal_server.py</code> server. Both tested models fit on a single 32 GiB B70; no receipt is published yet for a model requiring both cards' combined 48 GiB pool.</p>
+  </aside>
+
+  <figure class="chart">
+    <img src="assets/guide-hybrid-multivendor-flow.jpg" alt="Diagram of Arcane hybrid multi-vendor GPU pooling uniting an Intel Arc Pro B70 (32 GB VRAM) and an AMD Radeon RX 9060 XT (16 GB VRAM) into a 48 GB Windows 11 pipeline via a 46 microsecond IKC ABI boundary hop." width="1344" height="756">
+    <figcaption>One Windows 11 process pooling Intel Arc Pro B70 (layers 0–33) with AMD Radeon RX 9060 XT (layers 34–35 + <code>lm_head</code>) through the pure OpenCL 1.2 <a href="../ikc/">IKC ABI</a>.</figcaption>
+  </figure>
+
+  <h2 id="pool">1. What pooling gives you (IKC ABI)</h2>
+  <p>Instead of requiring identical cards for tensor parallelism, Arcane's experimental hybrid runtime assigns contiguous layer ranges across vendors using dynamic plugins behind one vendor-neutral MIT-0 C ABI (<a href="../ikc/">IKC v2</a>). Only the compact boundary hidden state crosses PCIe between stages (measured at <strong>46 µs</strong> on the initial B70 + AMD bring-up), while Intel's main executable has no compile-time CUDA or HIP dependency.</p>
+  <p>The Windows 11 implementation lives in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/plugins/hybrid/ikc_opencl_plugin.c"><code>arcane/plugins/hybrid/ikc_opencl_plugin.c</code></a> and <code>tools/hybrid/arcane_hybrid_run.cpp</code>. Design contracts are in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/hybrid-multi-vendor-rfc.md"><code>docs/hybrid-multi-vendor-rfc.md</code></a>.</p>
+
+  <h2 id="receipts">2. Measured Windows 11 results (B70 + RX 9060 XT)</h2>
+  <p>Measured on a Windows 11 workstation with an Intel Arc Pro B70 (32 GiB) and an AMD Radeon RX 9060 XT (16 GiB, <code>gfx1200</code>):</p>
+  <div class="scroller" role="region" aria-label="Windows 11 Intel B70 plus AMD RX 9060 XT measured results" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Model &amp; split</th><th scope="col">Solo B70</th><th scope="col">B70 + RX 9060 XT</th><th scope="col">Speedup</th><th scope="col">Parity vs B70</th><th scope="col">Receipt</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>34/2</code> + <code>lm_head</code>, <code>ctx=128</code>)</th><td data-label="Solo B70">36.14 tok/s</td><td data-label="B70 + AMD"><strong>38.95 tok/s</strong></td><td data-label="Speedup"><strong>1.08×</strong></td><td data-label="Parity vs B70">24/24 exact (<code>rel_L2=8.589e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md">Qwen3-8B</a></td></tr>
+      <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>35/1</code> and <code>1/35</code>, <code>ctx=64</code>)</th><td data-label="Solo B70">36.06 tok/s</td><td data-label="B70 + AMD">38.45 / 34.35 tok/s</td><td data-label="Speedup">1.07× / 0.95×</td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>rel_L2=2.209e-7</code> on <code>35/1</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md">Qwen3-8B</a></td></tr>
+      <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>ctx=64, s=24</code>)</th><td data-label="Solo B70">25.84 tok/s</td><td data-label="B70 + AMD"><strong>26.35 tok/s</strong></td><td data-label="Speedup"><strong>1.020×</strong></td><td data-label="Parity vs B70"><strong>24/24 exact</strong> (<code>rel_L2=1.980e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md">Qwen3-30B-A3B</a></td></tr>
+      <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>s=32</code>)</th><td data-label="Solo B70">25.69 tok/s (<code>ctx=64</code>)</td><td data-label="B70 + AMD"><strong>26.28 tok/s</strong> (<code>ctx=64</code>)</td><td data-label="Speedup"><strong>1.023×</strong></td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>ctx=128</code>, <code>rel_L2=1.980e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md">Qwen3-30B-A3B</a></td></tr>
+      <tr><th scope="row" data-label="Model &amp; split"><code>qwen2.5-0.5b-instruct-q8_0</code> (<code>20/4</code>, <code>ctx=64</code>)</th><td data-label="Solo B70">—</td><td data-label="B70 + AMD"><strong>210.73 tok/s</strong></td><td data-label="Speedup">30.7× stage-1 prefill</td><td data-label="Parity vs B70">24/24 exact</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-b70-rx9060xt-ai5090.md">Bring-up</a></td></tr>
+    </tbody>
+  </table></div>
+  <p>For <code>Qwen3-30B-A3B-Q4_K_M</code>, <code>26.17 tok/s</code> was also recorded at <code>ctx=128, s=24</code> (<code>1.011×</code> vs solo B70 <code>25.88 tok/s</code>).</p>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-hybrid-b70-amd.png" alt="Windows 11 hybrid multi-vendor terminal summary showing Intel Arc Pro B70 and AMD Radeon RX 9060 XT running Qwen3-8B and Qwen3-30B-A3B with exact parity." width="1440" height="900" loading="lazy">
+    <figcaption>Rendered terminal summary of Windows 11 hybrid results pooling Intel Arc Pro B70 (32 GiB) and AMD Radeon RX 9060 XT (16 GiB) — <code>Qwen3-8B</code> (<code>38.95 tok/s</code>) and <code>Qwen3-30B-A3B</code> (<code>26.35 / 26.28 tok/s</code>).</figcaption>
+  </figure>
+
+  <h2 id="p2p">3. Remote access via <code>tools/arcane_p2p_bridge.py</code> (<code>ninja-p2p</code>)</h2>
+  <p>To let a laptop reach a home Arcane server without opening router ports, use <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/arcane_p2p_bridge.py"><code>tools/arcane_p2p_bridge.py</code></a>. It requires <strong>Python 3.11+</strong>, <strong>Node.js</strong>, and <strong><code>ninja-p2p</code></strong> on both machines.</p>
+  <aside class="callout key"><strong class="tag">Do not confuse with b70 serve --p2p</strong>
+    <p>In <code>b70 serve</code>, <code>--p2p</code> accepts <code>auto|off</code> for local multi-GPU peer transfers inside one machine. There is no <code>--p2p-password</code> flag on <code>b70 serve</code>.</p>
+  </aside>
+
+  <figure class="chart">
+    <img src="assets/guide-p2p-mesh-flow.jpg" alt="Diagram of peer-to-peer remote inference via ninja-p2p connecting a laptop client to a home Intel Arc Pro B70 server over encrypted DTLS/WebRTC channels." width="1344" height="756">
+    <figcaption>Direct DTLS/WebRTC transport between your laptop proxy and home GPU host with no central prompt storage.</figcaption>
+  </figure>
+
+  <h3>Setup (GPU host → laptop)</h3>
+  <ol>
+    <li><strong>Create <code>room.env</code> on both machines</strong> with the same room name and password (do not commit it to git):
+      <pre class="command"><code>NINJA_ROOM=your-private-room-name
+NINJA_PASSWORD=your-strong-room-secret</code></pre>
+    </li>
+    <li><strong>On the GPU host</strong> (assuming Arcane is already running on <code>127.0.0.1:8001</code>):
+      <pre class="command"><code>python tools/arcane_p2p_bridge.py --serve --env-file room.env --id home-b70 --arcane-url http://127.0.0.1:8001 --allow-peer &lt;client-id&gt;</code></pre>
+    </li>
+    <li><strong>On your laptop:</strong>
+      <pre class="command"><code>python tools/arcane_p2p_bridge.py --proxy --env-file room.env --id laptop --listen 127.0.0.1:8081</code></pre>
+    </li>
+    <li><strong>Point your app at <code>http://127.0.0.1:8081/v1</code>.</strong> To inspect connected peers, query <code>GET http://127.0.0.1:8081/v1/p2p/peers</code> on the <strong>laptop proxy</strong> — that endpoint does not exist on the engine server or inside <code>/ui</code>.</li>
+  </ol>
+
+  <aside class="callout warn"><strong class="tag">Scope note</strong>
+    <p>Tested with two peers on one host, not yet across two machines. Streaming replies currently arrive all at once.</p>
+  </aside>
+
+  <h2 id="caveats">4. Privacy &amp; safety rules</h2>
+  <ul>
+    <li><strong>DTLS encrypts the wire — not from the GPU owner.</strong> Whoever owns the GPU host sees your prompt and generated reply inside their RAM/VRAM. Only join rooms run by machines and people you trust.</li>
+    <li><strong>Always allowlist peers:</strong> Pass <code>--allow-peer &lt;client-id&gt;</code> on the GPU host so random room members cannot submit requests.</li>
+    <li><strong>Loopback only on both ends:</strong> Both <code>--arcane-url</code> and <code>--listen</code> are restricted to loopback addresses by the bridge. Keep your room credentials out of logs and source control.</li>
+    <li><strong>No cross-WAN layer splitting:</strong> <code>arcane_p2p_bridge.py</code> forwards whole HTTP requests (<code>/v1/models</code>, <code>/v1/chat/completions</code>, <code>/v1/messages</code>, <code>/v1/responses</code>, <code>/health</code>); it does not split one model's layers across two machines.</li>
+  </ul>
+
+  <h2 id="engineering-notes">5. Engineering notes</h2>
+  <p>This closing section documents the Windows OpenCL and multi-vendor build details behind the experimental <code>arcane_hybrid_run</code> results above.</p>
+
+  <h3 id="pal-fixes">AMD PAL <code>3661.0</code> workarounds</h3>
+  <p>Windows AMD-APP <code>3661.0 (PAL,LC)</code> on RDNA 4 (<code>gfx1200</code>) exhibited four quirks that <code>ikc_opencl_plugin.c</code> works around using pure OpenCL 1.2 (no HIP SDK required):</p>
+  <ol>
+    <li><strong><code>&gt;= 128 MiB</code> <code>clCreateSubBuffer</code> <code>weight_arena</code>:</strong> Individual PAL buffers between 64–112 MiB silently spilled to host/PCIe reads (<strong>1.8 GB/s</strong> vs <strong>218–259 GB/s</strong> at <code>&gt;= 128 MiB</code>; 267 GB/s on <code>lm_head</code> in <code>34/2</code>). Packing weights into one <code>&gt;= 128 MiB</code> <code>weight_arena</code> carved via <code>clCreateSubBuffer</code> removes the cliff (cutting 1 AMD <code>Qwen3-8B</code> layer from 45.1 ms to 1.73 ms).</li>
+    <li><strong>Wave32 LDS &amp; subgroup-528 canary:</strong> <code>cl_khr_subgroups</code> on PAL <code>3661.0</code> miscompiled full-wave reductions (returning <code>136.0f</code> instead of <code>528.0f</code> on <code>sub_group_reduce_add(1..32)</code>). The plugin uses explicit wave32 LDS reductions (<code>IKC_HAVE_WAVE32_LDS</code>, 271.2 GB/s on <code>Q4_K</code> and 294.2 GB/s on <code>Q6_K</code>), fused 40 → 2 OpenCL MoE kernels per layer (<code>ikc_real_moe_gu_swiglu_q4_k</code> at 242 GB/s and <code>ikc_real_moe_down_all_q6_k</code> at 231 GB/s, cutting marginal AMD layer time from <code>1.398</code> to <code>0.493 ms/layer</code>), and a subgroup-528 canary inside <a href="../ikc/">IKC v2</a> and <code>b70-cli.cmd doctor --json</code>.</li>
+    <li><strong>Single-queue lending (<code>borrowed_queue</code>):</strong> Avoids a 10.5× AMD PAL dual-queue stall.</li>
+    <li><strong>Lazy-grow <code>scratch_rows</code>:</strong> Eliminates a ~64.8 MiB PAL pool spill on small decode batches.</li>
+  </ol>
+
+  <h3 id="nvidia">Intel + NVIDIA &amp; Win32 HIP status</h3>
+  <ul>
+    <li><strong>Intel Arc Pro B70 + NVIDIA TITAN RTX (56 GiB, Linux host):</strong> Our <code>nvcc sm_75</code> CUDA plugin compiled with 0 register spills (with <code>BF16 → FP16</code> clamping because <code>sm_75</code> lacks native BF16 Tensor Cores). <code>Qwen3-30B-A3B</code> on B70 verified <code>44+4</code> split parity (8/8 exact, 25.67 tok/s); end-to-end 56 GiB receipts await driver <code>580.196.11</code> activation after host reboot.</li>
+    <li><strong>Win32 HIP plugin:</strong> Not compiled on the Windows 11 validation workstation because no HIP/ROCm compiler SDK was installed; OpenCL (serving AMD RX 9060 XT directly) and CUDA <code>sm_75</code> DLLs built cleanly with 0 spills.</li>
+  </ul>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+    <a href="connect-agents-and-ssn.html"><b>Coding agents &amp; Social Stream Ninja →</b><span>Attach Claude Code, Codex CLI, OpenCode, Cline and live OBS overlays to port 8001.</span></a>
+    <a href="windows-quickstart-ui.html"><b>Windows 11 quick start &amp; /ui →</b><span>Verify checksums, subgroup-528 canary, commit budget and <code>GET /v1/fit</code>.</span></a>
+    <a href="runtimes.html"><b>Running Arcane →</b><span>Same-vendor multi-GPU P2P AllReduce checks, Resizable BAR and source builds.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run Ajax-9B &amp; Odysseus on Windows 11 — neural.download</title>
+<meta name="description" content="Set up pewdsiepie/Ajax-9B-GGUF on Windows 11 with mandatory --lora, --vision, no oneAPI or system Python, built-in /ui status and Docker Odysseus access.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/windows-ajax-9b-odysseus.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/windows-ajax-9b-odysseus.html">
+<meta property="og:title" content="Run Ajax-9B &amp; Odysseus on Windows 11 — neural.download">
+<meta property="og:description" content="Set up pewdsiepie/Ajax-9B-GGUF on Windows 11 with mandatory --lora, --vision, no oneAPI or system Python, built-in /ui status and Docker Odysseus access.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/windows-ajax-9b-odysseus.html">
+<meta name="twitter:title" content="Run Ajax-9B &amp; Odysseus on Windows 11 — neural.download">
+<meta name="twitter:description" content="Set up pewdsiepie/Ajax-9B-GGUF on Windows 11 with mandatory --lora, --vision, no oneAPI or system Python, built-in /ui status and Docker Odysseus access.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Run Ajax-9B & Odysseus on Windows 11","description":"Set up pewdsiepie/Ajax-9B-GGUF on Windows 11 with mandatory --lora, --vision, no oneAPI or system Python, built-in /ui status and Docker Odysseus access.","url":"https://neural.download/learn/windows-ajax-9b-odysseus.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Run Ajax-9B & Odysseus on Windows 11","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Run Ajax-9B & Odysseus on Windows 11","item":"https://neural.download/learn/windows-ajax-9b-odysseus.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 11 <span>/</span> Windows 11</p>
+  <h1>Run Ajax-9B &amp; Odysseus on Windows 11</h1>
+  <p>Run <code>pewdsiepie/Ajax-9B-GGUF</code> locally on Intel Arc hardware with native <code>--lora</code>, <code>--vision</code>, and Docker Odysseus access — no Intel oneAPI, system Python, or WSL2 needed. <strong>Use Arcane Desktop to chat. Use <code>/ui</code> to check the engine.</strong></p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#lora-trap">The mandatory LoRA trap</a>
+    <a href="#files">1. Download the 3 files</a>
+    <a href="#launch">2. Launch Arcane on Win11</a>
+    <a href="#odysseus">3. Connect Odysseus</a>
+    <a href="#receipts">Measured numbers</a>
+    <a href="#troubleshooting">Troubleshooting checklist</a>
+  </aside>
+  <article class="prose">
+  <div class="metrics">
+    <div class="metric"><b>61.2</b><span>tok/s w/ --lora · Linux B70</span></div>
+    <div class="metric"><b>82.92</b><span>tok/s base only · Win11 B70</span></div>
+    <div class="metric"><b>13 ms</b><span>Vision encode · mmproj f16</span></div>
+    <div class="metric"><b>0</b><span>oneAPI or Python installs</span></div>
+  </div>
+
+  <p>With the required LoRA adapter loaded, Ajax-9B decodes at <strong>61.2 tok/s</strong> on a separate Linux B70 host (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">receipt</a>). On a 16 GB RAM Windows 11 Home PC with an Intel Arc Pro B70, the base <code>Q4_K_M</code> weights alone decode at <strong>82.92 tok/s</strong> and vision encoding takes <strong>13 ms</strong> per image.</p>
+
+  <figure class="chart">
+    <img src="assets/guide-win11-ajax9b-flow.jpg" alt="Three-step Windows 11 setup diagram for Ajax-9B: download three GGUF files, unzip and start Arcane via arcane-serve.cmd with no oneAPI or Python, then open the built-in /ui or connect Odysseus at host.docker.internal:8001/v1." width="1344" height="756">
+    <figcaption>Three-step Windows 11 flow for <code>pewdsiepie/Ajax-9B-GGUF</code>. The base GGUF, LoRA adapter and vision projector run in one process with no WSL2 or toolkit install.</figcaption>
+  </figure>
+
+  <h2 id="lora-trap">Before you start: the one trap that breaks most setups</h2>
+  <aside class="callout warn"><strong class="tag">Mandatory --lora adapter</strong>
+    <p>You <strong>must</strong> load <code>ajax-adapter-f32.gguf</code> (346 MB) with <code>--lora</code>. Hugging Face's web UI mislabels <code>ajax-adapter-f32.gguf</code> as a standalone 32-bit model, and <code>ollama run</code> on the repo silently skips it. If you load <code>ajax-base-Q4_K_M.gguf</code> alone, you are running plain untuned <code>Qwen3.5-9B</code> instead of Ajax-9B. Arcane refuses to start if a requested <code>--lora</code> file is missing or incompatible.</p>
+  </aside>
+  <p>Double-check the exact Hugging Face organization spelling (there is an extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
+
+  <h2 id="files">1. Download the exact three files</h2>
+  <p>Place the files into your models directory (for example <code>C:\Models\ajax-9b\</code>), or let Arcane Desktop's Ajax-9B preset download and SHA-256-verify them for you.</p>
+  <div class="scroller" role="region" aria-label="Ajax-9B GGUF files and sizes" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">File</th><th scope="col">Exact size</th><th scope="col">Required?</th><th scope="col">Purpose</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="File"><code>ajax-base-Q4_K_M.gguf</code></th><td data-label="Exact size">5.78 GB</td><td data-label="Required?">Pick 1 base</td><td data-label="Purpose">Default 4-bit base weights (fits 12 GB B580, 16 GB Pro B50, 32 GB Pro B70).</td></tr>
+      <tr><th scope="row" data-label="File"><code>ajax-base-Q8_0.gguf</code></th><td data-label="Exact size">9.79 GB</td><td data-label="Required?">Alt base</td><td data-label="Purpose">Higher-precision 8-bit base recommended on 16–32 GB cards.</td></tr>
+      <tr><th scope="row" data-label="File"><code>ajax-adapter-f32.gguf</code></th><td data-label="Exact size">346 MB</td><td data-label="Required?"><strong>Yes</strong></td><td data-label="Purpose">The actual Ajax-9B LoRA adapter (default scale <code>1.0</code>).</td></tr>
+      <tr><th scope="row" data-label="File"><code>mmproj-ajax-f16.gguf</code></th><td data-label="Exact size">918 MB</td><td data-label="Required?">Optional (vision)</td><td data-label="Purpose">Vision projector (~7.05 GB total weights with Q4_K_M + adapter).</td></tr>
+      <tr><th scope="row" data-label="File"><code>SHA256SUMS</code></th><td data-label="Exact size">1.6 KB</td><td data-label="Required?">Recommended</td><td data-label="Purpose">Verify file integrity before loading.</td></tr>
+    </tbody>
+  </table></div>
+  <p>Verify the checksums in PowerShell before launching:</p>
+  <pre class="command"><code>Get-FileHash .\ajax-base-Q4_K_M.gguf, .\ajax-adapter-f32.gguf, .\mmproj-ajax-f16.gguf -Algorithm SHA256</code></pre>
+
+  <h2 id="launch">2. Launch on Windows 11 (no oneAPI, no Python)</h2>
+  <p>Unzip both the portable Windows 11 archive for your die (<code>bmg_g31</code> for Arc Pro B70/B65 or <code>bmg_g21</code> for Arc B580/B50/B60) and the <code>11.3 MiB</code> Python-free overlay into a fresh folder such as <code>C:\Arcane\</code>. The overlay supplies an official embeddable Python 3.12 runtime alongside the bundle's private <code>ze_loader.dll</code>, so you do not need Intel oneAPI or a preinstalled system Python. See the <a href="windows-quickstart-ui.html">Windows 11 quick start</a> for SHA-256 digests and driver checks.</p>
+
+  <h3>Option A: Portable bundle (<code>arcane-serve.cmd</code>)</h3>
+  <pre class="command"><code>cd C:\Arcane
+.\arcane-serve.cmd `
+  --model C:\Models\ajax-9b\ajax-base-Q4_K_M.gguf `
+  --lora C:\Models\ajax-9b\ajax-adapter-f32.gguf `
+  --vision C:\Models\ajax-9b\mmproj-ajax-f16.gguf `
+  --model-name ajax-9b --ctx 65536 --port 8001</code></pre>
+  <p>Repeatable <code>--lora &lt;path&gt;[:scale]</code> is supported on the standard engine server (Studio mode rejects <code>--lora</code> before startup). Use <code>--vision</code> for the projector file.</p>
+  <aside class="callout key"><strong class="tag">Pre-fix Qwen3.5-9B note</strong>
+    <p>If you are running an older build that hits a balanced-mode prefill slowdown (K16 dense DPAS regression), set <code>$env:B70_QWEN35_DENSE_DPAS = "0"</code> before launching. Current patched builds and <code>--mode lossless --kv f16</code> do not need this override.</p>
+  </aside>
+
+  <h3>Option B: Arcane Desktop preset</h3>
+  <p>Select the <strong>Ajax-9B (Optimized for Odysseus)</strong> preset in Arcane Desktop, which attaches <code>--lora ajax-adapter-f32.gguf</code> (scale <code>1.0</code>) and <code>--vision mmproj-ajax-f16.gguf</code> automatically, then click <strong>Start Server</strong>. Windows executables are currently unsigned until Authenticode signing lands, so SmartScreen may prompt — verify archive SHA-256 checksums first.</p>
+
+  <p><strong>Use Arcane Desktop to chat. Use <code>/ui</code> to check the engine.</strong> Once running, open <strong><code>http://127.0.0.1:8001/ui</code></strong>: it shows the loaded model, adapters, active slots and server status, plus a prompt box for a quick test.</p>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-arcane-ui.png" alt="Arcane built-in /ui status page at http://127.0.0.1:8001/ui showing ajax-9b, ajax-adapter-f32.gguf LoRA adapter, active slot status, and a quick smoke-test prompt." width="1440" height="900" loading="lazy">
+    <figcaption>Arcane's built-in offline <code>/ui</code> page (<code>http://127.0.0.1:8001/ui</code>) showing the loaded <code>ajax-9b</code> model, <code>ajax-adapter-f32.gguf</code> adapter, active slots, server status, and a quick test prompt matching the exact launch flags above.</figcaption>
+  </figure>
+
+  <h2 id="odysseus">3. Connect Odysseus (Docker on Windows 11)</h2>
+  <p>Odysseus (<code>&gt;= v1.0.9</code>) typically runs inside Docker Compose (<code>http://localhost:7011</code>). Inside a container, <code>127.0.0.1</code> points back to the container itself — <strong>not</strong> your Windows host. Create a token file first and pass <code>--auth-token-file</code> so the server is never exposed unauthenticated:</p>
+  <pre class="command"><code>"change-me-to-a-long-random-secret" | Set-Content -NoNewline C:\Arcane\token.txt
+
+.\arcane-serve.cmd `
+  --model C:\Models\ajax-9b\ajax-base-Q4_K_M.gguf `
+  --lora C:\Models\ajax-9b\ajax-adapter-f32.gguf `
+  --vision C:\Models\ajax-9b\mmproj-ajax-f16.gguf `
+  --model-name ajax-9b --ctx 65536 `
+  --host 0.0.0.0 --port 8001 `
+  --auth-token-file C:\Arcane\token.txt</code></pre>
+  <p>Allow inbound TCP port <code>8001</code> in Windows Firewall <strong>only</strong> for private or Docker subnets — never public networks. If <code>C:\Arcane\token.txt</code> does not exist yet, <code>arcane-serve.cmd</code> creates it automatically with restricted permissions.</p>
+  <p>In <strong>Odysseus Settings → Model Endpoint</strong>, configure:</p>
+  <ul>
+    <li><strong>Provider type:</strong> OpenAI Compatible</li>
+    <li><strong>Base URL:</strong> <code>http://host.docker.internal:8001/v1</code></li>
+    <li><strong>API key:</strong> paste the contents of <code>C:\Arcane\token.txt</code></li>
+    <li><strong>Model ID:</strong> <code>ajax-9b</code></li>
+  </ul>
+  <p>If using <code>docker-compose.yml</code>, add <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> to the <code>odysseus</code> service. Arcane automatically normalizes Odysseus's <code>think: false</code> and <code>reasoning_effort: "none"</code> flags and preserves both <code>reasoning_content</code> and <code>reasoning</code> history across multi-turn tool calls.</p>
+
+  <h2 id="receipts">Measured reference numbers</h2>
+  <p>Base-only weights are plain <code>Qwen3.5-9B</code>, not Ajax-9B. Include the <code>--lora</code> row when estimating Ajax-9B decode speed:</p>
+  <div class="scroller" role="region" aria-label="Ajax-9B measured reference speeds" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Configuration</th><th scope="col">Measured speed</th><th scope="col">Host &amp; notes</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Configuration"><code>ajax-base-Q4_K_M.gguf</code> + <code>ajax-adapter-f32.gguf</code> (<code>--lora</code>, required)</th><td data-label="Measured speed"><strong>61.2 tok/s</strong> decode</td><td data-label="Host &amp; notes">Separate Linux B70 host, scale <code>1.0</code> (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">61.17 tok/s receipt</a>).</td></tr>
+      <tr><th scope="row" data-label="Configuration"><code>ajax-base-Q4_K_M.gguf</code> (base only)</th><td data-label="Measured speed"><strong>82.92 tok/s</strong> decode</td><td data-label="Host &amp; notes">16 GB RAM Windows 11 Home B70 PC; baseline without LoRA adapter.</td></tr>
+      <tr><th scope="row" data-label="Configuration">+ <code>mmproj-ajax-f16.gguf</code> (<code>--vision</code> encode)</th><td data-label="Measured speed"><strong>13 ms</strong> / image</td><td data-label="Host &amp; notes">16 GB RAM Windows 11 Home B70 PC.</td></tr>
+    </tbody>
+  </table></div>
+  <aside class="callout good"><strong class="tag">Scope note</strong>
+    <p>Ajax-9B is a refusal-ablated fine-tune built specifically for Odysseus's tool suite. For strict coding harnesses such as Claude Code or Codex CLI, choose <code>Qwen3.8-27B</code> or <code>Qwen4-35B-A3B</code> instead — see <a href="connect-agents-and-ssn.html">Guide 13</a>.</p>
+  </aside>
+
+  <h2 id="troubleshooting">Troubleshooting checklist</h2>
+  <div class="scroller" role="region" aria-label="Ajax-9B and Odysseus troubleshooting checklist" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Symptom</th><th scope="col">Likely cause &amp; fix</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Symptom">Model behaves like stock Qwen3.5-9B</th><td data-label="Likely cause &amp; fix"><code>ajax-adapter-f32.gguf</code> was omitted. Pass <code>--lora C:\Models\ajax-9b\ajax-adapter-f32.gguf</code> explicitly (Arcane refuses to start if the file is missing).</td></tr>
+      <tr><th scope="row" data-label="Symptom">Odysseus cannot connect from Docker</th><td data-label="Likely cause &amp; fix">Do not use <code>127.0.0.1</code> inside the container. Use <code>http://host.docker.internal:8001/v1</code>, add <code>host-gateway</code> in <code>extra_hosts</code>, start Arcane with <code>--host 0.0.0.0 --auth-token-file C:\Arcane\token.txt</code>, and allow TCP <code>8001</code> on the private/Docker firewall profile only.</td></tr>
+      <tr><th scope="row" data-label="Symptom"><code>/ui</code> returns 401</th><td data-label="Likely cause &amp; fix">When <code>--auth-token-file</code> is set, paste the contents of <code>token.txt</code> into the token field in <code>/ui</code> (or send <code>Authorization: Bearer &lt;token&gt;</code> or <code>X-Arcane-Pair-Token</code>).</td></tr>
+      <tr><th scope="row" data-label="Symptom">Out-of-memory or slow paging on 16 GB RAM</th><td data-label="Likely cause &amp; fix">Keep Windows <code>pagefile.sys</code> System Managed with 24–32 GB free SSD space, drop <code>--ctx</code> from <code>65536</code> to <code>16384</code> or <code>32768</code>, and run <a href="windows-quickstart-ui.html#commit"><code>.\b70-cli.cmd doctor --json</code></a> to check Windows commit headroom.</td></tr>
+      <tr><th scope="row" data-label="Symptom">SmartScreen warns on launch</th><td data-label="Likely cause &amp; fix">Windows ZIP binaries are currently unsigned. Verify SHA-256 digests against the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.12-universal-release-notes.md">v2.12 draft release notes</a> before allowing execution.</td></tr>
+      <tr><th scope="row" data-label="Symptom">Prefill feels slow on balanced mode</th><td data-label="Likely cause &amp; fix">Use <code>--mode lossless --kv f16</code> (Qwen3.5 balanced mode regresses prefill by 2.33×; see <code>GET /v1/fit</code> advisories in <a href="windows-quickstart-ui.html#fit">Guide 12</a>).</td></tr>
+    </tbody>
+  </table></div>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+    <a href="windows-quickstart-ui.html"><b>Windows 11 quick start &amp; /ui →</b><span>Verify checksums, launch <code>arcane-serve.cmd</code>, check <code>/ui</code> and run <code>b70-cli.cmd doctor</code>.</span></a>
+    <a href="connect-agents-and-ssn.html"><b>Coding agents &amp; Social Stream Ninja →</b><span>Connect Claude Code, Codex CLI, OpenCode, Cline, Odysseus and OBS overlays on port 8001.</span></a>
+    <a href="models.html"><b>Choosing a model →</b><span>Estimate VRAM, pick GGUF or XeBit4 weights and check multimodal support.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

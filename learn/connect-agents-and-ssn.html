@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect coding agents, OpenAI tools &amp; Social Stream Ninja — neural.download</title>
+<meta name="description" content="Connect Claude Code, Codex CLI v0.118+, OpenCode, Cline, Odysseus, Ollama clients, Social Stream Ninja + OBS and /v1/realtime Omni voice to Arcane on port 8001.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/connect-agents-and-ssn.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/connect-agents-and-ssn.html">
+<meta property="og:title" content="Connect coding agents, OpenAI tools &amp; Social Stream Ninja — neural.download">
+<meta property="og:description" content="Connect Claude Code, Codex CLI v0.118+, OpenCode, Cline, Odysseus, Ollama clients, Social Stream Ninja + OBS and /v1/realtime Omni voice to Arcane on port 8001.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/connect-agents-and-ssn.html">
+<meta name="twitter:title" content="Connect coding agents, OpenAI tools &amp; Social Stream Ninja — neural.download">
+<meta name="twitter:description" content="Connect Claude Code, Codex CLI v0.118+, OpenCode, Cline, Odysseus, Ollama clients, Social Stream Ninja + OBS and /v1/realtime Omni voice to Arcane on port 8001.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Connect coding agents, OpenAI tools & Social Stream Ninja","description":"Connect Claude Code, Codex CLI v0.118+, OpenCode, Cline, Odysseus, Ollama clients, Social Stream Ninja + OBS and /v1/realtime Omni voice to Arcane on port 8001.","url":"https://neural.download/learn/connect-agents-and-ssn.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Connect coding agents, OpenAI tools & Social Stream Ninja","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Connect coding agents, OpenAI tools & Social Stream Ninja","item":"https://neural.download/learn/connect-agents-and-ssn.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 13 <span>/</span> APIs &amp; agents</p>
+  <h1>Connect coding agents, OpenAI tools &amp; Social Stream Ninja</h1>
+  <p>One local Arcane server on <code>http://127.0.0.1:8001</code> speaks Anthropic, OpenAI Responses, Chat Completions, Ollama, live TTS, and <code>/v1/realtime</code> Omni voice — with <code>preserve_thinking</code> on by default.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#endpoints">Endpoint cheat sheet</a>
+    <a href="#claude">Claude Code</a>
+    <a href="#codex">Codex CLI (v0.118+)</a>
+    <a href="#opencode-cline">OpenCode &amp; Cline</a>
+    <a href="#odysseus-ollama">Odysseus &amp; Ollama</a>
+    <a href="#security">Local security</a>
+    <a href="#ssn">Social Stream Ninja &amp; 12×4K</a>
+    <a href="#realtime">/v1/realtime &amp; P2P</a>
+    <a href="#lifecycle">Tool lifecycle notes</a>
+  </aside>
+  <article class="prose">
+  <div class="metrics">
+    <div class="metric"><b>8001</b><span>Single local server port</span></div>
+    <div class="metric"><b>12</b><span>Concurrent 4K slots · B70</span></div>
+    <div class="metric"><b>52/52</b><span>Quality · 12×4K --draft</span></div>
+    <div class="metric"><b>28.58</b><span>GiB peak · --draft, Q8 KV</span></div>
+  </div>
+
+  <h2 id="endpoints">Endpoint cheat sheet</h2>
+  <p><strong>Most apps: <code>http://127.0.0.1:8001/v1</code>. Claude Code and Ollama apps: leave off <code>/v1</code>.</strong></p>
+  <div class="scroller" role="region" aria-label="Drop-in API endpoints for active tools" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">App</th><th scope="col">Base URL</th><th scope="col">Setup</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="App">Claude Code</th><td data-label="Base URL"><code>http://127.0.0.1:8001</code></td><td data-label="Setup">Leave off <code>/v1</code>; set dummy <code>ANTHROPIC_AUTH_TOKEN</code> (<code>/v1/messages</code>).</td></tr>
+      <tr><th scope="row" data-label="App">Codex CLI (v0.118+)</th><td data-label="Base URL"><code>http://127.0.0.1:8001/v1</code></td><td data-label="Setup">User-level <code>~/.codex/config.toml</code> with <code>wire_api = "responses"</code>.</td></tr>
+      <tr><th scope="row" data-label="App">OpenCode</th><td data-label="Base URL"><code>http://127.0.0.1:8001/v1</code></td><td data-label="Setup">Set <code>tools: true</code> and explicit <code>limit</code> to match loaded context.</td></tr>
+      <tr><th scope="row" data-label="App">Cline</th><td data-label="Base URL"><code>http://127.0.0.1:8001/v1</code></td><td data-label="Setup">Enable <strong>Use Compact Prompt</strong> for &lt;= 64K local context.</td></tr>
+      <tr><th scope="row" data-label="App">Odysseus (&gt;= v1.0.9)</th><td data-label="Base URL"><code>http://host.docker.internal:8001/v1</code></td><td data-label="Setup">Use <code>extra_hosts</code> + <code>--auth-token-file</code>; supports <code>think: false</code>.</td></tr>
+      <tr><th scope="row" data-label="App">Ollama clients</th><td data-label="Base URL"><code>http://127.0.0.1:8001</code></td><td data-label="Setup">Leave off <code>/v1</code>; serves <code>/api/chat</code>, <code>HEAD /api/hello</code>, <code>/api/tags</code>.</td></tr>
+      <tr><th scope="row" data-label="App">Social Stream Ninja + OBS</th><td data-label="Base URL"><code>http://&lt;LAN_IP&gt;:8001</code></td><td data-label="Setup">Start with <code>--allow-private-network</code> and exact <code>--cors-origins</code>.</td></tr>
+      <tr><th scope="row" data-label="App">Omni voice clients</th><td data-label="Base URL"><code>ws://127.0.0.1:8001/v1/realtime</code></td><td data-label="Setup">Start with <code>--voice-server</code> or a native Omni backend.</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Use Arcane Desktop to chat. Use <code>/ui</code> to check the engine.</strong> <code>http://127.0.0.1:8001/ui</code> shows the loaded model, adapters, active slots and server status, plus a prompt box for a quick test.</p>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-arcane-ui.png" alt="Arcane built-in /ui status page on Windows 11 displaying loaded model, adapter, active slot status and a quick test prompt at http://127.0.0.1:8001/ui." width="1440" height="900" loading="lazy">
+    <figcaption>Arcane's built-in offline <code>/ui</code> page (<code>http://127.0.0.1:8001/ui</code>) showing loaded model, adapters, active slots, server status and a prompt box for a quick test.</figcaption>
+  </figure>
+
+  <h2 id="claude">1. Claude Code (<code>/v1/messages</code> + <code>/count_tokens</code>)</h2>
+  <aside class="callout warn"><strong class="tag">Do not append /v1</strong>
+    <p>Claude Code appends <code>/v1/messages?beta=true</code> itself, so <code>ANTHROPIC_BASE_URL</code> must stay <code>http://127.0.0.1:8001</code>. Always set a non-empty <code>ANTHROPIC_AUTH_TOKEN</code>, otherwise Claude Code falls back to Anthropic cloud quota.</p>
+  </aside>
+  <p>Edit <code>~/.claude/settings.json</code> (Windows: <code>%USERPROFILE%\.claude\settings.json</code>):</p>
+  <pre class="command"><code>{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8001",
+    "ANTHROPIC_AUTH_TOKEN": "arcane-local",
+    "ANTHROPIC_MODEL": "qwen3-coder-30b-a3b",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000"
+  }
+}</code></pre>
+  <p><code>CLAUDE_CODE_AUTO_COMPACT_WINDOW</code> (minimum <code>100000</code>) keeps Claude Code from assuming a 1M window on 32K–128K local setups.</p>
+
+  <h2 id="codex">2. Codex CLI (<code>v0.118+</code>, <code>/v1/responses</code>)</h2>
+  <p>Codex CLI removed <code>wire_api = "chat"</code> and requires <code>POST /v1/responses</code>, user-level <code>~/.codex/config.toml</code> (project-level <code>.codex/config.toml</code> ignores custom <code>model_providers</code>), freeform <code>apply_patch</code>, and real JSON SSE keepalives. Save to <code>~/.codex/config.toml</code> (Windows: <code>%USERPROFILE%\.codex\config.toml</code>):</p>
+  <pre class="command"><code>model = "qwen3-coder-30b-a3b"
+model_provider = "arcane"
+
+[model_providers.arcane]
+name = "Arcane Local"
+base_url = "http://127.0.0.1:8001/v1"
+wire_api = "responses"
+env_key = "ARCANE_API_KEY"
+stream_idle_timeout_ms = 600000
+requires_openai_auth = false
+
+[features]
+apply_patch_freeform = true</code></pre>
+  <p>Export the matching placeholder key before running <code>codex</code> (PowerShell: <code>$env:ARCANE_API_KEY = "arcane-local"</code>; Bash: <code>export ARCANE_API_KEY="arcane-local"</code>).</p>
+
+  <h2 id="opencode-cline">3. OpenCode &amp; Cline</h2>
+  <h3>OpenCode (<code>opencode.jsonc</code>)</h3>
+  <p>OpenCode only auto-scans ports <code>11434</code>, <code>1234</code>, and <code>8000</code>, so declare port <code>8001</code> and your exact loaded context limit explicitly (avoids OpenCode's 200K fallback OOM):</p>
+  <pre class="command"><code>{
+  "$schema": "https://opencode.ai/config.json",
+  "update": "disable",
+  "provider": {
+    "arcane": {
+      "npm": "@opencode/ai/providers/openai-compatible",
+      "name": "Arcane Local",
+      "options": {
+        "baseURL": "http://127.0.0.1:8001/v1",
+        "apiKey": "{env:ARCANE_API_KEY}",
+        "headerTimeout": 300000,
+        "chunkTimeout": 900000,
+        "encoding": "none"
+      },
+      "compatibility": {
+        "reasoningField": "reasoning_content",
+        "requireReasoning": true,
+        "requireSignature": false,
+        "maxTokensField": "max_completion_tokens",
+        "requireFinishReason": true,
+        "streamUsage": true
+      },
+      "models": {
+        "qwen3-coder-30b-a3b": {
+          "name": "qwen3-coder-30b-a3b",
+          "tools": true,
+          "reasoning": true,
+          "limit": { "context": 65536, "output": 16384 }
+        }
+      }
+    }
+  },
+  "model": "arcane/qwen3-coder-30b-a3b"
+}</code></pre>
+
+  <h3>Cline (VS Code, Cline Desktop &amp; CLI)</h3>
+  <p>Use OpenAI Compatible BYOK mode with <strong>Use Compact Prompt</strong> enabled so 8B–32B local models fit comfortably inside 64K contexts (MCP servers live separately in <code>~/.cline/data/settings/cline_mcp_settings.json</code>):</p>
+  <pre class="command"><code>{
+  "cline.apiProvider": "openai",
+  "cline.openAiBaseUrl": "http://127.0.0.1:8001/v1",
+  "cline.openAiApiKey": "arcane-local",
+  "cline.openAiModelId": "qwen3-coder-30b-a3b",
+  "cline.useCompactPrompt": true,
+  "cline.enableNativeToolCalling": true,
+  "cline.reasoningEffort": "medium",
+  "cline.openAiModelInfo": {
+    "contextWindow": 65536,
+    "maxTokens": 16384,
+    "supportsImages": false,
+    "supportsPromptCache": true,
+    "supportsReasoningEffort": true
+  }
+}</code></pre>
+
+  <h2 id="odysseus-ollama">4. Odysseus, OpenAI Chat &amp; Ollama clients</h2>
+  <p>For Docker-hosted Odysseus (<code>&gt;= v1.0.9</code>), point at <code>http://host.docker.internal:8001/v1</code> with <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> and start <code>arcane-serve.cmd</code> with <code>--auth-token-file C:\Arcane\token.txt</code> (paste that file's contents as the API key in Odysseus; see <a href="windows-ajax-9b-odysseus.html#odysseus">Guide 11</a> for the full Ajax-9B + <code>--lora</code> setup). Strict OpenAI tool calls honor <code>tool_choice</code> directly, while reasoning toggles normalize both <code>think: false</code> and <code>reasoning_effort: "none"</code>.</p>
+  <p>Ollama-compatible apps work without adapters against <code>http://127.0.0.1:8001</code> via <code>HEAD /api/hello</code>, <code>GET /api/tags</code>, <code>POST /api/show</code>, and <code>POST /api/chat</code>.</p>
+
+  <h2 id="security">5. Local security: <code>--auth-token-file</code> &amp; <code>b70d</code> hardening</h2>
+  <ul>
+    <li><strong>Stay on loopback by default:</strong> Bind to <code>127.0.0.1</code> for single-machine agents. Whenever binding <code>arcane-serve.cmd</code> (<code>universal_server.py</code>) to <code>0.0.0.0</code> or a LAN/Docker interface, pass <strong><code>--auth-token-file &lt;path&gt;</code></strong> (which requires the file's token as <code>Authorization: Bearer</code> or <code>X-Arcane-Pair-Token</code>, including on <code>/ui</code>; a missing file is created automatically). If you use the separate <code>b70d</code> daemon, it uses <code>--api-key</code> or <code>B70_API_KEY</code>.</li>
+    <li><strong><code>b70d</code> browser protections:</strong> Arcane's daemon enforces CSRF, <code>Origin</code>, <code>Content-Type</code>, and CSP checks so arbitrary web pages cannot silently drive your local GPU.</li>
+    <li><strong>Non-blocking overload handling:</strong> Stalled or saturated workers return HTTP <code>503</code> instead of hanging client connections indefinitely.</li>
+  </ul>
+
+  <h2 id="ssn">6. Social Stream Ninja, OBS &amp; Gemma-4 26B 12×4K multi-slot</h2>
+  <p>To let a browser dock reach Arcane, start it with <code>--allow-private-network --cors-origins https://your-dock-origin</code>. Private Network Access is off by default and refused when <code>--cors-origins</code> is wildcard <code>*</code>.</p>
+  <ul>
+    <li><strong>Custom LLM Chat URL:</strong> <code>http://127.0.0.1:8001/v1/chat/completions</code></li>
+    <li><strong>OBS Browser Source TTS URL</strong> (replace <code>127.0.0.1</code> with your PC's LAN IP if OBS runs on a second streaming PC):</li>
+  </ul>
+  <pre class="command"><code>dock.html?session=YOUR_SESSION&amp;speech=en-US&amp;ttsprovider=customtts&amp;openaiendpoint=http://192.168.1.50:8001/v1/audio/speech&amp;openaimodel=tts-1&amp;voiceopenai=af_bella&amp;openaiformat=wav&amp;openaispeed=1.0</code></pre>
+  <p>Turn on all three extension toggles (<em>Enable remote API control</em>, <em>Send chat messages to API server</em>, and your Primary bot / Co-host mode). When pairing with <code>@vdoninja/mcp</code>, select the compact 9-tool <code>core</code> profile with <code>--read-only</code> so viewer chat stays bounded and untrusted chat messages never gain write or shell tools:</p>
+  <pre class="command"><code>{
+  "mcpServers": {
+    "vdoninja_core": {
+      "command": "npx",
+      "args": ["-y", "@vdoninja/mcp", "--tool-profile", "core", "--read-only"],
+      "env": { "VDON_MCP_TOOL_PROFILE": "core" }
+    }
+  }
+}</code></pre>
+  <h3>High-concurrency serving: Gemma-4 26B <code>12×4K</code> + <code>WCB</code></h3>
+  <p>On a single 32 GiB Intel Arc Pro B70 running Windows 11, a circular sliding-window ring (25 SWA layers, <code>W=1024</code>, 1,280 ring rows/slot) cuts static SWA KV by <strong>3.42 GiB</strong> so <strong>12 concurrent 4K slots</strong> fit on one card. Two separate runs are summarized below:</p>
+  <ul>
+    <li><strong>Without <code>--draft</code> (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">WCB receipt</a>):</strong> <strong>293.7 tok/s total across 12 users, short replies, compressed Q8 KV</strong> (<code>293.71 tok/s</code>, +33.2% vs <code>WC</code> 220.47 tok/s, TTFT p50/max 0.530/0.531 s, 52/52 quality, 28.15 GiB peak).</li>
+    <li><strong>With <code>--draft</code> (<code>mtp-gemma-4-26B-A4B-it.gguf</code>, <code>k=4</code>; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-3-final-ai5090.md">draft receipt</a>):</strong> <strong>293.32 tok/s</strong> total across 12 users, short replies, compressed Q8 KV (TTFT 0.526/0.528 s, <strong>52/52</strong> quality, 12/12 exact parity, <strong>28.58 GiB</strong> peak B70 VRAM). <em>For experimental Wide MTP, limit concurrency to <code>B &lt;= 3..4</code> or set <code>B70_GEMMA4_WIDE_MTP=0</code> at saturated <code>B=12</code>.</em></li>
+  </ul>
+
+  <h2 id="realtime">7. <code>/v1/realtime</code> Omni voice &amp; remote laptop access</h2>
+  <p>Multimodal voice clients connect over WebSocket at <code>ws://127.0.0.1:8001/v1/realtime</code> for streaming speech-to-speech turns using Arcane's realtime bridge (native Omni models or <code>--voice-server</code> helpers; see <a href="../minicpm-o.html">MiniCPM-o</a> and <a href="models.html#multimodal">Guide 01</a>).</p>
+  <p>Need your laptop or secondary streaming PC to reach a home B70 rig without opening router ports? Pair it via <code>tools/arcane_p2p_bridge.py</code> and <code>ninja-p2p</code> — covered in <a href="hybrid-multi-gpu-p2p.html#p2p">Guide 14</a>.</p>
+
+  <figure class="chart">
+    <img src="assets/guide-p2p-mesh-flow.jpg" alt="Architecture diagram of peer-to-peer remote inference via ninja-p2p connecting a laptop to a home Intel Arc Pro B70 rig over DTLS/WebRTC channels." width="1344" height="756">
+    <figcaption>Connect a laptop client to your home GPU rig over encrypted DTLS/WebRTC (<code>ninja-p2p</code>) with no central prompt storage.</figcaption>
+  </figure>
+
+  <h2 id="lifecycle">Tool lifecycle &amp; <code>preserve_thinking</code> notes</h2>
+  <aside class="callout key"><strong class="tag">Active 2027 tools &amp; reasoning defaults</strong>
+    <p><strong>Roo Code</strong> shut down in May 2026 and <strong>Continue</strong> wound down in June 2026, so this guide covers active 2027 harnesses only. For coding agents, Arcane keeps <strong><code>preserve_thinking=true</code></strong> by default across chat, <code>/apply-template</code>, <code>/v1/messages/count_tokens</code>, and built-in Qwen4 templates so earlier reasoning blocks remain intact between tool turns. Clients that explicitly want reasoning off can still pass <code>preserve_thinking: false</code>, <code>think: false</code>, or <code>reasoning_effort: "none"</code>.</p>
+  </aside>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+    <a href="windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Windows 11 →</b><span>Load all three Ajax-9B files with <code>--lora</code>, <code>--vision</code> and Docker access.</span></a>
+    <a href="hybrid-multi-gpu-p2p.html"><b>Hybrid GPU pooling &amp; P2P →</b><span>Pool Intel B70 + AMD RX 9060 XT (experimental) and connect laptops via <code>arcane_p2p_bridge.py</code>.</span></a>
+    <a href="multi-user.html"><b>Serving multiple users →</b><span>Understand slot concurrency, batching and TTFT vs aggregate throughput.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

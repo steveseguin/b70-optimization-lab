@@ -290,6 +290,14 @@ header.hero .eyebrow, header.masthead .kicker {
 }
 header.hero a:focus-visible, header.masthead a:focus-visible { outline-color: var(--hero-ink); }
 header.hero p a { border-bottom: 1px solid currentColor; font-weight: 700; }
+header.hero code {
+  font: 700 .88em/1.35 var(--mono);
+  background: rgba(255, 255, 255, .14);
+  color: var(--hero-ink);
+  border: 1px solid rgba(255, 255, 255, .36);
+  padding: 1px 6px;
+  white-space: nowrap;
+}
 .breadcrumb {
   margin: 0 0 14px;
   font: 700 10.5px var(--mono);
@@ -801,6 +809,12 @@ body.learn {
   padding: 1px 5px;
   box-decoration-break: clone;
 }
+.learn .prose :is(h2, h3) code {
+  font-size: .72em;
+  text-transform: none;
+  vertical-align: .1em;
+  padding: 1px 6px;
+}
 .learn .command {
   padding: 16px 18px;
   background: var(--code-bg);
@@ -846,16 +860,16 @@ body.learn {
 .learn .callout.good { background: var(--good-bg); border-left-color: var(--good); }
 .learn .callout.good .tag { color: var(--good); }
 .learn .metrics { grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); gap: 12px; }
-.learn .metric { min-width: 0; padding: 16px 18px; }
-.learn .metric b { color: var(--spot-dark); font: 900 clamp(22px, 2.4vw, 28px)/1.1 var(--display); letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.learn .metric { min-width: 0; padding: 14px 12px; }
+.learn .metric b { color: var(--spot-dark); font: 900 clamp(17px, 1.3vw, 19px)/1.15 var(--display); letter-spacing: -.015em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .learn .metric span { font-size: 13px; line-height: 1.45; margin-top: 6px; }
 .learn figure.chart { padding: 14px; }
 .learn figure.chart .plot { display: block; cursor: zoom-in; }
-.learn .chart img { display: block; width: 100%; height: auto; border-radius: 0; background: var(--chart-canvas); }
+.learn .chart img { display: block; width: 100%; height: auto; border-radius: 0; border: 1px solid var(--line); background: var(--chart-canvas); }
 .learn figure.chart figcaption { color: var(--muted); margin: 0; padding: 12px 4px 2px; font-size: 13px; line-height: 1.5; }
 .learn .scroller { padding: 0; }
 .learn table.data { background: var(--card); font-size: 13.5px; line-height: 1.5; font-variant-numeric: tabular-nums; }
-.learn table.data :is(th, td) { white-space: normal; vertical-align: top; padding: 11px 14px; }
+.learn table.data :is(th, td) { white-space: normal; overflow-wrap: normal; word-break: normal; vertical-align: top; padding: 11px 14px; }
 .learn table.data thead th {
   font: 700 11px/1.3 var(--mono);
   text-transform: uppercase;
@@ -863,6 +877,7 @@ body.learn {
   color: var(--ink);
   background: var(--surface);
   border-bottom: 2px solid var(--border-strong);
+  white-space: nowrap;
 }
 .learn table.data tbody tr:nth-child(even) { background: var(--row-alt); }
 .learn table.data tbody tr:last-child > * { border: 0; }
@@ -874,6 +889,7 @@ body.learn {
 .learn .related-grid a, .learn .guide-card { color: var(--ink); position: relative; }
 .learn .related-grid b { color: var(--spot-dark); font-size: 14px; }
 .learn .related-grid span, .learn .guide-card .gc-body { color: var(--muted); font-size: 13.5px; line-height: 1.5; margin-top: 8px; padding: 0; }
+.guide-card code, .related-grid code { overflow-wrap: normal; white-space: nowrap; }
 .learn .related-grid a:hover, .learn .guide-card:hover { background: var(--surface); color: var(--spot-dark); border-color: var(--spot); box-shadow: none; }
 .learn .related-grid a:hover span { color: var(--muted); }
 .learn .shortcuts a:hover { color: var(--ink); border-bottom-color: var(--spot); }
@@ -903,6 +919,7 @@ body.learn {
 .learn .sample p.eyebrow { color: var(--spot-dark); margin-bottom: 6px; }
 .learn .sample p:not(.eyebrow), .learn .sample figcaption { margin: 4px 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .learn .sample figcaption { margin: 16px 0 0; border-top: 1px solid var(--line); padding-top: 12px; }
+.learn .sample figcaption a { white-space: nowrap; }
 .learn .reading-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px; font: 700 13px/1.3 var(--mono); margin: 10px 0; }
 .learn .reading-bar meter { width: 100%; height: 16px; appearance: none; border: 1px solid var(--border-strong); background: var(--surface); border-radius: 0; }
 .learn meter::-webkit-meter-bar { height: 100%; background: var(--surface); border: 0; border-radius: 0; }
@@ -924,6 +941,11 @@ body.learn {
 .learn .shortcuts a::after, .learn .guide-card::after { content: "→"; font: 700 16px/1 var(--mono); color: var(--spot); }
 .learn .shelf { margin: 40px 0; }
 .learn .shelf:last-of-type .guide-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 741px) {
+  .learn .shelf:has(.guide-cards > :nth-child(4):last-child) .guide-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 .learn .guide-card::after { position: absolute; top: 18px; right: 20px; }
 .learn .guide-card h3 { font: 900 18px/1.15 var(--display); text-transform: uppercase; letter-spacing: -.01em; margin: 6px 0 0; }
 .learn.hub main > .wrap > .prose { max-width: 86ch; }
@@ -1117,18 +1139,31 @@ body.windows footer { margin: 0; font: 700 14px/1.6 var(--body); padding-block: 
   .learn table.data :is(th, td) { padding: 10px 10px; font-size: 13px; }
   /* Stack wide comparisons on small screens. Keep table headings for assistive technology. */
   .learn .stack thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-  .learn .stack :is(tbody, tr) { display: block; }
+  .learn table.stack { display: block; width: 100%; }
+  .learn .stack :is(tbody, tr) { display: block; width: 100%; }
   .learn .stack tr { padding: 14px 16px; border-bottom: 1px solid var(--line); }
   .learn table.stack tbody :is(td, th) {
-    display: grid;
-    grid-template-columns: 34% minmax(0, 1fr);
-    gap: 10px;
-    padding: 6px 0;
+    position: relative;
+    display: block;
+    min-height: 2em;
+    padding: 6px 0 6px calc(30% + 10px);
     border: 0;
     text-align: left;
     font-size: 13.5px;
+    overflow-wrap: anywhere;
   }
-  .learn .stack [data-label]::before { content: attr(data-label); font-weight: 700; color: var(--muted); font-size: 12px; }
+  .learn .stack code { font-size: 11px; overflow-wrap: anywhere; }
+  .learn .stack [data-label]::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    top: 6px;
+    width: 30%;
+    font-weight: 700;
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.3;
+  }
   .learn table.stack tr.section td { display: block; padding: 12px; }
 }
 @media (max-width: 600px) {

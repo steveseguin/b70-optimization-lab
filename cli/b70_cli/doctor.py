@@ -1109,7 +1109,7 @@ def _check_win11_pcie_aspm_ac(
         return _check(
             "win11_pcie_aspm_ac",
             "warn",
-            f"Win11 PCIe ASPM AC setting is {hex(ac_index)} ({mode}); Balanced ASPM explains WHEA Event 17 corrected PCIe errors during cold-ramp probes (Dell T2 R6 saw 11,802 WHEA-17 errors on probes vs 0 on sustained 64K/128K runs).",
+            f"Win11 PCIe ASPM AC setting is {hex(ac_index)} ({mode}); Balanced ASPM explains WHEA Event 17 corrected PCIe errors during cold-ramp probes (Dell T2 saw 11,802 cumulative WHEA-17 errors including 6,837 in R6 probes vs 0 on sustained 64K/128K runs).",
             _ASPM_REMEDIATION,
             details,
         )

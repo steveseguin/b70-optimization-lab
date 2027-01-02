@@ -165,6 +165,9 @@ typedef struct Object {
     IkcRealLayerDesc *real_layers; /* mode 2: tensor descs whose data field holds cl_mem */
     IkcMoeManifest moe; /* mode 3: IKME manifest (also on OBJ_POOL) */
     cl_mem lm_onorm, lm_head_w, lm_xn, lm_part_val, lm_part_id, lm_part_bad, lm_out;
+    cl_mem moe_grp_rj, moe_chunk_e, moe_chunk_off, moe_chunk_cnt, moe_n_chunks, moe_dn_tmp;
+    uint32_t moe_batch_cap_p;
+    uint64_t moe_batch_bytes;
     uint32_t lm_out_host[3]; /* persistent 12-byte host staging for lm_head readback */
     int in_flight_quarantined, lm_busy;
     uint32_t vocab_size, has_lm_head, lm_groups, lm_head_type;
@@ -185,6 +188,10 @@ enum {
     K_REAL_MOE_MV_Q5_0, K_REAL_MOE_MV_Q5_1, K_REAL_MOE_MV_F16, K_REAL_MOE_MV_F32,
     K_REAL_MOE_GU_SWIGLU_Q4_K, K_REAL_MOE_DOWN_ALL_Q4_K, K_REAL_MOE_DOWN_ALL_Q6_K,
     K_REAL_MOE_ROUTER_LOGITS_F32, K_REAL_MOE_TOPK_FROM_LOGITS,
+    K_REAL_MOE_GROUP_EXPERTS, K_REAL_MOE_GU_SWIGLU_Q4_K_BATCHED,
+    K_REAL_MOE_DOWN_Q4_K_BATCHED, K_REAL_MOE_DOWN_Q6_K_BATCHED,
+    K_REAL_MOE_DOWN_ORDERED_REDUCE,
+    K_REAL_GEMM_Q4_K_M8, K_REAL_GEMM_Q6_K_M8,
     K_TOTAL
 };
 
@@ -303,6 +310,12 @@ static int dispose(Object *o) {
     if (o->lm_xn) RELEASE(cl.ReleaseMemObject(o->lm_xn));
     if (o->lm_head_w) RELEASE(cl.ReleaseMemObject(o->lm_head_w));
     if (o->lm_onorm) RELEASE(cl.ReleaseMemObject(o->lm_onorm));
+    if (o->moe_dn_tmp) RELEASE(cl.ReleaseMemObject(o->moe_dn_tmp));
+    if (o->moe_n_chunks) RELEASE(cl.ReleaseMemObject(o->moe_n_chunks));
+    if (o->moe_chunk_cnt) RELEASE(cl.ReleaseMemObject(o->moe_chunk_cnt));
+    if (o->moe_chunk_off) RELEASE(cl.ReleaseMemObject(o->moe_chunk_off));
+    if (o->moe_chunk_e) RELEASE(cl.ReleaseMemObject(o->moe_chunk_e));
+    if (o->moe_grp_rj) RELEASE(cl.ReleaseMemObject(o->moe_grp_rj));
     while (o->scratch_count) RELEASE(cl.ReleaseMemObject(o->scratch[--o->scratch_count]));
     free(o->scratch);
     while (o->norm_count) RELEASE(cl.ReleaseMemObject(o->norms[--o->norm_count]));
@@ -2148,6 +2161,605 @@ static const char kernel_source[] =
 "#endif\n"
 "}\n"
 "\n"
+/* Expert-grouped M>1 batched MoE prefill (pure OpenCL 1.2 wave32 LDS, zero host sync).
+ * Groups (r, j) pairs by expert id into load-balanced chunks of <= 8 tokens so each
+ * Q4_K / Q6_K weight block is decoded once per chunk across up to 8 tokens in registers.
+ * Final reduction sums j=0..top_k-1 in exact order for bit-exact parity. */
+"__kernel void ikc_real_moe_group_experts(__global const uint *sel_id,\n"
+"                                         uint P, uint E,\n"
+"                                         __global uint *grp_rj,\n"
+"                                         __global uint *chunk_e,\n"
+"                                         __global uint *chunk_off,\n"
+"                                         __global uint *chunk_cnt,\n"
+"                                         __global uint *n_chunks_out) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local uint counts[256];\n"
+"    __local uint cursors[256];\n"
+"    const uint lid = get_local_id(0);\n"
+"    for (uint e = lid; e < 256u; e += 128u) counts[e] = 0u;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint rj = lid; rj < P; rj += 128u) {\n"
+"        uint e = sel_id[rj];\n"
+"        if (e < E) atomic_inc(&counts[e]);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lid == 0u) {\n"
+"        uint off = 0u, nc = 0u;\n"
+"        for (uint e = 0u; e < E; ++e) {\n"
+"            uint c = counts[e];\n"
+"            cursors[e] = off;\n"
+"            uint rem = c;\n"
+"            uint coff = off;\n"
+"            while (rem > 0u) {\n"
+"                uint take = rem > 8u ? 8u : rem;\n"
+"                chunk_e[nc] = e;\n"
+"                chunk_off[nc] = coff;\n"
+"                chunk_cnt[nc] = take;\n"
+"                ++nc;\n"
+"                coff += take;\n"
+"                rem -= take;\n"
+"            }\n"
+"            off += c;\n"
+"        }\n"
+"        n_chunks_out[0] = nc;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint rj = lid; rj < P; rj += 128u) {\n"
+"        uint e = sel_id[rj];\n"
+"        if (e < E) {\n"
+"            uint pos = atomic_inc(&cursors[e]);\n"
+"            grp_rj[pos] = rj;\n"
+"        }\n"
+"    }\n"
+"#else\n"
+"    (void)sel_id; (void)P; (void)E; (void)grp_rj;\n"
+"    (void)chunk_e; (void)chunk_off; (void)chunk_cnt; (void)n_chunks_out;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_gu_swiglu_q4_k_batched(__global const uchar *g_exps,\n"
+"                                                  __global const uchar *u_exps,\n"
+"                                                  __global const float *in_mat,\n"
+"                                                  __global float *out_sg,\n"
+"                                                  __global const uint *grp_rj,\n"
+"                                                  __global const uint *chunk_e,\n"
+"                                                  __global const uint *chunk_off,\n"
+"                                                  __global const uint *chunk_cnt,\n"
+"                                                  __global const uint *n_chunks_buf,\n"
+"                                                  uint top_k, uint n_out, uint k_in,\n"
+"                                                  ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsumg[8][8][16], lsumu[8][8][16];\n"
+"    __local uint l_rj[8], l_r[8];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n0 = get_group_id(0) * 16u + ly * 2u, cid = get_group_id(1);\n"
+"    if (cid >= n_chunks_buf[0]) return;\n"
+"    const uint e = chunk_e[cid], off = chunk_off[cid], cnt = chunk_cnt[cid];\n"
+"    const uint nb = k_in / 256u, rbytes = nb * 144u;\n"
+"    const int has0 = (n0 < n_out), has1 = (n0 + 1u < n_out);\n"
+"    if (lid < cnt) {\n"
+"        uint rj = grp_rj[off + lid];\n"
+"        l_rj[lid] = rj;\n"
+"        l_r[lid] = rj / top_k;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    float ag0=0.0f,ag1=0.0f,ag2=0.0f,ag3=0.0f,ag4=0.0f,ag5=0.0f,ag6=0.0f,ag7=0.0f;\n"
+"    float au0=0.0f,au1=0.0f,au2=0.0f,au3=0.0f,au4=0.0f,au5=0.0f,au6=0.0f,au7=0.0f;\n"
+"    float bg0=0.0f,bg1=0.0f,bg2=0.0f,bg3=0.0f,bg4=0.0f,bg5=0.0f,bg6=0.0f,bg7=0.0f;\n"
+"    float bu0=0.0f,bu1=0.0f,bu2=0.0f,bu3=0.0f,bu4=0.0f,bu5=0.0f,bu6=0.0f,bu7=0.0f;\n"
+"    if (has0) {\n"
+"        const ulong woff0 = (ulong)e * expert_bytes + (ulong)n0 * (ulong)rbytes;\n"
+"        const ulong woff1 = woff0 + (ulong)(has1 ? rbytes : 0u);\n"
+"        const __global uchar *grw0 = g_exps + woff0, *urw0 = u_exps + woff0;\n"
+"        const __global uchar *grw1 = g_exps + woff1, *urw1 = u_exps + woff1;\n"
+"        const uint x0 = l_r[0] * k_in;\n"
+"        const uint x1 = cnt > 1u ? l_r[1] * k_in : x0;\n"
+"        const uint x2 = cnt > 2u ? l_r[2] * k_in : x0;\n"
+"        const uint x3 = cnt > 3u ? l_r[3] * k_in : x0;\n"
+"        const uint x4 = cnt > 4u ? l_r[4] * k_in : x0;\n"
+"        const uint x5 = cnt > 5u ? l_r[5] * k_in : x0;\n"
+"        const uint x6 = cnt > 6u ? l_r[6] * k_in : x0;\n"
+"        const uint x7 = cnt > 7u ? l_r[7] * k_in : x0;\n"
+"        const int wide = (cnt > 4u);\n"
+"        for (uint sb = 0u; sb < nb; ++sb) {\n"
+"            const uint kbase = sb * 256u, sb_off = sb * 144u;\n"
+"            const __global uchar *gb0 = grw0 + sb_off, *ub0 = urw0 + sb_off;\n"
+"            const __global uchar *gb1 = grw1 + sb_off, *ub1 = urw1 + sb_off;\n"
+"            const __global uchar *gsc0 = gb0 + 4u, *usc0 = ub0 + 4u;\n"
+"            const __global uchar *gsc1 = gb1 + 4u, *usc1 = ub1 + 4u;\n"
+"            float gd0 = vload_half(0, (const __global half *)gb0), gdm0 = vload_half(0, (const __global half *)(gb0 + 2u));\n"
+"            float ud0 = vload_half(0, (const __global half *)ub0), udm0 = vload_half(0, (const __global half *)(ub0 + 2u));\n"
+"            float gd1 = vload_half(0, (const __global half *)gb1), gdm1 = vload_half(0, (const __global half *)(gb1 + 2u));\n"
+"            float ud1 = vload_half(0, (const __global half *)ub1), udm1 = vload_half(0, (const __global half *)(ub1 + 2u));\n"
+"            for (uint p = 0u; p < 4u; ++p) {\n"
+"                uint g0 = 2u * p, g1 = g0 + 1u, k0 = kbase + p * 64u + l16, qo = 16u + p * 32u + l16;\n"
+"                #define DEC_Q4(BL,SC,D,DM,W0,W1,W2,W3) do { \\\n"
+"                    uint _qa=(BL)[qo], _qb=(BL)[qo+16u]; \\\n"
+"                    uint _s0=g0<4u?((SC)[g0]&63u):(((SC)[g0+4u]&15u)|(((SC)[g0-4u]>>6u)<<4u)); \\\n"
+"                    uint _m0=g0<4u?((SC)[g0+4u]&63u):(((SC)[g0+4u]>>4u)|(((SC)[g0]>>6u)<<4u)); \\\n"
+"                    uint _s1=g1<4u?((SC)[g1]&63u):(((SC)[g1+4u]&15u)|(((SC)[g1-4u]>>6u)<<4u)); \\\n"
+"                    uint _m1=g1<4u?((SC)[g1+4u]&63u):(((SC)[g1+4u]>>4u)|(((SC)[g1]>>6u)<<4u)); \\\n"
+"                    float _a0=(D)*(float)_s0, _b0=(DM)*(float)_m0, _a1=(D)*(float)_s1, _b1=(DM)*(float)_m1; \\\n"
+"                    W0=_a0*(float)(_qa&15u)-_b0; W1=_a1*(float)(_qa>>4u)-_b1; \\\n"
+"                    W2=_a0*(float)(_qb&15u)-_b0; W3=_a1*(float)(_qb>>4u)-_b1; \\\n"
+"                } while (0)\n"
+"                float gw0a,gw1a,gw2a,gw3a, uw0a,uw1a,uw2a,uw3a;\n"
+"                float gw0b,gw1b,gw2b,gw3b, uw0b,uw1b,uw2b,uw3b;\n"
+"                DEC_Q4(gb0,gsc0,gd0,gdm0,gw0a,gw1a,gw2a,gw3a);\n"
+"                DEC_Q4(ub0,usc0,ud0,udm0,uw0a,uw1a,uw2a,uw3a);\n"
+"                DEC_Q4(gb1,gsc1,gd1,gdm1,gw0b,gw1b,gw2b,gw3b);\n"
+"                DEC_Q4(ub1,usc1,ud1,udm1,uw0b,uw1b,uw2b,uw3b);\n"
+"                #undef DEC_Q4\n"
+"                const __global float *p0 = in_mat + x0 + k0, *p1 = in_mat + x1 + k0;\n"
+"                const __global float *p2 = in_mat + x2 + k0, *p3 = in_mat + x3 + k0;\n"
+"                if (wide) {\n"
+"                    const __global float *p4 = in_mat + x4 + k0, *p5 = in_mat + x5 + k0;\n"
+"                    const __global float *p6 = in_mat + x6 + k0, *p7 = in_mat + x7 + k0;\n"
+"                    #define ST_GU8(OFF,G0,U0,G1,U1) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF],_v4=p4[OFF],_v5=p5[OFF],_v6=p6[OFF],_v7=p7[OFF]; \\\n"
+"                        ag0+=(G0)*_v0; ag1+=(G0)*_v1; ag2+=(G0)*_v2; ag3+=(G0)*_v3; ag4+=(G0)*_v4; ag5+=(G0)*_v5; ag6+=(G0)*_v6; ag7+=(G0)*_v7; \\\n"
+"                        au0+=(U0)*_v0; au1+=(U0)*_v1; au2+=(U0)*_v2; au3+=(U0)*_v3; au4+=(U0)*_v4; au5+=(U0)*_v5; au6+=(U0)*_v6; au7+=(U0)*_v7; \\\n"
+"                        bg0+=(G1)*_v0; bg1+=(G1)*_v1; bg2+=(G1)*_v2; bg3+=(G1)*_v3; bg4+=(G1)*_v4; bg5+=(G1)*_v5; bg6+=(G1)*_v6; bg7+=(G1)*_v7; \\\n"
+"                        bu0+=(U1)*_v0; bu1+=(U1)*_v1; bu2+=(U1)*_v2; bu3+=(U1)*_v3; bu4+=(U1)*_v4; bu5+=(U1)*_v5; bu6+=(U1)*_v6; bu7+=(U1)*_v7; \\\n"
+"                    } while (0)\n"
+"                    ST_GU8(0,  gw0a,uw0a,gw0b,uw0b); ST_GU8(32, gw1a,uw1a,gw1b,uw1b);\n"
+"                    ST_GU8(16, gw2a,uw2a,gw2b,uw2b); ST_GU8(48, gw3a,uw3a,gw3b,uw3b);\n"
+"                    #undef ST_GU8\n"
+"                } else {\n"
+"                    #define ST_GU4(OFF,G0,U0,G1,U1) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF]; \\\n"
+"                        ag0+=(G0)*_v0; ag1+=(G0)*_v1; ag2+=(G0)*_v2; ag3+=(G0)*_v3; \\\n"
+"                        au0+=(U0)*_v0; au1+=(U0)*_v1; au2+=(U0)*_v2; au3+=(U0)*_v3; \\\n"
+"                        bg0+=(G1)*_v0; bg1+=(G1)*_v1; bg2+=(G1)*_v2; bg3+=(G1)*_v3; \\\n"
+"                        bu0+=(U1)*_v0; bu1+=(U1)*_v1; bu2+=(U1)*_v2; bu3+=(U1)*_v3; \\\n"
+"                    } while (0)\n"
+"                    ST_GU4(0,  gw0a,uw0a,gw0b,uw0b); ST_GU4(32, gw1a,uw1a,gw1b,uw1b);\n"
+"                    ST_GU4(16, gw2a,uw2a,gw2b,uw2b); ST_GU4(48, gw3a,uw3a,gw3b,uw3b);\n"
+"                    #undef ST_GU4\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsumg[ly][0][l16]=ag0; lsumg[ly][1][l16]=ag1; lsumg[ly][2][l16]=ag2; lsumg[ly][3][l16]=ag3;\n"
+"    lsumg[ly][4][l16]=ag4; lsumg[ly][5][l16]=ag5; lsumg[ly][6][l16]=ag6; lsumg[ly][7][l16]=ag7;\n"
+"    lsumu[ly][0][l16]=au0; lsumu[ly][1][l16]=au1; lsumu[ly][2][l16]=au2; lsumu[ly][3][l16]=au3;\n"
+"    lsumu[ly][4][l16]=au4; lsumu[ly][5][l16]=au5; lsumu[ly][6][l16]=au6; lsumu[ly][7][l16]=au7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has0) {\n"
+"        float g = 0.0f, u = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) { g += lsumg[ly][l16][i]; u += lsumu[ly][l16][i]; }\n"
+"        out_sg[(size_t)l_rj[l16] * (size_t)n_out + n0] = (g / (1.0f + exp(-g))) * u;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    lsumg[ly][0][l16]=bg0; lsumg[ly][1][l16]=bg1; lsumg[ly][2][l16]=bg2; lsumg[ly][3][l16]=bg3;\n"
+"    lsumg[ly][4][l16]=bg4; lsumg[ly][5][l16]=bg5; lsumg[ly][6][l16]=bg6; lsumg[ly][7][l16]=bg7;\n"
+"    lsumu[ly][0][l16]=bu0; lsumu[ly][1][l16]=bu1; lsumu[ly][2][l16]=bu2; lsumu[ly][3][l16]=bu3;\n"
+"    lsumu[ly][4][l16]=bu4; lsumu[ly][5][l16]=bu5; lsumu[ly][6][l16]=bu6; lsumu[ly][7][l16]=bu7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has1) {\n"
+"        float g = 0.0f, u = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) { g += lsumg[ly][l16][i]; u += lsumu[ly][l16][i]; }\n"
+"        out_sg[(size_t)l_rj[l16] * (size_t)n_out + (n0 + 1u)] = (g / (1.0f + exp(-g))) * u;\n"
+"    }\n"
+"#else\n"
+"    (void)g_exps; (void)u_exps; (void)in_mat; (void)out_sg;\n"
+"    (void)grp_rj; (void)chunk_e; (void)chunk_off; (void)chunk_cnt; (void)n_chunks_buf;\n"
+"    (void)top_k; (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_down_q4_k_batched(__global const uchar *d_exps,\n"
+"                                             __global const float *sg_all,\n"
+"                                             __global float *dn_tmp,\n"
+"                                             __global const uint *grp_rj,\n"
+"                                             __global const uint *chunk_e,\n"
+"                                             __global const uint *chunk_off,\n"
+"                                             __global const uint *chunk_cnt,\n"
+"                                             __global const uint *n_chunks_buf,\n"
+"                                             uint n_out, uint k_in,\n"
+"                                             ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[8][8][16];\n"
+"    __local uint l_rj[8];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n0 = get_group_id(0) * 16u + ly * 2u, cid = get_group_id(1);\n"
+"    if (cid >= n_chunks_buf[0]) return;\n"
+"    const uint e = chunk_e[cid], off = chunk_off[cid], cnt = chunk_cnt[cid];\n"
+"    const uint nb = k_in / 256u, rbytes = nb * 144u;\n"
+"    const int has0 = (n0 < n_out), has1 = (n0 + 1u < n_out);\n"
+"    if (lid < cnt) l_rj[lid] = grp_rj[off + lid];\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    float a0=0.0f,a1=0.0f,a2=0.0f,a3=0.0f,a4=0.0f,a5=0.0f,a6=0.0f,a7=0.0f;\n"
+"    float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;\n"
+"    if (has0) {\n"
+"        const __global uchar *rw0 = d_exps + (ulong)e * expert_bytes + (ulong)n0 * (ulong)rbytes;\n"
+"        const __global uchar *rw1 = rw0 + (ulong)(has1 ? rbytes : 0u);\n"
+"        const uint x0 = l_rj[0] * k_in;\n"
+"        const uint x1 = cnt > 1u ? l_rj[1] * k_in : x0;\n"
+"        const uint x2 = cnt > 2u ? l_rj[2] * k_in : x0;\n"
+"        const uint x3 = cnt > 3u ? l_rj[3] * k_in : x0;\n"
+"        const uint x4 = cnt > 4u ? l_rj[4] * k_in : x0;\n"
+"        const uint x5 = cnt > 5u ? l_rj[5] * k_in : x0;\n"
+"        const uint x6 = cnt > 6u ? l_rj[6] * k_in : x0;\n"
+"        const uint x7 = cnt > 7u ? l_rj[7] * k_in : x0;\n"
+"        const int wide = (cnt > 4u);\n"
+"        for (uint sb = 0u; sb < nb; ++sb) {\n"
+"            const uint kbase = sb * 256u, sb_off = sb * 144u;\n"
+"            const __global uchar *ba = rw0 + sb_off, *bb = rw1 + sb_off;\n"
+"            const __global uchar *sca = ba + 4u, *scb = bb + 4u;\n"
+"            float da = vload_half(0, (const __global half *)ba), dma = vload_half(0, (const __global half *)(ba + 2u));\n"
+"            float db = vload_half(0, (const __global half *)bb), dmb = vload_half(0, (const __global half *)(bb + 2u));\n"
+"            for (uint p = 0u; p < 4u; ++p) {\n"
+"                uint g0 = 2u * p, g1 = g0 + 1u, k0 = kbase + p * 64u + l16, qo = 16u + p * 32u + l16;\n"
+"                #define DEC_D4(BL,SC,D,DM,W0,W1,W2,W3) do { \\\n"
+"                    uint _qa=(BL)[qo], _qb=(BL)[qo+16u]; \\\n"
+"                    uint _s0=g0<4u?((SC)[g0]&63u):(((SC)[g0+4u]&15u)|(((SC)[g0-4u]>>6u)<<4u)); \\\n"
+"                    uint _m0=g0<4u?((SC)[g0+4u]&63u):(((SC)[g0+4u]>>4u)|(((SC)[g0]>>6u)<<4u)); \\\n"
+"                    uint _s1=g1<4u?((SC)[g1]&63u):(((SC)[g1+4u]&15u)|(((SC)[g1-4u]>>6u)<<4u)); \\\n"
+"                    uint _m1=g1<4u?((SC)[g1+4u]&63u):(((SC)[g1+4u]>>4u)|(((SC)[g1]>>6u)<<4u)); \\\n"
+"                    float _a0=(D)*(float)_s0, _b0=(DM)*(float)_m0, _a1=(D)*(float)_s1, _b1=(DM)*(float)_m1; \\\n"
+"                    W0=_a0*(float)(_qa&15u)-_b0; W1=_a1*(float)(_qa>>4u)-_b1; \\\n"
+"                    W2=_a0*(float)(_qb&15u)-_b0; W3=_a1*(float)(_qb>>4u)-_b1; \\\n"
+"                } while (0)\n"
+"                float wa0,wa1,wa2,wa3, wb0,wb1,wb2,wb3;\n"
+"                DEC_D4(ba,sca,da,dma,wa0,wa1,wa2,wa3);\n"
+"                DEC_D4(bb,scb,db,dmb,wb0,wb1,wb2,wb3);\n"
+"                #undef DEC_D4\n"
+"                const __global float *p0 = sg_all + x0 + k0, *p1 = sg_all + x1 + k0;\n"
+"                const __global float *p2 = sg_all + x2 + k0, *p3 = sg_all + x3 + k0;\n"
+"                if (wide) {\n"
+"                    const __global float *p4 = sg_all + x4 + k0, *p5 = sg_all + x5 + k0;\n"
+"                    const __global float *p6 = sg_all + x6 + k0, *p7 = sg_all + x7 + k0;\n"
+"                    #define ST_D48(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF],_v4=p4[OFF],_v5=p5[OFF],_v6=p6[OFF],_v7=p7[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; a4+=(WA)*_v4; a5+=(WA)*_v5; a6+=(WA)*_v6; a7+=(WA)*_v7; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; b4+=(WB)*_v4; b5+=(WB)*_v5; b6+=(WB)*_v6; b7+=(WB)*_v7; \\\n"
+"                    } while (0)\n"
+"                    ST_D48(0,wa0,wb0); ST_D48(32,wa1,wb1); ST_D48(16,wa2,wb2); ST_D48(48,wa3,wb3);\n"
+"                    #undef ST_D48\n"
+"                } else {\n"
+"                    #define ST_D44(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; \\\n"
+"                    } while (0)\n"
+"                    ST_D44(0,wa0,wb0); ST_D44(32,wa1,wb1); ST_D44(16,wa2,wb2); ST_D44(48,wa3,wb3);\n"
+"                    #undef ST_D44\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsum[ly][0][l16]=a0; lsum[ly][1][l16]=a1; lsum[ly][2][l16]=a2; lsum[ly][3][l16]=a3;\n"
+"    lsum[ly][4][l16]=a4; lsum[ly][5][l16]=a5; lsum[ly][6][l16]=a6; lsum[ly][7][l16]=a7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has0) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][l16][i];\n"
+"        dn_tmp[(size_t)l_rj[l16] * (size_t)n_out + n0] = s;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    lsum[ly][0][l16]=b0; lsum[ly][1][l16]=b1; lsum[ly][2][l16]=b2; lsum[ly][3][l16]=b3;\n"
+"    lsum[ly][4][l16]=b4; lsum[ly][5][l16]=b5; lsum[ly][6][l16]=b6; lsum[ly][7][l16]=b7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has1) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][l16][i];\n"
+"        dn_tmp[(size_t)l_rj[l16] * (size_t)n_out + (n0 + 1u)] = s;\n"
+"    }\n"
+"#else\n"
+"    (void)d_exps; (void)sg_all; (void)dn_tmp;\n"
+"    (void)grp_rj; (void)chunk_e; (void)chunk_off; (void)chunk_cnt; (void)n_chunks_buf;\n"
+"    (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_down_q6_k_batched(__global const uchar *d_exps,\n"
+"                                             __global const float *sg_all,\n"
+"                                             __global float *dn_tmp,\n"
+"                                             __global const uint *grp_rj,\n"
+"                                             __global const uint *chunk_e,\n"
+"                                             __global const uint *chunk_off,\n"
+"                                             __global const uint *chunk_cnt,\n"
+"                                             __global const uint *n_chunks_buf,\n"
+"                                             uint n_out, uint k_in,\n"
+"                                             ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[8][8][32];\n"
+"    __local uint l_rj[8];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint is = lane >> 4u;\n"
+"    const uint n0 = get_group_id(0) * 16u + w * 2u, cid = get_group_id(1);\n"
+"    if (cid >= n_chunks_buf[0]) return;\n"
+"    const uint e = chunk_e[cid], off = chunk_off[cid], cnt = chunk_cnt[cid];\n"
+"    const uint nb = k_in / 256u, rbytes = nb * 210u;\n"
+"    const int has0 = (n0 < n_out), has1 = (n0 + 1u < n_out);\n"
+"    if (lid < cnt) l_rj[lid] = grp_rj[off + lid];\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    float a0=0.0f,a1=0.0f,a2=0.0f,a3=0.0f,a4=0.0f,a5=0.0f,a6=0.0f,a7=0.0f;\n"
+"    float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;\n"
+"    if (has0) {\n"
+"        const __global uchar *rw0 = d_exps + (ulong)e * expert_bytes + (ulong)n0 * (ulong)rbytes;\n"
+"        const __global uchar *rw1 = rw0 + (ulong)(has1 ? rbytes : 0u);\n"
+"        const uint x0 = l_rj[0] * k_in;\n"
+"        const uint x1 = cnt > 1u ? l_rj[1] * k_in : x0;\n"
+"        const uint x2 = cnt > 2u ? l_rj[2] * k_in : x0;\n"
+"        const uint x3 = cnt > 3u ? l_rj[3] * k_in : x0;\n"
+"        const uint x4 = cnt > 4u ? l_rj[4] * k_in : x0;\n"
+"        const uint x5 = cnt > 5u ? l_rj[5] * k_in : x0;\n"
+"        const uint x6 = cnt > 6u ? l_rj[6] * k_in : x0;\n"
+"        const uint x7 = cnt > 7u ? l_rj[7] * k_in : x0;\n"
+"        const int wide = (cnt > 4u);\n"
+"        for (uint sb = 0u; sb < nb; ++sb) {\n"
+"            const uint kbase = sb * 256u, sb_off = sb * 210u;\n"
+"            const __global uchar *ba = rw0 + sb_off, *bb = rw1 + sb_off;\n"
+"            float da = vload_half(0, (const __global half *)(ba + 208u));\n"
+"            float db = vload_half(0, (const __global half *)(bb + 208u));\n"
+"            const __global char *sca = (const __global char *)(ba + 192u);\n"
+"            const __global char *scb = (const __global char *)(bb + 192u);\n"
+"            for (uint hb = 0u; hb < 2u; ++hb) {\n"
+"                uint cb = kbase + hb * 128u + lane;\n"
+"                #define DEC_D6(BL,SC,D,W0,W1,W2,W3) do { \\\n"
+"                    uint _ql0=(BL)[64u*hb+lane], _ql1=(BL)[64u*hb+32u+lane], _qh0=(BL)[128u+32u*hb+lane]; \\\n"
+"                    const __global char *_sch=(SC)+8u*hb+is; \\\n"
+"                    W0=((D)*(float)_sch[0])*(float)((int)((_ql0&15u)|(((_qh0>>0u)&3u)<<4u))-32); \\\n"
+"                    W1=((D)*(float)_sch[2])*(float)((int)((_ql1&15u)|(((_qh0>>2u)&3u)<<4u))-32); \\\n"
+"                    W2=((D)*(float)_sch[4])*(float)((int)(((_ql0>>4u)&15u)|(((_qh0>>4u)&3u)<<4u))-32); \\\n"
+"                    W3=((D)*(float)_sch[6])*(float)((int)(((_ql1>>4u)&15u)|(((_qh0>>6u)&3u)<<4u))-32); \\\n"
+"                } while (0)\n"
+"                float wa0,wa1,wa2,wa3, wb0,wb1,wb2,wb3;\n"
+"                DEC_D6(ba,sca,da,wa0,wa1,wa2,wa3);\n"
+"                DEC_D6(bb,scb,db,wb0,wb1,wb2,wb3);\n"
+"                #undef DEC_D6\n"
+"                const __global float *p0 = sg_all + x0 + cb, *p1 = sg_all + x1 + cb;\n"
+"                const __global float *p2 = sg_all + x2 + cb, *p3 = sg_all + x3 + cb;\n"
+"                if (wide) {\n"
+"                    const __global float *p4 = sg_all + x4 + cb, *p5 = sg_all + x5 + cb;\n"
+"                    const __global float *p6 = sg_all + x6 + cb, *p7 = sg_all + x7 + cb;\n"
+"                    #define ST_D68(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF],_v4=p4[OFF],_v5=p5[OFF],_v6=p6[OFF],_v7=p7[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; a4+=(WA)*_v4; a5+=(WA)*_v5; a6+=(WA)*_v6; a7+=(WA)*_v7; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; b4+=(WB)*_v4; b5+=(WB)*_v5; b6+=(WB)*_v6; b7+=(WB)*_v7; \\\n"
+"                    } while (0)\n"
+"                    ST_D68(0,wa0,wb0); ST_D68(32,wa1,wb1); ST_D68(64,wa2,wb2); ST_D68(96,wa3,wb3);\n"
+"                    #undef ST_D68\n"
+"                } else {\n"
+"                    #define ST_D64(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; \\\n"
+"                    } while (0)\n"
+"                    ST_D64(0,wa0,wb0); ST_D64(32,wa1,wb1); ST_D64(64,wa2,wb2); ST_D64(96,wa3,wb3);\n"
+"                    #undef ST_D64\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsum[w][0][lane]=a0; lsum[w][1][lane]=a1; lsum[w][2][lane]=a2; lsum[w][3][lane]=a3;\n"
+"    lsum[w][4][lane]=a4; lsum[w][5][lane]=a5; lsum[w][6][lane]=a6; lsum[w][7][lane]=a7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane < cnt && has0) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][lane][i];\n"
+"        dn_tmp[(size_t)l_rj[lane] * (size_t)n_out + n0] = s;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    lsum[w][0][lane]=b0; lsum[w][1][lane]=b1; lsum[w][2][lane]=b2; lsum[w][3][lane]=b3;\n"
+"    lsum[w][4][lane]=b4; lsum[w][5][lane]=b5; lsum[w][6][lane]=b6; lsum[w][7][lane]=b7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane < cnt && has1) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][lane][i];\n"
+"        dn_tmp[(size_t)l_rj[lane] * (size_t)n_out + (n0 + 1u)] = s;\n"
+"    }\n"
+"#else\n"
+"    (void)d_exps; (void)sg_all; (void)dn_tmp;\n"
+"    (void)grp_rj; (void)chunk_e; (void)chunk_off; (void)chunk_cnt; (void)n_chunks_buf;\n"
+"    (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+/* Batched M>1 dense Q4_K / Q6_K GEMM (2 output rows x up to 8 tokens/tile, 1-bar/row, exact order). */
+"__kernel void ikc_real_gemm_q4_k_m8(__global const uchar *packed,\n"
+"                                    __global const float *x, __global float *y,\n"
+"                                    uint out_rows, uint in_cols, uint rows) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[8][8][16];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n0 = get_group_id(0) * 16u + ly * 2u;\n"
+"    const uint r0 = get_group_id(1) * 8u;\n"
+"    const uint cnt = rows > r0 ? ((rows - r0) > 8u ? 8u : (rows - r0)) : 0u;\n"
+"    const uint nb = in_cols / 256u, rbytes = nb * 144u;\n"
+"    const int has0 = (n0 < out_rows && cnt > 0u), has1 = (n0 + 1u < out_rows && cnt > 0u);\n"
+"    float a0=0.0f,a1=0.0f,a2=0.0f,a3=0.0f,a4=0.0f,a5=0.0f,a6=0.0f,a7=0.0f;\n"
+"    float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;\n"
+"    if (has0) {\n"
+"        const __global uchar *rw0 = packed + (size_t)n0 * (size_t)rbytes;\n"
+"        const __global uchar *rw1 = rw0 + (size_t)(has1 ? rbytes : 0u);\n"
+"        const uint x0 = r0 * in_cols;\n"
+"        const uint x1 = cnt > 1u ? (r0 + 1u) * in_cols : x0;\n"
+"        const uint x2 = cnt > 2u ? (r0 + 2u) * in_cols : x0;\n"
+"        const uint x3 = cnt > 3u ? (r0 + 3u) * in_cols : x0;\n"
+"        const uint x4 = cnt > 4u ? (r0 + 4u) * in_cols : x0;\n"
+"        const uint x5 = cnt > 5u ? (r0 + 5u) * in_cols : x0;\n"
+"        const uint x6 = cnt > 6u ? (r0 + 6u) * in_cols : x0;\n"
+"        const uint x7 = cnt > 7u ? (r0 + 7u) * in_cols : x0;\n"
+"        const int wide = (cnt > 4u);\n"
+"        for (uint sb = 0u; sb < nb; ++sb) {\n"
+"            const uint kbase = sb * 256u, sb_off = sb * 144u;\n"
+"            const __global uchar *ba = rw0 + sb_off, *bb = rw1 + sb_off;\n"
+"            const __global uchar *sca = ba + 4u, *scb = bb + 4u;\n"
+"            float da = vload_half(0, (const __global half *)ba), dma = vload_half(0, (const __global half *)(ba + 2u));\n"
+"            float db = vload_half(0, (const __global half *)bb), dmb = vload_half(0, (const __global half *)(bb + 2u));\n"
+"            for (uint p = 0u; p < 4u; ++p) {\n"
+"                uint g0 = 2u * p, g1 = g0 + 1u, k0 = kbase + p * 64u + l16, qo = 16u + p * 32u + l16;\n"
+"                #define DEC_G4(BL,SC,D,DM,W0,W1,W2,W3) do { \\\n"
+"                    uint _qa=(BL)[qo], _qb=(BL)[qo+16u]; \\\n"
+"                    uint _s0=g0<4u?((SC)[g0]&63u):(((SC)[g0+4u]&15u)|(((SC)[g0-4u]>>6u)<<4u)); \\\n"
+"                    uint _m0=g0<4u?((SC)[g0+4u]&63u):(((SC)[g0+4u]>>4u)|(((SC)[g0]>>6u)<<4u)); \\\n"
+"                    uint _s1=g1<4u?((SC)[g1]&63u):(((SC)[g1+4u]&15u)|(((SC)[g1-4u]>>6u)<<4u)); \\\n"
+"                    uint _m1=g1<4u?((SC)[g1+4u]&63u):(((SC)[g1+4u]>>4u)|(((SC)[g1]>>6u)<<4u)); \\\n"
+"                    float _a0=(D)*(float)_s0, _b0=(DM)*(float)_m0, _a1=(D)*(float)_s1, _b1=(DM)*(float)_m1; \\\n"
+"                    W0=_a0*(float)(_qa&15u)-_b0; W1=_a1*(float)(_qa>>4u)-_b1; \\\n"
+"                    W2=_a0*(float)(_qb&15u)-_b0; W3=_a1*(float)(_qb>>4u)-_b1; \\\n"
+"                } while (0)\n"
+"                float wa0,wa1,wa2,wa3, wb0,wb1,wb2,wb3;\n"
+"                DEC_G4(ba,sca,da,dma,wa0,wa1,wa2,wa3);\n"
+"                DEC_G4(bb,scb,db,dmb,wb0,wb1,wb2,wb3);\n"
+"                #undef DEC_G4\n"
+"                const __global float *p0 = x + x0 + k0, *p1 = x + x1 + k0;\n"
+"                const __global float *p2 = x + x2 + k0, *p3 = x + x3 + k0;\n"
+"                if (wide) {\n"
+"                    const __global float *p4 = x + x4 + k0, *p5 = x + x5 + k0;\n"
+"                    const __global float *p6 = x + x6 + k0, *p7 = x + x7 + k0;\n"
+"                    #define ST_G48(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF],_v4=p4[OFF],_v5=p5[OFF],_v6=p6[OFF],_v7=p7[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; a4+=(WA)*_v4; a5+=(WA)*_v5; a6+=(WA)*_v6; a7+=(WA)*_v7; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; b4+=(WB)*_v4; b5+=(WB)*_v5; b6+=(WB)*_v6; b7+=(WB)*_v7; \\\n"
+"                    } while (0)\n"
+"                    ST_G48(0,wa0,wb0); ST_G48(32,wa1,wb1); ST_G48(16,wa2,wb2); ST_G48(48,wa3,wb3);\n"
+"                    #undef ST_G48\n"
+"                } else {\n"
+"                    #define ST_G44(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; \\\n"
+"                    } while (0)\n"
+"                    ST_G44(0,wa0,wb0); ST_G44(32,wa1,wb1); ST_G44(16,wa2,wb2); ST_G44(48,wa3,wb3);\n"
+"                    #undef ST_G44\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsum[ly][0][l16]=a0; lsum[ly][1][l16]=a1; lsum[ly][2][l16]=a2; lsum[ly][3][l16]=a3;\n"
+"    lsum[ly][4][l16]=a4; lsum[ly][5][l16]=a5; lsum[ly][6][l16]=a6; lsum[ly][7][l16]=a7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has0) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][l16][i];\n"
+"        y[(size_t)(r0 + l16) * (size_t)out_rows + n0] = s;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    lsum[ly][0][l16]=b0; lsum[ly][1][l16]=b1; lsum[ly][2][l16]=b2; lsum[ly][3][l16]=b3;\n"
+"    lsum[ly][4][l16]=b4; lsum[ly][5][l16]=b5; lsum[ly][6][l16]=b6; lsum[ly][7][l16]=b7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 < cnt && has1) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][l16][i];\n"
+"        y[(size_t)(r0 + l16) * (size_t)out_rows + (n0 + 1u)] = s;\n"
+"    }\n"
+"#else\n"
+"    (void)packed; (void)x; (void)y; (void)out_rows; (void)in_cols; (void)rows;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_gemm_q6_k_m8(__global const uchar *packed,\n"
+"                                    __global const float *x, __global float *y,\n"
+"                                    uint out_rows, uint in_cols, uint rows) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[8][8][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint is = lane >> 4u;\n"
+"    const uint n0 = get_group_id(0) * 16u + w * 2u;\n"
+"    const uint r0 = get_group_id(1) * 8u;\n"
+"    const uint cnt = rows > r0 ? ((rows - r0) > 8u ? 8u : (rows - r0)) : 0u;\n"
+"    const uint nb = in_cols / 256u, rbytes = nb * 210u;\n"
+"    const int has0 = (n0 < out_rows && cnt > 0u), has1 = (n0 + 1u < out_rows && cnt > 0u);\n"
+"    float a0=0.0f,a1=0.0f,a2=0.0f,a3=0.0f,a4=0.0f,a5=0.0f,a6=0.0f,a7=0.0f;\n"
+"    float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;\n"
+"    if (has0) {\n"
+"        const __global uchar *rw0 = packed + (size_t)n0 * (size_t)rbytes;\n"
+"        const __global uchar *rw1 = rw0 + (size_t)(has1 ? rbytes : 0u);\n"
+"        const uint x0 = r0 * in_cols;\n"
+"        const uint x1 = cnt > 1u ? (r0 + 1u) * in_cols : x0;\n"
+"        const uint x2 = cnt > 2u ? (r0 + 2u) * in_cols : x0;\n"
+"        const uint x3 = cnt > 3u ? (r0 + 3u) * in_cols : x0;\n"
+"        const uint x4 = cnt > 4u ? (r0 + 4u) * in_cols : x0;\n"
+"        const uint x5 = cnt > 5u ? (r0 + 5u) * in_cols : x0;\n"
+"        const uint x6 = cnt > 6u ? (r0 + 6u) * in_cols : x0;\n"
+"        const uint x7 = cnt > 7u ? (r0 + 7u) * in_cols : x0;\n"
+"        const int wide = (cnt > 4u);\n"
+"        for (uint sb = 0u; sb < nb; ++sb) {\n"
+"            const uint kbase = sb * 256u, sb_off = sb * 210u;\n"
+"            const __global uchar *ba = rw0 + sb_off, *bb = rw1 + sb_off;\n"
+"            float da = vload_half(0, (const __global half *)(ba + 208u));\n"
+"            float db = vload_half(0, (const __global half *)(bb + 208u));\n"
+"            const __global char *sca = (const __global char *)(ba + 192u);\n"
+"            const __global char *scb = (const __global char *)(bb + 192u);\n"
+"            for (uint hb = 0u; hb < 2u; ++hb) {\n"
+"                uint cb = kbase + hb * 128u + lane;\n"
+"                #define DEC_G6(BL,SC,D,W0,W1,W2,W3) do { \\\n"
+"                    uint _ql0=(BL)[64u*hb+lane], _ql1=(BL)[64u*hb+32u+lane], _qh0=(BL)[128u+32u*hb+lane]; \\\n"
+"                    const __global char *_sch=(SC)+8u*hb+is; \\\n"
+"                    W0=((D)*(float)_sch[0])*(float)((int)((_ql0&15u)|(((_qh0>>0u)&3u)<<4u))-32); \\\n"
+"                    W1=((D)*(float)_sch[2])*(float)((int)((_ql1&15u)|(((_qh0>>2u)&3u)<<4u))-32); \\\n"
+"                    W2=((D)*(float)_sch[4])*(float)((int)(((_ql0>>4u)&15u)|(((_qh0>>4u)&3u)<<4u))-32); \\\n"
+"                    W3=((D)*(float)_sch[6])*(float)((int)(((_ql1>>4u)&15u)|(((_qh0>>6u)&3u)<<4u))-32); \\\n"
+"                } while (0)\n"
+"                float wa0,wa1,wa2,wa3, wb0,wb1,wb2,wb3;\n"
+"                DEC_G6(ba,sca,da,wa0,wa1,wa2,wa3);\n"
+"                DEC_G6(bb,scb,db,wb0,wb1,wb2,wb3);\n"
+"                #undef DEC_G6\n"
+"                const __global float *p0 = x + x0 + cb, *p1 = x + x1 + cb;\n"
+"                const __global float *p2 = x + x2 + cb, *p3 = x + x3 + cb;\n"
+"                if (wide) {\n"
+"                    const __global float *p4 = x + x4 + cb, *p5 = x + x5 + cb;\n"
+"                    const __global float *p6 = x + x6 + cb, *p7 = x + x7 + cb;\n"
+"                    #define ST_G68(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF],_v4=p4[OFF],_v5=p5[OFF],_v6=p6[OFF],_v7=p7[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; a4+=(WA)*_v4; a5+=(WA)*_v5; a6+=(WA)*_v6; a7+=(WA)*_v7; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; b4+=(WB)*_v4; b5+=(WB)*_v5; b6+=(WB)*_v6; b7+=(WB)*_v7; \\\n"
+"                    } while (0)\n"
+"                    ST_G68(0,wa0,wb0); ST_G68(32,wa1,wb1); ST_G68(64,wa2,wb2); ST_G68(96,wa3,wb3);\n"
+"                    #undef ST_G68\n"
+"                } else {\n"
+"                    #define ST_G64(OFF,WA,WB) do { \\\n"
+"                        float _v0=p0[OFF],_v1=p1[OFF],_v2=p2[OFF],_v3=p3[OFF]; \\\n"
+"                        a0+=(WA)*_v0; a1+=(WA)*_v1; a2+=(WA)*_v2; a3+=(WA)*_v3; \\\n"
+"                        b0+=(WB)*_v0; b1+=(WB)*_v1; b2+=(WB)*_v2; b3+=(WB)*_v3; \\\n"
+"                    } while (0)\n"
+"                    ST_G64(0,wa0,wb0); ST_G64(32,wa1,wb1); ST_G64(64,wa2,wb2); ST_G64(96,wa3,wb3);\n"
+"                    #undef ST_G64\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsum[w][0][lane]=a0; lsum[w][1][lane]=a1; lsum[w][2][lane]=a2; lsum[w][3][lane]=a3;\n"
+"    lsum[w][4][lane]=a4; lsum[w][5][lane]=a5; lsum[w][6][lane]=a6; lsum[w][7][lane]=a7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane < cnt && has0) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][lane][i];\n"
+"        y[(size_t)(r0 + lane) * (size_t)out_rows + n0] = s;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    lsum[w][0][lane]=b0; lsum[w][1][lane]=b1; lsum[w][2][lane]=b2; lsum[w][3][lane]=b3;\n"
+"    lsum[w][4][lane]=b4; lsum[w][5][lane]=b5; lsum[w][6][lane]=b6; lsum[w][7][lane]=b7;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane < cnt && has1) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][lane][i];\n"
+"        y[(size_t)(r0 + lane) * (size_t)out_rows + (n0 + 1u)] = s;\n"
+"    }\n"
+"#else\n"
+"    (void)packed; (void)x; (void)y; (void)out_rows; (void)in_cols; (void)rows;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_down_ordered_reduce(__global const float *dn_tmp,\n"
+"                                               __global const float *sel_w,\n"
+"                                               __global float *moe_acc,\n"
+"                                               uint top_k, uint n_out, uint rows) {\n"
+"    const uint n = get_global_id(0), r = get_global_id(1);\n"
+"    if (n >= n_out || r >= rows) return;\n"
+"    float total = 0.0f;\n"
+"    const size_t base = (size_t)r * (size_t)top_k;\n"
+"    for (uint j = 0u; j < top_k; ++j) {\n"
+"        size_t rj = base + (size_t)j;\n"
+"        total += sel_w[rj] * dn_tmp[rj * (size_t)n_out + n];\n"
+"    }\n"
+"    moe_acc[(size_t)r * (size_t)n_out + n] = total;\n"
+"}\n"
+"\n"
 /* Multi-WG wave32 float4 router GEMV + parallel 64-lane softmax/top-k (zero private spill). */
 "__kernel void ikc_real_moe_router_logits_f32(__global const float *xn,\n"
 "                                             __global const float *router,\n"
@@ -2607,7 +3219,11 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_real_moe_matvec_q5_0", "ikc_real_moe_matvec_q5_1", "ikc_real_moe_matvec_f16",
     "ikc_real_moe_matvec_f32",
     "ikc_real_moe_gu_swiglu_q4_k", "ikc_real_moe_down_all_q4_k", "ikc_real_moe_down_all_q6_k",
-    "ikc_real_moe_router_logits_f32", "ikc_real_moe_topk_from_logits"
+    "ikc_real_moe_router_logits_f32", "ikc_real_moe_topk_from_logits",
+    "ikc_real_moe_group_experts", "ikc_real_moe_gu_swiglu_q4_k_batched",
+    "ikc_real_moe_down_q4_k_batched", "ikc_real_moe_down_q6_k_batched",
+    "ikc_real_moe_down_ordered_reduce",
+    "ikc_real_gemm_q4_k_m8", "ikc_real_gemm_q6_k_m8"
 };
 
 /* Whitespace-delimited exact OpenCL extension token match. */
@@ -3849,6 +4465,45 @@ moe_gen_fail:
             if (cm) o->scratch[o->scratch_count++] = cm;
             if (rc || !cm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW scratch");
         }
+        /* Pre-allocate M>1 batched MoE scratch up to min(max_rows, 64) * top_k when
+         * headroom allows so even the first M=5..64 prefill avoids clCreateBuffer stalls. */
+        if (owner->use_wave32_lds && owner->max_wg_size >= 128u &&
+            rm.n_experts > 0u && rm.n_experts <= 256u &&
+            rm.top_k > 0u && rm.top_k <= 16u && d->max_rows > 1u) {
+            uint32_t pre_rows = d->max_rows < 64u ? d->max_rows : 64u;
+            uint64_t p64 = (uint64_t)pre_rows * (uint64_t)rm.top_k;
+            if (p64 > 0u && p64 <= UINT32_MAX && p64 <= (uint64_t)UINT32_MAX / (uint64_t)H) {
+                uint64_t meta_b = p64 * (uint64_t)sizeof(uint32_t);
+                uint64_t dn_b = p64 * (uint64_t)H * (uint64_t)sizeof(float);
+                if (meta_b <= (uint64_t)SIZE_MAX && dn_b <= (uint64_t)SIZE_MAX &&
+                    meta_b <= (UINT64_MAX - dn_b - 4u) / 4u) {
+                    uint64_t pre_b = 4u * meta_b + 4u + dn_b;
+                    if (pre_b <= available(owner->gpu)) {
+                        cl_int prc = 0;
+                        o->moe_grp_rj = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &prc);
+                        if (!prc && o->moe_grp_rj) o->moe_chunk_e = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &prc);
+                        if (!prc && o->moe_chunk_e) o->moe_chunk_off = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &prc);
+                        if (!prc && o->moe_chunk_off) o->moe_chunk_cnt = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &prc);
+                        if (!prc && o->moe_chunk_cnt) o->moe_n_chunks = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, sizeof(uint32_t), NULL, &prc);
+                        if (!prc && o->moe_n_chunks) o->moe_dn_tmp = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)dn_b, NULL, &prc);
+                        if (!prc && o->moe_dn_tmp) {
+                            o->moe_batch_cap_p = (uint32_t)p64;
+                            o->moe_batch_bytes = pre_b;
+                            o->bytes += pre_b;
+                        } else {
+                            if (o->moe_dn_tmp && cl.ReleaseMemObject(o->moe_dn_tmp) != CL_SUCCESS) g_quarantined = 1;
+                            if (o->moe_n_chunks && cl.ReleaseMemObject(o->moe_n_chunks) != CL_SUCCESS) g_quarantined = 1;
+                            if (o->moe_chunk_cnt && cl.ReleaseMemObject(o->moe_chunk_cnt) != CL_SUCCESS) g_quarantined = 1;
+                            if (o->moe_chunk_off && cl.ReleaseMemObject(o->moe_chunk_off) != CL_SUCCESS) g_quarantined = 1;
+                            if (o->moe_chunk_e && cl.ReleaseMemObject(o->moe_chunk_e) != CL_SUCCESS) g_quarantined = 1;
+                            if (o->moe_grp_rj && cl.ReleaseMemObject(o->moe_grp_rj) != CL_SUCCESS) g_quarantined = 1;
+                            o->moe_grp_rj = o->moe_chunk_e = o->moe_chunk_off = o->moe_chunk_cnt = o->moe_n_chunks = o->moe_dn_tmp = NULL;
+                            if (g_quarantined) return discard(o, prc ? prc : -1, "IKRW MoE batched pre-alloc rollback failed");
+                        }
+                    }
+                }
+            }
+        }
         if (rm.lm_head.data) {
             /* Created after layers and scratch; dispose() releases these first in reverse order. */
             if (use_pal_arena) {
@@ -4265,22 +4920,38 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
                                 gt_ == IKC_GGML_TYPE_F16 ? K_REAL_F16_MV : \
                                 gt_ == IKC_GGML_TYPE_F32 ? K_REAL_F32_MV : \
                                 gt_ == IKC_GGML_TYPE_Q4_K ? K_REAL_Q4_K_MV : K_REAL_Q6_K_MV]; \
-        KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); \
-        KARG(kern, 3, nout_); KARG(kern, 4, kin_); KARG(kern, 5, rows_u); \
-        SETERR(); \
-        { \
-            size_t _g2[2], _l2[2]; \
-            if ((gt_ == IKC_GGML_TYPE_Q8_0 || gt_ == IKC_GGML_TYPE_Q4_K || gt_ == IKC_GGML_TYPE_Q6_K) && \
-                o->owner->use_wave32_lds) { \
-                _g2[0] = (size_t)((nout_ + 1u) >> 1u) * 64u; \
-                _g2[1] = (size_t)rows_u; \
-                _l2[0] = 64u; _l2[1] = 1u; \
-            } else { \
-                _g2[0] = 16u; _g2[1] = (size_t)rows_u * (size_t)((nout_ + 3u) >> 2u) * 4u; \
-                _l2[0] = 16u; _l2[1] = 4u; \
+        if (o->owner->use_wave32_lds && rows_u > 1u && \
+            ((gt_ == IKC_GGML_TYPE_Q4_K && o->owner->max_wg_size >= 128u) || \
+             (gt_ == IKC_GGML_TYPE_Q6_K && o->owner->max_wg_size >= 256u))) { \
+            size_t _gm[2], _lm[2]; \
+            kern = o->owner->kernels[gt_ == IKC_GGML_TYPE_Q4_K ? K_REAL_GEMM_Q4_K_M8 : K_REAL_GEMM_Q6_K_M8]; \
+            KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); \
+            KARG(kern, 3, nout_); KARG(kern, 4, kin_); KARG(kern, 5, rows_u); \
+            SETERR(); \
+            _lm[0] = (gt_ == IKC_GGML_TYPE_Q4_K) ? 128u : 256u; \
+            _lm[1] = 1u; \
+            _gm[0] = (size_t)((nout_ + 15u) >> 4u) * _lm[0]; \
+            _gm[1] = (size_t)((rows_u + 7u) >> 3u); \
+            if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _gm, _lm, 0, NULL, NULL); \
+            if (rc) return driver_error(rc, "IKRW batched GEMM EnqueueNDRangeKernel"); \
+        } else { \
+            KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); \
+            KARG(kern, 3, nout_); KARG(kern, 4, kin_); KARG(kern, 5, rows_u); \
+            SETERR(); \
+            { \
+                size_t _g2[2], _l2[2]; \
+                if ((gt_ == IKC_GGML_TYPE_Q8_0 || gt_ == IKC_GGML_TYPE_Q4_K || gt_ == IKC_GGML_TYPE_Q6_K) && \
+                    o->owner->use_wave32_lds) { \
+                    _g2[0] = (size_t)((nout_ + 1u) >> 1u) * 64u; \
+                    _g2[1] = (size_t)rows_u; \
+                    _l2[0] = 64u; _l2[1] = 1u; \
+                } else { \
+                    _g2[0] = 16u; _g2[1] = (size_t)rows_u * (size_t)((nout_ + 3u) >> 2u) * 4u; \
+                    _l2[0] = 16u; _l2[1] = 4u; \
+                } \
+                if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g2, _l2, 0, NULL, NULL); \
+                if (rc) return driver_error(rc, "IKRW matvec EnqueueNDRangeKernel"); \
             } \
-            if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g2, _l2, 0, NULL, NULL); \
-            if (rc) return driver_error(rc, "IKRW matvec EnqueueNDRangeKernel"); \
         } \
     } while (0)
 #define BIAS_RUN(BDESC, BUF, STRIDE) do { \
@@ -4472,10 +5143,118 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
 
             /* 8b. Ordered expert SwiGLU + weighted accumulation (zero host sync) */
             if (o->owner->use_wave32_lds && o->owner->max_wg_size >= 128u &&
+                rows > 1u && e_u <= 256u && top_k_u <= 16u &&
                 L->ffn_gate_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
                 L->ffn_up_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
                 (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q4_K ||
-                 L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K)) {
+                 (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K && o->owner->max_wg_size >= 256u))) {
+                uint64_t p64 = (uint64_t)rows * (uint64_t)top_k_u;
+                if (p64 == 0u || p64 > UINT32_MAX || p64 > (uint64_t)UINT32_MAX / (uint64_t)H)
+                    FAIL(ARC_OOM, "IKRW MoE batched prefill index overflow");
+                if ((uint32_t)p64 > o->moe_batch_cap_p) {
+                    uint64_t meta_b = p64 * (uint64_t)sizeof(uint32_t);
+                    uint64_t dn_b = p64 * (uint64_t)H * (uint64_t)sizeof(float);
+                    uint64_t total_b;
+                    cl_mem n_grp = NULL, n_ce = NULL, n_coff = NULL, n_ccnt = NULL, n_nc = NULL, n_dn = NULL;
+                    if (meta_b > (uint64_t)SIZE_MAX || dn_b > (uint64_t)SIZE_MAX ||
+                        meta_b > (UINT64_MAX - dn_b - 4u) / 4u)
+                        FAIL(ARC_OOM, "IKRW MoE batched scratch overflow");
+                    total_b = 4u * meta_b + 4u + dn_b;
+                    if (total_b > available(o->owner->gpu))
+                        FAIL(ARC_OOM, "insufficient VRAM for IKRW MoE batched prefill scratch");
+                    n_grp  = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &rc);
+                    if (!rc && n_grp)  n_ce   = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &rc);
+                    if (!rc && n_ce)   n_coff = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &rc);
+                    if (!rc && n_coff) n_ccnt = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, (size_t)meta_b, NULL, &rc);
+                    if (!rc && n_ccnt) n_nc   = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, sizeof(uint32_t), NULL, &rc);
+                    if (!rc && n_nc)   n_dn   = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, (size_t)dn_b, NULL, &rc);
+                    if (rc || !n_grp || !n_ce || !n_coff || !n_ccnt || !n_nc || !n_dn) {
+                        if (n_dn && cl.ReleaseMemObject(n_dn) != CL_SUCCESS) g_quarantined = 1;
+                        if (n_nc && cl.ReleaseMemObject(n_nc) != CL_SUCCESS) g_quarantined = 1;
+                        if (n_ccnt && cl.ReleaseMemObject(n_ccnt) != CL_SUCCESS) g_quarantined = 1;
+                        if (n_coff && cl.ReleaseMemObject(n_coff) != CL_SUCCESS) g_quarantined = 1;
+                        if (n_ce && cl.ReleaseMemObject(n_ce) != CL_SUCCESS) g_quarantined = 1;
+                        if (n_grp && cl.ReleaseMemObject(n_grp) != CL_SUCCESS) g_quarantined = 1;
+                        if (g_quarantined) FAIL(ARC_DRIVER, "IKRW MoE batched scratch rollback release failed");
+                        return driver_error(rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "alloc IKRW MoE batched scratch");
+                    }
+                    if (o->moe_dn_tmp && cl.ReleaseMemObject(o->moe_dn_tmp) != CL_SUCCESS) g_quarantined = 1;
+                    if (o->moe_n_chunks && cl.ReleaseMemObject(o->moe_n_chunks) != CL_SUCCESS) g_quarantined = 1;
+                    if (o->moe_chunk_cnt && cl.ReleaseMemObject(o->moe_chunk_cnt) != CL_SUCCESS) g_quarantined = 1;
+                    if (o->moe_chunk_off && cl.ReleaseMemObject(o->moe_chunk_off) != CL_SUCCESS) g_quarantined = 1;
+                    if (o->moe_chunk_e && cl.ReleaseMemObject(o->moe_chunk_e) != CL_SUCCESS) g_quarantined = 1;
+                    if (o->moe_grp_rj && cl.ReleaseMemObject(o->moe_grp_rj) != CL_SUCCESS) g_quarantined = 1;
+                    o->moe_grp_rj = n_grp; o->moe_chunk_e = n_ce; o->moe_chunk_off = n_coff;
+                    o->moe_chunk_cnt = n_ccnt; o->moe_n_chunks = n_nc; o->moe_dn_tmp = n_dn;
+                    o->moe_batch_cap_p = (uint32_t)p64;
+                    if (total_b > o->moe_batch_bytes) {
+                        uint64_t delta = total_b - o->moe_batch_bytes;
+                        o->bytes += delta;
+                        o->moe_batch_bytes = total_b;
+                    }
+                    if (g_quarantined) FAIL(ARC_DRIVER, "IKRW old MoE batched scratch release failed");
+                }
+                {
+                    cl_uint p_u = (cl_uint)p64;
+                    cl_uint max_chunks = p_u < (e_u + p_u / 8u) ? p_u : (e_u + p_u / 8u);
+                    size_t rb_gu = 0, rb_dn = 0;
+                    cl_ulong eb_gu, eb_dn;
+                    cl_mem gm = (cl_mem)L->ffn_gate_exps.data;
+                    cl_mem um = (cl_mem)L->ffn_up_exps.data;
+                    cl_mem dm = (cl_mem)L->ffn_down_exps.data;
+                    int dn_q6 = (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K);
+                    size_t g_grp[1] = {128u}, l_grp[1] = {128u};
+                    size_t g_gu[2] = {(size_t)((eeff_u + 15u) >> 4u) * 128u, (size_t)max_chunks};
+                    size_t l_gu[2] = {128u, 1u};
+                    size_t l_dn[2] = {dn_q6 ? 256u : 128u, 1u};
+                    size_t g_dn[2] = {(size_t)((h_u + 15u) >> 4u) * l_dn[0], (size_t)max_chunks};
+                    size_t g_red[2] = {(size_t)h_u, (size_t)rows_u};
+                    (void)ikc_real_row_bytes(IKC_GGML_TYPE_Q4_K, h_u, &rb_gu);
+                    (void)ikc_real_row_bytes(L->ffn_down_exps.ggml_type, eeff_u, &rb_dn);
+                    eb_gu = (cl_ulong)eeff_u * (cl_ulong)rb_gu;
+                    eb_dn = (cl_ulong)h_u * (cl_ulong)rb_dn;
+
+                    kern = o->owner->kernels[K_REAL_MOE_GROUP_EXPERTS];
+                    KARG(kern, 0, sel_id); KARG(kern, 1, p_u); KARG(kern, 2, e_u);
+                    KARG(kern, 3, o->moe_grp_rj); KARG(kern, 4, o->moe_chunk_e);
+                    KARG(kern, 5, o->moe_chunk_off); KARG(kern, 6, o->moe_chunk_cnt);
+                    KARG(kern, 7, o->moe_n_chunks);
+                    SETERR();
+                    if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 1, NULL, g_grp, l_grp, 0, NULL, NULL);
+                    if (rc) return driver_error(rc, "IKRW MoE group_experts EnqueueNDRangeKernel");
+
+                    kern = o->owner->kernels[K_REAL_MOE_GU_SWIGLU_Q4_K_BATCHED];
+                    KARG(kern, 0, gm); KARG(kern, 1, um); KARG(kern, 2, sxn); KARG(kern, 3, sg);
+                    KARG(kern, 4, o->moe_grp_rj); KARG(kern, 5, o->moe_chunk_e);
+                    KARG(kern, 6, o->moe_chunk_off); KARG(kern, 7, o->moe_chunk_cnt);
+                    KARG(kern, 8, o->moe_n_chunks); KARG(kern, 9, top_k_u);
+                    KARG(kern, 10, eeff_u); KARG(kern, 11, h_u); KARG(kern, 12, eb_gu);
+                    SETERR();
+                    if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_gu, l_gu, 0, NULL, NULL);
+                    if (rc) return driver_error(rc, "IKRW MoE batched gu_swiglu EnqueueNDRangeKernel");
+
+                    kern = o->owner->kernels[dn_q6 ? K_REAL_MOE_DOWN_Q6_K_BATCHED : K_REAL_MOE_DOWN_Q4_K_BATCHED];
+                    KARG(kern, 0, dm); KARG(kern, 1, sg); KARG(kern, 2, o->moe_dn_tmp);
+                    KARG(kern, 3, o->moe_grp_rj); KARG(kern, 4, o->moe_chunk_e);
+                    KARG(kern, 5, o->moe_chunk_off); KARG(kern, 6, o->moe_chunk_cnt);
+                    KARG(kern, 7, o->moe_n_chunks); KARG(kern, 8, h_u); KARG(kern, 9, eeff_u);
+                    KARG(kern, 10, eb_dn);
+                    SETERR();
+                    if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_dn, l_dn, 0, NULL, NULL);
+                    if (rc) return driver_error(rc, "IKRW MoE batched down EnqueueNDRangeKernel");
+
+                    kern = o->owner->kernels[K_REAL_MOE_DOWN_ORDERED_REDUCE];
+                    KARG(kern, 0, o->moe_dn_tmp); KARG(kern, 1, sel_w); KARG(kern, 2, moe_acc);
+                    KARG(kern, 3, top_k_u); KARG(kern, 4, h_u); KARG(kern, 5, rows_u);
+                    SETERR();
+                    if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_red, NULL, 0, NULL, NULL);
+                    if (rc) return driver_error(rc, "IKRW MoE ordered reduce EnqueueNDRangeKernel");
+                }
+            } else if (o->owner->use_wave32_lds && o->owner->max_wg_size >= 128u &&
+                L->ffn_gate_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
+                L->ffn_up_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
+                (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q4_K ||
+                 (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K && o->owner->max_wg_size >= 256u))) {
                 size_t rb_gu = 0, rb_dn = 0;
                 cl_ulong eb_gu, eb_dn;
                 cl_mem gm = (cl_mem)L->ffn_gate_exps.data;

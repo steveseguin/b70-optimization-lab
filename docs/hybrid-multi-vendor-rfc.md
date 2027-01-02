@@ -1,6 +1,6 @@
 # RFC: Phase 1 Hybrid Multi-Vendor Asymmetric Pipeline Parallelism (Intel B70 + NVIDIA CUDA + AMD HIP via IKC)
 
-Status: proposed; design only. No implementation or benchmark claim is made here.
+Status: Phase 1 CUDA/HIP design RFC (proposed); the **Windows 11 cross-vendor OpenCL PP2 backend** (`arcane/plugins/hybrid/ikc_opencl_plugin.c` + `tools/hybrid/arcane_hybrid_run.cpp`, Intel Arc Pro B70 + AMD Radeon RX 9060 XT `gfx1200`) has landed on `main` with measured dense and MoE receipts in [Section 7](#7-landed-win11-cross-vendor-opencl-pp2-receipts).
 
 ## 1. Executive Summary & Motivation
 
@@ -476,3 +476,21 @@ operator admission, contiguous stage execution, evented host transport, and dist
 all pass their gates. A plugin that merely allocates memory or launches the IKC reference GEMV is not a
 hybrid inference implementation. The first TurinD8 headline, if any, must state the exact split, wire
 format, driver/module hashes, measured link/transport behavior, memory reserves, and quality result.
+
+---
+
+## 7. Landed Win11 Cross-Vendor OpenCL PP2 Receipts
+
+While TurinD8 CUDA/HIP Phase 1 remains in RFC design, the Win11 cross-vendor OpenCL pipeline (`arcane/plugins/hybrid/ikc_opencl_plugin.c` + `tools/hybrid/arcane_hybrid_run.cpp`) on **Intel Arc Pro B70 + AMD Radeon RX 9060 XT (`gfx1200`, PAL `3661.0`)** has landed across three verified waves:
+
+- **Initial bring-up (`75eadbcb64`) — [`results/hybrid-win11-b70-rx9060xt-ai5090.md`](../results/hybrid-win11-b70-rx9060xt-ai5090.md):**
+  - `qwen2.5-0.5b-instruct-q8_0.gguf` (`20/4`, `ctx=64`): **`198.72 tok/s`** (`5.0322 ms/tok`, `3.14×` vs `63.27 tok/s` baseline), **`24/24` exact parity** (`rel_L2=5.58e-7`, `lm_host=24/24`).
+  - Eliminated the `10.5×` AMD PAL 2-queue cliff (`borrowed_queue`), broken `cl_khr_subgroups` `136 vs 528` (`IKC_HAVE_WAVE32_LDS`), and `~64.8 MiB` PAL pool spill (lazy-grow `scratch_rows`).
+- **Wave E1 (`faee88cc89`) — [`results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md`](../results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md):**
+  - `Qwen3-8B-Q4_K_M.gguf` (`5,027,783,488` B, SHA-256 `d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785`): **`38.95 tok/s`** (`25.6722 ms/tok`, Hybrid B-GPU-2L `B70[0,34)+AMD[34,36)+AMD lm_head`, `ctx=128`), **`1.08×` faster than single-GPU B70 (`36.14 tok/s`)**.
+  - Fixed the AMD PAL `<128 MiB` silent PCIe/host-read spill (`1.8 GB/s` at `64–112 MiB` vs `218.0–259.2 GB/s` at `>=128 MiB`, `267 GB/s` on `lm_head` in `34/2`, `259 GB/s` in `35/1`) via a single pure OpenCL 1.2 `>=128 MiB` `clCreateSubBuffer` `weight_arena` + wave32 LDS `Q4_K` (`q4_k_row_lane32`, `271.2 GB/s`) / `Q6_K` (`q6_k_row_lane32`, `294.2 GB/s`).
+  - **`32/32` exact parity** vs single-stage B70 (`24/24` with `rel_L2=2.209e-7` on B-GPU `35/1`; `32/32` at `s=32`). `qwen2.5-0.5b-instruct-q8_0` (`20/4 ctx=64`) reached **`210.73 tok/s`** and **`30.7×` faster stage-1 prefill** (`71.79 → 2.34 ms`).
+- **Wave F2 (`e877668627`) — [`results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md`](../results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md):**
+  - `Qwen3-30B-A3B-Q4_K_M.gguf` (`18,556,686,912` B / `17.28 GiB`, SHA-256 `9f1a24700a339b09c06009b729b5c809e0b64c213b8af5b711b3dbdfd0c5ba48`, `qwen3moe`, `48L`, `128` experts, `top_k=8`): **`26.35 tok/s`** (`ctx=64 s=24`; `1.020×` vs solo B70 `25.84 tok/s`, and `26.28 tok/s` **`1.023×`** vs solo B70 `25.69 tok/s` at `ctx=64 s=32`).
+  - Collapsed **`40 → 2` fused OpenCL 1.2 wave32 LDS MoE kernels per layer** (`ikc_real_moe_gu_swiglu_q4_k` `242 GB/s` / `58.56 us`, `ikc_real_moe_down_all_q6_k` `231 GB/s` / `44.72 us`) plus multi-WG `float4` router (`ikc_real_moe_router_logits_f32`) / 64-lane LDS top-k (`ikc_real_moe_topk_from_logits`), cutting marginal AMD MoE layer cost from `1.398` to **`0.493 ms/layer`** (**`2.84×` faster**, and **`1.52×` faster/layer than B70's `0.75 ms/layer`**).
+  - **`32/32` exact parity** vs single-stage B70 (`46/2 ctx=128 s=32`, **`rel_L2=1.980e-6`**, `lm_head_host=32/32`).

@@ -384,6 +384,14 @@ def _split_jinja_segments(template: str, findings: list[Finding], key: str) -> l
     buf_start = 0
 
     def _find_tag_end(start: int, closer: str) -> int:
+        if closer == "#}":
+            # Jinja2 comments do not parse string literals; apostrophes like {# don't #} must not swallow #}.
+            pos = template.find("#}", start)
+            if pos < 0:
+                return -1
+            if pos > start and template[pos - 1] == "-":
+                return pos - 1
+            return pos
         j = start
         quote: str | None = None
         while j < n:

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Windows 11 quick start &amp; /ui — neural.download</title>
+<meta name="description" content="Run a GGUF model on your Intel Arc GPU on Windows 11 with no WSL2, oneAPI or Python install needed. Verify checksums, launch arcane-serve.cmd and check /ui.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/windows-quickstart-ui.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/windows-quickstart-ui.html">
+<meta property="og:title" content="Windows 11 quick start &amp; /ui — neural.download">
+<meta property="og:description" content="Run a GGUF model on your Intel Arc GPU on Windows 11 with no WSL2, oneAPI or Python install needed. Verify checksums, launch arcane-serve.cmd and check /ui.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/windows-quickstart-ui.html">
+<meta name="twitter:title" content="Windows 11 quick start &amp; /ui — neural.download">
+<meta name="twitter:description" content="Run a GGUF model on your Intel Arc GPU on Windows 11 with no WSL2, oneAPI or Python install needed. Verify checksums, launch arcane-serve.cmd and check /ui.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Windows 11 quick start & /ui","description":"Run a GGUF model on your Intel Arc GPU on Windows 11 with no WSL2, oneAPI or Python install needed. Verify checksums, launch arcane-serve.cmd and check /ui.","url":"https://neural.download/learn/windows-quickstart-ui.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Windows 11 quick start & /ui","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Windows 11 quick start & /ui","item":"https://neural.download/learn/windows-quickstart-ui.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 12 <span>/</span> Windows 11</p>
+  <h1>Windows 11 quick start &amp; /ui</h1>
+  <p>Run a GGUF model on your Intel Arc GPU. No WSL2, oneAPI or Python install needed.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#targets">1. Download both ZIPs</a>
+    <a href="#verify">2. Verify SHA-256</a>
+    <a href="#launch">3. Start the server</a>
+    <a href="#ui">4. Open /ui</a>
+    <a href="#troubleshoot">5. Troubleshoot &amp; checks</a>
+    <a href="#desktop">6. Arcane Desktop</a>
+  </aside>
+  <article class="prose">
+  <div class="metrics">
+    <div class="metric"><b>94.5</b><span>MiB main ZIP + 11.3 MiB overlay</span></div>
+    <div class="metric"><b>Win11 · B70</b><span>Verified on B70</span></div>
+    <div class="metric"><b>&lt;= 3 s</b><span>Read-only diagnostics</span></div>
+    <div class="metric"><b>0</b><span>oneAPI or Python installs</span></div>
+  </div>
+
+  <p>Python-free use on Windows 11 requires <strong>both</strong> downloads: the main portable archive for your GPU die (<code>94.5 MiB</code>) and the Python-free overlay (<code>11.3 MiB</code>, which adds embeddable Python 3.12.10). Together they include precompiled Battlemage kernels, a private <code>ze_loader.dll</code>, <code>arcane-serve.cmd</code>, and the built-in offline <code>/ui</code> page.</p>
+
+  <h2 id="targets">1. Download both archives (<code>bmg_g31</code> or <code>bmg_g21</code>)</h2>
+  <p>Get the main archive for your Intel Arc die and the overlay from the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.12-universal-release-notes.md">v2.12 draft release notes</a>. Both ZIPs are required if Python is not installed on your PC:</p>
+  <div class="scroller" role="region" aria-label="Windows 11 Battlemage build archives and SHA-256 checksums" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Target</th><th scope="col">Intel Arc cards</th><th scope="col">Archive &amp; SHA-256</th><th scope="col">Status</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Target"><code>bmg_g31</code></th><td data-label="Intel Arc cards">Arc Pro B70, Arc Pro B65 (32 GB)</td><td data-label="Archive &amp; SHA-256"><code>arcane-v2.12-universal-bmg_g31-win64-x86_64.zip</code> (94.5 MiB)<br>SHA-256 <code>4f4a5742…6607e4</code> (full below)</td><td data-label="Status">Verified on Windows 11 B70 PCs (16 GB RAM Home PC and B70 workstation).</td></tr>
+      <tr><th scope="row" data-label="Target"><code>bmg_g21</code></th><td data-label="Intel Arc cards">Arc B580 (12 GB), Arc B570, Pro B50 (16 GB), Pro B60 (24 GB)</td><td data-label="Archive &amp; SHA-256"><code>arcane-v2.12-universal-bmg_g21-win64-x86_64.zip</code> (94.5 MiB)<br>SHA-256 <code>60806485…81e79d</code> (full below)</td><td data-label="Status">AOT kernels and SHA-256 checked; native B580/B50/B60 speed receipts pending community runs.</td></tr>
+      <tr><th scope="row" data-label="Target">Overlay (required without Python)</th><td data-label="Intel Arc cards">All Battlemage Windows 11 cards</td><td data-label="Archive &amp; SHA-256"><code>arcane-v2.12-win11-zero-python-overlay-r8b.zip</code> (11.3 MiB)<br>SHA-256 <code>3f33851d…0adb2f</code> (full below)</td><td data-label="Status">Verified on a bare-PATH Windows 11 Home B70 PC with no system Python.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="verify">2. Verify SHA-256 checksums</h2>
+  <p>Windows executables and DLLs are currently <strong>unsigned</strong>, so SmartScreen or Smart App Control may prompt on first run. Verify both downloads match the digests above before extracting:</p>
+  <pre class="command"><code>Get-FileHash .\arcane-v2.12-universal-bmg_g31-win64-x86_64.zip -Algorithm SHA256
+# Expect: 4F4A574221CA3793E802EF6F7E2CFC08CB31FF67E03542868C98C903806607E4
+
+Get-FileHash .\arcane-v2.12-universal-bmg_g21-win64-x86_64.zip -Algorithm SHA256
+# Expect: 60806485B00B90A648D1EB899149076EAF38B395883DB56FD8B0BAEB1381E79D
+
+Get-FileHash .\arcane-v2.12-win11-zero-python-overlay-r8b.zip -Algorithm SHA256
+# Expect: 3F33851D87045118FC67605F34A554AD49B5CBDFFB0E83EA55C6AB2ACB0ADB2F</code></pre>
+
+  <h2 id="launch">3. Start the server</h2>
+  <p>Extract the main ZIP into a fresh directory such as <code>C:\Arcane\</code> (never overwrite an older release in place), then extract the <code>11.3 MiB</code> overlay into the same <code>C:\Arcane\</code> folder. Start the server with <code>arcane-serve.cmd</code> — works even when <code>where python</code> returns <em>not found</em>:</p>
+  <pre class="command"><code>cd C:\Arcane
+.\arcane-serve.cmd --model C:\Models\your-model.gguf --port 8001</code></pre>
+
+  <h2 id="ui">4. Open <code>/ui</code></h2>
+  <p><strong>Use Arcane Desktop to chat. Use <code>/ui</code> to check the engine.</strong> Open <strong><code>http://127.0.0.1:8001/ui</code></strong> in your browser: it shows the loaded model, adapters, active slots and server status, plus a prompt box for a quick test (no external CDN requests).</p>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-arcane-ui.png" alt="Offline Arcane /ui status page running inside a browser at http://127.0.0.1:8001/ui on Windows 11 showing model status, LoRA adapter, active slot and quick test prompt." width="1440" height="900" loading="lazy">
+    <figcaption>Arcane's built-in offline <code>/ui</code> page (<code>http://127.0.0.1:8001/ui</code>) showing the loaded model, adapters, active slots, server status and a prompt box for a quick test. Tested on a bare-PATH 16 GB RAM Windows 11 Home B70 PC: <code>/ui</code>, <code>/v1/models</code>, <code>HEAD /api/hello</code>, <code>GET /v1/fit</code> and <code>POST /v1/chat/completions</code> all returned HTTP 200.</figcaption>
+  </figure>
+
+  <h2 id="troubleshoot">5. Troubleshoot &amp; checks</h2>
+  <p>If launch fails, feels slow or reports driver warnings, work through the checks below.</p>
+
+  <h3 id="drivers">Driver, BIOS &amp; private <code>ze_loader.dll</code></h3>
+  <ul>
+    <li><strong>Driver allowlist:</strong> <code>b70-cli.cmd doctor</code> recognizes Intel Arc Pro B70 Windows drivers <code>32.0.101.8629</code> (minimum floor), <strong><code>32.0.101.8976</code> WHQL</strong> (recommended for Arc Pro B70/B60/B50), and <strong><code>32.0.101.9261</code> WHQL</strong> (Dec 10–11, 2026 Game On driver for B580/B570 or mixed setups).</li>
+    <li><strong>Watch the <code>9261</code> Beta collision:</strong> Intel shipped a Dec 2, 2026 Beta driver with the <em>exact same</em> <code>32.0.101.9261</code> version string as the Dec 10 WHQL release. Confirm the installer SHA-512 prefix (<code>002106c0...</code> for WHQL vs <code>6284674a...</code> for Beta).</li>
+    <li><strong>Do not mix branches:</strong> Avoid mixing Pro <code>8976</code> and Game On <code>9261</code> on the same host. On 2× discrete Battlemage Windows 11 rigs, disable the CPU iGPU in BIOS to avoid WDDM adapter misattribution (Intel #138123).</li>
+    <li><strong>Enable Resizable BAR (ReBAR):</strong> Required in BIOS so Battlemage exposes its full VRAM aperture.</li>
+    <li><strong>Private <code>ze_loader.dll</code>:</strong> Windows Update can overwrite <code>C:\Windows\System32\ze_loader.dll</code> with a stale 2021 <code>v1.2.3</code> DLL. Arcane prepends its own bundled <code>ze_loader.dll</code> automatically — always launch through <code>arcane-serve.cmd</code> or Arcane Desktop.</li>
+  </ul>
+
+  <h3 id="aspm">PCIe ASPM &amp; corrected WHEA-17 errors</h3>
+  <p>This setting often appears alongside corrected PCIe errors (WHEA-17). If <code>b70-cli.cmd doctor</code> reports them, try turning it off. Idle power may rise.</p>
+  <pre class="command"><code>powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0
+powercfg /setactive SCHEME_CURRENT</code></pre>
+
+  <h3 id="doctor">Run <code>.\b70-cli.cmd doctor --json</code></h3>
+  <p><code>.\b70-cli.cmd doctor --json</code> runs bounded, read-only diagnostics in <strong>&lt;= 3 seconds</strong> (<code>schemas/doctor-v2.schema.json</code>). Default output omits large <code>ze_loader</code> export arrays in favor of <code>export_count</code> + <code>missing_required_exports</code>; pass <code>--verbose</code> only if you need the full export list.</p>
+  <pre class="command"><code>cd C:\Arcane
+.\b70-cli.cmd doctor --json</code></pre>
+  <div class="scroller" role="region" aria-label="Checks performed by b70-cli.cmd doctor" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Check</th><th scope="col">What it catches</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Check"><code>driver</code> &amp; <code>9261</code> status</th><td data-label="What it catches">Verifies driver allowlist (<code>8629</code>/<code>8976</code>/<code>9261</code>) and flags mixed branches or Beta collisions.</td></tr>
+      <tr><th scope="row" data-label="Check"><code>ze_loader_conflict</code></th><td data-label="What it catches">Detects stale <code>System32\ze_loader.dll</code> shadowing against the bundle's private loader.</td></tr>
+      <tr><th scope="row" data-label="Check"><code>aspm_ac</code> &amp; <code>whea_17_cold_ramp</code></th><td data-label="What it catches">Reads AC ASPM index (<code>0x0</code>–<code>0x2</code>) and parses <code>Microsoft-Windows-WHEA-Logger</code> ID 17 events.</td></tr>
+      <tr><th scope="row" data-label="Check"><code>wddm_commit_budget</code></th><td data-label="What it catches">Checks Windows commit limit against the WDDM budget formula below.</td></tr>
+      <tr><th scope="row" data-label="Check"><code>SYCL_UR_USE_LEVEL_ZERO_V2</code> &amp; iGPU</th><td data-label="What it catches">Flags Linux NEO/env mismatches and Intel #138123 2×BMG + iGPU setups.</td></tr>
+      <tr><th scope="row" data-label="Check">AMD PAL <code>3661.0</code> canary</th><td data-label="What it catches">Reports OpenCL subgroup-528 miscompilation risk (<code>136.0f</code> vs <code>528.0f</code>) on mixed rigs.</td></tr>
+    </tbody>
+  </table></div>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-doctor-fit.png" alt="Windows 11 PowerShell output showing compact doctor --json diagnostics and GET /v1/fit Windows commit budget advisories." width="1440" height="900" loading="lazy">
+    <figcaption>Illustrative preview of compact <code>doctor --json</code> readiness checks alongside <code>GET /v1/fit</code> commit-budget and <code>Qwen3.5</code> advisories on Windows 11.</figcaption>
+  </figure>
+
+  <h3 id="fit">Check memory with <code>GET /v1/fit</code> &amp; Windows commit limit</h3>
+  <p id="commit">Windows 11 charges <strong>both</strong> allocated GPU VRAM and Level Zero VMM virtual-address reservations against the OS <strong>Commit Limit</strong> (physical RAM + <code>pagefile.sys</code>). From <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/b70_cli/doctor.py"><code>cli/b70_cli/doctor.py</code></a>, the measured WDDM rule is:</p>
+  <pre class="command"><code>required_commit_mib = ceil(1.011 * (vram + vmm_reserved_va) + hpc_budget + 1000)</code></pre>
+  <p>Before downloading a large model or scaling context, query <code>GET /v1/fit</code> directly on the running HTTP server (this is an HTTP endpoint, not a tab inside <code>/ui</code>; validated against <code>schemas/fit-v1.schema.json</code>):</p>
+  <pre class="command"><code>curl "http://127.0.0.1:8001/v1/fit?model_gb=16&amp;slots=4&amp;ctx=32768&amp;kv=f16"</code></pre>
+  <aside class="callout warn"><strong class="tag">Built-in GET /v1/fit advisories</strong>
+    <p><code>GET /v1/fit</code> warns automatically on two known traps: (1) <strong>Qwen3.5 <code>--mode balanced</code></strong> causes a <strong>2.33× slower prefill</strong> (and passing <code>--kv q8_0 --mode lossless</code> silently forces <code>balanced</code> — use <code>--mode lossless --kv f16</code> instead); (2) filled multi-slot long-context presets (<code>4×8K</code> and <code>4×32K</code>) can exceed 16 GB RAM commit limits even when VRAM itself has room.</p>
+  </aside>
+  <p>On 16 GB RAM Windows 11 PCs: keep <code>pagefile.sys</code> <strong>System Managed</strong> on an SSD with 24–32 GB free space (never disable the pagefile), start with <code>--ctx 16384</code> or <code>32768</code>, and close heavy browser tabs on display-attached 12–16 GB cards.</p>
+
+  <h3 id="preflight">Scan untrusted GGUFs with <code>gguf_security_preflight.py</code></h3>
+  <p>This catches known malformed-file and template tricks. A pass does not prove a model is safe. Running <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/gguf_security_preflight.py"><code>tools/gguf_security_preflight.py</code></a> requires Python (from the overlay runtime or a system install) and a repository checkout:</p>
+  <pre class="command"><code>python -B tools/gguf_security_preflight.py C:\Models\model.gguf --json</code></pre>
+  <p>It checks GGUF bounds, alignment, path-traversal shard keys, polyglot ZIP/ELF/Mach-O/script EOF overlays, Trojan Source Unicode bidi overrides in <code>chat_template</code>, spoofed <code>&lt;think&gt;</code> token IDs (<code>248068</code>), and Jinja SSTI or unguarded recursive macros.</p>
+
+  <h2 id="desktop">6. Arcane Desktop on Windows 11</h2>
+  <p><a href="../windows/">Arcane Desktop</a> is the daily prompting and chat app — covering chat, voice, vision, presets (including Ajax-9B with mandatory <code>--lora</code>) and server controls. It wraps the same portable engine, checks <code>pagefile.sys</code> commit headroom at launch on 16 GB PCs, and links to <code>/ui</code> when you want to check engine status directly.</p>
+
+  <figure class="chart">
+    <img src="assets/shot-win11-arcane-desktop.png" alt="Arcane Desktop UI running on Windows 11 showing chat, vision, voice, local Intel Arc Pro B70 status and model presets." width="1440" height="900" loading="lazy">
+    <figcaption>Illustrative preview of Arcane Desktop (chat, voice, vision and presets), styled from <code>Main.xaml</code> and backed by the portable engine.</figcaption>
+  </figure>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+    <a href="windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Windows 11 →</b><span>Load all three Ajax-9B files with <code>--lora</code>, <code>--vision</code> and Docker access.</span></a>
+    <a href="connect-agents-and-ssn.html"><b>Coding agents &amp; Social Stream Ninja →</b><span>Wire Claude Code, Codex CLI, OpenCode, Cline and OBS overlays to port 8001.</span></a>
+    <a href="host-stability.html"><b>Host stability →</b><span>Read kernel logs, driver faults and memory pressure systematically.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>
