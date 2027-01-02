@@ -6,7 +6,7 @@ Pure **ISO C99** (MIT-0, zero external dependencies, **zero heap allocations** i
 - **`K12b` — `Coda` (`arXiv:2612.22688`)**: Lossless sparse-draft / full-verify hierarchical KV offload, segment-aligned to **hybrid 3:1 `GDN` recurrent blocks** (`[GDN, GDN, GDN, FA]`) + `SWA` active tail ring protection, deterministic **FNV-1a64** + **ABA generation** integrity verification, bit-exact (`0`-ULP, `memcmp == 0`) full-verify equivalence vs un-offloaded attention, and fail-closed rollback.
 
 Files in this directory:
-- [`vmm_pool_coda.h`](./vmm_pool_coda.h) — Public ABI, topology descriptors, fail-closed status codes, invariant/teardown reports, 2-parameter MoE policy, and Coda store/verify/simulator API.
+- [`vmm_pool_coda.h`](../../../include/runtime/vmm_pool_coda.h) — Public ABI, topology descriptors, fail-closed status codes, invariant/teardown reports, 2-parameter MoE policy, and Coda store/verify/simulator API.
 - [`vmm_pool_coda.c`](./vmm_pool_coda.c) — Zero-malloc pure C99 implementation (`-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic` + ASan/UBSan clean).
 - [`test_vmm_pool_coda.c`](./test_vmm_pool_coda.c) — 8-suite verification harness (conservation, fail-closed atomicity digests, zero-copy slab transfer, `4,800` randomized ops across `12/16/24/32 GiB`, 2-param policy monotonicity & RLS convergence, hybrid 3:1 GDN alignment, `FP32`/`FP64` `memcmp == 0` full-verify equivalence, and corruption/truncation/ABA/NaN/GDN-tamper rollback).
 

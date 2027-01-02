@@ -9,7 +9,7 @@ MIT-0 pure **ISO C99**, **zero-heap**, **zero-`libm`** reference oracle and simu
 
 - **Namespace:** Strictly `ptg_` / `PTG_` (zero symbol or magic-tag collision with `dmtp_gumbel_sampler_ref` [`K_D3_*`, `K_GUMBEL_*`, `PHILOX_*`, `D3Node`, `SamplerReadback516`] or `early_reduction_and_moe_cost_ref` [`ARC_ER_*`, `"ARCE"`]). Frame magic is `"PTG1"` (`0x50544731u`).
 - **License:** `SPDX-License-Identifier: MIT-0`
-- **Files:** [`plateautree_gdn.h`](./plateautree_gdn.h), [`plateautree_gdn.c`](./plateautree_gdn.c), [`test_plateautree_gdn.c`](./test_plateautree_gdn.c), [`README.md`](./README.md)
+- **Files:** [`plateautree_gdn.h`](../../../include/runtime/plateautree_gdn.h), [`plateautree_gdn.c`](./plateautree_gdn.c), [`test_plateautree_gdn.c`](./test_plateautree_gdn.c), [`README.md`](./README.md)
 
 ---
 

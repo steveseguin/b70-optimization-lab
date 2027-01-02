@@ -8,7 +8,7 @@ Pure **ISO C99** (`MIT-0`, zero external deps, **zero heap allocations** inside 
 - **`FragPack` `128x128` tile coordinate/stride mapper:** Pure index math + bounds checking for Intel Xe2 `dpas.8x8` (`ROW_8X8`, `VNNI_8X8` 32-bit K-pair packing, and `ROW_8X8_SWZ` XOR column-block swizzle).
 
 Files in this directory:
-- [`loomkv_tilestream.h`](./loomkv_tilestream.h) — Public ABI (`lkv_` / `LKV_` namespace, disjoint from `arc_loom_*`, `br_*`, `coda_*`).
+- [`loomkv_tilestream.h`](../../../include/runtime/loomkv_tilestream.h) — Public ABI (`lkv_` / `LKV_` namespace, disjoint from `arc_loom_*`, `br_*`, `coda_*`).
 - [`loomkv_tilestream.c`](./loomkv_tilestream.c) — Pure C99 zero-heap implementation (`memset` and `__stack_chk_fail` only in `nm -u`).
 - [`test_loomkv_tilestream.c`](./test_loomkv_tilestream.c) — 6-suite verification harness (primitives, 0-ULP roundtrips, honest ratios, fail-closed rollback, deferred store table, 10,000-tile 4-buffer ring wraparound stress, and FragPack bijection/interplay).
 

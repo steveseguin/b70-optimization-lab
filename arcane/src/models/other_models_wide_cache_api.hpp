@@ -2,6 +2,7 @@
 // What the CLI needs of a Dense or Gemma 4 graph beyond ModelGraphBase, and the SYCL-free half of each:
 //   Wave-P2A  serve `FK`: the slot fork (argument checks and the copy plan). The kernel is in dense_graph.hpp.
 //   Wave-H1B  serve `WR`: restore the saved prefix of a prompt into one slot (token histories and checkpoints per slot).
+//   Wave-10B  serve `WCS` / `WCA`: a prompt chunk of one slot in slices of layers, with decode steps of other slots in between (Gemma 4).
 //   Wave-H1B  serve `PARK` / `UNPARK`: the weights of a Dense model wait in anonymous RAM while the card is empty (blob plan, checksums).
 // Any other graph supports none of them, nor does any graph on Xe-LPG, on more than one card or behind the pack ABI.
 // Host C++20 only: nothing here may include SYCL.
@@ -46,6 +47,31 @@ bool other_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept;
 bool other_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_t* tokens, int n,
                                     int lcp_hint, int& out_restored, int& out_lcp_target);
 
+// Serve `WCS` / `WCA` (K1 phase 2, Gemma 4 with B70_PREFILL_LAYER_SLICE=N): prefill_slot_chunk() in steps of N layers. Each call runs the
+// next slice and waits for it, so the caller can run W / WN / WM on other slots before the next one. Every call of a chunk repeats the same
+// slot, pos0, M and compute_logits; tokens may be null from the second call on, otherwise they must be the same too. The slot has its new
+// rows once out.done is set, and keeps pos0 rows until then. The K/V and the next token are those of prefill_slot_chunk().
+struct PrefillSliceStepResult {
+    bool done = false;
+    int32_t next_token = -1;   // done and compute_logits only
+    int next_layer = 0;        // layers run so far
+    int total_layers = 0;      // layers this chunk runs: without logits, the shared K/V suffix is left out
+};
+// A request refused because of the slice protocol, before anything changed: the session goes on, and so does an active slice. Kernel
+// launchers throw a plain std::invalid_argument as well, in the middle of a pass, hence a type of its own.
+struct PrefillSliceRefused : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+bool other_supports_prefill_slice(const ModelGraphBase* g) noexcept;
+// False: not supported, and nothing has changed. PrefillSliceRefused: see above. Any other exception: the chunk is dropped and the slot
+// holds pos0 rows.
+bool other_prefill_slot_slice_step(ModelGraphBase* g, int slot, int pos0, const int32_t* tokens, int M,
+                                   bool compute_logits, PrefillSliceStepResult& out);
+// Drops the chunk that is under way: its slot holds pos0 rows. False: there was none.
+bool other_abort_prefill_slot_slice(ModelGraphBase* g) noexcept;
+// A chunk is under way in some slot: the serial path refuses to run until it is done or dropped.
+bool other_has_active_prefill_slice(const ModelGraphBase* g) noexcept;
+
 // Serve `PARK` / `UNPARK`: DenseGraph on one card, without an image encoder or disk checkpoints. B70_OTHER_PARK=0 turns it off.
 // The handle holds a copy of every weight buffer in private anonymous memory, with an XXH64 per 16 MiB. It does not hold sequences, K/V
 // or the host prefix cache: the caller has dropped those once it destroys the graph.
@@ -83,7 +109,7 @@ struct SlotState {
         if (pos < 0 || n < 0 || size_t(pos) > ids.size() || (n > 0 && !tokens)) return forget();
         try {
             ids.resize(size_t(pos));
-            ids.insert(ids.end(), tokens, tokens + n);
+            if (n > 0) ids.insert(ids.end(), tokens, tokens + n);
         } catch (...) {
             forget();
         }

@@ -151,6 +151,7 @@ void launch_split_qkv(auto&&...) {}
 void launch_head_rmsnorm(auto&&...) {}
 void launch_rope_wide(auto&&...) {}
 void launch_rope(auto&&...) {}
+void launch_attn_temp_scale_q(auto&&...) {}
 void launch_kv_write_wide_f16(auto&&...) {}
 void launch_kv_write_wide_q8(auto&&...) {}
 void launch_kv_write_f16(auto&&...) {}

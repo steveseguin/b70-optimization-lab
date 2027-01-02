@@ -654,6 +654,25 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #endif
         return false;
     };
+    // Wave-10B (K1 phase 2): prefill_slice=1 -> `WCS <slot> <pos0> <0|1> <tok,tok,...>` runs the next B70_PREFILL_LAYER_SLICE layers of that
+    // WC chunk, and `WCA` drops it. W / WN / WM on other slots may come between two WCS. Gemma 4 without per-layer embeddings or an image
+    // encoder, on one card. Printed only when it is on, so other workers' line is unchanged.
+    auto prefill_slice_ok = [&]() {
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return wide_ok && b70::other_supports_prefill_slice(eng.graph.get());
+#endif
+        return false;
+    };
+    // Between the first WCS of a chunk and its last one or WCA. F, KP, G, G2, S and J are refused meanwhile, and R drops the chunk.
+    auto has_active_prefill_slice = [&]() {
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return wide_ok && b70::other_has_active_prefill_slice(eng.graph.get());
+#endif
+        return false;
+    };
+    constexpr const char* slice_busy = "a sliced prompt chunk (WCS) is under way: finish it or send WCA first";
     // Wave-H1B: park=1 -> `PARK` copies the weights to anonymous RAM and empties the card, "@@PARKOK <bytes> <ms>"; `UNPARK` brings the
     // model back without reading the disk, "@@UNPARKOK <ms>". In between only UNPARK and Q work, the rest answers "@@ERR parked".
     // DenseGraph on one card. B70_OTHER_PARK=0 turns it off.
@@ -692,7 +711,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     std::optional<b70::vision_shm::VisionShmRingConsumer> vision_shm_ring;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -705,6 +724,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 shm_ring_cap ? 1 : 0,
                 minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 exact_slice_cache=1" : "",
                 wide_ok && eng.graph->supports_prefill_slots_batch() ? " wc_batch=1" : "",   // #242 P0-2: WCB accepted
+                prefill_slice_ok() ? " prefill_slice=1" : "",
                 kp_only_cap ? " keep_prefix=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
@@ -1024,6 +1044,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR bad_sampling reset sequence before changing sampling");
                 continue;
             }
+            if (has_active_prefill_slice()) {   // its slot may still count 0 rows
+                reply(std::string("@@ERR bad_sampling ") + slice_busy);
+                continue;
+            }
             b70::sampler::SamplingParams p;
             std::string err = parse_sampling_command(fields, p);
             if (err.empty() && b70::ModelGraphBase::sampling_needed(p) && !eng.graph->supports_sampling())
@@ -1041,6 +1065,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR needs_reset");
             } else if (eng.cur_pos > 0 || pending_tok >= 0) {
                 reply("@@ERR bad_sampling reset sequence before changing structured output");
+            } else if (has_active_prefill_slice()) {   // WCS is refused under J, so the chunk could not be finished
+                reply(std::string("@@ERR bad_sampling ") + slice_busy);
             } else if (!json_state->supported() && !(fields.size() == 2 && fields[1] == "reset")) {
                 reply("@@ERR bad_sampling unsupported");
             } else {
@@ -1539,6 +1565,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR needs_reset");
                 continue;
             }
+            if (has_active_prefill_slice()) {   // also for KP, whose reset would drop the chunk
+                reply(std::string("@@ERR bad_wide_args ") + slice_busy);
+                continue;
+            }
             if (is_cancelled()) {   // cancelled while queued: the sequence is untouched
                 pending_tok = -1;
                 std::printf("@@FED %zu -1 0.00 restored=0 eval=0 restore_ms=0.00 cancelled=1\n", toks.size());
@@ -1684,10 +1714,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f%s\n", toks.size(), pending_tok, ms,
                             restored, evaluated, restore_ms, cancelled ? " cancelled=1" : "");
                 std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // the graph refuses before it changes anything
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WCB" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WCB" || cmd == "WCS" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -1756,6 +1788,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     std::chrono::steady_clock::now() - t0).count();
                 std::printf("@@WROK %d %d %.2f\n", res.restored, res.lcp_target, ms);
                 std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // a sliced chunk (WCS) is under way; nothing has changed
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -1914,6 +1948,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("@@WCOK %d %.2f\n", next, ms);
                 std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // a sliced chunk (WCS) is under way; nothing has changed
             } catch (const std::invalid_argument& e) {
                 // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
                 // request with this text, and it does so before it changes a slot.
@@ -1922,6 +1958,79 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
+        } else if (cmd == "WCS") {
+            // WCS <slot> <pos0> <compute_logits 0|1> <tok,tok,...> -> "@@WCSOK <done 0|1> <next|-1> <next_layer> <total_layers> <ms>".
+            // The client repeats the line until done is 1; the slot then is as after the WC with the same arguments. A refusal keeps the
+            // chunk that is under way.
+            if (!prefill_slice_ok()) {
+                reply("@@ERR no_prefill_slice");
+                continue;
+            }
+            int slot = -1, pos0 = -1, want = -1;
+            std::vector<int32_t> toks;
+            std::string err;
+            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], slot) || !b70::cli::parse_int(fields[2], pos0) ||
+                !b70::cli::parse_int(fields[3], want) || (want != 0 && want != 1)) {
+                err = "WCS expects <slot> <pos0> <0|1> <tok,tok,...>";
+            } else if (slot < 0 || slot >= eng.wide_slots) {
+                err = "slot " + std::to_string(slot) + " is out of range";
+            } else {
+                err = parse_wide_tokens(fields[4], vocab_limit, toks, static_cast<size_t>(std::max(1, eng.graph->max_prefill_chunk())));
+                if (err.empty() && (pos0 < 0 || static_cast<int64_t>(pos0) + static_cast<int64_t>(toks.size()) >
+                                                    static_cast<int64_t>(eng.max_ctx)))
+                    err = "rows exceed the context";
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                b70::PrefillSliceStepResult res;
+                bool ok = false;
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)   // the only one that prefill_slice_ok() lets through
+                    ok = b70::other_prefill_slot_slice_step(eng.graph.get(), slot, pos0, toks.data(), static_cast<int>(toks.size()),
+                                                            want == 1, res);
+                if (!ok) {
+                    reply("@@ERR no_prefill_slice");
+                    continue;
+                }
+                if (slot == 0) {   // as after WC, and from the first slice on: it has already cut the slot back to pos0
+                    eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
+                    pending_tok = -1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("@@WCSOK %d %d %d %d %.2f\n", res.done ? 1 : 0, res.next_token, res.next_layer, res.total_layers, ms);
+                std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // nothing has changed
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+#endif
+        } else if (cmd == "WCA") {
+            // WCA -> "@@WCAOK <0|1>": drops the WCS chunk that is under way, if there is one (1). Its slot keeps the rows before pos0.
+            if (!prefill_slice_ok()) {
+                reply("@@ERR no_prefill_slice");
+                continue;
+            }
+            if (fields.size() != 1) {
+                reply("@@ERR bad_wide_args WCA takes no arguments");
+                continue;
+            }
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+            bool aborted = false;
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+                aborted = b70::other_abort_prefill_slot_slice(eng.graph.get());
+            std::printf("@@WCAOK %d\n", aborted ? 1 : 0);
+            std::fflush(stdout);
+#endif
         } else if (cmd == "WCB") {
             // #242 P0-2: WCB <S> <slot>:<pos0>:<want 0|1>:<tok,tok,...> x S: the WC chunks of S distinct slots in one pass, at most
             // max_prefill_chunk() rows in all. Reply "@@WCBOK <next|-1>,... <ms>", in request order. With wc_batch=1 only.
@@ -1969,6 +2078,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 for (const int32_t t : next) csv += (csv.empty() ? "" : ",") + std::to_string(t);
                 std::printf("@@WCBOK %s %.2f\n", csv.c_str(), ms);
                 std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // a sliced chunk (WCS) is under way; nothing has changed
             } catch (const std::invalid_argument& e) {
                 // As in WC: this text comes only from the checks before the first change of a slot.
                 if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
@@ -2079,6 +2190,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 std::printf(" %.2f\n", ms);
                 std::fflush(stdout);
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // a sliced chunk (WCS) is under way; nothing has changed
             } catch (const std::invalid_argument& e) {
                 // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
                 // request with this text, and it does so before it changes a slot.
@@ -2108,6 +2221,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             if (needs_reset) {
                 pending_tok = -1;
                 reply("@@ERR needs_reset");
+                continue;
+            }
+            if (has_active_prefill_slice()) {   // before the pending token goes out
+                reply(std::string("@@ERR bad_wide_args ") + slice_busy);
                 continue;
             }
             const bool constrained = json_state->active();
@@ -2208,6 +2325,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         gen_n++;
                     }
                 }
+            } catch (const b70::PrefillSliceRefused& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // the graph refuses before it changes anything
+                continue;
             } catch (const std::exception& e) {
                 failed(e);
                 continue;

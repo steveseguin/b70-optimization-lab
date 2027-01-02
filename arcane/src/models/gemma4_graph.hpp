@@ -1253,6 +1253,9 @@ public:
     }
 
     void reset() override {
+        [](auto& self) {   // a sliced chunk ends here, and its slice no longer writes K/V that is unmapped below
+            if constexpr (requires { self.abort_prefill_slot_slice(); }) (void)self.abort_prefill_slot_slice();
+        }(*this);
         cur_pos = 0;
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
@@ -1299,6 +1302,7 @@ public:
         if (swa_ring_.active || vmm_stats_) report_swa_ring_vmm("reset");
     }
     bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
+        if (slice_job_.active) return false;   // its slot may still count 0 rows
         if (!ModelGraph::set_quality_mode(mode, speed_topk, speed_delta)) return false;
         if (q8_kv && mode == static_cast<int>(QualityMode::Lossless)) return false;
         // A wide batch can populate other KV slots while slot zero (cur_pos) is empty.
@@ -1504,6 +1508,9 @@ public:
     }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        [](const auto& self) {
+            if constexpr (requires { self.refuse_active_slice(nullptr, 0); }) self.refuse_active_slice(nullptr, 0);
+        }(*this);
 #ifndef B70_XE_LPG
         // A full prefix hit warms mtp_->d_h from hc_term_h_ when cached; otherwise the first generation step
         // runs plain (that step captures h). forward_chunk re-validates it otherwise.
@@ -1779,6 +1786,7 @@ public:
         if (!tokens || n < 2 || n > slot_ctx || lcp_hint < 0)
             throw std::invalid_argument("Gemma4 wide prefix: 2..ctx tokens and a hint >= 0 required");
         validate_token_ids(tokens, n, cfg.vocab_size);
+        refuse_active_slice(&slot, 1);
         wide_prefix::restore(*this, slot, tokens, n, lcp_hint, host_cache_lcp_enabled(), out_restored, out_lcp_target);
         return true;
     }
@@ -1905,6 +1913,7 @@ public:
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || !tokens) throw std::invalid_argument("Invalid Gemma4 chunk");
+        refuse_active_slice(nullptr, 0);
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         if (first_non_vocab(tokens, static_cast<size_t>(M)) != static_cast<size_t>(M))
             return forward_multimodal(tokens, static_cast<size_t>(M), MAX_PREFILL_CHUNK, compute_logits);
@@ -2006,6 +2015,10 @@ public:
         if (tp > 1) throw std::runtime_error("Gemma4 wide batching runs on one card (TP=" + std::to_string(tp) + ")");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
+        // Between two slices of a chunk (WCS) the other slots may decode: nothing here touches d_slice_x_ or that slot.
+        [&](const auto& self) {
+            if constexpr (requires { self.refuse_active_slice(slots, B); }) self.refuse_active_slice(slots, B);
+        }(*this);
         std::array<bool, MAX_WIDE_BATCH> seen{};
         std::array<int, MAX_WIDE_BATCH> saved_slots{};
         std::array<int, MAX_WIDE_BATCH> saved_pos{};
@@ -2090,6 +2103,9 @@ public:
     // length: an earlier one drops the rows from there on, and 0 starts a new sequence.
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
         if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
+        [](const auto& self) {
+            if constexpr (requires { self.refuse_active_slice(nullptr, 0); }) self.refuse_active_slice(nullptr, 0);
+        }(*this);
         if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
         if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 slot prefill: slot out of range");
         if (!tokens || M < 1 || M > MAX_PREFILL_CHUNK)
@@ -2131,6 +2147,120 @@ public:
         return next;
     }
 
+    // ---- K1 phase 2, serve `WCS` / `WCA`: see other_prefill_slot_slice_step(). prefill_slot_chunk() with a return to the caller every
+    // prefill_layer_slice_ layers. Between two calls only slice_job_ (host) and d_slice_x_ (card) carry the chunk: all other buffers
+    // are scratch that the next slice writes before it reads, so W / WN / WM / FK / WR may use them for other slots.
+    bool supports_prefill_slice() const noexcept {
+        return tp == 1 && wide_slots > 1 && !has_ple && !vision_ && d_slice_x_ != nullptr && prefill_layer_slice_ > 0 && dev.q.is_in_order();
+    }
+    bool has_active_prefill_slice() const noexcept { return slice_job_.active; }
+    // Throws, before its caller changes anything, if a sliced chunk is under way in one of these slots. slots == nullptr: in any slot.
+    void refuse_active_slice(const int* slots, int n) const {
+        if (!slice_job_.active || (slots && std::find(slots, slots + n, slice_job_.slot) == slots + n)) return;
+        throw PrefillSliceRefused("Gemma4: slot has an active prefill slice (slot " + std::to_string(slice_job_.slot) + ", layer " +
+                                  std::to_string(slice_job_.next_layer) + " of " + std::to_string(slice_job_.layer_limit) + ")");
+    }
+    bool prefill_slot_slice_step(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits, PrefillSliceStepResult& out) {
+        if (!supports_prefill_slice()) return false;
+        const auto refuse = [](const std::string& why) { throw PrefillSliceRefused("Gemma4: prefill slice: " + why); };
+        if (json_active()) refuse("JSON output requires a single sequence");
+        const bool kv_only = !compute_logits && skip_kv_shared_suffix;   // as in prefill_slot_chunk()
+        if (!slice_job_.active) {
+            if (slot < 0 || slot >= wide_slots) refuse("slot out of range");
+            if (!tokens || M < 1 || M > MAX_PREFILL_CHUNK) refuse("chunks of 1.." + std::to_string(MAX_PREFILL_CHUNK) + " tokens");
+            if (pos0 < 0 || pos0 > wide_slot_len[slot] || M > slot_ctx - pos0) refuse("position outside the slot or the context");
+            std::shared_ptr<SliceTokens> staged;
+            try {
+                check_slot_floor(slot, pos0);
+                if (swa_ring_.active) swa_ring_.check(slot, pos0, M);   // run_layers() checks it too, but after the slot has changed
+                validate_token_ids(tokens, M, cfg.vocab_size);
+                staged = std::make_shared<SliceTokens>();
+            } catch (const std::exception& e) {
+                refuse(e.what());
+            }
+            std::copy_n(tokens, M, staged->begin());
+            hc.invalidate();
+#ifndef B70_XE_LPG
+            mtp_h_valid_ = false;
+#endif
+            const wide_prefix::SlotState& prefix = slot_prefix_[static_cast<size_t>(slot)];
+            slice_job_.lcp_target = prefix.lcp_target;
+            slice_job_.lcp_saved = prefix.lcp_saved;
+            slice_job_.lcp_armed = prefix.lcp_armed;
+            wide_prefix::begin_chunk(*this, slot, pos0);
+            rewind_slot(slot, pos0);
+            if (slot == 0) sampling_history.clear();
+            slice_job_.slot = slot;
+            slice_job_.pos0 = pos0;
+            slice_job_.M = M;
+            slice_job_.compute_logits = compute_logits;
+            slice_job_.next_layer = 0;
+            slice_job_.layer_limit = kv_only ? n_layer_kv_from_start : cfg.n_layers;   // run_layers() has the same rules for both
+            slice_job_.tokens = std::move(staged);
+            slice_job_.active = true;
+        } else if (slot != slice_job_.slot || pos0 != slice_job_.pos0 || M != slice_job_.M || compute_logits != slice_job_.compute_logits ||
+                   (tokens && !std::equal(tokens, tokens + M, slice_job_.tokens->data()))) {
+            refuse("the request differs from the active chunk (slot " + std::to_string(slice_job_.slot) + ", pos0 " +
+                   std::to_string(slice_job_.pos0) + ", " + std::to_string(slice_job_.M) + " tokens, logits " +
+                   std::to_string(int(slice_job_.compute_logits)) + ")");
+        }
+        const int layer_limit = slice_job_.layer_limit;
+        const int l0 = slice_job_.next_layer;
+        const int l1 = l0 + std::min(prefill_layer_slice_, layer_limit - l0);
+        const bool is_last = l1 == layer_limit;
+        int32_t next = -1;
+        try {
+            ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, 0);   // the rows count once, after the last slice
+            // For this slice only: a decode step before the next one needs the K/V pointers of slot 0 and its cur_pos.
+            const SlotView view(*this, slot, pos0);
+            run_layers(slice_job_.tokens->data(), nullptr, nullptr, M, false, kv_only, nullptr, l0, l1,
+                       /*load_slice_x=*/l0 > 0, /*save_slice_x=*/!is_last);
+            if (is_last && compute_logits) {
+                launch_rmsnorm(dev.q, d_x + static_cast<size_t>(M - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
+                const int h_row = 0;
+                copy_slot_mtp_h(d_norm, &slot, &h_row, 1);
+#endif
+                next = score_and_sample_from_d_norm();
+            } else {
+                dev.q.wait_and_throw();
+            }
+            if (is_last) prof_step.tokens = M;
+        } catch (...) {
+            drop_slice_job();
+            throw;
+        }
+        if (!is_last) {
+            slice_job_.next_layer = l1;
+            out = {false, -1, l1, layer_limit};
+            return true;
+        }
+        wide_slot_len[slot] = pos0 + M;   // for the snapshots of end_chunk()
+#ifndef B70_XE_LPG
+        const bool serial_h_valid = mtp_h_valid_;
+        if (compute_logits) publish_slot_mtp_h(&slot, 1);
+#endif
+        cur_pos = wide_slot_len[0];
+        try {
+            wide_prefix::end_chunk(*this, slot, pos0, slice_job_.tokens->data(), M, compute_logits, next);
+        } catch (...) {   // the caller gets no token, so the slot must not count the rows either
+#ifndef B70_XE_LPG
+            mtp_h_valid_ = serial_h_valid;
+#endif
+            drop_slice_job();
+            throw;
+        }
+        slice_job_ = {};
+        out = {true, next, l1, layer_limit};
+        return true;
+    }
+    // The slot keeps its pos0 rows; whatever the slices wrote after them is stale, as after a failed pass. False: no chunk was under way.
+    bool abort_prefill_slot_slice() noexcept {
+        if (!slice_job_.active) return false;
+        drop_slice_job();
+        return true;
+    }
+
     // #242 P0-2, serve `WCB`: prompt chunks of several slots as the rows of one wide pass, at most MAX_PREFILL_CHUNK in all. The
     // kernels are those of W, not of prefill_slot_chunk(), so the K/V may differ from WC's in the last bits. Greedy, like both.
     // Each scored row goes through the head alone, as in WC.
@@ -2138,6 +2268,9 @@ public:
     void prefill_slots_batch(const SlotPrefillItem* items, int n_items, int32_t* out_next) override {
         // The whole request is checked before any slot changes.
         if (!supports_prefill_slots_batch()) throw std::runtime_error("multi-slot prefill batch unsupported");
+        [](const auto& self) {
+            if constexpr (requires { self.refuse_active_slice(nullptr, 0); }) self.refuse_active_slice(nullptr, 0);
+        }(*this);
         if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
         if (!items || !out_next) throw std::invalid_argument("Null Gemma4 slot prefill batch buffer");
         if (n_items < 1 || n_items > wide_slots || n_items > MAX_WIDE_BATCH)
@@ -2242,6 +2375,8 @@ public:
         if (!supports_fork_slot_kv()) return false;
 #if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
         fork_kv::check_args(src_slot, n_pos, dst_slots, n_dst, wide_slots, slot_ctx, wide_slot_len.data());
+        refuse_active_slice(&src_slot, 1);
+        refuse_active_slice(dst_slots, n_dst);
         // The source may be a fork itself: below its floor, its sliding-window rows are missing.
         int floor = wide_slot_floor[src_slot];
         if (n_pos < floor)
@@ -2350,6 +2485,7 @@ public:
         // Slicing stays off if the attach fails.
         if (d_slice_x_) {
             dev.q.wait_and_throw();
+            (void)abort_prefill_slot_slice();   // its residual rows go with the stash
             release_prefill_layer_slice("an image encoder is being attached");
         }
         std::array<size_t, TP_MAX_RANKS> allocations{}, bytes{};
@@ -2387,7 +2523,8 @@ public:
     // ---- K1 phase 1 (B70_PREFILL_LAYER_SLICE=N, default 0 = off): a text prefill chunk runs its layers in slices of N.
     // The residual stream d_x is the only layer-to-layer state of a non-PLE single-card chunk (K/V is persistent, every
     // other buffer is written before it is read within a layer), so it is parked in d_slice_x_ at each slice boundary and
-    // loaded back before the next slice. Nothing runs between two slices yet: the output is bit-identical to N = 0.
+    // loaded back before the next slice. Nothing runs between two slices of such a chunk: the output is bit-identical to N = 0.
+    // Phase 2, prefill_slot_slice_step(), returns to the caller at each boundary instead.
     static int parse_prefill_layer_slice(const char* env) {
         if (!env || !*env) return 0;
         int v = 0;
@@ -2676,6 +2813,10 @@ public:
     // abs_pos = cur_pos + m with history + that row's draft ancestors, i.e. the same draw the plain step makes.
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
                          int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        [max_new](const auto& self) {   // before the caller's outputs change
+            if constexpr (requires { self.refuse_active_slice(nullptr, 0); })
+                if (max_new > 0) self.refuse_active_slice(nullptr, 0);
+        }(*this);
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         out_tokens.clear();
@@ -2805,7 +2946,11 @@ public:
     void forward_wide_batch_mtp(const int32_t* cur_tokens, const int32_t* slots, const int32_t* pos_arr,
                                 const int32_t* max_new_arr, int B, std::vector<std::vector<int32_t>>& out_tokens,
                                 int* out_drafted = nullptr, int* out_accepted = nullptr) override {
-        // The whole request is checked before any slot changes.
+        // The whole request is checked before any slot changes, and for a sliced chunk before the caller's counters do.
+        [&](const auto& self) {
+            if constexpr (requires { self.refuse_active_slice(slots, B); })
+                if (slots && B >= 1 && B <= wide_slots) self.refuse_active_slice(slots, B);
+        }(*this);
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         if (!supports_wide_mtp()) throw std::logic_error("Gemma4 wide MTP is unavailable");
@@ -3001,6 +3146,35 @@ private:
     std::array<float*, TP_MAX_RANKS> picture_hidden_{};
     const int prefill_layer_slice_ = parse_prefill_layer_slice(std::getenv("B70_PREFILL_LAYER_SLICE"));
     float* d_slice_x_ = nullptr;   // [MAX_PREFILL_CHUNK, n_embd]; null while layer slicing is off
+    using SliceTokens = std::array<int32_t, MAX_PREFILL_CHUNK>;
+    // K1 phase 2: the chunk that prefill_slot_slice_step() has begun. While active, d_slice_x_ holds its rows after next_layer layers.
+    struct SliceJob {
+        bool active = false;
+        int slot = -1;
+        int pos0 = 0;
+        int M = 0;
+        bool compute_logits = false;
+        int next_layer = 0;
+        int layer_limit = 0;
+        std::shared_ptr<SliceTokens> tokens;   // host end of the upload in the first slice, under a WideHostDmaGuard
+        // SlotState of the slot before begin_chunk(), for a chunk that is dropped.
+        int lcp_target = 0;
+        size_t lcp_saved = 0;
+        bool lcp_armed = false;
+    };
+    SliceJob slice_job_;
+
+    // Back to the slot as it was cut at pos0: its length, token history and hidden row, and what the last WR planned for it, so that
+    // the chunk can be sent again. Every upload has been waited for by now, or its source is in the quarantine: see run_layers().
+    void drop_slice_job() noexcept {
+        try { dev.q.wait(); } catch (...) {}
+        rewind_slot(slice_job_.slot, slice_job_.pos0);
+        wide_prefix::SlotState& prefix = slot_prefix_[static_cast<size_t>(slice_job_.slot)];
+        prefix.lcp_target = slice_job_.lcp_target;
+        prefix.lcp_saved = slice_job_.lcp_saved;
+        prefix.lcp_armed = slice_job_.lcp_armed;
+        slice_job_ = {};
+    }
 
     size_t first_non_vocab(const int32_t* tokens, size_t n) const {
         for (size_t i = 0; i < n; ++i)
@@ -3409,13 +3583,14 @@ private:
         if (pos == 0) {
             wide_slot_floor[slot] = 0;
             slot_pic_spans_[static_cast<size_t>(slot)].clear();
-            slot_prefix_[static_cast<size_t>(slot)].write(0, nullptr, 0);   // also if the pass fails and the serial path goes on in slot 0
         } else {
             auto& spans = slot_pic_spans_[static_cast<size_t>(slot)];
             spans.erase(std::remove_if(spans.begin(), spans.end(),
                                        [pos](const std::pair<int, int>& s) { return s.second > pos; }),
                         spans.end());
         }
+        // Forget the tokens of the dropped rows, also if the pass fails and the serial path, which does not report its tokens here, goes on.
+        slot_prefix_[static_cast<size_t>(slot)].write(pos, nullptr, 0);
         if (slot == 0) cur_pos = pos;
     }
 
@@ -3758,9 +3933,13 @@ private:
     // unchanged on the calling thread. TP > 1 runs every rank's whole trunk in ONE run_parallel: per layer one
     // collective after attn_output (summed before post_attention_norm) and one after the FFN half (summed before
     // post_ffw_norm; a MoE layer reduces [dense | MoE] partials together, each then gets its own post-norm).
+    // K1 phase 2 runs the layers [l_begin, l_end_override) only (a single-card text chunk without PLE): load_slice_x takes the rows
+    // from d_slice_x_ instead of the embedding, and save_slice_x leaves them there for the next slice. Whatever belongs to the chunk
+    // rather than to a layer (K/V pages, ring marks, tokens) happens in its first slice.
     template<bool Image = false>
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int rows, bool wide,
-                    bool kv_only = false, const Picture* picture = nullptr) {
+                    bool kv_only = false, const Picture* picture = nullptr, int l_begin = 0, int l_end_override = -1,
+                    bool load_slice_x = false, bool save_slice_x = false) {
         namespace ring = b70::gemma4_ring::native;
         const int M = Image ? std::min(rows, MAX_PREFILL_CHUNK) : rows;
         const size_t tile_elems = static_cast<size_t>(M) * cfg.n_embd;
@@ -3773,14 +3952,21 @@ private:
         if (Image && swa_ring_.active) throw std::logic_error("Gemma4: image prefill reads linear SWA K/V");   // attach_vision() refuses
         if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > allreduce_elems)
             throw std::runtime_error("Gemma4: allreduce rows exceed the partial buffer");
+        // A default call runs all layers up to layer_limit.
+        const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
+        const int l_end = l_end_override > 0 && l_end_override < layer_limit ? l_end_override : layer_limit;
+        const bool one_slice = l_begin != 0 || l_end_override > 0 || load_slice_x || save_slice_x;
+        if (one_slice && (Image || !tp1 || wide || has_ple || !d_slice_x_ || M > MAX_PREFILL_CHUNK || l_begin < 0 || l_begin >= l_end ||
+                          load_slice_x != (l_begin > 0) || save_slice_x != (l_end < layer_limit)))
+            throw std::logic_error("Gemma4: invalid layer slice");
 
         if (wide) {
             for (int m = 0; m < M; ++m) ensure_vmm_kv(slots[m], pos_arr[m] + 1);
-        } else {
+        } else if (!load_slice_x) {
             ensure_vmm_kv(kv_slot_, cur_pos + rows);
         }
         // Once per pass, for all SWA layers: they share one schedule of positions. Throws before any row is written.
-        if (swa_ring_.active) {
+        if (swa_ring_.active && !load_slice_x) {
             if (wide) for_each_wide_run(slots, pos_arr, M, [&](int m, int n) { (void)ring::translate(swa_ring_, slots[m], pos_arr[m], n); });
             else      (void)ring::translate(swa_ring_, kv_slot_, cur_pos, M);
         }
@@ -3822,6 +4008,8 @@ private:
                 pos_guard.emplace(dev.q, h_wide_mtp_pos_, dev.quarantine_ctx_id);
                 if (has_ple) ple_guard.emplace(dev.q, h_wide_mtp_ple_, dev.quarantine_ctx_id);
             }
+            // The first slice of a WCS chunk uploads slice_job_.tokens, which goes away with the chunk.
+            if (one_slice && !load_slice_x) tok_guard.emplace(dev.q, slice_job_.tokens, dev.quarantine_ctx_id);
             if (wm) {
                 if (!h_wide_mtp_p_) h_wide_mtp_p_ = std::make_shared<WideRowInts>();
                 for (int m = 0; m < M; ++m) (*h_wide_mtp_p_)[static_cast<size_t>(m)] = pos_arr[m] + 1;
@@ -3829,7 +4017,7 @@ private:
                 dev.q.memcpy(d_wide_mtp_p, h_wide_mtp_p_->data(), sizeof(int32_t) * M);
             }
 #endif
-            for (int r = 0; r < tp; ++r) {
+            for (int r = 0; r < tp && !load_slice_x; ++r) {
                 if constexpr (Image) {
                     // Projected embeddings already have the target scale. Only token table rows get sqrt(E).
                     devs[r].q.memcpy(picture_hidden_[r], picture->rows.data(), picture->rows.size() * sizeof(float));
@@ -3860,7 +4048,6 @@ private:
         // the shared suffix reads KV and only updates per-call scratch.
         const bool write_only_tail = tp1 && !wide && kv_only && stop_at_last_kv_write &&
                                      n_layer_kv_from_start < cfg.n_layers && dev.q.is_in_order();
-        const int layer_limit = !wide && kv_only ? n_layer_kv_from_start : cfg.n_layers;
 
         // Rank r's side of one TP collective over `count` floats of its d_partial: afterwards rk.d_partial holds the
         // sum over ranks, every element added in the same pairwise order on both paths (P2P: tp_p2p_tree_sum on the
@@ -3887,9 +4074,11 @@ private:
                 phase_span.reset();
                 phase_span.emplace(q, pr, label);
             };
-            phase("embed_ple");
-            if constexpr (!Image)
-                launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
+            phase(load_slice_x ? "layer_slice" : "embed_ple");
+            if constexpr (!Image) {
+                if (load_slice_x) q.memcpy(rk.d_x, d_slice_x_, tile_elems * sizeof(float));
+                else launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
+            }
 
             if (has_ple) {   // TP = 1 only
 #ifdef B70_XE_LPG
@@ -4386,7 +4575,7 @@ private:
                         q.memcpy(picture_hidden_[r] + size_t(pos0 - cur_pos) * cfg.n_embd, rk.d_x, x_elems * sizeof(float));
                 }
             };
-            for (int l = 0; l < layer_limit; ++l) {
+            for (int l = l_begin; l < l_end; ++l) {
                 if constexpr (Image) {
                     // Dense layers stay causal and can compute/write each tile in order.
                     // SWA reads all future image keys, including keys beyond the 256-row GEMM scratch.
@@ -4400,6 +4589,7 @@ private:
                 } else
                 {
                     layer_tile(l, cur_pos, M, false);
+                    if (one_slice) continue;   // phase 2: the boundary is below, and phase 1 adds none
                     if (slice_ends(l)) {
                         if (attn_norm_ready) throw std::logic_error("Gemma4: attn_norm output crosses a layer slice boundary");
                         phase("layer_slice");
@@ -4407,6 +4597,11 @@ private:
                         q.memcpy(rk.d_x, d_slice_x_, tile_elems * sizeof(float));   // start of the next one
                     }
                 }
+            }
+            if (save_slice_x) {
+                if (attn_norm_ready) throw std::logic_error("Gemma4: attn_norm output crosses a layer slice boundary");
+                phase("layer_slice");
+                q.memcpy(d_slice_x_, rk.d_x, tile_elems * sizeof(float));   // the next slice loads it
             }
         };
 

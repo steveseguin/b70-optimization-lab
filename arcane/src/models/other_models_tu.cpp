@@ -349,6 +349,40 @@ bool other_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_t* 
     return false;
 }
 
+// ---- Wave-10B (K1 phase 2): layer-sliced prompt chunks behind WCS and WCA. Not on Xe-LPG, and the pack ABI has no hook for it.
+bool other_supports_prefill_slice(const ModelGraphBase* g) noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (const auto* gemma = dynamic_cast<const Gemma4Graph*>(g)) return gemma->supports_prefill_slice();
+#endif
+    (void)g;
+    return false;
+}
+
+bool other_prefill_slot_slice_step(ModelGraphBase* g, int slot, int pos0, const int32_t* tokens, int M, bool compute_logits,
+                                   PrefillSliceStepResult& out) {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (auto* gemma = dynamic_cast<Gemma4Graph*>(g)) return gemma->prefill_slot_slice_step(slot, pos0, tokens, M, compute_logits, out);
+#endif
+    (void)g; (void)slot; (void)pos0; (void)tokens; (void)M; (void)compute_logits; (void)out;
+    return false;
+}
+
+bool other_abort_prefill_slot_slice(ModelGraphBase* g) noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (auto* gemma = dynamic_cast<Gemma4Graph*>(g)) return gemma->abort_prefill_slot_slice();
+#endif
+    (void)g;
+    return false;
+}
+
+bool other_has_active_prefill_slice(const ModelGraphBase* g) noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (const auto* gemma = dynamic_cast<const Gemma4Graph*>(g)) return gemma->has_active_prefill_slice();
+#endif
+    (void)g;
+    return false;
+}
+
 // ---- Wave-H1B: PARK and UNPARK of a DenseGraph.
 struct ParkedDenseHandle {
     DenseGraph::ParkedImage image;

@@ -21,6 +21,7 @@
 #include "dense_prefix_ckpt.hpp"
 #include "loopres_guard.hpp"
 #include "../include/runtime/dsv41_kv_mode.hpp"
+#include "../include/runtime/gguf_m2_rope_policy.hpp"
 #include "models/model_factories.hpp"
 #include "models/model_graph.hpp"
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -212,6 +213,15 @@ public:
         if (!mtp_weights.empty() || mtp_draft > 0 || is_safetensors_dir(gguf_path))
             throw std::invalid_argument("Xe-LPG requires a dense GGUF without MTP");
         GGUFFile gguf(gguf_path, ple_path);
+        {
+            const auto m2_rope_res = b70::m2_rope::check_m2_rope_section_order(
+                gguf.cfg.arch, gguf.cfg.rope_sections, gguf.meta_s);
+            if (m2_rope_res.status == b70::m2_rope::SectionOrderStatus::WarnDefaultZyxt)
+                std::fprintf(stderr, "[M2] WARN: %s\n", m2_rope_res.message.c_str());
+            else if (m2_rope_res.status == b70::m2_rope::SectionOrderStatus::Conflict ||
+                     m2_rope_res.status == b70::m2_rope::SectionOrderStatus::InvalidString)
+                throw std::runtime_error("[M2] " + m2_rope_res.message);
+        }
         loopres_guard::check_gguf(gguf, gguf_path);
         cfg = gguf.cfg;
         if (want_fp4_kv) throw std::invalid_argument("--kv fp4 is not supported on Xe-LPG");
@@ -280,6 +290,15 @@ public:
             }
         } else {
             GGUFFile gguf(gguf_path, ple_path);
+            {
+                const auto m2_rope_res = b70::m2_rope::check_m2_rope_section_order(
+                    gguf.cfg.arch, gguf.cfg.rope_sections, gguf.meta_s);
+                if (m2_rope_res.status == b70::m2_rope::SectionOrderStatus::WarnDefaultZyxt)
+                    std::fprintf(stderr, "[M2] WARN: %s\n", m2_rope_res.message.c_str());
+                else if (m2_rope_res.status == b70::m2_rope::SectionOrderStatus::Conflict ||
+                         m2_rope_res.status == b70::m2_rope::SectionOrderStatus::InvalidString)
+                    throw std::runtime_error("[M2] " + m2_rope_res.message);
+            }
             loopres_guard::check_gguf(gguf, gguf_path);
             apply_mtp(gguf);
             cfg = gguf.cfg;
