@@ -6,7 +6,7 @@
   "display_name": "MiniMax-H3 · video with audio",
   "publisher": "MiniMaxAI",
   "updated_at": "2026-10-10",
-  "summary": "Comfy-Org's published pruned BF16 denoiser (minimax_h3_fl2va_pruned_bf16.safetensors): all weights bit-exact with the official checkpoint except the AdaLN tables, which that release replaces with a fitted approximation (lab analysis: below the BF16 noise floor); the 2x result is an exact scheduling speedup against that denoiser's own reference (32 MATCH / 0 DIFFERS, 8 repeat passes). Measured on turin: two B70 cards, 15 GiB RAM; 396.6 seconds per clip across one eight-clip batch. Public runtime rebuild incomplete.",
+  "summary": "Comfy-Org's published pruned BF16 denoiser (minimax_h3_fl2va_pruned_bf16.safetensors): all weights bit-exact with the official checkpoint except the AdaLN tables, which that release replaces with a fitted approximation (lab analysis: below the BF16 noise floor); the 2x result is an exact scheduling speedup against that denoiser's own reference (32 MATCH / 0 DIFFERS, 8 repeat passes). Measured on turin: two B70 cards, 15 GiB RAM; 396.6 seconds per clip across one eight-clip batch. Public runtime rebuild incomplete. Regional license notice: MiniMax-H3 (and MiniMax-H3-Image) use Community Licenses that exclude the EU, UK, South Korea, and United States (weights and outputs), require \"MiniMax H3\" attribution, and require written authorization above $20M/yr revenue ($1M/yr or third-party hosted use for H3-Image); MiniMax-M3.1-Flash uses a separate license with no EU/UK/KR/US block (\"Built with MiniMax M3.1-Flash\" UI credit + email notice <=$20M/yr, written auth >$20M/yr).",
   "architecture": {
     "class": "MiniMax-H3 video/audio diffusion model",
     "design": "video generation",

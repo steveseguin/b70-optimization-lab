@@ -549,12 +549,30 @@ BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (iss
 """
 
 BUILTIN_QWEN35_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen3.5 ChatML template (issue #327 fallback; the model shipped none). -#}
-""" + _QWEN_CHATML_MACROS + r"""{%- if tools -%}
+""" + _QWEN_CHATML_MACROS + r"""{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- if tools -%}
     {{- '<|im_start|>system\n' ~ render_tools(tools) ~ '<|im_end|>\n' -}}
 {%- endif -%}
 {%- for message in messages -%}
     {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
-    {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) -}}
+    {{- '<|im_start|>' ~ role ~ '\n' -}}
+    {%- if role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- else -%}
+            {%- set reasoning = (message.get('reasoning_content') or message.get('reasoning') or '') | trim -%}
+        {%- endif -%}
+        {%- if reasoning -%}
+            {{- '<think>\n' ~ reasoning ~ '\n</think>\n\n' -}}
+        {%- endif -%}
+    {%- endif -%}
+    {{- render_content(message.get('content')) -}}
     {%- if role == 'assistant' and message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
     {{- '<|im_end|>\n' -}}
 {%- endfor -%}
@@ -3454,6 +3472,98 @@ def _tool_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
+def _tool_required_keys(fn: dict) -> tuple[str, ...]:
+    params = fn.get("parameters")
+    req = params.get("required") if isinstance(params, dict) else None
+    if not isinstance(req, list):
+        return ()
+    return tuple(k for k in req if isinstance(k, str) and k)
+
+
+def _tool_example_args(fn: dict) -> dict[str, Any]:
+    """Build minimal schema-valid example arguments for forced tool_choice prompts."""
+    params = fn.get("parameters")
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if not isinstance(props, dict) or not props:
+        return {}
+    req_keys = [k for k in _tool_required_keys(fn) if k in props]
+    keys = req_keys or [k for k in props if isinstance(k, str)][:3]
+    out: dict[str, Any] = {}
+    for k in keys:
+        spec = props.get(k)
+        if not isinstance(spec, dict):
+            out[k] = f"<{k}>"
+            continue
+        enum = spec.get("enum")
+        if isinstance(enum, list) and enum:
+            out[k] = enum[0]
+            continue
+        kind = spec.get("type")
+        if isinstance(kind, list):
+            kind = next((t for t in kind if isinstance(t, str) and t != "null"), None)
+        if kind == "integer":
+            out[k] = 0
+        elif kind == "number":
+            out[k] = 0.0
+        elif kind == "boolean":
+            out[k] = True
+        elif kind == "array":
+            out[k] = []
+        elif kind == "object":
+            out[k] = {}
+        else:
+            out[k] = f"<{k}>"
+    return out
+
+
+def _build_forced_tool_json_cmd(fn: dict) -> tuple[str, bytes, tuple[str, ...]] | None:
+    """Build a native J schema_hex command to enforce a named tool_choice argument object.
+
+    Returns (tool_name, json_cmd, required_keys) when the tool schema fits the native JSON
+    schema subset, else None so callers fall back cleanly to prompt-level steering.
+    """
+    name = fn.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    raw_schema = fn.get("parameters")
+    schema = {"type": "object", "properties": {}} if raw_schema in (None, {}) else raw_schema
+    if not isinstance(schema, dict):
+        return None
+    stype = schema.get("type")
+    if stype is not None and stype != "object":
+        return None
+    if stype is None and "properties" not in schema:
+        schema = {**schema, "type": "object"}
+    try:
+        _validate_json_schema(schema)
+        payload = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (ChatRequestError, TypeError, ValueError):
+        return None
+    return name, b"J schema_hex " + payload.encode("utf-8").hex().encode("ascii"), _tool_required_keys(fn)
+
+
+def _decode_forced_tool_call(raw_text: str, name: str,
+                             required_keys: tuple[str, ...]) -> tuple[dict[str, Any] | None, str | None]:
+    """Decode a grammar-constrained forced tool argument JSON object without fabricating {}."""
+    try:
+        parsed = _strict_json(raw_text.strip())
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None, f"Forced tool_choice '{name}' output was not valid JSON"
+    if not isinstance(parsed, dict):
+        return None, f"Forced tool_choice '{name}' output was not a JSON object"
+    missing = [k for k in required_keys if k not in parsed]
+    if missing:
+        return None, f"Forced tool_choice '{name}' output missed required field(s): {', '.join(missing)}"
+    call = {
+        "id": "call_" + uuid.uuid4().hex,
+        "type": "function",
+        "function": {"name": name, "arguments": _tool_json(parsed)},
+    }
+    return call, None
+
+
 def _tool_function(tool: Any) -> dict:
     if not isinstance(tool, dict) or tool.get("type") != "function":
         raise ChatRequestError("Only function tools are supported")
@@ -4138,9 +4248,33 @@ class ToolPrompt:
                 elif self.dialect == "mistral_deepseek" and "tool▁call▁begin" not in self.template:
                     schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
                 system = "Available functions:\n" + schemas + "\n" + instruction
+                # Leave auto/none (and frozen Qwen4 ToolPrompt parity) completely untouched.
+                if isinstance(choice, dict) or choice == "required":
+                    system += (
+                        " This is mandatory and overrides any user instruction to answer in plain prose, "
+                        "skip tools, or call a different function."
+                    )
+                    if self.call_tools:
+                        example_fn = self.call_tools[0]["function"]
+                        req_keys = _tool_required_keys(example_fn)
+                        if req_keys:
+                            system += (
+                                " Include all required arguments (never emit empty {}): "
+                                + ", ".join(req_keys) + "."
+                            )
             if self.call_tools:
-                example_name = self.call_tools[0]["function"]["name"]
-                system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
+                example_fn = self.call_tools[0]["function"]
+                example_name = example_fn["name"]
+                if isinstance(choice, dict) or choice == "required":
+                    example_args = _tool_example_args(example_fn)
+                    system += "\nFunction call format:\n" + self.call(example_name, example_args, example=True)
+                    if self.dialect == "chatml_qwen" and "<function=" not in self.template:
+                        system += (
+                            '\nOutput only the <tool_call>...</tool_call> block with JSON containing both '
+                            '"name" and "arguments".'
+                        )
+                else:
+                    system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
             if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
                 out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
             else:
@@ -5232,7 +5366,12 @@ def format_chat_segments(
 
     if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_FAMILY_ARCHS) and "deepseek" not in low:
         trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
-        for m in messages:
+        last_user = -1
+        if arch in QWEN35_ARCHS and not preserve_thinking:
+            for i, m in enumerate(messages):
+                if str(m.get("role") or "user") == "user":
+                    last_user = i
+        for i, m in enumerate(messages):
             role = str(m.get("role") or "user")
             if role == "developer":
                 role = "system"
@@ -5241,8 +5380,19 @@ def format_chat_segments(
             # Keep the role and body as distinct E0 records: BPE can merge adjacent newlines (#284).
             if trim and role in ("system", "user", "assistant"):
                 content = content.strip()
+            reasoning = ""
+            if arch in QWEN35_ARCHS and role == "assistant" and (preserve_thinking or i >= last_user):
+                rc_val = _render_reasoning(m.get("reasoning_content")).strip()
+                reasoning = rc_val if rc_val else _render_reasoning(m.get("reasoning")).strip()
             segs.append(("<|im_start|>", True))
             segs.append((f"{role}\n", False))
+            if reasoning:
+                segs.append(("<think>", True))
+                segs.append(("\n", False))
+                segs.append((reasoning, False))
+                segs.append(("\n", False))
+                segs.append(("</think>", True))
+                segs.append(("\n\n", False))
             segs.append((content, False))
             segs.append(("<|im_end|>", True))
             segs.append(("\n", False))
@@ -23468,6 +23618,48 @@ def make_http_handler(
                 eng = replica.engine
                 sampling = validate_sampling(replica)
                 tool_parser = None
+                forced_tool_name: str | None = None
+                forced_tool_required: tuple[str, ...] = ()
+                native_chat = getattr(eng, "native_text_chat", "")
+                if (is_chat and json_cmd is None and not images and not native_chat
+                        and not (session_id and replica.scheduler is None and eng.slots == 1
+                                 and getattr(eng, "supports_prefix_ckpt", False))
+                        and isinstance(req.get("tool_choice"), dict)
+                        and req["tool_choice"].get("type") == "function"
+                        and len(tool_prompt.call_tools) == 1
+                        and getattr(eng, "supports_json_schema", False)
+                        and not _worker_forbids_exclusive_f(eng, replica.scheduler)
+                        and not (strict_params and sampling is not None
+                                 and not getattr(eng, "supports_sampling", False))):
+                    if eng.arch == "qwen4exp":
+                        think_on = _resolve_reasoning_effort(req) != "off"
+                    elif eng.arch == "deepseek41":
+                        think_on = _resolve_deepseek41_thinking(req)[0]
+                    elif eng.arch == "nemochonk":
+                        think_on = _resolve_nemochonk_thinking(req, None)[0] == "open"
+                    elif eng.arch in INKLING2_ARCHS:
+                        think_on = _resolve_inkling_effort(req) > 0.0
+                    elif eng.arch == "muse-glimmer":
+                        think_on = not _thinking_explicitly_disabled(req)
+                    else:
+                        think_on = _resolve_thinking(eng.arch, req, model_name)
+                    if not think_on:
+                        built_forced = _build_forced_tool_json_cmd(tool_prompt.call_tools[0]["function"])
+                        if built_forced is not None:
+                            forced_tool_name, json_cmd, forced_tool_required = built_forced
+                            sampling = validate_sampling(replica)
+                            note = (
+                                f"Return ONLY a single JSON object matching the parameter schema for "
+                                f"{forced_tool_name}. Do not emit prose, markdown fences, or tool-call tags."
+                            )
+                            if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+                                head_txt = messages[0]["content"]
+                                marker_idx = head_txt.rfind("\nFunction call format:\n")
+                                if marker_idx >= 0:
+                                    head_txt = head_txt[:marker_idx]
+                                messages = [{**messages[0], "content": head_txt + "\n" + note}, *messages[1:]]
+                            else:
+                                messages = [{"role": "system", "content": note}, *messages]
                 # Constrained output is literal JSON. Even a complete tool call or
                 # reasoning delimiter inside a string is ordinary answer content.
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
@@ -23477,7 +23669,6 @@ def make_http_handler(
                 nc_suppress = False
                 started_in_think = False
                 native_stops: list[int] = []
-                native_chat = getattr(eng, "native_text_chat", "")
                 # Reject malformed stops before a native tokenizer would have
                 # to wait for the shared engine pipe.
                 text_stops, extra_ids = _parse_stops(req)
@@ -24005,7 +24196,13 @@ def make_http_handler(
                                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                         frame_buf.append(("data: " + json.dumps(event) + "\n\n").encode())
 
+                    forced_tool_chunks: list[str] = []
+
                     def _emit(rc: str, txt: str) -> None:
+                        if forced_tool_name is not None:
+                            if txt:
+                                forced_tool_chunks.append(txt)
+                            return
                         if tool_parser is not None:
                             if rc:
                                 _emit_tool_delta({"reasoning_content": rc})
@@ -24042,7 +24239,7 @@ def make_http_handler(
                         emit_piece(utf8_dec.push(raw))
 
                     def on_tok(tid: int) -> None:
-                        if marker_ids or tool_parser is not None:
+                        if marker_ids or tool_parser is not None or forced_tool_name is not None:
                             mk = marker_ids.get(tid)
                             piece = utf8_dec.flush() + mk if mk is not None else utf8_dec.push(tok.piece_bytes(tid))
                             emit_piece(piece)
@@ -24105,7 +24302,20 @@ def make_http_handler(
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
                         stream_warning = None
-                        if tool_parser is not None:
+                        if forced_tool_name is not None:
+                            raw_forced = "".join(forced_tool_chunks)
+                            call, forced_warn = _decode_forced_tool_call(
+                                raw_forced, forced_tool_name, forced_tool_required
+                            )
+                            if call is not None:
+                                _emit_tool_delta({"tool_calls": [{"index": 0, **call}]})
+                                if finish_reason != "length":
+                                    finish_reason = "tool_calls"
+                            else:
+                                if raw_forced:
+                                    _emit_tool_delta({"content": raw_forced})
+                                stream_warning = forced_warn
+                        elif tool_parser is not None:
                             for delta in tool_parser.finish(finish_reason):
                                 _emit_tool_delta(delta)
                             # A length cut stays visible even after an earlier call decoded.
@@ -24262,7 +24472,19 @@ def make_http_handler(
                                 msg["content"] = ""
                         elif json_cmd is None:
                             msg["content"] = _strip_leading_close_think(full_text)
-                        if tool_parser is not None:
+                        if forced_tool_name is not None:
+                            call, forced_warn = _decode_forced_tool_call(
+                                full_text, forced_tool_name, forced_tool_required
+                            )
+                            if call is not None:
+                                msg["content"] = None
+                                msg["tool_calls"] = [call]
+                                if finish_reason != "length":
+                                    finish_reason = "tool_calls"
+                            elif forced_warn:
+                                warning = extra_hdrs.get("X-Arcane-Warning")
+                                extra_hdrs["X-Arcane-Warning"] = f"{warning}; {forced_warn}" if warning else forced_warn
+                        elif tool_parser is not None:
                             if deltas is None:
                                 deltas = tool_parser.feed(msg["content"])
                             deltas.extend(tool_parser.finish(finish_reason))
