@@ -446,7 +446,10 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
           <span class="dl-badge">main / upcoming v2.12 draft · Not yet tagged on GitHub Releases</span>
           <span class="dl-badge">Windows 11 x86_64 &amp; Experimental Hybrid</span>
           <h3 style="margin:10px 0 4px;">Windows 11 portable bundles &amp; experimental multi-vendor Hybrid</h3>
-          <p style="margin:0;color:var(--muted);">No <code>v2.12</code> GitHub Release tag is published yet (final Linux and <code>xelpg</code> SHA-256 sign-off is pending). Today on <code>main</code>, Windows 11 portable ZIPs (<code>bmg_g31</code> for B70/B65 Super, <code>bmg_g21</code> for B580/Pro B50/Pro B60, now packaged as ONE unified zero-Python portable ZIP per die via <code>make_windows_release.ps1 -EmbedPythonZip</code> (<code>a66ba1c7fe</code>); legacy <code>11.3 MiB</code> R8B overlay notes remain only for earlier pre-unified draft builds) and SHA-256 digests are tracked in the draft release notes — executables are currently unsigned.</p>
+          <p style="margin:0;color:var(--muted);">No <code>v2.12</code> release is published yet. When ready, Windows 11 users will download <strong>one single portable ZIP</strong> — no Python install, no extra patch file, and built-in PNG/JPEG screenshot support.</p>
+          <details><summary>Pre-release technical status (<code>R11</code> verified · awaiting <code>R12</code>)</summary>
+            <p>On <code>main</code> (<code>52387b09fc</code>): clean-room <code>R11</code>/<code>R11B</code> Win11 ZIP (<code>da11a0b6be</code>, <code>118,769,235 B</code> / <code>113.3 MiB</code>, SHA-256 <code>cf7cf8f7894b7a0e4077beb3b1d468640fe8d079fca95cc786fe9ad613357093</code>, <code>199/199</code> SHA) verified bundled <strong><code>Pillow 13.1.0</code></strong> PNG+JPEG <code>10/10</code>, <code>Venus</code>+<code>Agnes</code> <code>&lt;tool_call&gt;</code> <code>6/6</code>, <code>Ajax-9B</code> zero-flag + 2-turn tool calls, <code>slots=2</code> <code>DC&gt;0</code>, <code>1-tok dc==0.0</code>, and <code>0</code> <code>WHEA 17</code>. <code>wevtutil /f:xml</code> UTC fix &amp; <code>cline</code> <code>maxTokens &lt;= contextWindow</code> clamp landed in <code>52387b09fc</code>; final unified <code>bmg_g31</code>/<code>bmg_g21</code> ZIPs (not published yet) &amp; Wave 10A <code>guides-and-packages</code> Step 35 link-check fix are pending for <code>R12</code>. Windows executables remain unsigned until MS Store MSIX / Azure Artifact Signing lands. <code>Arcane Desktop</code> <code>f52b4d6</code>: <strong><code>2,324/2,324</code></strong> smoke tests PASS (<strong><code>17th</code></strong> straight green Windows CI run).</p>
+          </details>
         </div>
       </div>
       <div class="dl-actions">
@@ -478,7 +481,7 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
 b70 serve qwen4-35b-a3b --gpus 1 -d
 b70 ui</pre>
     </div>
-    <p>Pictures need Pillow, and video clips need FFmpeg and ffprobe. In API requests, send <code>image_url</code> or <code>video_url</code>. Raw test data (JSON): <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">images</a>, <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">video</a></p>
+    <p>PNG and JPEG pictures work out of the box in the upcoming <code>v2.12</code> unified Windows 11 portable ZIP; on Linux or source installs, install Python Pillow. Video clips need FFmpeg and ffprobe (installed separately). <small>Win11 ZIP bundles <code>Pillow 13.1.0</code> (verified <code>10/10</code> in <code>R11</code>) · API fields: <code>image_url</code>, <code>video_url</code> · Raw test data (JSON): <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">images</a>, <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">video</a>.</small></p>
     <div class="callout key">
       <span class="tag">Updated in v2.11</span>
       <p><strong>MiniCPM-o 5.5</strong> chats, sees, hears and speaks on one card — now with <code>19.3×</code> faster standalone TTS talker, <code>8.16×</code> faster standalone vocoder, XMX ViT fusion, zero-VRAM exact temporal slice cache, <code>5.12 FPS</code> fresh full-detail 1080p E2E (Balanced) / <code>2.72 FPS</code> (Lossless, FP16 KV), and <code>/v1/realtime</code> WebSocket video. Get every part with <code>b70 pull minicpm-o-5.5 --omni</code>. <a href="minicpm-o.html">Speeds and commands</a> · <a href="learn/minicpm-o-55-omni.html">Live omni guide</a></p>
@@ -875,7 +878,7 @@ b70 ui</pre>
       <div class="axis-card">
         <h3>IKC — Inference Kernel Contract</h3>
         <p>Vendor-neutral specs, C99 layout packers, binary test vectors, zero-SYCL Level Zero C ABI, and the standalone <code>ikc.pyz</code> spill/timing tool for Intel, AMD, NVIDIA, and Vulkan.</p>
-        <p><a href="ikc/">Open blueprint →</a> · <a href="ikc/ikc.pyz" download>ikc.pyz (143.6 KiB)</a></p>
+        <p><a href="ikc/">Open blueprint →</a> · <a href="ikc/ikc.pyz" download>ikc.pyz (157.0 KiB)</a></p>
       </div>
       <div class="axis-card">
         <h3>Build Arcane from source</h3>

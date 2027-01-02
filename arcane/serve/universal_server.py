@@ -690,6 +690,12 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
             pos = dup.end()
             continue
         break
+    return _xml_function_args(body, pos, name, schemas, closed)
+
+
+def _xml_function_args(body: str, pos: int, name: str, schemas: dict | None = None,
+                       closed: bool = True) -> tuple[dict[str, Any], int]:
+    """Decode `<parameter=key>value</parameter>` blocks or one JSON object after a function head."""
     params = (schemas or {}).get(name) or {}
     args: dict[str, Any] = {}
     json_args = False
@@ -728,32 +734,48 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
         args[key] = _xml_parameter_value(value, params.get(key) if isinstance(params, dict) else None)
 
 
-_QWEN_FUNC_EQ_HEAD = re.compile(r"function=([\w.-]{1,256})\s*\(")
+_QWEN_FUNC_EQ_HEAD = re.compile(r"function(?:=|[ \t]+)([\w.-]{1,256})[ \t]*([:(])?")
 
 
-def _qwen_func_eq_call(body: str, pos: int) -> tuple[dict[str, Any], int]:
-    """Decode Qwen-style `function=<name>({...json...})` inside a <tool_call> block."""
+def _qwen_func_eq_call(body: str, pos: int, schemas: dict | None = None,
+                       closed: bool = True) -> tuple[dict[str, Any], int]:
+    """Decode Qwen-style `function=<name>({...})`, `function=<name>: {...}`, or
+    `function <name> <parameter=k>v</parameter>` inside a <tool_call> block."""
     head = _QWEN_FUNC_EQ_HEAD.match(body, pos)
     if not head:
-        raise ValueError("invalid Qwen function= call")
-    name = head[1]
+        raise ValueError("invalid Qwen function call")
+    name, delim = head[1], head[2]
     pos = _skip_space(body, head.end())
-    if pos < len(body) and body[pos] == ")":
-        return {"name": name, "arguments": {}}, pos + 1
-    args, pos = _JSON_DECODER.raw_decode(body, pos)
-    if not isinstance(args, dict):
-        raise ValueError("Qwen function= arguments must be a JSON object")
-    pos = _skip_space(body, pos)
-    if pos >= len(body) or body[pos] != ")":
-        raise ValueError("unterminated Qwen function= call")
-    return {"name": name, "arguments": args}, pos + 1
+    if delim == "(":
+        if pos < len(body) and body[pos] == ")":
+            return {"name": name, "arguments": {}}, pos + 1
+        args, pos = _JSON_DECODER.raw_decode(body, pos)
+        if not isinstance(args, dict):
+            raise ValueError("Qwen function= arguments must be a JSON object")
+        pos = _skip_space(body, pos)
+        if pos >= len(body) or body[pos] != ")":
+            raise ValueError("unterminated Qwen function= call")
+        return {"name": name, "arguments": args}, pos + 1
+    if delim == ":":
+        if pos < len(body) and body[pos] == "{":
+            args, pos = _JSON_DECODER.raw_decode(body, pos)
+            if not isinstance(args, dict):
+                raise ValueError("Qwen function=: arguments must be a JSON object")
+            return {"name": name, "arguments": args}, pos
+        if body.startswith("<parameter=", pos):
+            return _xml_function_args(body, pos, name, schemas, closed)
+        raise ValueError("expected JSON object or <parameter=...> after function=name:")
+    # Space or `function=name` without `(` or `:`: require explicit JSON `{...}` or `<parameter=...>`.
+    if pos < len(body) and (body[pos] == "{" or body.startswith("<parameter=", pos)):
+        return _xml_function_args(body, pos, name, schemas, closed)
+    raise ValueError("expected (, :, {, or <parameter=...> after function name")
 
 
 def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -> list:
     """Decode a chatml_qwen <tool_call> body: any sequence of Hermes JSON payloads,
-    `function=name({...})` calls, and <function=name> blocks. A stray repeated
-    <tool_call>/</tool_call> marker between whole calls is markup, not content,
-    and is skipped."""
+    `function=name({...})` / `function=name: {...}` / `function name <parameter=...>`
+    calls, and <function=name> blocks. A stray repeated <tool_call>/</tool_call>
+    marker between whole calls is markup, not content, and is skipped."""
     items: list = []
     pos = 0
     while True:
@@ -769,8 +791,8 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
                 call, pos = _xml_function_call(body, pos, schemas, closed)
                 items.append(call)
                 continue
-            if body.startswith("function=", pos):
-                call, pos = _qwen_func_eq_call(body, pos)
+            if body.startswith(("function=", "function ", "function\t"), pos):
+                call, pos = _qwen_func_eq_call(body, pos, schemas, closed)
                 items.append(call)
                 continue
             value, pos = _JSON_DECODER.raw_decode(body, pos)

@@ -264,6 +264,7 @@ b70 run ajax-9b</code></pre>
           </tbody>
         </table>
       </div>
+      <p><strong>Verified on bare Windows 11 Home (<code>R11B</code>, zero Python / zero oneAPI):</strong> running <code>.\b70-cli.cmd pull ajax-9b</code> followed by <code>.\b70-cli.cmd run ajax-9b</code> exited <code>0</code> with zero extra flags (<code>ttft=89.3 ms</code>, <code>total=0.865 s</code>); <code>pull --vision</code> passed live PNG HTTP <code>200</code> (<code>72.3 ms</code> E2E); 2-turn OpenAI (<code>Seattle → 12C</code>) and Anthropic (<code>Boston → 7C</code>) tool-call roundtrips passed; <code>WHEA 17</code> delta = <code>0</code>.</p>
       <p>Native speed receipts for Intel Arc B580 (12 GB), Arc Pro B50 (16 GB), Arc Pro B60 (24 GB), and Arc Pro B65 (32 GB) are still being collected from community runs — we never substitute B70 speed numbers for those cards.</p>
     </details>
 

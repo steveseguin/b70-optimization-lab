@@ -278,6 +278,43 @@ class TestAnthropicAndResponsesR10HTTP(unittest.TestCase):
         self.assertEqual(fc_items[0]["name"], "lookup_port")
         self.assertEqual(json.loads(fc_items[0]["arguments"]), {"service": "http"})
 
+    def test_agnes_r12_colon_and_space_parameter_tool_calls(self) -> None:
+        # 1) Agnes R12 short prompt: function=get_temp: {"city": "Denver"}
+        self.output = b'<tool_call>\nfunction=get_temp: {"city": "Denver"}\n</tool_call>'
+        status, rows = self._post("/v1/messages", {
+            "model": "agnes-qwen4",
+            "max_tokens": 128,
+            "tools": [{"name": "get_temp", "input_schema": GET_TEMP_SCHEMA}],
+            "messages": [{"role": "user", "content": "Temp in Denver?"}],
+        })
+        self.assertEqual(status, 200, rows)
+        self.assertEqual(rows[0]["stop_reason"], "tool_use")
+        block, = rows[0]["content"]
+        self.assertEqual((block["name"], block["input"]), ("get_temp", {"city": "Denver"}))
+
+        # 2) Agnes R12 short prompt: function lookup_port\n<parameter=service>http</parameter>
+        self.output = b"<tool_call>\nfunction lookup_port\n<parameter=service>http</parameter>\n</tool_call>"
+        status, rows = self._post("/v1/responses", {
+            "model": "agnes-qwen4",
+            "input": "Which port does http use?",
+            "tools": [{"type": "function", "name": "lookup_port", "parameters": LOOKUP_PORT_SCHEMA}],
+        })
+        self.assertEqual(status, 200, rows)
+        fc_items = [item for item in rows[0]["output"] if item.get("type") == "function_call"]
+        self.assertEqual(len(fc_items), 1, rows)
+        self.assertEqual((fc_items[0]["name"], json.loads(fc_items[0]["arguments"])), ("lookup_port", {"service": "http"}))
+
+        # 3) Prose starting with "function " inside <tool_call> without JSON/parameter stays safe text.
+        self.output = b"<tool_call>function call failed to resolve</tool_call>"
+        status, rows = self._post("/v1/messages", {
+            "model": "agnes-qwen4",
+            "max_tokens": 128,
+            "tools": [{"name": "get_temp", "input_schema": GET_TEMP_SCHEMA}],
+            "messages": [{"role": "user", "content": "Explain?"}],
+        })
+        self.assertEqual(status, 200, rows)
+        self.assertEqual(rows[0]["stop_reason"], "end_turn")
+
 
 if __name__ == "__main__":
     unittest.main()
