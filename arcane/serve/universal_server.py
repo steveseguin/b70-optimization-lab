@@ -735,12 +735,56 @@ def _xml_function_args(body: str, pos: int, name: str, schemas: dict | None = No
 
 
 _QWEN_FUNC_EQ_HEAD = re.compile(r"function(?:=|[ \t]+)([\w.-]{1,256})[ \t]*([:(])?")
+_QWEN_WITH_PARAM_HEAD = re.compile(r"with[ \t]+parameters?[ \t]+", re.IGNORECASE)
+_QWEN_KV_KEY = re.compile(r"([\w.-]{1,256})[ \t]*=[ \t]*")
+
+
+def _parse_qwen_with_params(body: str, pos: int, name: str,
+                            schemas: dict | None = None) -> tuple[dict[str, Any], int]:
+    """Decode `with parameter(s) k="v"[, k2=123]` inside a <tool_call> block."""
+    params = (schemas or {}).get(name) or {}
+    args: dict[str, Any] = {}
+    while True:
+        pos = _skip_space(body, pos)
+        if pos >= len(body):
+            break
+        if body[pos] in (",", ";"):
+            pos += 1
+            continue
+        and_m = re.match(r"and[ \t]+", body[pos:], re.IGNORECASE)
+        if and_m and args:
+            pos += and_m.end()
+            continue
+        km = _QWEN_KV_KEY.match(body, pos)
+        if not km:
+            raise ValueError("expected key=value parameter")
+        key, pos = km[1], km.end()
+        if key in args or pos >= len(body):
+            raise ValueError("duplicate or empty parameter " + key)
+        if body[pos] in ('"', "{", "[", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9") or body.startswith(("true", "false", "null"), pos):
+            val, pos = _JSON_DECODER.raw_decode(body, pos)
+        elif body[pos] == "'":
+            end_q = body.find("'", pos + 1)
+            if end_q < 0:
+                raise ValueError("unterminated single-quoted parameter")
+            val, pos = body[pos + 1:end_q], end_q + 1
+        else:
+            tok_m = re.match(r"[^\s,;]+", body[pos:])
+            if not tok_m:
+                raise ValueError("invalid parameter value")
+            val = _xml_parameter_value(tok_m[0], params.get(key) if isinstance(params, dict) else None)
+            pos += tok_m.end()
+        args[key] = val
+    if not args:
+        raise ValueError("expected at least one key=value parameter")
+    return {"name": name, "arguments": args}, pos
 
 
 def _qwen_func_eq_call(body: str, pos: int, schemas: dict | None = None,
                        closed: bool = True) -> tuple[dict[str, Any], int]:
-    """Decode Qwen-style `function=<name>({...})`, `function=<name>: {...}`, or
-    `function <name> <parameter=k>v</parameter>` inside a <tool_call> block."""
+    """Decode Qwen-style `function=<name>({...})`, `function=<name>: {...}`,
+    `function <name> <parameter=k>v</parameter>`, or `function <name> with parameter k="v"`
+    inside a <tool_call> block."""
     head = _QWEN_FUNC_EQ_HEAD.match(body, pos)
     if not head:
         raise ValueError("invalid Qwen function call")
@@ -765,10 +809,13 @@ def _qwen_func_eq_call(body: str, pos: int, schemas: dict | None = None,
         if body.startswith("<parameter=", pos):
             return _xml_function_args(body, pos, name, schemas, closed)
         raise ValueError("expected JSON object or <parameter=...> after function=name:")
-    # Space or `function=name` without `(` or `:`: require explicit JSON `{...}` or `<parameter=...>`.
+    # Space or `function=name` without `(` or `:`: require explicit JSON `{...}`, `<parameter=...>`, or `with parameter(s) k=v`.
     if pos < len(body) and (body[pos] == "{" or body.startswith("<parameter=", pos)):
         return _xml_function_args(body, pos, name, schemas, closed)
-    raise ValueError("expected (, :, {, or <parameter=...> after function name")
+    wm = _QWEN_WITH_PARAM_HEAD.match(body, pos)
+    if wm:
+        return _parse_qwen_with_params(body, wm.end(), name, schemas)
+    raise ValueError("expected (, :, {, <parameter=...>, or with parameter after function name")
 
 
 def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -> list:

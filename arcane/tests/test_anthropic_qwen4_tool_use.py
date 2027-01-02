@@ -304,6 +304,29 @@ class TestAnthropicAndResponsesR10HTTP(unittest.TestCase):
         self.assertEqual(len(fc_items), 1, rows)
         self.assertEqual((fc_items[0]["name"], json.loads(fc_items[0]["arguments"])), ("lookup_port", {"service": "http"}))
 
+        # 2b) Verbatim Dell T2 R12B agnes_resp capture: function lookup_port with parameter service="http"
+        self.output = b'<tool_call>\nfunction lookup_port with parameter service="http"\n\n</tool_call>'
+        status, rows = self._post("/v1/responses", {
+            "model": "agnes-qwen4",
+            "input": "Which port does http use?",
+            "tools": [{"type": "function", "name": "lookup_port", "parameters": LOOKUP_PORT_SCHEMA}],
+        })
+        self.assertEqual(status, 200, rows)
+        fc_items = [item for item in rows[0]["output"] if item.get("type") == "function_call"]
+        self.assertEqual(len(fc_items), 1, rows)
+        self.assertEqual((fc_items[0]["name"], json.loads(fc_items[0]["arguments"])), ("lookup_port", {"service": "http"}))
+
+        # 2c) Multi-parameter `with parameters` variant & single-quoted value
+        content, calls, parser = _parse_qwen(
+            "<tool_call>\nfunction get_temp with parameters city=\"Denver\", unit='C'\n</tool_call>",
+            [OAI_GET_TEMP],
+            width=4,
+        )
+        self.assertEqual(content, "")
+        self.assertEqual(parser.rejected, 0)
+        self.assertEqual(calls[0]["function"]["name"], "get_temp")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Denver", "unit": "C"})
+
         # 3) Prose starting with "function " inside <tool_call> without JSON/parameter stays safe text.
         self.output = b"<tool_call>function call failed to resolve</tool_call>"
         status, rows = self._post("/v1/messages", {
