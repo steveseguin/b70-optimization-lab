@@ -348,7 +348,7 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr>
             <td><code>amd-rocm</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; plus <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a> with <code>0</code> spills / <code>0 B</code> scratch), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a>; plus <a href="#amd-rocm-wave-o">Wave O <strong>57-HSACO</strong> hill-climb</a> hitting <strong>298.31 GB/s</strong> with 0 spills / 0 B scratch and flagging 2 real stack-using candidates for rejection), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
           </tr>
           <tr>
@@ -387,6 +387,36 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr><td><code>flash_gqa_splitk_hd128</code></td><td><strong>pass</strong></td><td>35 / 30</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
           <tr><td><code>flash_gqa_splitk_g4_hd128</code></td><td><strong>pass</strong></td><td>39 / 26</td><td>8,192</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
           <tr><td><code>flash_gqa_splitk_reduce</code></td><td><strong>pass</strong></td><td>7 / 22</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 id="amd-rocm-wave-o">Live <code>amd-rocm</code> proof: Wave O 57-HSACO <code>gfx1200</code> hill-climb &amp; spill/scratch gating</h3>
+    <p>Across <strong>57 compiled HSACOs</strong> on Windows 11 (AMD Radeon RX 9060 XT <code>gfx1200</code>, HIP <code>7.0.51384</code>, COMGR <code>v3.0</code>; Round 1: 35 = <code>31 pass / 3 warn / 1 fail</code>; Round 2: <code>22 pass</code>; unchanged <code>ikc.pyz</code> SHA-256 above), <code>ikc.pyz scan --profile amd-rocm</code> scanned every candidate before benchmarking (<code>FAIL</code> returns <code>rc=1</code>; <code>WARN</code> returns <code>rc=0</code>, and our hill-climb policy rejected any candidate with <code>scratch_bytes &gt; 0</code>) — see full receipt <a href="../results/hybrid-win11-wave-o-70b-e2e-and-gfx1200-hillclimb.md"><code>results/hybrid-win11-wave-o-70b-e2e-and-gfx1200-hillclimb.md</code></a>.</p>
+    <p class="ikc-note"><strong>Peak verified 0-spill wins:</strong> Cold <code>126 MiB</code> <code>Q4_K</code> GEMV <code>r2_4sb_1r_w128</code> hit <strong><code>298.31 GB/s</code></strong> (<strong><code>98.2%</code></strong> of the <code>303.73 GB/s</code> Round-2 raw VRAM read ceiling, <strong><code>2.03×</code></strong> vs Wave J baseline) on <code>70b_gate_28672x8192</code> and <strong><code>296.85 GB/s</code></strong> (<code>97.7%</code>, <code>2.08×</code>) on <code>70b_down_8192x28672</code> — flipping the projected 70B <code>Q4_K_M</code> backend winner from OpenCL PAL to HIP <code>7.0</code>. Flash-GQA prefill gained <strong><code>1.25–1.36×</code></strong>, Split-K decode gained <strong><code>1.09–1.27×</code></strong>, and <code>Q4_K</code> GEMM <code>M=16</code> reached <strong><code>2,620.1 GFLOP/s</code></strong>.</p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th>Candidate</th>
+            <th><code>rc</code></th>
+            <th>Status</th>
+            <th>VGPR / SGPR</th>
+            <th>LDS (B)</th>
+            <th>VGPR / SGPR spill</th>
+            <th><code>scratch_bytes</code></th>
+            <th>Gate decision</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>neg_spill_flash_gqa</code></td><td>0</td><td><strong>warn</strong></td><td>66 / 23</td><td>0</td><td>0 / 0</td><td>272</td><td><strong>REJECTED</strong> (negative control: private array stack)</td></tr>
+          <tr><td><code>neg_vgpr_spill_flash_gqa</code></td><td>1</td><td><strong>fail</strong></td><td>96 / 10</td><td>0</td><td>129 / 0</td><td>392</td><td><strong>REJECTED</strong> (negative control: register spill <code>FAIL</code>)</td></tr>
+          <tr><td><code>q4k_v4_coal_2r_w128</code></td><td>0</td><td><strong>warn</strong></td><td>35 / 18</td><td>0</td><td>0 / 0</td><td>16</td><td><strong>REJECTED</strong> (real candidate: caught <code>sc_arr[3]</code> stack)</td></tr>
+          <tr><td><code>q4k_v5_coal_4r_w128</code></td><td>0</td><td><strong>warn</strong></td><td>43 / 20</td><td>0</td><td>0 / 0</td><td>16</td><td><strong>REJECTED</strong> (real candidate: caught <code>sc_arr[3]</code> stack)</td></tr>
+          <tr><td><code>r2_4sb_1r_w128</code></td><td>0</td><td><strong>pass</strong></td><td>87 / 14</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (<code>Q4_K</code> GEMV winner, 298.31 GB/s)</td></tr>
+          <tr><td><code>r2_fg_br8_bc32_bf16</code></td><td>0</td><td><strong>pass</strong></td><td>49 / 28</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (Flash-GQA prefill winner)</td></tr>
+          <tr><td><code>sk_g8_bc16_dbuf</code></td><td>0</td><td><strong>pass</strong></td><td>41 / 26</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (Split-K <code>1K–4K</code> winner)</td></tr>
+          <tr><td><code>sk_g8_bc32_vec4</code></td><td>0</td><td><strong>pass</strong></td><td>40 / 26</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (Split-K <code>8K–16K</code> winner)</td></tr>
+          <tr><td><code>r2_gemm_m16_w128</code></td><td>0</td><td><strong>pass</strong></td><td>106 / 22</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (<code>Q4_K</code> GEMM <code>M=16</code> winner)</td></tr>
         </tbody>
       </table>
     </div>

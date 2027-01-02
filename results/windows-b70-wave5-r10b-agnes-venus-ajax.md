@@ -126,3 +126,38 @@ Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), 15.5 GiB RAM, 
 1. **Multi-turn prefix caching verified on Windows 11 (`15/15 EXACT PASS`):** Reusing an `18.6K`-token shared document @ `64K` allocated ctx cut follow-up TTFT to `220–436 ms` across all three models (`14.8–35.9×` speedup vs cold Turn 1).
 2. **Structured JSON output stays fast under cache hits:** Turn 5 structured JSON decoded at **`174.9 tok/s`** on `Agent-Venus-35BA3B` (`bal-q8`) and **`187.0 tok/s`** on `Agnes-3.1-Flash` (`bal-q8`).
 3. **Concurrent LoRA HTTP guard holds:** On `Ajax-9B` + LoRA (`ll-f16`), 2-client concurrent HTTP with `--slots 2` clamped cleanly and returned `200 OK` on both requests, with `0` WHEA 17 delta and flat `2,944 MiB` `pfAlloc`.
+
+## R10G Follow-Up — Sampled Decoding (`T = 0.6`, `top_p = 0.95`) & `6/6` Anthropic/Ollama API Compatibility
+
+Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), `15.5 GiB` RAM, Windows 11 Home, `1× Intel Arc Pro B70 32 GiB`, and R10 `arcane.exe` build `A93B15B2` under **bare `PATH`**. Verified summary received from `ag_cloud_coordinator` / Astra: **`pfAlloc` flat at `2,944 MiB`**, **`0` uncorrectable `WHEA 17`**, and **`4` correctable `WHEA 17`**. This follow-up closes the **`T > 0` sampled-generation gap** left by R10B's greedy `T = 0` suite and verifies Anthropic/Ollama API compatibility on `Ajax-9B-Pewdsiepie` + LoRA.
+
+> **Honest disclosure & methodology scope:** Raw logs are retained on the test host (not committed in-repo; zero PII). Per-run VRAM, prefill throughput, prompt token counts, individual 3-run samples, `mtp` draft acceptance rates, and `WHEA 17` `RecordId`/timestamp details (as well as cumulative `WHEA 17` count post-R10E) were not included in the R10G summary receipt, so only the verified 3-run medians and pass/fail checks are reported here. Do **not** treat R10G sampled decoding (`T = 0.6`, `top_p = 0.95`, `3/3` distinct outputs) as an apples-to-apples speed comparison against R10B's greedy `T = 0` repeated-ID `long3148.stdin.txt` rows, because sampling and distinct output trajectories change MTP draft acceptance.
+
+### R10G.1 Sampled Decoding (`T = 0.6`, `top_p = 0.95`, 3-Run Median, `3/3` Distinct Outputs, `8K` Context)
+
+| Model (`Q4_K_M`) | Arch (repo label) | Mode / KV (`8K` ctx) | Sampled DC (tok/s, 3-run median) | Distinct Outputs | R10B Greedy `T = 0` `8K` Ref (tok/s) |
+|---|---|---|---:|---:|---:|
+| `Agent-Venus-35BA3B` | `qwen4exp MoE 256x8` | Lossless (`f16` KV) | **`128.09`** | `3/3` | `152.92` (`v-ll-f16-8k`) |
+| `Agent-Venus-35BA3B` | `qwen4exp MoE 256x8` | Balanced (`q8_0` KV) | **`143.84`** | `3/3` | `144.73` (`v-bal-q8-8k`) |
+| `Agnes-3.1-Flash` | `qwen4exp MoE 256x8` | Lossless (`f16` KV) | **`130.70`** | `3/3` | `196.69` (`a-ll-f16-8k`) |
+| `Agnes-3.1-Flash` | `qwen4exp MoE 256x8` | Balanced (`q8_0` KV) | **`144.38`** | `3/3` | `196.48` (`a-bal-q8-8k`) |
+| `Ajax-9B-Pewdsiepie` + LoRA | `qwen35` | Lossless (`f16` KV) | **`59.21`** | `3/3` | `60.08` (`x-ll-f16-8k`) |
+| `Ajax-9B-Pewdsiepie` + LoRA | `qwen35` | Balanced (`q8_0` KV) | **`57.25`** | `3/3` | `57.65` (`x-bal-q8-8k`) |
+
+### R10G.2 `6/6` API Compatibility Verification (`Ajax-9B-Pewdsiepie` + LoRA)
+
+| API Surface | Endpoint(s) | Check | Result |
+|---|---|---|---|
+| Anthropic Messages | `/v1/messages` | Non-stream response | **PASS** |
+| Anthropic Messages | `/v1/messages` | 6-event SSE stream | **PASS** |
+| Anthropic Messages | `/v1/messages` | `tool_use` + `tool_result` round-trip | **PASS** |
+| Ollama | `/api/tags` | Tags listing | **PASS** |
+| Ollama | `/api/chat` | Non-stream chat | **PASS** |
+| Ollama | `/api/chat` | Streaming chat | **PASS** |
+
+**Subtotal:** Anthropic `/v1/messages` **`3/3 PASS`** · Ollama `/api/tags` & `/api/chat` **`3/3 PASS`** · Combined **`6/6 PASS`**.
+
+### R10G Takeaways
+1. **`T > 0` sampled-generation gap closed across all three Wave-5 models:** All six `8K` mode/KV rows produced `3/3` distinct outputs at `T = 0.6`, `top_p = 0.95` with flat `2,944 MiB` `pfAlloc` and `0` uncorrectable `WHEA 17` (`4` correctable).
+2. **Non-greedy decode stays near R10B on non-MTP `Ajax-9B` and Venus Balanced:** `Ajax-9B-Pewdsiepie` + LoRA (`59.21` LL `f16` / `57.25` Bal `q8_0`) stayed within `1.5%` of R10B greedy `T = 0` (`60.08` / `57.65`); `Agent-Venus-35BA3B` Balanced `q8_0` hit **`143.84 tok/s`** (vs `144.73` greedy `T = 0`), while `Agnes-3.1-Flash` reached **`130.70` LL `f16` / `144.38` Bal `q8_0`** (`T = 0.6` distinct outputs lower speculative draft alignment compared with repeated-ID greedy `T = 0`).
+3. **Coding-agent & local-client API parity verified on `Ajax-9B-Pewdsiepie` + LoRA:** Both Anthropic `/v1/messages` (including 6-event SSE streaming and `tool_use` + `tool_result` round-trip) and Ollama `/api/tags` + `/api/chat` (non-stream and streaming) passed **`6/6`** on bare-`PATH` Windows 11 Home.
