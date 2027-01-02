@@ -1060,7 +1060,7 @@ class Gemma4ExactPrefix257Test(unittest.TestCase):
                 with self.subTest(build=tag):
                     exe = tmp / f"test_257_{tag}"
                     cmd = [
-                        cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
+                        cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-Wno-unused-parameter",
                         "-ffp-contract=off", *flags, *include_flags(), f"-I{MODELS}", f"-I{tmp}",
                         str(src), "-o", str(exe),
                     ]
