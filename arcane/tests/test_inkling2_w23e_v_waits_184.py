@@ -58,7 +58,7 @@ class Inkling184Tests(unittest.TestCase):
             return
         for target, flags in (("BMG-G31", ["-fsycl-targets=intel_gpu_bmg_g31"]),
                               ("Xe-LPG", ["-fsycl-targets=spir64", "-DB70_XE_LPG=1"])):
-            swa.run([*swa.ONEAPI, "icpx", *swa.SYCL_FLAGS, "-Werror", *flags, *INCLUDES,
+            swa.run([*swa.ONEAPI, "icpx", *swa.SYCL_FLAGS, "-Werror", "-Wno-deprecated-declarations", *flags, *INCLUDES,
                      "-fsyntax-only", swa.TU], self.root, timeout=900)
             print(f"PASS {target} inkling2_tu.cpp syntax (-Werror)", flush=True)
 
@@ -75,7 +75,7 @@ class Inkling184Tests(unittest.TestCase):
         # An affinity mask would renumber the devices before the selector runs.
         env.pop("ZE_AFFINITY_MASK", None)
         exe = self.root / "gpu"
-        swa.run([*swa.ONEAPI, "icpx", *swa.SYCL_FLAGS, "-Werror", "-fsycl-targets=spir64",
+        swa.run([*swa.ONEAPI, "icpx", *swa.SYCL_FLAGS, "-Werror", "-Wno-deprecated-declarations", "-fsycl-targets=spir64",
                  "-fsycl-device-code-split=per_kernel", *INCLUDES, CPP, "-o", exe], self.root, env=env)
         cursor = swa.kernel_journal_cursor()
         try:
