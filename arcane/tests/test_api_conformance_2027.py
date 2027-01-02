@@ -268,15 +268,20 @@ class TestBuiltinWebUiAndBanner(unittest.TestCase):
                 "apiKeyModal",
                 "smokeDrawer",
                 "connectSnippet",
+                "btnDownloadConnect",
+                "connectSourceBadge",
                 "/slots",
                 "/v1/chat/completions",
+                "/v1/connect/exporters",
                 "/v1/doctor",
                 "/v1/fit",
                 "/v1/p2p/peers",
+                "--auth-token-file",
                 "textContent",
                 "createElement",
             ):
                 self.assertIn(needle, html)
+            self.assertNotIn("--api-key", html)
 
             status2, hdrs2, raw2 = _req(port, "GET", "/ui/")
             self.assertEqual(status2, 200)
@@ -1007,6 +1012,66 @@ class TestSafetyAndLoraP1(unittest.TestCase):
             to_body = json.loads(raw_to)
             self.assertEqual(to_body["schema_version"], 2)
             self.assertEqual(vs.validate_instance(to_body, schema), [], to_body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_get_v1_connect_exporters_auth_filter_validation_and_fallback(self) -> None:
+        secret = "connect-bearer-secret-2027"
+        eng = _MockEngine(arch="qwen35", slots=1, ctx=32768)
+        server, port, th, _pool = _start_server(eng, auth_token=secret)
+        auth = {"Authorization": f"Bearer {secret}"}
+        try:
+            # Strictly behind _authorized()
+            self.assertEqual(_req(port, "GET", "/v1/connect/exporters")[0], 401)
+
+            # Full bundle defaults to bound server port, model, and ctx
+            st, _, raw = _req(port, "GET", "/v1/connect/exporters", headers=auth)
+            self.assertEqual(st, 200, raw)
+            body = json.loads(raw)
+            self.assertEqual(body["object"], "connect_exporters_bundle")
+            self.assertEqual(body["security_audit"], "passed")
+            self.assertEqual(body["base_root"], f"http://127.0.0.1:{port}")
+            self.assertEqual(body["base_v1"], f"http://127.0.0.1:{port}/v1")
+            self.assertEqual(body["ollama_base_url"], f"http://127.0.0.1:{port}")
+            self.assertEqual(body["claude_code"]["settings"]["env"]["ANTHROPIC_BASE_URL"], f"http://127.0.0.1:{port}")
+            self.assertEqual(body["server_flags"]["auth_token_file"], "--auth-token-file")
+            self.assertEqual(body["server_flags"]["vision"], "--vision")
+            self.assertEqual(body["server_flags"]["lora"], "--lora")
+            self.assertEqual(body["server_flags"]["model_name"], "--model-name")
+            self.assertNotIn("roo_code", body["supported_apps"])
+            self.assertNotIn("continue", body["supported_apps"])
+
+            # Single-app filter
+            st_app, _, raw_app = _req(
+                port,
+                "GET",
+                "/v1/connect/exporters?app=codex&host=127.0.0.1&port=8123&model=ajax-9b&context_length=65536",
+                headers=auth,
+            )
+            self.assertEqual(st_app, 200, raw_app)
+            app_body = json.loads(raw_app)
+            self.assertEqual(app_body["object"], "connect_exporter")
+            self.assertEqual(app_body["app"], "codex")
+            self.assertIn('base_url = "http://127.0.0.1:8123/v1"', app_body["preset"]["toml"])
+
+            # Validation rejects unsafe wildcard bind, unknown app, bad port/ctx
+            for bad_qs in (
+                "host=0.0.0.0",
+                "app=roo_code",
+                "port=notanint",
+                "context_length=0",
+            ):
+                with self.subTest(bad_qs=bad_qs):
+                    s_bad, _, _ = _req(port, "GET", f"/v1/connect/exporters?{bad_qs}", headers=auth)
+                    self.assertEqual(s_bad, 400)
+
+            # Graceful 503 fallback when connect_exporters.py is absent
+            with mock.patch.object(srv, "_import_connect_exporters_module", return_value=None):
+                s_fb, _, raw_fb = _req(port, "GET", "/v1/connect/exporters", headers=auth)
+            self.assertEqual(s_fb, 503)
+            self.assertEqual(json.loads(raw_fb)["error"]["type"], "unavailable")
         finally:
             server.shutdown()
             server.server_close()

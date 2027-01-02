@@ -142,7 +142,7 @@ if ($hasUrShared) {
     throw "Missing Intel UR runtime DLLs in ${BuildDir}: require ur_loader_shared.dll (oneAPI 2026.3+) OR both ur_adapter_level_zero.dll and ur_adapter_level_zero_v2.dll (oneAPI <=2026.2)."
 }
 
-# 3. Validate all 9 serve/*.py runtime modules (100% parity with Linux make-release.sh).
+# 3. Validate all 10 serve/*.py runtime modules (100% parity with Linux make-release.sh + Connect Apps exporters).
 $serveDir = Join-Path $engRoot 'serve'
 $serveModules = @(
     @{ key = 'entrypoint';         file = 'universal_server.py' }
@@ -154,6 +154,7 @@ $serveModules = @(
     @{ key = 'realtime_bridge';    file = 'realtime_bridge.py' }
     @{ key = 'vision_shm_ring';    file = 'vision_shm_ring.py' }
     @{ key = 'omni_vision_policy'; file = 'omni_vision_policy.py' }
+    @{ key = 'connect_exporters';  file = 'connect_exporters.py' }
 )
 $serveFiles = @{}
 foreach ($m in $serveModules) {
@@ -187,7 +188,7 @@ the Intel Simplified Software License (Version October 2022) for zero-oneAPI Win
 "@ -replace "`r`n", "`n"
 
 $pythonModeNote = if ($embedZipItem) {
-    "Bundled Windows embeddable Python (``python\python.exe``); no system Python required."
+    "Bundled Windows embeddable Python (``python\python.exe``) with unified ``cli/b70``, ``b70-cli.cmd``, ``tools/contrib_kit.ps1``, and ``tools/gguf_security_preflight.py``; no system Python required."
 } else {
     "Uses system Python 3.10+ on ``PATH`` (or re-package with ``-EmbedPythonZip`` for zero-Python execution). ``bin\arcane.exe`` CLI works without Python."
 }
@@ -212,7 +213,7 @@ Self-contained zero-oneAPI Windows 11 x64 bundle ($oneApiMode).
 
 - **Python runtime:** $pythonModeNote
 - **Precision contract:** ``--kv f16 --mode lossless`` is the default. ``--mode balanced`` and ``--mode speed`` are opt-in.
-- **Included serve modules (9/9 Linux v2.12 parity):** ``universal_server.py``, ``audio_helper_server.py``, ``tts_helper_server.py``, ``host_ram.py``, ``residency.py``, ``ws_stdlib.py``, ``realtime_bridge.py``, ``vision_shm_ring.py``, ``omni_vision_policy.py``.
+- **Included serve modules (10/10 Linux v2.12 parity):** ``universal_server.py``, ``audio_helper_server.py``, ``tts_helper_server.py``, ``host_ram.py``, ``residency.py``, ``ws_stdlib.py``, ``realtime_bridge.py``, ``vision_shm_ring.py``, ``omni_vision_policy.py``, ``connect_exporters.py``.
 - **Integrity:** verify ``SHA256SUMS.txt`` and ``manifest.json``.
 "@ -replace "`r`n", "`n"
 
@@ -259,6 +260,48 @@ exit /b %ERRORLEVEL%
 
 :use_py
 py -3 -I -B "%ARCANE_SERVE%" --engine-bin "%ARCANE_ENGINE%" %*
+exit /b %ERRORLEVEL%
+'@ -replace "`r?`n", "`r`n") + "`r`n"
+
+$b70CliCmdText = (@'
+@echo off
+setlocal EnableExtensions
+
+set "ARCANE_ROOT=%~dp0"
+set "B70_CLI_ENTRY=%ARCANE_ROOT%cli\b70"
+if not exist "%B70_CLI_ENTRY%" (
+  >&2 echo [b70-cli] ERROR: Missing CLI entrypoint: "%B70_CLI_ENTRY%"
+  exit /b 2
+)
+
+if exist "%ARCANE_ROOT%python\python.exe" goto :use_bundled
+
+where python >nul 2>nul
+if errorlevel 1 goto :check_py
+call python -I -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if not errorlevel 1 goto :use_python
+
+:check_py
+where py >nul 2>nul
+if errorlevel 1 goto :no_python
+call py -3 -I -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if not errorlevel 1 goto :use_py
+
+:no_python
+>&2 echo [b70-cli] No Python 3.10+ interpreter found.
+>&2 echo   Install Python 3.10+ or use the unified embeddable-Python ZIP.
+exit /b 2
+
+:use_bundled
+"%ARCANE_ROOT%python\python.exe" -I -B "%B70_CLI_ENTRY%" %*
+exit /b %ERRORLEVEL%
+
+:use_python
+python -I -B "%B70_CLI_ENTRY%" %*
+exit /b %ERRORLEVEL%
+
+:use_py
+py -3 -I -B "%B70_CLI_ENTRY%" %*
 exit /b %ERRORLEVEL%
 '@ -replace "`r?`n", "`r`n") + "`r`n"
 
@@ -319,9 +362,11 @@ foreach ($ex in $exampleFiles) {
 Add-BytesEntry 'arcane-serve.cmd' ($utf8NoBom.GetBytes($arcaneServeCmdText))
 Add-BytesEntry 'README.md' ($utf8NoBom.GetBytes($readmeText))
 
-# Optional bundled Windows embeddable Python under python/.
+# Optional bundled Windows embeddable Python under python/ plus unified CLI & tools.
 $pythonBundled = $false
 $pythonRuntimeMeta = $null
+$cliBundleMeta = $null
+$toolsBundleMeta = $null
 $embedFileCount = 0
 [int64]$embedTotalBytes = 0
 if ($embedZipItem) {
@@ -362,6 +407,32 @@ if ($embedZipItem) {
             } finally {
                 $inStream.Dispose()
             }
+            # Patch top-level python3*._pth so isolated zero-Python runtime resolves ../serve, ../cli, ../tools.
+            if ($rawName -match '^python[0-9]*\._pth$') {
+                $pthText = [System.IO.File]::ReadAllText($destPath, $utf8NoBom)
+                $pthLines = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($ln in ($pthText -split "`r?`n")) {
+                    $pthLines.Add($ln) | Out-Null
+                }
+                while ($pthLines.Count -gt 0 -and $pthLines[$pthLines.Count - 1] -eq '') {
+                    $pthLines.RemoveAt($pthLines.Count - 1)
+                }
+                foreach ($relAdd in @('../serve', '../cli', '../tools')) {
+                    $normAdd = $relAdd -replace '\\', '/'
+                    $already = $false
+                    foreach ($existing in $pthLines) {
+                        if (($existing.Trim() -replace '\\', '/') -ieq $normAdd) {
+                            $already = $true
+                            break
+                        }
+                    }
+                    if (!$already) {
+                        $pthLines.Add($relAdd) | Out-Null
+                    }
+                }
+                $newPthText = ($pthLines -join "`r`n") + "`r`n"
+                [System.IO.File]::WriteAllText($destPath, $newPthText, $utf8NoBom)
+            }
             $item = Get-Item -LiteralPath $destPath
             Add-FileEntry ("python/" + $rawName) $item
             $embedFileCount++
@@ -374,6 +445,35 @@ if ($embedZipItem) {
     if (!$entryByRel.ContainsKey('python/python.exe') -or $entryByRel['python/python.exe'].bytes -le 0) {
         throw "Extracted -EmbedPythonZip is missing non-empty top-level python.exe: $($embedZipItem.FullName)"
     }
+
+    # Bundle unified CLI (cli/b70, cli/b70_cli/*.py, b70-cli.cmd) and zero-dep tools inside the single portable ZIP.
+    $cliEntry = Assert-NonEmptyFile (Join-Path $repoRoot 'cli\b70') 'CLI entrypoint (cli/b70)'
+    Add-FileEntry 'cli/b70' $cliEntry
+    $cliPkgDir = Join-Path $repoRoot 'cli\b70_cli'
+    $cliPyItems = @(Get-ChildItem -LiteralPath $cliPkgDir -File -Filter '*.py' | Sort-Object Name)
+    if ($cliPyItems.Count -eq 0) {
+        throw "No Python modules found in $cliPkgDir"
+    }
+    $cliRels = @('cli/b70')
+    foreach ($ci in $cliPyItems) {
+        $checkedCi = Assert-NonEmptyFile $ci.FullName "CLI module (cli/b70_cli/$($ci.Name))"
+        $ciRel = "cli/b70_cli/$($checkedCi.Name)"
+        Add-FileEntry $ciRel $checkedCi
+        $cliRels += $ciRel
+    }
+    Add-BytesEntry 'b70-cli.cmd' ($utf8NoBom.GetBytes($b70CliCmdText))
+
+    $toolFiles = @(
+        @{ rel = 'tools/contrib_kit.ps1';            src = (Join-Path $repoRoot 'tools\contrib_kit.ps1');            label = 'contributor kit (tools/contrib_kit.ps1)' }
+        @{ rel = 'tools/gguf_security_preflight.py'; src = (Join-Path $repoRoot 'tools\gguf_security_preflight.py'); label = 'GGUF security preflight (tools/gguf_security_preflight.py)' }
+    )
+    $toolRels = @()
+    foreach ($tf in $toolFiles) {
+        $ti = Assert-NonEmptyFile $tf.src $tf.label
+        Add-FileEntry $tf.rel $ti
+        $toolRels += $tf.rel
+    }
+
     $pythonBundled = $true
     $pythonRuntimeMeta = [ordered]@{
         path          = 'python/python.exe'
@@ -382,6 +482,15 @@ if ($embedZipItem) {
         source_sha256 = $embedZipSha
         files         = $embedFileCount
         total_bytes   = $embedTotalBytes
+    }
+    $cliBundleMeta = [ordered]@{
+        entrypoint = 'cli/b70'
+        launcher   = 'b70-cli.cmd'
+        modules    = $cliPyItems.Count
+        files      = $cliRels
+    }
+    $toolsBundleMeta = [ordered]@{
+        files = $toolRels
     }
 }
 
@@ -439,6 +548,13 @@ $manifestObj = [ordered]@{
 }
 if ($pythonRuntimeMeta) {
     $manifestObj['python_runtime'] = $pythonRuntimeMeta
+}
+if ($cliBundleMeta) {
+    $manifestObj['cli_launcher'] = Make-Finfo 'b70-cli.cmd'
+    $manifestObj['cli_bundle'] = $cliBundleMeta
+}
+if ($toolsBundleMeta) {
+    $manifestObj['tools_bundle'] = $toolsBundleMeta
 }
 
 $manifestJson = (($manifestObj | ConvertTo-Json -Depth 8) -replace "`r`n", "`n") + "`n"
@@ -562,13 +678,13 @@ if ($VerifyBarePath) {
         $firstLine = ($engRes.Stdout -split "`r?`n")[0]
         Write-Host "Bare-PATH smoke PASS (rc=0): $firstLine"
 
-        # Verify all 9 serve/*.py modules parse & import cleanly under isolated python -I -B.
+        # Verify all 10 serve/*.py modules parse & import cleanly under isolated python -I -B.
         $verifyServePy = Join-Path $tmpVerify 'verify_serve.py'
         $serveCheck = @'
 import ast, importlib, sys
 from pathlib import Path
 sdir = Path(sys.argv[1])
-mods = ['universal_server', 'audio_helper_server', 'tts_helper_server', 'host_ram', 'residency', 'ws_stdlib', 'realtime_bridge', 'vision_shm_ring', 'omni_vision_policy']
+mods = ['universal_server', 'audio_helper_server', 'tts_helper_server', 'host_ram', 'residency', 'ws_stdlib', 'realtime_bridge', 'vision_shm_ring', 'omni_vision_policy', 'connect_exporters']
 for m in mods:
     p = sdir / (m + '.py')
     assert p.is_file(), f'missing {p}'
@@ -576,7 +692,7 @@ for m in mods:
 sys.path.insert(0, str(sdir))
 for m in mods:
     importlib.import_module(m)
-print(f'Verified {len(mods)}/9 serve modules under python -I -B ({sys.executable})')
+print(f'Verified {len(mods)}/10 serve modules under python -I -B ({sys.executable})')
 '@ -replace "`r`n", "`n"
         [System.IO.File]::WriteAllBytes($verifyServePy, $utf8NoBom.GetBytes($serveCheck))
 
@@ -597,6 +713,15 @@ print(f'Verified {len(mods)}/9 serve modules under python -I -B ({sys.executable
                 throw "Bundled arcane-serve.cmd --help failed under bare PATH (rc=$($helpRes.ExitCode)): $($helpRes.Stdout)`n$($helpRes.Stderr)"
             }
             Write-Host 'Bare-PATH arcane-serve.cmd --help PASS (rc=0, bundled python\python.exe)'
+
+            $cliLauncherCmd = Join-Path $root 'b70-cli.cmd'
+            if (Test-Path -LiteralPath $cliLauncherCmd -PathType Leaf) {
+                $cliHelpRes = Invoke-BarePath $cmdExe ('/d /c ""{0}" --help"' -f $cliLauncherCmd) $root 30000
+                if ($cliHelpRes.ExitCode -ne 0) {
+                    throw "Bundled b70-cli.cmd --help failed under bare PATH (rc=$($cliHelpRes.ExitCode)): $($cliHelpRes.Stdout)`n$($cliHelpRes.Stderr)"
+                }
+                Write-Host 'Bare-PATH b70-cli.cmd --help PASS (rc=0, bundled python\python.exe)'
+            }
         } else {
             $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($py) {

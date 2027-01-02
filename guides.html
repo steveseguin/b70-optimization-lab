@@ -237,7 +237,7 @@ b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 --port 8001 \
         <ol>
           <li>With <code>b70 serve</code> running, open <code>http://127.0.0.1:8001/ui</code>. Select the model in Arcane’s dashboard. Click <strong>Enable ASR Mic (asr)</strong> or <strong>Enable OCR Helper (qwen3.5-4b)</strong> to load that preset immediately. OCR needs a spare card. If the helper is already enabled, go straight to the drag-and-drop test.</li>
           <li>In Open WebUI on the same host network, open admin <a href="https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/">Settings → Connections</a>. Add OpenAI-compatible chat at <code>http://127.0.0.1:8001/v1</code> or Ollama at <code>http://127.0.0.1:8001</code>. Save and select the loaded model.</li>
-          <li>For the mic, set <strong>Settings → Audio → Speech-to-Text</strong> in <a href="https://docs.openwebui.com/">Open WebUI docs</a> to OpenAI, use <code>http://127.0.0.1:8001/v1</code> and choose multipart upload. Record a short sentence and check the transcript before sending. Stop the foreground server with Ctrl+C when finished.</li>
+          <li>For the mic, set <a href="https://docs.openwebui.com/features/voice/speech-to-text/">Settings → Audio → Speech-to-Text</a> to OpenAI, use <code>http://127.0.0.1:8001/v1</code> and choose multipart upload. Record a short sentence and check the transcript before sending. Stop the foreground server with Ctrl+C when finished.</li>
         </ol>
       </div>
     </details>

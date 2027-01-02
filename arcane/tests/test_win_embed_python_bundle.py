@@ -116,7 +116,14 @@ class TestWinEmbedPythonStatic(unittest.TestCase):
             "--engine-bin",
             "python_bundled",
             "python_runtime",
-            "9/9 Linux v2.12 parity",
+            "10/10 Linux v2.12 parity",
+            "connect_exporters.py",
+            "b70-cli.cmd",
+            "../serve",
+            "../cli",
+            "../tools",
+            "tools/contrib_kit.ps1",
+            "tools/gguf_security_preflight.py",
             "For HTTP /ui",
             "exit /b 2",
         ):
@@ -202,11 +209,34 @@ class TestWinEmbedPythonPackaging(unittest.TestCase):
                 self.assertEqual(pr["source_zip"], pyzip.name)
                 self.assertEqual(pr["source_sha256"], pyzip_sha)
                 self.assertEqual(pr["files"], len(embed_files))
-                self.assertEqual(pr["total_bytes"], sum(len(v) for v in embed_files.values()))
+                patched_pth = b"python312.zip\r\n.\r\n../serve\r\n../cli\r\n../tools\r\n"
+                expected_embed = dict(embed_files)
+                expected_embed["python312._pth"] = patched_pth
+                self.assertEqual(pr["total_bytes"], sum(len(v) for v in expected_embed.values()))
+
+                # Unified portable ZIP includes cli/b70, cli/b70_cli/*.py, b70-cli.cmd, and tools/.
+                names = set(zf.namelist())
+                self.assertIn(f"{pkg}/b70-cli.cmd", names)
+                self.assertIn(f"{pkg}/cli/b70", names)
+                self.assertIn(f"{pkg}/tools/contrib_kit.ps1", names)
+                self.assertIn(f"{pkg}/tools/gguf_security_preflight.py", names)
+                expected_cli_py = sorted(p.name for p in (ROOT / "cli" / "b70_cli").glob("*.py"))
+                self.assertGreater(len(expected_cli_py), 0)
+                for py_name in expected_cli_py:
+                    self.assertIn(f"{pkg}/cli/b70_cli/{py_name}", names)
+                self.assertEqual(manifest["cli_launcher"]["path"], "b70-cli.cmd")
+                self.assertEqual(manifest["cli_bundle"]["modules"], len(expected_cli_py))
+                self.assertEqual(
+                    manifest["tools_bundle"]["files"],
+                    ["tools/contrib_kit.ps1", "tools/gguf_security_preflight.py"],
+                )
+                cli_cmd_bytes = zf.read(f"{pkg}/b70-cli.cmd")
+                self.assertIn(b"\r\n", cli_cmd_bytes)
+                self.assertIn(b"cli\\b70", cli_cmd_bytes)
 
                 sums = [ln for ln in zf.read(f"{pkg}/SHA256SUMS.txt").decode("utf-8").splitlines() if ln]
                 sum_map = {ln.split("  ", 1)[1]: ln.split("  ", 1)[0] for ln in sums}
-                for rel, raw in embed_files.items():
+                for rel, raw in expected_embed.items():
                     pkg_rel = f"python/{rel}"
                     self.assertIn(pkg_rel, sum_map, f"missing {pkg_rel} in SHA256SUMS.txt")
                     self.assertEqual(zf.read(f"{pkg}/{pkg_rel}"), raw, pkg_rel)

@@ -18751,6 +18751,10 @@ _BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
             <input type="text" id="connectBaseInput" class="input" value="http://127.0.0.1:8001">
           </div>
         </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span class="pill" id="connectSourceBadge">offline preset</span>
+          <span style="font-size:11.5px;color:var(--text-muted);">Claude Code &amp; Ollama: NO <code>/v1</code> &middot; Codex, OpenCode, Cline, Odysseus: <code>/v1</code> &middot; Server flags: <code>--vision</code>, <code>--lora</code>, <code>--auth-token-file</code>, <code>--model-name</code></span>
+        </div>
         <div class="tab-row" id="connectTabs" role="tablist" aria-label="Client apps">
           <button type="button" class="tab-btn" id="tab-app-claude_code" role="tab" data-app="claude_code" aria-selected="true" aria-controls="connectSnippetPanel" tabindex="0">Claude Code</button>
           <button type="button" class="tab-btn" id="tab-app-codex" role="tab" data-app="codex" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Codex CLI v0.118+</button>
@@ -18764,7 +18768,10 @@ _BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
           <div class="code-block">
             <div class="code-head">
               <span id="connectTargetPath">~/.claude/settings.json</span>
-              <button type="button" class="btn btn-xs" id="btnCopyConnect">Copy</button>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-xs" id="btnDownloadConnect">Download</button>
+                <button type="button" class="btn btn-xs" id="btnCopyConnect">Copy</button>
+              </div>
             </div>
             <pre id="connectSnippet"></pre>
           </div>
@@ -18821,19 +18828,19 @@ _BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Modal: --api-key (sessionStorage only) -->
+<!-- Modal: --auth-token-file (sessionStorage only) -->
 <div class="backdrop center" id="apiKeyModal" role="dialog" aria-modal="true" aria-labelledby="apiKeyTitle" hidden>
   <div class="modal-card">
     <div class="panel-head">
       <div>
-        <h2 class="panel-title" id="apiKeyTitle">Server API Key (--api-key)</h2>
+        <h2 class="panel-title" id="apiKeyTitle">Server Pairing Token (--auth-token-file)</h2>
         <p class="panel-sub">Stored in sessionStorage for this browser tab only.</p>
       </div>
       <button type="button" class="btn btn-icon" data-close="apiKeyModal" aria-label="Close API Key modal">&times;</button>
     </div>
     <div class="panel-body">
       <div class="field">
-        <label for="apiKeyInput">Bearer Token (B70_API_KEY)</label>
+        <label for="apiKeyInput">Bearer Token (ARCANE_API_KEY / B70_API_KEY)</label>
         <div style="display:flex;gap:6px;">
           <input type="password" id="apiKeyInput" class="input" placeholder="Optional on 127.0.0.1 loopback" autocomplete="off">
           <button type="button" class="btn" id="btnToggleKeyVis" style="height:34px;">Show</button>
@@ -18868,7 +18875,11 @@ const state = {
   activeView: "overview",
   activeAppTab: "claude_code",
   activeModel: "default",
+  activeCtx: 65536,
   models: [],
+  connectBundle: null,
+  connectBundleKey: "",
+  connectTimer: null,
   engineOnline: false,
   smokeThink: false,
   smokeAbort: null,
@@ -19305,11 +19316,94 @@ function renderDoctorCards(grid, doc) {
 /* ---------- Connect Apps (Zero External URLs!) ---------- */
 function cleanOriginInput() {
   const raw = ($("connectBaseInput").value || "").trim().replace(/\/+$/, "");
-  if (/^http:\/\/[A-Za-z0-9._-]+(?::\d+)?$/i.test(raw)) return raw;
+  if (/^https?:\/\/[A-Za-z0-9._-]+(?::\d+)?$/i.test(raw) && !/\/\/0\.0\.0\.0(?::|$)/.test(raw)) return raw;
   return apiOrigin();
 }
 
+function parseConnectOriginParts() {
+  const raw = cleanOriginInput();
+  try {
+    const u = new URL(raw);
+    const scheme = u.protocol === "https:" ? "https" : "http";
+    const host = u.hostname || "127.0.0.1";
+    const port = u.port ? Number(u.port) : (scheme === "https:" ? 443 : 80);
+    return { scheme, host, port: (port >= 1 && port <= 65535) ? port : 8001 };
+  } catch {
+    return { scheme: "http", host: "127.0.0.1", port: 8001 };
+  }
+}
+
+function buildConnectSpecFromBundle(appId, bundle) {
+  if (!bundle || typeof bundle !== "object") return null;
+  const entry = bundle[appId];
+  if (!entry || typeof entry !== "object") return null;
+  if (appId === "claude_code") {
+    return {
+      path: String(entry.target_path || "~/.claude/settings.json"),
+      filename: "claude_code.settings.json",
+      mime: "application/json",
+      warn: true,
+      note: "Live /v1/connect/exporters preset: ANTHROPIC_BASE_URL omits /v1 (Claude Code appends /v1/messages?beta=true). Includes x-claude-code-request-class peer routing defaults.",
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "codex") {
+    return {
+      path: String(entry.target_path || "~/.codex/config.toml"),
+      filename: "codex.config.toml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: Codex CLI v0.118+ requires POST /v1/responses (MUST include /v1) and real JSON response.* SSE events.",
+      body: String(entry.toml || ""),
+    };
+  }
+  if (appId === "opencode") {
+    return {
+      path: String(entry.target_path || "opencode.jsonc"),
+      filename: "opencode.jsonc",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: explicit tools=true and context/output limits prevent 200K fallback OOMs; reasoning_content replay enabled.",
+      body: String(entry.jsonc || ""),
+    };
+  }
+  if (appId === "cline") {
+    const notes = Array.isArray(entry.notes) ? entry.notes.join(" ") : "BYOK compact-prompt preset with isolated MCP settings path.";
+    return {
+      path: String(entry.target_path || "~/.cline/data/settings/cline_settings.json"),
+      filename: "cline.settings.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + notes,
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "odysseus") {
+    return {
+      path: String(entry.target_path || "docker-compose.arcane.yml"),
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset (Odysseus v" + String(entry.version_target || "1.0.9") + "): Docker override via host.docker.internal. Server flags: --vision, --lora, --auth-token-file, --model-name.",
+      body: String(entry.docker_compose_override_yaml || ""),
+    };
+  }
+  if (appId === "ssn") {
+    return {
+      path: "Social Stream Ninja (SSApp >= " + String(entry.ssapp_min_version || "0.4.40") + ")",
+      filename: "ssn.preset.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + String(entry.localhost_trap_warning || "Requires CORS + Private Network Access (PNA) preflight headers."),
+      body: JSON.stringify(entry, null, 2),
+    };
+  }
+  return null;
+}
+
 function buildConnectSpec(appId) {
+  const fromServer = buildConnectSpecFromBundle(appId, state.connectBundle);
+  if (fromServer) return fromServer;
   const root = cleanOriginInput();
   const v1 = root + "/v1";
   const dockerV1 = root.replace(/127\.0\.0\.1|localhost/i, "host.docker.internal") + "/v1";
@@ -19318,18 +19412,22 @@ function buildConnectSpec(appId) {
   const specs = {
     claude_code: {
       path: "~/.claude/settings.json",
+      filename: "claude_code.settings.json",
+      mime: "application/json",
       warn: true,
       note: "CRITICAL: Do NOT add /v1 to ANTHROPIC_BASE_URL — Claude Code appends /v1/messages?beta=true itself. Set a dummy non-empty token to avoid falling back to cloud quota.",
       body: JSON.stringify({
         env: {
           ANTHROPIC_BASE_URL: root,
-          ANTHROPIC_AUTH_TOKEN: "${B70_API_KEY}",
+          ANTHROPIC_AUTH_TOKEN: "${ARCANE_API_KEY}",
           ANTHROPIC_MODEL: model,
         },
       }, null, 2),
     },
     codex: {
       path: "~/.codex/config.toml (user-level only)",
+      filename: "codex.config.toml",
+      mime: "text/plain",
       warn: false,
       note: "Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses (MUST include /v1). Only real JSON response.* SSE events reset stream_idle_timeout_ms (not : ping).",
       body: [
@@ -19341,12 +19439,14 @@ function buildConnectSpec(appId) {
         'name = "Arcane Local"',
         'base_url = "' + v1 + '"',
         'wire_api = "responses"',
-        'env_key = "B70_API_KEY"',
+        'env_key = "ARCANE_API_KEY"',
         "stream_idle_timeout_ms = 600000",
       ].join("\n"),
     },
     opencode: {
       path: "opencode.jsonc",
+      filename: "opencode.jsonc",
+      mime: "text/plain",
       warn: false,
       note: "Zero-CDN offline preset (external $schema intentionally omitted). Enables reasoning_content replay, finish_reason enforcement, and stream usage.",
       body: JSON.stringify({
@@ -19357,7 +19457,7 @@ function buildConnectSpec(appId) {
             name: "Arcane Local",
             options: {
               baseURL: v1,
-              apiKey: "{env:B70_API_KEY}",
+              apiKey: "{env:ARCANE_API_KEY}",
               headerTimeout: 300000,
               chunkTimeout: 900000,
             },
@@ -19374,12 +19474,14 @@ function buildConnectSpec(appId) {
     },
     cline: {
       path: "~/.cline/data/settings/cline_settings.json",
+      filename: "cline.settings.json",
+      mime: "application/json",
       warn: false,
       note: "BYOK preset with compact prompt enabled for local <=64K context windows. Keep MCP entries isolated in cline_mcp_settings.json.",
       body: JSON.stringify({
         "cline.apiProvider": "openai",
         "cline.openAiBaseUrl": v1,
-        "cline.openAiApiKey": "${B70_API_KEY}",
+        "cline.openAiApiKey": "${ARCANE_API_KEY}",
         "cline.openAiModelId": model,
         "cline.useCompactPrompt": true,
         "cline.enableNativeToolCalling": true,
@@ -19391,8 +19493,10 @@ function buildConnectSpec(appId) {
     },
     odysseus: {
       path: "docker-compose.arcane.yml (Odysseus >= v1.0.9)",
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
       warn: false,
-      note: "Dockerized Odysseus connects via host.docker.internal (bind 172.16.0.0/12 + B70_API_KEY). Keep --lora ajax-adapter-f32.gguf (scale 1.0) on Ajax-9B; honors think: false and reasoning_effort: \"none\".",
+      note: "Dockerized Odysseus connects via host.docker.internal (bind 172.16.0.0/12 + --auth-token-file). Keep --lora ajax-adapter-f32.gguf (scale 1.0) on Ajax-9B; honors think: false and reasoning_effort: \"none\".",
       body: [
         "# COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
         "services:",
@@ -19400,7 +19504,7 @@ function buildConnectSpec(appId) {
         "    environment:",
         '      APP_BIND: "127.0.0.1"',
         '      ARCANE_ENDPOINT_URL: "' + dockerV1 + '"',
-        '      OPENAI_API_KEY: "${B70_API_KEY}"',
+        '      OPENAI_API_KEY: "${ARCANE_API_KEY}"',
         "    extra_hosts:",
         '      - "host.docker.internal:host-gateway"',
         "",
@@ -19409,6 +19513,8 @@ function buildConnectSpec(appId) {
     },
     ssn: {
       path: "Social Stream Ninja (PNA / CORS & dock.html TTS)",
+      filename: "ssn.preset.json",
+      mime: "text/plain",
       warn: false,
       note: "Browser docks hitting loopback require CORS + Private Network Access (PNA) preflight headers from Arcane.",
       body: [
@@ -19427,6 +19533,50 @@ function buildConnectSpec(appId) {
     },
   };
   return specs[appId] || specs.claude_code;
+}
+
+async function fetchConnectBundle(force) {
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+  const parts = parseConnectOriginParts();
+  const model = state.activeModel || "default";
+  const ctx = Math.max(1024, Number(state.activeCtx) || 65536);
+  const key = [parts.scheme, parts.host, parts.port, model, ctx, getApiKey() ? "1" : "0"].join("|");
+  if (!force && state.connectBundle && state.connectBundleKey === key) return;
+  const qs = new URLSearchParams({
+    scheme: parts.scheme,
+    host: parts.host,
+    port: String(parts.port),
+    model: model,
+    context_length: String(ctx),
+  }).toString();
+  const r = await safeFetchJson("/v1/connect/exporters?" + qs);
+  if (r.ok && r.data && typeof r.data === "object" && r.data.security_audit === "passed") {
+    state.connectBundle = r.data;
+    state.connectBundleKey = key;
+    setPill("connectSourceBadge", "live /v1/connect/exporters", "ok");
+  } else {
+    state.connectBundle = null;
+    state.connectBundleKey = "";
+    setPill("connectSourceBadge", "offline fallback (" + (r.error || "unavailable") + ")", "warn");
+  }
+  renderConnectTab(state.activeAppTab);
+}
+
+function downloadConnectSpec() {
+  const spec = buildConnectSpec(state.activeAppTab);
+  const content = String(spec.body || "");
+  if (!content) return;
+  const filename = String(spec.filename || (state.activeAppTab + ".txt")).replace(/[^A-Za-z0-9._-]/g, "_");
+  const blob = new Blob([content], { type: (spec.mime || "text/plain") + ";charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function renderConnectTab(appId) {
@@ -19535,6 +19685,9 @@ async function pollAll() {
   state.models = modelsArr;
   if (modelsArr.length > 0) {
     if (!modelsArr.some((m) => m.id === state.activeModel)) state.activeModel = String(modelsArr[0].id || "default");
+    const activeMeta = modelsArr.find((m) => m.id === state.activeModel);
+    if (activeMeta && Number(activeMeta.context_length) > 0) state.activeCtx = Number(activeMeta.context_length);
+    else if (props && props.default_generation_settings && Number(props.default_generation_settings.n_ctx) > 0) state.activeCtx = Number(props.default_generation_settings.n_ctx);
     $("activeModelVal").textContent = state.activeModel;
     $("smokeModel").value = state.activeModel;
     setPill("modelsBadge", modelsArr.length + " loaded", "ok");
@@ -19545,9 +19698,11 @@ async function pollAll() {
       const btn = el("button", { type: "button", className: "btn btn-xs", text: id === state.activeModel ? "Active" : "Select" });
       btn.addEventListener("click", () => {
         state.activeModel = id;
+        if (Number(m.context_length) > 0) state.activeCtx = Number(m.context_length);
         $("activeModelVal").textContent = id;
         $("smokeModel").value = id;
         renderConnectTab(state.activeAppTab);
+        fetchConnectBundle(false);
       });
       listEl.appendChild(el("div", { className: "kv-row", style: { alignItems: "center" } }, [
         el("span", { className: "kv-k", text: id + (m.context_length ? " (ctx=" + m.context_length + ")" : "") }),
@@ -19560,6 +19715,7 @@ async function pollAll() {
     renderKvRows($("modelsKvList"), [[modelsR.ok ? "models" : "status", modelsR.ok ? "none loaded" : modelsR.error]]);
   }
   renderConnectTab(state.activeAppTab);
+  fetchConnectBundle(false);
 
   // Runtime Flags & Env (/props + /health)
   const flagRows = [];
@@ -19917,7 +20073,12 @@ function init() {
     b.addEventListener("click", () => renderConnectTab(b.dataset.app));
   });
   bindRovingTablist("connectTabs", ".tab-btn", (tab) => renderConnectTab(tab.dataset.app));
-  $("connectBaseInput").addEventListener("input", () => renderConnectTab(state.activeAppTab));
+  $("connectBaseInput").addEventListener("input", () => {
+    renderConnectTab(state.activeAppTab);
+    if (state.connectTimer) clearTimeout(state.connectTimer);
+    state.connectTimer = setTimeout(() => fetchConnectBundle(false), 250);
+  });
+  $("btnDownloadConnect").addEventListener("click", downloadConnectSpec);
   $("btnCopyConnect").addEventListener("click", () => copyText($("connectSnippet").textContent || "", $("btnCopyConnect")));
 
   // Quick Smoke Test
@@ -20128,6 +20289,109 @@ def _import_b70_hardware_module() -> Any | None:
         return b70_hardware
     except ImportError:
         return None
+
+
+def _import_connect_exporters_module() -> Any | None:
+    """Import sibling connect_exporters.py if present (graceful None fallback when absent)."""
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        pass
+    serve_dir = str(Path(__file__).resolve().parent)
+    if serve_dir not in sys.path:
+        sys.path.insert(0, serve_dir)
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        return None
+
+
+def _evaluate_connect_exporters_http(
+    qs: Mapping[str, list[str]],
+    *,
+    default_port: int = 8001,
+    default_model: str = "qwen3-coder-30b-a3b",
+    default_ctx: int = 65536,
+) -> dict[str, Any]:
+    """Handle GET /v1/connect/exporters via sibling connect_exporters.py."""
+    mod = _import_connect_exporters_module()
+    if mod is None:
+        raise RuntimeError("connect_exporters module unavailable")
+
+    def _q(name: str, fallback: str) -> str:
+        vals = qs.get(name)
+        return vals[0].strip() if (vals and vals[0].strip() != "") else fallback
+
+    host = _q("host", "127.0.0.1")
+    scheme = _q("scheme", "http").lower()
+    raw_port = _q("port", str(default_port if 1 <= int(default_port) <= 65535 else 8001))
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError(f"Invalid port: {raw_port!r}") from exc
+    model_id = _q("model", default_model or "qwen3-coder-30b-a3b")
+    raw_ctx = _q("context_length", _q("ctx", str(default_ctx if int(default_ctx) > 0 else 65536)))
+    try:
+        ctx_len = int(raw_ctx)
+    except ValueError as exc:
+        raise ValueError(f"Invalid context_length: {raw_ctx!r}") from exc
+    if ctx_len <= 0:
+        raise ValueError(f"context_length must be positive, got {ctx_len}")
+    raw_max_out = _q("max_output_tokens", str(min(16384, ctx_len)))
+    try:
+        max_out = int(raw_max_out)
+    except ValueError as exc:
+        raise ValueError(f"Invalid max_output_tokens: {raw_max_out!r}") from exc
+    if max_out <= 0:
+        raise ValueError(f"max_output_tokens must be positive, got {max_out}")
+
+    api_key_env = _q("api_key_env", "ARCANE_API_KEY")
+    docker_host_alias = _q("docker_host_alias", "host.docker.internal")
+    obs_lan_raw = qs.get("obs_lan_host", [""])[0].strip()
+    obs_lan_host = obs_lan_raw if obs_lan_raw else None
+    app_filter = qs.get("app", [""])[0].strip().lower()
+
+    target = mod.ArcaneTarget(
+        host=host,
+        port=port,
+        scheme=scheme,
+        model_id=model_id,
+        context_length=ctx_len,
+        max_output_tokens=max_out,
+        api_key_env=api_key_env,
+        docker_host_alias=docker_host_alias,
+        obs_lan_host=obs_lan_host,
+    )
+    bundle = mod.export_all(target)
+    server_flags = dict(getattr(mod, "UNIVERSAL_SERVER_CLI_FLAGS", {}))
+    if app_filter:
+        if app_filter not in mod.SUPPORTED_APPS:
+            raise ValueError(
+                f"Unsupported app {app_filter!r}; expected one of: {', '.join(mod.SUPPORTED_APPS)}"
+            )
+        return {
+            "object": "connect_exporter",
+            "schema_version": 1,
+            "security_audit": "passed",
+            "app": app_filter,
+            "base_root": target.base_root,
+            "base_v1": target.base_v1,
+            "ollama_base_url": target.base_root,
+            "server_flags": server_flags,
+            "preset": bundle[app_filter],
+        }
+    return {
+        "object": "connect_exporters_bundle",
+        "schema_version": 1,
+        "security_audit": "passed",
+        "base_root": target.base_root,
+        "base_v1": target.base_v1,
+        "ollama_base_url": target.base_root,
+        "server_flags": server_flags,
+        **bundle,
+    }
 
 
 _DOCTOR_CACHE_LOCK = threading.Lock()
@@ -21410,6 +21674,24 @@ def make_http_handler(
                 return
             if path == "/v1/doctor":
                 self._json(200, _evaluate_doctor_http())
+                return
+            if path == "/v1/connect/exporters":
+                qs = parse_qs(urlsplit(self.path).query)
+                srv_addr = getattr(self.server, "server_address", None)
+                bound_port = int(srv_addr[1]) if (isinstance(srv_addr, tuple) and len(srv_addr) >= 2) else 8001
+                eng_ctx = int(getattr(primary_eng, "ctx", 65536) or 65536)
+                try:
+                    payload = _evaluate_connect_exporters_http(
+                        qs,
+                        default_port=bound_port,
+                        default_model=model_name,
+                        default_ctx=eng_ctx,
+                    )
+                    self._json(200, payload)
+                except RuntimeError as exc:
+                    self._json(503, {"error": {"type": "unavailable", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
                 return
             if path == "/v1/p2p/peers":
                 self._json(200, {"schema": "arcane-cap-v1", "enabled": False, "peers": []})

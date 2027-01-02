@@ -27,6 +27,7 @@ REQUIRED_SERVE_MODULES = (
     "realtime_bridge.py",
     "vision_shm_ring.py",
     "omni_vision_policy.py",
+    "connect_exporters.py",
 )
 
 CORE_DLLS = (
@@ -124,6 +125,11 @@ class TestMakeWindowsReleaseExecution(unittest.TestCase):
                 self.assertIn("ur_loader_shared.dll", manifest["runtime_dlls"])
                 for mod in REQUIRED_SERVE_MODULES:
                     self.assertIn(f"{pkg}/serve/{mod}", names)
+                # Non-embed mode remains 100% backwards-compatible (no python/, cli/, tools/, b70-cli.cmd).
+                self.assertFalse(any(n.startswith(f"{pkg}/python/") for n in names))
+                self.assertFalse(any(n.startswith(f"{pkg}/cli/") for n in names))
+                self.assertFalse(any(n.startswith(f"{pkg}/tools/") for n in names))
+                self.assertNotIn(f"{pkg}/b70-cli.cmd", names)
 
                 # Every internal SHA256SUMS.txt line must verify against ZIP member bytes
                 sums = [ln for ln in zf.read(f"{pkg}/SHA256SUMS.txt").decode("utf-8").splitlines() if ln]
