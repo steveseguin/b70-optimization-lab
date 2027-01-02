@@ -126,7 +126,7 @@ def main():
     pred_match = re.search(r"static bool gemma4_ple_can_decode_prefix\([^)]*\)\s*\{.*?\n    \}", graph, re.S)
     assert pred_match, "gemma4_ple_can_decode_prefix helper not found"
     predicate = pred_match.group(0)
-    width = graph[graph.index("const int writer_ple_dim"):graph.index("if (has_ple) {", graph.index("const int writer_ple_dim"))]
+    width = graph[graph.index("const int writer_ple_dim"):graph.index("float* ple_stage", graph.index("const int writer_ple_dim"))]
     cases = TEST.replace("@PREDICATE@", predicate).replace("@WIDTH@", width)
     # TP moved the embedding output behind a rank alias. The projection output
     # must still use the full PLE row stride, regardless of token staging width.

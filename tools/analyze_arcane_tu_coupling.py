@@ -80,6 +80,8 @@ KNOWN = {
         "Q8P includes the HC prefill helpers. Keep both headers free of model state.",
     (MODELS + "muse_tu.cpp", MODELS + "muse_glimmer_sample.hpp", MODELS + "gemma4_softcap_argmax.hpp"):
         "Muse sampling uses gemma4_softcap_value. Keep the standalone softcap helper independent of the Gemma graph.",
+    (MODELS + "nemochonk_tu.cpp", MODELS + "nemochonk_hc_policy.hpp", MODELS + "lfm3_host_cache_policy.hpp"):
+        "NemoChonk uses the same GGUF header reader and chunk rule. Keep the policy header host-only (no graph/SYCL headers).",
     (MODELS + "qwen4_tu.cpp", MODELS + "qwen4_graph.hpp", MODELS + "qwen35_vision.hpp"):
         "Move the shared Qwen VL encoder and M-RoPE types behind a common vision interface.",
     (MAIN, MAIN, MODELS + "qwen4_dflash2_host.hpp"):

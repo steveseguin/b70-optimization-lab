@@ -941,6 +941,9 @@ def _mask_cpp_strings(code: str) -> str:
     n = len(code)
     while i < n:
         ch = code[i]
+        if ch == "'" and i and code[i - 1].isalnum() and i + 1 < n and code[i + 1].isalnum():
+            i += 1  # a digit separator, as in 5'000'000
+            continue
         if ch in ('"', "'"):
             q = ch
             j = i + 1
