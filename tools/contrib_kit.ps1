@@ -399,8 +399,61 @@ function Get-OneApiInfo {
     return [ordered]@{ present = [bool]$sycl.present; version = $sycl.version; sycl_dll = $sycl.library; sycl_version = $sycl.version }
 }
 
+function Convert-RegQwToUInt64 {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    try {
+        if ($Value -is [byte[]]) {
+            if ($Value.Length -ge 8) { return [System.BitConverter]::ToUInt64($Value, 0) }
+            if ($Value.Length -ge 4) { return [uint64][System.BitConverter]::ToUInt32($Value, 0) }
+            return $null
+        }
+        if ($Value -is [uint64]) { return $Value }
+        if ($Value -is [int64]) {
+            if ($Value -ge 0) { return [uint64]$Value }
+            return [System.BitConverter]::ToUInt64([System.BitConverter]::GetBytes($Value), 0)
+        }
+        if ($Value -is [uint32] -or $Value -is [int32]) {
+            $u = [uint64][System.Convert]::ToUInt64($Value)
+            return $u
+        }
+        $parsed = [uint64]0
+        if ([uint64]::TryParse(([string]$Value).Trim(), [ref]$parsed)) { return $parsed }
+    } catch { }
+    return $null
+}
+
+function Get-RegistryGpuVramTable {
+    $rows = @()
+    $classPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    try {
+        $subKeys = @(Get-ChildItem -LiteralPath $classPath -ErrorAction SilentlyContinue)
+        foreach ($sk in $subKeys) {
+            if ($null -eq $sk -or $sk.PSChildName -notmatch '^\d{4}$') { continue }
+            try {
+                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction Stop
+                $qwProp = $props.PSObject.Properties['HardwareInformation.qwMemorySize']
+                if ($null -eq $qwProp) { continue }
+                $qwBytes = Convert-RegQwToUInt64 -Value $qwProp.Value
+                if ($null -eq $qwBytes -or $qwBytes -eq 0) { continue }
+                $midProp = $props.PSObject.Properties['MatchingDeviceId']
+                $descProp = $props.PSObject.Properties['DriverDesc']
+                $verProp = $props.PSObject.Properties['DriverVersion']
+                $rows += ,([ordered]@{
+                    matching_id = if ($midProp) { [string]$midProp.Value } else { '' }
+                    driver_desc = if ($descProp) { [string]$descProp.Value } else { '' }
+                    driver_ver  = if ($verProp) { [string]$verProp.Value } else { '' }
+                    bytes       = $qwBytes
+                })
+            } catch { }
+        }
+    } catch { }
+    return $rows
+}
+
 function Get-GpuList {
     $gpus = @()
+    $regTable = @(Get-RegistryGpuVramTable)
     try {
         $items = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
         foreach ($g in $items) {
@@ -408,16 +461,49 @@ function Get-GpuList {
             $device = $null
             if ($g.PNPDeviceID -match '(?i)VEN_([0-9A-F]{4})') { $vendor = "0x$($Matches[1].ToLowerInvariant())" }
             if ($g.PNPDeviceID -match '(?i)DEV_([0-9A-F]{4})') { $device = "0x$($Matches[1].ToLowerInvariant())" }
-            $vramGiB = $null
+            $pnpStr = [string]$g.PNPDeviceID
+            $gName = [string]$g.Name
+            $adapterRamGiB = $null
+            $vramBytes = $null
+            $vramSource = $null
             if ($g.AdapterRAM -and [double]$g.AdapterRAM -gt 0) {
-                $vramGiB = [math]::Round(([double]$g.AdapterRAM) / 1073741824.0, 2)
+                $adapterRamGiB = [math]::Round(([double]$g.AdapterRAM) / 1073741824.0, 2)
+                $vramBytes = [uint64][double]$g.AdapterRAM
+                $vramSource = 'win32_adapter_ram_u32'
+            }
+            $u32Capped = ($null -ne $adapterRamGiB -and [double]$g.AdapterRAM -ge 4293918720.0)
+            $gDrv = [string]$g.DriverVersion
+            if ($vendor -and $device -and $regTable.Count -gt 0) {
+                $venHex = $vendor.Substring(2)
+                $devHex = $device.Substring(2)
+                $matched = $null
+                foreach ($row in $regTable) {
+                    $mid = $row.matching_id
+                    if ($mid -and ($mid -match "(?i)VEN_${venHex}&DEV_${devHex}")) {
+                        if ($pnpStr -and $mid -and ($pnpStr.IndexOf($mid, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                            $matched = $row; break
+                        }
+                        if (-not $matched -and ($row.driver_desc -eq $gName -or $row.driver_ver -eq $gDrv)) {
+                            $matched = $row
+                        }
+                        if (-not $matched) { $matched = $row }
+                    }
+                }
+                if ($null -ne $matched -and $matched.bytes -gt 0) {
+                    $vramBytes = [uint64]$matched.bytes
+                    $vramSource = 'registry_qwMemorySize'
+                    $adapterRamGiB = [math]::Round(([double]$vramBytes) / 1073741824.0, 2)
+                    $u32Capped = $false
+                }
             }
             $gpus += ,([ordered]@{
-                name = [string]$g.Name
+                name = $gName
                 vendor_id = $vendor
                 device_id = $device
                 driver_version = Format-SafeVersion -Ver ([string]$g.DriverVersion)
-                adapter_ram_gib = $vramGiB
+                adapter_ram_gib = $adapterRamGiB
+                vram_source = $vramSource
+                adapter_ram_capped_u32 = $u32Capped
             })
         }
     } catch { }
@@ -471,14 +557,40 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
     } catch { }
 }
 
+function Find-PortableOrPathTool {
+    param([string[]]$Names)
+    $dirs = @($PSScriptRoot)
+    try {
+        $parentDir = Split-Path -Parent $PSScriptRoot
+        if ($parentDir) {
+            $dirs += $parentDir
+            $dirs += (Join-Path $parentDir 'bin')
+        }
+    } catch { }
+    $dirs += (Join-Path $PSScriptRoot 'bin')
+    foreach ($dir in $dirs) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        foreach ($name in $Names) {
+            $cand = Join-Path $dir $name
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                return $cand
+            }
+        }
+    }
+    foreach ($name in $Names) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    }
+    return $null
+}
+
 $arcaneVersion = $null
 $arcanePresent = $false
-$arcaneCmd = Get-Command arcane.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $arcaneCmd) { $arcaneCmd = Get-Command arcane -ErrorAction SilentlyContinue | Select-Object -First 1 }
-if ($arcaneCmd) {
+$arcanePath = Find-PortableOrPathTool -Names @('arcane.exe', 'b70_engine.exe', 'arcane')
+if ($arcanePath) {
     $arcanePresent = $true
     try {
-        $av = (& $arcaneCmd.Source --version 2>$null)
+        $av = (& $arcanePath --version 2>$null)
         if ($LASTEXITCODE -eq 0 -and $av) {
             $arcaneVersion = ([string]($av | Select-Object -First 1)).Trim()
         }
@@ -486,10 +598,10 @@ if ($arcaneCmd) {
 }
 
 $b70Doctor = $null
-$b70Cmd = Get-Command b70 -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($b70Cmd) {
+$b70Path = Find-PortableOrPathTool -Names @('b70.exe', 'b70-cli.cmd', 'b70.cmd', 'b70')
+if ($b70Path) {
     try {
-        $rawDoc = (& $b70Cmd.Source doctor --json 2>$null) | Out-String
+        $rawDoc = (& $b70Path doctor --json 2>$null) | Out-String
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawDoc)) {
             $b70Doctor = $rawDoc | ConvertFrom-Json
         }

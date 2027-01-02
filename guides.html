@@ -34,7 +34,7 @@
 <meta name="twitter:description" content="Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes for Intel Arc Pro B70 — neural.download", "headline": "Recipes for Intel Arc Pro B70 — neural.download", "description": "Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2026-12-29"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes for Intel Arc Pro B70 — neural.download", "headline": "Recipes for Intel Arc Pro B70 — neural.download", "description": "Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2027-01-02"}</script>
 <link rel="stylesheet" href="site.css">
 <style>
   main { padding: 30px 0 20px; }
@@ -118,6 +118,7 @@
   .package .button { min-height: 44px; padding-inline: 14px; font-size: 12px; line-height: 1.4; }
   .submit { font: 700 12px/1.4 var(--mono); text-transform: uppercase; border-bottom: 1px solid currentColor; }
   .empty, .load-error { grid-column: 1/-1; padding: 30px; border: 2px solid var(--border-strong); background: var(--surface); text-align: center; }
+  .empty a, .load-error a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
   .boundary { margin-top: 25px; padding: 17px; border: 2px solid var(--border-strong); background: var(--surface); }
   .boundary p { margin: 0; color: var(--muted); }
   .boundary a { color: var(--ink); border-bottom: 1px solid currentColor; }
@@ -253,7 +254,8 @@ curl -fsS http://127.0.0.1:8001/v1/models
 curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
 
         <h3 id="connect-cli">One-command client configs (<code>b70 connect</code>)</h3>
-        <p>On <code>main</code> (<code>4ca12270d9</code>, preparing v2.12; <code>v2.11</code> remains the latest published GitHub Release tag), run <code>b70 connect [app]</code> (<code>.\b70-cli.cmd connect [app]</code> on the upcoming unified Windows 11 portable ZIP) to emit audited configs backed by <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/connect_exporters.py"><code>arcane/serve/connect_exporters.py</code></a> for all six active apps: <code>codex</code>, <code>claude_code</code>, <code>opencode</code>, <code>cline</code>, <code>odysseus</code>, and <code>ssn</code>. Wildcard <code>--host</code> binds (such as <code>0.0.0.0</code>) are rejected. Keep <code>/v1</code>: <code>http://127.0.0.1:8001/v1</code> for <code>codex</code>, <code>opencode</code>, <code>cline</code>, and <code>ssn</code>; Odysseus in Docker uses <code>http://host.docker.internal:8001/v1</code>. Use the root URL with <strong>NO <code>/v1</code></strong> (<code>http://127.0.0.1:8001</code>) for <code>claude_code</code> and Ollama clients. <small>Verification note: <code>R11</code> verified <code>b70-cli.cmd connect --json</code> and <code>--write-dir</code> exited <code>0</code> with <code>9/9</code> valid files, and <code>52387b09fc</code> clamped <code>cline.settings.json</code> <code>maxTokens &lt;= contextWindow</code> (re-test pending in <code>R12</code>).</small></p>
+        <p>On <code>main</code> (preparing v2.12; <code>v2.11</code> remains the latest published GitHub Release tag), run <code>b70 connect [app]</code> (<code>.\b70-cli.cmd connect [app]</code> on the upcoming unified Windows 11 portable ZIP) to emit audited configs backed by <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/connect_exporters.py"><code>arcane/serve/connect_exporters.py</code></a> for all six active apps: <code>codex</code>, <code>claude_code</code>, <code>opencode</code>, <code>cline</code>, <code>odysseus</code>, and <code>ssn</code>. Wildcard <code>--host</code> binds (such as <code>0.0.0.0</code>) are rejected. Keep <code>/v1</code>: <code>http://127.0.0.1:8001/v1</code> for <code>codex</code>, <code>opencode</code>, <code>cline</code>, and <code>ssn</code>; Odysseus in Docker uses <code>http://host.docker.internal:8001/v1</code>. Use the root URL with <strong>NO <code>/v1</code></strong> (<code>http://127.0.0.1:8001</code>) for <code>claude_code</code> and Ollama clients. <small>Verification note: <code>R11</code> verified <code>b70-cli.cmd connect --json</code> and <code>--write-dir</code> exited <code>0</code> with <code>9/9</code> valid files, <code>52387b09fc</code> clamped <code>cline.settings.json</code> <code>maxTokens &lt;= contextWindow</code> (separate re-test of this clamp not yet recorded), and <code>R13</code> verified bare-<code>PATH</code> launch (Dell T2 <code>R13-G31</code> passed all <code>72</code> checks in the <code>I7 v1.1</code> test suite, with no <code>WHEA 17</code> PCIe errors in <code>3 h 25 min</code>).</small></p>
+        <p>For PewDiePie&rsquo;s <strong>Ajax-9B</strong> community fine-tune (LoRA add-on attaches automatically; for images, use <code>b70 pull ajax-9b --vision</code>) and Docker Odysseus tool calling, follow <a href="learn/windows-ajax-9b-odysseus.html">Ajax-9B &amp; Odysseus on Windows 11</a> or <a href="models/ajax-9b-pewdsiepie.html">the Ajax-9B model page</a>.</p>
         <pre><code>b70 connect
 b70 connect claude_code --model qwen3.5-4b --ctx 8k --json
 b70 connect --write-dir ./arcane-connect-configs --model qwen3.5-4b --ctx 8k</code></pre>
@@ -311,6 +313,8 @@ b70 connect --write-dir ./arcane-connect-configs --model qwen3.5-4b --ctx 8k</co
       </div>
     </details>
     <div class="book-links">
+      <a href="learn/windows-ajax-9b-odysseus.html">Ajax-9B (PewDiePie) &amp; Odysseus on Windows 11 →</a>
+      <a href="can-my-pc-run-this.html">Can my PC run this? (10-second check) →</a>
       <a href="learn/runtimes.html#multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks →</a>
       <a href="learn/speculative-methods.html#field-guide">Speculative decoding field guide →</a>
     </div>
@@ -502,7 +506,7 @@ b70 connect --write-dir ./arcane-connect-configs --model qwen3.5-4b --ctx 8k</co
       return b.library.published_at.localeCompare(a.library.published_at) || statusRank[a.status] - statusRank[b.status] || a.name.localeCompare(b.name);
     });
     count.textContent = `${visible.length} of ${packages.length} deployment${packages.length === 1 ? "" : "s"}`;
-    grid.innerHTML = visible.length ? visible.map(card).join("") : `<p class="empty"><strong>No package matches those filters.</strong><br>Try a shorter model name or clear the filters above.</p>`;
+    grid.innerHTML = visible.length ? visible.map(card).join("") : `<p class="empty"><strong>No package matches those filters.</strong><br>Try a shorter model name or clear the filters above.<br>Looking for newer Arcane models like Ajax-9B (PewDiePie), Venus, Agnes, or MiniCPM-o 5.5? <a href="models/">Browse current models</a> or <a href="downloads.html">Downloads</a>.</p>`;
     const params = new URLSearchParams();
     controls.forEach(control => { if (control.value && !(control.id === "sort" && control.value === "newest")) params.set(control.name, control.value); });
     history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash || ""}`);

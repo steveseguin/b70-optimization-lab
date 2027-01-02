@@ -56,7 +56,7 @@
     <p class="eyebrow">Learn hub · Intel Arc Pro B70</p>
     <h1>What sets your tokens per second?</h1>
     <p>Reading a document and writing a reply put different demands on your GPU. Learn how to measure both and choose an Arcane setup for your workload.</p>
-    <div class="actions"><a href="#setup">Explore 19 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
+    <div class="actions"><a href="can-my-pc-run-this.html">Check my PC (10 seconds) →</a><a href="#setup">Explore 19 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
   </div>
   <figure class="sample">
     <p class="eyebrow">Arcane · Decode in tok/s</p>
@@ -77,6 +77,7 @@
     <p>Short guides to the parts of Arcane. New here? See <a href="index.html#supported-models">what it runs</a>, then <a href="downloads.html#cli-install">install it</a>.</p>
   </div>
   <div class="shortcuts">
+    <a href="can-my-pc-run-this.html">Can my PC run this? (10-second check)</a>
     <a href="learn/runtimes.html#multi-gpu">How cards share the work</a>
     <a href="learn/kv-cache-precision.html#paging">How memory grows with the chat</a>
     <a href="learn/speculative-methods.html#field-guide">Drafting for faster replies</a>
@@ -156,6 +157,11 @@
 <section class="shelf" aria-labelledby="machine">
   <h2 id="machine">Check your machine</h2>
   <div class="guide-cards">
+    <a class="guide-card" href="can-my-pc-run-this.html">
+      <span class="gc-n">Tool · 10-second check</span>
+      <h3>Can my PC run this?</h3>
+      <span class="gc-body">Pick your graphics card, memory and task to see fit, everyday words/sec speed, and 3 setup steps.</span>
+    </a>
     <a class="guide-card" href="learn/hardware.html">
       <span class="gc-n">Guide 08</span>
       <h3>Choosing hardware</h3>
@@ -190,7 +196,7 @@
     <a class="guide-card" href="learn/windows-ajax-9b-odysseus.html">
       <span class="gc-n">Guide 11</span>
       <h3>Ajax-9B &amp; Odysseus on Windows 11</h3>
-      <span class="gc-body">Run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> (auto-attaches LoRA &amp; vision), then connect Docker Odysseus using <code>--auth-token-file</code>.</span>
+      <span class="gc-body">PewDiePie&rsquo;s Qwen3.5-9B fine-tune: run <code>b70 pull ajax-9b</code>, then <code>b70 run ajax-9b</code> (auto-attaches LoRA; pass <code>--vision</code> on pull for images; in the Windows ZIP, use <code>.\b70-cli.cmd</code> instead of <code>b70</code>, one command per line), then connect Docker Odysseus using <code>--auth-token-file</code>. Needs a current <code>main</code> build or the upcoming v2.12; public v2.11 lacks Ajax auto-setup.</span>
     </a>
     <a class="guide-card" href="learn/connect-agents-and-ssn.html">
       <span class="gc-n">Guide 13</span>
