@@ -5,6 +5,7 @@ import re
 from ...headers import cmd_env_check
 from .contracts import cmd_g0_validate
 from .gates import cmd_isa_diff, cmd_spill_check
+from .ikc_init import add_arguments as add_init_args, cmd_init
 from .numerics import add_arguments as add_audit_pack_args, cmd_audit_pack
 
 
@@ -61,10 +62,18 @@ def register(sub, root):
     p = sub.add_parser(
         "audit-pack",
         aliases=["audit-numerics"],
-        help="Audit packs, .ze_info reports, SPIR-V, manifests, and headers (XE2001-XE2006 + NUM001-NUM006)",
+        help="Audit packs, .ze_info reports, SPIR-V, logs, manifests, and headers (XE2001-XE2006 + IKC006-IKC007 + NUM001-NUM006)",
     )
     add_audit_pack_args(p)
     p.set_defaults(func=cmd_audit_pack)
+
+    p = sub.add_parser(
+        "init",
+        aliases=["init-pack"],
+        help="Safely scaffold a minimal MIT-0 IKC v2 kernel pack",
+    )
+    add_init_args(p)
+    p.set_defaults(func=cmd_init)
 
 
 _ZEINFO_TOP_RE = re.compile(

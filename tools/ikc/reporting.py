@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SARIF 2.1.0 and badge (Shields.io endpoint JSON / SVG) emitters for IKC CLI commands."""
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from xml.sax.saxutils import escape
 
 IKC_VERSION = "2.0.0"
@@ -78,12 +78,15 @@ def _finding(rule_id, level, text, uri, line=None):
 def _path_uri(raw_path, fallback):
     if raw_path is None:
         return fallback
-    if str(raw_path) == "-":
+    raw_str = str(raw_path)
+    if raw_str == "-":
         return "stdin"
+    if "\\" in raw_str and not Path(raw_str).exists():
+        return PureWindowsPath(raw_str).as_posix()
     try:
         return Path(raw_path).resolve().as_uri()
     except OSError:
-        return str(raw_path)
+        return PureWindowsPath(raw_str).as_posix() if "\\" in raw_str else raw_str
 
 
 def default_source_uri(args):

@@ -125,7 +125,7 @@
     <div class="ikc-actions">
       <a class="ikc-btn primary" href="#start-here">Start here in 60 seconds ↓</a>
       <a class="ikc-btn" href="walkthrough.html">Step-by-step walkthrough →</a>
-      <a class="ikc-btn ghost" href="ikc.pyz" download>Download ikc.pyz (157.0 KiB) ↓</a>
+      <a class="ikc-btn ghost" href="ikc.pyz" download>Download ikc.pyz (171.6 KiB) ↓</a>
     </div>
     <nav class="ikc-toc" aria-label="On this page">
       <a href="#start-here">1. Plain-English intro</a>
@@ -158,7 +158,7 @@
           </div>
           <div class="ikc-pillar">
             <strong>3. AI-Agent Friendly &amp; Honest Speed Checks</strong>
-            <span>Hand any human developer or coding agent an IKC blueprint and a 157.0 KiB standalone verifier to port a speedup cleanly and benchmark it honestly.</span>
+            <span>Hand any human developer or coding agent an IKC blueprint and a 171.6 KiB standalone verifier to port a speedup cleanly and benchmark it honestly.</span>
           </div>
         </div>
         <p>You never have to adopt a framework or switch runtimes. Take just one C99 layout header, run the offline spill scanner in CI for peer engines like <strong>xe-serve</strong>, <strong>b-line</strong>, or <strong>llama.cpp</strong>, or combine all four layers.</p>
@@ -238,8 +238,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 160,810 bytes (157.0 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>f49dcf03cbaeba0e9d846684067f6c3ee09312ec4d6031da19f4c242aa72aa2b</code></p>
+          <strong>ikc.pyz · 175,709 bytes (171.6 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>5ee54e01ce7509fa3fbbfe7687967008da847ada84e2f6d1b12b56e09bbcabef</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -382,7 +382,7 @@ python3 ikc.pyz audit-pack --dir my_pack --sarif ikc-numerics.sarif --badge ikc-
       <span class="tag">Wave Q3 Headline Proof · Dual-Vendor Silicon + Fail-Closed Container</span>
       <p><strong>7/7 golden cases (37 <code>.bin</code> files, 383,456 B, SHA-256 verified)</strong> pass all 4 tolerance profiles (<code>strict_fp32_same_vendor</code>, <code>xe2_dpas</code>, <code>rdna4_wmma</code>, <code>cuda_mma_sm75</code>) on <strong>both</strong> live GPUs (0 NaN/Inf, <code>bad_count=0</code>, <strong>139.10–144.96 dB SQNR</strong> vs FP64 golden, <code>&lt;= 0.0070×</code> of strict bound). Direct B70 vs RX 9060 XT outputs are only <strong>19.9%–31.2% bitwise equal</strong> — a live example of the cross-vendor non-bit-exactness described in <code>arXiv:2612.37941</code> — yet overall error stays at <strong><code>rel_l2 = 9.48e-08 – 1.49e-07</code> (136.56–140.46 dB SQNR)</strong>. Plus <strong>51/51 (100.0%)</strong> clean production <code>gfx1200</code> HSACOs pass <code>ikc.pyz scan --profile amd-rocm --json</code> with 0 spills, 0 B scratch, and 0 <code>scratch_*</code> ops.</p>
     </div>
-    <p class="ikc-sha">Vector pack <code>ikc_cross_vendor_vectors.tar.gz</code> (418,485 B) SHA-256:<br><code>899b1c3732d8c673857343e05ffa027c34c2cb0cc1ff9ad96b3f85e877f6958e</code><br>Current live <code>ikc/ikc.pyz</code> (<strong>160,810 B</strong> / 157.0 KiB, v2.0.0 + <code>NUM001–NUM006</code>) SHA-256:<br><code>f49dcf03cbaeba0e9d846684067f6c3ee09312ec4d6031da19f4c242aa72aa2b</code><br><small><em>Historical note:</em> Wave Q3 originally ran against the pre-<code>NUM001–NUM006</code> bundle snapshot (147,051 B).</small></p>
+    <p class="ikc-sha">Vector pack <code>ikc_cross_vendor_vectors.tar.gz</code> (418,485 B) SHA-256:<br><code>899b1c3732d8c673857343e05ffa027c34c2cb0cc1ff9ad96b3f85e877f6958e</code><br>Current live <code>ikc/ikc.pyz</code> (<strong>175,709 B</strong> / 171.6 KiB, v2.0.0 + <code>NUM001–NUM006</code> + <code>IKC006–IKC007</code> + <code>apple-metal</code> + <code>init</code>) SHA-256:<br><code>5ee54e01ce7509fa3fbbfe7687967008da847ada84e2f6d1b12b56e09bbcabef</code><br><small><em>Historical note:</em> Wave Q3 originally ran against the pre-<code>NUM001–NUM006</code> bundle snapshot (147,051 B).</small></p>
     <div class="ikc-table-wrap">
       <table class="ikc-table">
         <thead>

@@ -49,6 +49,7 @@ jobs:
           python3 -B -m unittest \
             arcane/tests/test_audit_xe2_pack.py \
             arcane/tests/test_ikc_v2_sdk_and_sarif.py \
+            tools/test_k13_suite.py \
             arcane/tests/test_gguf_security_preflight.py \
             arcane/tests/test_api_conformance_2027.py \
             arcane/tests/test_preserve_thinking_default.py \

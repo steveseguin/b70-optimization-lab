@@ -1,0 +1,12 @@
+{
+  "schema": "ikc.profile.v1",
+  "profile_id": "apple-metal",
+  "default": false,
+  "status": "offline-static-only",
+  "register_gates": false,
+  "description": "Offline Apple Metal compiler log and metadata scanner (fastMathEnabled, fnuz reject, threadgroup memory budget)",
+  "backend_caps": {
+    "spill_bytes": true,
+    "threadgroup_bytes": true
+  }
+}
