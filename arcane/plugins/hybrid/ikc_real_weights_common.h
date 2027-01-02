@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define IKC_REAL_MANIFEST_MAGIC   UINT32_C(0x57524B49) /* "IKRW" */
-#define IKC_REAL_MANIFEST_VERSION UINT32_C(1)
+#define IKC_REAL_MANIFEST_VERSION UINT32_C(2)
 #define IKC_STAGE_MODE_REAL_TF    UINT32_C(2)
 #define IKC_REAL_LAYOUT_TAG       UINT32_C(0x5245414C) /* "REAL" */
 
@@ -26,6 +26,8 @@ extern "C" {
 /* GGML tensor type IDs supported for real GGUF execution */
 #define IKC_GGML_TYPE_F32   UINT32_C(0)
 #define IKC_GGML_TYPE_F16   UINT32_C(1)
+#define IKC_GGML_TYPE_Q5_0  UINT32_C(6) /* 22 bytes / 32 elems: F16 d + uint32 qh + uint8 qs[16] */
+#define IKC_GGML_TYPE_Q5_1  UINT32_C(7) /* 24 bytes / 32 elems: F16 d + F16 m + uint32 qh + uint8 qs[16] */
 #define IKC_GGML_TYPE_Q8_0  UINT32_C(8)
 #define IKC_GGML_TYPE_Q4_K  UINT32_C(12)
 #define IKC_GGML_TYPE_Q6_K  UINT32_C(14)
@@ -47,11 +49,13 @@ typedef struct IkcRealLayerDesc {
     IkcRealTensorDesc bk;        /* optional F32 [kv_dim], or data=NULL,bytes=0 */
     IkcRealTensorDesc wv;        /* [kv_dim, hidden] */
     IkcRealTensorDesc bv;        /* optional F32 [kv_dim], or data=NULL,bytes=0 */
-    IkcRealTensorDesc wo;        /* [hidden, hidden] */
-    IkcRealTensorDesc ffn_norm;  /* F32 [hidden] */
-    IkcRealTensorDesc w_gate;    /* [ffn_dim, hidden] */
-    IkcRealTensorDesc w_up;      /* [ffn_dim, hidden] */
-    IkcRealTensorDesc w_down;    /* [hidden, ffn_dim] */
+    IkcRealTensorDesc wo;           /* [hidden, hidden] */
+    IkcRealTensorDesc ffn_norm;     /* F32 [hidden] */
+    IkcRealTensorDesc w_gate;       /* [ffn_dim, hidden] */
+    IkcRealTensorDesc w_up;         /* [ffn_dim, hidden] */
+    IkcRealTensorDesc w_down;       /* [hidden, ffn_dim] */
+    IkcRealTensorDesc attn_q_norm;  /* optional F32 [head_dim] (Qwen3), or data=NULL,bytes=0 */
+    IkcRealTensorDesc attn_k_norm;  /* optional F32 [head_dim] (Qwen3), or data=NULL,bytes=0 */
 } IkcRealLayerDesc;
 
 typedef struct IkcRealWeightManifest {
@@ -85,6 +89,18 @@ static inline int ikc_real_row_bytes(uint32_t ggml_type, uint32_t cols, size_t *
         if (c > SIZE_MAX / 2u) return 0;
         *out = c * 2u;
         return 1;
+    case IKC_GGML_TYPE_Q5_0:
+        if (cols % 32u != 0u) return 0;
+        blocks = c / 32u;
+        if (blocks > SIZE_MAX / 22u) return 0;
+        *out = blocks * 22u;
+        return 1;
+    case IKC_GGML_TYPE_Q5_1:
+        if (cols % 32u != 0u) return 0;
+        blocks = c / 32u;
+        if (blocks > SIZE_MAX / 24u) return 0;
+        *out = blocks * 24u;
+        return 1;
     case IKC_GGML_TYPE_Q8_0:
         if (cols % 32u != 0u) return 0;
         blocks = c / 32u;
@@ -117,6 +133,7 @@ static inline int ikc_real_tensor_valid(const IkcRealTensorDesc *t, uint32_t row
     if (f32_only) {
         if (t->ggml_type != IKC_GGML_TYPE_F32) return 0;
     } else if (t->ggml_type != IKC_GGML_TYPE_F32 && t->ggml_type != IKC_GGML_TYPE_F16 &&
+               t->ggml_type != IKC_GGML_TYPE_Q5_0 && t->ggml_type != IKC_GGML_TYPE_Q5_1 &&
                t->ggml_type != IKC_GGML_TYPE_Q8_0 && t->ggml_type != IKC_GGML_TYPE_Q4_K &&
                t->ggml_type != IKC_GGML_TYPE_Q6_K) {
         return 0;
@@ -133,6 +150,69 @@ static inline int ikc_real_opt_bias_valid(const IkcRealTensorDesc *t, uint32_t l
     if (t->ggml_type != IKC_GGML_TYPE_F32) return 0;
     if (!((t->rows == 1u && t->cols == len) || (t->rows == len && t->cols == 1u))) return 0;
     return t->bytes == (uint64_t)len * (uint64_t)sizeof(float);
+}
+
+static inline int ikc_real_opt_norm_valid(const IkcRealTensorDesc *t, uint32_t len) {
+    return ikc_real_opt_bias_valid(t, len);
+}
+
+/* Exact binary16 -> binary32 conversion via IEEE-754 bit manipulation. */
+static inline float ikc_real_fp16_to_float(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    float out;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            int shift = 0;
+            while ((m & 0x400u) == 0u) { m <<= 1; ++shift; }
+            m &= 0x3FFu;
+            bits = s | ((uint32_t)(127 - 14 - shift) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+        if (m) bits |= 0x00400000u;
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/* Dequantize one 22-byte Q5_0 block (32 elems) into w[0..31]. */
+static inline void ikc_real_dequant_q5_0(const uint8_t *blk, float w[32]) {
+    uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+    uint32_t qh = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8) |
+                  ((uint32_t)blk[4] << 16) | ((uint32_t)blk[5] << 24);
+    float d = ikc_real_fp16_to_float(dh);
+    const uint8_t *qs = blk + 6u;
+    uint32_t j;
+    for (j = 0; j < 16u; ++j) {
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+        w[j]      = d * (float)((int)((qs[j] & 15u) | xh0) - 16);
+        w[j + 16] = d * (float)((int)((qs[j] >> 4u) | xh1) - 16);
+    }
+}
+
+/* Dequantize one 24-byte Q5_1 block (32 elems) into w[0..31]. */
+static inline void ikc_real_dequant_q5_1(const uint8_t *blk, float w[32]) {
+    uint16_t dh = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+    uint16_t mh = (uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8));
+    uint32_t qh = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) |
+                  ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+    float d = ikc_real_fp16_to_float(dh), m = ikc_real_fp16_to_float(mh);
+    const uint8_t *qs = blk + 8u;
+    uint32_t j;
+    for (j = 0; j < 16u; ++j) {
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+        w[j]      = d * (float)((qs[j] & 15u) | xh0) + m;
+        w[j + 16] = d * (float)((qs[j] >> 4u) | xh1) + m;
+    }
 }
 
 /* Positive finite IEEE-754 float: +subnormals and +normals only (no 0, -0, inf, NaN). */

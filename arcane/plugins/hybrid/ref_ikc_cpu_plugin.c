@@ -193,8 +193,10 @@ static IkcRealTensorDesc *real_slot(IkcRealLayerDesc *L, unsigned idx) {
     case 8: return &L->ffn_norm;
     case 9: return &L->w_gate;
     case 10: return &L->w_up;
-    default: return &L->w_down;
-    }
+    case 11: return &L->w_down;
+    case 12: return &L->attn_q_norm;
+    default: return &L->attn_k_norm;
+}
 }
 
 static void free_object(Object *o) {
@@ -209,7 +211,7 @@ static void free_object(Object *o) {
     if (o->real_layers) {
         for (i = 0; i < o->real_layer_count; ++i) {
             unsigned j;
-            for (j = 0; j < 12u; ++j)
+            for (j = 0; j < 14u; ++j)
                 free((void *)real_slot(&o->real_layers[i], j)->data);
         }
         free(o->real_layers);
@@ -420,7 +422,8 @@ static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
     return (t->rows == 1u && t->cols == hidden) || (t->rows == hidden && t->cols == 1u);
 }
 
-static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn) {
+static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn,
+                            uint32_t head_dim) {
     return real_norm_valid(&L->attn_norm, H) &&
            ikc_real_tensor_valid(&L->wq, H, H, 0) &&
            ikc_real_opt_bias_valid(&L->bq, H) &&
@@ -432,12 +435,14 @@ static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_d
            real_norm_valid(&L->ffn_norm, H) &&
            ikc_real_tensor_valid(&L->w_gate, ffn, H, 0) &&
            ikc_real_tensor_valid(&L->w_up, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_down, H, ffn, 0);
+           ikc_real_tensor_valid(&L->w_down, H, ffn, 0) &&
+           ikc_real_opt_norm_valid(&L->attn_q_norm, head_dim) &&
+           ikc_real_opt_norm_valid(&L->attn_k_norm, head_dim);
 }
 
 static int real_layer_host_ranges_valid(const IkcRealLayerDesc *L) {
     unsigned j;
-    for (j = 0; j < 12u; ++j) {
+    for (j = 0; j < 14u; ++j) {
         const IkcRealTensorDesc *t = real_slot((IkcRealLayerDesc *)L, j);
         if (t->data && !valid_host_range(t->data, t->bytes)) return 0;
     }
@@ -879,11 +884,11 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         }
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *L = &rm.layers[i];
-            if (!real_layer_valid(L, H, kv_dim, ffn) || !real_layer_host_ranges_valid(L)) {
+            if (!real_layer_valid(L, H, kv_dim, ffn, d->head_dim) || !real_layer_host_ranges_valid(L)) {
                 free_object(o);
                 FAIL(ARC_INVALID, "invalid IKRW tensor descriptor");
             }
-            for (j = 0; j < 12u; ++j) {
+            for (j = 0; j < 14u; ++j) {
                 uint64_t tb = real_slot((IkcRealLayerDesc *)L, j)->bytes;
                 if (real_slot((IkcRealLayerDesc *)L, j)->data) {
                     if (tb > UINT64_MAX - wbytes) { free_object(o); FAIL(ARC_OOM, "IKRW byte overflow"); }
@@ -909,7 +914,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
             const IkcRealLayerDesc *src = &rm.layers[i];
             IkcRealLayerDesc *dst_layer = &o->real_layers[i];
             memset(dst_layer, 0, sizeof(*dst_layer));
-            for (j = 0; j < 12u; ++j) {
+            for (j = 0; j < 14u; ++j) {
                 const IkcRealTensorDesc *src_t = real_slot((IkcRealLayerDesc *)src, j);
                 IkcRealTensorDesc tmp = *src_t;
                 IkcRealTensorDesc *dst = real_slot(dst_layer, j);
@@ -1216,7 +1221,7 @@ static int cpu_transformer_forward(Object *o, Object *pool, float *x, uint32_t r
     return 1;
 }
 
-/* Sequential non-FMA FP32 matvec over GGML F32/F16/Q8_0/Q4_K/Q6_K rows. */
+/* Sequential non-FMA FP32 matvec over GGML F32/F16/Q5_0/Q5_1/Q8_0/Q4_K/Q6_K rows. */
 static void real_matvec_cpu(const IkcRealTensorDesc *t, const float *in, float *out,
                             uint32_t rows, uint32_t n_out, uint32_t k_in) {
     uint32_t r, n, k;
@@ -1249,6 +1254,32 @@ static void real_matvec_cpu(const IkcRealTensorDesc *t, const float *in, float *
                         uint32_t idx = b * 32u + j;
                         float w = d * (float)qs[j];
                         acc += w * xr[idx];
+                    }
+                }
+            } else if (t->ggml_type == IKC_GGML_TYPE_Q5_0) {
+                size_t rb = ((size_t)k_in / 32u) * 22u;
+                const uint8_t *row_w = (const uint8_t *)t->data + (size_t)n * rb;
+                uint32_t b;
+                for (b = 0; b < k_in / 32u; ++b) {
+                    float w[32];
+                    uint32_t j;
+                    ikc_real_dequant_q5_0(row_w + (size_t)b * 22u, w);
+                    for (j = 0; j < 32u; ++j) {
+                        uint32_t idx = b * 32u + j;
+                        acc += w[j] * xr[idx];
+                    }
+                }
+            } else if (t->ggml_type == IKC_GGML_TYPE_Q5_1) {
+                size_t rb = ((size_t)k_in / 32u) * 24u;
+                const uint8_t *row_w = (const uint8_t *)t->data + (size_t)n * rb;
+                uint32_t b;
+                for (b = 0; b < k_in / 32u; ++b) {
+                    float w[32];
+                    uint32_t j;
+                    ikc_real_dequant_q5_1(row_w + (size_t)b * 24u, w);
+                    for (j = 0; j < 32u; ++j) {
+                        uint32_t idx = b * 32u + j;
+                        acc += w[j] * xr[idx];
                     }
                 }
             } else if (t->ggml_type == IKC_GGML_TYPE_Q4_K) {
@@ -1327,6 +1358,34 @@ static int cpu_real_forward(Object *o, Object *pool, float *x, uint32_t rows,
         real_add_bias_cpu(q, &L->bq, rows, H);
         real_add_bias_cpu(k, &L->bk, rows, kv_dim);
         real_add_bias_cpu(v, &L->bv, rows, kv_dim);
+
+        /* 2b. Optional Qwen3 per-head QK RMSNorm (before RoPE) */
+        if (L->attn_q_norm.data) {
+            const float *w = (const float *)L->attn_q_norm.data;
+            for (r = 0; r < rows; ++r) {
+                for (h = 0; h < n_heads; ++h) {
+                    float *vh = q + (size_t)r * H + (size_t)h * hd;
+                    float ms = 0.0f, inv;
+                    for (c = 0; c < hd; ++c) ms += vh[c] * vh[c];
+                    ms = ms / (float)hd;
+                    inv = 1.0f / sqrtf(ms + o->rms_eps);
+                    for (c = 0; c < hd; ++c) vh[c] = (vh[c] * inv) * w[c];
+                }
+            }
+        }
+        if (L->attn_k_norm.data) {
+            const float *w = (const float *)L->attn_k_norm.data;
+            for (r = 0; r < rows; ++r) {
+                for (h = 0; h < kv_heads; ++h) {
+                    float *vh = k + (size_t)r * kv_dim + (size_t)h * hd;
+                    float ms = 0.0f, inv;
+                    for (c = 0; c < hd; ++c) ms += vh[c] * vh[c];
+                    ms = ms / (float)hd;
+                    inv = 1.0f / sqrtf(ms + o->rms_eps);
+                    for (c = 0; c < hd; ++c) vh[c] = (vh[c] * inv) * w[c];
+                }
+            }
+        }
 
         /* 3. RoPE on Q and K */
         for (r = 0; r < rows; ++r) {

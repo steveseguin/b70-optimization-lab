@@ -9,6 +9,13 @@
 #include "ikc_q6_k_common.h"
 #include "arcane_pp_planner.hpp"
 
+#ifndef IKC_GGML_TYPE_Q5_0
+#define IKC_GGML_TYPE_Q5_0 UINT32_C(6)
+#endif
+#ifndef IKC_GGML_TYPE_Q5_1
+#define IKC_GGML_TYPE_Q5_1 UINT32_C(7)
+#endif
+
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -621,13 +628,15 @@ private:
         specials_ = std::move(o.specials_); special_ids_ = std::move(o.special_ids_);
     }
 
-    static std::array<const IkcRealTensorDesc*, 12> layer_tensors(const IkcRealLayerDesc& d) {
+    static std::array<const IkcRealTensorDesc*, 14> layer_tensors(const IkcRealLayerDesc& d) {
         return {&d.attn_norm, &d.wq, &d.bq, &d.wk, &d.bk, &d.wv, &d.bv,
-                &d.wo, &d.ffn_norm, &d.w_gate, &d.w_up, &d.w_down};
+                &d.wo, &d.ffn_norm, &d.w_gate, &d.w_up, &d.w_down,
+                &d.attn_q_norm, &d.attn_k_norm};
     }
 
     static bool supported_type(uint32_t t) {
-        return t == IKC_GGML_TYPE_F32 || t == IKC_GGML_TYPE_F16 || t == IKC_GGML_TYPE_Q8_0 ||
+        return t == IKC_GGML_TYPE_F32 || t == IKC_GGML_TYPE_F16 || t == IKC_GGML_TYPE_Q5_0 ||
+               t == IKC_GGML_TYPE_Q5_1 || t == IKC_GGML_TYPE_Q8_0 ||
                t == IKC_GGML_TYPE_Q4_K || t == IKC_GGML_TYPE_Q6_K;
     }
 
@@ -813,7 +822,8 @@ private:
 
         // Model metadata fields.
         arch_ = m_str_.count("general.architecture") ? m_str_.at("general.architecture") : "";
-        if (arch_.empty()) throw std::runtime_error("GGUF missing general.architecture");
+        if (arch_ != "llama" && arch_ != "qwen2" && arch_ != "qwen3")
+            throw std::runtime_error("GGUF unsupported or missing general.architecture: " + arch_);
         model_name_ = m_str_.count("general.name") ? m_str_.at("general.name") : arch_;
         const std::string p = arch_ + ".";
 
@@ -830,8 +840,10 @@ private:
         n_kv_heads_ = m_int_.count(p + "attention.head_count_kv")
                           ? need_u32(p + "attention.head_count_kv") : n_heads_;
         if (hidden_ % n_heads_ != 0u) throw std::runtime_error("GGUF hidden not divisible by head_count");
-        head_dim_ = m_int_.count(p + "attention.head_dim") ? need_u32(p + "attention.head_dim")
-                                                           : (hidden_ / n_heads_);
+        head_dim_ = m_int_.count(p + "attention.key_length")
+                        ? need_u32(p + "attention.key_length")
+                        : (m_int_.count(p + "attention.head_dim")
+                               ? need_u32(p + "attention.head_dim") : (hidden_ / n_heads_));
         if (head_dim_ == 0u || (head_dim_ % 2u) != 0u || uint64_t{n_heads_} * head_dim_ != hidden_)
             throw std::runtime_error("GGUF invalid head_dim");
         if (n_kv_heads_ == 0u || n_heads_ % n_kv_heads_ != 0u)
@@ -845,8 +857,9 @@ private:
             return v;
         };
         rms_eps_ = get_flt(p + "attention.layer_norm_rms_epsilon", 1e-5f);
-        rope_theta_ = get_flt(p + "rope.freq_base", 10000.0f);
-        rope_neox_ = (arch_ == "qwen2");
+        rope_theta_ = get_flt(p + "rope.freq_base",
+                              (arch_ == "qwen2" || arch_ == "qwen3") ? 1000000.0f : 10000.0f);
+        rope_neox_ = (arch_ == "qwen2" || arch_ == "qwen3");
         tokenizer_model_ = m_str_.count("tokenizer.ggml.model") ? m_str_.at("tokenizer.ggml.model") : "";
         add_bos_ = m_int_.count("tokenizer.ggml.add_bos_token") ? (m_int_.at("tokenizer.ggml.add_bos_token") != 0) : false;
 
@@ -894,6 +907,10 @@ private:
             d.w_gate = required_tensor(b + "ffn_gate.weight");
             d.w_up = required_tensor(b + "ffn_up.weight");
             d.w_down = required_tensor(b + "ffn_down.weight");
+            d.attn_q_norm = (arch_ == "qwen3") ? required_tensor(b + "attn_q_norm.weight")
+                                              : optional_bias(b + "attn_q_norm.weight");
+            d.attn_k_norm = (arch_ == "qwen3") ? required_tensor(b + "attn_k_norm.weight")
+                                              : optional_bias(b + "attn_k_norm.weight");
 
             expect_1d_f32(d.attn_norm, hidden_, "attn_norm.weight");
             expect_1d_f32(d.ffn_norm, hidden_, "ffn_norm.weight");
@@ -907,6 +924,12 @@ private:
             if (!ikc_real_opt_bias_valid(&d.bq, hidden_) || !ikc_real_opt_bias_valid(&d.bk, kv_dim) ||
                 !ikc_real_opt_bias_valid(&d.bv, kv_dim))
                 throw std::runtime_error("GGUF invalid attention bias tensor");
+            if (d.attn_q_norm.data) expect_1d_f32(d.attn_q_norm, head_dim_, "attn_q_norm.weight");
+            else if (d.attn_q_norm.bytes != 0u)
+                throw std::runtime_error("GGUF invalid attn_q_norm tensor");
+            if (d.attn_k_norm.data) expect_1d_f32(d.attn_k_norm, head_dim_, "attn_k_norm.weight");
+            else if (d.attn_k_norm.bytes != 0u)
+                throw std::runtime_error("GGUF invalid attn_k_norm tensor");
 
             for (const IkcRealTensorDesc* t : layer_tensors(d)) {
                 if (t->data && !supported_type(t->ggml_type))
@@ -930,6 +953,41 @@ private:
             case IKC_GGML_TYPE_F16: {
                 for (uint32_t i = 0; i < cols; ++i) {
                     out[i] = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(src + i * 2u));
+                }
+                return;
+            }
+            case IKC_GGML_TYPE_Q5_0: {
+                const uint32_t blocks = cols / 32u;
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const uint8_t* blk = src + b * 22u;
+                    const float d = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk));
+                    const uint32_t qh = gguf_detail::rd_u32(blk + 2);
+                    const uint8_t* qs = blk + 6;
+                    float* o = out + b * 32u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                        const uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+                        o[j] = d * static_cast<float>(static_cast<int>((qs[j] & 15u) | xh0) - 16);
+                        o[j + 16u] = d * static_cast<float>(static_cast<int>((qs[j] >> 4) | xh1) - 16);
+                    }
+                }
+                return;
+            }
+            case IKC_GGML_TYPE_Q5_1: {
+                const uint32_t blocks = cols / 32u;
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const uint8_t* blk = src + b * 24u;
+                    const float d = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk));
+                    const float m = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk + 2));
+                    const uint32_t qh = gguf_detail::rd_u32(blk + 4);
+                    const uint8_t* qs = blk + 8;
+                    float* o = out + b * 32u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                        const uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+                        o[j] = d * static_cast<float>((qs[j] & 15u) | xh0) + m;
+                        o[j + 16u] = d * static_cast<float>((qs[j] >> 4) | xh1) + m;
+                    }
                 }
                 return;
             }
@@ -988,6 +1046,45 @@ private:
                     acc += w * x[k];
                 }
                 break;
+            case IKC_GGML_TYPE_Q5_0: {
+                const uint32_t blocks = cols / 32u;
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const uint8_t* blk = src + b * 22u;
+                    const float d = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk));
+                    const uint32_t qh = gguf_detail::rd_u32(blk + 2);
+                    const uint8_t* qs = blk + 6;
+                    const uint32_t k0 = b * 32u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                        const uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+                        const float w0 = d * static_cast<float>(static_cast<int>((qs[j] & 15u) | xh0) - 16);
+                        const float w1 = d * static_cast<float>(static_cast<int>((qs[j] >> 4) | xh1) - 16);
+                        acc += w0 * x[k0 + j];
+                        acc += w1 * x[k0 + 16u + j];
+                    }
+                }
+                break;
+            }
+            case IKC_GGML_TYPE_Q5_1: {
+                const uint32_t blocks = cols / 32u;
+                for (uint32_t b = 0; b < blocks; ++b) {
+                    const uint8_t* blk = src + b * 24u;
+                    const float d = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk));
+                    const float m = ikc_q4_k_fp16_to_fp32(gguf_detail::rd_u16(blk + 2));
+                    const uint32_t qh = gguf_detail::rd_u32(blk + 4);
+                    const uint8_t* qs = blk + 8;
+                    const uint32_t k0 = b * 32u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+                        const uint32_t xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+                        const float w0 = d * static_cast<float>((qs[j] & 15u) | xh0) + m;
+                        const float w1 = d * static_cast<float>((qs[j] >> 4) | xh1) + m;
+                        acc += w0 * x[k0 + j];
+                        acc += w1 * x[k0 + 16u + j];
+                    }
+                }
+                break;
+            }
             case IKC_GGML_TYPE_Q8_0: {
                 const uint32_t blocks = cols / 32u;
                 for (uint32_t b = 0; b < blocks; ++b) {

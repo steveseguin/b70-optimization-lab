@@ -122,7 +122,7 @@ typedef struct Object {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel kernels[24];
+    cl_kernel kernels[32];
     uint32_t n_kernels;
     cl_event event;
     uint64_t waited_ns;
@@ -142,6 +142,7 @@ enum {
     K_Q8_MV = 0, K_Q4_FWD, K_Q6_FWD, K_Q4_MV, K_Q6_MV,
     K_TF_RMSNORM, K_TF_ROPE, K_TF_KV_STORE, K_TF_GQA, K_TF_SWIGLU, K_TF_RESID,
     K_REAL_Q8_MV, K_REAL_F16_MV, K_REAL_F32_MV, K_REAL_ADD_BIAS, K_REAL_RMSNORM, K_REAL_ROPE,
+    K_REAL_Q5_0_MV, K_REAL_Q5_1_MV, K_REAL_Q4_K_MV, K_REAL_Q6_K_MV, K_REAL_QK_NORM,
     K_TOTAL
 };
 
@@ -717,69 +718,230 @@ static const char kernel_source[] =
 "    x[i] = x[i] + delta[i];\n"
 "}\n"
 "\n"
+/* IKRW (mode 2) workgroup-reduction matvec kernels. Launched 2D with
+ * global = {64, rows * out_rows}, local = {64, 1}; one WG of 64 lanes per output. */
 "__kernel void ikc_real_matvec_q8_0(__global const uchar *packed,\n"
 "                                  __global const float *x, __global float *y,\n"
 "                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    const uint idx = get_global_id(0);\n"
-"    const uint total = rows * out_rows;\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
 "    const uint blocks_per_row = in_cols / 32u;\n"
-"    uint r, b, j;\n"
-"    const __global uchar *row_w;\n"
-"    const __global float *xr;\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 34u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
 "    float acc = 0.0f;\n"
-"    if (idx >= total) return;\n"
-"    r = idx / out_rows;\n"
-"    row_w = packed + (size_t)(idx % out_rows) * (size_t)blocks_per_row * 34u;\n"
-"    xr = x + (size_t)r * in_cols;\n"
-"    for (b = 0u; b < blocks_per_row; ++b) {\n"
-"        const __global uchar *blk = row_w + (size_t)b * 34u;\n"
+"    (void)rows;\n"
+"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
 "        const __global char *qs = (const __global char *)(blk + 2u);\n"
 "        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"        for (j = 0u; j < 32u; ++j) {\n"
-"            uint k = b * 32u + j;\n"
+"        for (uint j = 0u; j < 32u; ++j) {\n"
 "            float w = d * (float)qs[j];\n"
-"            acc += w * xr[k];\n"
+"            acc += w * xr[sb * 32u + j];\n"
 "        }\n"
 "    }\n"
-"    y[idx] = acc;\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_matvec_q5_0(__global const uchar *packed,\n"
+"                                  __global const float *x, __global float *y,\n"
+"                                  uint out_rows, uint in_cols, uint rows) {\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 22u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 22u;\n"
+"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
+"        const __global uchar *qs = blk + 6u;\n"
+"        for (uint j = 0u; j < 16u; ++j) {\n"
+"            uint xh0 = ((qh >> j) & 1u) << 4u;\n"
+"            uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
+"            float w0 = d * (float)((int)((qs[j] & 15u) | xh0) - 16);\n"
+"            float w1 = d * (float)((int)((qs[j] >> 4u) | xh1) - 16);\n"
+"            acc += w0 * xr[sb * 32u + j];\n"
+"            acc += w1 * xr[sb * 32u + j + 16u];\n"
+"        }\n"
+"    }\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_matvec_q5_1(__global const uchar *packed,\n"
+"                                  __global const float *x, __global float *y,\n"
+"                                  uint out_rows, uint in_cols, uint rows) {\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 24u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 24u;\n"
+"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"        float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
+"        const __global uchar *qs = blk + 8u;\n"
+"        for (uint j = 0u; j < 16u; ++j) {\n"
+"            uint xh0 = ((qh >> j) & 1u) << 4u;\n"
+"            uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
+"            float w0 = d * (float)((qs[j] & 15u) | xh0) + m;\n"
+"            float w1 = d * (float)((qs[j] >> 4u) | xh1) + m;\n"
+"            acc += w0 * xr[sb * 32u + j];\n"
+"            acc += w1 * xr[sb * 32u + j + 16u];\n"
+"        }\n"
+"    }\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_matvec_q4_k(__global const uchar *packed,\n"
+"                                  __global const float *x, __global float *y,\n"
+"                                  uint out_rows, uint in_cols, uint rows) {\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
+"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"        float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"        const __global uchar *sc = blk + 4u;\n"
+"        const __global uchar *qs = blk + 16u;\n"
+"        for (uint g = 0u; g < 8u; ++g) {\n"
+"            uint scale = g < 4u ? (sc[g] & 63u) : ((sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6u) << 4u));\n"
+"            uint mn = g < 4u ? (sc[g + 4u] & 63u) : ((sc[g + 4u] >> 4u) | ((sc[g] >> 6u) << 4u));\n"
+"            float a = d * (float)scale, b = dmin * (float)mn;\n"
+"            for (uint l = 0u; l < 32u; ++l) {\n"
+"                uint k = sb * 256u + g * 32u + l;\n"
+"                uint q = (qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;\n"
+"                float w = a * (float)q - b;\n"
+"                acc += w * xr[k];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_matvec_q6_k(__global const uchar *packed,\n"
+"                                  __global const float *x, __global float *y,\n"
+"                                  uint out_rows, uint in_cols, uint rows) {\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 210u;\n"
+"        float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
+"        for (uint j = 0u; j < 256u; ++j) {\n"
+"            float w = q6k_weight(blk, j, d);\n"
+"            acc += w * xr[sb * 256u + j];\n"
+"        }\n"
+"    }\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
 "}\n"
 "\n"
 "__kernel void ikc_real_matvec_f16(__global const uchar *packed,\n"
 "                                 __global const float *x, __global float *y,\n"
 "                                 uint out_rows, uint in_cols, uint rows) {\n"
-"    const uint idx = get_global_id(0);\n"
-"    const uint total = rows * out_rows;\n"
-"    uint r, k;\n"
-"    const __global uchar *row_w;\n"
-"    const __global float *xr;\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global uchar *row_w = packed + (size_t)n * (size_t)in_cols * 2u;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
 "    float acc = 0.0f;\n"
-"    if (idx >= total) return;\n"
-"    r = idx / out_rows;\n"
-"    row_w = packed + (size_t)(idx % out_rows) * (size_t)in_cols * 2u;\n"
-"    xr = x + (size_t)r * in_cols;\n"
-"    for (k = 0u; k < in_cols; ++k) {\n"
+"    (void)rows;\n"
+"    for (uint k = lid; k < in_cols; k += 64u) {\n"
 "        uint hb = (uint)row_w[2u * k] | ((uint)row_w[2u * k + 1u] << 8);\n"
 "        float w = decode_scale(hb);\n"
 "        acc += w * xr[k];\n"
 "    }\n"
-"    y[idx] = acc;\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
 "}\n"
 "\n"
 "__kernel void ikc_real_matvec_f32(__global const float *packed,\n"
 "                                 __global const float *x, __global float *y,\n"
 "                                 uint out_rows, uint in_cols, uint rows) {\n"
-"    const uint idx = get_global_id(0);\n"
-"    const uint total = rows * out_rows;\n"
-"    uint r, k;\n"
-"    const __global float *wrow;\n"
-"    const __global float *xr;\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
+"    const __global float *wrow = packed + (size_t)n * (size_t)in_cols;\n"
+"    const __global float *xr = x + (size_t)r * in_cols;\n"
 "    float acc = 0.0f;\n"
-"    if (idx >= total) return;\n"
-"    r = idx / out_rows;\n"
-"    wrow = packed + (size_t)(idx % out_rows) * (size_t)in_cols;\n"
-"    xr = x + (size_t)r * in_cols;\n"
-"    for (k = 0u; k < in_cols; ++k) acc += wrow[k] * xr[k];\n"
-"    y[idx] = acc;\n"
+"    (void)rows;\n"
+"    for (uint k = lid; k < in_cols; k += 64u) acc += wrow[k] * xr[k];\n"
+"    lsum[lid] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_qk_norm(__global float *buf, __global const float *w,\n"
+"                              uint stride, uint head_dim, uint heads,\n"
+"                              uint rows, float eps) {\n"
+"    uint idx = get_global_id(0), k;\n"
+"    if (idx >= rows * heads) return;\n"
+"    {\n"
+"        uint r = idx / heads, head = idx % heads;\n"
+"        __global float *v = buf + (size_t)r * (size_t)stride + (size_t)head * (size_t)head_dim;\n"
+"        float ms = 0.0f, inv;\n"
+"        for (k = 0u; k < head_dim; ++k) { float t = v[k]; ms += t * t; }\n"
+"        ms = ms / (float)head_dim;\n"
+"        inv = 1.0f / sqrt(ms + eps);\n"
+"        for (k = 0u; k < head_dim; ++k) v[k] = (v[k] * inv) * w[k];\n"
+"    }\n"
 "}\n"
 "\n"
 "__kernel void ikc_real_add_bias(__global float *buf, __global const float *bias,\n"
@@ -852,7 +1014,9 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_matvec", "ikc_q4_k_forward", "ikc_q6_k_forward", "ikc_q4_k_matvec", "ikc_q6_k_matvec",
     "ikc_tf_rmsnorm", "ikc_tf_rope", "ikc_tf_kv_store", "ikc_tf_gqa", "ikc_tf_swiglu",
     "ikc_tf_residual_add", "ikc_real_matvec_q8_0", "ikc_real_matvec_f16", "ikc_real_matvec_f32",
-    "ikc_real_add_bias", "ikc_real_rmsnorm", "ikc_real_rope"
+    "ikc_real_add_bias", "ikc_real_rmsnorm", "ikc_real_rope",
+    "ikc_real_matvec_q5_0", "ikc_real_matvec_q5_1", "ikc_real_matvec_q4_k",
+    "ikc_real_matvec_q6_k", "ikc_real_qk_norm"
 };
 
 static ArcStatus open_device(uint32_t index, ArcDevice *out) {
@@ -1258,8 +1422,10 @@ static IkcRealTensorDesc *real_slot(IkcRealLayerDesc *L, unsigned idx) {
     case 8: return &L->ffn_norm;
     case 9: return &L->w_gate;
     case 10: return &L->w_up;
-    default: return &L->w_down;
-    }
+    case 11: return &L->w_down;
+    case 12: return &L->attn_q_norm;
+    default: return &L->attn_k_norm;
+}
 }
 
 static int is_ikrw_desc(const ArcStageDesc *d) {
@@ -1277,7 +1443,8 @@ static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
     return (t->rows == 1u && t->cols == hidden) || (t->rows == hidden && t->cols == 1u);
 }
 
-static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn) {
+static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_dim, uint32_t ffn,
+                            uint32_t head_dim) {
     return real_norm_valid(&L->attn_norm, H) &&
            ikc_real_tensor_valid(&L->wq, H, H, 0) &&
            ikc_real_opt_bias_valid(&L->bq, H) &&
@@ -1289,12 +1456,14 @@ static int real_layer_valid(const IkcRealLayerDesc *L, uint32_t H, uint32_t kv_d
            real_norm_valid(&L->ffn_norm, H) &&
            ikc_real_tensor_valid(&L->w_gate, ffn, H, 0) &&
            ikc_real_tensor_valid(&L->w_up, ffn, H, 0) &&
-           ikc_real_tensor_valid(&L->w_down, H, ffn, 0);
+           ikc_real_tensor_valid(&L->w_down, H, ffn, 0) &&
+           ikc_real_opt_norm_valid(&L->attn_q_norm, head_dim) &&
+           ikc_real_opt_norm_valid(&L->attn_k_norm, head_dim);
 }
 
 static int real_layer_host_ranges_valid(const IkcRealLayerDesc *L) {
     unsigned j;
-    for (j = 0; j < 12u; ++j) {
+    for (j = 0; j < 14u; ++j) {
         const IkcRealTensorDesc *t = real_slot((IkcRealLayerDesc *)L, j);
         if (t->data && !valid_host_range(t->data, t->bytes)) return 0;
     }
@@ -1518,9 +1687,9 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
             FAIL(ARC_INVALID, "IKRW stage requires layer_count == stage layer count");
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *L = &rm.layers[i];
-            if (!real_layer_valid(L, H, kv_dim, ffn) || !real_layer_host_ranges_valid(L))
+            if (!real_layer_valid(L, H, kv_dim, ffn, d->head_dim) || !real_layer_host_ranges_valid(L))
                 FAIL(ARC_INVALID, "invalid IKRW tensor descriptor");
-            for (j = 0; j < 12u; ++j) {
+            for (j = 0; j < 14u; ++j) {
                 const IkcRealTensorDesc *ts = real_slot((IkcRealLayerDesc *)L, j);
                 if (ts->data) {
                     if (ts->bytes > UINT64_MAX - wbytes) FAIL(ARC_OOM, "IKRW weight bytes overflow");
@@ -1551,7 +1720,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         o->real_flags = rm.flags;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
-        o->layers = calloc((size_t)count * 12u, sizeof(cl_mem));
+        o->layers = calloc((size_t)count * 14u, sizeof(cl_mem));
         o->scratch = calloc(7u, sizeof(cl_mem));
         o->real_layers = calloc((size_t)count, sizeof(IkcRealLayerDesc));
         if (!o->layers || !o->scratch || !o->real_layers) {
@@ -1561,7 +1730,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         /* Upload weights/norms first, then scratch, so dispose releases in strict reverse order. */
         for (i = 0; i < count; ++i) {
             o->real_layers[i] = rm.layers[i];
-            for (j = 0; j < 12u; ++j) {
+            for (j = 0; j < 14u; ++j) {
                 IkcRealTensorDesc *dst = real_slot(&o->real_layers[i], j);
                 if (dst->data) {
                     cl_mem cm = cl.CreateBuffer(owner->context,
@@ -1900,13 +2069,21 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         cl_mem wm_ = (cl_mem)td_->data, inm_ = (INM), outm_ = (OUTM); \
         cl_uint nout_ = (NOUT), kin_ = (KIN); \
         kern = o->owner->kernels[gt_ == IKC_GGML_TYPE_Q8_0 ? K_REAL_Q8_MV : \
+                                gt_ == IKC_GGML_TYPE_Q5_0 ? K_REAL_Q5_0_MV : \
+                                gt_ == IKC_GGML_TYPE_Q5_1 ? K_REAL_Q5_1_MV : \
                                 gt_ == IKC_GGML_TYPE_F16 ? K_REAL_F16_MV : \
                                 gt_ == IKC_GGML_TYPE_F32 ? K_REAL_F32_MV : \
-                                gt_ == IKC_GGML_TYPE_Q4_K ? K_Q4_MV : K_Q6_MV]; \
+                                gt_ == IKC_GGML_TYPE_Q4_K ? K_REAL_Q4_K_MV : K_REAL_Q6_K_MV]; \
         KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); \
         KARG(kern, 3, nout_); KARG(kern, 4, kin_); KARG(kern, 5, rows_u); \
         SETERR(); \
-        RUN1(kern, (size_t)nout_ * rows_u); \
+        { \
+            size_t _g2[2], _l2[2]; \
+            _g2[0] = 64u; _g2[1] = (size_t)nout_ * (size_t)rows_u; \
+            _l2[0] = 64u; _l2[1] = 1u; \
+            if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g2, _l2, 0, NULL, NULL); \
+            if (rc) return driver_error(rc, "IKRW matvec EnqueueNDRangeKernel"); \
+        } \
     } while (0)
 #define BIAS_RUN(BDESC, BUF, STRIDE) do { \
         const IkcRealTensorDesc *bd_ = (BDESC); \
@@ -1942,6 +2119,25 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         BIAS_RUN(&L->bq, sq, h_u);
         BIAS_RUN(&L->bk, sk, kv_dim_u);
         BIAS_RUN(&L->bv, sv, kv_dim_u);
+
+        /* 2b. Optional Qwen3 per-head QK RMSNorm (before RoPE) */
+        if (L->attn_q_norm.data) {
+            cl_mem qn = (cl_mem)L->attn_q_norm.data;
+            cl_uint n_heads_u = n_heads;
+            kern = o->owner->kernels[K_REAL_QK_NORM];
+            KARG(kern, 0, sq); KARG(kern, 1, qn); KARG(kern, 2, h_u); KARG(kern, 3, hd_u);
+            KARG(kern, 4, n_heads_u); KARG(kern, 5, rows_u); KARG(kern, 6, eps_f);
+            SETERR();
+            RUN1(kern, (size_t)rows * n_heads);
+        }
+        if (L->attn_k_norm.data) {
+            cl_mem kn = (cl_mem)L->attn_k_norm.data;
+            kern = o->owner->kernels[K_REAL_QK_NORM];
+            KARG(kern, 0, sk); KARG(kern, 1, kn); KARG(kern, 2, kv_dim_u); KARG(kern, 3, hd_u);
+            KARG(kern, 4, kv_heads_u); KARG(kern, 5, rows_u); KARG(kern, 6, eps_f);
+            SETERR();
+            RUN1(kern, (size_t)rows * kv_heads);
+        }
 
         /* 3. RoPE on Q and K */
         kern = o->owner->kernels[K_REAL_ROPE];

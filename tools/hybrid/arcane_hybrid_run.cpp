@@ -680,7 +680,7 @@ struct Report {
     uint32_t n_layers = 0, hidden = 0, ffn_dim = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0, vocab_size = 0;
     uint32_t ctx = 0, max_tokens = 0, split_layers = 0;
     float rms_eps = 0.0f, rope_theta = 0.0f;
-    bool rope_neox = false, two_stage = false, chat = false, ignore_eos = false;
+    bool rope_neox = false, two_stage = false, chat = false, ignore_eos = false, has_qk_norm = false;
     std::string prompt, formatted_prompt, generated_text, ref_generated_text;
     std::vector<int32_t> prompt_token_ids, generated_ids, ref_generated_ids;
     std::vector<std::pair<uint32_t, uint32_t>> stage_ranges;
@@ -727,7 +727,7 @@ struct Report {
           << ", \"n_kv_heads\": " << n_kv_heads << ", \"head_dim\": " << head_dim
           << ", \"vocab_size\": " << vocab_size << ",\n";
         o << sub << "\"rms_eps\": " << jnum(rms_eps) << ", \"rope_theta\": " << jnum(rope_theta)
-          << ", \"rope_neox\": " << jbool(rope_neox) << ",\n";
+          << ", \"rope_neox\": " << jbool(rope_neox) << ", \"has_qk_norm\": " << jbool(has_qk_norm) << ",\n";
         o << sub << "\"ctx\": " << ctx << ", \"max_tokens\": " << max_tokens
           << ", \"kv_dtype\": " << json_escape(kv_dtype) << ",\n";
         o << sub << "\"chat\": " << jbool(chat) << ", \"ignore_eos\": " << jbool(ignore_eos) << ",\n";
@@ -754,7 +754,10 @@ struct Report {
           << ", \"estimated_decode_ms_per_tok\": " << jnum(planner_est_decode_ms)
           << ", \"estimated_transport_ms_per_tok\": " << jnum(planner_est_transport_ms) << "},\n";
         o << sub << "\"prefill_ms\": " << jnum(prefill_ms) << ",\n";
-        o << sub << "\"decode_ms_per_tok_median\": " << jnum(decode_ms_per_tok_median) << ",\n";
+        const double decode_tok_s = (std::isfinite(decode_ms_per_tok_median) && decode_ms_per_tok_median > 0.0)
+                                        ? (1000.0 / decode_ms_per_tok_median) : 0.0;
+        o << sub << "\"decode_ms_per_tok_median\": " << jnum(decode_ms_per_tok_median)
+          << ", \"decode_tok_s\": " << jnum(decode_tok_s) << ",\n";
         o << sub << "\"stage0_gpu_ms_median\": " << jnum(stage0_gpu_ms_median) << ",\n";
         o << sub << "\"boundary_ring_ms_median\": " << jnum(boundary_ring_ms_median) << ",\n";
         o << sub << "\"stage1_cpu_ms_median\": " << jnum(stage1_cpu_ms_median) << ",\n";
@@ -846,14 +849,17 @@ int main(int argc, char** argv) {
         rep.rms_eps = model.rms_eps();
         rep.rope_theta = model.rope_theta();
         rep.rope_neox = model.rope_neox();
+        for (const IkcRealLayerDesc& ld : model.layers()) {
+            if (ld.attn_q_norm.data || ld.attn_k_norm.data) rep.has_qk_norm = true;
+        }
 
         std::printf("model: %s arch=%s layers=%u hidden=%u ffn=%u heads=%u/%u hd=%u vocab=%u\n",
                     rep.model_name.c_str(), rep.arch.c_str(), rep.n_layers, rep.hidden, rep.ffn_dim,
                     rep.n_heads, rep.n_kv_heads, rep.head_dim, rep.vocab_size);
-        std::printf("tokenizer=%s rope_theta=%g rms_eps=%g rope_neox=%d bos=%u eos=%u add_bos=%d\n",
+        std::printf("tokenizer=%s rope_theta=%g rms_eps=%g rope_neox=%d has_qk_norm=%d bos=%u eos=%u add_bos=%d\n",
                     rep.tokenizer_model.c_str(), static_cast<double>(rep.rope_theta),
-                    static_cast<double>(rep.rms_eps), rep.rope_neox ? 1 : 0, model.bos_id(),
-                    model.eos_id(), model.add_bos() ? 1 : 0);
+                    static_cast<double>(rep.rms_eps), rep.rope_neox ? 1 : 0, rep.has_qk_norm ? 1 : 0,
+                    model.bos_id(), model.eos_id(), model.add_bos() ? 1 : 0);
 
         const std::string text_in = opts.chat ? model.format_chatml(opts.prompt) : opts.prompt;
         rep.formatted_prompt = text_in;
@@ -1129,6 +1135,10 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(rep.matched_tokens),
                     static_cast<unsigned long long>(rep.total_tokens),
                     rep.exact_token_match ? 1 : 0, rep.rel_L2, rep.max_abs, rep.max_rel_L2);
+    const double decode_tok_s = (std::isfinite(rep.decode_ms_per_tok_median) && rep.decode_ms_per_tok_median > 0.0)
+                                    ? (1000.0 / rep.decode_ms_per_tok_median) : 0.0;
+    std::printf("decode_ms_per_tok_median=%.6f decode_tok_s=%.6f has_qk_norm=%d\n",
+                rep.decode_ms_per_tok_median, decode_tok_s, rep.has_qk_norm ? 1 : 0);
     std::printf("unloaded=%d teardown_ok=%d pass=%d\n",
                 rep.unloaded ? 1 : 0, rep.teardown_ok ? 1 : 0, rep.pass ? 1 : 0);
     std::printf("%s\n", js.c_str());
