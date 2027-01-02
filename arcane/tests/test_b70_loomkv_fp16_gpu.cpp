@@ -1,20 +1,35 @@
 // test_b70_loomkv_fp16_gpu.cpp — Standalone Xe2 ESIMD microbenchmark for native FP16 `6b-SG16-3b` LoomKV on B70.
 //
-// Wave 9 native FP16 byte-split lossless LoomKV format (0-ULP roundtrip on all 65,536 FP16 bit patterns):
+// Native FP16 byte-split lossless LoomKV format (0-ULP roundtrip on all 65,536 FP16 bit patterns):
 //   hi6  = (h >> 10) & 0x3F   (sign bit 15 + 5-bit exponent bits 10..14)
 //   lo10 =  h        & 0x03FF (10-bit mantissa stored verbatim)
-// Codebook `cb_sg16[16]` (register-resident, NO SLM LUT):
+// Per-tile codebook `cb[16]`, carried on the device as two packed uint64_t (8 bits per lane, NO SLM, NO arrays):
 //   lanes  0.. 6 : primary 7 symbols  (3-bit code 0..6; codeword = hi_part | (lo10 << 3), 13 bits = 10+3)
 //   lane   7     : 0xFF sentinel (primary escape)
 //   lanes  8..14 : secondary 7 symbols (escape prefix 3-bit 7 + 3-bit index 0..6 = 6-bit hi_part, 16 bits = 10+6)
 //   lane  15     : 0xFF sentinel (secondary escape -> raw hi6)
 //   Escape to raw hi6: hi_part = (hi6 << 6) | 0x3F of 12 bits, codeword = hi_part | (lo10 << 12), 22 bits = 10+12.
-// Fallback: if ceil(payload_bits / 8) >= raw_bytes, store verbatim FP16 payload (mode=0, raw_fb=1).
-// Each tile has a fixed worst-case wire slot of (48 + rows*cols*2) bytes in the output buffer; true wire
+//
+// Wire version 2: each tile is split into 16 equal sub-streams of n_elems / 16 elements that share the codebook.
+// Header (112 bytes, little-endian):
+//   [0..3] magic "LKV6"   [4] version 2   [5] mode (0 raw, 1 6b-SG16-3b-16ss)   [6] raw_fb   [7] 0
+//   [8..11] rows   [12..15] cols   [16..19] packed_bytes (header included)   [20..23] payload_bits (0 when raw)
+//   [24..39] cb[16]   [40..47] 0   [48..111] uint32_t stream_bits[16] (0 when raw)
+// Sub-stream s occupies stream_bytes[s] = ceil(stream_bits[s] / 32) * 4 bytes (zero padded) at
+// offset[s] = 112 + sum_{j<s} stream_bytes[j], so parallel uint32_t writers never share a word.
+// Fallback: if sum(stream_bytes) >= raw_bytes, store verbatim FP16 payload (mode=0, raw_fb=1).
+// Each tile has a fixed worst-case wire slot of (112 + rows*cols*2) bytes in the output buffer; true wire
 // ratio is summed from the per-tile `packed_bytes` headers.
 //
-// Build (JIT B70 / BMG-G31 — single line, run from repository root; ocloc 26.44 AOT hits VLD multi-module bug):
-//   icpx -std=c++20 -O2 -fsycl arcane/tests/test_b70_loomkv_fp16_gpu.cpp -o /tmp/test_b70_loomkv_fp16_gpu
+// GPU encode is two kernels: plan (1 work-item per tile: codebook, stream sizes, header), then emit (16 per tile).
+// GPU decode is one kernel (16 work-items per tile).
+//
+// ocloc 26.44 note: IGC VLD rejects ESIMD modules with "more than one module with an entry point" when LLVM leaves an
+// intrinsic that SPIR-V lowers to an undecorated helper function. Known sources are llvm.usub.sat (from
+// `a >= b ? a - b : 0`) and llvm.is.fpclass; funnel shifts crash it too. Keep those idioms out of the device code.
+//
+// Build (AOT B70 / BMG-G31 — single line, run from repository root):
+//   icpx -std=c++20 -O2 -fsycl -fsycl-targets=intel_gpu_bmg_g31 -fsycl-device-code-split=per_kernel arcane/tests/test_b70_loomkv_fp16_gpu.cpp -o /tmp/test_b70_loomkv_fp16_gpu
 //
 // Run examples:
 //   /tmp/test_b70_loomkv_fp16_gpu
@@ -22,10 +37,12 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,13 +59,19 @@ namespace intelex = sycl::ext::intel::experimental;
 
 namespace {
 
-constexpr uint32_t kHeaderBytes = 48u;
+constexpr uint32_t kSubStreams = 16u;
+constexpr uint32_t kHeaderBytes = 112u;
+constexpr uint32_t kHeaderWords = kHeaderBytes / 4u;
+constexpr uint32_t kStreamBitsOffset = 48u;
 constexpr uint32_t kMagic = 0x36564B4Cu; // "LKV6" little-endian
-constexpr uint8_t kVersion = 1u;
+constexpr uint8_t kVersion = 2u;
 constexpr uint8_t kModeRaw = 0u;
 constexpr uint8_t kMode6b = 1u;
-constexpr uint32_t kCbSentinel = 0xFFu;
 constexpr uint32_t kCbUnusedIdx = 9999u;
+constexpr uint32_t kMinCodeBits = 13u;
+constexpr uint32_t kMaxCodeBits = 22u;
+static_assert(kStreamBitsOffset + kSubStreams * 4u == kHeaderBytes);
+static_assert(kHeaderBytes % 16u == 0u, "es::block_store assumes 16-byte alignment by default");
 
 inline void write_le32(uint8_t* p, uint32_t v) {
     p[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -70,271 +93,384 @@ inline uint16_t read_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
 }
 
-ESIMD_INLINE void dev_write_le32(uint8_t* p, uint32_t v) SYCL_ESIMD_FUNCTION {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+inline uint64_t stream_bytes_host(uint32_t bits) { return ((static_cast<uint64_t>(bits) + 31ull) / 32ull) * 4ull; }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Device
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct TileJob {
+    const uint16_t* in_tiles;
+    uint32_t* wire_slots;
+    uint16_t* out_tiles;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t n_elems;
+    uint32_t slot_stride; // bytes, multiple of 16
+};
+
+static ESIMD_INLINE uint32_t dev_load_word(const uint32_t* p) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 1> v = es::block_load<uint32_t, 1>(p, es::properties{es::alignment<4>});
+    return v[0];
 }
 
-ESIMD_INLINE uint32_t dev_read_le32(const uint8_t* p) SYCL_ESIMD_FUNCTION {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+static ESIMD_INLINE void dev_store_word(uint32_t* p, uint32_t x) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 1> v(x);
+    es::block_store<uint32_t, 1>(p, v, es::properties{es::alignment<4>});
 }
 
-ESIMD_INLINE uint32_t sum16_u32(es::simd<uint32_t, 16> v) SYCL_ESIMD_FUNCTION {
-    es::simd<uint32_t, 8> s8 = v.select<8, 1>(0) + v.select<8, 1>(8);
+static ESIMD_INLINE uint32_t sum64_u32(es::simd<uint32_t, 64> v) SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 32> s32 = v.select<32, 1>(0) + v.select<32, 1>(32);
+    es::simd<uint32_t, 16> s16 = s32.select<16, 1>(0) + s32.select<16, 1>(16);
+    es::simd<uint32_t, 8> s8 = s16.select<8, 1>(0) + s16.select<8, 1>(8);
     es::simd<uint32_t, 4> s4 = s8.select<4, 1>(0) + s8.select<4, 1>(4);
     es::simd<uint32_t, 2> s2 = s4.select<2, 1>(0) + s4.select<2, 1>(2);
-    return s2[0] + s2[1];
+    return static_cast<uint32_t>(s2[0]) + static_cast<uint32_t>(s2[1]);
 }
 
-ESIMD_INLINE uint32_t sum32_u32(es::simd<uint32_t, 32> v) SYCL_ESIMD_FUNCTION {
-    es::simd<uint32_t, 16> s16 = v.select<16, 1>(0) + v.select<16, 1>(16);
-    return sum16_u32(s16);
+static ESIMD_INLINE uint32_t plane_mask(es::simd<uint16_t, 32> x, uint16_t bit) SYCL_ESIMD_FUNCTION {
+    es::simd<uint16_t, 32> t = x & es::simd<uint16_t, 32>(bit);
+    return es::pack_mask(t != es::simd<uint16_t, 32>(static_cast<uint16_t>(0)));
 }
 
-// Register-only SG16 codebook lane lookup: zero non-matching lanes then sum (no dynamic lane index).
-ESIMD_INLINE uint32_t cb_lane_lookup(es::simd<uint32_t, 16> lane_ids, es::simd<uint32_t, 16> cb_reg,
-                                     uint32_t lane) SYCL_ESIMD_FUNCTION {
-    es::simd<uint32_t, 16> sel(0u);
-    sel.merge(cb_reg, lane_ids == lane);
-    return sum16_u32(sel);
-}
-
-// Given hi6 in lanes of hi_vec, compute per-lane codeword (cws), bit width (cw_bits), and p/s codes.
-ESIMD_INLINE void encode_chunk_codes(const es::simd<uint32_t, 16>& cb_reg,
-                                     es::simd<uint32_t, 32> hi_vec, es::simd<uint32_t, 32> lo_vec,
-                                     es::simd<uint32_t, 32>& cws, es::simd<uint32_t, 32>& cw_bits,
-                                     es::simd<uint32_t, 32>& pc_out, es::simd<uint32_t, 32>& sc_out)
-    SYCL_ESIMD_FUNCTION {
-    es::simd<uint32_t, 32> pc(7u), sc(7u);
+// Bit-sliced 64-bin hi6 histogram of N elements. Each group of 32 elements becomes six 32-bit planes; the count of
+// bin (h << 3 | l) is popcount(minterm(planes 3..5 == h) & minterm(planes 0..2 == l)). About 8x fewer instructions
+// than one 64-lane compare + add per element.
+template <int N>
+static ESIMD_INLINE void hist_add_chunk(const uint16_t* p, es::simd<uint32_t, 64>& hist) SYCL_ESIMD_FUNCTION {
+    const es::simd<uint32_t, 8> lane(0u, 1u);
+    // XOR masks: 0 where the lane index has the bit set, ~0 (complement the plane) where it does not.
+    const es::simd<uint32_t, 8> inv0 = (lane & 1u) - 1u;
+    const es::simd<uint32_t, 8> inv1 = ((lane >> 1u) & 1u) - 1u;
+    const es::simd<uint32_t, 8> inv2 = ((lane >> 2u) & 1u) - 1u;
+    es::simd<uint16_t, N> w = es::block_load<uint16_t, N>(p);
 #pragma unroll
-    for (int k = 0; k < 7; ++k) {
-        const uint32_t cbv = static_cast<uint32_t>(cb_reg[k]);
-        pc.merge(es::simd<uint32_t, 32>(static_cast<uint32_t>(k)), hi_vec == cbv);
-    }
+    for (int c = 0; c < N / 32; ++c) {
+        es::simd<uint16_t, 32> x = w.template select<32, 1>(c * 32);
+        const uint32_t p0 = plane_mask(x, static_cast<uint16_t>(0x0400u));
+        const uint32_t p1 = plane_mask(x, static_cast<uint16_t>(0x0800u));
+        const uint32_t p2 = plane_mask(x, static_cast<uint16_t>(0x1000u));
+        const uint32_t p3 = plane_mask(x, static_cast<uint16_t>(0x2000u));
+        const uint32_t p4 = plane_mask(x, static_cast<uint16_t>(0x4000u));
+        const uint32_t p5 = plane_mask(x, static_cast<uint16_t>(0x8000u));
+        es::simd<uint32_t, 8> lo8 = (inv0 ^ p0) & (inv1 ^ p1) & (inv2 ^ p2);
+        es::simd<uint32_t, 8> hi8 = (inv0 ^ p3) & (inv1 ^ p4) & (inv2 ^ p5);
 #pragma unroll
-    for (int k = 0; k < 7; ++k) {
-        const uint32_t cbv = static_cast<uint32_t>(cb_reg[8 + k]);
-        sc.merge(es::simd<uint32_t, 32>(static_cast<uint32_t>(k)), hi_vec == cbv);
-    }
-
-    es::simd<uint32_t, 32> not_pri(0u), not_sec(0u);
-    not_pri.merge(es::simd<uint32_t, 32>(1u), pc == 7u);
-    not_sec.merge(es::simd<uint32_t, 32>(1u), sc == 7u);
-    const es::simd<uint32_t, 32> esc = not_pri * not_sec;
-    const es::simd<uint32_t, 32> sec_only = not_pri - esc;
-    const es::simd<uint32_t, 32> one_minus_not_pri = es::simd<uint32_t, 32>(1u) - not_pri;
-
-    cw_bits = es::simd<uint32_t, 32>(13u) + es::simd<uint32_t, 32>(3u) * sec_only +
-              es::simd<uint32_t, 32>(9u) * esc;
-    const es::simd<uint32_t, 32> hi_part =
-        pc * one_minus_not_pri + sec_only * ((sc << 3u) | es::simd<uint32_t, 32>(7u)) +
-        esc * ((hi_vec << 6u) | es::simd<uint32_t, 32>(63u));
-    const es::simd<uint32_t, 32> lo_shift = cw_bits - es::simd<uint32_t, 32>(10u);
-    cws = hi_part | (lo_vec << lo_shift);
-    pc_out = pc;
-    sc_out = sc;
-}
-
-// Register-only codebook build: histogram of 64 hi6 bins, then 14 max-count picks (ties ascending bin id).
-ESIMD_INLINE es::simd<uint32_t, 16> build_codebook_reg(const uint16_t* in_tile, uint32_t n)
-    SYCL_ESIMD_FUNCTION {
-    es::simd<uint32_t, 64> bins64;
-#pragma unroll
-    for (int k = 0; k < 64; ++k) bins64[k] = static_cast<uint32_t>(k);
-
-    es::simd<uint32_t, 64> hist(0u);
-    for (uint32_t base = 0; base < n; base += 64u) {
-        const es::simd<uint16_t, 64> w = es::block_load<uint16_t, 64>(in_tile + base);
-        const es::simd<uint32_t, 64> hi = es::convert<uint32_t>(w) >> 10u;
-#pragma unroll
-        for (int k = 0; k < 64; ++k) {
-            const uint32_t hk = static_cast<uint32_t>(hi[k]);
-            es::simd<uint32_t, 64> inc(0u);
-            inc.merge(es::simd<uint32_t, 64>(1u), bins64 == hk);
-            hist += inc;
+        for (int h = 0; h < 8; ++h) {
+            const uint32_t hm = static_cast<uint32_t>(hi8[h]);
+            es::simd<uint32_t, 8> m = lo8 & hm;
+            es::simd<uint32_t, 8> cnt = es::cbit(m);
+            hist.select<8, 1>(h * 8) += cnt;
         }
     }
+}
 
-    es::simd<uint32_t, 16> cb(0u);
+// count must be a multiple of 64. 256-byte loads keep the single plan thread per tile from stalling on every 64 B.
+static ESIMD_INLINE void hist_slice(const uint16_t* p, uint32_t count, es::simd<uint32_t, 64>& hist)
+    SYCL_ESIMD_FUNCTION {
+    const uint32_t chunks = count / 128u;
+    for (uint32_t c = 0; c < chunks; ++c) hist_add_chunk<128>(p + static_cast<size_t>(c) * 128u, hist);
+    if ((count & 64u) != 0u) hist_add_chunk<64>(p + static_cast<size_t>(chunks) * 128u, hist);
+}
+
+// 14 max-count picks (ties to the lowest bin id) into two packed 8-lane codebooks, plus the code length of every bin.
+static ESIMD_INLINE void build_codebook(const es::simd<uint32_t, 64>& hist, uint64_t& cb_pri, uint64_t& cb_sec,
+                                        es::simd<uint32_t, 64>& cost) SYCL_ESIMD_FUNCTION {
+    const es::simd<uint32_t, 64> bins(0u, 1u);
     es::simd<uint32_t, 64> taken(0u);
+    cost = es::simd<uint32_t, 64>(kMaxCodeBits);
+    cb_pri = 0xFF00000000000000ull;
+    cb_sec = 0xFF00000000000000ull;
 #pragma unroll
-    for (int r = 0; r < 14; ++r) {
+    for (uint32_t r = 0; r < 14u; ++r) {
         es::simd<uint32_t, 64> avail(0u);
         avail.merge(hist, taken == 0u);
         const uint32_t best_val = es::hmax<uint32_t>(avail);
         es::simd<uint32_t, 64> cand(kCbUnusedIdx);
-        cand.merge(bins64, avail == best_val);
+        cand.merge(bins, avail == best_val);
         cand.merge(es::simd<uint32_t, 64>(kCbUnusedIdx), taken == 1u);
         const uint32_t best_b = es::hmin<uint32_t>(cand);
-        taken.merge(es::simd<uint32_t, 64>(1u), bins64 == best_b);
-        const int slot = (r < 7) ? r : (r + 1);
-        cb[slot] = best_b;
+        taken.merge(es::simd<uint32_t, 64>(1u), bins == best_b);
+        cost.merge(es::simd<uint32_t, 64>(r < 7u ? 13u : 16u), bins == best_b);
+        if (r < 7u) {
+            cb_pri |= static_cast<uint64_t>(best_b) << (8u * r);
+        } else {
+            cb_sec |= static_cast<uint64_t>(best_b) << (8u * (r - 7u));
+        }
     }
-    cb[7] = kCbSentinel;
-    cb[15] = kCbSentinel;
-    return cb;
 }
 
-struct LoomEncodeKernel {
-    const uint16_t* in_tiles;
-    uint8_t* wire_slots;
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t n_elems;
-    uint32_t slot_stride;
-
-    void operator()(uint32_t tid) const SYCL_ESIMD_FUNCTION {
-        const uint16_t* in_tile = in_tiles + static_cast<size_t>(tid) * n_elems;
-        uint8_t* slot = wire_slots + static_cast<size_t>(tid) * slot_stride;
-        uint8_t* payload = slot + kHeaderBytes;
-        const uint32_t raw_bytes = n_elems * 2u;
-
-        const es::simd<uint32_t, 16> cb_reg = build_codebook_reg(in_tile, n_elems);
-
-        uint64_t payload_bits = 0;
-        for (uint32_t base = 0; base < n_elems; base += 32u) {
-            const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(in_tile + base);
-            const es::simd<uint32_t, 32> w32 = es::convert<uint32_t>(w);
-            const es::simd<uint32_t, 32> hi = w32 >> 10u;
-            const es::simd<uint32_t, 32> lo = w32 & es::simd<uint32_t, 32>(0x3FFu);
-            es::simd<uint32_t, 32> cws, cw_bits, pc, sc;
-            encode_chunk_codes(cb_reg, hi, lo, cws, cw_bits, pc, sc);
-            payload_bits += sum32_u32(cw_bits);
-        }
-
-        const uint32_t cbytes = static_cast<uint32_t>((payload_bits + 7u) / 8u);
-        const bool use_raw = (cbytes >= raw_bytes);
+// Codewords and bit widths of 32 elements. `tag` holds the 12-bit hi_part in bits 0..11 and the lo10 shift
+// (3, 6 or 12) in bits 12..15, so each codebook compare is one single-GRF merge.
+static ESIMD_INLINE void encode_chunk_codes(uint64_t cb_pri, uint64_t cb_sec, es::simd<uint16_t, 32> w,
+                                            es::simd<uint32_t, 32>& cws, es::simd<uint32_t, 32>& cw_bits)
+    SYCL_ESIMD_FUNCTION {
+    using u16x32 = es::simd<uint16_t, 32>;
+    const u16x32 hi = w >> u16x32(static_cast<uint16_t>(10));
+    const u16x32 lo = w & u16x32(static_cast<uint16_t>(0x3FF));
+    u16x32 tag = (hi << u16x32(static_cast<uint16_t>(6))) | u16x32(static_cast<uint16_t>((12u << 12) | 63u));
 #pragma unroll
-        for (int b = 0; b < 48; ++b) slot[b] = 0u;
-        dev_write_le32(slot, kMagic);
-        slot[4] = kVersion;
-        slot[5] = use_raw ? kModeRaw : kMode6b;
-        slot[6] = use_raw ? 1u : 0u;
-        dev_write_le32(slot + 8, rows);
-        dev_write_le32(slot + 12, cols);
-#pragma unroll
-        for (int k = 0; k < 16; ++k) slot[24 + k] = static_cast<uint8_t>(cb_reg[k]);
-
-        if (use_raw) {
-            uint16_t* raw_dst = reinterpret_cast<uint16_t*>(payload);
-            for (uint32_t base = 0; base < n_elems; base += 32u) {
-                const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(in_tile + base);
-                es::block_store<uint16_t, 32>(raw_dst + base, w);
-            }
-            dev_write_le32(slot + 16, kHeaderBytes + raw_bytes);
-            dev_write_le32(slot + 20, 0u);
-            return;
-        }
-
-        uint32_t* out32 = reinterpret_cast<uint32_t*>(payload);
-        uint32_t out_w = 0u;
-        uint64_t bit_acc = 0u;
-        uint32_t bit_cnt = 0u;
-        for (uint32_t base = 0; base < n_elems; base += 32u) {
-            const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(in_tile + base);
-            const es::simd<uint32_t, 32> w32 = es::convert<uint32_t>(w);
-            const es::simd<uint32_t, 32> hi = w32 >> 10u;
-            const es::simd<uint32_t, 32> lo = w32 & es::simd<uint32_t, 32>(0x3FFu);
-            es::simd<uint32_t, 32> cws, cw_bits, pc, sc;
-            encode_chunk_codes(cb_reg, hi, lo, cws, cw_bits, pc, sc);
-#pragma unroll
-            for (int k = 0; k < 32; ++k) {
-                const uint32_t c = static_cast<uint32_t>(cws[k]);
-                const uint32_t b = static_cast<uint32_t>(cw_bits[k]);
-                bit_acc |= static_cast<uint64_t>(c) << bit_cnt;
-                bit_cnt += b;
-                if (bit_cnt >= 32u) {
-                    out32[out_w] = static_cast<uint32_t>(bit_acc & 0xFFFFFFFFull);
-                    ++out_w;
-                    bit_acc >>= 32u;
-                    bit_cnt -= 32u;
-                }
-            }
-        }
-        uint8_t* tail_p = reinterpret_cast<uint8_t*>(out32 + out_w);
-        const uint32_t tail_bytes = (bit_cnt + 7u) / 8u;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            if (static_cast<uint32_t>(b) < tail_bytes) {
-                tail_p[b] = static_cast<uint8_t>((bit_acc >> (8u * static_cast<uint32_t>(b))) & 0xFFu);
-            }
-        }
-        dev_write_le32(slot + 16, kHeaderBytes + cbytes);
-        dev_write_le32(slot + 20, static_cast<uint32_t>(payload_bits));
+    for (uint32_t k = 0; k < 7u; ++k) {
+        const uint16_t pri = static_cast<uint16_t>((cb_pri >> (8u * k)) & 0xFFu);
+        const uint16_t sec = static_cast<uint16_t>((cb_sec >> (8u * k)) & 0xFFu);
+        tag.merge(u16x32(static_cast<uint16_t>((3u << 12) | k)), hi == u16x32(pri));
+        tag.merge(u16x32(static_cast<uint16_t>((6u << 12) | (k << 3) | 7u)), hi == u16x32(sec));
     }
+    const es::simd<uint32_t, 32> tag32 = es::convert<uint32_t>(tag);
+    const es::simd<uint32_t, 32> lo32 = es::convert<uint32_t>(lo);
+    const es::simd<uint32_t, 32> sh = tag32 >> 12u;
+    cws = (tag32 & 0xFFFu) | (lo32 << sh);
+    cw_bits = sh + 10u;
+}
+
+// Verbatim copy of `count` FP16 elements (multiple of 32).
+static ESIMD_INLINE void copy_fp16(const uint16_t* src, uint16_t* dst, uint32_t count) SYCL_ESIMD_FUNCTION {
+    const uint32_t chunks = count / 32u;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        const size_t at = static_cast<size_t>(c) * 32u;
+        const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(src + at);
+        es::block_store<uint16_t, 32>(dst + at, w);
+    }
+}
+
+struct StreamView {
+    uint64_t cb_pri;
+    uint64_t cb_sec;
+    uint32_t word_offset; // from the start of the slot
+    uint32_t n_words;
+    bool raw;
 };
 
-struct LoomDecodeKernel {
-    const uint8_t* wire_slots;
-    uint16_t* out_tiles;
-    uint32_t n_elems;
-    uint32_t slot_stride;
+// Parses and validates a slot header for sub-stream s. Returns false if anything would read outside the slot.
+static ESIMD_INLINE bool read_stream_view(const TileJob& job, const uint32_t* slot, uint32_t s, StreamView& sv)
+    SYCL_ESIMD_FUNCTION {
+    es::simd<uint32_t, 8> h = es::block_load<uint32_t, 8>(slot);
+    es::simd<uint32_t, 4> c = es::block_load<uint32_t, 4>(slot + 8);
+    es::simd<uint32_t, 16> bits = es::block_load<uint32_t, 16>(slot + kStreamBitsOffset / 4u);
+    const uint32_t flags = h[1]; // version | mode << 8 | raw_fb << 16
+    const uint32_t packed = h[4];
+    const uint32_t payload_bits = h[5];
+    sv.cb_pri = static_cast<uint64_t>(static_cast<uint32_t>(h[6])) |
+                (static_cast<uint64_t>(static_cast<uint32_t>(h[7])) << 32u);
+    sv.cb_sec = static_cast<uint64_t>(static_cast<uint32_t>(c[0])) |
+                (static_cast<uint64_t>(static_cast<uint32_t>(c[1])) << 32u);
+    sv.word_offset = kHeaderWords;
+    sv.n_words = 0u;
+    if (static_cast<uint32_t>(h[0]) != kMagic || static_cast<uint32_t>(h[2]) != job.rows ||
+        static_cast<uint32_t>(h[3]) != job.cols) {
+        return false;
+    }
 
-    void operator()(uint32_t tid) const SYCL_ESIMD_FUNCTION {
-        const uint8_t* slot = wire_slots + static_cast<size_t>(tid) * slot_stride;
-        const uint8_t* payload = slot + kHeaderBytes;
-        uint16_t* out_tile = out_tiles + static_cast<size_t>(tid) * n_elems;
-        const uint8_t mode = slot[5];
+    const uint64_t raw_end = static_cast<uint64_t>(kHeaderBytes) + static_cast<uint64_t>(job.n_elems) * 2ull;
+    sv.raw = flags == (kVersion | (static_cast<uint32_t>(kModeRaw) << 8) | (1u << 16));
+    if (sv.raw) return raw_end <= job.slot_stride && packed == raw_end;
+    if (flags != (kVersion | (static_cast<uint32_t>(kMode6b) << 8))) return false;
 
-        if (mode == 0u) {
-            const uint16_t* raw_src = reinterpret_cast<const uint16_t*>(payload);
-            for (uint32_t base = 0; base < n_elems; base += 32u) {
-                const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(raw_src + base);
-                es::block_store<uint16_t, 32>(out_tile + base, w);
-            }
-            return;
+    uint64_t offset = kHeaderBytes, bit_sum = 0u, my_offset = 0u, my_bytes = 0u;
+    uint32_t my_bits = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < kSubStreams; ++j) {
+        const uint32_t b = bits[static_cast<int>(j)];
+        const uint64_t nbytes = ((static_cast<uint64_t>(b) + 31ull) / 32ull) * 4ull;
+        if (j == s) {
+            my_offset = offset;
+            my_bytes = nbytes;
+            my_bits = b;
         }
+        offset += nbytes;
+        bit_sum += b;
+    }
+    const uint64_t m = job.n_elems / kSubStreams;
+    if (my_offset + my_bytes > job.slot_stride || offset > job.slot_stride || offset != packed ||
+        bit_sum != payload_bits || my_bits < m * kMinCodeBits || my_bits > m * kMaxCodeBits) {
+        return false;
+    }
+    sv.word_offset = static_cast<uint32_t>(my_offset / 4ull);
+    sv.n_words = static_cast<uint32_t>(my_bytes / 4ull);
+    return true;
+}
 
-        es::simd<uint32_t, 16> cb_reg, lane_ids;
+// Encode stage 1, one work-item per tile: codebook, sub-stream sizes, raw-fallback decision and the 112 B header.
+static ESIMD_INLINE void plan_tile(const TileJob& job, size_t tid) SYCL_ESIMD_FUNCTION {
+    const uint16_t* in_tile = job.in_tiles + tid * job.n_elems;
+    uint32_t* slot = job.wire_slots + tid * (job.slot_stride / 4u);
+    const uint32_t m = job.n_elems / kSubStreams;
+    const uint32_t raw_bytes = job.n_elems * 2u;
+
+    es::simd<uint32_t, 64> hist(0u);
+    hist_slice(in_tile, job.n_elems, hist);
+    uint64_t cb_pri = 0u, cb_sec = 0u;
+    es::simd<uint32_t, 64> cost;
+    build_codebook(hist, cb_pri, cb_sec, cost);
+
+    const es::simd<uint32_t, 16> lanes(0u, 1u);
+    es::simd<uint32_t, 16> bits(0u);
+    uint64_t total_bytes = 0u;
+    uint32_t total_bits = 0u; // <= 22 * 0x0B000000 < 2^32
+    for (uint32_t s = 0; s < kSubStreams; ++s) {
+        es::simd<uint32_t, 64> hs(0u);
+        hist_slice(in_tile + static_cast<size_t>(s) * m, m, hs);
+        es::simd<uint32_t, 64> weighted = hs * cost;
+        const uint32_t b = sum64_u32(weighted);
+        bits.merge(es::simd<uint32_t, 16>(b), lanes == s);
+        total_bits += b;
+        total_bytes += ((static_cast<uint64_t>(b) + 31ull) / 32ull) * 4ull;
+    }
+
+    const bool use_raw = total_bytes >= raw_bytes;
+    es::simd<uint32_t, 8> h(0u);
+    h[0] = kMagic;
+    h[2] = job.rows;
+    h[3] = job.cols;
+    h[6] = static_cast<uint32_t>(cb_pri);
+    h[7] = static_cast<uint32_t>(cb_pri >> 32u);
+    if (use_raw) {
+        h[1] = kVersion | (static_cast<uint32_t>(kModeRaw) << 8) | (1u << 16);
+        h[4] = kHeaderBytes + raw_bytes;
+        bits = es::simd<uint32_t, 16>(0u);
+    } else {
+        h[1] = kVersion | (static_cast<uint32_t>(kMode6b) << 8);
+        h[4] = kHeaderBytes + static_cast<uint32_t>(total_bytes);
+        h[5] = total_bits;
+    }
+    es::simd<uint32_t, 4> c(0u);
+    c[0] = static_cast<uint32_t>(cb_sec);
+    c[1] = static_cast<uint32_t>(cb_sec >> 32u);
+    es::block_store<uint32_t, 8>(slot, h);
+    es::block_store<uint32_t, 4>(slot + 8, c);
+    es::block_store<uint32_t, 16>(slot + kStreamBitsOffset / 4u, bits);
+}
+
+// Encode stage 2, 16 work-items per tile: pack (or copy) one sub-stream at the offset planned by stage 1.
+static ESIMD_INLINE void emit_stream(const TileJob& job, size_t gid) SYCL_ESIMD_FUNCTION {
+    const size_t tid = gid / kSubStreams;
+    const uint32_t s = static_cast<uint32_t>(gid % kSubStreams);
+    const uint32_t m = job.n_elems / kSubStreams;
+    const size_t first = static_cast<size_t>(s) * m;
+    const uint16_t* src = job.in_tiles + tid * job.n_elems + first;
+    uint32_t* slot = job.wire_slots + tid * (job.slot_stride / 4u);
+    StreamView sv;
+    if (!read_stream_view(job, slot, s, sv)) return;
+    if (sv.raw) {
+        copy_fp16(src, reinterpret_cast<uint16_t*>(slot + kHeaderWords) + first, m);
+        return;
+    }
+
+    // Stage 1 sized this stream from the same input, so exactly sv.n_words words are written.
+    uint32_t* dst = slot + sv.word_offset;
+    uint32_t out_w = 0u;
+    uint64_t bit_acc = 0u;
+    uint32_t bit_cnt = 0u;
+    const uint32_t chunks = m / 32u;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        const es::simd<uint16_t, 32> w = es::block_load<uint16_t, 32>(src + static_cast<size_t>(c) * 32u);
+        es::simd<uint32_t, 32> cws, cw_bits;
+        encode_chunk_codes(sv.cb_pri, sv.cb_sec, w, cws, cw_bits);
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const uint32_t cw = cws[k];
+            const uint32_t nb = cw_bits[k];
+            bit_acc |= static_cast<uint64_t>(cw) << bit_cnt; // bit_cnt <= 31
+            bit_cnt += nb;                                   // <= 53
+            if (bit_cnt >= 32u) {
+                if (out_w < sv.n_words) dev_store_word(dst + out_w, static_cast<uint32_t>(bit_acc));
+                ++out_w;
+                bit_acc >>= 32u;
+            }
+            bit_cnt &= 31u;
+        }
+    }
+    if (bit_cnt != 0u && out_w < sv.n_words) dev_store_word(dst + out_w, static_cast<uint32_t>(bit_acc));
+}
+
+// Decode, 16 work-items per tile. An invalid header leaves the output untouched, which the host memcmp reports.
+static ESIMD_INLINE void decode_stream(const TileJob& job, size_t gid) SYCL_ESIMD_FUNCTION {
+    const size_t tid = gid / kSubStreams;
+    const uint32_t s = static_cast<uint32_t>(gid % kSubStreams);
+    const uint32_t m = job.n_elems / kSubStreams;
+    const size_t first = static_cast<size_t>(s) * m;
+    const uint32_t* slot = job.wire_slots + tid * (job.slot_stride / 4u);
+    uint16_t* dst = job.out_tiles + tid * job.n_elems + first;
+    StreamView sv;
+    if (!read_stream_view(job, slot, s, sv)) return;
+    if (sv.raw) {
+        copy_fp16(reinterpret_cast<const uint16_t*>(slot + kHeaderWords) + first, dst, m);
+        return;
+    }
+
+    const uint32_t* src = slot + sv.word_offset;
+    uint32_t src_w = 0u;
+    uint64_t bit_acc = 0u;
+    uint32_t bit_cnt = 0u;
+    const uint32_t chunks = m / 16u;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        es::simd<uint16_t, 16> out(static_cast<uint16_t>(0));
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
-            cb_reg[k] = static_cast<uint32_t>(slot[24 + k]);
-            lane_ids[k] = static_cast<uint32_t>(k);
-        }
-
-        const uint32_t payload_bits = dev_read_le32(slot + 20);
-        const uint32_t max_payload = slot_stride > kHeaderBytes ? (slot_stride - kHeaderBytes) : 0u;
-        if (slot[5] != kMode6b || static_cast<uint64_t>(payload_bits) > static_cast<uint64_t>(max_payload) * 8ull) {
-            return;
-        }
-        const uint32_t src_nbytes = static_cast<uint32_t>((static_cast<uint64_t>(payload_bits) + 7ull) / 8ull);
-        uint64_t bit_acc = 0u;
-        uint32_t bit_cnt = 0u;
-        uint32_t src_byte = 0u;
-
-        for (uint32_t i = 0; i < n_elems; ++i) {
-            while (bit_cnt <= 32u && src_byte < src_nbytes) {
-                bit_acc |= static_cast<uint64_t>(payload[src_byte]) << bit_cnt;
-                bit_cnt += 8u;
-                ++src_byte;
+            // One refill leaves at least 33 valid bits, enough for the longest (22-bit) codeword.
+            if (bit_cnt <= 32u && src_w < sv.n_words) {
+                bit_acc |= static_cast<uint64_t>(dev_load_word(src + src_w)) << bit_cnt;
+                bit_cnt += 32u;
+                ++src_w;
             }
-            const uint32_t low3 = static_cast<uint32_t>(bit_acc & 7u);
-            uint32_t lo10 = 0u, hi6 = 0u, consume = 13u;
-            if (low3 != 7u) {
-                lo10 = static_cast<uint32_t>((bit_acc >> 3u) & 0x3FFu);
-                hi6 = cb_lane_lookup(lane_ids, cb_reg, low3);
-                consume = 13u;
-            } else {
-                const uint32_t next3 = static_cast<uint32_t>((bit_acc >> 3u) & 7u);
-                if (next3 != 7u) {
-                    lo10 = static_cast<uint32_t>((bit_acc >> 6u) & 0x3FFu);
-                    hi6 = cb_lane_lookup(lane_ids, cb_reg, 8u + next3);
-                    consume = 16u;
-                } else {
-                    lo10 = static_cast<uint32_t>((bit_acc >> 12u) & 0x3FFu);
-                    hi6 = static_cast<uint32_t>((bit_acc >> 6u) & 0x3Fu);
-                    consume = 22u;
-                }
-            }
-            out_tile[i] = static_cast<uint16_t>(lo10 | (hi6 << 10u));
-            bit_acc >>= consume;
-            bit_cnt = (bit_cnt >= consume) ? (bit_cnt - consume) : 0u;
+            const uint32_t acc_lo = static_cast<uint32_t>(bit_acc);
+            const uint32_t low3 = acc_lo & 7u;
+            const uint32_t next3 = (acc_lo >> 3u) & 7u;
+            const bool pri = low3 != 7u;
+            const bool sec = next3 != 7u;
+            const uint32_t hi_pri = static_cast<uint32_t>((sv.cb_pri >> (low3 * 8u)) & 0x3Fu);
+            const uint32_t hi_sec = static_cast<uint32_t>((sv.cb_sec >> (next3 * 8u)) & 0x3Fu);
+            const uint32_t hi_esc = (acc_lo >> 6u) & 0x3Fu;
+            const uint32_t hi6 = pri ? hi_pri : (sec ? hi_sec : hi_esc);
+            const uint32_t lo_shift = pri ? 3u : (sec ? 6u : 12u);
+            const uint32_t lo10 = (acc_lo >> lo_shift) & 0x3FFu;
+            out[k] = static_cast<uint16_t>(lo10 | (hi6 << 10u));
+            bit_acc >>= lo_shift + 10u;
+            // A corrupt stream can wrap bit_cnt, which only stops refills: reads stay below sv.n_words.
+            bit_cnt -= lo_shift + 10u;
         }
+        es::block_store<uint16_t, 16>(dst + static_cast<size_t>(c) * 16u, out);
     }
-};
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Host: kernel launch (queue must be in-order)
+// ---------------------------------------------------------------------------------------------------------------------
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+static void submit_plan(sycl::queue& q, const TileJob& job, size_t num_tiles) {
+    const sycl::nd_range<1> nd{sycl::range<1>(num_tiles), sycl::range<1>(1)};
+    const syclex::properties props{syclex::sub_group_size<1>, intelex::grf_size<128>};
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(nd, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { plan_tile(job, it.get_global_id(0)); });
+    });
+}
+
+static void submit_emit(sycl::queue& q, const TileJob& job, size_t num_tiles) {
+    const sycl::nd_range<1> nd{sycl::range<1>(num_tiles * kSubStreams), sycl::range<1>(kSubStreams)};
+    const syclex::properties props{syclex::sub_group_size<1>, intelex::grf_size<128>};
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(nd, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { emit_stream(job, it.get_global_id(0)); });
+    });
+}
+
+static void submit_decode(sycl::queue& q, const TileJob& job, size_t num_tiles) {
+    const sycl::nd_range<1> nd{sycl::range<1>(num_tiles * kSubStreams), sycl::range<1>(kSubStreams)};
+    const syclex::properties props{syclex::sub_group_size<1>, intelex::grf_size<128>};
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(nd, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { decode_stream(job, it.get_global_id(0)); });
+    });
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Host: independent reference codec
+// ---------------------------------------------------------------------------------------------------------------------
 
 struct CpuEncStats {
     uint64_t pri = 0;
@@ -345,6 +481,7 @@ struct CpuEncStats {
 static void cpu_encode_ref(const uint16_t* in, uint32_t rows, uint32_t cols,
                            uint8_t* out, CpuEncStats* sym_stats) {
     const uint32_t n = rows * cols;
+    const uint32_t m = n / kSubStreams;
     const uint32_t raw_bytes = n * 2u;
     uint32_t hist[64] = {};
     bool taken[64] = {};
@@ -389,18 +526,22 @@ static void cpu_encode_ref(const uint16_t* in, uint32_t rows, uint32_t cols,
         }
     };
 
-    uint64_t payload_bits = 0;
+    uint32_t stream_bits[kSubStreams] = {};
+    uint64_t payload_bits = 0, total_bytes = 0;
     uint64_t c_pri = 0, c_sec = 0, c_esc = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        uint32_t cw = 0, nb = 0;
-        encode_one(in[i], cw, nb);
-        payload_bits += nb;
-        if (nb == 13u) ++c_pri;
-        else if (nb == 16u) ++c_sec;
-        else ++c_esc;
+    for (uint32_t s = 0; s < kSubStreams; ++s) {
+        for (uint32_t i = s * m; i < (s + 1u) * m; ++i) {
+            uint32_t cw = 0, nb = 0;
+            encode_one(in[i], cw, nb);
+            stream_bits[s] += nb;
+            if (nb == 13u) ++c_pri;
+            else if (nb == 16u) ++c_sec;
+            else ++c_esc;
+        }
+        payload_bits += stream_bits[s];
+        total_bytes += stream_bytes_host(stream_bits[s]);
     }
-    const uint32_t cbytes = static_cast<uint32_t>((payload_bits + 7u) / 8u);
-    const bool use_raw = (cbytes >= raw_bytes);
+    const bool use_raw = (total_bytes >= raw_bytes);
     std::memset(out, 0, kHeaderBytes);
     write_le32(out, kMagic);
     out[4] = kVersion;
@@ -416,11 +557,13 @@ static void cpu_encode_ref(const uint16_t* in, uint32_t rows, uint32_t cols,
             payload[2u * i + 1u] = static_cast<uint8_t>(in[i] >> 8);
         }
         write_le32(out + 16, kHeaderBytes + raw_bytes);
-        write_le32(out + 20, 0u);
-    } else {
+        return;
+    }
+    size_t w = 0;
+    for (uint32_t s = 0; s < kSubStreams; ++s) {
         uint64_t acc = 0;
-        uint32_t cnt = 0, w = 0;
-        for (uint32_t i = 0; i < n; ++i) {
+        uint32_t cnt = 0;
+        for (uint32_t i = s * m; i < (s + 1u) * m; ++i) {
             uint32_t cw = 0, nb = 0;
             encode_one(in[i], cw, nb);
             acc |= static_cast<uint64_t>(cw) << cnt;
@@ -432,15 +575,15 @@ static void cpu_encode_ref(const uint16_t* in, uint32_t rows, uint32_t cols,
             }
         }
         if (cnt > 0u) payload[w++] = static_cast<uint8_t>(acc & 0xFFu);
-        write_le32(out + 16, kHeaderBytes + cbytes);
-        write_le32(out + 20, static_cast<uint32_t>(payload_bits));
+        while (w % 4u != 0u) payload[w++] = 0u;
+        write_le32(out + kStreamBitsOffset + 4u * s, stream_bits[s]);
     }
+    write_le32(out + 16, kHeaderBytes + static_cast<uint32_t>(total_bytes));
+    write_le32(out + 20, static_cast<uint32_t>(payload_bits));
     if (sym_stats) {
-        if (!use_raw) {
-            sym_stats->pri += c_pri;
-            sym_stats->sec += c_sec;
-            sym_stats->esc += c_esc;
-        }
+        sym_stats->pri += c_pri;
+        sym_stats->sec += c_sec;
+        sym_stats->esc += c_esc;
     }
 }
 
@@ -456,6 +599,7 @@ static int cpu_decode_check(const uint8_t* in, size_t slot_cap, uint32_t rows_ex
     const uint32_t pbits = read_le32(in + 20);
     if (rows != rows_exp || cols != cols_exp) return -4;
     const uint32_t n = rows * cols;
+    const uint32_t m = n / kSubStreams;
     const uint32_t raw_bytes = n * 2u;
     if (packed < kHeaderBytes || packed > kHeaderBytes + raw_bytes || packed > slot_cap) return -5;
     for (int b = 40; b < 48; ++b) {
@@ -465,6 +609,9 @@ static int cpu_decode_check(const uint8_t* in, size_t slot_cap, uint32_t rows_ex
     const uint8_t* payload = in + kHeaderBytes;
     if (in[5] == kModeRaw) {
         if (in[6] != 1u || pbits != 0u || packed != kHeaderBytes + raw_bytes) return -7;
+        for (uint32_t b = kStreamBitsOffset; b < kHeaderBytes; ++b) {
+            if (in[b] != 0u) return -7;
+        }
         for (uint32_t i = 0; i < n; ++i) out[i] = read_u16_le(payload + 2u * i);
         if (packed_bytes_out) *packed_bytes_out = packed;
         return 0;
@@ -483,48 +630,66 @@ static int cpu_decode_check(const uint8_t* in, size_t slot_cap, uint32_t rows_ex
         }
     }
 
-    if (static_cast<uint64_t>(pbits) < static_cast<uint64_t>(13u) * n ||
-        static_cast<uint64_t>(pbits) > static_cast<uint64_t>(22u) * n) return -13;
-    const uint32_t cbytes = static_cast<uint32_t>((static_cast<uint64_t>(pbits) + 7ull) / 8ull);
-    if (packed != kHeaderBytes + cbytes || cbytes >= raw_bytes) return -12;
-
-    uint64_t bit_acc = 0;
-    uint32_t bit_cnt = 0, src_byte = 0, bits_read = 0;
-    uint64_t n_pri = 0, n_sec = 0, n_esc = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        while (bit_cnt <= 32u && src_byte < cbytes) {
-            bit_acc |= static_cast<uint64_t>(payload[src_byte]) << bit_cnt;
-            bit_cnt += 8u;
-            ++src_byte;
-        }
-        const uint32_t low3 = static_cast<uint32_t>(bit_acc & 7u);
-        uint32_t lo10 = 0, hi6 = 0, consume = 0;
-        if (low3 != 7u) {
-            lo10 = static_cast<uint32_t>((bit_acc >> 3) & 0x3FFu);
-            hi6 = cb[low3];
-            consume = 13u;
-            ++n_pri;
-        } else {
-            const uint32_t next3 = static_cast<uint32_t>((bit_acc >> 3) & 7u);
-            if (next3 != 7u) {
-                lo10 = static_cast<uint32_t>((bit_acc >> 6) & 0x3FFu);
-                hi6 = cb[8u + next3];
-                consume = 16u;
-                ++n_sec;
-            } else {
-                lo10 = static_cast<uint32_t>((bit_acc >> 12) & 0x3FFu);
-                hi6 = static_cast<uint32_t>((bit_acc >> 6) & 0x3Fu);
-                consume = 22u;
-                ++n_esc;
-            }
-        }
-        if (bit_cnt < consume) return -14;
-        out[i] = static_cast<uint16_t>(lo10 | (hi6 << 10));
-        bit_acc >>= consume;
-        bit_cnt -= consume;
-        bits_read += consume;
+    uint64_t bit_sum = 0, end = kHeaderBytes;
+    for (uint32_t s = 0; s < kSubStreams; ++s) {
+        const uint32_t sbits = read_le32(in + kStreamBitsOffset + 4u * s);
+        if (static_cast<uint64_t>(sbits) < static_cast<uint64_t>(kMinCodeBits) * m ||
+            static_cast<uint64_t>(sbits) > static_cast<uint64_t>(kMaxCodeBits) * m) return -13;
+        bit_sum += sbits;
+        end += stream_bytes_host(sbits);
+        if (end > slot_cap) return -16;
     }
-    if (bits_read != pbits || src_byte != cbytes) return -15;
+    if (bit_sum != pbits) return -13;
+    if (packed != end || end - kHeaderBytes >= raw_bytes) return -12;
+
+    uint64_t n_pri = 0, n_sec = 0, n_esc = 0;
+    size_t offset = kHeaderBytes;
+    for (uint32_t s = 0; s < kSubStreams; ++s) {
+        const uint32_t sbits = read_le32(in + kStreamBitsOffset + 4u * s);
+        const uint32_t sbytes = static_cast<uint32_t>(stream_bytes_host(sbits));
+        const uint8_t* src = in + offset;
+        uint64_t bit_acc = 0;
+        uint32_t bit_cnt = 0, src_byte = 0, bits_read = 0;
+        for (uint32_t i = s * m; i < (s + 1u) * m; ++i) {
+            while (bit_cnt <= 32u && src_byte < sbytes) {
+                bit_acc |= static_cast<uint64_t>(src[src_byte]) << bit_cnt;
+                bit_cnt += 8u;
+                ++src_byte;
+            }
+            const uint32_t low3 = static_cast<uint32_t>(bit_acc & 7u);
+            uint32_t lo10 = 0, hi6 = 0, consume = 0;
+            if (low3 != 7u) {
+                lo10 = static_cast<uint32_t>((bit_acc >> 3) & 0x3FFu);
+                hi6 = cb[low3];
+                consume = 13u;
+                ++n_pri;
+            } else {
+                const uint32_t next3 = static_cast<uint32_t>((bit_acc >> 3) & 7u);
+                if (next3 != 7u) {
+                    lo10 = static_cast<uint32_t>((bit_acc >> 6) & 0x3FFu);
+                    hi6 = cb[8u + next3];
+                    consume = 16u;
+                    ++n_sec;
+                } else {
+                    lo10 = static_cast<uint32_t>((bit_acc >> 12) & 0x3FFu);
+                    hi6 = static_cast<uint32_t>((bit_acc >> 6) & 0x3Fu);
+                    consume = 22u;
+                    ++n_esc;
+                }
+            }
+            if (bit_cnt < consume) return -14;
+            out[i] = static_cast<uint16_t>(lo10 | (hi6 << 10));
+            bit_acc >>= consume;
+            bit_cnt -= consume;
+            bits_read += consume;
+        }
+        // Exactly stream_bits[s] consumed, and only zero padding up to the 4-byte boundary.
+        if (bits_read != sbits || bit_acc != 0u) return -15;
+        for (; src_byte < sbytes; ++src_byte) {
+            if (src[src_byte] != 0u) return -15;
+        }
+        offset += sbytes;
+    }
     if (sym_stats) {
         sym_stats->pri += n_pri;
         sym_stats->sec += n_sec;
@@ -706,8 +871,8 @@ static Dataset extract_real_tiles(const RealKvData& kv, uint32_t layers, uint32_
         for (int is_v = 0; is_v < 2; ++is_v) {
             const size_t mat_idx = static_cast<size_t>(l) * 2u + static_cast<size_t>(is_v);
             const uint8_t* mat = kv.buf.data() + kv.payload_offset + mat_idx * kv.mat_bytes;
-            for (uint32_t r0 = 0; r0 < kv.positions; r0 += rows) {
-                for (uint32_t c0 = 0; c0 < kv_dim; c0 += cols) {
+            for (uint64_t r0 = 0; r0 < kv.positions; r0 += rows) {
+                for (uint64_t c0 = 0; c0 < kv_dim; c0 += cols) {
                     const uint64_t base = ds.tiles.size();
                     ds.tiles.resize(base + n);
                     ds.is_k.push_back(is_v == 0 ? 1u : 0u);
@@ -734,6 +899,16 @@ static Dataset extract_real_tiles(const RealKvData& kv, uint32_t layers, uint32_
     return ds;
 }
 
+struct QueueDrainGuard {
+    sycl::queue q;
+    explicit QueueDrainGuard(sycl::queue& q_) : q(q_) {}
+    QueueDrainGuard(const QueueDrainGuard&) = delete;
+    QueueDrainGuard& operator=(const QueueDrainGuard&) = delete;
+    ~QueueDrainGuard() noexcept {
+        try { q.wait_and_throw(); } catch (...) {}
+    }
+};
+
 template <typename T>
 struct DeviceBuffer {
     T* ptr = nullptr;
@@ -741,11 +916,12 @@ struct DeviceBuffer {
     size_t count = 0;
 
     DeviceBuffer(sycl::queue& queue, size_t n) : q(&queue), count(n) {
-        ptr = sycl::malloc_device<T>(n, queue);
-        if (ptr == nullptr) throw std::runtime_error("sycl::malloc_device failed");
+        ptr = sycl::aligned_alloc_device<T>(16, n, queue);
+        if (ptr == nullptr) throw std::runtime_error("sycl::aligned_alloc_device failed");
     }
-    ~DeviceBuffer() {
+    ~DeviceBuffer() noexcept {
         if (ptr != nullptr && q != nullptr) {
+            try { q->wait_and_throw(); } catch (...) {}
             try { sycl::free(ptr, *q); } catch (...) {}
         }
     }
@@ -785,36 +961,34 @@ static bool run_dataset(sycl::queue& q, const Dataset& ds, int iters,
                         bool check_expectations, bool print_kv_split) {
     if (ds.num_tiles == 0 || ds.rows == 0 || ds.cols == 0) return false;
     const uint64_t n64 = static_cast<uint64_t>(ds.rows) * static_cast<uint64_t>(ds.cols);
-    if (n64 == 0ull || n64 > 0x0B000000ull || (n64 % 64ull) != 0ull) return false;
+    if (n64 == 0ull || n64 > 0x0B000000ull || (n64 % (kSubStreams * 64ull)) != 0ull) return false;
     const uint32_t rows = ds.rows;
     const uint32_t cols = ds.cols;
     const uint32_t n = static_cast<uint32_t>(n64);
     const uint64_t num_tiles = ds.num_tiles;
+    if (num_tiles > 0x7FFFFFFFull / kSubStreams) return false; // SYCL global ids must fit in int
     const uint32_t raw_bytes_tile = n * 2u;
     const uint32_t slot_bytes = kHeaderBytes + raw_bytes_tile;
 
     DeviceBuffer<uint16_t> dev_in(q, static_cast<size_t>(num_tiles) * n);
-    DeviceBuffer<uint8_t> dev_wire(q, static_cast<size_t>(num_tiles) * slot_bytes);
+    DeviceBuffer<uint32_t> dev_wire(q, static_cast<size_t>(num_tiles) * (slot_bytes / 4u));
     DeviceBuffer<uint16_t> dev_rt(q, static_cast<size_t>(num_tiles) * n);
+    QueueDrainGuard drain(q);
     q.memcpy(dev_in.ptr, ds.tiles.data(), ds.tiles.size() * sizeof(uint16_t)).wait_and_throw();
 
-    const LoomEncodeKernel enc_k{dev_in.ptr, dev_wire.ptr, rows, cols, n, slot_bytes};
-    const LoomDecodeKernel dec_k{dev_wire.ptr, dev_rt.ptr, n, slot_bytes};
-    const auto nd = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_tiles)), sycl::range<1>(1));
-    const auto props = syclex::properties{syclex::sub_group_size<1>, intelex::grf_size<128>};
+    // Poison the outputs so a kernel that skips a tile cannot pass on leftovers from an earlier dataset.
+    q.memset(dev_wire.ptr, 0xA5, static_cast<size_t>(num_tiles) * slot_bytes);
+    q.memset(dev_rt.ptr, 0xA5, static_cast<size_t>(num_tiles) * raw_bytes_tile).wait_and_throw();
+
+    const TileJob job{dev_in.ptr, dev_wire.ptr, dev_rt.ptr, rows, cols, n, slot_bytes};
     auto launch_enc = [&]() {
-        q.submit([&](sycl::handler& h) {
-            h.parallel_for(nd, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-                enc_k(static_cast<uint32_t>(it.get_global_id(0)));
-            });
-        }).wait_and_throw();
+        submit_plan(q, job, static_cast<size_t>(num_tiles));
+        submit_emit(q, job, static_cast<size_t>(num_tiles));
+        q.wait_and_throw();
     };
     auto launch_dec = [&]() {
-        q.submit([&](sycl::handler& h) {
-            h.parallel_for(nd, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-                dec_k(static_cast<uint32_t>(it.get_global_id(0)));
-            });
-        }).wait_and_throw();
+        submit_decode(q, job, static_cast<size_t>(num_tiles));
+        q.wait_and_throw();
     };
     for (int w = 0; w < 3; ++w) {
         launch_enc();
@@ -1006,7 +1180,10 @@ int main(int argc, char** argv) {
 
     try {
         const sycl::device dev = pick_intel_gpu();
-        sycl::queue q(dev);
+        const auto on_async_error = [](sycl::exception_list errors) {
+            for (const std::exception_ptr& e : errors) std::rethrow_exception(e);
+        };
+        sycl::queue q(dev, on_async_error, sycl::property_list{sycl::property::queue::in_order()});
         std::printf("Device: %s\n", dev.get_info<sycl::info::device::name>().c_str());
         std::fflush(stdout);
 
@@ -1039,7 +1216,7 @@ int main(int argc, char** argv) {
             }
             const uint64_t pay_bytes = static_cast<uint64_t>(kv.positions) *
                                        static_cast<uint64_t>(opt.layers) *
-                                       static_cast<uint64_t>(opt.kv_dim) * 2ull;
+                                       static_cast<uint64_t>(opt.kv_dim) * 4ull;
             std::printf("Real KV: positions=%u layers=%u kv_dim=%u payload=%llu bytes\n",
                         kv.positions, opt.layers, opt.kv_dim,
                         static_cast<unsigned long long>(pay_bytes));
