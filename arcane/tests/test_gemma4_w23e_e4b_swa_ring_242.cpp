@@ -329,6 +329,7 @@ struct Graph : Base {
     bool tp_p2p_req = false, q8_kv = false, vmm_stats_ = false;
     int cur_pos = 77, wide_slots = 1, slot_ctx = 32768;
     bool mtp_h_valid_ = true;
+    std::vector<uint8_t> slot_mtp_h_valid_;
     int mtp_req_steps_ = 1, mtp_req_drafted_ = 1, mtp_req_accepted_ = 1, mtp_req_tokens_ = 1;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
     std::array<int, MAX_WIDE_BATCH> wide_slot_floor{};
@@ -421,9 +422,11 @@ int reset_cases() {
                 if (scenario == 3) dev.q.fail = true;
                 if (scenario == 4) log.fail_after = 3;
                 if (scenario == 5) g.vmm_groups.begin()->second.pool->s.rollback_failed = true;
+                g.slot_mtp_h_valid_.assign(static_cast<size_t>(MAX_WIDE_BATCH), uint8_t{1});
                 for (size_t s = 0; s < g.wide_slot_len.size(); ++s) {
                     g.wide_slot_len[s] = 100 + static_cast<int>(s);
                     g.wide_slot_floor[s] = 7 + static_cast<int>(s);
+                    g.slot_mtp_h_valid_[s] = static_cast<uint8_t>(1 + (s % 2));
                 }
                 std::string err;
                 Capture cap;
@@ -435,7 +438,11 @@ int reset_cases() {
                     std::all_of(g.wide_slot_floor.begin(), g.wide_slot_floor.end(), [](int v) { return v == 0; }) &&
                     std::all_of(g.swa_ring_.hw.begin(), g.swa_ring_.hw.end(), [](int v) { return v == 0; }) &&
                     std::all_of(g.swa_ring_.last_lo.begin(), g.swa_ring_.last_lo.end(), [](int v) { return v == 0; });
-                bool ok = wide_markers_zero && g.cur_pos == 0 && !g.mtp_h_valid_ && g.hc.resets == 1 && !log.unmapped_dirty;
+                const bool slot_mtp_h_valid_zero =
+                    g.slot_mtp_h_valid_.size() == static_cast<size_t>(MAX_WIDE_BATCH) &&
+                    std::all_of(g.slot_mtp_h_valid_.begin(), g.slot_mtp_h_valid_.end(), [](uint8_t v) { return v == 0; });
+                bool ok = wide_markers_zero && slot_mtp_h_valid_zero && g.cur_pos == 0 && !g.mtp_h_valid_ &&
+                          g.hc.resets == 1 && !log.unmapped_dirty;
                 const bool committed_zero = std::all_of(g.vmm_committed.begin(), g.vmm_committed.end(), [](int v) { return v == 0; });
                 const int reports = static_cast<int>(std::count(out.begin(), out.end(), '\n'));
                 switch (scenario) {
