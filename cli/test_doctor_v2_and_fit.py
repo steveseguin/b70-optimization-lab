@@ -1301,6 +1301,62 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
             ):
                 self.assertIsNone(doctor._win_file_version(fake_dll))
 
+    def test_wevt_newest_timestamp_converts_local_time_to_utc(self):
+        from datetime import timedelta, timezone
+
+        est = timezone(timedelta(hours=-5))
+        # Naive local time from `wevtutil qe System ... /f:text` (Dell T2 R10 regression)
+        self.assertEqual(
+            doctor._parse_wevt_newest_timestamp(
+                "Event[0]:\n  Date: 2027-01-01T22:30:34.1230000\n  ID: 17\n",
+                local_tz=est,
+            ),
+            "2027-01-02T03:30:34.123000Z",
+        )
+        # Naive local time without fractional seconds
+        self.assertEqual(
+            doctor._parse_wevt_newest_timestamp(
+                "Event[0]:\n  Date: 2027-01-01T22:30:34\n  ID: 17\n",
+                local_tz=est,
+            ),
+            "2027-01-02T03:30:34Z",
+        )
+        # Explicit UTC ('Z' and '+00:00') stays unchanged regardless of local_tz
+        for suffix in ("Z", "+00:00", "+0000"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    doctor._parse_wevt_newest_timestamp(
+                        f"Event[0]:\n  Date: 2027-01-01T22:30:34.1230000{suffix}\n  ID: 17\n",
+                        local_tz=est,
+                    ),
+                    "2027-01-01T22:30:34.123000Z",
+                )
+        # Explicit non-UTC offset converts directly to UTC
+        for suffix in ("-05:00", "-0500"):
+            with self.subTest(offset=suffix):
+                self.assertEqual(
+                    doctor._parse_wevt_newest_timestamp(
+                        f"Event[0]:\n  Date: 2027-01-01T22:30:34.1230000{suffix}\n  ID: 17\n",
+                        local_tz=timezone(timedelta(hours=9)),
+                    ),
+                    "2027-01-02T03:30:34.123000Z",
+                )
+        # End-to-end through _read_whea_17_events with injected local_tz
+        with (
+            mock.patch.object(doctor.sys, "platform", "win32"),
+            mock.patch.object(
+                doctor.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout="Event[0]:\n  Date: 2027-01-01T22:30:34.1230000\n  ID: 17\n",
+                    stderr="",
+                ),
+            ),
+        ):
+            res = doctor._read_whea_17_events(force_refresh=True, local_tz=est)
+        self.assertEqual(res["newest_event_utc"], "2027-01-02T03:30:34.123000Z")
+
     def test_windows_registry_fallback_detects_b70_and_driverstore_icd(self):
         fake_adapter = {
             "subkey": "0006",

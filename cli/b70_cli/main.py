@@ -2125,6 +2125,161 @@ def cmd_video(args: argparse.Namespace) -> int:
     return subprocess.run(cmd, shell=False, env=_video_child_env(bin_path)).returncode
 
 
+def _load_connect_exporters() -> Any:
+    """Load arcane/serve/connect_exporters.py from portable ZIP, engine bundle, or repo checkout."""
+    import importlib.util
+
+    here = Path(__file__).resolve()
+    candidates: list[Path] = [
+        here.parents[1] / "serve",
+        here.parents[2] / "serve",
+        here.parents[2] / "arcane" / "serve",
+    ]
+    try:
+        eng_dir = find_installed_universal_engine()
+        if eng_dir is not None:
+            candidates.append(Path(eng_dir) / "serve")
+    except Exception:
+        pass
+    checked: list[str] = []
+    for cand in candidates:
+        mod_path = cand / "connect_exporters.py"
+        checked.append(str(mod_path))
+        if mod_path.is_file():
+            mod_name = "b70_connect_exporters"
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop(mod_name, None)
+                raise
+            return module
+    raise FileNotFoundError(
+        "connect_exporters.py was not found. "
+        "Run from a repository checkout (arcane/serve/connect_exporters.py), "
+        "a portable ZIP with ../serve/connect_exporters.py, or set B70_ENGINE_DIR "
+        "to an Arcane engine bundle. Checked: " + ", ".join(checked)
+    )
+
+
+def _format_connect_text(
+    target: Any,
+    bundle: dict[str, Any],
+    selected_apps: list[str],
+    written_paths: list[str] | None,
+) -> str:
+    cli_name = _cli_cmd_name()
+    sep = _utf8_or_ascii("—", "-")
+    lines = [
+        f"{cli_name} connect {sep} Arcane Client Configuration ({', '.join(selected_apps)})",
+        "=" * 64,
+        f"OpenAI /v1 base URL       : {target.base_v1}  (use /v1 for Codex, OpenCode, Cline, Odysseus, SSN)",
+        f"Anthropic root (NO /v1)   : {target.base_root}  (Claude Code appends /v1/messages; do NOT add /v1)",
+        f"Ollama root (NO /v1)      : {target.base_root}  (Ollama clients append /api/*; do NOT add /v1)",
+        f"Model / Context           : {target.model_id}  ctx={target.context_length}  max_output={target.max_output_tokens}",
+        (
+            f"Auth mode                 : env var (${target.api_key_env})"
+            if target.auth_required
+            else f"Auth mode                 : local placeholder ('arcane-local' / unauthenticated; --auth-required to use ${target.api_key_env})"
+        ),
+    ]
+    if written_paths is not None:
+        lines.append(f"Wrote connect bundle ({len(written_paths)} file(s)):")
+        for p in written_paths:
+            lines.append(f"  - {p}")
+    for app in selected_apps:
+        entry = bundle[app]
+        lines.append("")
+        lines.append(f"[{app}]  target: {entry.get('target_path', '(see snippet)')}")
+        lines.append("-" * 64)
+        if app == "codex":
+            lines.append(entry["toml"].rstrip())
+        elif app == "claude_code":
+            lines.append("# ANTHROPIC_BASE_URL must NOT end in /v1.")
+            lines.append(json.dumps(entry["settings"], indent=2))
+        elif app == "opencode":
+            lines.append(entry["jsonc"].rstrip())
+        elif app == "cline":
+            lines.append(json.dumps(entry["settings"], indent=2))
+        elif app == "odysseus":
+            lines.append(entry["docker_compose_override_yaml"].rstrip())
+            lines.append("# Endpoints:")
+            lines.append(json.dumps(entry["endpoints"], indent=2))
+        elif app == "ssn":
+            lines.append(f"LLM chat endpoint : {entry['llm_chat_endpoint']}")
+            lines.append(f"TTS endpoint      : {entry['tts_endpoint']}")
+            lines.append(f"OBS dock URL      : {entry['obs_dock_url']}")
+            lines.append(f"Note              : {entry['localhost_trap_warning']}")
+            lines.append(json.dumps(entry["mcp_preset"], indent=2))
+    lines.append("")
+    lines.append(
+        f"Tip: run '{cli_name} connect <app> --json' for JSON output or '--write-dir <dir>' to write bundle files."
+    )
+    return "\n".join(lines)
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    """Print or write verified client configs powered by arcane/serve/connect_exporters.py."""
+    ce = _load_connect_exporters()
+    ctx_len = parse_ctx_size(args.ctx)
+    if ctx_len is None or ctx_len <= 0:
+        raise ValueError("--ctx must be a positive integer or size string (e.g. 8192, 8k, 64k).")
+    if args.max_output_tokens is not None and args.max_output_tokens <= 0:
+        raise ValueError("--max-output-tokens must be a positive integer.")
+    if args.write_dir is not None and (not args.write_dir.strip() or "\x00" in args.write_dir):
+        raise ValueError("--write-dir must be a non-empty directory path.")
+
+    target_kwargs: dict[str, Any] = {
+        "host": args.host,
+        "port": args.port,
+        "scheme": args.scheme,
+        "model_id": args.model,
+        "context_length": ctx_len,
+        "api_key_env": args.api_key_env,
+        "docker_host_alias": args.docker_host_alias,
+        "obs_lan_host": args.obs_lan_host,
+        "include_vdoninja_mcp": bool(args.include_vdoninja_mcp),
+        "auth_required": bool(args.auth_required),
+        "honor_think_false": bool(args.honor_think_false),
+    }
+    if args.max_output_tokens is not None:
+        target_kwargs["max_output_tokens"] = args.max_output_tokens
+
+    target = ce.ArcaneTarget(**target_kwargs)
+    bundle = ce.export_all(
+        target,
+        include_vdoninja_mcp=bool(args.include_vdoninja_mcp),
+        honor_think_false=bool(args.honor_think_false),
+    )
+
+    written_paths: list[str] | None = None
+    if args.write_dir is not None:
+        out_dir = Path(args.write_dir).expanduser()
+        written_paths = [str(p) for p in ce.write_exported_bundle(bundle, out_dir)]
+
+    app = args.app
+    if app is not None and app not in ce.SUPPORTED_APPS:
+        raise ValueError(f"Unsupported app {app!r}; expected one of: {', '.join(ce.SUPPORTED_APPS)}")
+
+    if args.json:
+        if app is not None:
+            payload = dict(bundle[app])
+        else:
+            payload = {"object": "connect_exporters_bundle", **bundle}
+        if written_paths is not None:
+            payload["written"] = written_paths
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    selected_apps = [app] if app is not None else list(ce.SUPPORTED_APPS)
+    print(_format_connect_text(target, bundle, selected_apps, written_paths))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="b70",
@@ -2315,6 +2470,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_video.add_argument("--dry-run", action="store_true", help="Print the video generator command without running it.")
     p_video.add_argument("--binary", default=None, help="Explicit path to arcane_ltx25 or arcane_minimax_h3 binary.")
     p_video.set_defaults(func=cmd_video)
+
+    p_connect = sub.add_parser(
+        "connect",
+        help="Emit verified client configs (Codex, Claude Code, OpenCode, Cline, Odysseus, SSN).",
+    )
+    p_connect.add_argument(
+        "app",
+        nargs="?",
+        choices=("codex", "claude_code", "opencode", "cline", "odysseus", "ssn"),
+        default=None,
+        help="Single client app to export (omit to export all 6).",
+    )
+    p_connect.add_argument("--host", default="127.0.0.1", help="Arcane server host (default: 127.0.0.1; wildcard binds rejected).")
+    p_connect.add_argument("--port", type=int, default=8001, help="Arcane server port (default: 8001).")
+    p_connect.add_argument("--scheme", choices=("http", "https"), default="http", help="URL scheme (default: http).")
+    p_connect.add_argument("--model", default="ajax-9b", help="Model ID for exported client configs (default: ajax-9b).")
+    p_connect.add_argument("--ctx", default="8192", help="Context window (e.g. 8192, 8k, 64k; default: 8192).")
+    p_connect.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens override (default: exporter default 16384).")
+    p_connect.add_argument("--api-key-env", default="ARCANE_API_KEY", help="Env var name for auth mode (default: ARCANE_API_KEY).")
+    p_connect.add_argument("--auth-required", action="store_true", help="Emit env-var references for servers using --auth-token-file.")
+    p_connect.add_argument("--include-vdoninja-mcp", action="store_true", help="Include @vdoninja/mcp entries in Codex and OpenCode configs.")
+    p_connect.add_argument("--honor-think-false", action="store_true", help="Set Odysseus honor_think_false_and_reasoning_effort_none=true.")
+    p_connect.add_argument("--docker-host-alias", default="host.docker.internal", help="Docker host alias for Odysseus (default: host.docker.internal).")
+    p_connect.add_argument("--obs-lan-host", default=None, help="LAN host for 2-PC OBS/SSN Browser Source TTS reachability.")
+    p_connect.add_argument("--json", action="store_true", help="Output JSON.")
+    p_connect.add_argument("--write-dir", default=None, metavar="DIR", help="Write the full audited connect bundle files under DIR.")
+    p_connect.set_defaults(func=cmd_connect)
 
     return parser
 

@@ -1,0 +1,35 @@
+# DRAFT ONLY [STEVE APPROVAL] — Do NOT submit unfinished placeholder hashes to winget-pkgs.
+# winget-pkgs accepts MSIX/MSI/APPX/EXE (and ZIP w/ nested portable binary) — NEVER .ps1 scripts!
+# Replace PLACEHOLDER_SHA256_* and VERIFY_PARTNER_CENTER_* via `winget hash -m <signed.msix>`.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: "Arcane.Desktop"
+PackageVersion: "2.12.0"
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: "10.0.19041.0"
+InstallerType: msix
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+# ReleaseDate: YYYY-MM-DD  # [STEVE APPROVAL] Uncomment and set exact release date
+Installers:
+  - Architecture: "x64"
+    InstallerUrl: "https://github.com/steveseguin/b70-optimization-lab/releases/download/v2.12.0/ArcaneDesktop_2.12.0.0_x64.msix"
+    InstallerSha256: "PLACEHOLDER_SHA256_REPLACE_WITH_64_HEX_CHARS"
+    SignatureSha256: "PLACEHOLDER_SIGNATURE_SHA256_REPLACE_WITH_64_HEX_CHARS"
+    PackageFamilyName: "VERIFY_PARTNER_CENTER_PACKAGE_FAMILY_NAME"
+#
+# Optional alternative manifest variant (separate submission ONLY if shipping portable ZIP instead of MSIX):
+# InstallerType: zip
+# NestedInstallerType: portable
+# NestedInstallerFiles:
+#   - RelativeFilePath: "ArcaneDesktop.exe"
+#     PortableCommandAlias: arcane-desktop
+#   - RelativeFilePath: "arcane-engine\\arcane.exe"
+#     PortableCommandAlias: arcane
+# InstallerUrl: "https://github.com/steveseguin/b70-optimization-lab/releases/download/v2.12.0/ArcaneDesktop-2.12.0-win-x64-portable.zip"
+# InstallerSha256: "PLACEHOLDER_SHA256_REPLACE_WITH_64_HEX_CHARS"
+ManifestType: installer
+ManifestVersion: 1.6.0

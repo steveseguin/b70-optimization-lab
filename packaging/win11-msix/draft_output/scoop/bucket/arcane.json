@@ -1,0 +1,38 @@
+{
+  "##": [
+    "DRAFT ONLY [STEVE APPROVAL] \u2014 Do NOT publish or submit until real signed release URL and SHA-256 are verified.",
+    "Unified single portable ZIP layout: ArcaneDesktop.exe + bundled arcane-engine/ (bmg_g31/bmg_g21, zero Python/oneAPI).",
+    "[VERIFY] Confirm exact license SPDX identifier and persistent data directories before publishing."
+  ],
+  "version": "2.12.0",
+  "description": "Fast, private local AI desktop chat with unified bundled arcane-engine (Intel Arc Battlemage bmg_g31/bmg_g21, zero Python, zero oneAPI).",
+  "homepage": "https://neural.download",
+  "license": "MIT-0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/steveseguin/b70-optimization-lab/releases/download/v2.12.0/ArcaneDesktop-2.12.0-win-x64-portable.zip",
+      "hash": "PLACEHOLDER_SHA256_REPLACE_WITH_64_HEX_CHARS"
+    }
+  },
+  "bin": [
+    [
+      "arcane-engine\\arcane.exe",
+      "arcane"
+    ],
+    [
+      "arcane-engine\\b70-cli.cmd",
+      "b70-cli"
+    ]
+  ],
+  "shortcuts": [
+    [
+      "ArcaneDesktop.exe",
+      "Arcane Desktop"
+    ]
+  ],
+  "notes": [
+    "[STEVE APPROVAL] DRAFT ONLY: Replace PLACEHOLDER_SHA256_REPLACE_WITH_64_HEX_CHARS before publishing.",
+    "No Python, no Docker, no oneAPI installer required \u2014 bundled arcane-engine/ runs locally on Intel Arc Battlemage.",
+    "Legacy CLI compatibility shim included at arcane-engine\\b70-cli.cmd."
+  ]
+}

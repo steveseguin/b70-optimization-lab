@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5" IgnorableNamespaces="uap uap5 rescap">
+  <!-- [STEVE APPROVAL] DRAFT ONLY — Do NOT submit to Microsoft Store until verified. -->
+  <!-- [VERIFY_PARTNER_CENTER] Replace Identity/@Name, Identity/@Publisher (CN=...), Properties/PublisherDisplayName, and Assets/*.png with real Partner Center values. -->
+  <!-- Unified single portable layout: ArcaneDesktop.exe + bundled arcane-engine/ (bmg_g31/bmg_g21, zero Python/oneAPI). -->
+  <Identity Name="Arcane.Desktop" Publisher="CN=VERIFY_PARTNER_CENTER_REPLACE_ME" Version="2.12.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Arcane Desktop</DisplayName>
+    <PublisherDisplayName>VERIFY_PARTNER_CENTER_DISPLAY_NAME</PublisherDisplayName>
+    <Description>Fast, private local AI desktop chat with unified bundled arcane-engine (Intel Arc Battlemage bmg_g31/bmg_g21, zero Python, zero oneAPI).</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Applications>
+    <Application Id="ArcaneDesktop" Executable="ArcaneDesktop.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Arcane Desktop" Description="Fast, private local AI desktop chat with unified bundled arcane-engine (Intel Arc Battlemage bmg_g31/bmg_g21, zero Python, zero oneAPI)." BackgroundColor="#111827" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\LargeTile.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#111827" />
+      </uap:VisualElements>
+      <Extensions>
+        <!--MSIX AppExecutionAlias requires a .exe target (not .cmd). Legacy shim arcane-engine\b70-cli.cmd stays inside the portable ZIP/Scoop layout.-->
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="arcane-engine\arcane.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="arcane.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <!-- [VERIFY_PARTNER_CENTER] runFullTrust is required for Win32/Desktop Bridge bundled arcane-engine/. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

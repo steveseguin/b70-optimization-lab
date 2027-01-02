@@ -8,7 +8,7 @@ offline and cross-platform tests remain deterministic and fast.
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 import hashlib
 import math
 import os
@@ -233,6 +233,7 @@ def read_commit_status_mb() -> dict[str, int | str | None] | None:
             "commit_avail_mb": int(status.ullAvailPageFile // mib),
             "phys_total_mb": int(status.ullTotalPhys // mib),
             "phys_avail_mb": int(status.ullAvailPhys // mib),
+            "pagefile_system_managed": _read_windows_pagefile_system_managed(),
             "source": "GlobalMemoryStatusEx",
         }
     try:
@@ -476,7 +477,7 @@ _WHEA_WINDOW_MS = _WHEA_WINDOW_DAYS * 86_400 * 1000
 _WHEA_PROVIDERS_XPATH = "(Provider[@Name='Microsoft-Windows-WHEA-Logger'] or Provider[@Name='WHEA-Logger'])"
 
 
-def _parse_wevt_newest_timestamp(stdout: str) -> str | None:
+def _parse_wevt_newest_timestamp(stdout: str, *, local_tz: tzinfo | None = None) -> str | None:
     """Extract the newest event ISO-8601 UTC timestamp from `wevtutil /rd:true /f:text` output."""
     if not isinstance(stdout, str) or not stdout:
         return None
@@ -485,24 +486,32 @@ def _parse_wevt_newest_timestamp(stdout: str) -> str | None:
         return None
     raw = m.group(1).strip()
     try:
-        # Trim 7-digit Windows FILETIME fractions to microseconds for datetime.fromisoformat.
-        norm = re.sub(r"(\.\d{6})\d+(?=(?:Z|[+-]))", r"\1", raw)
+        # Trim 7-digit Windows FILETIME fractions to microseconds for datetime.fromisoformat
+        # (including naive local timestamps with no trailing timezone suffix).
+        norm = re.sub(r"(\.\d{6})\d+(?=(?:Z|[+-]|$))", r"\1", raw)
+        norm = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", norm)
         dt = datetime.fromisoformat(norm.replace("Z", "+00:00"))
-        if dt.tzinfo is not None:
-            return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        return dt.isoformat()
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz) if local_tz is not None else dt.astimezone()
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OSError, OverflowError):
         return raw
 
 
-def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False, window_days: int = _WHEA_WINDOW_DAYS) -> dict[str, Any]:
+def _read_whea_17_events(
+    *,
+    timeout_s: float = 2.5,
+    force_refresh: bool = False,
+    window_days: int = _WHEA_WINDOW_DAYS,
+    local_tz: tzinfo | None = None,
+) -> dict[str, Any]:
     """Bounded read-only query of Windows Event Log WHEA-Logger Event ID 17 (<= 3s timeout)."""
     global _whea_cache
     if sys.platform != "win32":
         return {"skipped": True, "reason": "non-win32", "count": None, "window_days": window_days}
     now = time.monotonic()
     with _whea_cache_lock:
-        if not force_refresh and _whea_cache is not None and (now - _whea_cache[0]) < _WHEA_CACHE_TTL_S:
+        if not force_refresh and local_tz is None and _whea_cache is not None and (now - _whea_cache[0]) < _WHEA_CACHE_TTL_S:
             return dict(_whea_cache[1])
     bounded = min(max(0.1, float(timeout_s)), 3.0)
     win_days = max(1, int(window_days))
@@ -537,7 +546,7 @@ def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False,
             return None, None, "wevtutil stdout unavailable"
         stdout = proc.stdout
         count = len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout))
-        return count, _parse_wevt_newest_timestamp(stdout), None
+        return count, _parse_wevt_newest_timestamp(stdout, local_tz=local_tz), None
 
     recent_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17 and TimeCreated[timediff(@SystemTime) <= {win_ms}]]]"
     recent_count, recent_newest, err = _run_wevt(recent_xpath, bounded)
@@ -2535,10 +2544,7 @@ def evaluate_hardware_fit(
     commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
     commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
     phys_total_mb = int(commit["phys_total_mb"]) if commit and commit.get("phys_total_mb") is not None else None
-    if commit_status is not None:
-        pf_sys_managed = commit.get("pagefile_system_managed") if isinstance(commit, dict) else None
-    else:
-        pf_sys_managed = _read_windows_pagefile_system_managed()
+    pf_sys_managed = commit.get("pagefile_system_managed") if isinstance(commit, dict) else None
 
     if host_mapped_ple_mb > 0 and phys_total_mb is not None and host_mapped_ple_mb > phys_total_mb:
         warnings.append(

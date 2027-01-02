@@ -1,0 +1,23 @@
+# DRAFT ONLY [STEVE APPROVAL] — Verify Publisher, URLs, License SPDX, and copy before submitting.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: "Arcane.Desktop"
+PackageVersion: "2.12.0"
+PackageLocale: en-US
+Publisher: "VERIFY_PARTNER_CENTER_DISPLAY_NAME"
+PublisherUrl: "https://neural.download"
+PublisherSupportUrl: "https://github.com/steveseguin/b70-optimization-lab/issues"
+PackageName: "Arcane Desktop"
+PackageUrl: "https://neural.download"
+License: "MIT-0"  # [VERIFY] Confirm desktop + bundled engine SPDX license
+ShortDescription: "Fast, private local AI desktop chat with bundled Intel Arc Battlemage engine (zero Python, zero Docker)."
+Description: "Fast, private local AI desktop chat with unified bundled arcane-engine (Intel Arc Battlemage bmg_g31/bmg_g21, zero Python, zero oneAPI)."
+Tags:
+  - "local-ai"
+  - "llm"
+  - "gguf"
+  - "intel-arc"
+  - "battlemage"
+  - "offline"
+  - "private"
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
