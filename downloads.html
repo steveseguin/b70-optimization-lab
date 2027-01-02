@@ -872,6 +872,13 @@ b70 ui</pre>
             <td>Balanced, 8-bit KV, no draft, v2.11 on Linux. Both speeds count the whole run, prompts and replies. Ten chats with 3.5K prompts ran out of memory. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">Test</a></td>
           </tr>
           <tr>
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card, v2.12 test build</small></th>
+            <td>1</td>
+            <td>—</td>
+            <td><strong>51.6</strong> (12 chats, 3.5K prompts)</td>
+            <td>Balanced, 8-bit KV, no draft, on Linux, newer than v2.11. The speed counts the whole run. All 12 prompts were new and came at once, so the first words took 24 to 29 seconds. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v212-gemma4-26b-12x4k-1xb70-turind8.md">Test</a></td>
+          </tr>
+          <tr>
             <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card, Windows 11</small></th>
             <td>1</td>
             <td><strong>1,458</strong> (new 3.7K prompts)</td>
@@ -948,7 +955,7 @@ b70 ui</pre>
       <li><strong>Gemma 4 26B-A4B:</strong> v2.11 ran out of memory on one card with UD-Q8_K_XL and a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Two cards read <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-gemma4-26b-tp2-coding-turind8.md">26K tokens</a> in 20.7 seconds, and the next question started in 0.7 to 0.9. Newer code on GitHub <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-1-swa-ring-ai5090.md">needs 3.4 GiB less</a> with twelve 4K chats, but we haven’t rerun the long prompt.</li>
       <li><strong>Slow on v2.11, fixed on GitHub:</strong> in long chats, LFM2.5 24B and MiniCPM-o 5.5 read everything again for each question. With a source build, LFM2.5 took 29.2 seconds on a new 57K prompt, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-24b-817-host-cache-think-tail-steve-b70s.md">0.5 seconds</a> for each next question. MiniCPM-o took 7.1 seconds at 26K, then <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-24k-host-cache-think-tail-steve-b70s.md">0.4 to 0.5</a>.</li>
       <li><strong>NemoChonk:</strong> with a source build from January 1, one card takes about 1.5 seconds for the next question in a 24K chat, down from <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-host-prefix-cache-steve-b70s.md">126 seconds</a>. Four cards take about 0.8, down from 69. UD-Q4_K_XL, MTP draft, Lossless.</li>
-      <li><strong>Qwen3.8 27B:</strong> v2.11 also reads everything again, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">78 to 81 seconds</a> each time at 24K. The MiniCPM-o fix covers this model too, but we haven’t tested it there.</li>
+      <li><strong>Qwen3.8 27B:</strong> v2.11 also reads everything again, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v211-desktop-presets-1xb70-turind8.md">78 to 81 seconds</a> each time at 24K. With a v2.12 test build, the next question starts in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v212-qwen38-27b-24k-cache-1xb70-turind8.md">1.4 to 1.8 seconds</a>. Q4_K_M, Balanced, 8-bit KV, with <code>B70_HOST_CACHE_MB=4096</code>.</li>
     </ul>
     </details>
     <details class="result-drawer" id="coding-agents">
@@ -993,6 +1000,11 @@ b70 ui</pre>
         <h3>IKC, for GPU kernel developers</h3>
         <p>Open specs for weight layouts, C headers, test data, and <code>ikc.pyz</code>, a tool that checks kernels for memory spills and timing on Intel, AMD, NVIDIA and Vulkan.</p>
         <p><a href="ikc/">Open blueprint →</a> · <a href="ikc/ikc.pyz" download>ikc.pyz (107 KiB)</a></p>
+      </div>
+      <div class="axis-card">
+        <h3>Use your server from another computer</h3>
+        <p>New on GitHub: a script that reaches your Arcane server through a private ninja-p2p room, with no open ports.</p>
+        <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/p2p-remote-inference.md">Setup guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-p2p-bridge-live-1xb70-turind8.md">First test</a>, with both ends on one machine</p>
       </div>
       <div class="axis-card">
         <h3>Build Arcane from source</h3>

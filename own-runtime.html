@@ -294,18 +294,20 @@
     <thead><tr><th>Model and weights</th><th>B70s</th><th>Decode (tok/s)</th><th>Details</th></tr></thead>
     <tbody>
     <tr id="deepseek-v41"><td>DeepSeek V4.1 Flash<br><small>UD-IQ2_XXS, DSpark draft · November</small></td><td>6</td><td><strong>130.3</strong></td><td>After a 194,000-token prompt that took 302 seconds to read. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Test</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Setup</a></td></tr>
-    <tr id="current-sc117"><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>4</td><td><strong>94.26</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">Test</a></td></tr>
-    <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 128K context · October</small></td><td>4</td><td><strong>78.2 to 78.5</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
+    <tr id="current-sc117"><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>4</td><td><strong>94.26</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">Test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test with 128K context</a></td></tr>
     <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>2</td><td><strong>66.21</strong></td><td>Twelve short prompts, from another build. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Data (JSON)</a></td></tr>
     <tr id="flash-next-unsloth"><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>2</td><td><strong>58.6</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html">Recipe</a></td></tr>
     <tr><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>1</td><td><strong>31.5 to 31.8</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html">Recipe</a></td></tr>
     </tbody>
   </table></div>
+  <p>DeepSeek wrote the same text as a run without the draft.</p>
+  <details class="lab-notes">
+  <summary>How the Flash-Next output was checked</summary>
   <ul>
-    <li><strong>DeepSeek:</strong> the text matched a run without the draft.</li>
-    <li><strong>SC117:</strong> all three setups gave the same words, with full 32-bit chat memory. Six of 5,965 tokens differ from a CPU run, each where two words were almost equally likely. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Results and limits</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a></li>
+    <li><strong>SC117:</strong> the 64K and 128K tests gave the same words, with full 32-bit chat memory. Six of 5,965 tokens differ from a CPU run, each where two words were almost equally likely. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Results and limits</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a></li>
     <li><strong>UD-IQ3_XXS:</strong> only the first 128 tokens were checked, against a run with 16-bit internal state, so we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></li>
   </ul>
+  </details>
 
   <section id="old-engine-source">
     <h2>Source code</h2>

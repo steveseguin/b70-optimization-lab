@@ -34,7 +34,7 @@ Newest first. We ran every setup in this table on real B70 cards.
 | **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B-A2B can also use a DSpark draft in the `bin/arcane` engine (v2.8 or newer) | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](#speeds-for-every-model) |
-| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft. With v2.11, use two cards for long prompts | Tuned | [Results](#speeds-for-every-model) |
+| **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards**<br>UD-Q4_K_XL, Q4_K_M: **1 card**, with a [new source build](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-3bugs-q51-wide4-bos-steve-b70s.md) | MTP draft. With v2.11, use two cards for long prompts | Tuned | [Results](#speeds-for-every-model) |
 | **Gemma 4 12B** | Chat, images | Q8_0: **1 card** | Bring your own GGUF file | Tuned | [Results](docs/release-notes/arcane-v1.6-universal.md) |
 | **Qwen3.8 27B** | Chat, images, video input | Q4_K_M: **1, 2 or 4 cards**<br>Q8_0: **1 or 2 cards** | MTP draft | Tuned | [Results](#speeds-for-every-model) |
 | **GLM-4.7-Flash 30B-A3B** | Chat, code | UD-Q4_K_XL: **1, 2 or 4 cards** | Prompt lookup | Tuned | [Results](#speeds-for-every-model) |
@@ -46,6 +46,8 @@ A **draft** is a small helper that guesses the next words to speed up replies. *
 most speed work, *Tuned* ones have some GPU code of their own, and *Runs* means shared code only.
 
 **Also runs:** Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M.
+The newest source also runs [Ajax-9B](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md) (Q4_K_M, chat and images, one card) and can add a LoRA file to
+Qwen3.5-family models with `--lora`. We have tried one LoRA, on Ajax-9B.
 
 ### Should work, not tested yet
 

@@ -449,7 +449,7 @@ Style genome (duotone-hixffp):
   #supported-models .model-list small { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
   #supported-models .model-list ul { margin: 0; padding: 0; list-style: none; }
   #supported-models .model-list li + li { margin-top: 4px; }
-  #supported-models .model-list a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+  #supported-models :is(.model-list, .bench-note) a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
   .tier-card li a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
   .more-models { margin-top: 12px; border: 1.5px solid var(--line); background: var(--card); padding: 0 18px; }
   .more-models > summary { cursor: pointer; padding: 14px 0; font: 700 16px/1.3 var(--body); }
@@ -509,7 +509,7 @@ Style genome (duotone-hixffp):
   .bench-spec { font-size: 15px; line-height: 1.6; }
   .note-more { margin-top: 10px; font-size: 14px; line-height: 1.5; color: var(--muted); }
   .note-more summary { cursor: pointer; font-weight: 600; }
-  .speed-grid .speed-card .note-more p { margin: 8px 0 0; font-size: 14px; }
+  .speed-grid .speed-card .note-more p { margin: 0; padding-top: 8px; font-size: 14px; }
   .arrival strong { color: var(--spot-dark); }
 
   /* Native worker results */
@@ -639,7 +639,7 @@ Style genome (duotone-hixffp):
         <tbody>
             <tr><th scope="row"><a href="#speeds">LFM3 1.7B</a><small>Small chat model</small></th><td><ul><li>NVFP4 · <strong>1 card</strong></li></ul></td><td>Prompt lookup</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speeds">LFM2-VL 1.6B</a><small>Images, reading text in screenshots</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
-            <tr><th scope="row"><a href="#speed-gemma">Gemma 4 26B-A4B</a><small>Chat</small></th><td><ul><li>UD-Q8_K_XL · <strong>1 or 2 cards</strong></li></ul><small>With v2.11, use two cards for long prompts. One ran out of memory on a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Newer code on GitHub <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-1-swa-ring-ai5090.md">needs less memory</a>.</small></td><td>MTP</td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="#speed-gemma">Gemma 4 26B-A4B</a><small>Chat</small></th><td><ul><li>UD-Q8_K_XL · <strong>1 or 2 cards</strong></li><li>UD-Q4_K_XL, Q4_K_M · <strong>1 card</strong>, with a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-3bugs-q51-wide4-bos-steve-b70s.md">new source build</a></li></ul><small>With v2.11, use two cards for long prompts. One ran out of memory on a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-a4b-card4-longctx-805-turind8.md">34K prompt</a>. Newer code on GitHub <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-1-swa-ring-ai5090.md">needs less memory</a>.</small></td><td>MTP</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v1.6-universal.md">Gemma 4 12B</a><small>Chat, images</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speeds">Qwen3.8 27B</a><small>Chat, images, video input</small></th><td><ul><li>Q4_K_M · <strong>1, 2 or 4 cards</strong></li><li>Q8_0 · <strong>1 or 2 cards</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speeds">GLM-4.7-Flash 30B-A3B</a><small>Chat, code</small></th><td><ul><li>UD-Q4_K_XL · <strong>1, 2 or 4 cards</strong></li></ul></td><td>Prompt lookup</td><td>Tuned</td></tr>
@@ -648,7 +648,7 @@ Style genome (duotone-hixffp):
             <tr><th scope="row"><a href="#speeds">MiniCPM5 2B</a><small>Small chat model</small></th><td><ul><li>Q4_K_M · <strong>1, 2 or 4 cards</strong></li></ul></td><td></td><td>Runs</td></tr>
         </tbody>
       </table>
-      <p class="bench-note">Also runs: Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M.</p>
+      <p class="bench-note">Also runs: Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M. The newest source also runs <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Ajax-9B</a> (Q4_K_M, chat and images, one card) and can add a LoRA file to Qwen3.5-family models with <code>--lora</code>. We have tried one LoRA, on Ajax-9B.</p>
     </details>
     <details class="more-models" id="untested-models">
       <summary>Should work, but not tested yet</summary>
@@ -927,8 +927,11 @@ b70 run lfm3-1.7b</pre></div>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Decode speed with full 16-bit KV, averaged over four prompts. Speed mode needs the engine itself, because <code>b70</code> uses Balanced instead. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Test details</a></p>
-        <p class="bench-note"><strong>For long prompts, two cards can be enough.</strong> In Balanced mode two cards read an 8K prompt faster than four: 2,629 against 1,956 tok/s, and 1,828 on one card. In Lossless two and four are level, at 1,147 and 1,145, against 754 on one. Tested without a draft on a source build from just before v2.11. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">Prefill test</a></p>
+        <p class="bench-note">Full 16-bit KV, average of four prompts. <code>b70</code> has no Speed mode, so that needs the engine itself.</p>
+        <details class="note-more"><summary>Long prompts on 1, 2 and 4 cards, and tests</summary>
+          <p>In Balanced mode, two cards read an 8K prompt faster than four: 2,629 against 1,956 tok/s, and 1,828 on one. In Lossless, two and four are level at 1,147 and 1,145, against 754 on one. Tested without a draft on a source build from just before v2.11.</p>
+          <p>Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">decode</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">prefill</a></p>
+        </details>
       </article>
       <article class="speed-card" id="speed-many">
         <header><h3>Many coding requests at once</h3><span>1 to 6 B70s</span></header>
@@ -1046,8 +1049,9 @@ b70 run lfm3-1.7b</pre></div>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Lossless, one chat, full 16-bit KV. The v2.11 download runs it on one card only. With two or four, the whole model fits on the cards and needs no system RAM for its weights. In a 24K chat, the next question starts in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-host-prefix-cache-steve-b70s.md">1.5 seconds on one card, or 0.8 on four</a>, with the newest code on GitHub.</p>
-        <details class="note-more"><summary>Older speeds, and tests</summary>
+        <p class="bench-note">Lossless, one chat, full 16-bit KV. The v2.11 download runs it on one card only.</p>
+        <details class="note-more"><summary>Memory, long chats, older speeds and tests</summary>
+          <p>With two or four cards, the whole model fits on the cards and needs no system RAM for its weights. With the newest code on GitHub, the next question in a 24K chat starts in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-host-prefix-cache-steve-b70s.md">1.5 seconds on one card, or 0.8 on four</a>.</p>
           <p>On one card, v2.10 wrote <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">55.2 tok/s</a> after the 1.1K prompt, and v2.8 wrote <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">49 to 67</a> after short prompts. On one card, the source build also reads a coding prompt <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-821-slru-screen-steve-b70s.md">1.64 times as fast</a> when it follows other topics in the same session. Each prompt ran once. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-2x-4x-vram-ep-steve-b70s.md">Test on 1, 2 and 4 cards</a></p>
         </details>
       </article>
@@ -1095,11 +1099,16 @@ b70 run lfm3-1.7b</pre></div>
             <ul class="bars">
               <li class="ll"><span>With draft</span><b>707</b><i style="--v:22.7%"></i></li>
               <li class="plain"><span>No draft</span><b>733</b><i style="--v:23.6%"></i></li>
-              <li class="bal"><span>Balanced, no draft*</span><b>3,109</b><i style="--v:100.0%"></i></li>
+              <li class="bal"><span>Balanced, no draft</span><b>3,109</b><i style="--v:100.0%"></i></li>
             </ul>
           </div>
         </div>
-        <p class="bench-note">One chat with full 16-bit KV. Lossless, average of five prompts, except where marked. * One prompt on a source build from just before v2.11, writing at 132 tok/s. Before that speedup it read at 727. The draft works in the engine itself, not in <code>b70</code> yet. It needs a setting from the Lossless test to reach 166, and wrote at 156 without it. At 16K, no draft is faster. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">Balanced</a></p>
+        <p class="bench-note">Full 16-bit KV, one chat. Lossless and the average of five prompts, except the Balanced bar, which is one prompt.</p>
+        <details class="note-more"><summary>Using the draft, and tests</summary>
+          <p>The draft works in the engine itself, not in <code>b70</code> yet. It needs a setting from the Lossless test to reach 166 tok/s, and wrote at 156 without it. At 16K, no draft is faster.</p>
+          <p>The Balanced bar comes from a source build from just before v2.11, which wrote at 132 tok/s. Before that speedup it read at 727.</p>
+          <p>Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">Balanced</a></p>
+        </details>
       </article>
       <article class="speed-card" id="speed-gemma">
         <header><h3>Gemma 4 26B-A4B</h3><span>1 or 2 B70s</span></header>
@@ -1124,8 +1133,9 @@ b70 run lfm3-1.7b</pre></div>
         </div>
         <p class="bench-note">Decode speed for one chat with full 16-bit KV and a draft of up to four tokens. Source build from December 14. <a href="downloads.html#release-results">All one-chat speeds</a></p>
         <details class="note-more"><summary>New on GitHub: twelve 4K chats on one card</summary>
-          <p>On Windows 11, a source build from January 1 answered 12 short prompts at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">294 tok/s</a> in total, with a 4K context for each chat and 8-bit KV. All 12 also fit with their context nearly full, even with the draft loaded. v2.11 ran <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">out of memory</a> with ten on Linux.</p>
-          <p>The draft speeds up one chat at a time. Alone, a chat with the draft wrote at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-3-final-ai5090.md">102 tok/s</a>, in the middle of three runs. Chats running together don’t use it. Pictures don’t work with this memory saving yet. The chart above is from Linux with 16-bit KV, so don’t compare the two.</p>
+          <p>v2.11 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/gemma4-26b-ssn-12x4k-baseline-turind8.md">runs out of memory</a> with ten or twelve chats of 3.5K tokens each. On Linux, a v2.12 test build answered <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v212-gemma4-26b-12x4k-1xb70-turind8.md">all of them</a> and used up to 28.1 GiB. v2.12 isn’t a download yet.</p>
+          <p>On Windows 11, a source build from January 1 answered 12 short prompts at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/win11-b70-p0-2-wcb-ai5090.md">294 tok/s</a> in total.</p>
+          <p>The draft helps one chat at a time. On Linux that chat wrote prose at <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/arcane-v212-p03-mtp-vision-qwen4-1xb70-turind8.md">104 tok/s</a>, code at 138 and math at 158. Chats running together don’t use it, and pictures don’t work with this memory saving yet. All of these use 8-bit KV, so don’t compare them with the 16-bit chart above.</p>
         </details>
       </article>
       <article class="speed-card" id="speed-video">

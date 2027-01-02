@@ -40,6 +40,7 @@
 <style>
   .section-title { margin: 40px 0 12px; font: 900 26px/1.1 var(--display); letter-spacing: -.02em; text-transform: uppercase; }
   .section-note { max-width: 78ch; margin: 0 0 20px; color: var(--muted); }
+  .section-note a { border-bottom: 1px solid currentColor; }
   .guide-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
   .guide-card { background: var(--card); border: 1px solid var(--line); overflow-wrap: anywhere; }
   .guide-card[hidden] { display: none; }
@@ -144,7 +145,7 @@
     <a class="arcane-model-card" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-1x-wave2.md"><span class="am-kicker">Chat · Tuned</span><h3>LFM2.5 24B-A2B and 2.6B</h3><p>Q8_0: <strong>1 card</strong></p><p>Prompt lookup. The 24B-A2B can also use a DSpark draft in the <code>bin/arcane</code> engine (v2.8 or newer)</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=lfm3&amp;cards=1#configurator"><span class="am-kicker">Small chat model · Tuned</span><h3>LFM3 1.7B</h3><p>NVFP4: <strong>1 card</strong></p><p>Prompt lookup</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=lfm2&amp;cards=1#configurator"><span class="am-kicker">Images, reading text in screenshots · Tuned</span><h3>LFM2-VL 1.6B</h3><p>Q8_0: <strong>1 card</strong></p><p>Can act as an image helper for a text model</p><p class="am-meta">Build launch command →</p></a>
-    <a class="arcane-model-card" href="../downloads.html?model=gemma&amp;cards=1#configurator"><span class="am-kicker">Chat · Tuned</span><h3>Gemma 4 26B-A4B</h3><p>UD-Q8_K_XL: <strong>1 or 2 cards</strong></p><p>MTP draft. With v2.11, use two cards for long prompts</p><p class="am-meta">Build launch command →</p></a>
+    <a class="arcane-model-card" href="../downloads.html?model=gemma&amp;cards=1#configurator"><span class="am-kicker">Chat · Tuned</span><h3>Gemma 4 26B-A4B</h3><p>UD-Q8_K_XL: <strong>1 or 2 cards</strong><br>UD-Q4_K_XL, Q4_K_M: <strong>1 card</strong>, with a new source build</p><p>MTP draft. With v2.11, use two cards for long prompts</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v1.6-universal.md"><span class="am-kicker">Chat, images · Tuned</span><h3>Gemma 4 12B</h3><p>Q8_0: <strong>1 card</strong></p><p>Bring your own GGUF file</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=qwen38&amp;cards=1#configurator"><span class="am-kicker">Chat, images, video input · Tuned</span><h3>Qwen3.8 27B</h3><p>Q4_K_M: <strong>1, 2 or 4 cards</strong><br>Q8_0: <strong>1 or 2 cards</strong></p><p>MTP draft</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=glm&amp;cards=1#configurator"><span class="am-kicker">Chat, code · Tuned</span><h3>GLM-4.7-Flash 30B-A3B</h3><p>UD-Q4_K_XL: <strong>1, 2 or 4 cards</strong></p><p>Prompt lookup</p><p class="am-meta">Build launch command →</p></a>
@@ -152,7 +153,7 @@
     <a class="arcane-model-card" href="../downloads.html?model=bonsai&amp;cards=1#configurator"><span class="am-kicker">Chat, from a 5.8 GiB file · Tuned</span><h3>Ternary-Bonsai 2.5 27B</h3><p>PTQ1_0: <strong>1 card</strong></p><p>MTP draft</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=minicpm&amp;cards=1#configurator"><span class="am-kicker">Small chat model · Runs</span><h3>MiniCPM5 2B</h3><p>Q4_K_M: <strong>1, 2 or 4 cards</strong></p><p>Up to 16 chats in one batch tested</p><p class="am-meta">Build launch command →</p></a>
   </div>
-  <p class="section-note"><strong>Also runs:</strong> Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M.</p>
+  <p class="section-note"><strong>Also runs:</strong> Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M. The newest source also runs <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Ajax-9B</a> (Q4_K_M, chat and images, one card) and can add a LoRA file to Qwen3.5-family models with <code>--lora</code>. We have tried one LoRA, on Ajax-9B.</p>
   <details class="library-more" id="untested-models">
     <summary>Should work, but not tested yet</summary>
       <ul>
