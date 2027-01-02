@@ -388,53 +388,97 @@ def _read_windows_intel_drivers() -> list[dict[str, Any]]:
     return drivers
 
 
-def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False) -> dict[str, Any]:
+def _compact_dll_info(
+    entry: dict[str, Any] | None,
+    *,
+    verbose: bool = False,
+    include_required_lists: bool = True,
+) -> dict[str, Any] | None:
+    """Return DLL metadata with export summary fields, omitting the giant exports list unless verbose."""
+    if not isinstance(entry, dict):
+        return entry
+    out = dict(entry)
+    exps = out.get("exports")
+    if isinstance(exps, list):
+        exp_set = set(exps)
+        out["export_count"] = len(exps)
+        if include_required_lists:
+            out["required_exports_present"] = [name for name in REQUIRED_L0_EXPORTS if name in exp_set]
+            out["missing_required_exports"] = [name for name in REQUIRED_L0_EXPORTS if name not in exp_set]
+        if not verbose:
+            out.pop("exports", None)
+    elif exps is None and "export_count" not in out:
+        out["export_count"] = None
+    return out
+
+
+_WHEA_WINDOW_DAYS = 7
+_WHEA_WINDOW_MS = _WHEA_WINDOW_DAYS * 86_400 * 1000
+_WHEA_PROVIDERS_XPATH = "(Provider[@Name='Microsoft-Windows-WHEA-Logger'] or Provider[@Name='WHEA-Logger'])"
+
+
+def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False, window_days: int = _WHEA_WINDOW_DAYS) -> dict[str, Any]:
     """Bounded read-only query of Windows Event Log WHEA-Logger Event ID 17 (<= 3s timeout)."""
     global _whea_cache
     if sys.platform != "win32":
-        return {"skipped": True, "reason": "non-win32", "count": None}
+        return {"skipped": True, "reason": "non-win32", "count": None, "window_days": window_days}
     now = time.monotonic()
     with _whea_cache_lock:
         if not force_refresh and _whea_cache is not None and (now - _whea_cache[0]) < _WHEA_CACHE_TTL_S:
             return dict(_whea_cache[1])
     bounded = min(max(0.1, float(timeout_s)), 3.0)
-    cmd = [
-        "wevtutil",
-        "qe",
-        "System",
-        "/q:*[System[Provider[@Name='WHEA-Logger'] and EventID=17]]",
-        "/c:20",
-        "/rd:true",
-        "/f:text",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=bounded,
-        )
-    except subprocess.TimeoutExpired:
-        res = {"skipped": True, "reason": f"wevtutil timed out after {bounded:.1f}s", "count": None}
-        return res
-    except PermissionError:
-        res = {"skipped": True, "reason": "access denied reading System event log", "count": None}
-        return res
-    except (OSError, UnicodeError) as exc:
-        res = {"skipped": True, "reason": str(exc), "count": None}
-        return res
-    stderr_l = (proc.stderr or "").lower()
-    if proc.returncode != 0:
-        if "access is denied" in stderr_l or "0x5" in stderr_l or "privilege" in stderr_l:
-            reason = "access denied reading WHEA-Logger events"
-        else:
-            reason = (proc.stderr or f"wevtutil exited {proc.returncode}").strip()
-        res = {"skipped": True, "reason": reason, "count": None}
-    else:
+    win_days = max(1, int(window_days))
+    win_ms = win_days * 86_400 * 1000
+    t_start = time.monotonic()
+    capped_at = 20
+
+    def _run_wevt(xpath: str, budget_s: float) -> tuple[int | None, str | None]:
+        cmd = ["wevtutil", "qe", "System", f"/q:{xpath}", f"/c:{capped_at}", "/rd:true", "/f:text"]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=max(0.1, budget_s),
+            )
+        except subprocess.TimeoutExpired:
+            return None, f"wevtutil timed out after {budget_s:.1f}s"
+        except PermissionError:
+            return None, "access denied reading System event log"
+        except (OSError, UnicodeError) as exc:
+            return None, str(exc)
+        stderr_l = (proc.stderr or "").lower()
+        if proc.returncode != 0:
+            if "access is denied" in stderr_l or "0x5" in stderr_l or "privilege" in stderr_l:
+                return None, "access denied reading WHEA-Logger events"
+            return None, (proc.stderr or f"wevtutil exited {proc.returncode}").strip()
         stdout = proc.stdout or ""
-        count = len(re.findall(r"(?m)^\s*Event\[\d+\]:", stdout))
-        res = {"skipped": False, "count": count, "capped_at": 20}
+        return len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout)), None
+
+    recent_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17 and TimeCreated[timediff(@SystemTime) <= {win_ms}]]]"
+    recent_count, err = _run_wevt(recent_xpath, bounded)
+    if err is not None or recent_count is None:
+        return {"skipped": True, "reason": err or "unavailable", "count": None, "window_days": win_days}
+
+    total_sample_count: int | None = recent_count
+    rem_s = bounded - (time.monotonic() - t_start)
+    if recent_count < capped_at and rem_s >= 0.25:
+        all_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17]]"
+        all_count, all_err = _run_wevt(all_xpath, rem_s)
+        if all_err is None and all_count is not None:
+            total_sample_count = max(recent_count, all_count)
+
+    res: dict[str, Any] = {
+        "skipped": False,
+        "count": recent_count,
+        "recent_count": recent_count,
+        "total_sample_count": total_sample_count,
+        "total_sample_capped_at": capped_at,
+        "window_days": win_days,
+        "capped_at": capped_at,
+        "providers": ["Microsoft-Windows-WHEA-Logger", "WHEA-Logger"],
+    }
     with _whea_cache_lock:
         _whea_cache = (time.monotonic(), dict(res))
     return res
@@ -482,6 +526,8 @@ def _check_win11_b70_driver(
     rep: Any,
     is_windows: bool,
     driver_probe: Callable[[], dict[str, Any] | list[dict[str, Any]] | None] | None,
+    *,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     if not is_windows and driver_probe is None:
         return _check(
@@ -518,9 +564,18 @@ def _check_win11_b70_driver(
             p = sys32 / dll_name
             if p.is_file() and dll_name.removesuffix(".dll") not in binaries:
                 candidates.append((dll_name, p))
+        seen_paths: set[str] = set()
         for label, path in candidates:
-            if label not in binaries and path.is_file():
-                binaries[label] = inspect_windows_dll(path, compute_sha256=True)
+            if label in binaries or not path.is_file():
+                continue
+            try:
+                norm_p = str(path.resolve()).lower()
+            except OSError:
+                norm_p = str(path).lower()
+            if norm_p in seen_paths:
+                continue
+            seen_paths.add(norm_p)
+            binaries[label] = inspect_windows_dll(path, compute_sha256=True)
 
     b70_drivers = [
         d for d in drivers
@@ -554,11 +609,15 @@ def _check_win11_b70_driver(
         else:
             unlisted.append(ver)
 
+    compact_binaries = {
+        label: _compact_dll_info(info, verbose=verbose, include_required_lists=False)
+        for label, info in binaries.items()
+    }
     details = {
         "allowlist": list(WIN11_B70_KNOWN_GOOD_DRIVERS),
         "versions": versions,
         "drivers": target,
-        "binaries": binaries,
+        "binaries": compact_binaries,
     }
     if broken or bad_ver:
         flagged = sorted(set(bad_ver + [str(d.get("version") or "unknown") for d in broken]))
@@ -590,6 +649,8 @@ def _check_ze_loader_conflict(
     rep: Any,
     is_windows: bool,
     ze_loader_probe: Callable[[], dict[str, Any] | None] | None,
+    *,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     min_str = ".".join(str(x) for x in WIN11_ZE_LOADER_EXPECTED_MIN)
     if not is_windows and ze_loader_probe is None:
@@ -633,11 +694,35 @@ def _check_ze_loader_conflict(
             {"expected_system32_min": min_str},
         )
 
+    def _missing_exports(entry: dict[str, Any] | None) -> list[str]:
+        if not entry:
+            return []
+        exps = entry.get("exports")
+        if exps is None:
+            return []
+        exp_set = set(exps)
+        return [name for name in REQUIRED_L0_EXPORTS if name not in exp_set]
+
+    active_entry = bundled if bundled else system32
+    active_exps = active_entry.get("exports") if isinstance(active_entry, dict) else None
+    if isinstance(active_exps, list):
+        active_exp_set = set(active_exps)
+        export_count: int | None = len(active_exps)
+        required_present: list[str] | None = [name for name in REQUIRED_L0_EXPORTS if name in active_exp_set]
+        missing_required: list[str] | None = [name for name in REQUIRED_L0_EXPORTS if name not in active_exp_set]
+    else:
+        export_count = None
+        required_present = None
+        missing_required = None
+
     details = {
         "expected_system32_min": min_str,
         "required_exports": list(REQUIRED_L0_EXPORTS),
-        "system32": system32,
-        "bundled": bundled,
+        "export_count": export_count,
+        "required_exports_present": required_present,
+        "missing_required_exports": missing_required,
+        "system32": _compact_dll_info(system32, verbose=verbose),
+        "bundled": _compact_dll_info(bundled, verbose=verbose),
     }
     if not system32 and not bundled:
         return _check(
@@ -647,15 +732,6 @@ def _check_ze_loader_conflict(
             "Install the Intel Arc Pro Windows driver package providing System32\\ze_loader.dll (>= v1.2.3).",
             details,
         )
-
-    def _missing_exports(entry: dict[str, Any] | None) -> list[str]:
-        if not entry:
-            return []
-        exps = entry.get("exports")
-        if exps is None:
-            return []
-        exp_set = set(exps)
-        return [name for name in REQUIRED_L0_EXPORTS if name not in exp_set]
 
     bundled_missing = _missing_exports(bundled)
     sys_missing = _missing_exports(system32)
@@ -887,12 +963,35 @@ def _check_whea_17(
             {"event_id": 17, "provider": "WHEA-Logger", **res},
         )
     count = int(res.get("count") or 0)
-    details = {"event_id": 17, "provider": "WHEA-Logger", "count": count, "capped_at": res.get("capped_at")}
+    win_days = res.get("window_days")
+    total_sample = res.get("total_sample_count")
+    details = {
+        "event_id": 17,
+        "provider": "Microsoft-Windows-WHEA-Logger",
+        "providers_queried": list(res.get("providers") or ("Microsoft-Windows-WHEA-Logger", "WHEA-Logger")),
+        "count": count,
+        "recent_count": int(res.get("recent_count") if res.get("recent_count") is not None else count),
+        "total_sample_count": total_sample,
+        "total_sample_capped_at": res.get("total_sample_capped_at"),
+        "window_days": win_days,
+        "capped_at": res.get("capped_at"),
+    }
     if count == 0:
+        if isinstance(total_sample, int) and total_sample > 0:
+            cap_note = "+" if res.get("total_sample_capped_at") and total_sample >= res["total_sample_capped_at"] else ""
+            win_note = f"in the last {win_days} day(s)" if win_days else "recently"
+            return _check(
+                "whea_17_cold_ramp",
+                "pass",
+                f"No WHEA-Logger Event ID 17 errors {win_note} ({total_sample}{cap_note} older event(s) retained in System log).",
+                "",
+                details,
+            )
+        win_note = f"in the last {win_days} day(s)" if win_days else "recently"
         return _check(
             "whea_17_cold_ramp",
             "pass",
-            "No recent WHEA-Logger Event ID 17 PCIe corrected errors detected.",
+            f"No WHEA-Logger Event ID 17 PCIe corrected errors detected {win_note}.",
             "",
             details,
         )
@@ -1559,6 +1658,7 @@ def evaluate_doctor_v2_checks(
     vmm_reserved_va_mb: float = 0.0,
     hpc_budget_mb: float = DEFAULT_HPC_BUDGET_MB,
     disk_usage_fn: Callable[[Path], Any] | None = None,
+    verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """Evaluate all additive Doctor v2 checks without modifying existing DoctorReport fields."""
     env = os.environ if environ is None else environ
@@ -1569,8 +1669,8 @@ def evaluate_doctor_v2_checks(
         win = bool(is_windows)
     return [
         _check_neo_runtime(rep, win, neo_probe),
-        _check_win11_b70_driver(rep, win, driver_probe),
-        _check_ze_loader_conflict(rep, win, ze_loader_probe),
+        _check_win11_b70_driver(rep, win, driver_probe, verbose=verbose),
+        _check_ze_loader_conflict(rep, win, ze_loader_probe, verbose=verbose),
         _check_l0_v2_env(env, win),
         _check_issue_138123_2xbmg_igpu(rep, env, win),
         _check_whea_17(win, whea_probe),

@@ -305,6 +305,94 @@ def _windows_dll(*names: str) -> str | None:
     return None
 
 
+def _windows_registry_intel_adapters() -> list[dict[str, Any]]:
+    """Read Intel display adapters from HKLM display class registry without spawning subprocesses."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    reg_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    adapters: list[dict[str, Any]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_key) as root:
+            idx = 0
+            while idx < 64:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not sub_name.isdecimal():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        try:
+                            match_id = str(winreg.QueryValueEx(sub, "MatchingDeviceId")[0])
+                        except OSError:
+                            continue
+                        if "ven_8086" not in match_id.lower():
+                            continue
+                        def _reg_val(vname: str) -> Any:
+                            try:
+                                return winreg.QueryValueEx(sub, vname)[0]
+                            except OSError:
+                                return None
+                        adapters.append({
+                            "subkey": sub_name,
+                            "matching_device_id": match_id,
+                            "desc": str(_reg_val("DriverDesc") or ""),
+                            "version": _reg_val("DriverVersion"),
+                            "opencl_driver": _reg_val("OpenCLDriverName"),
+                            "level_zero_driver": _reg_val("LevelZeroDriverName"),
+                            "vulkan_driver": _reg_val("VulkanDriverName"),
+                            "user_mode_driver": _reg_val("UserModeDriverName"),
+                        })
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return adapters
+
+
+def _windows_ze_intel_gpu() -> str | None:
+    """Locate Intel Level Zero ICD DLL on PATH, System32, or the DCH DriverStore directory from winreg."""
+    hit = _windows_dll("ze_intel_gpu64.dll", "ze_intel_gpu.dll")
+    if hit:
+        return hit
+    sys32 = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
+    for name in ("ze_intel_gpu64.dll", "ze_intel_gpu.dll"):
+        cand = sys32 / name
+        if cand.is_file():
+            return str(cand)
+    adapters = _windows_registry_intel_adapters()
+    # Prefer discrete B70 adapter entries before iGPU entries.
+    adapters.sort(key=lambda a: 0 if ("e223" in a["matching_device_id"].lower() or "b70" in a["desc"].lower()) else 1)
+    seen_dirs: set[Path] = set()
+    for ad in adapters:
+        raw_paths: list[str] = []
+        for field_name in ("level_zero_driver", "opencl_driver", "vulkan_driver", "user_mode_driver"):
+            val = ad.get(field_name)
+            if isinstance(val, str) and val:
+                raw_paths.append(val)
+            elif isinstance(val, (list, tuple)):
+                raw_paths.extend(str(x) for x in val if x)
+        for rp in raw_paths:
+            p = Path(rp)
+            if p.name.lower() in ("ze_intel_gpu64.dll", "ze_intel_gpu.dll") and p.is_file():
+                return str(p)
+            parent = p.parent
+            if parent in seen_dirs or not parent.is_dir():
+                continue
+            seen_dirs.add(parent)
+            for name in ("ze_intel_gpu64.dll", "ze_intel_gpu.dll"):
+                cand = parent / name
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
 def universal_engine_binary(root: Path) -> Path:
     """Shared native universal-engine binary resolver used by launch, pull, doctor, and daemon (#812)."""
     override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
@@ -368,6 +456,10 @@ def resolve_selected_universal_engine_root(*, strict: bool = False) -> tuple[Pat
         for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
             cands.extend(sorted(engines_root.glob(pattern), key=engine_dir_sort_key, reverse=True))
         cands.extend(sorted(engines_root.glob("b70-universal-*"), key=engine_dir_sort_key, reverse=True))
+    # Support portable Windows/Linux bundle layout where cli/b70_cli/ lives alongside bin/ and serve/.
+    self_bundle_root = Path(__file__).resolve().parents[2]
+    if self_bundle_root not in cands:
+        cands.append(self_bundle_root)
     for d in cands:
         if _is_complete_universal_bundle(d):
             return d, None
@@ -677,9 +769,11 @@ def _windows_sycl_gpus(locks: Path) -> list[GpuInfo]:
 
 def _windows_display_devices() -> list[tuple[str, str, str]]:
     """CIM inventory only. Do not load SYCL or trust 32-bit AdapterRAM for B70."""
+    ps_exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_bin = str(ps_exe) if ps_exe.is_file() else "powershell.exe"
     try:
         output = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            [ps_bin, "-NoProfile", "-NonInteractive", "-Command",
              "Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -ExpandProperty PNPDeviceID"],
             text=True, stderr=subprocess.DEVNULL, timeout=8,
         )
@@ -693,6 +787,23 @@ def _windows_display_devices() -> list[tuple[str, str, str]]:
     return found
 
 
+def _windows_registry_display_devices() -> list[tuple[str, str, str]]:
+    """Fallback Intel GPU inventory via HKLM display class registry (zero subprocess)."""
+    found: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for ad in _windows_registry_intel_adapters():
+        match_id = str(ad.get("matching_device_id") or "").upper()
+        m = re.match(r"PCI\\VEN_8086&DEV_([0-9A-F]{4})(?:&|\\|$)", match_id)
+        if not m:
+            continue
+        slot = f"REGISTRY\\{ad['subkey']}\\{match_id}"
+        if slot in seen:
+            continue
+        seen.add(slot)
+        found.append((slot, B70_PCI_VENDOR, "0x" + m.group(1).lower()))
+    return found
+
+
 def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = False) -> list[GpuInfo]:
     """Identify Intel GPUs in PCI order on Linux or Level Zero order on Windows."""
     locks = locks_dir or get_locks_dir()
@@ -703,6 +814,8 @@ def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = Fal
         if rows:
             return rows
         found = _windows_display_devices()
+        if not found:
+            found = _windows_registry_display_devices()
     elif pci_root.is_dir():
         for dev in sorted(pci_root.iterdir()):
             try:
@@ -897,6 +1010,11 @@ def run_doctor(
             sycl = bundle_sycl or host_sycl
             sycl_prov = "selected_bundle" if bundle_sycl else ("host_fallback" if host_sycl else "missing")
         loader = _windows_dll("ze_loader.dll")
+        if not loader:
+            sys32_loader = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "ze_loader.dll"
+            if sys32_loader.is_file():
+                loader = str(sys32_loader)
+        ze_gpu = _windows_ze_intel_gpu()
         warnings.append("Verify Resizable BAR separately on Windows.")
         if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
             warnings.append("No Level Zero GPU from sycl-ls. CIM indices are inventory only.")
@@ -917,7 +1035,7 @@ def run_doctor(
             supported_arc_count=sum(1 for g in gpus if g.is_supported_arc),
             free_supported_arc_cards=[g.index for g in gpus if g.is_supported_arc and not g.busy],
             sycl_lib_path=sycl, sycl_ok=sycl is not None, ze_loader=loader,
-            ze_intel_gpu=_windows_dll("ze_intel_gpu64.dll", "ze_intel_gpu.dll"),
+            ze_intel_gpu=ze_gpu,
             ram_total_gib=total, ram_avail_gib=available,
             disk_free_gib=round(shutil.disk_usage(root).free / 1024**3, 1),
             server_python=find_server_python(), llama_server=find_llama_server(),
@@ -1093,7 +1211,7 @@ def read_host_cache_env_summary(environ: dict[str, str] | None = None) -> dict[s
     }
 
 
-def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
+def report_to_dict(rep: DoctorReport, *, verbose: bool = False) -> dict[str, Any]:
     from .doctor import SCHEMA_VERSION, evaluate_doctor_v2_checks
 
     return {
@@ -1159,5 +1277,5 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         "ctxkeeper": rep.ctxkeeper_path,
         "warnings": rep.warnings,
         "fixes": rep.fixes,
-        "checks_v2": evaluate_doctor_v2_checks(rep),
+        "checks_v2": evaluate_doctor_v2_checks(rep, verbose=verbose),
     }

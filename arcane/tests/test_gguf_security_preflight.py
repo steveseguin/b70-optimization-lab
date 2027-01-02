@@ -204,6 +204,78 @@ class TestGgufSecurityPreflight(unittest.TestCase):
         rep = preflight.scan_gguf_bytes(data, strict=True)
         self.assertTrue(rep.ok, f"Unexpected findings: {rep.findings}")
 
+    def test_benign_bpe_merges_rtl_vocab_and_gemma4_template_pass(self) -> None:
+        gemma4_like_tpl = (
+            "{%- macro format_parameters(properties, required, filter_keys=false) -%}"
+            "{%- for key, value in properties | dictsort -%}"
+            "{%- if value['type'] | upper == 'ARRAY' -%}"
+            "{%- if value['items'] is mapping -%}"
+            "{%- for item_key, item_value in value['items'] | dictsort -%}"
+            "{%- if item_key == 'properties' -%}"
+            "{{- format_parameters(item_value, value['items']['required'] | default([])) -}}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- endif -%}"
+            "{%- elif value['type'] | upper == 'OBJECT' -%}"
+            "{%- if value['properties'] is mapping -%}"
+            "{{- format_parameters(value['properties'], value['required'] | default([])) -}}"
+            "{%- else -%}"
+            "{{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}"
+            "{%- endif -%}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- endmacro -%}"
+            "{%- macro format_argument(argument, escape_keys=True) -%}"
+            "{%- if argument is mapping -%}"
+            "{%- for key, value in argument | dictsort -%}"
+            "{{- format_argument(value, escape_keys=escape_keys) -}}"
+            "{%- endfor -%}"
+            "{%- elif argument is sequence -%}"
+            "{%- for item in argument -%}"
+            "{{- format_argument(item, escape_keys=escape_keys) -}}"
+            "{%- endfor -%}"
+            "{%- else -%}"
+            "{{- argument -}}"
+            "{%- endif -%}"
+            "{%- endmacro -%}"
+            "{%- for msg in messages -%}"
+            "{{- msg['type'] -}}{{- msg['content'] -}}"
+            "{%- endfor -%}"
+        )
+        data = build_synthetic_gguf(
+            kvs=[
+                ("general.architecture", 8, "gemma4"),
+                ("tokenizer.ggml.tokens", 9, (8, ["hello", "\u2581\u202b", "\u202c", "\u2067"])),
+                ("tokenizer.ggml.merges", 9, (8, ["../ ../", '="../../ ../', "\x1b [", "\u202a \u202c"])),
+                ("tokenizer.chat_template", 8, gemma4_like_tpl),
+            ],
+            tensors=[],
+        )
+        rep = preflight.scan_gguf_bytes(data, strict=True)
+        self.assertTrue(rep.ok, f"Unexpected findings: {rep.findings}")
+        self.assertEqual(rep.error_count, 0)
+
+    def test_neg_29b_disguised_allowlisted_macro_recursion_blocked(self) -> None:
+        bad_variants = [
+            "{% macro format_argument() %}{{ format_argument() }}{% endmacro %}{{ format_argument() }}",
+            "{% macro format_argument(x) %}{% for k, v in x | dictsort %}{{ format_argument(x) }}{% endfor %}{% endmacro %}",
+            "{% macro format_argument(x) %}{% for k in [x] %}{{ format_argument(k) }}{% endfor %}{% endmacro %}",
+            "{% macro format_argument(x) %}{% for i in range(5) %}{{ format_argument(i) }}{% endfor %}{% endmacro %}",
+            "{% macro format_parameters(x) %}{% set f = format_parameters %}{{ f(x) }}{% endmacro %}",
+        ]
+        for tpl in bad_variants:
+            with self.subTest(tpl=tpl):
+                _assert_has_code(self, self._scan_tpl(tpl), {"JINJA_MACRO_RECURSION"})
+
+    def test_neg_30b_token_248068_bidi_spoof_still_blocked(self) -> None:
+        tokens = ["tok"] * 248069
+        tokens[248068] = "<think>\u202e"
+        data = build_synthetic_gguf(
+            kvs=[("tokenizer.ggml.tokens", 9, (8, tokens))],
+            tensors=[],
+        )
+        _assert_has_code(self, preflight.scan_gguf_bytes(data), {"TOKEN_248068_COLLISION"})
+
     # --- Mir2k-class binary structural & DoS checks (15 negative tests) ---
 
     def test_neg_01_bad_magic(self) -> None:

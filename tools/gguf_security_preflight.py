@@ -191,6 +191,10 @@ _CODEC_MODULES = frozenset({
 _ATTR_SELECTING_FILTERS = frozenset({
     "map", "selectattr", "rejectattr", "groupby", "sort", "unique", "min", "max",
 })
+_ALLOWED_SCHEMA_RECURSIVE_MACROS = frozenset({
+    "format_parameters",
+    "format_argument",
+})
 _UNSAFE_BLOCK_KEYWORDS = frozenset({"include", "import", "from", "extends"})
 _FORMAT_TRAVERSAL_RE = re.compile(r"\{[^{}]*(?:\.|\[|__)[^{}]*\}")
 _SYSTEM_INJECTION_RE = re.compile(
@@ -1084,9 +1088,29 @@ def analyze_jinja_template(
     env: dict[str, Any] = {}
     macro_stack: list[str] = []
     macro_calls: dict[str, set[str]] = {}
+    macro_unguarded_self_calls: set[str] = set()
+    # Stack of (bound_loop_vars, is_data_iterable) for the current macro scope.
+    macro_loop_stack: list[tuple[set[str], bool]] = []
     loop_depth = 0
     total_tokens = 0
     seen_codes: set[tuple[str, str]] = set()
+
+    def _root_name(expr_node: _Node) -> str | None:
+        cur: _Node = expr_node
+        while True:
+            if isinstance(cur, _Name):
+                return cur.name
+            if isinstance(cur, (_Subscript, _Attr)):
+                cur = cur.obj
+            else:
+                return None
+
+    def _is_data_iterable(iter_node: _Node) -> bool:
+        if isinstance(iter_node, (_Seq, _Dict, _Const)):
+            return False
+        if isinstance(iter_node, _Call) and isinstance(iter_node.func, _Name) and iter_node.func.name == "range":
+            return False
+        return True
 
     def add(severity: str, code: str, msg: str, **detail: Any) -> None:
         sig = (code, msg)
@@ -1097,7 +1121,13 @@ def analyze_jinja_template(
         d.update(detail)
         findings.append(Finding(severity, code, msg, d))
 
-    def walk(node: _Node, *, in_set_target: str | None = None, in_default_context: bool = False) -> None:
+    def walk(
+        node: _Node,
+        *,
+        in_set_target: str | None = None,
+        in_default_context: bool = False,
+        is_call_callee: bool = False,
+    ) -> None:
         if isinstance(node, _Const):
             if isinstance(node.value, str):
                 if _is_dangerous_name_value(node.value):
@@ -1114,7 +1144,10 @@ def analyze_jinja_template(
 
         if isinstance(node, _Name):
             if macro_stack:
-                macro_calls[macro_stack[-1]].add(node.name)
+                cur_macro = macro_stack[-1]
+                macro_calls[cur_macro].add(node.name)
+                if node.name == cur_macro and not is_call_callee:
+                    macro_unguarded_self_calls.add(cur_macro)
             if node.name in _FORBIDDEN_GLOBALS:
                 add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global '{node.name}' referenced in {key}", name=node.name)
             elif node.name.lower() in _CODEC_MODULES:
@@ -1141,7 +1174,12 @@ def analyze_jinja_template(
             key_val = _fold_const(node.key, env)
             if _is_dangerous_name_value(key_val):
                 add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder subscript ['{key_val}'] in {key}", attr=key_val)
-            elif isinstance(key_val, str) and key_val in _FORBIDDEN_GLOBALS:
+            elif isinstance(key_val, str) and key_val in _FORBIDDEN_GLOBALS and (
+                (isinstance(node.obj, _Attr) and (
+                    _is_dangerous_attr_name(node.obj.attr) or node.obj.attr in ("globals", "builtins", "__dict__")
+                ))
+                or (isinstance(node.obj, _Name) and node.obj.name in _FORBIDDEN_GLOBALS)
+            ):
                 add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global key subscript ['{key_val}'] in {key}", name=key_val)
             walk(node.obj, in_default_context=in_default_context)
             walk(node.key, in_default_context=in_default_context)
@@ -1187,7 +1225,22 @@ def analyze_jinja_template(
             if isinstance(node.func, _Name):
                 fn = node.func.name
                 if macro_stack:
-                    macro_calls[macro_stack[-1]].add(fn)
+                    cur_macro = macro_stack[-1]
+                    macro_calls[cur_macro].add(fn)
+                    if fn == cur_macro:
+                        data_loop_vars: set[str] = set()
+                        for lvars, is_data in macro_loop_stack:
+                            if is_data:
+                                data_loop_vars.update(lvars)
+                        first_root = _root_name(node.args[0]) if node.args else None
+                        guarded = (
+                            cur_macro in _ALLOWED_SCHEMA_RECURSIVE_MACROS
+                            and bool(data_loop_vars)
+                            and first_root is not None
+                            and first_root in data_loop_vars
+                        )
+                        if not guarded:
+                            macro_unguarded_self_calls.add(cur_macro)
                 if fn == "range":
                     vals = [_fold_const(a, env) for a in node.args]
                     if vals and all(isinstance(v, int) for v in vals):
@@ -1220,7 +1273,7 @@ def analyze_jinja_template(
                     enc = _fold_const(a, env)
                     if isinstance(enc, str) and enc.lower() in ("base64", "rot_13", "rot13", "hex", "zlib", "raw_unicode_escape", "unicode_escape"):
                         add("ERROR", "JINJA_DANGEROUS_CODEC", f"Suspicious codec decode('{enc}') in {key}", codec=enc)
-            walk(node.func, in_default_context=in_default_context)
+            walk(node.func, in_default_context=in_default_context, is_call_callee=True)
             for a in node.args:
                 walk(a, in_default_context=in_default_context)
             for v in node.kwargs.values():
@@ -1321,15 +1374,24 @@ def analyze_jinja_template(
                 loop_depth += 1
                 if loop_depth > lim.max_loop_depth:
                     add("ERROR", "JINJA_DOS_NESTING", f"Excessive loop nesting depth ({loop_depth} > {lim.max_loop_depth}) in {key}")
-                m = re.match(r"^.+?\bin\s+(.+)$", rest, re.DOTALL)
+                m = re.match(r"^(.+?)\bin\s+(.+)$", rest, re.DOTALL)
                 if m:
-                    parse_and_walk(m.group(1))
-                elif rest:
-                    parse_and_walk(rest)
+                    target_vars = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m.group(1)))
+                    iter_node = parse_and_walk(m.group(2))
+                    if macro_stack:
+                        is_data = iter_node is not None and _is_data_iterable(iter_node)
+                        macro_loop_stack.append((target_vars, is_data))
+                else:
+                    if rest:
+                        parse_and_walk(rest)
+                    if macro_stack:
+                        macro_loop_stack.append((set(), False))
                 continue
 
             if kw == "endfor":
                 loop_depth = max(0, loop_depth - 1)
+                if macro_stack and macro_loop_stack:
+                    macro_loop_stack.pop()
                 continue
 
             if kw == "macro":
@@ -1338,11 +1400,13 @@ def analyze_jinja_template(
                     mname = m.group(1)
                     macro_stack.append(mname)
                     macro_calls.setdefault(mname, set())
+                    macro_loop_stack.clear()
                 continue
 
             if kw == "endmacro":
                 if macro_stack:
                     macro_stack.pop()
+                macro_loop_stack.clear()
                 continue
 
             if kw in ("if", "elif", "with", "filter", "call"):
@@ -1351,8 +1415,18 @@ def analyze_jinja_template(
                 continue
 
     cycles = _detect_macro_recursion(macro_calls)
-    if cycles:
-        add("ERROR", "JINJA_MACRO_RECURSION", f"Macro recursion detected in {key}: {', '.join(cycles)}", cycles=cycles)
+    blocked_cycles: list[str] = []
+    for cyc in cycles:
+        src, _, dst = cyc.partition("->")
+        if (
+            src == dst
+            and src in _ALLOWED_SCHEMA_RECURSIVE_MACROS
+            and src not in macro_unguarded_self_calls
+        ):
+            continue
+        blocked_cycles.append(cyc)
+    if blocked_cycles:
+        add("ERROR", "JINJA_MACRO_RECURSION", f"Macro recursion detected in {key}: {', '.join(blocked_cycles)}", cycles=blocked_cycles)
 
     return findings
 
@@ -1686,9 +1760,10 @@ def _scan_stream(
                 if atype == GGUF_TYPE_STRING:
                     if count * 8 > remaining():
                         raise ValueError(f"ARRAY_OOB:{key}:{count * 8}>{remaining()}")
-                    is_vocab = key == "tokenizer.ggml.tokens"
+                    is_tokens = key == "tokenizer.ggml.tokens"
+                    is_vocab_table = key in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges")
                     is_added = key in ("tokenizer.ggml.added_tokens", "tokenizer.ggml.special_tokens")
-                    collect = (is_vocab or is_added) and count <= limits.max_stored_vocab_tokens
+                    collect = (is_tokens or is_added) and count <= limits.max_stored_vocab_tokens
                     is_path_k = bool(_PATH_KEY_RE.search(key))
                     max_s_lim = limits.max_string_bytes
                     max_t_lim = limits.max_token_str_bytes
@@ -1701,7 +1776,7 @@ def _scan_stream(
                             raise ValueError(f"STRING_TOO_LARGE:{key}[{idx}]:{slen}>{max_s_lim}")
                         if slen > file_size - pos:
                             raise ValueError(f"STRING_OOB:{key}[{idx}]:{slen}>{file_size - pos}")
-                        if slen > max_t_lim and is_vocab:
+                        if slen > max_t_lim and is_tokens:
                             findings.append(Finding(
                                 "ERROR",
                                 "OVERLONG_TOKEN",
@@ -1720,18 +1795,22 @@ def _scan_stream(
                             try:
                                 sval = raw.decode("utf-8")
                             except UnicodeDecodeError:
-                                if not is_vocab:
+                                if not is_vocab_table:
                                     findings.append(Finding("ERROR", "INVALID_UTF8", f"Invalid UTF-8 in {key}[{idx}]"))
                                 sval = raw.decode("utf-8", errors="replace")
-                            # Fast UTF-8 prefix precheck before checking Python codepoints
-                            if (b"\xe2\x80" in raw or b"\xe2\x81" in raw or b"\xd8\x9c" in raw) and any(ch in BIDI_ERROR_CHARS for ch in sval):
-                                findings.append(Finding(
-                                    "ERROR",
-                                    "UNICODE_BIDI_OVERRIDE",
-                                    f"Unicode bidi override detected in {key}[{idx}]",
-                                    {"key": key, "index": idx},
-                                ))
-                            if not is_vocab:
+                            # Literal BPE vocab/merge tables legitimately hold multilingual RTL/bidi tokens,
+                            # byte-level control escapes (e.g. '\x1b ['), and code substrings like '../ ../'.
+                            # Keep strict bidi/control/path-traversal ERRORs on chat_template, added/special
+                            # tokens, and all non-vocab string metadata. Token ID 248068 is separately checked
+                            # for bidi/spoofing inside _check_special_tokens().
+                            if not is_vocab_table:
+                                if (b"\xe2\x80" in raw or b"\xe2\x81" in raw or b"\xd8\x9c" in raw) and any(ch in BIDI_ERROR_CHARS for ch in sval):
+                                    findings.append(Finding(
+                                        "ERROR",
+                                        "UNICODE_BIDI_OVERRIDE",
+                                        f"Unicode bidi override detected in {key}[{idx}]",
+                                        {"key": key, "index": idx},
+                                    ))
                                 _scan_text_hygiene(sval, f"metadata[{key}[{idx}]]", findings, is_path_key=is_path_k)
                             if is_added:
                                 stripped = sval.strip()

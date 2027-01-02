@@ -564,7 +564,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Daemon status requests also use run_doctor().
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
-    doc_dict = report_to_dict(rep)
+    doc_dict = report_to_dict(rep, verbose=bool(getattr(args, "verbose", False)))
     if args.json:
         print(json.dumps(doc_dict, indent=2))
         return 0
@@ -2084,6 +2084,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Inspect host memory, B70 GPUs, PCIe BARs, runtime libraries and tools.")
     p_doc.add_argument("--fix", action="store_true", help="Create a Python environment for legacy Inkling if needed.")
     p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doc.add_argument("--verbose", action="store_true", help="Include full DLL export symbol lists in doctor --json.")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_list = sub.add_parser("list", help="List B70-optimized Tier-1 models and discovered local GGUF models.")

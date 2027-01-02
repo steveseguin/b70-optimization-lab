@@ -926,5 +926,111 @@ class TestProxyHangIsolation503(unittest.TestCase):
                 self.assertEqual(body["error"]["type"], "bad_gateway")
 
 
+class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
+    def test_ze_loader_and_driver_exports_compacted_unless_verbose(self):
+        rep = _dummy_report()
+        full_exports = list(doctor.REQUIRED_L0_EXPORTS) + [f"zeExtra_{i}" for i in range(50)]
+        compact = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                driver_probe=lambda: {
+                    "drivers": [{"desc": "Intel Arc Pro B70", "matching_device_id": "PCI\\VEN_8086&DEV_E223", "version": "32.0.101.9261"}],
+                    "binaries": {"ze_loader": {"version": "1.34.0.0", "sha256": "abc", "exports": full_exports}},
+                },
+                ze_loader_probe=lambda: {
+                    "system32": {"version": "1.34.0.0", "sha256": "abc", "exports": full_exports},
+                    "bundled": None,
+                },
+                verbose=False,
+            )
+        )
+        ze = compact["ze_loader_conflict"]["details"]
+        self.assertEqual(ze["export_count"], len(full_exports))
+        self.assertEqual(ze["required_exports_present"], list(doctor.REQUIRED_L0_EXPORTS))
+        self.assertEqual(ze["missing_required_exports"], [])
+        self.assertNotIn("exports", ze["system32"])
+        drv_bin = compact["win11_b70_driver"]["details"]["binaries"]["ze_loader"]
+        self.assertEqual(drv_bin["export_count"], len(full_exports))
+        self.assertNotIn("exports", drv_bin)
+
+        verbose = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                driver_probe=lambda: {
+                    "drivers": [{"desc": "Intel Arc Pro B70", "matching_device_id": "PCI\\VEN_8086&DEV_E223", "version": "32.0.101.9261"}],
+                    "binaries": {"ze_loader": {"version": "1.34.0.0", "sha256": "abc", "exports": full_exports}},
+                },
+                ze_loader_probe=lambda: {
+                    "system32": {"version": "1.34.0.0", "sha256": "abc", "exports": full_exports},
+                    "bundled": None,
+                },
+                verbose=True,
+            )
+        )
+        self.assertEqual(verbose["ze_loader_conflict"]["details"]["system32"]["exports"], full_exports)
+        self.assertEqual(verbose["win11_b70_driver"]["details"]["binaries"]["ze_loader"]["exports"], full_exports)
+
+    def test_whea_17_queries_microsoft_provider_and_reports_window(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if "timediff" in cmd[3]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="Event[0]:\n  ID: 17\nEvent[1]:\n  ID: 17\n", stderr="")
+
+        with (
+            mock.patch.object(doctor.sys, "platform", "win32"),
+            mock.patch.object(doctor.subprocess, "run", side_effect=fake_run),
+        ):
+            res = doctor._read_whea_17_events(force_refresh=True, window_days=7)
+        self.assertFalse(res["skipped"])
+        self.assertEqual(res["recent_count"], 0)
+        self.assertEqual(res["total_sample_count"], 2)
+        self.assertEqual(res["window_days"], 7)
+        self.assertTrue(any("Microsoft-Windows-WHEA-Logger" in c[3] for c in calls))
+
+        rep = _dummy_report()
+        chk = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True, whea_probe=lambda: res)
+        )["whea_17_cold_ramp"]
+        self.assertEqual(chk["status"], "pass")
+        self.assertIn("last 7 day(s)", chk["summary"])
+        self.assertIn("2 older event(s)", chk["summary"])
+        self.assertEqual(chk["details"]["window_days"], 7)
+        self.assertEqual(chk["details"]["total_sample_count"], 2)
+
+    def test_windows_registry_fallback_detects_b70_and_driverstore_icd(self):
+        fake_adapter = {
+            "subkey": "0006",
+            "matching_device_id": r"PCI\VEN_8086&DEV_E223&SUBSYS_17018086",
+            "desc": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "version": "32.0.101.9261",
+            "opencl_driver": None,
+            "level_zero_driver": None,
+            "vulkan_driver": None,
+            "user_mode_driver": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            icd = Path(tmp) / "ze_intel_gpu64.dll"
+            icd.write_bytes(b"")
+            fake_adapter["opencl_driver"] = str(Path(tmp) / "igdrcl64.dll")
+            with (
+                mock.patch.object(hardware, "WINDOWS", True),
+                mock.patch.object(hardware, "_windows_sycl_gpus", return_value=[]),
+                mock.patch.object(hardware, "_windows_display_devices", return_value=[]),
+                mock.patch.object(hardware, "_windows_registry_intel_adapters", return_value=[fake_adapter]),
+                mock.patch.object(hardware, "_windows_dll", return_value=None),
+            ):
+                gpus = hardware.detect_intel_gpus()
+                self.assertEqual(len(gpus), 1)
+                self.assertTrue(gpus[0].is_b70)
+                self.assertEqual(hardware._windows_ze_intel_gpu(), str(icd))
+
+
 if __name__ == "__main__":
     unittest.main()

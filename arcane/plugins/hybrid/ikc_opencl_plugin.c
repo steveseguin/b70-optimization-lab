@@ -153,6 +153,7 @@ typedef struct Object {
     cl_kernel kernels[64];
     uint32_t n_kernels;
     int use_sg16, use_wave32_lds, queue_lent, borrowed_queue;
+    size_t max_wg_size;
     cl_event event;
     uint64_t waited_ns;
     cl_mem mem, weight_arena, *layers;
@@ -182,6 +183,8 @@ enum {
     K_REAL_MOE_ROUTER_TOPK,
     K_REAL_MOE_MV_Q4_K, K_REAL_MOE_MV_Q6_K, K_REAL_MOE_MV_Q8_0,
     K_REAL_MOE_MV_Q5_0, K_REAL_MOE_MV_Q5_1, K_REAL_MOE_MV_F16, K_REAL_MOE_MV_F32,
+    K_REAL_MOE_GU_SWIGLU_Q4_K, K_REAL_MOE_DOWN_ALL_Q4_K, K_REAL_MOE_DOWN_ALL_Q6_K,
+    K_REAL_MOE_ROUTER_LOGITS_F32, K_REAL_MOE_TOPK_FROM_LOGITS,
     K_TOTAL
 };
 
@@ -982,33 +985,45 @@ static const char kernel_source[] =
 "    return acc;\n"
 "}\n"
 "\n"
+"static inline float q4_k_lane16_half(const __global uchar *blk, const __global float *xp,\n"
+"                                     uint l16) {\n"
+"    const __global uchar *sc = blk + 4u;\n"
+"    float d = vload_half(0, (const __global half *)blk);\n"
+"    float dmin = vload_half(0, (const __global half *)(blk + 2u));\n"
+"    float acc = 0.0f;\n"
+"    for (uint p = 0u; p < 4u; ++p) {\n"
+"        uint g0 = 2u * p, g1 = g0 + 1u;\n"
+"        uint qa = blk[16u + p * 32u + l16];\n"
+"        uint qb = blk[16u + p * 32u + l16 + 16u];\n"
+"        uint s0 = g0 < 4u ? (sc[g0] & 63u) : ((sc[g0 + 4u] & 15u) | ((sc[g0 - 4u] >> 6u) << 4u));\n"
+"        uint m0 = g0 < 4u ? (sc[g0 + 4u] & 63u) : ((sc[g0 + 4u] >> 4u) | ((sc[g0] >> 6u) << 4u));\n"
+"        uint s1 = g1 < 4u ? (sc[g1] & 63u) : ((sc[g1 + 4u] & 15u) | ((sc[g1 - 4u] >> 6u) << 4u));\n"
+"        uint m1 = g1 < 4u ? (sc[g1 + 4u] & 63u) : ((sc[g1 + 4u] >> 4u) | ((sc[g1] >> 6u) << 4u));\n"
+"        float a0 = d * (float)s0, b0 = dmin * (float)m0;\n"
+"        float a1 = d * (float)s1, b1 = dmin * (float)m1;\n"
+"        uint k0 = p * 64u + l16;\n"
+"        acc += (a0 * (float)(qa & 15u) - b0) * xp[k0];\n"
+"        acc += (a1 * (float)(qa >> 4u) - b1) * xp[k0 + 32u];\n"
+"        acc += (a0 * (float)(qb & 15u) - b0) * xp[k0 + 16u];\n"
+"        acc += (a1 * (float)(qb >> 4u) - b1) * xp[k0 + 48u];\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"\n"
+"static inline float q4_k_row_lane16_lds(const __global uchar *row_w, const __global float *xr,\n"
+"                                        uint nb, uint l16) {\n"
+"    float acc = 0.0f;\n"
+"    for (uint sb = 0u; sb < nb; ++sb)\n"
+"        acc += q4_k_lane16_half(row_w + (size_t)sb * 144u, xr + (size_t)sb * 256u, l16);\n"
+"    return acc;\n"
+"}\n"
+"\n"
 "static inline float q4_k_row_lane32(const __global uchar *row_w, const __global float *xr,\n"
 "                                    uint nb, uint lane) {\n"
 "    const uint half_w = lane >> 4u, l16 = lane & 15u;\n"
 "    float acc = 0.0f;\n"
-"    for (uint sb = half_w; sb < nb; sb += 2u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
-"        const __global uchar *sc = blk + 4u;\n"
-"        float d = vload_half(0, (const __global half *)blk);\n"
-"        float dmin = vload_half(0, (const __global half *)(blk + 2u));\n"
-"        const __global float *xp = xr + (size_t)sb * 256u;\n"
-"        for (uint p = 0u; p < 4u; ++p) {\n"
-"            uint g0 = 2u * p, g1 = g0 + 1u;\n"
-"            uint qa = blk[16u + p * 32u + l16];\n"
-"            uint qb = blk[16u + p * 32u + l16 + 16u];\n"
-"            uint s0 = g0 < 4u ? (sc[g0] & 63u) : ((sc[g0 + 4u] & 15u) | ((sc[g0 - 4u] >> 6u) << 4u));\n"
-"            uint m0 = g0 < 4u ? (sc[g0 + 4u] & 63u) : ((sc[g0 + 4u] >> 4u) | ((sc[g0] >> 6u) << 4u));\n"
-"            uint s1 = g1 < 4u ? (sc[g1] & 63u) : ((sc[g1 + 4u] & 15u) | ((sc[g1 - 4u] >> 6u) << 4u));\n"
-"            uint m1 = g1 < 4u ? (sc[g1 + 4u] & 63u) : ((sc[g1 + 4u] >> 4u) | ((sc[g1] >> 6u) << 4u));\n"
-"            float a0 = d * (float)s0, b0 = dmin * (float)m0;\n"
-"            float a1 = d * (float)s1, b1 = dmin * (float)m1;\n"
-"            uint k0 = p * 64u + l16;\n"
-"            acc += (a0 * (float)(qa & 15u) - b0) * xp[k0];\n"
-"            acc += (a1 * (float)(qa >> 4u) - b1) * xp[k0 + 32u];\n"
-"            acc += (a0 * (float)(qb & 15u) - b0) * xp[k0 + 16u];\n"
-"            acc += (a1 * (float)(qb >> 4u) - b1) * xp[k0 + 48u];\n"
-"        }\n"
-"    }\n"
+"    for (uint sb = half_w; sb < nb; sb += 2u)\n"
+"        acc += q4_k_lane16_half(row_w + (size_t)sb * 144u, xr + (size_t)sb * 256u, l16);\n"
 "    return acc;\n"
 "}\n"
 "\n"
@@ -1681,6 +1696,27 @@ static const char kernel_source[] =
 "                                               uint top_k, uint slot_j,\n"
 "                                               uint n_out, uint k_in, uint rows,\n"
 "                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[4][16];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n = get_group_id(0) * 4u + ly, r = get_group_id(1);\n"
+"    const uint blocks_per_row = k_in / 256u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    if (n < n_out) {\n"
+"        const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"        const __global uchar *row_w = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(blocks_per_row * 144u);\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        acc = q4_k_row_lane16_lds(row_w, xr, blocks_per_row, l16);\n"
+"    }\n"
+"    lsum[ly][l16] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#else\n"
 "#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float lsum[4][16];\n"
 "#endif\n"
@@ -1717,6 +1753,7 @@ static const char kernel_source[] =
 "        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
 "    }\n"
 "#endif\n"
+"#endif\n"
 "}\n"
 "\n"
 "IKC_SG16 __kernel void ikc_real_moe_matvec_q6_k(__global const uchar *exps,\n"
@@ -1726,6 +1763,27 @@ static const char kernel_source[] =
 "                                               uint top_k, uint slot_j,\n"
 "                                               uint n_out, uint k_in, uint rows,\n"
 "                                               ulong expert_bytes, uint dense_in) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint n = get_group_id(0) * 2u + w, r = get_group_id(1);\n"
+"    const uint blocks_per_row = k_in / 256u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    if (n < n_out) {\n"
+"        const uint e = dense_in ? 0u : sel_id[(size_t)r * (size_t)top_k + (size_t)slot_j];\n"
+"        const __global uchar *row_w = exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(blocks_per_row * 210u);\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        acc = q6_k_row_lane32(row_w, xr, blocks_per_row, lane);\n"
+"    }\n"
+"    lsum[w][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < n_out) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][i];\n"
+"        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
+"    }\n"
+"#else\n"
 "#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float lsum[4][16];\n"
 "#endif\n"
@@ -1761,6 +1819,7 @@ static const char kernel_source[] =
 "        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
 "        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
 "    }\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "\n"
@@ -1980,6 +2039,273 @@ static const char kernel_source[] =
 "        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
 "        out_mat[(size_t)r * (size_t)n_out + n] = s;\n"
 "    }\n"
+"#endif\n"
+"}\n"
+"\n"
+/* Fused pure OpenCL 1.2 wave32 LDS MoE kernels (cut 40 launches/layer to 2). */
+"__kernel void ikc_real_moe_gu_swiglu_q4_k(__global const uchar *g_exps,\n"
+"                                          __global const uchar *u_exps,\n"
+"                                          __global const float *in_mat,\n"
+"                                          __global float *out_sg,\n"
+"                                          __global const uint *sel_id,\n"
+"                                          uint top_k, uint n_out, uint k_in,\n"
+"                                          ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsumg[8][16], lsumu[8][16];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n = get_group_id(0) * 8u + ly, rj = get_group_id(1);\n"
+"    const uint r = rj / top_k, nb = k_in / 256u, e = sel_id[rj];\n"
+"    float ag = 0.0f, au = 0.0f;\n"
+"    if (n < n_out) {\n"
+"        const ulong off = (ulong)e * expert_bytes + (ulong)n * (ulong)(nb * 144u);\n"
+"        const __global float *xr = in_mat + (size_t)r * (size_t)k_in;\n"
+"        ag = q4_k_row_lane16_lds(g_exps + off, xr, nb, l16);\n"
+"        au = q4_k_row_lane16_lds(u_exps + off, xr, nb, l16);\n"
+"    }\n"
+"    lsumg[ly][l16] = ag;\n"
+"    lsumu[ly][l16] = au;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (l16 == 0u && n < n_out) {\n"
+"        float g = 0.0f, u = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) { g += lsumg[ly][i]; u += lsumu[ly][i]; }\n"
+"        out_sg[(size_t)rj * (size_t)n_out + n] = (g / (1.0f + exp(-g))) * u;\n"
+"    }\n"
+"#else\n"
+"    (void)g_exps; (void)u_exps; (void)in_mat; (void)out_sg; (void)sel_id;\n"
+"    (void)top_k; (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_down_all_q4_k(__global const uchar *d_exps,\n"
+"                                         __global const float *sg_all,\n"
+"                                         __global float *moe_acc,\n"
+"                                         __global const uint *sel_id,\n"
+"                                         __global const float *sel_w,\n"
+"                                         uint top_k, uint n_out, uint k_in,\n"
+"                                         ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][8][16];\n"
+"    const uint lid = get_local_id(0), ly = lid >> 4u, l16 = lid & 15u;\n"
+"    const uint n = get_group_id(0) * 8u + ly, r = get_group_id(1), nb = k_in / 256u;\n"
+"    float total = 0.0f;\n"
+"    for (uint j = 0u; j < top_k; ++j) {\n"
+"        const uint buf = j & 1u;\n"
+"        const size_t rj = (size_t)r * (size_t)top_k + (size_t)j;\n"
+"        float acc = 0.0f;\n"
+"        if (n < n_out) {\n"
+"            const uint e = sel_id[rj];\n"
+"            const __global uchar *rw = d_exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(nb * 144u);\n"
+"            acc = q4_k_row_lane16_lds(rw, sg_all + rj * (size_t)k_in, nb, l16);\n"
+"        }\n"
+"        lsum[buf][ly][l16] = acc;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (l16 == 0u && n < n_out) {\n"
+"            float s = 0.0f;\n"
+"            for (uint i = 0u; i < 16u; ++i) s += lsum[buf][ly][i];\n"
+"            total += sel_w[rj] * s;\n"
+"        }\n"
+"    }\n"
+"    if (l16 == 0u && n < n_out) moe_acc[(size_t)r * (size_t)n_out + n] = total;\n"
+"#else\n"
+"    (void)d_exps; (void)sg_all; (void)moe_acc; (void)sel_id; (void)sel_w;\n"
+"    (void)top_k; (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_down_all_q6_k(__global const uchar *d_exps,\n"
+"                                         __global const float *sg_all,\n"
+"                                         __global float *moe_acc,\n"
+"                                         __global const uint *sel_id,\n"
+"                                         __global const float *sel_w,\n"
+"                                         uint top_k, uint n_out, uint k_in,\n"
+"                                         ulong expert_bytes) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][4][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint n = get_group_id(0) * 4u + w, r = get_group_id(1), nb = k_in / 256u;\n"
+"    float total = 0.0f;\n"
+"    for (uint j = 0u; j < top_k; ++j) {\n"
+"        const uint buf = j & 1u;\n"
+"        const size_t rj = (size_t)r * (size_t)top_k + (size_t)j;\n"
+"        float acc = 0.0f;\n"
+"        if (n < n_out) {\n"
+"            const uint e = sel_id[rj];\n"
+"            const __global uchar *rw = d_exps + (ulong)e * expert_bytes + (ulong)n * (ulong)(nb * 210u);\n"
+"            acc = q6_k_row_lane32(rw, sg_all + rj * (size_t)k_in, nb, lane);\n"
+"        }\n"
+"        lsum[buf][w][lane] = acc;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (lane == 0u && n < n_out) {\n"
+"            float s = 0.0f;\n"
+"            for (uint i = 0u; i < 32u; ++i) s += lsum[buf][w][i];\n"
+"            total += sel_w[rj] * s;\n"
+"        }\n"
+"    }\n"
+"    if (lane == 0u && n < n_out) moe_acc[(size_t)r * (size_t)n_out + n] = total;\n"
+"#else\n"
+"    (void)d_exps; (void)sg_all; (void)moe_acc; (void)sel_id; (void)sel_w;\n"
+"    (void)top_k; (void)n_out; (void)k_in; (void)expert_bytes;\n"
+"#endif\n"
+"}\n"
+"\n"
+/* Multi-WG wave32 float4 router GEMV + parallel 64-lane softmax/top-k (zero private spill). */
+"__kernel void ikc_real_moe_router_logits_f32(__global const float *xn,\n"
+"                                             __global const float *router,\n"
+"                                             __global float *logits,\n"
+"                                             uint E, uint H) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[4][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint e = get_group_id(0) * 4u + w, r = get_group_id(1);\n"
+"    const uint H4 = H >> 2u;\n"
+"    float dot = 0.0f;\n"
+"    if (e < E) {\n"
+"        const __global float *rw = router + (size_t)e * (size_t)H;\n"
+"        const __global float *xr = xn + (size_t)r * (size_t)H;\n"
+"        for (uint k4 = lane; k4 < H4; k4 += 32u) {\n"
+"            float4 wv = vload4(k4, rw);\n"
+"            float4 xv = vload4(k4, xr);\n"
+"            dot += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;\n"
+"        }\n"
+"        for (uint k = (H4 << 2u) + lane; k < H; k += 32u) dot += rw[k] * xr[k];\n"
+"    }\n"
+"    lsum[w][lane] = dot;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && e < E) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][i];\n"
+"        logits[(size_t)r * (size_t)E + e] = s;\n"
+"    }\n"
+"#else\n"
+"    (void)xn; (void)router; (void)logits; (void)E; (void)H;\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_real_moe_topk_from_logits(__global const float *in_logits,\n"
+"                                            __global uint *sel_id,\n"
+"                                            __global float *sel_w,\n"
+"                                            uint E, uint top_k, uint renorm) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lg[256];\n"
+"    __local uchar used[256];\n"
+"    __local float rv[64];\n"
+"    __local uint ri[64];\n"
+"    __local float sel_p[16];\n"
+"    __local uint sel_e[16];\n"
+"    __local uint s_fail;\n"
+"    const uint r = get_group_id(1), lid = get_local_id(0);\n"
+"    uint lfail = 0u;\n"
+"    float lmax = as_float(0xff800000u);\n"
+"    if (lid == 0u) s_fail = 0u;\n"
+"    for (uint e = lid; e < E; e += 64u) {\n"
+"        float l = in_logits[(size_t)r * (size_t)E + e];\n"
+"        if (!isfinite(l)) lfail = 1u;\n"
+"        else if (l > lmax) lmax = l;\n"
+"        lg[e] = l;\n"
+"        used[e] = (uchar)0;\n"
+"    }\n"
+"    rv[lid] = lmax;\n"
+"    ri[lid] = lfail;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) {\n"
+"            if (rv[lid + s] > rv[lid]) rv[lid] = rv[lid + s];\n"
+"            ri[lid] |= ri[lid + s];\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    {\n"
+"        float m_max = rv[0];\n"
+"        uint fail = ri[0];\n"
+"        float lsum = 0.0f;\n"
+"        uint pfail = 0u;\n"
+"        for (uint e = lid; e < E; e += 64u) {\n"
+"            float p = fail ? 0.0f : exp(lg[e] - m_max);\n"
+"            if (!isfinite(p)) pfail = 1u;\n"
+"            lg[e] = p;\n"
+"            lsum += p;\n"
+"        }\n"
+"        rv[lid] = lsum;\n"
+"        ri[lid] = pfail;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) { rv[lid] += rv[lid + s]; ri[lid] |= ri[lid + s]; }\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        {\n"
+"            float denom = rv[0];\n"
+"            uint f2 = fail | ri[0] | ((!isfinite(denom) || !(denom > 0.0f)) ? 1u : 0u);\n"
+"            uint dfail = 0u;\n"
+"            if (!f2) {\n"
+"                for (uint e = lid; e < E; e += 64u) {\n"
+"                    float v = lg[e] / denom;\n"
+"                    if (!isfinite(v)) dfail = 1u;\n"
+"                    lg[e] = v;\n"
+"                }\n"
+"            }\n"
+"            ri[lid] = dfail;\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"                if (lid < s) ri[lid] |= ri[lid + s];\n"
+"                barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            }\n"
+"            if (lid == 0u) s_fail = f2 | ri[0];\n"
+"        }\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint j = 0u; j < top_k && j < 16u; ++j) {\n"
+"        float best = -1.0f;\n"
+"        uint best_e = 0xffffffffu;\n"
+"        for (uint e = lid; e < E; e += 64u) {\n"
+"            if (used[e]) continue;\n"
+"            float v = lg[e];\n"
+"            if (best_e == 0xffffffffu || v > best || (v == best && e < best_e)) {\n"
+"                best = v; best_e = e;\n"
+"            }\n"
+"        }\n"
+"        rv[lid] = best;\n"
+"        ri[lid] = best_e;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) {\n"
+"                float v1 = rv[lid + s];\n"
+"                uint i1 = ri[lid + s], i0 = ri[lid];\n"
+"                if (i1 != 0xffffffffu && (i0 == 0xffffffffu || v1 > rv[lid] || (v1 == rv[lid] && i1 < i0))) {\n"
+"                    rv[lid] = v1; ri[lid] = i1;\n"
+"                }\n"
+"            }\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        if (lid == 0u) {\n"
+"            uint be = ri[0];\n"
+"            float bp = rv[0];\n"
+"            if (be == 0xffffffffu || !isfinite(bp)) { s_fail = 1u; be = 0u; bp = 0.0f; }\n"
+"            used[be] = (uchar)1;\n"
+"            sel_e[j] = be;\n"
+"            sel_p[j] = bp;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) {\n"
+"        uint fail = s_fail;\n"
+"        float wsum = 0.0f;\n"
+"        for (uint j = 0u; j < top_k && j < 16u; ++j) wsum += sel_p[j];\n"
+"        if (renorm != 0u) {\n"
+"            if (!isfinite(wsum) || !(wsum > 0.0f)) fail = 1u;\n"
+"            else {\n"
+"                for (uint j = 0u; j < top_k && j < 16u; ++j) {\n"
+"                    sel_p[j] = sel_p[j] / wsum;\n"
+"                    if (!isfinite(sel_p[j])) fail = 1u;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"        for (uint j = 0u; j < top_k; ++j) {\n"
+"            sel_id[(size_t)r * (size_t)top_k + j] = fail ? 0u : sel_e[j];\n"
+"            sel_w[(size_t)r * (size_t)top_k + j] = fail ? as_float(0x7fc00000u) : sel_p[j];\n"
+"        }\n"
+"    }\n"
+"#else\n"
+"    (void)in_logits; (void)sel_id; (void)sel_w; (void)E; (void)top_k; (void)renorm;\n"
 "#endif\n"
 "}\n"
 "\n"
@@ -2279,7 +2605,9 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_real_moe_router_topk",
     "ikc_real_moe_matvec_q4_k", "ikc_real_moe_matvec_q6_k", "ikc_real_moe_matvec_q8_0",
     "ikc_real_moe_matvec_q5_0", "ikc_real_moe_matvec_q5_1", "ikc_real_moe_matvec_f16",
-    "ikc_real_moe_matvec_f32"
+    "ikc_real_moe_matvec_f32",
+    "ikc_real_moe_gu_swiglu_q4_k", "ikc_real_moe_down_all_q4_k", "ikc_real_moe_down_all_q6_k",
+    "ikc_real_moe_router_logits_f32", "ikc_real_moe_topk_from_logits"
 };
 
 /* Whitespace-delimited exact OpenCL extension token match. */
@@ -2342,6 +2670,7 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     }
     (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
     (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_ITEM_SIZES, sizeof(wis), wis, NULL);
+    d->max_wg_size = max_wg;
     try_wave32_lds = (!have_sg_ext && max_wg >= 64u && wis[0] >= 64u && wis[1] >= 1u) ? 1 : 0;
     d->program = cl.CreateProgramWithSource(d->context, 1, &src, NULL, &rc);
     if (!d->program || rc) return discard(d, rc, "clCreateProgramWithSource");
@@ -3313,7 +3642,7 @@ moe_gen_fail:
         uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
         uint32_t q_dim = rm.n_heads * rm.head_dim, max_dim = H, j, lm_groups = 0;
         uint32_t tk_alloc = rm.top_k ? rm.top_k : 1u;
-        uint64_t wbytes = 0, scr_one, scr_total, moe_scr_b, total_all, lm_extra = 0;
+        uint64_t wbytes = 0, scr_one, scr_total, moe_scr_b, sg_dim, sg_extra = 0, total_all, lm_extra = 0;
         uint64_t arena_used = 0, arena_bytes = 0, arena_pad = 0, sub_align = 256u;
         uint64_t lm_onorm_off = 0, lm_head_off = 0;
         int use_pal_arena = 0;
@@ -3357,13 +3686,29 @@ moe_gen_fail:
                 }
             }
         }
+        sg_dim = (uint64_t)max_dim;
+        if (owner->use_wave32_lds && owner->max_wg_size >= 128u && rm.n_experts > 0u) {
+            uint64_t need_sg;
+            if (rm.expert_ffn_dim > UINT64_MAX / (uint64_t)tk_alloc)
+                FAIL(ARC_OOM, "IKRW MoE sg scratch overflow");
+            need_sg = (uint64_t)tk_alloc * (uint64_t)rm.expert_ffn_dim;
+            if (need_sg > sg_dim) sg_dim = need_sg;
+        }
+        if (sg_dim > (uint64_t)max_dim) {
+            uint64_t d_sg = sg_dim - (uint64_t)max_dim;
+            uint64_t rf = (uint64_t)d->max_rows * (uint64_t)sizeof(float);
+            if (!rf || d_sg > UINT64_MAX / rf || d_sg > (uint64_t)SIZE_MAX / rf)
+                FAIL(ARC_OOM, "IKRW MoE sg scratch overflow");
+            sg_extra = d_sg * rf;
+        }
         scr_one = (uint64_t)d->max_rows * (uint64_t)max_dim * (uint64_t)sizeof(float);
         moe_scr_b = ((uint64_t)d->max_rows * (uint64_t)H +
                      2u * (uint64_t)d->max_rows * (uint64_t)tk_alloc) * (uint64_t)sizeof(float);
-        if (moe_scr_b > (uint64_t)SIZE_MAX || scr_one > (UINT64_MAX - moe_scr_b) / 7u ||
-            scr_one > ((uint64_t)SIZE_MAX - moe_scr_b) / 7u)
+        if (moe_scr_b > (uint64_t)SIZE_MAX || sg_extra > (uint64_t)SIZE_MAX - moe_scr_b ||
+            scr_one > (UINT64_MAX - moe_scr_b - sg_extra) / 7u ||
+            scr_one > ((uint64_t)SIZE_MAX - moe_scr_b - sg_extra) / 7u)
             FAIL(ARC_OOM, "IKRW scratch overflow");
-        scr_total = scr_one * 7u + moe_scr_b;
+        scr_total = scr_one * 7u + moe_scr_b + sg_extra;
         if (wbytes > UINT64_MAX - scr_total || lm_extra > UINT64_MAX - wbytes - scr_total ||
             wbytes + scr_total + lm_extra > SIZE_MAX)
             FAIL(ARC_OOM, "IKRW stage byte total overflow");
@@ -3496,9 +3841,10 @@ moe_gen_fail:
         }
         o->scratch_rows = 1u;
         for (i = 0; i < 10u; ++i) {
-            size_t bsz = i < 7u ? (size_t)o->scratch_rows * (size_t)max_dim * sizeof(float) :
-                         (i == 7u ? (size_t)o->scratch_rows * (size_t)H * sizeof(float) :
-                          (size_t)o->scratch_rows * (size_t)tk_alloc * sizeof(float));
+            size_t bsz = i == 5u ? (size_t)o->scratch_rows * (size_t)sg_dim * sizeof(float) :
+                         (i < 7u ? (size_t)o->scratch_rows * (size_t)max_dim * sizeof(float) :
+                          (i == 7u ? (size_t)o->scratch_rows * (size_t)H * sizeof(float) :
+                           (size_t)o->scratch_rows * (size_t)tk_alloc * sizeof(float)));
             cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, bsz, NULL, &rc);
             if (cm) o->scratch[o->scratch_count++] = cm;
             if (rc || !cm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW scratch");
@@ -3860,14 +4206,21 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
     cl_uint l, j;
     if (rows > o->scratch_rows) {
         uint32_t max_dim = H, tk_alloc = top_k ? top_k : 1u, si;
+        uint64_t sg_dim;
         cl_mem grown[10] = {0};
         if (q_dim > max_dim) max_dim = q_dim;
         if (ffn > max_dim) max_dim = ffn;
         if (eeff > max_dim) max_dim = eeff;
+        sg_dim = (uint64_t)max_dim;
+        if (o->owner->use_wave32_lds && o->owner->max_wg_size >= 128u && o->n_experts > 0u) {
+            uint64_t need_sg = (uint64_t)tk_alloc * (uint64_t)eeff;
+            if (need_sg > sg_dim) sg_dim = need_sg;
+        }
         for (si = 0; si < 10u; ++si) {
-            size_t need = si < 7u ? (size_t)rows * (size_t)max_dim * sizeof(float) :
-                          (si == 7u ? (size_t)rows * (size_t)H * sizeof(float) :
-                           (size_t)rows * (size_t)tk_alloc * sizeof(float));
+            size_t need = si == 5u ? (size_t)rows * (size_t)sg_dim * sizeof(float) :
+                          (si < 7u ? (size_t)rows * (size_t)max_dim * sizeof(float) :
+                           (si == 7u ? (size_t)rows * (size_t)H * sizeof(float) :
+                            (size_t)rows * (size_t)tk_alloc * sizeof(float)));
             grown[si] = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, need, NULL, &rc);
             if (rc || !grown[si]) {
                 uint32_t k;
@@ -3962,7 +4315,19 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         KARG(kern, 8, rows_mv_); KARG(kern, 9, eb_); KARG(kern, 10, din_); \
         SETERR(); \
         { \
-            size_t _g3[2] = {16u, (size_t)rows * (size_t)((nout_ + 3u) >> 2u) * 4u}, _l3[2] = {16u, 4u}; \
+            size_t _g3[2], _l3[2]; \
+            if (gt_ == IKC_GGML_TYPE_Q4_K && o->owner->use_wave32_lds) { \
+                _g3[0] = (size_t)((nout_ + 3u) >> 2u) * 64u; \
+                _g3[1] = (size_t)rows_u; \
+                _l3[0] = 64u; _l3[1] = 1u; \
+            } else if (gt_ == IKC_GGML_TYPE_Q6_K && o->owner->use_wave32_lds) { \
+                _g3[0] = (size_t)((nout_ + 1u) >> 1u) * 64u; \
+                _g3[1] = (size_t)rows_u; \
+                _l3[0] = 64u; _l3[1] = 1u; \
+            } else { \
+                _g3[0] = 16u; _g3[1] = (size_t)rows * (size_t)((nout_ + 3u) >> 2u) * 4u; \
+                _l3[0] = 16u; _l3[1] = 4u; \
+            } \
             if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g3, _l3, 0, NULL, NULL); \
             if (rc) return driver_error(rc, "IKRW MoE matvec EnqueueNDRangeKernel"); \
         } \
@@ -4080,37 +4445,89 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
             /* 8a. Router logits + stable softmax + top-k (E <= 256, top_k <= 16) */
             const float zf = 0.0f;
             const cl_mem router_w = (cl_mem)L->ffn_router.data;
-            kern = o->owner->kernels[K_REAL_MOE_ROUTER_TOPK];
-            KARG(kern, 0, sxn); KARG(kern, 1, router_w); KARG(kern, 2, sel_id); KARG(kern, 3, sel_w);
-            KARG(kern, 4, e_u); KARG(kern, 5, top_k_u); KARG(kern, 6, h_u);
-            KARG(kern, 7, rows_u); KARG(kern, 8, renorm_u);
-            SETERR();
-            RUN64(kern, rows_u);
+            if (o->owner->use_wave32_lds && o->owner->max_wg_size >= 128u &&
+                e_u <= 256u && top_k_u <= 16u && e_u <= h_u) {
+                /* Reuse dead sq buffer ([rows, max_dim], max_dim >= H >= E) for logits. */
+                size_t g_rl[2] = {(size_t)((e_u + 3u) >> 2u) * 128u, (size_t)rows_u};
+                size_t l_rl[2] = {128u, 1u};
+                kern = o->owner->kernels[K_REAL_MOE_ROUTER_LOGITS_F32];
+                KARG(kern, 0, sxn); KARG(kern, 1, router_w); KARG(kern, 2, sq);
+                KARG(kern, 3, e_u); KARG(kern, 4, h_u);
+                SETERR();
+                if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_rl, l_rl, 0, NULL, NULL);
+                if (rc) return driver_error(rc, "IKRW MoE router_logits EnqueueNDRangeKernel");
+                kern = o->owner->kernels[K_REAL_MOE_TOPK_FROM_LOGITS];
+                KARG(kern, 0, sq); KARG(kern, 1, sel_id); KARG(kern, 2, sel_w);
+                KARG(kern, 3, e_u); KARG(kern, 4, top_k_u); KARG(kern, 5, renorm_u);
+                SETERR();
+                RUN64(kern, rows_u);
+            } else {
+                kern = o->owner->kernels[K_REAL_MOE_ROUTER_TOPK];
+                KARG(kern, 0, sxn); KARG(kern, 1, router_w); KARG(kern, 2, sel_id); KARG(kern, 3, sel_w);
+                KARG(kern, 4, e_u); KARG(kern, 5, top_k_u); KARG(kern, 6, h_u);
+                KARG(kern, 7, rows_u); KARG(kern, 8, renorm_u);
+                SETERR();
+                RUN64(kern, rows_u);
+            }
 
             /* 8b. Ordered expert SwiGLU + weighted accumulation (zero host sync) */
-            if (!rc) rc = cl.EnqueueFillBuffer(s->queue, moe_acc, &zf, sizeof(zf), 0,
-                                              (size_t)rows * (size_t)H * sizeof(float),
-                                              0, NULL, NULL);
-            if (rc) return driver_error(rc, "IKRW MoE moe_acc fill");
-            for (j = 0u; j < top_k_u; ++j) {
-                REAL_MOE_MV(&L->ffn_gate_exps, sxn, sg, eeff_u, h_u, j);
-                REAL_MOE_MV(&L->ffn_up_exps, sxn, su, eeff_u, h_u, j);
-                kern = o->owner->kernels[K_TF_SWIGLU];
-                {
-                    cl_uint count_u = rows * eeff;
-                    KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
-                }
+            if (o->owner->use_wave32_lds && o->owner->max_wg_size >= 128u &&
+                L->ffn_gate_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
+                L->ffn_up_exps.ggml_type == IKC_GGML_TYPE_Q4_K &&
+                (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q4_K ||
+                 L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K)) {
+                size_t rb_gu = 0, rb_dn = 0;
+                cl_ulong eb_gu, eb_dn;
+                cl_mem gm = (cl_mem)L->ffn_gate_exps.data;
+                cl_mem um = (cl_mem)L->ffn_up_exps.data;
+                cl_mem dm = (cl_mem)L->ffn_down_exps.data;
+                int dn_q6 = (L->ffn_down_exps.ggml_type == IKC_GGML_TYPE_Q6_K);
+                size_t g_gu[2] = {(size_t)((eeff_u + 7u) >> 3u) * 128u, (size_t)rows_u * (size_t)top_k_u};
+                size_t l_gu[2] = {128u, 1u};
+                size_t g_dn[2] = {(size_t)((h_u + (dn_q6 ? 3u : 7u)) >> (dn_q6 ? 2u : 3u)) * 128u, (size_t)rows_u};
+                (void)ikc_real_row_bytes(IKC_GGML_TYPE_Q4_K, h_u, &rb_gu);
+                (void)ikc_real_row_bytes(L->ffn_down_exps.ggml_type, eeff_u, &rb_dn);
+                eb_gu = (cl_ulong)eeff_u * (cl_ulong)rb_gu;
+                eb_dn = (cl_ulong)h_u * (cl_ulong)rb_dn;
+                kern = o->owner->kernels[K_REAL_MOE_GU_SWIGLU_Q4_K];
+                KARG(kern, 0, gm); KARG(kern, 1, um); KARG(kern, 2, sxn); KARG(kern, 3, sg);
+                KARG(kern, 4, sel_id); KARG(kern, 5, top_k_u); KARG(kern, 6, eeff_u);
+                KARG(kern, 7, h_u); KARG(kern, 8, eb_gu);
                 SETERR();
-                RUN1(kern, (size_t)rows * eeff);
-                REAL_MOE_MV(&L->ffn_down_exps, sg, sattn, h_u, eeff_u, j);
-                kern = o->owner->kernels[K_MOE_WEIGHTED_ADD];
-                {
-                    cl_uint h_ = h_u, tk_ = top_k_u, j_ = j, count_u = rows * H;
-                    KARG(kern, 0, moe_acc); KARG(kern, 1, sel_w); KARG(kern, 2, sattn);
-                    KARG(kern, 3, h_); KARG(kern, 4, tk_); KARG(kern, 5, j_); KARG(kern, 6, count_u);
-                }
+                if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_gu, l_gu, 0, NULL, NULL);
+                if (rc) return driver_error(rc, "IKRW MoE fused gu_swiglu EnqueueNDRangeKernel");
+                kern = o->owner->kernels[dn_q6 ? K_REAL_MOE_DOWN_ALL_Q6_K : K_REAL_MOE_DOWN_ALL_Q4_K];
+                KARG(kern, 0, dm); KARG(kern, 1, sg); KARG(kern, 2, moe_acc);
+                KARG(kern, 3, sel_id); KARG(kern, 4, sel_w); KARG(kern, 5, top_k_u);
+                KARG(kern, 6, h_u); KARG(kern, 7, eeff_u); KARG(kern, 8, eb_dn);
                 SETERR();
-                RUN1(kern, (size_t)rows * H);
+                if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, g_dn, l_gu, 0, NULL, NULL);
+                if (rc) return driver_error(rc, "IKRW MoE fused down_all EnqueueNDRangeKernel");
+            } else {
+                if (!rc) rc = cl.EnqueueFillBuffer(s->queue, moe_acc, &zf, sizeof(zf), 0,
+                                                  (size_t)rows * (size_t)H * sizeof(float),
+                                                  0, NULL, NULL);
+                if (rc) return driver_error(rc, "IKRW MoE moe_acc fill");
+                for (j = 0u; j < top_k_u; ++j) {
+                    REAL_MOE_MV(&L->ffn_gate_exps, sxn, sg, eeff_u, h_u, j);
+                    REAL_MOE_MV(&L->ffn_up_exps, sxn, su, eeff_u, h_u, j);
+                    kern = o->owner->kernels[K_TF_SWIGLU];
+                    {
+                        cl_uint count_u = rows * eeff;
+                        KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
+                    }
+                    SETERR();
+                    RUN1(kern, (size_t)rows * eeff);
+                    REAL_MOE_MV(&L->ffn_down_exps, sg, sattn, h_u, eeff_u, j);
+                    kern = o->owner->kernels[K_MOE_WEIGHTED_ADD];
+                    {
+                        cl_uint h_ = h_u, tk_ = top_k_u, j_ = j, count_u = rows * H;
+                        KARG(kern, 0, moe_acc); KARG(kern, 1, sel_w); KARG(kern, 2, sattn);
+                        KARG(kern, 3, h_); KARG(kern, 4, tk_); KARG(kern, 5, j_); KARG(kern, 6, count_u);
+                    }
+                    SETERR();
+                    RUN1(kern, (size_t)rows * H);
+                }
             }
             kern = o->owner->kernels[K_TF_RESID];
             {

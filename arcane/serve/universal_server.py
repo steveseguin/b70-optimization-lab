@@ -4723,9 +4723,9 @@ def _format_deepseek41_segments(
                 if i:
                     segs.append(("\n\n", False))
                 if block["kind"] == "tool_result":
-                    segs += [("<tool_result>", True), (_escape_user_tool_tokens(block["text"]), False), ("</tool_result>", True)]
+                    segs += [("<tool_result>", True), (block["text"], False), ("</tool_result>", True)]
                 else:
-                    segs.append((_escape_user_tool_tokens(block["text"]), False))
+                    segs.append((block["text"], False))
         elif role == "latest_reminder":
             segs.append(("<｜latest_reminder｜>", True))
             segs.append((_deepseek41_joined_text(m.get("content")), False))
@@ -4884,24 +4884,6 @@ def _format_nemochonk_segments(
     return segs, ["</s>"], think_mode == "open"
 
 
-_USER_TOOL_ESCAPE_TABLE = (
-    ("<|im_start|>", "&lt;|im_start|&gt;"),
-    ("<|im_end|>", "&lt;|im_end|&gt;"),
-    ("<think>", "&lt;think&gt;"),
-    ("</think>", "&lt;/think&gt;"),
-)
-
-
-def _escape_user_tool_tokens(text: str) -> str:
-    """Escape literal chat/thinking control tokens in untrusted user and tool text."""
-    if "<" not in text:
-        return text
-    for raw, safe in _USER_TOOL_ESCAPE_TABLE:
-        if raw in text:
-            text = text.replace(raw, safe)
-    return text
-
-
 def _strip_empty_assistant_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop empty/whitespace reasoning_content from assistant history so it is never replayed (#7114/#34177)."""
     out: list[dict[str, Any]] = []
@@ -4949,12 +4931,8 @@ def format_chat_segments(
                     parts.append(item)
                 elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
                     parts.append(str(item.get("text") or ""))
-            text = "".join(parts)
-        else:
-            text = str(c or "")
-        if m.get("role") in ("user", "tool"):
-            return _escape_user_tool_tokens(text)
-        return text
+            return "".join(parts)
+        return str(c or "")
 
     if arch == "qwen4exp" and "deepseek" not in low:
         effort = normalize_reasoning_effort(reasoning_effort)
@@ -9610,6 +9588,9 @@ class EngineWorker:
         _check_startup(startup_cancel)
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
+        self._stderr_stop = threading.Event()
+        self._stderr_lock = threading.Lock()
+        self._stderr_stop_w: int | None = None
         preflight_mode = (proc_env.get("B70_VRAM_PREFLIGHT") or "auto").strip().lower()
         if preflight_mode not in ("0", "false", "off", "no"):
             budget_gib = _parse_vram_budget_gib_from_env(proc_env)
@@ -9663,30 +9644,133 @@ class EngineWorker:
                 print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
             raise
 
+    def _stop_stderr_tee(self, *, join: bool = True) -> None:
+        stop_ev = getattr(self, "_stderr_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        lock = getattr(self, "_stderr_lock", None)
+        if lock is not None:
+            with lock:
+                stop_w = getattr(self, "_stderr_stop_w", None)
+                self._stderr_stop_w = None
+        else:
+            stop_w = getattr(self, "_stderr_stop_w", None)
+            self._stderr_stop_w = None
+        if stop_w is not None:
+            with suppress(OSError):
+                os.write(stop_w, b"\0")
+            with suppress(OSError):
+                os.close(stop_w)
+        thread = getattr(self, "_stderr_thread", None)
+        if join and thread is not None and thread is not threading.current_thread():
+            with suppress(Exception):
+                thread.join(timeout=0.5)
+            if not thread.is_alive():
+                self._stderr_thread = None
+
     def _start_stderr_tee(self) -> None:
         """Forward child stderr live to sys.stderr while retaining a bounded tail for OOM/crash diagnostics."""
         err_stream = getattr(self.proc, "stderr", None)
         if err_stream is None or not callable(getattr(err_stream, "readline", None)):
             return
         tail = self._stderr_tail
+        stop_ev = self._stderr_stop
+
+        err_fd: int | None = None
+        if os.name != "nt" and callable(getattr(err_stream, "fileno", None)):
+            with suppress(Exception):
+                cand = err_stream.fileno()
+                if isinstance(cand, int) and cand >= 0:
+                    err_fd = cand
+
+        stop_r: int | None = None
+        if err_fd is not None:
+            try:
+                stop_r, stop_w = os.pipe()
+                with self._stderr_lock:
+                    self._stderr_stop_w = stop_w
+            except OSError:
+                err_fd = None
+                stop_r = None
+
+        def _emit_line(raw_line: bytes) -> None:
+            text = raw_line.decode("utf-8", errors="replace")
+            tail.append(text.rstrip("\r\n"))
+            with suppress(Exception):
+                sys.stderr.write(text)
+                sys.stderr.flush()
+
+        def _pump_fd() -> None:
+            assert err_fd is not None and stop_r is not None
+            pending = bytearray()
+            try:
+                poller = select.poll() if hasattr(select, "poll") else None
+                if poller is not None:
+                    poller.register(err_fd, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                    poller.register(stop_r, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                while not stop_ev.is_set():
+                    if poller is not None:
+                        events = dict(poller.poll())
+                        if stop_r in events:
+                            break
+                        ev = events.get(err_fd, 0)
+                        if ev & select.POLLIN:
+                            chunk = os.read(err_fd, 4096)
+                            if not chunk:
+                                break
+                        elif ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                            break
+                        else:
+                            continue
+                    else:
+                        ready, _, _ = select.select([err_fd, stop_r], [], [])
+                        if stop_r in ready:
+                            break
+                        chunk = os.read(err_fd, 4096)
+                        if not chunk:
+                            break
+                    pending.extend(chunk)
+                    while True:
+                        nl = pending.find(b"\n")
+                        if nl == -1:
+                            break
+                        _emit_line(bytes(pending[:nl + 1]))
+                        del pending[:nl + 1]
+                if pending:
+                    _emit_line(bytes(pending))
+            except Exception:
+                pass
+            finally:
+                with suppress(OSError):
+                    os.close(stop_r)
 
         def _pump() -> None:
             try:
-                while True:
+                while not stop_ev.is_set():
                     raw = err_stream.readline()
                     if not isinstance(raw, (bytes, bytearray)) or not raw:
                         break
-                    text = raw.decode("utf-8", errors="replace")
-                    tail.append(text.rstrip("\r\n"))
-                    with suppress(Exception):
-                        sys.stderr.write(text)
-                        sys.stderr.flush()
+                    _emit_line(bytes(raw))
             except Exception:
                 pass
 
-        t = threading.Thread(target=_pump, name=f"engine-stderr-{self.card_spec}", daemon=True)
+        target = _pump_fd if (err_fd is not None and stop_r is not None) else _pump
+        t = threading.Thread(target=target, name=f"engine-stderr-{self.card_spec}", daemon=True)
         self._stderr_thread = t
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            self._stderr_thread = None
+            if stop_r is not None:
+                with suppress(OSError):
+                    os.close(stop_r)
+            with self._stderr_lock:
+                stop_w = self._stderr_stop_w
+                self._stderr_stop_w = None
+            if stop_w is not None:
+                with suppress(OSError):
+                    os.close(stop_w)
+            raise
 
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
@@ -10420,8 +10504,6 @@ class EngineWorker:
                 content = ""
             if not isinstance(content, str):
                 raise ChatRequestError("Native chat only supports text content")
-            if role in ("user", "tool"):
-                content = _escape_user_tool_tokens(content)
             reasoning = message.get("reasoning_content")
             if can_think and role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
@@ -11568,6 +11650,8 @@ class EngineWorker:
                 self._pipe_readers.close()
             else:
                 self._pipe_readers.stopping.set()
+        if getattr(self, "_stderr_stop_w", None) is not None:
+            self._stop_stderr_tee(join=True)
         if not lock_held:
             self._close_stdout_deferred = True
             return
@@ -11581,6 +11665,7 @@ class EngineWorker:
             if stderr is not None and stderr is not sys.stderr:
                 with suppress(Exception):
                     stderr.close()
+            self._stop_stderr_tee(join=True)
         with self._abort_lock:
             abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
             self._abort_r = self._abort_w = None
@@ -14274,10 +14359,10 @@ def resolve_helper_spec(spec: str) -> tuple[str, str]:
     if "::" in spec:
         model, mmproj = (part.strip() for part in spec.split("::", 1))
     else:
-        cli_dir = Path(__file__).resolve().parents[2] / "cli"
-        try:
+        for cli_dir in (Path(__file__).resolve().parents[1] / "cli", Path(__file__).resolve().parents[2] / "cli"):
             if cli_dir.is_dir() and str(cli_dir) not in sys.path:
                 sys.path.append(str(cli_dir))
+        try:
             from b70_cli.catalog import discover_models  # type: ignore
         except ImportError as exc:
             raise ValueError(f"--vision-helper {spec!r}: pass <model.gguf>::<mmproj.gguf> or a helper URL") from exc
@@ -15497,24 +15582,13 @@ def _ollama_chat_request(body: dict) -> dict:
         req["max_slice_nums"] = body["max_slice_nums"]
     elif "max_slice_nums" in options:
         req["max_slice_nums"] = options["max_slice_nums"]
-    # Ollama's thinking switch (#290) maps onto enable_thinking / reasoning_effort.
-    # Omitted/null keeps the model's default path; invalid types or labels fail with 400.
+    # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
+    # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
+    # model's default path; any other JSON type is a client error, not a silent drop.
     think = body.get("think")
     if isinstance(think, bool):
         req["enable_thinking"] = think
-    elif isinstance(think, str):
-        label = think.strip().lower()
-        if label in _THINKING_EFFORT_OFF:
-            req["enable_thinking"] = False
-        elif label in _THINKING_EFFORT_ON:
-            req["enable_thinking"] = True
-            if label in ("minimal", "low", "medium", "high", "xhigh", "max"):
-                req["reasoning_effort"] = label
-        elif label:
-            raise ChatRequestError(
-                f"Unsupported think value {think!r}; expected boolean or none/off/minimal/low/medium/high/xhigh/max"
-            )
-    elif think is not None:
+    elif think is not None and not isinstance(think, str):
         raise ChatRequestError("think must be a boolean or a thinking level string")
     if body.get("enable_thinking") is not None:
         req["enable_thinking"] = _parse_strict_bool(body["enable_thinking"], "enable_thinking")
@@ -18315,6 +18389,230 @@ def _format_lora_health(eng: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _fit_read_commit_status_fallback() -> dict[str, int | str | None] | None:
+    """Stdlib-only OS commit status reader for standalone universal_server.py."""
+    if sys.platform == "win32":
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        try:
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+        except (AttributeError, OSError):
+            return None
+        mib = 1024 * 1024
+        return {
+            "commit_limit_mb": int(status.ullTotalPageFile // mib),
+            "commit_avail_mb": int(status.ullAvailPageFile // mib),
+            "phys_total_mb": int(status.ullTotalPhys // mib),
+            "phys_avail_mb": int(status.ullAvailPhys // mib),
+            "source": "GlobalMemoryStatusEx",
+        }
+    try:
+        vals: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("CommitLimit", "Committed_AS", "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                parts = rest.split()
+                if parts and parts[0].isdecimal():
+                    vals[key] = int(parts[0])
+        if not vals:
+            return None
+        phys_total = vals["MemTotal"] // 1024 if "MemTotal" in vals else None
+        phys_avail = vals["MemAvailable"] // 1024 if "MemAvailable" in vals else None
+        if "CommitLimit" in vals and "Committed_AS" in vals:
+            limit_mb = vals["CommitLimit"] // 1024
+            avail_mb = max(0, (vals["CommitLimit"] - vals["Committed_AS"]) // 1024)
+            return {
+                "commit_limit_mb": limit_mb,
+                "commit_avail_mb": avail_mb,
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo",
+            }
+        if phys_total is not None and phys_avail is not None:
+            return {
+                "commit_limit_mb": phys_total + (vals.get("SwapTotal", 0) // 1024),
+                "commit_avail_mb": phys_avail + (vals.get("SwapFree", 0) // 1024),
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo (ram+swap fallback)",
+            }
+    except (OSError, UnicodeError):
+        return None
+    return None
+
+
+def _import_b70_doctor_module() -> Any | None:
+    """Import b70_cli.doctor if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        pass
+    here = Path(__file__).resolve()
+    for cand in (here.parents[1] / "cli", here.parents[2] / "cli"):
+        if (cand / "b70_cli" / "doctor.py").is_file():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+            try:
+                from b70_cli import doctor as b70_doctor
+                return b70_doctor
+            except ImportError:
+                continue
+    return None
+
+
+def _fit_nonneg_float(value: Any, name: str) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a non-negative finite number") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return num
+
+
+def _fit_pos_int(value: Any, name: str) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        s = str(value).strip()
+        if not s or not s.lstrip("+").isdecimal():
+            raise ValueError
+        num = int(s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if num < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return num
+
+
+def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Handle GET /v1/fit matching daemon.py query params and schemas/fit-v1.schema.json."""
+    fit_kwargs: dict[str, Any] = {}
+    for param in (
+        "model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb",
+        "slots", "ctx", "kv", "mode", "quality",
+    ):
+        vals = qs.get(param)
+        if vals and vals[0] != "":
+            fit_kwargs[param] = vals[0]
+    if "vram_mb" not in fit_kwargs:
+        vram_mib = qs.get("vram_mib")
+        if vram_mib and vram_mib[0] != "":
+            fit_kwargs["vram_mb"] = vram_mib[0]
+
+    b70_doctor = _import_b70_doctor_module()
+    host_ram_raw = qs.get("host_ram_mib", [""])[0]
+    commit_limit_raw = qs.get("commit_limit_mib", [""])[0]
+    commit_used_raw = qs.get("commit_used_mib", [""])[0]
+    commit_status: dict[str, int | str | None] | None = None
+    if host_ram_raw != "" or commit_limit_raw != "" or commit_used_raw != "":
+        base = (
+            b70_doctor.read_commit_status_mb()
+            if b70_doctor is not None and callable(getattr(b70_doctor, "read_commit_status_mb", None))
+            else _fit_read_commit_status_fallback()
+        ) or {}
+        commit_status = dict(base)
+        if host_ram_raw != "":
+            commit_status["phys_total_mb"] = int(math.ceil(_fit_nonneg_float(host_ram_raw, "host_ram_mib")))
+        if commit_limit_raw != "":
+            commit_status["commit_limit_mb"] = int(math.ceil(_fit_nonneg_float(commit_limit_raw, "commit_limit_mib")))
+        if commit_used_raw != "":
+            used_mb = int(math.ceil(_fit_nonneg_float(commit_used_raw, "commit_used_mib")))
+            lim_mb = commit_status.get("commit_limit_mb")
+            if isinstance(lim_mb, int):
+                commit_status["commit_avail_mb"] = max(0, lim_mb - used_mb)
+        fit_kwargs["commit_status"] = commit_status
+
+    if b70_doctor is not None:
+        return b70_doctor.evaluate_hardware_fit(**fit_kwargs)
+
+    # Pure-stdlib fallback matching schemas/fit-v1.schema.json when b70_cli is unavailable.
+    kv_bpe = {
+        "f16": 2.0, "fp16": 2.0, "bf16": 2.0,
+        "q8_0": 1.0625, "q8": 1.0625,
+        "fp4": 0.5625, "q4_0": 0.5625, "q4": 0.5625,
+    }
+    vmm_mb = _fit_nonneg_float(fit_kwargs.get("vmm_reserved_va_mb", 0), "vmm_reserved_va_mb")
+    hpc_mb = _fit_nonneg_float(fit_kwargs.get("hpc_budget_mb", 1024), "hpc_budget_mb")
+    slots_i = _fit_pos_int(fit_kwargs.get("slots", 1), "slots")
+    ctx_i = _fit_pos_int(fit_kwargs.get("ctx", 4096), "ctx")
+    kv_norm = str(fit_kwargs.get("kv", "q8_0") or "q8_0").strip().lower()
+    if kv_norm not in kv_bpe:
+        raise ValueError(f"Unsupported kv dtype {kv_norm!r}; expected one of: {', '.join(sorted(kv_bpe))}")
+    raw_mode = fit_kwargs.get("mode") if fit_kwargs.get("mode") not in (None, "") else fit_kwargs.get("quality")
+    mode_norm = str(raw_mode).strip().lower() if raw_mode not in (None, "") else None
+    if mode_norm is not None and mode_norm not in ("lossless", "balanced", "speed"):
+        raise ValueError(f"Unsupported mode/quality {raw_mode!r}; expected one of: lossless, balanced, speed")
+
+    warnings: list[str] = ["b70_cli.doctor unavailable; using standalone fit-v1 fallback."]
+    remediation: list[str] = []
+    model_str = str(fit_kwargs["model"]).strip() if fit_kwargs.get("model") else None
+    if "vram_mb" in fit_kwargs:
+        req_vram_mb = int(math.ceil(_fit_nonneg_float(fit_kwargs["vram_mb"], "vram_mb")))
+    elif "model_gb" in fit_kwargs:
+        weights_mb = _fit_nonneg_float(fit_kwargs["model_gb"], "model_gb") * 1024.0
+        kv_mb = (ctx_i * slots_i * 65536 * kv_bpe[kv_norm]) / (1024.0 * 1024.0)
+        req_vram_mb = int(math.ceil(weights_mb + kv_mb + 768.0))
+    else:
+        req_vram_mb = 0
+        if model_str:
+            warnings.append("Model weights unavailable in standalone fallback; pass vram_mb or model_gb for sizing.")
+
+    commit = commit_status if commit_status is not None else _fit_read_commit_status_fallback()
+    commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
+    commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
+    required_commit_mb = int(math.ceil(1.011 * (req_vram_mb + vmm_mb) + hpc_mb + 1000.0))
+    fit = "ok"
+    if commit_limit_mb is not None and required_commit_mb > commit_limit_mb:
+        fit = "no_fit"
+        deficit = required_commit_mb - commit_limit_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds commit limit {commit_limit_mb} MiB by {deficit} MiB.")
+        remediation.append(f"Increase OS pagefile/swap so commit limit >= {required_commit_mb} MiB.")
+    elif commit_avail_mb is not None and required_commit_mb > commit_avail_mb:
+        fit = "warn"
+        deficit = required_commit_mb - commit_avail_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds available commit {commit_avail_mb} MiB by {deficit} MiB.")
+        remediation.append("Close memory-heavy apps or increase OS pagefile/swap before loading.")
+
+    return {
+        "object": "hardware_fit",
+        "fit": fit,
+        "gpu_vram_mb": 0,
+        "required_vram_mb": req_vram_mb,
+        "vmm_reserved_va_mb": int(math.ceil(vmm_mb)),
+        "hpc_budget_mb": int(math.ceil(hpc_mb)),
+        "required_commit_mb": required_commit_mb,
+        "commit_limit_mb": commit_limit_mb,
+        "commit_avail_mb": commit_avail_mb,
+        "formula": "ceil(1.011*(vram+vmm_reserved_va)+hpc_budget+1000)",
+        "slots": slots_i,
+        "ctx": ctx_i,
+        "kv": kv_norm,
+        "mode": mode_norm,
+        "model": model_str,
+        "warnings": warnings,
+        "remediation": remediation,
+    }
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -18592,8 +18890,14 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
-                allowed = "Content-Type, Authorization, X-Client-Request-Id, X-Request-Id"
+                allowed = "Content-Type, Authorization"
                 req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
+                if req_path == "/props":
+                    allowed = _merge_header_names(allowed, "X-Client-Request-Id, X-Request-Id")
+                else:
+                    for hdr_name in ("X-Client-Request-Id", "X-Request-Id"):
+                        if hdr_name.lower() in req_acrh:
+                            allowed = _merge_header_names(allowed, hdr_name)
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
                         or "x-arcane-session" in req_acrh):
@@ -19115,6 +19419,15 @@ def make_http_handler(
                 return
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if path == "/v1/fit":
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    self._json(200, _evaluate_hardware_fit_http(qs))
+                except FileNotFoundError as exc:
+                    self._json(404, {"error": {"type": "not_found", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
                 return
             if path == "/props":
                 if registry is not None:
@@ -22135,8 +22448,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+        addr = getattr(listener, "server_address", None)
+        ui_port = addr[1] if isinstance(addr, (tuple, list)) and len(addr) >= 2 else args.port
         print(
-            f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{listener.server_address[1]}/ui",
+            f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{ui_port}/ui",
             file=sys.stderr,
             flush=True,
         )
