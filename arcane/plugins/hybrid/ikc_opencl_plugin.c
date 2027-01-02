@@ -65,9 +65,12 @@ enum {
     CL_DEVICE_PCI_BUS_INFO_KHR = 0x410f,
     CL_MEM_READ_WRITE = 1, CL_MEM_READ_ONLY = 4, CL_MEM_ALLOC_HOST_PTR = 16,
     CL_MEM_COPY_HOST_PTR = 32, CL_MAP_READ = 1, CL_MAP_WRITE = 2,
+    CL_BUFFER_CREATE_TYPE_REGION = 0x1220,
     CL_PROGRAM_BUILD_LOG = 0x1183, CL_EVENT_COMMAND_EXECUTION_STATUS = 0x11d3,
     CL_COMPLETE = 0
 };
+
+typedef struct { size_t origin; size_t size; } ikc_cl_buffer_region;
 
 #define CL_FUNCTIONS(X) \
     X(cl_int, GetPlatformIDs, (cl_uint, cl_platform_id *, cl_uint *)) \
@@ -81,6 +84,7 @@ enum {
     X(cl_kernel, CreateKernel, (cl_program, const char *, cl_int *)) \
     X(cl_int, SetKernelArg, (cl_kernel, cl_uint, size_t, const void *)) \
     X(cl_mem, CreateBuffer, (cl_context, cl_bitfield, size_t, void *, cl_int *)) \
+    X(cl_mem, CreateSubBuffer, (cl_mem, cl_bitfield, cl_uint, const void *, cl_int *)) \
     X(void *, EnqueueMapBuffer, (cl_command_queue, cl_mem, cl_bool, cl_bitfield, size_t, size_t, cl_uint, const cl_event *, cl_event *, cl_int *)) \
     X(cl_int, EnqueueUnmapMemObject, (cl_command_queue, cl_mem, void *, cl_uint, const cl_event *, cl_event *)) \
     X(cl_int, EnqueueFillBuffer, (cl_command_queue, cl_mem, const void *, size_t, size_t, size_t, cl_uint, const cl_event *, cl_event *)) \
@@ -151,7 +155,7 @@ typedef struct Object {
     int use_sg16, use_wave32_lds, queue_lent, borrowed_queue;
     cl_event event;
     uint64_t waited_ns;
-    cl_mem mem, *layers;
+    cl_mem mem, weight_arena, *layers;
     uint32_t layer_count, seed;
     cl_mem *norms, *scratch;
     uint32_t norm_count, scratch_count, scratch_rows;
@@ -303,6 +307,7 @@ static int dispose(Object *o) {
     while (o->layer_count) RELEASE(cl.ReleaseMemObject(o->layers[--o->layer_count]));
     free(o->layers);
     free(o->real_layers);
+    if (o->weight_arena) RELEASE(cl.ReleaseMemObject(o->weight_arena));
     if (o->mem) RELEASE(cl.ReleaseMemObject(o->mem));
     while (o->n_kernels) RELEASE(cl.ReleaseKernel(o->kernels[--o->n_kernels]));
     if (o->program) RELEASE(cl.ReleaseProgram(o->program));
@@ -976,6 +981,66 @@ static const char kernel_source[] =
 "    }\n"
 "    return acc;\n"
 "}\n"
+"\n"
+"static inline float q4_k_row_lane32(const __global uchar *row_w, const __global float *xr,\n"
+"                                    uint nb, uint lane) {\n"
+"    const uint half_w = lane >> 4u, l16 = lane & 15u;\n"
+"    float acc = 0.0f;\n"
+"    for (uint sb = half_w; sb < nb; sb += 2u) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
+"        const __global uchar *sc = blk + 4u;\n"
+"        float d = vload_half(0, (const __global half *)blk);\n"
+"        float dmin = vload_half(0, (const __global half *)(blk + 2u));\n"
+"        const __global float *xp = xr + (size_t)sb * 256u;\n"
+"        for (uint p = 0u; p < 4u; ++p) {\n"
+"            uint g0 = 2u * p, g1 = g0 + 1u;\n"
+"            uint qa = blk[16u + p * 32u + l16];\n"
+"            uint qb = blk[16u + p * 32u + l16 + 16u];\n"
+"            uint s0 = g0 < 4u ? (sc[g0] & 63u) : ((sc[g0 + 4u] & 15u) | ((sc[g0 - 4u] >> 6u) << 4u));\n"
+"            uint m0 = g0 < 4u ? (sc[g0 + 4u] & 63u) : ((sc[g0 + 4u] >> 4u) | ((sc[g0] >> 6u) << 4u));\n"
+"            uint s1 = g1 < 4u ? (sc[g1] & 63u) : ((sc[g1 + 4u] & 15u) | ((sc[g1 - 4u] >> 6u) << 4u));\n"
+"            uint m1 = g1 < 4u ? (sc[g1 + 4u] & 63u) : ((sc[g1 + 4u] >> 4u) | ((sc[g1] >> 6u) << 4u));\n"
+"            float a0 = d * (float)s0, b0 = dmin * (float)m0;\n"
+"            float a1 = d * (float)s1, b1 = dmin * (float)m1;\n"
+"            uint k0 = p * 64u + l16;\n"
+"            acc += (a0 * (float)(qa & 15u) - b0) * xp[k0];\n"
+"            acc += (a1 * (float)(qa >> 4u) - b1) * xp[k0 + 32u];\n"
+"            acc += (a0 * (float)(qb & 15u) - b0) * xp[k0 + 16u];\n"
+"            acc += (a1 * (float)(qb >> 4u) - b1) * xp[k0 + 48u];\n"
+"        }\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"\n"
+"static inline float q6_k_row_lane32(const __global uchar *row_w, const __global float *xr,\n"
+"                                    uint nb, uint lane) {\n"
+"    const uint is = lane >> 4u;\n"
+"    float acc = 0.0f;\n"
+"    for (uint sb = 0u; sb < nb; ++sb) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 210u;\n"
+"        float d = vload_half(0, (const __global half *)(blk + 208u));\n"
+"        const __global char *sc = (const __global char *)(blk + 192u);\n"
+"        const __global float *xp = xr + (size_t)sb * 256u;\n"
+"        for (uint hb = 0u; hb < 2u; ++hb) {\n"
+"            uint ql0 = blk[64u * hb + lane];\n"
+"            uint ql1 = blk[64u * hb + 32u + lane];\n"
+"            uint qh0 = blk[128u + 32u * hb + lane];\n"
+"            const __global char *sch = sc + 8u * hb + is;\n"
+"            uint cb = hb * 128u + lane;\n"
+"            float d0 = d * (float)sch[0], d1 = d * (float)sch[2];\n"
+"            float d2 = d * (float)sch[4], d3 = d * (float)sch[6];\n"
+"            int q0 = (int)((ql0 & 15u) | (((qh0 >> 0u) & 3u) << 4u)) - 32;\n"
+"            int q1 = (int)((ql1 & 15u) | (((qh0 >> 2u) & 3u) << 4u)) - 32;\n"
+"            int q2 = (int)(((ql0 >> 4u) & 15u) | (((qh0 >> 4u) & 3u) << 4u)) - 32;\n"
+"            int q3 = (int)(((ql1 >> 4u) & 15u) | (((qh0 >> 6u) & 3u) << 4u)) - 32;\n"
+"            acc += (d0 * (float)q0) * xp[cb];\n"
+"            acc += (d1 * (float)q1) * xp[cb + 32u];\n"
+"            acc += (d2 * (float)q2) * xp[cb + 64u];\n"
+"            acc += (d3 * (float)q3) * xp[cb + 96u];\n"
+"        }\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
 "#endif\n"
 "\n"
 /* 4 rows/WG x 16 lanes/row intra-block parallel matvecs: local = {16, 4}. */
@@ -1120,6 +1185,26 @@ static const char kernel_source[] =
 "IKC_SG16 __kernel void ikc_real_matvec_q4_k(__global const uchar *packed,\n"
 "                                            __global const float *x, __global float *y,\n"
 "                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint n = get_group_id(0) * 2u + w, r = get_group_id(1);\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        acc = q4_k_row_lane32(row_w, xr, blocks_per_row, lane);\n"
+"    }\n"
+"    lsum[w][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#else\n"
 "#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float lsum[4][16];\n"
 "#endif\n"
@@ -1153,12 +1238,33 @@ static const char kernel_source[] =
 "        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
 "        y[(size_t)r * out_rows + n] = s;\n"
 "    }\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "\n"
 "IKC_SG16 __kernel void ikc_real_matvec_q6_k(__global const uchar *packed,\n"
 "                                            __global const float *x, __global float *y,\n"
 "                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint n = get_group_id(0) * 2u + w, r = get_group_id(1);\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        acc = q6_k_row_lane32(row_w, xr, blocks_per_row, lane);\n"
+"    }\n"
+"    lsum[w][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#else\n"
 "#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float lsum[4][16];\n"
 "#endif\n"
@@ -1192,6 +1298,7 @@ static const char kernel_source[] =
 "        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
 "        y[(size_t)r * out_rows + n] = s;\n"
 "    }\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "\n"
@@ -2017,16 +2124,22 @@ static const char kernel_source[] =
 "    uint best_i = 0xffffffffu, bad = 0u, buf = 0u;\n"
 "#ifdef IKC_HAVE_WAVE32_LDS\n"
 "    (void)sg; (void)lane; (void)buf;\n"
-"    if (type == 8u) {\n"
+"    if (type == 8u || type == 12u || type == 14u) {\n"
 "        const uint w = lid >> 5u, l32 = lid & 31u;\n"
-"        const uint nb = in_cols / 32u;\n"
+"        const uint nb = (type == 8u) ? (in_cols / 32u) : (in_cols / 256u);\n"
+"        const size_t rb = (type == 8u) ? ((size_t)nb * 34u) :\n"
+"                          ((type == 12u) ? ((size_t)nb * 144u) : ((size_t)nb * 210u));\n"
 "        const uint stride_v = n_groups * 2u;\n"
 "        const uint n_iters = vocab_size == 0u ? 0u : ((vocab_size - 1u) / stride_v + 1u);\n"
 "        for (uint it = 0u; it < n_iters; ++it) {\n"
 "            uint v = it * stride_v + wg * 2u + w;\n"
 "            float acc = 0.0f;\n"
-"            if (v < vocab_size)\n"
-"                acc = q8_0_row_lane32(weights + (size_t)v * (size_t)nb * 34u, xn, nb, l32);\n"
+"            if (v < vocab_size) {\n"
+"                const __global uchar *rw = weights + (size_t)v * rb;\n"
+"                if (type == 8u) acc = q8_0_row_lane32(rw, xn, nb, l32);\n"
+"                else if (type == 12u) acc = q4_k_row_lane32(rw, xn, nb, l32);\n"
+"                else acc = q6_k_row_lane32(rw, xn, nb, l32);\n"
+"            }\n"
 "            lsum32[w][l32] = acc;\n"
 "            barrier(CLK_LOCAL_MEM_FENCE);\n"
 "            if (l32 == 0u && v < vocab_size) {\n"
@@ -3201,6 +3314,9 @@ moe_gen_fail:
         uint32_t q_dim = rm.n_heads * rm.head_dim, max_dim = H, j, lm_groups = 0;
         uint32_t tk_alloc = rm.top_k ? rm.top_k : 1u;
         uint64_t wbytes = 0, scr_one, scr_total, moe_scr_b, total_all, lm_extra = 0;
+        uint64_t arena_used = 0, arena_bytes = 0, arena_pad = 0, sub_align = 256u;
+        uint64_t lm_onorm_off = 0, lm_head_off = 0;
+        int use_pal_arena = 0;
         if (q_dim > max_dim) max_dim = q_dim;
         if (ffn > max_dim) max_dim = ffn;
         if (rm.expert_ffn_dim > max_dim) max_dim = rm.expert_ffn_dim;
@@ -3254,6 +3370,54 @@ moe_gen_fail:
         total_all = wbytes + scr_total + lm_extra;
         if (total_all > left) FAIL(ARC_OOM, "insufficient VRAM for IKRW weights and scratch");
 
+        /* AMD-APP PAL (gfx1200) silently places sub-allocated <128 MiB buffers into
+         * host-read (~1.8 GB/s) memory under VRAM pressure, whereas a single >=128 MiB
+         * CL_MEM_READ_ONLY parent arena sliced via clCreateSubBuffer stays in VRAM. */
+        if (owner->use_wave32_lds && wbytes + (rm.lm_head.data ? (rm.output_norm.bytes + rm.lm_head.bytes) : 0u) >= (UINT64_C(24) << 20)) {
+            uint64_t raw_w = wbytes + (rm.lm_head.data ? (rm.output_norm.bytes + rm.lm_head.bytes) : 0u);
+            uint64_t non_w = total_all - raw_w;
+            uint64_t cur = 0;
+            int ovf = 0;
+            sub_align = (uint64_t)(owner->gpu->alignment / 8u);
+            if (sub_align < 256u) sub_align = 256u;
+            for (i = 0; i < count && !ovf; ++i) {
+                const IkcRealLayerDesc *L = &rm.layers[i];
+                for (j = 0; j < 18u; ++j) {
+                    const IkcRealTensorDesc *ts = real_slot((IkcRealLayerDesc *)L, j);
+                    if (ts->data) {
+                        uint64_t rem = cur % sub_align;
+                        uint64_t pad = rem ? (sub_align - rem) : 0u;
+                        if (pad > UINT64_MAX - cur || ts->bytes > UINT64_MAX - (cur + pad)) { ovf = 1; break; }
+                        cur += pad + ts->bytes;
+                    }
+                }
+            }
+            if (!ovf && rm.lm_head.data) {
+                uint64_t rem = cur % sub_align;
+                uint64_t pad = rem ? (sub_align - rem) : 0u;
+                if (pad > UINT64_MAX - cur || rm.output_norm.bytes > UINT64_MAX - (cur + pad)) ovf = 1;
+                else { lm_onorm_off = cur + pad; cur = lm_onorm_off + rm.output_norm.bytes; }
+                if (!ovf) {
+                    rem = cur % sub_align;
+                    pad = rem ? (sub_align - rem) : 0u;
+                    if (pad > UINT64_MAX - cur || rm.lm_head.bytes > UINT64_MAX - (cur + pad)) ovf = 1;
+                    else { lm_head_off = cur + pad; cur = lm_head_off + rm.lm_head.bytes; }
+                }
+            }
+            if (!ovf) {
+                const uint64_t min_pal_arena = UINT64_C(128) << 20;
+                arena_used = cur;
+                arena_bytes = arena_used < min_pal_arena ? min_pal_arena : arena_used;
+                if (arena_bytes <= SIZE_MAX && non_w <= left && arena_bytes <= left - non_w) {
+                    arena_pad = arena_bytes - raw_w;
+                    if (arena_pad <= UINT64_MAX - total_all && total_all + arena_pad <= SIZE_MAX) {
+                        use_pal_arena = 1;
+                        total_all += arena_pad;
+                    }
+                }
+            }
+        }
+
         o = new_object(OBJ_STAGE, owner);
         if (!o) FAIL(ARC_OOM, "stage handle allocation failed");
         o->desc = *d;
@@ -3280,23 +3444,53 @@ moe_gen_fail:
             if (dispose(o)) g_quarantined = 1;
             FAIL(ARC_OOM, "IKRW stage arrays allocation failed");
         }
+        if (use_pal_arena) {
+            o->weight_arena = cl.CreateBuffer(owner->context, CL_MEM_READ_ONLY,
+                                              (size_t)arena_bytes, NULL, &rc);
+            if (rc || !o->weight_arena)
+                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE,
+                               "create IKRW PAL weight arena");
+        }
         /* Upload weights/norms (incl. router + 3 expert banks) first, then scratch,
          * so dispose() releases cl_mem objects in strict reverse order. */
-        for (i = 0; i < count; ++i) {
-            o->real_layers[i] = rm.layers[i];
-            for (j = 0; j < 18u; ++j) {
-                IkcRealTensorDesc *dst = real_slot(&o->real_layers[i], j);
-                if (dst->data) {
-                    cl_mem cm = cl.CreateBuffer(owner->context,
-                                                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                                (size_t)dst->bytes, (void *)dst->data, &rc);
-                    if (cm) o->layers[o->layer_count++] = cm;
-                    if (rc || !cm)
-                        return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE,
-                                       "upload IKRW tensor");
-                    dst->data = (const void *)cm;
-                } else {
-                    dst->bytes = 0;
+        {
+            uint64_t off = 0;
+            for (i = 0; i < count; ++i) {
+                o->real_layers[i] = rm.layers[i];
+                for (j = 0; j < 18u; ++j) {
+                    IkcRealTensorDesc *dst = real_slot(&o->real_layers[i], j);
+                    if (dst->data) {
+                        cl_mem cm = NULL;
+                        if (use_pal_arena) {
+                            uint64_t rem = off % sub_align;
+                            ikc_cl_buffer_region reg;
+                            if (rem) off += sub_align - rem;
+                            reg.origin = (size_t)off;
+                            reg.size = (size_t)dst->bytes;
+                            cm = cl.CreateSubBuffer(o->weight_arena, CL_MEM_READ_ONLY,
+                                                    CL_BUFFER_CREATE_TYPE_REGION, &reg, &rc);
+                            if (cm) o->layers[o->layer_count++] = cm;
+                            if (rc || !cm)
+                                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE,
+                                               "create IKRW weight sub-buffer");
+                            rc = cl.EnqueueWriteBuffer(owner->queue, o->weight_arena, CL_TRUE,
+                                                       (size_t)off, (size_t)dst->bytes,
+                                                       dst->data, 0, NULL, NULL);
+                            if (rc) return discard(o, rc, "upload IKRW weight into arena");
+                            off += dst->bytes;
+                        } else {
+                            cm = cl.CreateBuffer(owner->context,
+                                                 CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                                 (size_t)dst->bytes, (void *)dst->data, &rc);
+                            if (cm) o->layers[o->layer_count++] = cm;
+                            if (rc || !cm)
+                                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE,
+                                               "upload IKRW tensor");
+                        }
+                        dst->data = (const void *)cm;
+                    } else {
+                        dst->bytes = 0;
+                    }
                 }
             }
         }
@@ -3311,14 +3505,33 @@ moe_gen_fail:
         }
         if (rm.lm_head.data) {
             /* Created after layers and scratch; dispose() releases these first in reverse order. */
-            o->lm_onorm = cl.CreateBuffer(owner->context,
-                                          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                          (size_t)rm.output_norm.bytes, (void *)rm.output_norm.data, &rc);
-            if (rc || !o->lm_onorm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW output_norm");
-            o->lm_head_w = cl.CreateBuffer(owner->context,
-                                           CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                           (size_t)rm.lm_head.bytes, (void *)rm.lm_head.data, &rc);
-            if (rc || !o->lm_head_w) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW lm_head");
+            if (use_pal_arena) {
+                ikc_cl_buffer_region r_on = {(size_t)lm_onorm_off, (size_t)rm.output_norm.bytes};
+                ikc_cl_buffer_region r_lm = {(size_t)lm_head_off, (size_t)rm.lm_head.bytes};
+                o->lm_onorm = cl.CreateSubBuffer(o->weight_arena, CL_MEM_READ_ONLY,
+                                                 CL_BUFFER_CREATE_TYPE_REGION, &r_on, &rc);
+                if (rc || !o->lm_onorm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "sub-buffer IKRW output_norm");
+                rc = cl.EnqueueWriteBuffer(owner->queue, o->weight_arena, CL_TRUE,
+                                           (size_t)lm_onorm_off, (size_t)rm.output_norm.bytes,
+                                           rm.output_norm.data, 0, NULL, NULL);
+                if (rc) return discard(o, rc, "upload IKRW output_norm into arena");
+                o->lm_head_w = cl.CreateSubBuffer(o->weight_arena, CL_MEM_READ_ONLY,
+                                                  CL_BUFFER_CREATE_TYPE_REGION, &r_lm, &rc);
+                if (rc || !o->lm_head_w) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "sub-buffer IKRW lm_head");
+                rc = cl.EnqueueWriteBuffer(owner->queue, o->weight_arena, CL_TRUE,
+                                           (size_t)lm_head_off, (size_t)rm.lm_head.bytes,
+                                           rm.lm_head.data, 0, NULL, NULL);
+                if (rc) return discard(o, rc, "upload IKRW lm_head into arena");
+            } else {
+                o->lm_onorm = cl.CreateBuffer(owner->context,
+                                              CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                              (size_t)rm.output_norm.bytes, (void *)rm.output_norm.data, &rc);
+                if (rc || !o->lm_onorm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW output_norm");
+                o->lm_head_w = cl.CreateBuffer(owner->context,
+                                               CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                               (size_t)rm.lm_head.bytes, (void *)rm.lm_head.data, &rc);
+                if (rc || !o->lm_head_w) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW lm_head");
+            }
             o->lm_xn = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)H * sizeof(float), NULL, &rc);
             if (rc || !o->lm_xn) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_xn");
             o->lm_part_val = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)lm_groups * sizeof(float), NULL, &rc);
@@ -3704,7 +3917,8 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR(); \
         { \
             size_t _g2[2], _l2[2]; \
-            if (gt_ == IKC_GGML_TYPE_Q8_0 && o->owner->use_wave32_lds) { \
+            if ((gt_ == IKC_GGML_TYPE_Q8_0 || gt_ == IKC_GGML_TYPE_Q4_K || gt_ == IKC_GGML_TYPE_Q6_K) && \
+                o->owner->use_wave32_lds) { \
                 _g2[0] = (size_t)((nout_ + 1u) >> 1u) * 64u; \
                 _g2[1] = (size_t)rows_u; \
                 _l2[0] = 64u; _l2[1] = 1u; \

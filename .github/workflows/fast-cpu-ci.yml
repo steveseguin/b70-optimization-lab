@@ -37,6 +37,11 @@ jobs:
       - name: Contributor kit zero-PII self-test
         run: bash tools/contrib_kit.sh --self-test
 
+      - name: Draft 2020-12 JSON Schema validation
+        run: |
+          python3 -B tools/validate_schemas.py
+          python3 -B -m unittest -v arcane/tests/test_schemas_2020_12.py
+
       - name: Fast pure-CPU unit suite
         env:
           PYTHONPATH: arcane/serve:cli
@@ -46,6 +51,7 @@ jobs:
             arcane/tests/test_ikc_v2_sdk_and_sarif.py \
             arcane/tests/test_gguf_security_preflight.py \
             arcane/tests/test_api_conformance_2027.py \
+            arcane/tests/test_preserve_thinking_default.py \
             arcane/tests/test_wcb_batch_prefill.py \
             arcane/tests/test_llama_server_dropin.py \
             arcane/tests/test_capability_matrix.py \

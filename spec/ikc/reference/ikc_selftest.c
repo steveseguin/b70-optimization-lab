@@ -171,7 +171,7 @@ static void test_bf16_exhaustive_and_rne(void) {
 }
 
 static void test_tensor_and_layout_descriptors(void) {
-    uint8_t buf[256];
+    uint8_t buf[256] = {0};
     ikc_tensor_desc_t d;
     size_t total = 0, qs = 0, scales = 0, ref_total = 0, ref_qs = 0, ref_scales = 0, band_hw = 0;
 

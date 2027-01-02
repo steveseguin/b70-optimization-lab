@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/steveseguin/b70-optimization-lab/schemas/catalog-v2.schema.json",
+  "title": "b70 catalog entry or entry list",
+  "description": "Schema matching cli/b70_cli/catalog.py entry_to_dict() output (single entry object or array emitted by b70 list --json / daemon catalog endpoints).",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/catalogEntry"
+    },
+    {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/catalogEntry"
+      }
+    }
+  ],
+  "$defs": {
+    "catalogEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "tier",
+        "tier_label",
+        "engine",
+        "architecture",
+        "installed",
+        "local_path",
+        "drafter_path",
+        "vision_path",
+        "ple_path",
+        "size_bytes",
+        "min_b70_cards",
+        "modality",
+        "verified_tps",
+        "hf_repo",
+        "summary"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tier": {
+          "type": "integer",
+          "enum": [1, 2]
+        },
+        "tier_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["inkling2", "b70-universal", "b70-ltx25", "b70-minimax-h3", "llama-server"]
+        },
+        "architecture": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "local_path": {
+          "type": ["string", "null"]
+        },
+        "drafter_path": {
+          "type": ["string", "null"]
+        },
+        "vision_path": {
+          "type": ["string", "null"]
+        },
+        "ple_path": {
+          "type": ["string", "null"]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_b70_cards": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "modality": {
+          "type": "string",
+          "enum": ["text", "vision", "audio", "omni", "video", "tts"]
+        },
+        "verified_tps": {
+          "type": "string"
+        },
+        "hf_repo": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

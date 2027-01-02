@@ -1,0 +1,175 @@
+{
+  "schema": "arcane.hybrid.win11_receipt.v1",
+  "base_commit": "7ebaca8e54",
+  "prior_win11_commit": "75eadbcb64",
+  "platform": "Windows 11 x86_64",
+  "host_label": "ai5090",
+  "model": {
+    "name": "Qwen3-8B-Q4_K_M.gguf",
+    "source": "Qwen/Qwen3-8B-GGUF",
+    "bytes": 5027783488,
+    "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+    "arch": "qwen3",
+    "n_layers": 36,
+    "hidden": 4096,
+    "ffn_dim": 12288,
+    "q_dim": 4096,
+    "n_heads": 32,
+    "n_kv_heads": 8,
+    "head_dim": 128,
+    "vocab_size": 151936,
+    "has_qk_norm": true,
+    "rope_neox": true,
+    "rope_theta": 1000000,
+    "rms_eps": 9.999999975e-07,
+    "kv_dtype": "bf16",
+    "prompt": "The capital of France is",
+    "prompt_tokens": 5,
+    "token_embd_placement": "CPU host mmap (dequantized per step; m.embedding_bytes = 0)",
+    "layer_bytes_mib": {
+      "distinct": [103.532, 116.938],
+      "layer_0": 116.938,
+      "layer_35": 116.938,
+      "all_36_layers": 3968.473,
+      "output_weight_q6_k": 486.855,
+      "token_embd_q4_k_host": 333.844
+    },
+    "tensor_type_counts": {
+      "F32_type_0": 145,
+      "Q4_K_type_12": 217,
+      "Q6_K_type_14": 37
+    }
+  },
+  "qwen3_4b_compatibility_note": {
+    "model": "Qwen3-4B-Q4_K_M.gguf",
+    "status": "unsupported_by_current_loader",
+    "reason": "GGUF dense model requires n_heads * head_dim == hidden (Qwen3-4B has 32*128=4096 != 2560; Qwen3-0.6B also has 16*128=2048 != 1024). Qwen2-0.5B-Instruct Q4_K_M (896==896) was used instead as the small Q4_K/Q6_K check."
+  },
+  "devices": {
+    "device0_igpu": {
+      "vendor": "Intel",
+      "name": "Intel(R) Graphics",
+      "device_index": 0,
+      "note": "Not used for benchmark stages."
+    },
+    "b70": {
+      "vendor": "Intel",
+      "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+      "backend": "ikc_opencl_plugin.dll",
+      "path": "cl_intel_subgroups (SG16, unchanged)",
+      "device_index": 1
+    },
+    "rx9060xt": {
+      "vendor": "AMD",
+      "name": "gfx1200 (AMD Radeon RX 9060 XT)",
+      "backend": "ikc_opencl_plugin.dll",
+      "path": "IKC_HAVE_WAVE32_LDS (pure OpenCL 1.2 wave32 LDS Q8_0/Q4_K/Q6_K + >=128 MiB PAL READ_ONLY sub-buffer arena + borrowed single queue)",
+      "device_index": 2,
+      "driver": "3661.0 (PAL,LC)",
+      "note": "Coexisted throughout with untouched Radeon server PID 11556 (14,726.6 MiB dedicated VRAM usage reported during runs; CL_DEVICE_MEM_BASE_ADDR_ALIGN=256 bytes)."
+    }
+  },
+  "changes_in_ikc_opencl_plugin_c": [
+    "Added pure OpenCL 1.2 wave32 LDS q4_k_row_lane32 (2 super-blocks/wave32, 16 lanes/super-block, vload_half scales) and q6_k_row_lane32 (32-lane coalesced half-block loop, vload_half scale) inside IKC_HAVE_WAVE32_LDS; Intel SG16 and generic fallback paths remain untouched.",
+    "Routed ikc_real_matvec_q4_k, ikc_real_matvec_q6_k, MV_RUN dispatch, and ikc_lm_argmax (types Q8_0/Q4_K/Q6_K) to the wave32 LDS fast paths on use_wave32_lds devices.",
+    "Added OpenCL 1.2 clCreateSubBuffer weight arena on use_wave32_lds devices for IKRW stages with >=24 MiB weights (minimum 128 MiB CL_MEM_READ_ONLY parent arena, 256-byte aligned sub-buffers, strict reverse-order teardown releasing sub-buffers before parent weight_arena) to bypass the AMD-APP 3661.0 PAL <128 MiB host-read spill."
+  ],
+  "gfx1200_microbenchmarks": {
+    "q4_k_12288x4096_27_00_mib_20x_batched": {
+      "q4k_base_local_16x4": { "ms_per_call": 0.1132, "gb_s": 250.0 },
+      "q4k_w32_row_1sb": { "ms_per_call": 0.1469, "gb_s": 192.8 },
+      "q4k_w32_v4_split_p": { "ms_per_call": 0.1370, "gb_s": 206.7 },
+      "q4k_w32_unroll": { "ms_per_call": 0.1244, "gb_s": 227.7 },
+      "q4k_w32_2x16_selected": { "ms_per_call": 0.1044, "gb_s": 271.2, "speedup_vs_base": 1.084 }
+    },
+    "q6_k_2048x12288_19_69_mib_20x_batched": {
+      "q6k_base_local_16x4": { "ms_per_call": 0.0768, "gb_s": 268.6 },
+      "q6k_w32_c32_selected": { "ms_per_call": 0.0702, "gb_s": 294.2, "speedup_vs_base": 1.094 }
+    },
+    "pal_buffer_placement_read_bw_gb_s": {
+      "single_ro_copy_host_ptr_48_mib": 129.3,
+      "single_ro_copy_host_ptr_64_mib": 1.8,
+      "single_ro_copy_host_ptr_65_mib": 1.8,
+      "single_ro_copy_host_ptr_80_mib": 1.8,
+      "single_ro_copy_host_ptr_96_mib": 1.8,
+      "single_ro_copy_host_ptr_112_mib": 1.8,
+      "single_ro_copy_host_ptr_128_mib": 218.0,
+      "single_ro_copy_host_ptr_192_mib": 247.7,
+      "single_ro_copy_host_ptr_256_mib": 251.6,
+      "single_rw_copy_host_ptr_40_mib": 1.8,
+      "single_rw_copy_host_ptr_128_mib": 164.0,
+      "single_rw_copy_host_ptr_256_mib": 259.2,
+      "arena_128_mib_sub_0_27_mib": 447.3,
+      "arena_128_mib_sub_1_39_mib": 225.1,
+      "arena_128_mib_sub_2_41_mib": 262.3
+    },
+    "pal_finding": "Under live Radeon server memory pressure on AMD-APP 3661.0 (PAL,LC), individual 40-112 MiB buffers and cumulative >=32 MiB 16 MiB-chunk allocations silently landed in ~1.8 GB/s host-read memory, whereas single >=128 MiB allocations (and 256-byte-aligned clCreateSubBuffer slices within them) stayed in discrete VRAM at 218-447 GB/s."
+  },
+  "build_verification": {
+    "win11_msvc_opencl_dll": "pass (exit 0, cl /O2 /fp:precise /LD /std:c11 /W3)",
+    "win11_msvc_hybrid_run_exe": "pass (exit 0, cl /O2 /fp:precise /EHsc /std:c++20 /W3)",
+    "wsl_gcc_c99_werror_opencl_so": "pass (exit 0, gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared)"
+  },
+  "benchmarks_qwen3_8b_q4_k_m": {
+    "baseline_before_opt": {
+      "single_b70_ctx64_s24": { "split": [0, 36], "prefill_ms": 98.8907, "stage0_ms": 22.3163, "boundary_ms": 0.0, "stage1_ms": 0.0, "lm_head_ms": 5.4174, "lm_head_on_device": true, "decode_ms_per_tok_median": 27.795, "decode_tok_s": 35.977694, "pass": true, "unloaded": true },
+      "single_b70_ctx128_s24": { "split": [0, 36], "prefill_ms": 99.7873, "stage0_ms": 22.3484, "boundary_ms": 0.0, "stage1_ms": 0.0, "lm_head_ms": 5.4417, "lm_head_on_device": true, "decode_ms_per_tok_median": 27.98, "decode_tok_s": 35.739814, "pass": true, "unloaded": true },
+      "hybrid_a_amd_s0_b70_s1_1_35_ctx64_s24": { "split_layers": 1, "prefill_ms": 362.31, "prefill_stage0_ms": 262.6907, "prefill_boundary_ms": 0.8784, "prefill_stage1_ms": 90.267, "stage0_ms": 41.1691, "boundary_ms": 0.5157, "stage1_ms": 22.0291, "lm_head_ms": 5.3936, "lm_head_on_device": true, "decode_ms_per_tok_median": 69.3792, "decode_tok_s": 14.413542, "exact_match_vs_b70": "24/24", "pass": true, "unloaded": true },
+      "hybrid_a_amd_s0_b70_s1_1_35_ctx128_s24": { "split_layers": 1, "prefill_ms": 361.69, "prefill_stage0_ms": 262.7621, "prefill_boundary_ms": 0.8266, "prefill_stage1_ms": 90.1435, "stage0_ms": 41.2102, "boundary_ms": 0.5532, "stage1_ms": 22.1022, "lm_head_ms": 5.4844, "lm_head_on_device": true, "decode_ms_per_tok_median": 69.3582, "decode_tok_s": 14.417906, "exact_match_vs_b70": "24/24", "pass": true, "unloaded": true },
+      "hybrid_b_b70_s0_amd_s1_host_lm_35_1_ctx64_s24": { "split_layers": 35, "prefill_ms": 620.79, "prefill_stage0_ms": 91.0744, "prefill_boundary_ms": 0.8632, "prefill_stage1_ms": 264.1822, "stage0_ms": 22.251, "boundary_ms": 0.0897, "stage1_ms": 45.1063, "lm_head_ms": 245.6353, "lm_head_on_device": false, "decode_ms_per_tok_median": 313.0943, "decode_tok_s": 3.193926, "exact_match_vs_b70": "24/24", "pass": true, "unloaded": true },
+      "hybrid_b_b70_s0_amd_s1_host_lm_35_1_ctx128_s24": { "split_layers": 35, "prefill_ms": 572.68, "prefill_stage0_ms": 91.4828, "prefill_boundary_ms": 3.3145, "prefill_stage1_ms": 263.8279, "stage0_ms": 22.3256, "boundary_ms": 0.1371, "stage1_ms": 45.2048, "lm_head_ms": 246.2001, "lm_head_on_device": false, "decode_ms_per_tok_median": 314.7544, "decode_tok_s": 3.17708, "exact_match_vs_b70": "24/24", "pass": true, "unloaded": true }
+    },
+    "after_wave32_q4k_q6k_and_pal_arena": {
+      "single_b70_ctx64_s24": { "prefill_ms": 98.84, "stage0_ms": 22.1983, "lm_head_ms": 5.4343, "lm_head_on_device": true, "decode_ms_per_tok_median": 27.7326, "decode_tok_s": 36.058646, "pass": true, "unloaded": true },
+      "single_b70_ctx128_s24": { "prefill_ms": 100.68, "stage0_ms": 22.3707, "lm_head_ms": 5.3216, "lm_head_on_device": true, "decode_ms_per_tok_median": 27.6734, "decode_tok_s": 36.135784, "pass": true, "unloaded": true },
+      "single_b70_ctx64_s32": { "prefill_ms": 93.8807, "stage0_ms": 22.5242, "lm_head_ms": 5.3835, "lm_head_on_device": true, "decode_ms_per_tok_median": 27.8651, "decode_tok_s": 35.887185, "pass": true, "unloaded": true },
+      "hybrid_a_amd_s0_b70_s1_1_35_ctx64_s24": { "prefill_ms": 108.44, "prefill_stage0_ms": 7.9377, "prefill_boundary_ms": 1.6209, "prefill_stage1_ms": 90.3831, "stage0_ms": 1.8431, "boundary_ms": 0.3444, "stage1_ms": 21.5761, "lm_head_ms": 5.2635, "lm_head_on_device": true, "decode_ms_per_tok_median": 29.1153, "decode_tok_s": 34.346203, "speedup_vs_base_decode": 2.383, "speedup_vs_base_amd_stage0": 22.337, "pass": true, "unloaded": true },
+      "hybrid_a_amd_s0_b70_s1_1_35_ctx128_s24": { "prefill_ms": 108.72, "prefill_stage0_ms": 8.5443, "prefill_boundary_ms": 1.7306, "prefill_stage1_ms": 90.1649, "stage0_ms": 1.8176, "boundary_ms": 0.2769, "stage1_ms": 21.5423, "lm_head_ms": 5.2926, "lm_head_on_device": true, "decode_ms_per_tok_median": 29.1342, "decode_tok_s": 34.323922, "speedup_vs_base_decode": 2.381, "speedup_vs_base_amd_stage0": 22.673, "pass": true, "unloaded": true },
+      "hybrid_a_amd_s0_b70_s1_1_35_ctx64_s32": { "stage0_ms": 1.8349, "boundary_ms": 0.3428, "stage1_ms": 21.7781, "lm_head_ms": 5.4331, "lm_head_on_device": true, "decode_ms_per_tok_median": 29.5301, "decode_tok_s": 33.863753, "exact_match_vs_b70": "32/32", "pass": true, "unloaded": true },
+      "hybrid_a_2l_amd_s0_b70_s1_2_34_ctx64_s24": { "prefill_ms": 108.37, "prefill_stage0_ms": 11.2638, "prefill_boundary_ms": 0.9963, "prefill_stage1_ms": 87.3527, "stage0_ms": 2.6821, "boundary_ms": 0.3207, "stage1_ms": 20.7999, "lm_head_ms": 5.2721, "lm_head_on_device": true, "decode_ms_per_tok_median": 29.0836, "decode_tok_s": 34.383639, "pass": true, "unloaded": true },
+      "hybrid_a_2l_amd_s0_b70_s1_2_34_ctx128_s24": { "prefill_ms": 108.58, "prefill_stage0_ms": 11.3633, "prefill_boundary_ms": 1.4153, "prefill_stage1_ms": 87.4013, "stage0_ms": 2.5964, "boundary_ms": 0.3244, "stage1_ms": 20.7898, "lm_head_ms": 5.3742, "lm_head_on_device": true, "decode_ms_per_tok_median": 29.2521, "decode_tok_s": 34.18558, "pass": true, "unloaded": true },
+      "hybrid_b_b70_s0_amd_s1_host_lm_35_1_ctx64_s24": { "prefill_ms": 315.26, "prefill_stage0_ms": 90.7444, "prefill_boundary_ms": 3.0492, "prefill_stage1_ms": 7.2236, "stage0_ms": 22.287, "boundary_ms": 0.1444, "stage1_ms": 6.148, "lm_head_ms": 240.7535, "lm_head_on_device": false, "decode_ms_per_tok_median": 269.9682, "decode_tok_s": 3.70414, "speedup_vs_base_amd_stage1": 7.337, "note": "240 ms CPU host lm_head gap between tokens allows RX 9060 XT idle clock down before stage1", "pass": true, "unloaded": true },
+      "hybrid_b_b70_s0_amd_s1_host_lm_35_1_ctx128_s24": { "prefill_ms": 315.73, "prefill_stage0_ms": 90.9152, "prefill_boundary_ms": 3.3463, "prefill_stage1_ms": 6.9449, "stage0_ms": 22.2186, "boundary_ms": 0.1034, "stage1_ms": 6.091, "lm_head_ms": 245.7462, "lm_head_on_device": false, "decode_ms_per_tok_median": 274.6116, "decode_tok_s": 3.641507, "speedup_vs_base_amd_stage1": 7.422, "pass": true, "unloaded": true },
+      "hybrid_b_gpu_b70_s0_amd_s1_lm_35_1_ctx64_s24": { "prefill_ms": 106.22, "prefill_stage0_ms": 91.445, "prefill_boundary_ms": 3.0555, "prefill_stage1_ms": 8.6402, "stage0_ms": 21.9969, "boundary_ms": 0.0965, "stage1_ms": 1.7291, "lm_head_ms": 1.9729, "lm_head_on_device": true, "decode_ms_per_tok_median": 26.0052, "decode_tok_s": 38.453848, "speedup_vs_single_b70": 1.066, "amd_lm_head_gb_s_effective": 258.8, "pass": true, "unloaded": true },
+      "hybrid_b_gpu_b70_s0_amd_s1_lm_35_1_ctx128_s24": { "prefill_ms": 106.50, "prefill_stage0_ms": 91.3164, "prefill_boundary_ms": 3.3827, "prefill_stage1_ms": 8.6218, "stage0_ms": 21.9802, "boundary_ms": 0.0621, "stage1_ms": 1.828, "lm_head_ms": 2.0934, "lm_head_on_device": true, "decode_ms_per_tok_median": 26.0621, "decode_tok_s": 38.369893, "speedup_vs_single_b70": 1.062, "pass": true, "unloaded": true },
+      "hybrid_b_gpu_b70_s0_amd_s1_lm_35_1_ctx64_s32": { "stage0_ms": 22.2599, "boundary_ms": 0.076, "stage1_ms": 1.7031, "lm_head_ms": 1.9511, "lm_head_on_device": true, "decode_ms_per_tok_median": 26.4175, "decode_tok_s": 37.853695, "exact_match_vs_b70": "32/32", "pass": true, "unloaded": true },
+      "hybrid_b_gpu_2l_b70_s0_amd_s1_lm_34_2_ctx64_s24": { "prefill_ms": 106.57, "prefill_stage0_ms": 87.5138, "prefill_boundary_ms": 3.2991, "prefill_stage1_ms": 12.8307, "stage0_ms": 21.2938, "boundary_ms": 0.0954, "stage1_ms": 2.3276, "lm_head_ms": 2.0492, "lm_head_on_device": true, "decode_ms_per_tok_median": 25.9805, "decode_tok_s": 38.490406, "speedup_vs_single_b70": 1.067, "pass": true, "unloaded": true },
+      "hybrid_b_gpu_2l_b70_s0_amd_s1_lm_34_2_ctx128_s24": { "prefill_ms": 105.82, "prefill_stage0_ms": 87.6703, "prefill_boundary_ms": 3.2594, "prefill_stage1_ms": 12.0909, "stage0_ms": 21.2406, "boundary_ms": 0.0803, "stage1_ms": 2.309, "lm_head_ms": 1.9149, "lm_head_on_device": true, "decode_ms_per_tok_median": 25.6722, "decode_tok_s": 38.952641, "speedup_vs_single_b70": 1.078, "amd_lm_head_gb_s_effective": 266.6, "pass": true, "unloaded": true }
+    }
+  },
+  "regression_benchmarks": {
+    "qwen2_0_5b_instruct_q4_k_m_20_4_ctx64": {
+      "before_opt": { "prefill_ms": 69.59, "prefill_stage1_ms": 52.46, "stage0_ms": 4.4816, "boundary_ms": 0.073, "stage1_ms": 0.9666, "lm_head_ms": 0.7251, "decode_ms_per_tok_median": 6.3424, "decode_tok_s": 157.67, "pass": true },
+      "after_opt": { "prefill_ms": 22.73, "prefill_stage1_ms": 5.0, "stage0_ms": 4.4757, "boundary_ms": 0.0621, "stage1_ms": 0.906, "lm_head_ms": 0.7138, "decode_ms_per_tok_median": 6.2146, "decode_tok_s": 160.91, "prefill_stage1_speedup": 10.492, "pass": true }
+    },
+    "qwen2_5_0_5b_instruct_q8_0_20_4_ctx64": {
+      "prior_commit_75eadbcb64": { "prefill_ms": 84.08, "prefill_stage1_ms": 73.39, "stage0_ms": 3.3103, "boundary_ms": 0.0458, "stage1_ms": 0.735, "lm_head_ms": 0.7254, "decode_ms_per_tok_median": 5.0322, "decode_tok_s": 198.72 },
+      "before_opt_today": { "prefill_ms": 82.75, "prefill_stage1_ms": 71.79, "stage0_ms": 3.3132, "boundary_ms": 0.0303, "stage1_ms": 0.7372, "lm_head_ms": 0.7294, "decode_ms_per_tok_median": 4.8757, "decode_tok_s": 205.10 },
+      "after_opt": { "prefill_ms": 12.84, "prefill_stage1_ms": 2.34, "stage0_ms": 3.3076, "boundary_ms": 0.0549, "stage1_ms": 0.6517, "lm_head_ms": 0.6912, "decode_ms_per_tok_median": 4.7453, "decode_tok_s": 210.73, "prefill_stage1_speedup_vs_today": 30.679, "pass": true }
+    },
+    "qwen2_5_0_5b_instruct_q8_0_21_3_ctx128": {
+      "prior_commit_75eadbcb64": { "prefill_ms": 66.21, "prefill_stage1_ms": 55.44, "stage0_ms": 3.4819, "boundary_ms": 0.0801, "stage1_ms": 0.5933, "lm_head_ms": 0.7298, "decode_ms_per_tok_median": 5.0853, "decode_tok_s": 196.65 },
+      "after_opt": { "prefill_ms": 13.05, "prefill_stage1_ms": 2.08, "stage0_ms": 3.4589, "boundary_ms": 0.0648, "stage1_ms": 0.5679, "lm_head_ms": 0.7135, "decode_ms_per_tok_median": 4.8571, "decode_tok_s": 205.88, "prefill_stage1_speedup_vs_75eadbcb64": 26.654, "pass": true }
+    }
+  },
+  "parity_vs_single_stage_b70": {
+    "note": "tools/hybrid/arcane_hybrid_run.cpp --verify-single-stage hardcodes rdevs[0] (Intel iGPU on this host), so a scratch-only build changing rdevs[0] to rdevs[1] verified directly against Intel Arc Pro B70 [0,n_layers).",
+    "generated_text_32_tok": " Paris. The capital of the United States is Washington, D.C. The capital of Japan is Tokyo. The capital of Brazil is Brasília. The capital of",
+    "runs": {
+      "qwen3_8b_hybrid_a_1_35_ctx64_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 0.0006651, "max_abs": 0.04005, "max_rel_L2": 0.001137, "lm_head_host_matches": 24, "lm_head_host_total": 24, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true },
+      "qwen3_8b_hybrid_b_gpu_35_1_ctx64_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 2.209e-07, "max_abs": 1.526e-05, "max_rel_L2": 6.595e-06, "lm_head_host_matches": 24, "lm_head_host_total": 24, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true },
+      "qwen3_8b_hybrid_b_gpu_2l_34_2_ctx128_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 8.589e-06, "max_abs": 0.0002937, "max_rel_L2": 2.810e-05, "lm_head_host_matches": 24, "lm_head_host_total": 24, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true },
+      "qwen3_8b_hybrid_b_host_lm_35_1_ctx64_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 2.209e-07, "max_abs": 1.526e-05, "max_rel_L2": 6.595e-06, "lm_head_host_matches": 0, "lm_head_host_total": 0, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true },
+      "qwen3_8b_hybrid_a_1_35_ctx64_s32": { "matched_tokens": 32, "total_tokens": 32, "exact_token_match": true },
+      "qwen3_8b_hybrid_b_gpu_35_1_ctx64_s32": { "matched_tokens": 32, "total_tokens": 32, "exact_token_match": true },
+      "qwen2_0_5b_q4_k_m_20_4_ctx64_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 3.839e-07, "max_abs": 3.052e-05, "max_rel_L2": 4.596e-07, "lm_head_host_matches": 24, "lm_head_host_total": 24, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true },
+      "qwen2_5_0_5b_q8_0_20_4_ctx64_s24": { "matched_tokens": 24, "total_tokens": 24, "exact_token_match": true, "rel_L2": 5.579e-07, "max_abs": 2.670e-05, "max_rel_L2": 0.0002861, "lm_head_host_matches": 24, "lm_head_host_total": 24, "quarantined": false, "teardown_ok": true, "unloaded": true, "pass": true }
+    }
+  },
+  "hygiene": {
+    "llama_server_pid_11556_running": true,
+    "llama_server_dedicated_vram_mib": 14726.6,
+    "orphans": 0,
+    "c_free_gib_after_download": 39.26
+  }
+}

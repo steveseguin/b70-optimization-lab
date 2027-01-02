@@ -1,0 +1,437 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/steveseguin/b70-optimization-lab/schemas/doctor-v2.schema.json",
+  "title": "b70 doctor --json v2 report",
+  "description": "Structured output schema for cli/b70_cli/hardware.py report_to_dict(run_doctor()) including additive Doctor v2 checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "os",
+    "glibc",
+    "gpus",
+    "b70_count",
+    "free_b70_cards",
+    "supported_arc_count",
+    "free_supported_arc_cards",
+    "sycl_runtime",
+    "level_zero",
+    "ram_gib",
+    "swap_gib",
+    "host_cache_env",
+    "ffmpeg",
+    "asr_helper",
+    "tts_helper",
+    "disk_free_gib",
+    "server_python",
+    "llama_server",
+    "ctxkeeper",
+    "warnings",
+    "fixes",
+    "checks_v2"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "os": {
+      "type": "string",
+      "minLength": 1
+    },
+    "glibc": {
+      "$ref": "#/$defs/glibcInfo"
+    },
+    "gpus": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/gpuInfo"
+      }
+    },
+    "b70_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_b70_cards": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "supported_arc_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_supported_arc_cards": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "sycl_runtime": {
+      "$ref": "#/$defs/syclRuntime"
+    },
+    "level_zero": {
+      "$ref": "#/$defs/levelZero"
+    },
+    "ram_gib": {
+      "$ref": "#/$defs/memoryGib"
+    },
+    "swap_gib": {
+      "$ref": "#/$defs/swapGib"
+    },
+    "host_cache_env": {
+      "$ref": "#/$defs/hostCacheEnv"
+    },
+    "ffmpeg": {
+      "$ref": "#/$defs/ffmpegInfo"
+    },
+    "asr_helper": {
+      "type": ["object", "null"]
+    },
+    "tts_helper": {
+      "type": ["object", "null"]
+    },
+    "disk_free_gib": {
+      "type": "number",
+      "minimum": 0
+    },
+    "server_python": {
+      "type": ["string", "null"]
+    },
+    "llama_server": {
+      "type": ["string", "null"]
+    },
+    "ctxkeeper": {
+      "type": ["string", "null"]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "fixes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "checks_v2": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/doctorCheckV2"
+      }
+    }
+  },
+  "$defs": {
+    "glibcInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "ok"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    },
+    "rebarInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aperture_bytes", "full_vram"],
+      "properties": {
+        "aperture_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "full_vram": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "gpuInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "pci_slot",
+        "vendor",
+        "device",
+        "name",
+        "is_b70",
+        "is_supported_arc",
+        "vram_gib",
+        "gpu_profile",
+        "xe_arch",
+        "chip",
+        "dpas",
+        "slm_bytes",
+        "subgroup_sizes",
+        "shared_memory",
+        "safe_vram_gib",
+        "p2p_expectation",
+        "build_target",
+        "busy",
+        "owner",
+        "rebar"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pci_slot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "device": {
+          "type": ["string", "null"]
+        },
+        "name": {
+          "type": "string"
+        },
+        "is_b70": {
+          "type": "boolean"
+        },
+        "is_supported_arc": {
+          "type": "boolean"
+        },
+        "vram_gib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gpu_profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "xe_arch": {
+          "type": "string"
+        },
+        "chip": {
+          "type": "string"
+        },
+        "dpas": {
+          "type": ["boolean", "null"]
+        },
+        "slm_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "subgroup_sizes": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "shared_memory": {
+          "type": "boolean"
+        },
+        "safe_vram_gib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p2p_expectation": {
+          "type": "string"
+        },
+        "build_target": {
+          "type": "string"
+        },
+        "busy": {
+          "type": "boolean"
+        },
+        "owner": {
+          "type": ["string", "null"]
+        },
+        "rebar": {
+          "$ref": "#/$defs/rebarInfo"
+        }
+      }
+    },
+    "syclRuntime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "path",
+        "provenance",
+        "selected_engine_root",
+        "selected_engine_error",
+        "selected_bundle_ok",
+        "selected_bundle_path",
+        "host_ok",
+        "host_path"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": ["string", "null"]
+        },
+        "provenance": {
+          "type": "string",
+          "enum": [
+            "selected_bundle",
+            "host_fallback",
+            "unselected_managed",
+            "missing",
+            "invalid_override"
+          ]
+        },
+        "selected_engine_root": {
+          "type": ["string", "null"]
+        },
+        "selected_engine_error": {
+          "type": ["string", "null"]
+        },
+        "selected_bundle_ok": {
+          "type": "boolean"
+        },
+        "selected_bundle_path": {
+          "type": ["string", "null"]
+        },
+        "host_ok": {
+          "type": "boolean"
+        },
+        "host_path": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "levelZero": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "loader", "intel_gpu", "neo_version"],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "loader": {
+          "type": ["string", "null"]
+        },
+        "intel_gpu": {
+          "type": ["string", "null"]
+        },
+        "neo_version": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "memoryGib": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "available"],
+      "properties": {
+        "total": {
+          "type": "number",
+          "minimum": 0
+        },
+        "available": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "swapGib": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "free"],
+      "properties": {
+        "total": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "free": {
+          "type": ["number", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "hostCacheEnv": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "b70_host_cache",
+        "b70_host_cache_mb",
+        "ink_snap",
+        "ink_snap_max_mb",
+        "inkling_effective_knob",
+        "inkling_effective_summary"
+      ],
+      "properties": {
+        "b70_host_cache": {
+          "type": ["string", "null"]
+        },
+        "b70_host_cache_mb": {
+          "type": ["string", "null"]
+        },
+        "ink_snap": {
+          "type": ["string", "null"]
+        },
+        "ink_snap_max_mb": {
+          "type": ["string", "null"]
+        },
+        "inkling_effective_knob": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inkling_effective_summary": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ffmpegInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "path", "ffprobe"],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": ["string", "null"]
+        },
+        "ffprobe": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "doctorCheckV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "summary", "remediation", "details"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pass", "warn", "fail", "skip"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

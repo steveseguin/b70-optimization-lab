@@ -508,12 +508,19 @@ _QWEN_CHATML_MACROS = r"""{%- macro render_content(content) -%}
 BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (issue #327 fallback; the model shipped none). -#}
 """ + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
 {%- if enable_thinking is none -%}
     {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}
 {%- elif enable_thinking -%}
     {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
 {%- else -%}
     {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+    {%- endfor -%}
 {%- endif -%}
 {{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
 {%- if tools -%}{{- '\n\n' ~ render_tools(tools) -}}{%- endif -%}
@@ -523,7 +530,11 @@ BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (iss
     {%- if role in ('system', 'user') -%}
         {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
     {%- elif role == 'assistant' -%}
-        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- else -%}
+            {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- endif -%}
         {{- '<|im_start|>assistant\n<think>' ~ (reasoning | trim) ~ '</think>' ~ (render_content(message.get('content')) | trim) -}}
         {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
         {{- '<|im_end|>\n' -}}
@@ -4247,6 +4258,8 @@ def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("preserve_thinking") is not None:
         return _parse_strict_bool(ctk["preserve_thinking"], "preserve_thinking")
+    if req.get("preserve_thinking") is not None:
+        return _parse_strict_bool(req["preserve_thinking"], "preserve_thinking")
     return True
 
 
@@ -15432,6 +15445,12 @@ def _ollama_chat_request(body: dict) -> dict:
         raise ChatRequestError("think must be a boolean or a thinking level string")
     if body.get("enable_thinking") is not None:
         req["enable_thinking"] = _parse_strict_bool(body["enable_thinking"], "enable_thinking")
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
+    elif options.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(options["preserve_thinking"], "preserve_thinking")
     if body.get("reasoning_effort") is not None:
         req["reasoning_effort"] = body["reasoning_effort"]
     elif options.get("reasoning_effort") is not None:
@@ -15635,6 +15654,10 @@ def _anthropic_chat_request(body: dict) -> dict:
         if kind not in ("enabled", "disabled", "adaptive"):
             raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
         req["enable_thinking"] = kind != "disabled"
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
     messages: list[dict] = []
     system = body.get("system")
     if system not in (None, "", []):
@@ -15875,7 +15898,7 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
         "temperature", "top_p", "top_k", "seed",
         "presence_penalty", "frequency_penalty",
         "max_slice_nums", "chat_template_kwargs",
-        "enable_thinking", "thinking", "think", "reasoning_effort",
+        "enable_thinking", "preserve_thinking", "thinking", "think", "reasoning_effort",
         "parallel_tool_calls", "stop", "stop_token_ids",
         "strict_tool_call_required",
     ):
@@ -20183,6 +20206,7 @@ def make_http_handler(
                         segs, _, _ = format_chat_segments(
                             arch_use, cnt_msgs, mname_use, enable_thinking=en_think,
                             reasoning_effort=norm_cnt.get("reasoning_effort"),
+                            preserve_thinking=_resolve_preserve_thinking(norm_cnt),
                             qwen35_chat_framing=framing_use or "preserve",
                         )
                         if tp_cnt is not None:
@@ -20220,6 +20244,7 @@ def make_http_handler(
                     segs, _, _ = format_chat_segments(
                         arch_use, prep_msgs, mname_use, enable_thinking=en_think,
                         reasoning_effort=req.get("reasoning_effort"),
+                        preserve_thinking=_resolve_preserve_thinking(req),
                         qwen35_chat_framing=framing_use or "preserve",
                     )
                     segs = tp_helper.segments(segs)
@@ -20582,6 +20607,7 @@ def make_http_handler(
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
+                            preserve_thinking=_resolve_preserve_thinking(req),
                             qwen35_chat_framing=qwen35_chat_framing,
                         )
                         if (eng.arch == "qwen3"
