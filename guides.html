@@ -267,7 +267,7 @@ b70 connect --write-dir ./arcane-connect-configs --model qwen3.5-4b --ctx 8k</co
     "messages":[{"role":"user","content":"What is 17 times 23?"}],
     "enable_thinking":false, "stream":false
   }'</code></pre>
-        <p>Read <code>choices[0].message.content</code>. For server-sent events, set <code>"stream":true</code> and add <code>-N</code> to curl. On Qwen4, replace <code>enable_thinking</code> with <code>"reasoning_effort":"high"</code> to choose effort. Qwen4 accepts <code>off</code>, <code>low</code>, <code>high</code> and <code>xhigh</code>. An explicit <code>enable_thinking:false</code> turns thinking off.</p>
+        <p>Read <code>choices[0].message.content</code>. For server-sent events, set <code>"stream":true</code> and add <code>-N</code> to curl. On Qwen4, replace <code>enable_thinking</code> with <code>"reasoning_effort":"high"</code> to choose effort (accepts <code>off</code>, <code>low</code>, <code>high</code>, and <code>xhigh</code>). On <code>Qwen3.8-27B</code>, valid values are <code>low</code>, <code>medium</code>, and <code>xhigh</code> (do not pass <code>high</code> or <code>off</code> — the template throws). An explicit <code>enable_thinking:false</code> turns thinking off on either model.</p>
 
         <h3 id="ollama">Ollama chat and generation</h3>
         <p>Use the server root as the Ollama base URL. Both routes stream newline-delimited JSON by default. These requests return a single JSON object each. Read <code>message.content</code> for chat and <code>response</code> for generation.</p>

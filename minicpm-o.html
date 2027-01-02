@@ -103,6 +103,10 @@
   .prose .related-grid a:hover span { color: var(--spot-ink-muted); }
   .code-box .copy-btn { font-size: 11px; min-height: 34px; line-height: 1.4; }
   .prose summary { padding-block: 10px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
+  .profile { margin: 14px 0; border: 2px solid var(--border-strong); padding: 12px 16px; background: var(--card); }
+  .profile[open] > summary { margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  kbd { display: inline-block; padding: 1px 6px; font: 700 12px var(--mono); border: 1px solid var(--border-strong); background: var(--card); color: var(--ink); }
+  .quick-check-line { margin: 12px 0 18px; font-size: 14.5px; line-height: 1.5; color: var(--muted); }
 
   @media (max-width: 860px) {
     .fact-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -160,30 +164,31 @@
 
   <section id="overview">
     <h2>What you get</h2>
-    <p>MiniCPM-o is four models working together, plus a voice generator. The weights are free to use under Apache-2.0.</p>
-    <ul>
-      <li><strong>5.12 FPS</strong> Balanced / <strong>2.72 FPS</strong> Lossless fresh full-detail 1080p E2E (FP16 KV; keep modes separate)</li>
-    </ul>
+    <p>MiniCPM-o is four parts working together — chat, vision, listening, and a natural voice — all free to use under Apache-2.0. On one Intel Arc Pro B70, it writes replies at <strong>~100 words/sec</strong> (over 25× faster than most people read) in <strong>Exact (also called Lossless)</strong> mode, and keeps up with live 1080p video at <strong>5.12 FPS Balanced / 2.72 FPS Lossless</strong>.</p>
+    <p class="quick-check-line"><strong>Can my PC run this?</strong> Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Esc</kbd> → <strong>Performance</strong> → <strong>GPU</strong> to check your graphics card, or run the <a href="can-my-pc-run-this.html">10-second offline PC checker</a>. Needs Linux + one 32 GB Intel Arc Pro B70 today (Windows 11 and other cards are not tested yet).</p>
 
     <div class="fact-grid" role="group" aria-label="MiniCPM-o 5.5 on one B70 at a glance">
+      <div class="fact"><b>~100 words/sec</b><span>average Exact writing speed (135.2 tok/s on 3 short prompts)</span></div>
+      <div class="fact"><b>5.12 / 2.72 FPS</b><span>fresh full-detail 1080p video (Balanced / Lossless, FP16 KV)</span></div>
       <div class="fact"><b>23.86 GiB</b><span>card memory with everything loaded, at 8K context</span></div>
-      <div class="fact"><b>135.2 tok/s</b><span>average Lossless writing speed on three short prompts</span></div>
-      <div class="fact"><b>2,893.7 tok/s</b><span>Lossless reading speed on an 8K prompt</span></div>
-      <div class="fact"><b>224 of 224</b><span>Lossless tokens match llama.cpp-omni on pictures and audio</span></div>
+      <div class="fact"><b>224 of 224</b><span>Exact tokens match the reference on pictures and audio</span></div>
     </div>
 
-    <div class="scroller wide" tabindex="0" role="region" aria-label="The parts of MiniCPM-o 5.5"><table class="data">
-      <thead><tr><th scope="col">Part</th><th scope="col">What it does</th><th scope="col">Files</th><th scope="col" class="num">Size on disk</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Thinker</th><td>Reads and writes the text</td><td><code>MiniCPM-o-5_5-Q4_K_M.gguf</code></td><td class="num">19.71 GiB</td></tr>
-        <tr><th scope="row">Vision</th><td>Looks at pictures (<code>minicpmo5</code>)</td><td>1 GGUF, F16</td><td class="num">1.03 GiB</td></tr>
-        <tr><th scope="row">Audio</th><td>Listens to sound (Whisper-medium)</td><td>1 GGUF, F16</td><td class="num">0.59 GiB</td></tr>
-        <tr><th scope="row">TTS talker</th><td>Turns the reply into speech codes (a small Llama)</td><td>2 GGUFs, F16, with the projector</td><td class="num">0.78 GiB</td></tr>
-        <tr><th scope="row">token2wav</th><td>Turns the codes into 24 kHz sound</td><td>5 GGUFs, F32</td><td class="num">0.85 GiB</td></tr>
-        <tr><th scope="row">Total</th><td></td><td>10 GGUFs</td><td class="num"><strong>22.97 GiB</strong></td></tr>
-      </tbody>
-    </table></div>
-    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage1-census-oracle.md">File list and checksums</a> · <a href="https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf">Weights on Hugging Face</a></p>
+    <details class="profile">
+      <summary>Model parts, file sizes &amp; checksums <small>· 10 files · 22.97 GiB total</small></summary>
+      <div class="scroller wide" tabindex="0" role="region" aria-label="The parts of MiniCPM-o 5.5"><table class="data">
+        <thead><tr><th scope="col">Part</th><th scope="col">What it does</th><th scope="col">Files</th><th scope="col" class="num">Size on disk</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Thinker</th><td>Reads and writes the text</td><td><code>MiniCPM-o-5_5-Q4_K_M.gguf</code></td><td class="num">19.71 GiB</td></tr>
+          <tr><th scope="row">Vision</th><td>Looks at pictures (<code>minicpmo5</code>)</td><td>1 GGUF, F16</td><td class="num">1.03 GiB</td></tr>
+          <tr><th scope="row">Audio</th><td>Listens to sound (Whisper-medium)</td><td>1 GGUF, F16</td><td class="num">0.59 GiB</td></tr>
+          <tr><th scope="row">TTS talker</th><td>Turns the reply into speech codes (a small Llama)</td><td>2 GGUFs, F16, with the projector</td><td class="num">0.78 GiB</td></tr>
+          <tr><th scope="row">token2wav</th><td>Turns the codes into 24 kHz sound</td><td>5 GGUFs, F32</td><td class="num">0.85 GiB</td></tr>
+          <tr><th scope="row">Total</th><td></td><td>10 GGUFs</td><td class="num"><strong>22.97 GiB</strong></td></tr>
+        </tbody>
+      </table></div>
+      <p>Lossless 8K prompt reading speed: <strong>2,893.7 tok/s</strong> (FP16 KV). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage1-census-oracle.md">File list and checksums</a> · <a href="https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf">Weights on Hugging Face</a></p>
+    </details>
   </section>
 
   <section id="run">

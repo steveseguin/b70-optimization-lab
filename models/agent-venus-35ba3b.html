@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5) — neural.download</title>
-<meta name="description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B–R10E/R10G Wave 5 Q4_K_M (152.92 tok/s lossless f16 8K, 144.73 / 2,851.5 PF balanced q8 8K, 154.92 lossless 32K, R10G sampled T=0.6 top_p=0.95 128.09 LL f16 / 143.84 Bal q8_0 8K, 152.16 lossless / 146.20 bal q8 at 64K ctx allocated, 19 ms live mmproj 224×224 BF16, R10D 18.6K cold NIAH @ 64K &amp; 128K allocated ctx load+recall EXACT PASS, R10E 5-turn 18.6K prefix cache 30.1–32.4× TTFT speedup / 174.9 tok/s JSON, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17, flat 2,944 MiB pagefile) and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
+<title>Agent-Venus-35BA3B on one Intel Arc Pro B70 — ~96 words/sec typical chat (up to ~115 lab) — neural.download</title>
+<meta name="description" content="Run Agent-Venus-35BA3B privately on one Intel Arc Pro B70: ~96 words/sec typical chat (128.09 tok/s T=0.6 sampled Lossless; up to 152.92 tok/s / ~115 words/sec in repeated-text T=0 lab test, 19 ms BF16 image encoding, 261.82 wide4 exact, R10B–R10G Wave 5) on Windows 11 Home Q4_K_M, plus Linux Wave 6B IQ2_S (118.05 tok/s Lossless, 13.54 GiB) and IQ2_XS (110.64 tok/s, 9-token smoke). Windows 11 IQ2_S remains N/A.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -17,69 +17,99 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/agent-venus-35ba3b.html">
-<meta property="og:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5)">
-<meta property="og:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B–R10E/R10G Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, R10G sampled T=0.6 128.09 LL f16 / 143.84 Bal q8_0 8K, 1,870.0 PF / 152.16 DC lossless 64K ctx, 2,749.9 PF / 146.20 DC balanced q8 64K ctx, 19 ms vision, R10D 18.6K cold NIAH @ 64K &amp; 128K allocated ctx load+recall EXACT PASS, R10E 30.1–32.4× TTFT prefix cache / 174.9 tok/s JSON, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
+<meta property="og:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — ~115 words/sec (Win11) / ~88 words/sec (Linux IQ2_S)">
+<meta property="og:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B–R10G Wave 5 Q4_K_M (152.92 tok/s Lossless 8K, 19 ms BF16 vision, 261.82 wide4 exact, T=0.6 sampled 128.09 LL / 143.84 Bal) and Linux Wave 6B IQ2_S (118.05 tok/s Lossless) / IQ2_XS (110.64 tok/s).">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: R10B Wave 5 Win11 Home Q4_K_M and TurinD8 Linux IQ2_XS — neural.download">
+<meta property="og:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: Win11 Home Q4_K_M and Linux IQ2_S / IQ2_XS — neural.download">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/agent-venus-35ba3b.html">
-<meta name="twitter:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 152.92 tok/s lossless 8K / 261.82 wide4 (R10B Wave 5)">
-<meta name="twitter:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R10B–R10E/R10G Wave 5 Q4_K_M (1,926.8 PF / 152.92 DC lossless 8K, R10G sampled T=0.6 128.09 LL f16 / 143.84 Bal q8_0 8K, 1,870.0 PF / 152.16 DC lossless 64K ctx, 2,749.9 PF / 146.20 DC balanced q8 64K ctx, 19 ms vision, R10D 18.6K cold NIAH @ 64K &amp; 128K allocated ctx load+recall EXACT PASS, R10E 30.1–32.4× TTFT prefix cache / 174.9 tok/s JSON, 175.10 wide2 / 261.82 wide4 exact, 0 uncorrectable WHEA 17) and TurinD8 Linux IQ2_XS (110.64 tok/s).">
+<meta name="twitter:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — ~115 words/sec (Win11) / ~88 words/sec (Linux IQ2_S)">
+<meta name="twitter:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Win11 Home Q4_K_M (152.92 tok/s Lossless 8K, T=0.6 128.09 LL / 143.84 Bal, 19 ms vision) and Linux Wave 6B IQ2_S (118.05 tok/s Lossless) / IQ2_XS (110.64 tok/s).">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: R10B Wave 5 Win11 Home Q4_K_M and TurinD8 Linux IQ2_XS — neural.download">
+<meta name="twitter:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: Win11 Home Q4_K_M and Linux IQ2_S / IQ2_XS — neural.download">
 <script type="application/ld+json">
-{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "description": "netprojects/Agent-Venus-35BA3B-GGUF measured on Dell T2 Windows 11 Home (R10B-R10E/R10G Wave 5 Q4_K_M archived incl. sampled T=0.6 top_p=0.95 128.09 LL f16 / 143.84 Bal q8_0 8K, 64K context, 19 ms live mmproj 224x224 BF16 vision, 18.6K cold NIAH @ 64K and 128K allocated ctx load+recall EXACT PASS, 5-turn 18.6K prefix cache 30.1-32.4x TTFT speedup, plus R8C/R8C-2 reference) and TurinD8 Linux (IQ2_XS) on 1× Intel Arc Pro B70, including /v1/fit PLE accounting fix and IQ2_S mixed gate/up backlog.", "url": "https://neural.download/models/agent-venus-35ba3b.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agent-Venus-35BA3B", "Intel Arc Pro B70", "Q4_K_M", "IQ2_XS", "local LLM inference"]}
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "description": "Beginner-first guide and verified lab receipts for netprojects/Agent-Venus-35BA3B-GGUF on 1x Intel Arc Pro B70: Dell T2 Windows 11 Home Q4_K_M (R10B-R10E/R10G Wave 5 incl. sampled T=0.6 128.09 LL / 143.84 Bal, 64K ctx, 19 ms BF16 vision, 18.6K cold NIAH, 5-turn prefix cache) and Linux Wave 6B IQ2_S (118.05 tok/s Lossless, 13.54 GiB) and TurinD8 IQ2_XS (110.64 tok/s). Windows 11 IQ2_S remains N/A.", "url": "https://neural.download/models/agent-venus-35ba3b.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agent-Venus-35BA3B", "Intel Arc Pro B70", "Q4_K_M", "IQ2_S", "IQ2_XS", "local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Qwen3.6 35B A3B", "item": "https://neural.download/models/qwen-35b.html"}, {"@type": "ListItem", "position": 4, "name": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "item": "https://neural.download/models/agent-venus-35ba3b.html"}]}
 </script>
 <link rel="stylesheet" href="../site.css">
 <style>
-  .profile { margin: 10px 0; border: 1px solid var(--line); padding: 10px 14px; background: var(--card); }
-  .profile summary { cursor: pointer; font-weight: 700; }
+  .profile { margin: 12px 0; border: 2px solid var(--border-strong); padding: 12px 16px; background: var(--card); }
+  .profile summary { cursor: pointer; font-weight: 800; color: var(--spot-dark); }
+  .profile summary:hover { color: var(--ink); }
   .profile small { color: var(--muted); font-weight: 400; }
+  .profile[open] > summary { margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
   .table-scroll { overflow-x: auto; }
+  .col.prose { max-width: 980px; }
+  .profile table.data, #package-page table.data { table-layout: auto; width: 100%; }
+  #package-page table.data th, #package-page table.data td { white-space: normal; vertical-align: top; overflow-wrap: break-word; }
+  #package-page table.data code { overflow-wrap: anywhere; word-break: break-word; }
+  #package-page table.data td.num, #package-page table.data th.num { white-space: nowrap; }
   .exact-values { margin: 12px 0; }
-  .chart { overflow-x: auto; }
+  .chart { overflow-x: auto; margin: 12px 0; padding: 12px 14px; border: 2px solid var(--border-strong); background: var(--card); }
+  .chart figcaption { margin-top: 8px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
   .graph-scroll-hint { display: none; }
   @media (max-width: 600px) {
-    .chart .short-plot text { font-size: 24px; }
-    .chart .dense-plot { min-width: 560px; }
-    .graph-scroll-hint { display: block; font-size: 12px; }
+    .chart .short-plot { min-width: 460px; }
+    .chart .dense-plot { min-width: 540px; }
+    .graph-scroll-hint { display: block; font-size: 12px; color: var(--muted); margin: 6px 0 0; }
   }
-  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 22px; padding: 14px 16px; border: 2px solid var(--border-strong); background: var(--card); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 20px; padding: 14px 16px; border: 2px solid var(--border-strong); background: var(--card); }
   .facts div { min-width: 0; }
   .facts dt { font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
   .facts dd { margin: 2px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
   .use-chip { display: inline-block; border: 1px solid var(--border-strong); padding: 1px 7px 0; font: 700 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; margin: 0 4px 4px 0; }
-  .placeholder { margin: 10px 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); color: var(--muted); }
-  .placeholder p { margin: 0; font-size: 13.5px; }
   .badge.todo { background: var(--surface); color: var(--muted); border-color: var(--muted); }
-  .missing { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--border-strong); background: var(--surface); }
+  .missing { margin: 12px 0 18px; padding: 12px 16px; border: 2px solid var(--border-strong); background: var(--surface); }
   .missing-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
-  .missing ul { margin: 0; padding-left: 18px; font-size: 13px; }
-  .limitations { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); }
+  .missing ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.5; }
+  .limitations { margin: 12px 0 18px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); }
   .limitations-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--ink); }
-  .limitations ul { margin: 0; padding-left: 18px; font-size: 13px; }
-  .measured { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 18px; margin: 8px 0 6px; }
+  .limitations ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.5; }
+  .measured { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 16px; margin: 8px 0 6px; }
   .measured .big { font: 900 44px/1 var(--display); color: var(--spot-dark); }
   .measured .unit { font: 700 13px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-  .scope { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
-  .scope-gloss { margin: 0 0 12px; color: var(--muted); font-size: 11.5px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 9px 12px; margin: 14px 0 22px; align-items: center; }
-  .actions .button { min-height: 36px; padding: 7px 12px; }
+  .scope { margin: 0 0 12px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .actions { display: flex; flex-wrap: wrap; gap: 9px 12px; margin: 16px 0 22px; align-items: center; }
+  .actions .button { min-height: 38px; padding: 8px 14px; }
   .copy-md { min-height: 36px; padding: 6px 10px; font-size: 11px; }
-  .hr-card { margin: 0 0 12px; }
-  .hr-bar-row { grid-template-columns: 108px 1fr 78px; }
-  @media (max-width: 520px) { .hr-bar-row { grid-template-columns: 92px 1fr 70px; } .measured .big { font-size: 36px; } }
-  table.data td.wrap-cell, table.data th.wrap-cell { white-space: normal; min-width: 180px; }
   .command-bar { display: flex; justify-content: flex-end; margin: 14px 0 -10px; }
+  .quick-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 16px 0 22px; }
+  .quick-card { padding: 13px 14px; border: 2px solid var(--border-strong); background: var(--card); }
+  .quick-card > strong { display: block; font: 700 10.5px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 4px; }
+  .quick-card span { display: block; font-size: 14.5px; line-height: 1.4; color: var(--ink); }
+  .steps-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 14px 0 18px; }
+  .step-card { padding: 15px 15px 14px; border: 2px solid var(--border-strong); background: var(--card); }
+  .step-num { display: inline-block; padding: 2px 8px; margin-bottom: 8px; background: var(--spot); color: var(--spot-ink); font: 800 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .step-card h3 { margin: 0 0 6px; font-size: 16px; line-height: 1.25; }
+  .step-card p { margin: 0; font-size: 14px; line-height: 1.5; color: var(--muted); }
+  .status-pill { display: inline-block; padding: 2px 7px; font: 700 10.5px var(--mono); text-transform: uppercase; letter-spacing: .04em; border: 1px solid var(--border-strong); white-space: nowrap; }
+  .status-pill.ok { background: var(--good-bg); color: var(--good); border-color: var(--good); }
+  .status-pill.na { background: var(--surface); color: var(--muted); border-color: var(--muted); }
+  .status-pill.exp { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+  kbd { display: inline-block; padding: 1px 6px; font: 700 12px var(--mono); border: 1px solid var(--border-strong); background: var(--card); color: var(--ink); }
+  table.data td.wrap-cell, table.data th.wrap-cell { white-space: normal; min-width: 170px; }
+  .disclosure-note { margin: 26px 0 8px; font: 700 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  @media (max-width: 720px) {
+    .quick-facts, .steps-grid { grid-template-columns: minmax(0, 1fr); }
+    .measured .big { font-size: 36px; }
+    #package-page table.stack { display: block; width: 100%; }
+    #package-page table.stack thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+    #package-page table.stack tbody, #package-page table.stack tr { display: block; width: 100%; }
+    #package-page table.stack tr { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+    #package-page table.stack tbody tr:last-child { border-bottom: 0; }
+    #package-page table.stack tbody th, #package-page table.stack tbody td { display: block; width: auto; min-width: 0; padding: 3px 0; border: 0; text-align: left; white-space: normal; }
+    #package-page table.stack tbody th { font-weight: 800; padding-bottom: 5px; }
+    #package-page table.stack tbody td[data-label]::before { content: attr(data-label) ": "; font: 700 10.5px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+    #package-page table.stack code { font-size: 11.5px; overflow-wrap: anywhere; }
+  }
 </style>
 </head>
 <body>
@@ -97,271 +127,401 @@
 
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / <a href="qwen-35b.html">Qwen3.6 35B A3B</a> / Agent-Venus-35BA3B</p>
-  <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · Windows 11 Home (R10B Wave 5) &amp; Linux</p>
+  <p class="eyebrow">Fast big chat &amp; screenshots · 1× Intel Arc Pro B70 · Windows 11 &amp; Linux verified</p>
   <h1>Agent-Venus-35BA3B on one Intel Arc Pro B70</h1>
-  <p><code>netprojects/Agent-Venus-35BA3B-GGUF</code> — <code>Q4_K_M</code> archived on Dell T2 Windows 11 Home (<code>R10B</code> Wave 5, <code>22/22 rc=0</code>; prior <code>R8C</code>/<code>R8C-2</code> reference retained) and <code>IQ2_XS</code> measured on <code>TurinD8</code> Linux.</p>
+  <p>A fast, smart assistant that chats, writes code, handles long documents, and reads screenshots privately on one 32 GB Intel Arc Pro B70 — about 24× faster than reading speed in typical chat on Windows 11.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="agent_venus_35ba3b" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="wide4" data-ml-measured="152.92" data-ml-quant-label="Q4_K_M (Win11 R10B Wave 5) / IQ2_XS (TurinD8)" data-ml-runtime-label="Arcane">
+<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="agent_venus_35ba3b" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="lossless-8k" data-ml-measured="152.92" data-ml-quant-label="Q4_K_M (Win11 R10B Wave 5) / IQ2_S (Linux Wave 6B) / IQ2_XS (TurinD8)" data-ml-runtime-label="Arcane">
 
-  <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
-  <div class="measured"><span class="big">152.92</span><span class="unit">tok/s lossless f16 8K (R10B Wave 5) · 261.82 wide4 exact</span></div>
-  <p class="scope">Dell T2 Windows 11 Home (<strong><code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5</strong>, <code>Q4_K_M</code>, <code>1× B70</code>; shared suite totals <code>R10B 22/22 rc=0</code>, <code>R10C 6/6 PASS</code>, <code>R10D 18/18 EXACT PASS</code>, <code>R10E 15/15 EXACT PASS</code>): <strong>1,926.8 PF (prefill) / 152.92 DC (decode)</strong> lossless <code>f16 8K</code>, <strong>2,851.5 PF / 144.73 DC</strong> balanced <code>q8_0 8K</code>, <strong>154.92 DC</strong> lossless <code>32K</code>, <code>R10G</code> <strong>sampled <code>T = 0.6, top_p = 0.95</code></strong> (3-run median, <code>3/3</code> distinct outputs, <code>8K</code>, bare <code>PATH</code>): <strong>128.09 DC</strong> lossless <code>f16</code> / <strong>143.84 DC</strong> balanced <code>q8_0</code>, <strong>1,870.0 PF / 152.16 DC</strong> lossless <code>f16 64K ctx</code> (allocated; <code>23.00 GiB</code>), <strong>2,749.9 PF / 146.20 DC</strong> balanced <code>q8_0 64K ctx</code> (allocated; <code>23.04 GiB</code>), <strong>19 ms</strong> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code>), <code>R10D</code> <strong><code>18.6K</code> cold NIAH @ <code>64K</code></strong> (<code>1,686–1,709 PF / 110.9–167 DC</code> LL <code>f16</code>; <code>2,597–2,647 PF / 104.6–162 DC</code> Bal <code>q8_0</code>) &amp; <strong><code>128K</code> allocated ctx load + recall</strong> (<code>1,689.8 PF / 91.3 DC</code> LL <code>f16</code>, <code>23.10 GiB</code>; <code>2,579.9 PF / 88.0 DC</code> Bal <code>q8_0</code>, <code>23.19 GiB</code>; not full-fill <code>128K</code> NIAH), <code>R10E</code> <strong>5-turn <code>18.6K</code> shared-doc prefix cache</strong> (<code>bal-q8</code>: Turn 1 <code>7,143.5 ms</code> → Turns 2–5 <code>220–237 ms</code>, <strong><code>30.1–32.4×</code></strong> TTFT speedup, Turn 5 structured JSON <strong><code>174.9 tok/s</code></strong>), <strong>175.10</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>261.82</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>131.13</strong> <code>s1 --chat mtp=2</code> (<code>113.88 mtp=0</code>), <strong>0 uncorrectable <code>WHEA 17</code></strong> (<code>6</code> corrected in R10B; <strong><code>0</code> delta in R10C–R10E</strong>; <code>4</code> correctable in R10G), flat <strong>2,944 MiB</strong> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B–R10G Wave 5 receipt</a>). Prior <code>R8C</code> ref: <code>165.56</code> LL 8K, <code>271.49</code> wide4, <code>20 ms</code> vision. Separate <code>TurinD8</code> Linux <code>IQ2_XS</code> run: <strong>110.64 tok/s</strong> (<strong>50%</strong> MTP accept, <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
+  <h2 id="measured">How fast does it write? <span class="badge lab">Lab-measured</span></h2>
+  <div class="measured"><span class="big">~96</span><span class="unit">words/sec · typical chat (Windows 11 Exact / Lossless · up to ~115 in repeated-text lab test)</span></div>
+  <p class="scope">About <strong>24× faster than most people read</strong> in normal creative chat — roughly 2 short paragraphs every second (and up to <strong>~115 words/sec</strong> in a repeated-text lab test). On Linux, the smaller compact version runs verified at <strong>~88 words/sec</strong> in Exact (also called Lossless) mode. Exact keeps full-precision working memory; Balanced allows small shortcuts — both stay separated inside the lab box below.</p>
+
+  <figure class="chart" aria-label="Reading speed comparison chart">
+    <svg class="short-plot" viewBox="0 0 680 158" width="100%" role="img" aria-label="Horizontal bar chart comparing typical reading speed of about 4 words per second against Agent-Venus-35BA3B compact Linux version at about 88 words per second and Windows 11 typical chat at about 96 words per second (up to about 115 in repeated-text lab test) on one Intel Arc Pro B70" xmlns="http://www.w3.org/2000/svg">
+      <text x="12" y="18" font-size="11.5" font-family="var(--mono)" fill="var(--muted)">Everyday speed (words/sec) · longer bar = faster replies</text>
+      <line x1="210" y1="30" x2="210" y2="128" stroke="var(--ink)" stroke-width="2"></line>
+      <line x1="210" y1="128" x2="550" y2="128" stroke="var(--line)" stroke-width="1"></line>
+
+      <text x="200" y="51" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Typical reading speed</text>
+      <rect x="210" y="37" width="10.5" height="20" fill="var(--muted)"><title>Typical adult reading speed: about 4 words/sec</title></rect>
+      <text x="230" y="51" font-size="12" font-family="var(--mono)" fill="var(--muted)">~4 words/sec</text>
+
+      <text x="200" y="83" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Compact (Linux)</text>
+      <rect x="210" y="69" width="230.2" height="20" fill="var(--s2)"><title>Agent-Venus-35BA3B compact IQ2_S on Linux 1x B70 (Wave 6B Exact, 128 tokens): about 88 words/sec (118.05 tok/s)</title></rect>
+      <text x="448" y="83" font-size="12" font-family="var(--mono)" fill="var(--ink)">~88 words/sec</text>
+
+      <text x="200" y="115" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Typical chat (Win11)</text>
+      <rect x="210" y="101" width="251.1" height="20" fill="var(--spot)"><title>Agent-Venus-35BA3B Q4_K_M on Windows 11 1x B70 (R10G T=0.6 sampled Exact): about 96 words/sec (128.09 tok/s; up to ~115 words/sec in repeated-text T=0 lab test)</title></rect>
+      <text x="469" y="115" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">~96 words/sec</text>
+
+      <text x="210" y="146" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+      <text x="340.8" y="146" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">50</text>
+      <text x="471.5" y="146" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">100</text>
+      <text x="550" y="146" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">130</text>
+    </svg>
+    <figcaption>Plain-English speed comparison on one Intel Arc Pro B70. Separate measurements for Exact vs Balanced, creative replies vs repeated tests, and multi-user runs live inside the collapsible receipt box below.</figcaption>
+  </figure>
+
+  <div class="quick-facts" aria-label="Plain-English summary">
+    <div class="quick-card">
+      <strong>What it is</strong>
+      <span>Smart all-around assistant built for agents, coding, long documents, and reading screenshots offline.</span>
+    </div>
+    <div class="quick-card">
+      <strong>Size &amp; setup</strong>
+      <span>Uses about <strong>23–25 GB</strong> of graphics memory on Windows 11 (standard 4-bit file), or <strong>~14 GB</strong> for the compact Linux option.</span>
+    </div>
+    <div class="quick-card">
+      <strong>What works today</strong>
+      <span><strong>Windows 11</strong> verified (text, long docs, 0.02 s image encoding at 224×224) and <strong>Linux</strong> compact editions verified.</span>
+    </div>
+  </div>
 
   <div class="actions">
-    <a class="button" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B–R10G receipt</a>
-    <a class="button secondary" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF">Hugging Face repo</a>
-    <a class="button secondary" href="../learn/windows-quickstart-ui.html">Win11 quick start &amp; /ui</a>
-    <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Agent-Venus-35BA3B%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
+    <a class="button" href="../can-my-pc-run-this.html">Check my PC (10 sec) →</a>
+    <a class="button secondary" href="#launch-details">Windows setup steps</a>
+    <a class="button secondary" href="index.html">Browse all models</a>
+    <a class="button secondary" href="#technical-receipts">Jump to lab receipts</a>
   </div>
 
-  <aside class="callout key" id="known-issues"><strong class="tag">Sizing &amp; backlog notes</strong>
-    <p><strong>1. <code>/v1/fit</code> host-mapped PLE accounting (fixed in <code>693e2373c0</code>):</strong> <code>GET /v1/fit</code> now separates host-mapped PLE/Engram bytes from GPU VRAM on <code>main</code>. On older pre-<code>693e2373c0</code> builds, still pass <code>--ple-vram=partial</code> explicitly.</p>
-    <p><strong>2. <code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> backlog:</strong> <code>IQ2_S</code> builds with mixed <code>gate</code> and <code>up</code> projection quantization types are not yet supported and remain on the engineering backlog (no speed claim published).</p>
-  </aside>
+  <h2 id="can-my-pc-run-this">Can my computer run this? (10-second check)</h2>
+  <p>On Windows, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Esc</kbd> → <strong>Performance</strong> → <strong>GPU</strong> and read the graphics card name in the top-right corner. You can also use the <a class="inline" href="../can-my-pc-run-this.html">offline 10-second PC checker</a>.</p>
 
-  <dl class="facts">
-    <div><dt>Model</dt><dd>Agent-Venus-35BA3B</dd></div>
-    <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a></dd></div>
-    <div><dt>Compression tested</dt><dd><code>Q4_K_M</code> (Win11 Home) · <code>IQ2_XS</code> (Linux)</dd></div>
-    <div><dt>Software</dt><dd>Arcane (<code>R10B</code> Wave 5 <code>ee42a70693</code> Win11 build; Linux build)</dd></div>
-    <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB</dd></div>
-    <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>TurinD8</code>)</dd></div>
-    <div><dt>Pinned Q4_K_M SHA-256</dt><dd><code>32.768 GiB</code> (35,184,587,584 B) · <code>874cf2eb…191e</code></dd></div>
-    <div><dt>Stability (Win11 R10B–R10E/R10G)</dt><dd><code>0</code> uncorrectable <code>WHEA 17</code> (<code>6</code> corrected R10B; <code>0</code> delta R10C–R10E; <code>4</code> correctable R10G) · flat <code>2,944 MiB</code> pagefile</dd></div>
-    <div><dt>Vision encode (R10C)</dt><dd><code>19 ms</code> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code> VRAM)</dd></div>
-    <div><dt>Good for</dt><dd><span class="use-chip">agents</span> <span class="use-chip">coding</span> <span class="use-chip">long context</span> <span class="use-chip">vision</span></dd></div>
-    <div><dt>Open backlog</dt><dd><code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> kernel (<code>ikc_iq_lut_ref</code>)</dd></div>
-    <div><dt>Public receipt archive</dt><dd>Win11: <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5</a> · Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md">Arch screen</a></dd></div>
-  </dl>
-
-  <div class="missing">
-    <p class="missing-tag">Remaining checks &amp; artifacts</p>
-    <ul>
-      <li><strong>Win11 <code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5 receipt archived:</strong> Full 9-tuple <code>Q4_K_M</code> results (<code>R10B</code> suite: <code>22/22 rc=0</code>), <code>R10C</code> <code>64K</code> context allocated &amp; live <code>19 ms</code> vision (<code>6/6 PASS</code>, <code>0</code> WHEA 17 delta), <code>R10D</code> <code>18/18 EXACT PASS</code> (<code>12/12</code> <code>18.6K</code> cold NIAH @ <code>64K</code> + <code>6/6</code> <code>128K</code> allocated ctx load + recall, <code>0</code> WHEA 17 delta across <code>~14.5</code> min), <code>R10E</code> <code>15/15 EXACT PASS</code> (5-turn <code>18.6K</code> shared-doc prefix cache @ <code>64K</code>: <code>7,143.5 ms → 220–237 ms</code>, <strong>30.1–32.4×</strong> TTFT speedup, Turn 5 JSON <code>174.9 tok/s</code>), and <strong><code>R10G</code> sampled decoding</strong> (<code>T = 0.6, top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs, <code>8K</code>, bare <code>PATH</code>: <strong>128.09 tok/s</strong> lossless <code>f16</code> / <strong>143.84 tok/s</strong> balanced <code>q8_0</code>; <code>0</code> uncorrectable / <code>4</code> correctable <code>WHEA 17</code>, closing the <code>T &gt; 0</code> sampled-generation gap) are committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
-      <li><code>TurinD8</code> Linux <code>IQ2_XS</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>12.55 GiB</code> VRAM), and the <code>qwen4exp</code> metadata/PLE screen is in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md"><code>agent-venus-663-intake-screen.md</code></a>.</li>
-      <li>The <code>/v1/fit</code> host-mapped PLE separation patch landed in <code>693e2373c0</code>; re-run <code>GET /v1/fit</code> on current <code>main</code> to verify preflight sizing.</li>
-      <li><code>IQ2_S</code> with mixed <code>gate</code>/<code>up</code> tensor formats remains in the backlog (<code>N/A</code>).</li>
-    </ul>
-  </div>
-
-  <div class="limitations">
-    <p class="limitations-tag">Measurement scope</p>
-    <ul>
-      <li>Do not compare <code>wide2</code>/<code>wide4</code> aggregate throughput (<strong>175.10</strong> / <strong>261.82 tok/s</strong>, <code>100% EXACT</code>) directly against single-stream (<code>s1</code>) decode numbers without dividing for per-stream context.</li>
-      <li>R10B used a fresh deterministic <code>3,148</code>-token repeated-ID stdin (<code>long3148.stdin.txt</code>) because R8C’s original <code>long.stdin.txt</code> was not retained, which can shift <code>mtp=2</code> acceptance slightly on <code>--serve</code> rows (e.g. Venus <code>ll-f16-8k</code> <code>152.92</code> vs R8C <code>165.56</code>). <code>s1 --chat</code> and <code>--wide-bench</code> prompts are identical to R8C.</li>
-      <li><code>IQ2_XS</code> (<strong>110.64 tok/s</strong>, <strong>50%</strong> MTP accept) was measured on <code>TurinD8</code> Linux, a different host and OS from Dell T2 Windows 11 Home <code>Q4_K_M</code>.</li>
-    </ul>
-  </div>
-
-  <h2 id="win11-r10b">Dell T2 Windows 11 Home · <code>Q4_K_M</code> (<code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5)</h2>
-  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Dell T2 Windows 11 Home R10B, R10C, R10D, and R10G Wave 5 Q4_K_M measurements" tabindex="0">
-    <table class="data">
-      <caption>Dell T2 Windows 11 Home <code>Q4_K_M</code> throughput measurements (<code>R10G</code> rows are sampled <code>T = 0.6, top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; <code>R10C</code> <code>64K</code> and <code>R10D</code> <code>128K</code> rows reflect allocated context load + recall — not full-fill <code>128K</code> NIAH; <code>R10D</code> cold NIAH rows filled <code>18.6K</code> tokens @ <code>64K</code> allocated ctx).</caption>
+  <div class="scroller" role="region" aria-label="Hardware compatibility table for Agent-Venus-35BA3B" tabindex="0">
+    <table class="data stack">
       <thead>
         <tr>
-          <th scope="col">Run / mode</th>
-          <th scope="col">KV / context</th>
-          <th scope="col" class="num">Prefill (tok/s)</th>
-          <th scope="col" class="num">Decode (tok/s)</th>
-          <th scope="col">vs R8C / exactness</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <th scope="row"><code>v-s1-chat-mtp2</code></th>
-          <td><code>f16</code> · <code>4K</code> · <code>lossless</code></td>
-          <td class="num">506.5</td>
-          <td class="num">131.13</td>
-          <td class="wrap-cell"><code>1.85 tok/st</code>, <code>42.4%</code> accept (<code>-2.9%</code> vs R8C <code>135.01</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-s1-chat-mtp0</code></th>
-          <td><code>f16</code> · <code>4K</code> · <code>lossless</code></td>
-          <td class="num">645.1</td>
-          <td class="num">113.88</td>
-          <td class="wrap-cell"><code>mtp=2</code> gain <code>+15.1%</code> (<code>-1.6%</code> vs R8C <code>115.77</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-ll-f16-8k</code> (<code>3,148t</code>)</th>
-          <td><code>f16</code> · <code>8K</code> · <code>lossless</code></td>
-          <td class="num">1,926.8</td>
-          <td class="num best">152.92</td>
-          <td class="wrap-cell"><code>+0.9%</code> PF / <code>-7.6%</code>* DC vs R8C (<code>23.50 GiB</code> VRAM; fresh <code>long3148</code> stdin).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-bal-f16-8k</code> (<code>3,148t</code>)</th>
-          <td><code>f16</code> · <code>8K</code> · <code>balanced</code></td>
-          <td class="num">2,796.8</td>
-          <td class="num">145.62</td>
-          <td class="wrap-cell"><code>+0.3%</code> PF / <code>+1.2%</code> DC vs R8C (keep separate from Lossless).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-bal-q8-8k</code> (<code>3,148t</code>)</th>
-          <td><code>q8_0</code> · <code>8K</code> · <code>balanced</code></td>
-          <td class="num best">2,851.5</td>
-          <td class="num">144.73</td>
-          <td class="wrap-cell"><code>+0.5%</code> PF / <code>-1.2%</code> DC vs R8C (<code>23.42 GiB</code> VRAM).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-ll-f16-32k</code> (<code>3,148t</code>)</th>
-          <td><code>f16</code> · <code>32K</code> · <code>lossless</code></td>
-          <td class="num">1,874.1</td>
-          <td class="num">154.92</td>
-          <td class="wrap-cell"><code>+1.3%</code> PF / <code>+0.6%</code> DC vs R8C (<code>22.94 GiB</code> VRAM).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-bal-q8-32k</code> (<code>3,148t</code>)</th>
-          <td><code>q8_0</code> · <code>32K</code> · <code>balanced</code></td>
-          <td class="num">2,761.8</td>
-          <td class="num">147.45</td>
-          <td class="wrap-cell"><code>+0.9%</code> PF / <code>-1.7%</code> DC vs R8C (<code>22.97 GiB</code> VRAM).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-wide2</code> aggregate</th>
-          <td><code>f16</code> · <code>2048×2</code> · <code>lossless</code></td>
-          <td class="num">108.5 agg</td>
-          <td class="num best">175.10 agg</td>
-          <td class="wrap-cell"><strong>130/130 EXACT</strong> (<code>+4.1%</code> PF / <code>-2.9%</code> DC vs R8C <code>180.29</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-wide4</code> aggregate</th>
-          <td><code>f16</code> · <code>2048×4</code> · <code>lossless</code></td>
-          <td class="num">196.1 agg</td>
-          <td class="num best">261.82 agg</td>
-          <td class="wrap-cell"><strong>260/260 EXACT</strong> (<code>+6.8%</code> PF / <code>-3.6%</code> DC vs R8C <code>271.49</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-ll-f16-8k</code> sampled (<code>R10G</code>)</th>
-          <td><code>f16</code> · <code>8K</code> · <code>lossless</code> · <code>T = 0.6</code></td>
-          <td class="num">—</td>
-          <td class="num">128.09</td>
-          <td class="wrap-cell"><code>top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; bare <code>PATH</code>, closes <code>T &gt; 0</code> gap (greedy R10B ref <code>152.92</code>; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10G</a>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-bal-q8-8k</code> sampled (<code>R10G</code>)</th>
-          <td><code>q8_0</code> · <code>8K</code> · <code>balanced</code> · <code>T = 0.6</code></td>
-          <td class="num">—</td>
-          <td class="num">143.84</td>
-          <td class="wrap-cell"><code>top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; bare <code>PATH</code> (greedy R10B ref <code>144.73</code>; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10G</a>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-ll-f16-64k</code> (R10C, ctx alloc.)</th>
-          <td><code>f16</code> · <code>64K ctx</code> · <code>lossless</code></td>
-          <td class="num">1,870.0</td>
-          <td class="num">152.16</td>
-          <td class="wrap-cell"><code>23.00 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>154.92</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>v-bal-q8-64k</code> (R10C, ctx alloc.)</th>
-          <td><code>q8_0</code> · <code>64K ctx</code> · <code>balanced</code></td>
-          <td class="num">2,749.9</td>
-          <td class="num">146.20</td>
-          <td class="wrap-cell"><code>23.04 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>147.45</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>18.6K</code> cold NIAH @ <code>64K</code> (R10D)</th>
-          <td><code>f16</code> · <code>64K ctx</code> · <code>lossless</code></td>
-          <td class="num">1,686–1,709</td>
-          <td class="num">110.9–167</td>
-          <td class="wrap-cell"><strong>EXACT PASS</strong> (cold NIAH retrieval; R10D <code>WHEA 17 DELTA = 0</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>18.6K</code> cold NIAH @ <code>64K</code> (R10D)</th>
-          <td><code>q8_0</code> · <code>64K ctx</code> · <code>balanced</code></td>
-          <td class="num">2,597–2,647</td>
-          <td class="num">104.6–162</td>
-          <td class="wrap-cell"><strong>EXACT PASS</strong> (cold NIAH retrieval; R10D <code>WHEA 17 DELTA = 0</code>).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>128K ctx</code> load + recall (R10D)</th>
-          <td><code>f16</code> · <code>128K ctx</code> · <code>lossless</code></td>
-          <td class="num">1,689.8</td>
-          <td class="num">91.3</td>
-          <td class="wrap-cell"><strong>EXACT PASS</strong> — <code>23.10 GiB</code> VRAM (allocated ctx load + recall, not full-fill <code>128K</code> NIAH).</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>128K ctx</code> load + recall (R10D)</th>
-          <td><code>q8_0</code> · <code>128K ctx</code> · <code>balanced</code></td>
-          <td class="num">2,579.9</td>
-          <td class="num">88.0</td>
-          <td class="wrap-cell"><strong>EXACT PASS</strong> — <code>23.19 GiB</code> VRAM (allocated ctx load + recall, not full-fill <code>128K</code> NIAH).</td>
-        </tr>
-      </tbody>
-    </table>
-  </div>
-  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B live vision and Windows stability summary" tabindex="0">
-    <table class="data">
-      <caption>Live vision &amp; host stability (<code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5)</caption>
-      <thead>
-        <tr>
-          <th scope="col">Check</th>
-          <th scope="col">Config</th>
-          <th scope="col">Measured result</th>
+          <th scope="col">Your graphics card</th>
+          <th scope="col">Status</th>
+          <th scope="col">Everyday speed</th>
           <th scope="col">Notes</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <th scope="row"><code>mmproj 224×224</code> (R10C)</th>
-          <td><code>BF16</code> live vision</td>
-          <td><strong>19 ms</strong> encode (<code>24.62 GiB</code> VRAM)</td>
-          <td class="wrap-cell">Prior R8C reference was <code>20 ms</code>.</td>
+          <th scope="row" class="wrap-cell">Intel Arc Pro B70 (32 GB) — Windows 11 (standard)</th>
+          <td data-label="Status"><span class="status-pill ok">Verified</span></td>
+          <td data-label="Everyday speed"><strong>~96 words/sec</strong> (up to ~115 lab)</td>
+          <td data-label="Notes" class="wrap-cell">Long docs, 5-turn memory reuse, and 0.02 s image encoding (224×224) verified on 1 card.</td>
         </tr>
         <tr>
-          <th scope="row">5-turn <code>18.6K</code> prefix cache (R10E)</th>
-          <td><code>bal-q8</code> @ <code>64K ctx</code></td>
-          <td><strong>220–237 ms</strong> TTFT (Turns 2–5)</td>
-          <td class="wrap-cell"><strong>EXACT PASS</strong> — Turn 1 <code>7,143.5 ms</code> (<strong>30.1–32.4×</strong> speedup); Turn 5 structured JSON <strong><code>174.9 tok/s</code></strong> decode.</td>
+          <th scope="row" class="wrap-cell">Intel Arc Pro B70 (32 GB) — Linux (compact)</th>
+          <td data-label="Status"><span class="status-pill ok">Verified</span></td>
+          <td data-label="Everyday speed"><strong>~88 words/sec</strong></td>
+          <td data-label="Notes" class="wrap-cell">128-token Exact run verified on 1 card (separate 9-token smoke test noted in lab box).</td>
         </tr>
         <tr>
-          <th scope="row">Windows stability</th>
-          <td><code>R10B</code> (<code>22/22</code>) / <code>R10C</code> (<code>6/6</code>) / <code>R10D</code> (<code>18/18</code>) / <code>R10E</code> (<code>15/15</code>) / <code>R10G</code></td>
-          <td><strong>0 uncorrectable <code>WHEA 17</code></strong></td>
-          <td class="wrap-cell"><code>6</code> corrected in R10B (<code>UncorrectableErrorStatus=0x0</code>), <code>0</code> delta in R10C–R10E, <code>4</code> correctable in R10G; flat <code>2,944 MiB</code> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">receipt</a>).</td>
+          <th scope="row" class="wrap-cell">Intel Arc Pro B70 (32 GB) — Windows 11 (compact)</th>
+          <td data-label="Status"><span class="status-pill na">Not tested</span></td>
+          <td data-label="Everyday speed" class="muted">N/A</td>
+          <td data-label="Notes" class="wrap-cell">Compact version not tested on Windows 11 yet.</td>
+        </tr>
+        <tr>
+          <th scope="row" class="wrap-cell">Intel Arc B580 / Pro B50 / Pro B60 / Pro B65 Super</th>
+          <td data-label="Status"><span class="status-pill na">Not tested</span></td>
+          <td data-label="Everyday speed" class="muted">N/A</td>
+          <td data-label="Notes" class="wrap-cell">Not tested on these cards yet. <a class="inline" href="../learn/intel-b580-b50-b60-testing.html">Help test safely</a>.</td>
+        </tr>
+        <tr>
+          <th scope="row" class="wrap-cell">Apple Mac, NVIDIA, or AMD</th>
+          <td data-label="Status"><span class="status-pill na">Not supported</span></td>
+          <td data-label="Everyday speed" class="muted">N/A</td>
+          <td data-label="Notes" class="wrap-cell">Not supported as a single-card Arcane setup. <a class="inline" href="../learn/hybrid-multi-gpu-p2p.html">Experimental hybrid notes</a>.</td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <h2 id="linux-turind8"><code>TurinD8</code> Linux · <code>IQ2_XS</code></h2>
-  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B TurinD8 Linux IQ2_XS measurements" tabindex="0">
-    <table class="data">
-      <thead>
-        <tr>
-          <th scope="col">Quant</th>
-          <th scope="col">Host / OS</th>
-          <th scope="col" class="num">Decode (tok/s)</th>
-          <th scope="col" class="num">MTP accept</th>
-          <th scope="col">Notes</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <th scope="row"><code>IQ2_XS</code></th>
-          <td><code>TurinD8</code> Linux (1× B70)</td>
-          <td class="num best">110.64</td>
-          <td class="num">50%</td>
-          <td class="wrap-cell">Measured with MTP enabled; 50% draft acceptance.</td>
-        </tr>
-        <tr>
-          <th scope="row"><code>IQ2_S</code> (mixed <code>gate</code>/<code>up</code>)</th>
-          <td>Backlog</td>
-          <td class="num muted">N/A</td>
-          <td class="num muted">N/A</td>
-          <td class="wrap-cell">Mixed <code>gate</code>/<code>up</code> projection quantization support is on the backlog.</td>
-        </tr>
-      </tbody>
-    </table>
+  <h2 id="get-started">3 simple steps to get started</h2>
+  <div class="steps-grid">
+    <div class="step-card">
+      <span class="step-num">Step 1</span>
+      <h3>Check your card</h3>
+      <p>Use the 10-second check above (or the <a class="inline" href="../can-my-pc-run-this.html">PC checker</a>) to confirm you have an Intel Arc Pro B70 with 16 GB+ system RAM.</p>
+    </div>
+    <div class="step-card">
+      <span class="step-num">Step 2</span>
+      <h3>Get Arcane &amp; the model</h3>
+      <p>Open the <a class="inline" href="../learn/windows-quickstart-ui.html">Windows 11 quick start</a> (or Linux CLI), download the verified file from Hugging Face, and check its file fingerprint.</p>
+    </div>
+    <div class="step-card">
+      <span class="step-num">Step 3</span>
+      <h3>Start chatting offline</h3>
+      <p>Launch using the command box below and open your local browser page to chat, ask about long documents, or drop in a screenshot.</p>
+    </div>
   </div>
 
-  <details class="profile" open>
-    <summary>Decode throughput comparison · Win11 Home <code>Q4_K_M</code> (<code>R10B</code> Wave 5) &amp; TurinD8 Linux <code>IQ2_XS</code> <small>· 1× B70</small></summary>
+  <p class="disclosure-note">Optional deep-dive · open only if you want terminal commands, exact modes, or lab proof</p>
+
+  <details class="profile" id="launch-details">
+    <summary>Show Windows 11 launch command <small>· quick launch note</small></summary>
+    <h2 id="launch">Quick launch note</h2>
+    <p><code>--ple-vram=partial</code> is only needed on older pre-<code>693e2373c0</code> builds or explicit PLE placement tests. Replace the model path with your verified local <code>Q4_K_M</code> GGUF file:</p>
+    <div class="command-bar"><button type="button" class="copy-md" data-copy-target="cmd-venus-win11" aria-label="Copy Agent-Venus launch command" aria-live="polite">Copy command</button></div>
+    <pre class="command"><code id="cmd-venus-win11">.\arcane-serve.cmd `
+  --model C:\Models\agent-venus-35ba3b\&lt;Q4_K_M-file&gt;.gguf `
+  --mode lossless --kv f16 --ctx 8192 --port 8001</code></pre>
+    <p class="scope">Confirm exact GGUF filenames and SHA-256 checksums from <a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a> before running.</p>
+  </details>
+
+  <details class="profile" id="technical-receipts">
+    <summary>Technical details &amp; lab receipts (<code>R10B–R10G</code> Wave 5, Wave 6B &amp; Phase 4C) <small>· 1× Arc Pro B70</small></summary>
+    <p class="scope">Dell T2 Windows 11 Home (<strong><code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5</strong>, <code>Q4_K_M</code>, <code>1× B70</code>; shared suite totals <code>R10B 22/22 rc=0</code>, <code>R10C 6/6 PASS</code>, <code>R10D 18/18 EXACT PASS</code>, <code>R10E 15/15 EXACT PASS</code>): <strong>1,926.8 PF / 152.92 DC</strong> Lossless <code>f16 8K</code> (<code>T=0</code>), <strong>2,851.5 PF / 144.73 DC</strong> Balanced <code>q8_0 8K</code> (<code>T=0</code>), <strong>154.92 DC</strong> Lossless <code>32K</code>, <code>R10G</code> <strong>sampled <code>T = 0.6, top_p = 0.95</code></strong> (3-run median, <code>3/3</code> distinct outputs, <code>8K</code>, bare <code>PATH</code>): <strong>128.09 DC</strong> Lossless <code>f16</code> / <strong>143.84 DC</strong> Balanced <code>q8_0</code>, <strong>1,870.0 PF / 152.16 DC</strong> Lossless <code>f16 64K ctx</code> (allocated; <code>23.00 GiB</code>), <strong>2,749.9 PF / 146.20 DC</strong> Balanced <code>q8_0 64K ctx</code> (allocated; <code>23.04 GiB</code>), <strong>19 ms</strong> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code>), <code>R10D</code> <strong><code>18.6K</code> cold NIAH @ <code>64K</code></strong> &amp; <strong><code>128K</code> allocated ctx load + recall</strong>, <code>R10E</code> <strong>5-turn <code>18.6K</code> prefix cache</strong> (<strong><code>30.1–32.4×</code></strong> TTFT speedup, Turn 5 JSON <strong><code>174.9 tok/s</code></strong>), <strong>175.10</strong> <code>wide2</code> (<code>130/130 EXACT</code>) &amp; <strong>261.82</strong> <code>wide4</code> (<code>260/260 EXACT</code>), <strong>131.13</strong> <code>s1 --chat mtp=2</code> (<code>113.88 mtp=0</code>), <strong>0 uncorrectable <code>WHEA 17</code></strong>, flat <strong>2,944 MiB</strong> pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B–R10G Wave 5 receipt</a>). Prior <code>R8C</code> ref: <code>165.56</code> LL 8K, <code>271.49</code> wide4, <code>20 ms</code> vision. Linux <code>1× B70</code> Wave 6B <code>IQ2_S</code>: <strong>118.05 tok/s Lossless</strong> (<code>13.54 GiB</code>, <code>mtp=2</code>, <code>51.6%</code> accept; <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B receipt</a>). Linux <code>TurinD8</code> <code>IQ2_XS</code>: <strong>110.64 tok/s</strong> (<strong>50%</strong> MTP accept, <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
+
+    <aside class="callout key" id="known-issues"><strong class="tag">Sizing &amp; IQ2_S verification notes</strong>
+      <p><strong>1. <code>/v1/fit</code> host-mapped PLE accounting (fixed in <code>693e2373c0</code>):</strong> <code>GET /v1/fit</code> now separates host-mapped PLE/Engram bytes from GPU VRAM on <code>main</code>. On older pre-<code>693e2373c0</code> builds, still pass <code>--ple-vram=partial</code> explicitly.</p>
+      <p><strong>2. <code>IQ2_S</code> (Linux Wave 6B verified; Win11 pending):</strong> On Linux <code>1× B70</code> (commit <code>54ce0c7b92</code>, <code>B70_IQ_MOE_FAST</code> default on), <code>IQ2_S</code> runs at <strong><code>118.05 tok/s</code> Lossless</strong> (<code>13.54 GiB</code> VRAM, <code>mtp=2</code>, <code>51.6%</code> accept — <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B receipt</a>). Wave 11 also confirmed <code>ARC_WIDE_SPLITK_LOSSLESS</code> is inert on <code>qwen4exp</code> (<code>0.9997×</code>, <code>260/260 EXACT</code> — <a class="inline" href="../results/wave11-qwen4-splitk-audit-k2-h4-k10-loomkv-fp16-aot-steve-b70s.md">Wave 11 receipt</a>). Windows 11 <code>IQ2_S</code> remains <strong><code>N/A</code></strong> until tested.</p>
+    </aside>
+
+    <dl class="facts">
+      <div><dt>Model</dt><dd>Agent-Venus-35BA3B</dd></div>
+      <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a></dd></div>
+      <div><dt>Compression tested</dt><dd><code>Q4_K_M</code> (Win11 Home) · <code>IQ2_S</code> &amp; <code>IQ2_XS</code> (Linux)</dd></div>
+      <div><dt>Software</dt><dd>Arcane (<code>R10B</code> Wave 5 <code>ee42a70693</code> Win11; Wave 6B <code>54ce0c7b92</code> &amp; Phase 4C Linux)</dd></div>
+      <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB</dd></div>
+      <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>steve-b70s</code> / <code>TurinD8</code>)</dd></div>
+      <div><dt>Pinned Q4_K_M SHA-256</dt><dd><code>32.768 GiB</code> (35,184,587,584 B) · <code>874cf2eb…191e</code></dd></div>
+      <div><dt>Stability (Win11 R10B–R10E/R10G)</dt><dd><code>0</code> uncorrectable <code>WHEA 17</code> (<code>6</code> corrected R10B; <code>0</code> delta R10C–R10E; <code>4</code> correctable R10G) · flat <code>2,944 MiB</code> pagefile</dd></div>
+      <div><dt>Vision encode (R10C)</dt><dd><code>19 ms</code> live <code>mmproj 224×224</code> (<code>BF16</code>, <code>24.62 GiB</code> VRAM)</dd></div>
+      <div><dt>Good for</dt><dd><span class="use-chip">agents</span> <span class="use-chip">coding</span> <span class="use-chip">long context</span> <span class="use-chip">vision</span></dd></div>
+      <div><dt>Win11 IQ2_S status</dt><dd><code>N/A</code> (not yet tested on Windows 11)</dd></div>
+      <div><dt>Public receipt archive</dt><dd>Win11: <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5</a> · Linux: <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md">Arch screen</a></dd></div>
+    </dl>
+
+    <div class="missing">
+      <p class="missing-tag">Remaining checks &amp; artifacts</p>
+      <ul>
+        <li><strong>Win11 <code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5 receipt archived:</strong> Full 9-tuple <code>Q4_K_M</code> results (<code>R10B</code> suite: <code>22/22 rc=0</code>), <code>R10C</code> <code>64K</code> context allocated &amp; live <code>19 ms</code> vision (<code>6/6 PASS</code>, <code>0</code> WHEA 17 delta), <code>R10D</code> <code>18/18 EXACT PASS</code> (<code>12/12</code> <code>18.6K</code> cold NIAH @ <code>64K</code> + <code>6/6</code> <code>128K</code> allocated ctx load + recall, <code>0</code> WHEA 17 delta across <code>~14.5</code> min), <code>R10E</code> <code>15/15 EXACT PASS</code> (5-turn <code>18.6K</code> shared-doc prefix cache @ <code>64K</code>: <code>7,143.5 ms → 220–237 ms</code>, <strong>30.1–32.4×</strong> TTFT speedup, Turn 5 JSON <code>174.9 tok/s</code>), and <strong><code>R10G</code> sampled decoding</strong> (<code>T = 0.6, top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs, <code>8K</code>, bare <code>PATH</code>: <strong>128.09 tok/s</strong> Lossless <code>f16</code> / <strong>143.84 tok/s</strong> Balanced <code>q8_0</code>; <code>0</code> uncorrectable / <code>4</code> correctable <code>WHEA 17</code>, closing the <code>T &gt; 0</code> gap) are committed in <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>.</li>
+        <li>Linux <code>IQ2_S</code> verified in Wave 6B (<strong><code>118.05 tok/s</code> Lossless</strong>, <code>13.54 GiB</code> VRAM, <code>mtp=2</code>, <code>51.6%</code> accept — <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B receipt</a>); Windows 11 <code>IQ2_S</code> remains <code>N/A</code>.</li>
+        <li><code>TurinD8</code> Linux <code>IQ2_XS</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>12.55 GiB</code> VRAM), and the <code>qwen4exp</code> metadata/PLE screen is in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md"><code>agent-venus-663-intake-screen.md</code></a>.</li>
+        <li>The <code>/v1/fit</code> host-mapped PLE separation patch landed in <code>693e2373c0</code>; re-run <code>GET /v1/fit</code> on current <code>main</code> to verify preflight sizing.</li>
+      </ul>
+    </div>
+
+    <div class="limitations">
+      <p class="limitations-tag">Measurement scope</p>
+      <ul>
+        <li>Keep <strong>Lossless</strong> vs <strong>Balanced</strong>, greedy <strong><code>T = 0</code></strong> vs sampled <strong><code>T &gt; 0</code></strong> (<code>T = 0.6, top_p = 0.95</code>), and <code>wide2</code>/<code>wide4</code> aggregate throughput (<strong>175.10</strong> / <strong>261.82 tok/s</strong>, <code>100% EXACT</code>) strictly separate from single-stream (<code>s1</code>) decode numbers.</li>
+        <li>R10B used a fresh deterministic <code>3,148</code>-token repeated-ID stdin (<code>long3148.stdin.txt</code>) because R8C’s original <code>long.stdin.txt</code> was not retained, which can shift <code>mtp=2</code> acceptance slightly on <code>--serve</code> rows (e.g. Venus <code>ll-f16-8k</code> <code>152.92</code> vs R8C <code>165.56</code>). <code>s1 --chat</code> and <code>--wide-bench</code> prompts are identical to R8C.</li>
+        <li>Linux <code>IQ2_S</code> (<strong>118.05 tok/s</strong> Lossless, <code>steve-b70s</code>) and <code>IQ2_XS</code> (<strong>110.64 tok/s</strong>, <code>TurinD8</code>) were measured on different hosts and OS from Dell T2 Windows 11 Home <code>Q4_K_M</code>.</li>
+      </ul>
+    </div>
+
+    <h2 id="win11-r10b">Dell T2 Windows 11 Home · <code>Q4_K_M</code> (<code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5)</h2>
+    <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Dell T2 Windows 11 Home R10B, R10C, R10D, and R10G Wave 5 Q4_K_M measurements" tabindex="0">
+      <table class="data stack">
+        <caption>Dell T2 Windows 11 Home <code>Q4_K_M</code> throughput measurements (<code>R10G</code> rows are sampled <code>T = 0.6, top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; <code>R10C</code> <code>64K</code> and <code>R10D</code> <code>128K</code> rows reflect allocated context load + recall — not full-fill <code>128K</code> NIAH; <code>R10D</code> cold NIAH rows filled <code>18.6K</code> tokens @ <code>64K</code> allocated ctx).</caption>
+        <thead>
+          <tr>
+            <th scope="col">Run / mode</th>
+            <th scope="col">KV / context</th>
+            <th scope="col" class="num">Prefill (tok/s)</th>
+            <th scope="col" class="num">Decode (tok/s)</th>
+            <th scope="col">vs R8C / exactness</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row"><code>v-s1-chat-mtp2</code></th>
+            <td data-label="KV / context"><code>f16</code> · <code>4K</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">506.5</td>
+            <td data-label="Decode (tok/s)" class="num">131.13</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>1.85 tok/st</code>, <code>42.4%</code> accept (<code>-2.9%</code> vs R8C <code>135.01</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-s1-chat-mtp0</code></th>
+            <td data-label="KV / context"><code>f16</code> · <code>4K</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">645.1</td>
+            <td data-label="Decode (tok/s)" class="num">113.88</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>mtp=2</code> gain <code>+15.1%</code> (<code>-1.6%</code> vs R8C <code>115.77</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-ll-f16-8k</code> (<code>3,148t</code>, <code>T=0</code>)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>8K</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">1,926.8</td>
+            <td data-label="Decode (tok/s)" class="num best">152.92</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>+0.9%</code> PF / <code>-7.6%</code>* DC vs R8C (<code>23.50 GiB</code> VRAM; fresh <code>long3148</code> stdin).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-bal-f16-8k</code> (<code>3,148t</code>, <code>T=0</code>)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>8K</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num">2,796.8</td>
+            <td data-label="Decode (tok/s)" class="num">145.62</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>+0.3%</code> PF / <code>+1.2%</code> DC vs R8C (keep separate from Lossless).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-bal-q8-8k</code> (<code>3,148t</code>, <code>T=0</code>)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>8K</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num best">2,851.5</td>
+            <td data-label="Decode (tok/s)" class="num">144.73</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>+0.5%</code> PF / <code>-1.2%</code> DC vs R8C (<code>23.42 GiB</code> VRAM).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-ll-f16-32k</code> (<code>3,148t</code>, <code>T=0</code>)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>32K</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">1,874.1</td>
+            <td data-label="Decode (tok/s)" class="num">154.92</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>+1.3%</code> PF / <code>+0.6%</code> DC vs R8C (<code>22.94 GiB</code> VRAM).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-bal-q8-32k</code> (<code>3,148t</code>, <code>T=0</code>)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>32K</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num">2,761.8</td>
+            <td data-label="Decode (tok/s)" class="num">147.45</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>+0.9%</code> PF / <code>-1.7%</code> DC vs R8C (<code>22.97 GiB</code> VRAM).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-wide2</code> aggregate</th>
+            <td data-label="KV / context"><code>f16</code> · <code>2048×2</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">108.5 agg</td>
+            <td data-label="Decode (tok/s)" class="num best">175.10 agg</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>130/130 EXACT</strong> (<code>+4.1%</code> PF / <code>-2.9%</code> DC vs R8C <code>180.29</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-wide4</code> aggregate</th>
+            <td data-label="KV / context"><code>f16</code> · <code>2048×4</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">196.1 agg</td>
+            <td data-label="Decode (tok/s)" class="num best">261.82 agg</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>260/260 EXACT</strong> (<code>+6.8%</code> PF / <code>-3.6%</code> DC vs R8C <code>271.49</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-ll-f16-8k</code> sampled (<code>R10G</code>, <code>T&gt;0</code>)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>8K</code> · <code>lossless</code> · <code>T = 0.6</code></td>
+            <td data-label="Prefill (tok/s)" class="num">—</td>
+            <td data-label="Decode (tok/s)" class="num">128.09</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; bare <code>PATH</code> (greedy R10B ref <code>152.92</code>; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10G</a>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-bal-q8-8k</code> sampled (<code>R10G</code>, <code>T&gt;0</code>)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>8K</code> · <code>balanced</code> · <code>T = 0.6</code></td>
+            <td data-label="Prefill (tok/s)" class="num">—</td>
+            <td data-label="Decode (tok/s)" class="num">143.84</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>top_p = 0.95</code>, 3-run median, <code>3/3</code> distinct outputs; bare <code>PATH</code> (greedy R10B ref <code>144.73</code>; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10G</a>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-ll-f16-64k</code> (R10C, ctx alloc.)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>64K ctx</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">1,870.0</td>
+            <td data-label="Decode (tok/s)" class="num">152.16</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>23.00 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>154.92</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>v-bal-q8-64k</code> (R10C, ctx alloc.)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>64K ctx</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num">2,749.9</td>
+            <td data-label="Decode (tok/s)" class="num">146.20</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><code>23.04 GiB</code> VRAM (prompt count not logged in R10C summary; <code>32K</code> was <code>147.45</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>18.6K</code> cold NIAH @ <code>64K</code> (R10D)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>64K ctx</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">1,686–1,709</td>
+            <td data-label="Decode (tok/s)" class="num">110.9–167</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>EXACT PASS</strong> (cold NIAH retrieval; R10D <code>WHEA 17 DELTA = 0</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>18.6K</code> cold NIAH @ <code>64K</code> (R10D)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>64K ctx</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num">2,597–2,647</td>
+            <td data-label="Decode (tok/s)" class="num">104.6–162</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>EXACT PASS</strong> (cold NIAH retrieval; R10D <code>WHEA 17 DELTA = 0</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>128K ctx</code> load + recall (R10D)</th>
+            <td data-label="KV / context"><code>f16</code> · <code>128K ctx</code> · <code>lossless</code></td>
+            <td data-label="Prefill (tok/s)" class="num">1,689.8</td>
+            <td data-label="Decode (tok/s)" class="num">91.3</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>EXACT PASS</strong> — <code>23.10 GiB</code> VRAM (allocated ctx load + recall, not full-fill <code>128K</code> NIAH).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>128K ctx</code> load + recall (R10D)</th>
+            <td data-label="KV / context"><code>q8_0</code> · <code>128K ctx</code> · <code>balanced</code></td>
+            <td data-label="Prefill (tok/s)" class="num">2,579.9</td>
+            <td data-label="Decode (tok/s)" class="num">88.0</td>
+            <td data-label="vs R8C / exactness" class="wrap-cell"><strong>EXACT PASS</strong> — <code>23.19 GiB</code> VRAM (allocated ctx load + recall, not full-fill <code>128K</code> NIAH).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B live vision and Windows stability summary" tabindex="0">
+      <table class="data stack">
+        <caption>Live vision &amp; host stability (<code>R10B</code>–<code>R10E</code> / <code>R10G</code> Wave 5)</caption>
+        <thead>
+          <tr>
+            <th scope="col">Check</th>
+            <th scope="col">Config</th>
+            <th scope="col">Measured result</th>
+            <th scope="col">Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row"><code>mmproj 224×224</code> (R10C)</th>
+            <td data-label="Config"><code>BF16</code> live vision</td>
+            <td data-label="Measured result"><strong>19 ms</strong> encode (<code>24.62 GiB</code> VRAM)</td>
+            <td data-label="Notes" class="wrap-cell">Prior R8C reference was <code>20 ms</code>.</td>
+          </tr>
+          <tr>
+            <th scope="row">5-turn <code>18.6K</code> prefix cache (R10E)</th>
+            <td data-label="Config"><code>bal-q8</code> @ <code>64K ctx</code></td>
+            <td data-label="Measured result"><strong>220–237 ms</strong> TTFT (Turns 2–5)</td>
+            <td data-label="Notes" class="wrap-cell"><strong>EXACT PASS</strong> — Turn 1 <code>7,143.5 ms</code> (<strong>30.1–32.4×</strong> speedup); Turn 5 structured JSON <strong><code>174.9 tok/s</code></strong> decode.</td>
+          </tr>
+          <tr>
+            <th scope="row">Windows stability</th>
+            <td data-label="Config"><code>R10B</code> (<code>22/22</code>) / <code>R10C</code> (<code>6/6</code>) / <code>R10D</code> (<code>18/18</code>) / <code>R10E</code> (<code>15/15</code>) / <code>R10G</code></td>
+            <td data-label="Measured result"><strong>0 uncorrectable <code>WHEA 17</code></strong></td>
+            <td data-label="Notes" class="wrap-cell"><code>6</code> corrected in R10B (<code>UncorrectableErrorStatus=0x0</code>), <code>0</code> delta in R10C–R10E, <code>4</code> correctable in R10G; flat <code>2,944 MiB</code> post-exit pagefile (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">receipt</a>).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="linux-turind8">Linux · <code>IQ2_S</code> (Wave 6B) &amp; <code>IQ2_XS</code> (<code>TurinD8</code>)</h2>
+    <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Linux IQ2_S and IQ2_XS measurements" tabindex="0">
+      <table class="data stack">
+        <thead>
+          <tr>
+            <th scope="col">Quant</th>
+            <th scope="col">Host / OS</th>
+            <th scope="col" class="num">Decode (tok/s)</th>
+            <th scope="col" class="num">MTP accept</th>
+            <th scope="col">Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row"><code>IQ2_S</code> (Lossless, <code>T=0</code>)</th>
+            <td data-label="Host / OS"><code>steve-b70s</code> Linux (1× B70)</td>
+            <td data-label="Decode (tok/s)" class="num best">118.05</td>
+            <td data-label="MTP accept" class="num">51.6% (64/124)</td>
+            <td data-label="Notes" class="wrap-cell">Wave 6B commit <code>54ce0c7b92</code>, <code>B70_IQ_MOE_FAST</code> default on, <code>mtp=2</code>, <code>13.54 GiB</code> VRAM (<a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B receipt</a>). Wave 11 verified <code>ARC_WIDE_SPLITK_LOSSLESS</code> inert (<code>0.9997×</code>, <code>260/260 EXACT</code>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>IQ2_XS</code></th>
+            <td data-label="Host / OS"><code>TurinD8</code> Linux (1× B70)</td>
+            <td data-label="Decode (tok/s)" class="num best">110.64</td>
+            <td data-label="MTP accept" class="num">50%</td>
+            <td data-label="Notes" class="wrap-cell">Short smoke test (<strong>9 tokens / 72.31 ms</strong>), MTP enabled, <code>12.55 GiB</code> VRAM (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>IQ2_S</code> (Windows 11)</th>
+            <td data-label="Host / OS">Windows 11 (1× B70)</td>
+            <td data-label="Decode (tok/s)" class="num muted">N/A</td>
+            <td data-label="MTP accept" class="num muted">N/A</td>
+            <td data-label="Notes" class="wrap-cell">Not yet tested on bare Windows 11.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <figure class="chart">
-      <svg class="dense-plot" viewBox="0 0 640 306" width="100%" role="img" aria-label="Horizontal bar chart of Agent-Venus-35BA3B decode throughput across Win11 Home R10B Wave 5 Q4_K_M runs and TurinD8 Linux IQ2_XS" xmlns="http://www.w3.org/2000/svg">
-        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · green = wide agg, blue = Win11 LL, orange = Win11 Bal / Linux</text>
-        <line x1="248" y1="30" x2="248" y2="274" stroke="var(--ink)" stroke-width="2"></line>
-        <line x1="248" y1="274" x2="558" y2="274" stroke="var(--line)" stroke-width="1"></line>
+      <svg class="dense-plot" viewBox="0 0 640 336" width="100%" role="img" aria-label="Horizontal bar chart of Agent-Venus-35BA3B decode throughput across Win11 Home R10B Wave 5 Q4_K_M runs, Linux Wave 6B IQ2_S (118.05 tok/s Lossless), and TurinD8 Linux IQ2_XS (110.64 tok/s)" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · green = wide agg, blue = Win11/Linux LL, orange = Win11 Bal / Linux IQ2_XS</text>
+        <line x1="248" y1="30" x2="248" y2="304" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="304" x2="558" y2="304" stroke="var(--line)" stroke-width="1"></line>
 
         <text x="240" y="51" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">R10B wide4 (260/260)</text>
         <rect x="248" y="38" width="270.5" height="18" fill="var(--good)"><title>Win11 Home Q4_K_M R10B wide4 (260/260 exact): 261.82 tok/s</title></rect>
@@ -391,50 +551,26 @@
         <rect x="248" y="218" width="135.5" height="18" fill="var(--spot)"><title>Win11 Home Q4_K_M R10B s1 --chat mtp=2: 131.13 tok/s</title></rect>
         <text x="566" y="231" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">131.13</text>
 
-        <text x="240" y="261" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">TurinD8 IQ2_XS (50%)</text>
-        <rect x="248" y="248" width="114.3" height="18" fill="var(--s2)"><title>TurinD8 Linux IQ2_XS (50% MTP accept): 110.64 tok/s</title></rect>
-        <text x="566" y="261" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">110.64</text>
+        <text x="240" y="261" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux IQ2_S (W6B, LL)</text>
+        <rect x="248" y="248" width="122.0" height="18" fill="var(--spot)"><title>steve-b70s Linux IQ2_S Wave 6B lossless (51.6% MTP accept, 13.54 GiB): 118.05 tok/s</title></rect>
+        <text x="566" y="261" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">118.05</text>
 
-        <text x="248" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
-        <text x="351.3" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">100</text>
-        <text x="454.7" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">200</text>
-        <text x="558" y="292" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">300 tok/s</text>
+        <text x="240" y="291" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">TurinD8 IQ2_XS (50%)</text>
+        <rect x="248" y="278" width="114.3" height="18" fill="var(--s2)"><title>TurinD8 Linux IQ2_XS (50% MTP accept): 110.64 tok/s</title></rect>
+        <text x="566" y="291" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">110.64</text>
+
+        <text x="248" y="322" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="351.3" y="322" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">100</text>
+        <text x="454.7" y="322" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">200</text>
+        <text x="558" y="322" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">300 tok/s</text>
       </svg>
       <p class="graph-scroll-hint">Scroll sideways for the full graph.</p>
-      <figcaption>Separate bars retain exact host, OS, and concurrency scope (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>). <code>wide2</code>/<code>wide4</code> are aggregate multi-slot throughput, not single-stream latency.</figcaption>
+      <figcaption>Separate bars retain exact host, OS, and concurrency scope (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a> · <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B receipt</a>). <code>wide2</code>/<code>wide4</code> are aggregate multi-slot throughput, not single-stream latency.</figcaption>
     </figure>
-    <details class="exact-values">
-      <summary>Exact measured values</summary>
-      <div class="table-scroll">
-        <table>
-          <thead><tr><th scope="col">Series</th><th scope="col">Host / quant</th><th scope="col">Decode (tok/s)</th></tr></thead>
-          <tbody>
-            <tr><td><code>wide4</code> (260/260 exact)</td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>261.82</td></tr>
-            <tr><td><code>wide2</code> (130/130 exact)</td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>175.10</td></tr>
-            <tr><td><code>3148-tok</code> lossless <code>f16</code> <code>32K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>154.92</td></tr>
-            <tr><td>Sampled <code>T = 0.6, top_p = 0.95</code> <code>8K</code> (<code>f16</code> / <code>q8_0</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10G, <code>3/3</code> distinct)</td><td>128.09 / 143.84</td></tr>
-            <tr><td><code>64K ctx</code> lossless <code>f16</code> (alloc.)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>152.16 (1,870.0 PF, 23.00 GiB)</td></tr>
-            <tr><td><code>64K ctx</code> balanced <code>q8_0</code> (alloc.)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>146.20 (2,749.9 PF, 23.04 GiB)</td></tr>
-            <tr><td>Live <code>mmproj 224×224</code> (<code>BF16</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10C Wave 5)</td><td>19 ms (24.62 GiB VRAM)</td></tr>
-            <tr><td><code>18.6K</code> cold NIAH @ <code>64K</code> (<code>f16</code> / <code>q8_0</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10D, EXACT PASS)</td><td>110.9–167 (1,686–1,709 PF) / 104.6–162 (2,597–2,647 PF)</td></tr>
-            <tr><td><code>128K ctx</code> load + recall (<code>f16</code> / <code>q8_0</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10D, EXACT PASS)</td><td>91.3 (1,689.8 PF, 23.10 GiB) / 88.0 (2,579.9 PF, 23.19 GiB)</td></tr>
-            <tr><td>5-turn <code>18.6K</code> prefix cache (<code>bal-q8</code> @ <code>64K</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10E, EXACT PASS)</td><td>7,143.5 → 220–237 ms TTFT (30.1–32.4×) · 174.9 JSON DC</td></tr>
-            <tr><td><code>3148-tok</code> lossless <code>f16</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>152.92</td></tr>
-            <tr><td><code>3148-tok</code> balanced <code>f16</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>145.62</td></tr>
-            <tr><td><code>3148-tok</code> balanced <code>q8_0</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>144.73</td></tr>
-            <tr><td><code>s1 --chat</code> (<code>mtp=2</code> / <code>mtp=0</code>)</td><td>Dell T2 Win11 Home · Q4_K_M (R10B Wave 5)</td><td>131.13 / 113.88</td></tr>
-            <tr><td>MTP 50% accept</td><td>TurinD8 Linux · IQ2_XS</td><td>110.64</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </details>
-  </details>
 
-  <details class="profile">
-    <summary>Balanced prefill comparison · <code>f16</code> vs <code>q8_0</code> KV <small>· Dell T2 Win11 Home R10B Wave 5 Q4_K_M</small></summary>
     <figure class="chart">
       <svg class="short-plot" viewBox="0 0 640 166" width="100%" role="img" aria-label="Horizontal bar chart comparing R10B Wave 5 balanced q8_0 8K prefill (2851.5 tok/s), balanced f16 8K prefill (2796.8 tok/s), and balanced q8_0 32K prefill (2761.8 tok/s) on Dell T2 Windows 11 Home" xmlns="http://www.w3.org/2000/svg">
-        <text x="12" y="18" font-size="13" font-family="var(--mono)" fill="var(--muted)">Balanced prefill throughput (tok/s) · R10B Wave 5</text>
+        <text x="12" y="18" font-size="12" font-family="var(--mono)" fill="var(--muted)">Balanced prefill throughput (tok/s) · R10B Wave 5</text>
         <line x1="248" y1="30" x2="248" y2="134" stroke="var(--ink)" stroke-width="2"></line>
         <line x1="248" y1="134" x2="558" y2="134" stroke="var(--line)" stroke-width="1"></line>
 
@@ -444,11 +580,11 @@
 
         <text x="240" y="87" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Bal f16 8K PF</text>
         <rect x="248" y="73" width="289.0" height="20" fill="var(--spot)"><title>R10B Wave 5 balanced f16 8K prefill: 2,796.8 tok/s</title></rect>
-        <text x="566" y="87" font-size="12" font-family="var(--mono)" fill="var(--ink)">2,796.8</text>
+        <text x="566" y="87" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">2,796.8</text>
 
         <text x="240" y="121" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Bal q8_0 32K PF</text>
         <rect x="248" y="107" width="285.4" height="20" fill="var(--spot)"><title>R10B Wave 5 balanced q8_0 32K prefill: 2,761.8 tok/s</title></rect>
-        <text x="566" y="121" font-size="12" font-family="var(--mono)" fill="var(--ink)">2,761.8</text>
+        <text x="566" y="121" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">2,761.8</text>
 
         <text x="248" y="152" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
         <text x="403" y="152" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">1500</text>
@@ -456,41 +592,17 @@
       </svg>
       <figcaption>Measured balanced-mode reading speed on Dell T2 Windows 11 Home (<code>R10B</code> Wave 5, <code>Q4_K_M</code>).</figcaption>
     </figure>
-    <details class="exact-values">
-      <summary>Exact measured values</summary>
-      <div class="table-scroll">
-        <table>
-          <thead><tr><th scope="col">KV / context</th><th scope="col">Prefill (tok/s)</th></tr></thead>
-          <tbody>
-            <tr><td>Balanced <code>q8_0</code> <code>8K</code></td><td>2,851.5</td></tr>
-            <tr><td>Balanced <code>f16</code> <code>8K</code></td><td>2,796.8</td></tr>
-            <tr><td>Balanced <code>q8_0</code> <code>32K</code></td><td>2,761.8</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </details>
-  </details>
 
-  <h2 id="launch">Quick launch note</h2>
-  <p><code>--ple-vram=partial</code> is only needed on older pre-<code>693e2373c0</code> builds or explicit PLE placement tests. Replace the model path with your verified local <code>Q4_K_M</code> GGUF file:</p>
-  <div class="command-bar"><button type="button" class="copy-md" data-copy-target="cmd-venus-win11" aria-label="Copy Agent-Venus launch command" aria-live="polite">Copy command</button></div>
-  <pre class="command"><code id="cmd-venus-win11">.\arcane-serve.cmd `
-  --model C:\Models\agent-venus-35ba3b\&lt;Q4_K_M-file&gt;.gguf `
-  --ple-vram=partial `
-  --mode lossless --kv f16 --ctx 8192 --port 8001</code></pre>
-  <p class="scope">Confirm exact GGUF filenames and SHA-256 checksums from <a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a> before running.</p>
-
-  <details class="profile">
-    <summary>Speed estimates</summary>
     <h2 id="projection">Optimization grade <span class="badge todo">Offline</span></h2>
-    <p>This standalone page does not fetch live projections from external hosts. See the archived <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 Win11 receipt</a> and <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C Linux receipt</a> above.</p>
+    <p>This standalone page does not fetch live projections from external hosts. See the archived <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 Win11 receipt</a>, <a class="inline" href="../results/wave6b-step125-mistral3-qwen35-lossless-gate-steve-b70s.md">Wave 6B Linux receipt</a>, and <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C Linux receipt</a> above.</p>
   </details>
 
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
+      <a href="../can-my-pc-run-this.html"><b>Can my PC run this?</b><span>10-second offline graphics card check</span></a>
       <a href="../learn/windows-quickstart-ui.html"><b>Windows 11 quick start</b><span>Portable bundle, /ui &amp; pagefile doctor</span></a>
-      <a href="../learn/kv-cache-precision.html"><b>KV cache precision</b><span>f16 vs q8 memory &amp; speed trade-offs</span></a>
+      <a href="../learn/kv-cache-precision.html"><b>Memory &amp; speed guide</b><span>How precision modes trade RAM vs speed</span></a>
       <a href="../learn/mtp-ladder.html"><b>MTP ladder</b><span>How draft acceptance drives speedup</span></a>
       <a href="../learn/host-stability.html"><b>Host stability</b><span>Tracking WHEA 17 &amp; commit headroom</span></a>
       <a href="qwen-35b.html"><b>Qwen3.6 35B A3B coverage</b><span>Comparable 35B-A3B class recipes</span></a>
@@ -500,7 +612,7 @@
 </div></div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; projections are labeled.</span>
+  <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; untested cards stay N/A until verified receipts land.</span>
   <span><a href="../learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
 </div></footer>
 <script>
@@ -517,6 +629,24 @@
       window.setTimeout(() => { button.textContent = original; button.classList.remove("copied", "failed"); button.disabled = false; }, 1800);
     });
   });
+  const openAncestors = (el) => {
+    let p = el;
+    while (p) { if (p.tagName === "DETAILS") p.open = true; p = p.parentElement; }
+  };
+  const openForHash = () => {
+    const id = location.hash && location.hash.slice(1);
+    const el = id && document.getElementById(id);
+    if (el) openAncestors(el);
+  };
+  document.querySelectorAll('a[href^="#"]').forEach((link) => {
+    link.addEventListener("click", () => {
+      const id = link.getAttribute("href").slice(1);
+      const el = id && document.getElementById(id);
+      if (el) openAncestors(el);
+    });
+  });
+  window.addEventListener("hashchange", openForHash);
+  openForHash();
 })();
 </script>
 </body>

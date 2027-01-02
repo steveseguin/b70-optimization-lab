@@ -91,7 +91,7 @@
   var GOALS = [
     { id: "ajax-9b", title: "Easy everyday chat", sub: "Ajax-9B · friendly + reads screenshots" },
     { id: "venus-agnes", title: "Fast big chat", sub: "Venus 35B / Agnes 3.1" },
-    { id: "coding", title: "Best coding helper", sub: "Qwen 3.8 / Qwen4" },
+    { id: "coding", title: "Best coding helper", sub: "Qwen 3.8 / Qwen4 / Devstral 24B (Linux)" },
     { id: "minicpm-o", title: "Live video + voice", sub: "MiniCPM-o 5.5" },
     { id: "deepseek-v41", title: "Giant AI", sub: "DeepSeek V4.1" }
   ];
@@ -191,12 +191,12 @@
     return {
       appSteps: [
         "Download the Arcane Desktop app for Windows 11 (no coding tools needed).",
-        "Pick Ajax-9B in the app — on the upcoming auto-bundle update, companion files fetch automatically (see Technical details for older builds).",
+        "Pick Ajax-9B in Arcane Desktop — auto-bundle builds from main (b38c7a37c8+, shipping in v2.12; not in public v2.11) fetch companion files automatically.",
         "Click Start and say hi — you can type or drop in a screenshot."
       ],
       cliSteps: [
         "Install the Windows 11 portable ZIP (or Linux CLI) from the Downloads page.",
-        "Run the two commands below (companion files auto-fetch on the upcoming CLI update; see Technical details for older builds).",
+        "Run the two commands below using a build from main (b38c7a37c8+, shipping in v2.12; public v2.11 does not include LoRA or auto-fetch yet).",
         "Start chatting right away in your browser or connected app."
       ],
       command: "b70 pull ajax-9b && b70 run ajax-9b"
@@ -577,21 +577,21 @@
         : "Uses about 7 GB of your 32 GB card — plenty of room left for long chats and screenshots.") +
         (ram < 16 ? " " + ramNote(ram, 16) : "");
       res.speedValue = "~45 words/sec";
-      res.speedNote = "About a short paragraph (~45 words) every second — way faster than you can read. Speed measured on Linux.";
+      res.speedNote = "About a short paragraph (~45 words) every second — way faster than you can read. Speed measured on Linux & Windows 11.";
       res.meterPct = speedToMeterPct(45);
       res.meterTone = "green";
-      res.viz = { kind: "words", wps: 45, shortLabel: "Ajax-9B", label: "Ajax-9B (Linux, ~45 words/sec)" };
+      res.viz = { kind: "words", wps: 45, shortLabel: "Ajax-9B", label: "Ajax-9B (~45 words/sec)" };
       res.appSteps = ajaxB70.appSteps;
       res.cliSteps = ajaxB70.cliSteps;
       res.command = ajaxB70.command;
       res.primaryLink = { label: "Ajax-9B beginner guide", href: "learn/windows-ajax-9b-odysseus.html" };
       res.secondaryLink = { label: "Downloads", href: "downloads.html" };
       res.detailsParagraphs = [
-        "Measured on Linux 1× Arc Pro B70 with the mandatory LoRA adapter loaded (--lora ajax-adapter-f32.gguf:1.0, 330.2 MiB VRAM): 61.17 tok/s (~45 words/sec at ~1.3 tokens/word). On Win11 Home 1× B70, the base-only Q4_K_M file (plain Qwen3.5-9B WITHOUT LoRA) decoded at 82.92 tok/s (~60 words/sec) with 13 ms vision encode — never mix base-only speed with real Ajax-9B speed."
+        "Measured on 1× Arc Pro B70 with the mandatory LoRA adapter loaded (--lora ajax-adapter-f32.gguf:1.0, 330.2 MiB VRAM): Linux 61.17 tok/s Lossless (~45 words/sec at ~1.33 tokens/word); Win11 Home (R10B–R10G Wave 5) 60.08 tok/s Lossless f16 8K (~45 words/sec) and T=0.6 sampled 59.21 LL f16 / 57.25 Bal q8_0. Base-only Q4_K_M without LoRA (plain Qwen3.5-9B) decoded at 82.92 tok/s (~60 words/sec) with 13 ms image encoding on Win11 — never mix base-only speed with real Ajax-9B speed."
       ];
       res.detailsBullets = [
         "Total weight footprint: ~7.05 GB (ajax-base-Q4_K_M.gguf 5.78 GB + ajax-adapter-f32.gguf 346 MB + mmproj-ajax-f16.gguf 918 MB).",
-        "Upcoming CLI update auto-pulls and auto-attaches role=\"lora\" + vision for b70 pull ajax-9b && b70 run ajax-9b; older builds require --lora and --vision manually.",
+        "Automatic add-on setup (role=\"lora\" + optional vision) works in builds made from current main (b38c7a37c8 or newer) and ships in v2.12. The public v2.11 download does not include LoRA or auto-fetch yet; manual launches on older LoRA-capable builds need --lora and --vision.",
         "Studio mode and TP>1 reject --lora, so on multi-card rigs Ajax-9B runs on a single B70."
       ];
       res.detailsLinks = [
@@ -610,19 +610,19 @@
         : "Yes — each chat flies on 1 card, and your extra cards handle more chats at once!";
       res.summary = "Fast, smart everyday assistants with crisp screenshot understanding — tested live on Windows 11." +
         (ram < 16 ? " " + ramNote(ram, 16) : "");
-      res.speedValue = "~125–150 words/sec";
-      res.speedNote = "Exact (full-precision) mode on Windows 11 1× B70 — roughly 2.5 to 3 short paragraphs (~50 words each) every second.";
-      res.meterPct = speedToMeterPct(138);
+      res.speedValue = "~96–98 words/sec";
+      res.speedNote = "Typical creative chat (Lossless, T=0.6) on Windows 11 1× B70 — up to ~115–148 words/sec in repeated-text (T=0) lab tests.";
+      res.meterPct = speedToMeterPct(97);
       res.meterTone = "green";
-      res.viz = { kind: "words", wps: 138, displayWps: "~125–150", shortLabel: "Venus / Agnes", label: "Venus / Agnes Exact (~125–150 words/sec)" };
+      res.viz = { kind: "words", wps: 97, displayWps: "~96–98", shortLabel: "Venus / Agnes", label: "Venus / Agnes typical chat (~96–98 words/sec)" };
       res.appSteps = vaB70.appSteps;
       res.cliSteps = vaB70.cliSteps;
       res.primaryLink = { label: "Build launch command", href: vaB70.builderHref };
       res.secondaryLink = { label: "Browse models", href: "models/" };
       res.detailsBullets = [
-        "Agent-Venus-35BA3B Q4_K_M (netprojects/Agent-Venus-35BA3B-GGUF), Win11 Home 1× B70 (R8C/R8C-2): 165.56 tok/s (~127 words/sec) lossless f16 8K · 153.93 tok/s at 32K f16 · 2,837 tok/s Balanced prefill · 271.49 tok/s wide4 · 20 ms vision encode. Linux IQ2_XS: 110.64 tok/s (50% MTP accept).",
-        "Agnes-3.1-Flash Q4_K_M (Preyazz/Agnes-3.1-Flash-GGUF), Win11 Home 1× B70 (R8D): 194.90–196.40 tok/s (~150 words/sec) lossless · 5,489.4 tok/s Balanced q8 prefill · 263.07 tok/s wide4 · 20 ms vision encode. Linux IQ2_S: 150.97 tok/s (79.2% MTP accept, lossless mtp=2).",
-        "Lossless FP16 KV decode speeds and Balanced prefill/wide4 figures are listed separately above — never mixed."
+        "Agent-Venus-35BA3B Q4_K_M (netprojects/Agent-Venus-35BA3B-GGUF), Win11 Home 1× B70 (R10B–R10G Wave 5): typical T=0.6 sampled chat 128.09 tok/s (~96 words/sec) Lossless f16 / 143.84 Balanced q8_0; --chat T=0 131.13 (~98 words/sec); repeated-ID T=0 lab test 152.92 tok/s (~115 words/sec) Lossless f16 8K · 154.92 Lossless 32K · 2,851.5 PF Balanced q8 · 261.82 wide4 exact · 19 ms BF16 image encoding (224×224). Linux Wave 6B IQ2_S: 118.05 tok/s Lossless (128-tok, 13.54 GiB, mtp=2); IQ2_XS: 110.64 tok/s (9-tok smoke; Win11 IQ2_S: N/A).",
+        "Agnes-3.1-Flash Q4_K_M (Preyazz/Agnes-3.1-Flash-GGUF), Win11 Home 1× B70 (R10B–R10G Wave 5): typical T=0.6 sampled chat 130.70 tok/s (~98 words/sec) Lossless f16 / 144.38 Balanced q8_0; --chat T=0 137.12 (~103 words/sec); repeated-ID T=0 lab test 196.69–198.41 tok/s (~148 words/sec) Lossless f16 8K/32K · 197.02 Balanced f16 / 196.48 Balanced q8 8K (5,672.2 PF) · 260.95 wide4 exact · 20 ms image encoding (224×224). Linux IQ2_S: 150.97 tok/s (32-tok smoke, 79.2% MTP accept, lossless mtp=2).",
+        "Lossless vs Balanced, creative chat (T=0.6) vs repeated-text lab tests (T=0), and single-stream vs wide4 aggregate figures are kept strictly separate above — never mixed."
       ];
       return res;
     }
@@ -682,9 +682,14 @@
 
       res.detailsBullets = [
         "1× B70 Linux (v2.0-universal, short T=0, 3-prompt mean, DF2): Qwen4-35B-A3B UD-Q4_K_XL = 250.7 LL / 277.9 Bal / 301.7 Spd tok/s (10,045–10,861 4K PP). XeBit4 = 313.1 LL / 328.6 Bal / 367.8 Spd tok/s (12,543–13,104 4K PP). Native Win11 v2.12 Qwen4 sweep pending.",
+        "1× B70 Linux alt — Devstral Small 2 24B (mistral3, Apache-2.0, unsloth UD-Q4_K_XL 13.51 GiB HF GGUF, 14.28 GiB VRAM, Wave 6B commit 54ce0c7b92): 29.69 tok/s Lossless (~22 words/sec) / 29.71 Balanced (ctx=4096, gen=64, identical tokens; 4×2,048 wide split-K 58.65 vs 46.18 agg, 1.2700× exact). Needs build newer than v2.11; Windows 11 and bmg_g21 (B580 / Pro B50 / Pro B60) remain N/A.",
         "2× B70 Linux Qwen3.8-27B (llama.cpp SYCL TP2, F16 KV): 64.237 tok/s (Q4_K_M + Q4_0 MTP2) · 49.718 tok/s target-only · 36.726 tok/s Q8_0.",
         "4× B70 Linux Qwen4 XeBit4 (v2.0 short, DF2): 473.1 LL / 533.0 Bal (T=0) / 574.0 Spd (T=0) tok/s.",
         "6× B70 Linux Qwen4 XeBit4 (W25N–W27E, 6×1, s32, C=192, 2K shared): 1,165.2 LL / 3,330.8 Bal tok/s aggregate (37,774 uncached / 119,663 shared PP). Keep preserve_thinking=True enabled for coding agents."
+      ];
+      res.detailsLinks = [
+        { label: "Devstral Small 2 24B (Linux Wave 6B)", href: "models/devstral-small-2-24b.html" },
+        { label: "Connect coding apps guide", href: "learn/connect-agents-and-ssn.html" }
       ];
       return res;
     }
@@ -800,7 +805,7 @@
       res.appSteps = ds1.appSteps;
       res.cliSteps = ds1.cliSteps;
       res.primaryLink = { label: "DeepSeek 1–6 card guide", href: "downloads.html#release-v21-results" };
-      res.altGoal = { id: "venus-agnes", label: "Switch to Fast big chat (~125–150 words/sec)" };
+      res.altGoal = { id: "venus-agnes", label: "Switch to Fast big chat (~96–98 words/sec)" };
     } else if (ram === 32) {
       res.badgeTone = "blue";
       res.badgeText = "Very tight · heavy SSD streaming";
@@ -810,7 +815,7 @@
       res.speedNote = "For snappy answers every day, Fast big chat (Venus 35B / Agnes 3.1) runs way faster right in card memory.";
       res.stepsMode = "single";
       res.appSteps = [
-        "Try Venus 35B / Agnes 3.1 first — it fits right in your B70 at ~125–150 words/sec.",
+        "Try Venus 35B / Agnes 3.1 first — it fits right in your B70 at ~96–98 words/sec in typical chat (up to ~115–148 in repeated-text lab tests).",
         "If you still want to test DeepSeek V4.1, use UD-IQ2_XXS on a fast NVMe SSD.",
         "Pass --no-drafter when streaming experts from RAM or NVMe."
       ];
@@ -822,7 +827,7 @@
       res.verdict = "Not enough memory for DeepSeek V4.1 with " + ram + " GB RAM.";
       res.summary = "With " + gpu.vram + " GB graphics memory and " + ram + " GB system RAM, this giant 748B model won't fit smoothly. Pick Venus 35B / Agnes 3.1 or Ajax-9B instead!";
       res.speedValue = "Needs 64 GB+ RAM (or 4–6× B70)";
-      res.speedNote = "Your B70 still runs Fast big chat (~125–150 words/sec) and Ajax-9B (~45 words/sec) effortlessly.";
+      res.speedNote = "Your B70 still runs Fast big chat (~96–98 words/sec typical chat) and Ajax-9B (~45 words/sec) effortlessly.";
       res.stepsMode = "single";
       res.appSteps = [
         "Click the button above to switch to Fast big chat (Venus 35B / Agnes 3.1) — fits right on 1 B70.",
