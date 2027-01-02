@@ -622,10 +622,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const bool shm_ring_cap =
         eng.graph->supports_vision() &&
         (eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe" || eng.cfg.arch == "qwen4exp");
+    const bool kp_only_cap = !cancel_ok && [&] {
+        if constexpr (requires(Engine& e, const std::vector<int32_t>& t, int32_t& o) { e.try_prefill_keep_prefix(t, o); })
+            return true;
+        else
+            return false;
+    }();
     std::optional<b70::vision_shm::VisionShmRingConsumer> vision_shm_ring;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -638,6 +644,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 shm_ring_cap ? 1 : 0,
                 minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 exact_slice_cache=1" : "",
                 wide_ok && eng.graph->supports_prefill_slots_batch() ? " wc_batch=1" : "",   // #242 P0-2: WCB accepted
+                kp_only_cap ? " keep_prefix=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -1553,6 +1560,21 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                             evaluated = eng.last_prefill.evaluated;
                             reused = true;
                         }
+                    }
+                }
+                // #819: a KP that would reset. An engine that kept the previous prompt's state on its live KV continues
+                // from it (never for F, and R has dropped it). false: nothing changed, so reset and read it all.
+                if constexpr (requires { eng.try_prefill_keep_prefix(toks, pending_tok); }) {
+                    if (keep_prefix && !reused && !needs_reset && !capture && (!ckpt || !ckpt->armed()) &&
+                        eng.try_prefill_keep_prefix(toks, pending_tok)) {
+                        live_tokens.clear();
+                        clear_tts_turn();
+                        clear_snaps();
+                        (void)b70::serve::sync_after_prefill(live_tokens, toks, 0, eng.cur_pos);
+                        restored = eng.last_prefill.restored;
+                        evaluated = eng.last_prefill.evaluated;
+                        restore_ms = eng.last_prefill.restore_ms;
+                        reused = true;
                     }
                 }
                 if (!reused) {

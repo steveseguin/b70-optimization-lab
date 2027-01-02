@@ -197,6 +197,8 @@ public:
     int image_test(const std::string& spec);
 
     int32_t prefill(const std::vector<int32_t>& toks);
+    // #819: pre-reset KP probe (INK_SAME_SLOT=1). True when live full-attention VMM KV planes were reused.
+    bool try_prefill_keep_prefix(const std::vector<int32_t>& toks, int32_t& out_next_tok);
     int32_t feed(const std::vector<int32_t>& toks, size_t from);
     int32_t decode_step(int32_t tok) { return forward_chunk(&tok, 1, true); }
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,

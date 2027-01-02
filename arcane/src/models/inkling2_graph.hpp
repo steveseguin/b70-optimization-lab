@@ -1401,6 +1401,10 @@ class Inkling2Rank {
     static constexpr int full_buffers = 2 * (applications / 6);
     size_t optional_kv_headroom = 0;    // keep the legacy KV budget when admitting optional weight operands
     int admitted_attn_part_blocks = 128;   // Wave-17X (#374): full-attention part tier admitted on every rank
+    // #819: bumped whenever rows of the paged full-attention planes may have been lost: every release, and a growth
+    // step that failed (its V relocation is in place). Never goes back, so equal values mean the same mapped rows.
+    // Growth that succeeds keeps every live row: K in place, V moved to the new pitch (which a holder checks apart).
+    uint64_t vmm_alloc_gen_ = 1;
 #if defined(B70_HAS_L0_BCS_INTEROP)
     std::unique_ptr<VmmKvPool> vmm_kv;
     int vmm_committed_pos = 0;
@@ -1653,8 +1657,13 @@ class Inkling2Rank {
         VmmVisits visits{};
         for (int idx = 0; idx < vmm_visits; ++idx) visits[size_t(idx)] = &history[size_t(5 + 6 * idx)];
         VmmGrowStats s;
-        vmm_committed_pos = grow_vmm_kv_planes(*vmm_kv, dc.q, visits, end_pos, capacity, size_t(vmm_channels()),
-                                               batch_clear, vmm_stats ? &s : nullptr);
+        try {
+            vmm_committed_pos = grow_vmm_kv_planes(*vmm_kv, dc.q, visits, end_pos, capacity, size_t(vmm_channels()),
+                                                   batch_clear, vmm_stats ? &s : nullptr);
+        } catch (...) {
+            ++vmm_alloc_gen_;
+            throw;
+        }
         if (vmm_stats && s.k_planes + s.v_planes > 0)
             std::fprintf(stderr, "[Inkling2 VMM] rank %d end_pos %d covered %d: K planes +%d, V planes +%d, pitch "
                          "%zu->%zu on %d visits, pages fresh %zu recycled %zu, cleared %.2f MiB (%s), %s, %.3f ms\n",
@@ -1667,11 +1676,57 @@ class Inkling2Rank {
     }
 
     void release_vmm_kv() {
+        ++vmm_alloc_gen_;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_kv) return;
         vmm_committed_pos = 0;
         for (int il = 5; il < applications; il += 6) history[size_t(il)].stride = 0;
         for (int slot = 0; slot < full_buffers; ++slot) vmm_kv->release_slot(slot);
+#endif
+    }
+    // #819: the 16 paged full-attention planes as they are now (K of visit idx in plane 2 idx, V in 2 idx + 1).
+    static_assert(full_buffers == ink_state::same_slot_planes, "one tag per paged K/V plane");
+    ink_state::SameSlotPlanes full_kv_planes() const {
+        ink_state::SameSlotPlanes p;
+        p.vmm_alloc_gen = vmm_alloc_gen_;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_kv) return p;
+        p.paged = true;
+        p.committed = size_t(std::max(vmm_committed_pos, 0));
+        p.v_pitch = size_t(std::max(history[5].stride, 0));
+        for (int idx = 0; idx < vmm_visits; ++idx) {
+            const auto& h = history[size_t(5 + 6 * idx)];
+            p.va_tags[size_t(2 * idx)] = reinterpret_cast<uintptr_t>(h.key);
+            p.va_tags[size_t(2 * idx + 1)] = reinterpret_cast<uintptr_t>(h.value);
+            if (size_t(std::max(h.stride, 0)) != p.v_pitch) p.v_pitch = 0;
+        }
+#endif
+        return p;
+    }
+    // #819: zero the mapped rows [p0, p1) of every paged plane, as newly mapped rows are (#379). Rows below p0 are not
+    // touched. Uses the state transfers' scratch (bs.loop_messages), free between steps.
+    void clear_full_kv_rows(int p0, int p1) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_kv) return;
+        p1 = std::min(p1, vmm_committed_pos);
+        if (p0 < 0 || p1 <= p0) return;
+        const int kd = vmm_channels();
+        auto& q = dc.q;
+        auto* zeros = reinterpret_cast<uint16_t*>(bs.loop_messages);
+        const int chunk = int(std::min<size_t>(state_scratch_halfs() / size_t(kd), size_t(p1 - p0)));
+        q.memset(zeros, 0, size_t(chunk) * size_t(kd) * sizeof(uint16_t));
+        for (int il = 5; il < applications; il += 6) {
+            const auto& h = history[size_t(il)];
+            InkVmmClearKernel::enqueue(q, reinterpret_cast<uint8_t*>(h.key + size_t(p0) * size_t(kd)),
+                                       size_t(p1 - p0) * size_t(kd) * sizeof(sycl::half));
+            for (int p = p0; p < p1; p += chunk)
+                ink_state::value_scatter(q, zeros, kd, h.stride, h.mask, p, std::min(chunk, p1 - p),
+                                         reinterpret_cast<uint16_t*>(h.value));
+        }
+        q.wait_and_throw();
+#else
+        (void)p0;
+        (void)p1;
 #endif
     }
     size_t vmm_physical_bytes() const {
@@ -2960,6 +3015,7 @@ class Inkling2Graph final : public ModelGraph {
     uint64_t model_id = 0;                  // prefix states: model_identity()
     uint64_t arith_id = 0;                  // prefix states: arithmetic_identity()
     int draft_cold_until = 0;               // restored without drafter context: no drafts before this position
+    ink_state::SameSlotGuard same_slot_guard_;   // #819: the prefix a same-slot state relies on, while it is intact
     // Drafter-context ring (keep_draft_context): positions [tap_lo, tap_hi) hold this request's taps, contiguous (its
     // steps', accepted rows' or a restored state's; a span the drafter skipped restarts the interval after it). A
     // state carries taps only when this interval covers all of them.
@@ -3587,8 +3643,9 @@ public:
     }
     // The state after the tokens read so far (tokens: exactly those, current_pos() of them) once the last step
     // computed its logits row (a prompt's last chunk, a one-row step, or accept()).
+    // full_kv false: without the full-attention rows (#819, capture_same_slot).
     ink_state::State capture_state(const std::vector<int32_t>& tokens,
-                                   ink_state::CaptureMode mode = ink_state::CaptureMode::strict) {
+                                   ink_state::CaptureMode mode = ink_state::CaptureMode::strict, bool full_kv = true) {
         using R = Inkling2Rank;
         if (!usable || checked_rows) throw std::logic_error("Inkling state: finish the step (accept the checked rows) first");
         if (logits_selection_active()) throw std::logic_error("Inkling prefix states require unconstrained greedy selection");
@@ -3602,6 +3659,7 @@ public:
         ink_state::CaptureBuffers buffers;
         auto& st = buffers.st;
         st.h = state_header();
+        if (!full_kv) ink_state::omit_full_attention(st.h);
         st.h.next = committed_next;
         size_t part_halfs = 0;
         for (int il = 0; il < R::applications; ++il)
@@ -3645,10 +3703,18 @@ public:
     // With a drafter, its context is rebuilt from the state's taps whether or not this graph keeps a tap ring (a
     // state without them: no drafts for the next WIN - 1 positions; the emitted tokens are the same).
     int32_t restore_state(const ink_state::State& st) {
+        return restore_state_from(st, state_geometry(), [this] { reset(); });
+    }
+
+private:
+    // restore_state's body. want: what the state must be; begin: empties the request state once every check passed
+    // (reset(), or for a same-slot state rewind_on_live_kv(), which leaves the paged planes mapped).
+    template <class Begin>
+    int32_t restore_state_from(const ink_state::State& st, const ink_state::Geometry& want, Begin&& begin) {
         using R = Inkling2Rank;
         if (logits_selection_active()) throw std::logic_error("Inkling prefix states require unconstrained greedy selection");
         const auto& h = st.h;
-        if (const std::string err = ink_state::header_error(h, state_geometry(), uint64_t(capacity), false); !err.empty())
+        if (const std::string err = ink_state::header_error(h, want, uint64_t(capacity), false); !err.empty())
             throw std::invalid_argument("Inkling state: " + err);
         if (st.tokens.size() != h.n || st.pictures.size() != h.picture_count || st.logits.count != size_t(vocab) ||
             st.conv.count != conv_all || st.kv.count != st.kv_halfs() || st.taps.count != size_t(h.tap_count * h.fcat))
@@ -3658,7 +3724,7 @@ public:
         if (ink_state::argmax_row(st.logits.data(), st.logits.count) != h.next)
             throw std::invalid_argument("Inkling state: its next token is not the arg-max of its logits row");
         const int n = int(h.n);
-        reset();
+        begin();
         usable = false;
         try {
             PageAlignedBuffer<float> local;
@@ -3730,6 +3796,26 @@ public:
         return int32_t(h.next);
     }
 
+    // reset()'s host side: no tokens read, no logits row, no drafter context.
+    void clear_request_state() {
+        position = 0;
+        last_row = -1;
+        valid_logits_rows = 0;
+        committed_next = -1;
+        checked_rows = 0;
+        future_tokens = 0;
+        seen.clear();
+        fed_pictures.clear();
+        tap_lo = tap_hi = 0;
+        draft_cold_until = 0;
+        draft_prof.pending.clear();
+        accept_prof.pending.clear();
+        if (df2) df2->reset();
+        finish_request_stats(stderr);
+        spec = SpecState{};
+    }
+
+public:
     void reset() override {
         usable = false;
         wait_all();
@@ -3747,21 +3833,7 @@ public:
         }
         coll.resync();
         resync_exchange();
-        position = 0;
-        last_row = -1;
-        valid_logits_rows = 0;
-        committed_next = -1;
-        checked_rows = 0;
-        future_tokens = 0;
-        seen.clear();
-        fed_pictures.clear();
-        tap_lo = tap_hi = 0;
-        draft_cold_until = 0;
-        draft_prof.pending.clear();
-        accept_prof.pending.clear();
-        if (df2) df2->reset();
-        finish_request_stats(stderr);
-        spec = SpecState{};
+        clear_request_state();
         usable = true;
     }
 
@@ -3814,6 +3886,7 @@ public:
         }
         if (k < m) {
             position -= m - k;
+            same_slot_guard_.rewound(size_t(position));
             if (df2) seen.resize(size_t(position));
             std::erase_if(fed_pictures, [&](const ink_state::PictureSlot& p) { return p.pos >= uint64_t(position); });
         }
@@ -3823,6 +3896,84 @@ public:
         usable = true;
     }
 
+    // ---- Same-slot prefix (inkling2_cache.hpp, #819) ------------------------------------------------------------
+    // A prompt's state without its full-attention rows, which stay where they are on the card: a later prompt that
+    // starts with it goes back to it without a reset() and reads only what follows. One card, paged KV, unconstrained
+    // greedy, no pictures. What voids it: reset() and a failed growth step (Inkling2Rank::vmm_alloc_gen_), a V pitch
+    // change (compared on use), accept() rewinding below it, a sampled or constrained step, a failed step.
+    ink_state::SameSlotLive same_slot_live(int mode) const {
+        const auto& rk = *ranks[0];
+        ink_state::SameSlotLive live;
+        live.planes = rk.full_kv_planes();
+        live.id.model_id = model_id;
+        live.id.arith_id = arith_id;
+        live.id.mode = mode;
+        if (df2) {
+            ink_state::Xxh64 x(0x494e4b44524654ull);   // "INKDRFT"
+            const uint64_t f[4] = {uint64_t(ink_df2::WIN), uint64_t(ink_df2::FCAT), uint64_t(spec_max),
+                                   rk.tap_ring ? 1u : 0u};
+            x.update(f, sizeof(f));
+            live.id.draft_id = x.digest();
+        }
+        live.id.vision_id = vision ? vision->projector_identity() : 0;
+        live.ticket = same_slot_guard_.ticket();
+        live.position = size_t(std::max(position, 0));
+        live.tp_world = world;
+        live.usable = usable;
+        live.cancelled = last_prefill_cancelled() || cancel_requested();
+        live.unchecked_rows = checked_rows != 0;
+        live.selection = logits_selection_active();
+        live.pictures = !fed_pictures.empty();
+        return live;
+    }
+    // Host bytes capture_same_slot() would keep now.
+    size_t same_slot_capture_bytes() const {
+        if (position < 1) return 0;
+        auto h = state_header();
+        ink_state::omit_full_attention(h);
+        return size_t(ink_state::state_bytes(h));
+    }
+    // The same-slot state after the tokens read so far (as capture_state). Nothing held when the host has no memory for
+    // it; the one taken before then stays valid. A successful capture voids the one before.
+    ink_state::SameSlotState capture_same_slot(const std::vector<int32_t>& tokens, int mode) {
+        const auto live = same_slot_live(mode);
+        if (const auto m = ink_state::same_slot_state_miss(live); m != ink_state::SameSlotMiss::none)
+            throw std::logic_error(std::string("Inkling same-slot state: ") + ink_state::same_slot_miss_name(m));
+        if (live.planes.v_pitch < live.position || live.planes.committed < live.position)
+            throw std::logic_error("Inkling same-slot state: the paged KV does not cover the positions read");
+        ink_state::SameSlotState s;
+        s.mut = capture_state(tokens, ink_state::CaptureMode::automatic, /*full_kv=*/false);
+        if (s.mut.held()) s.bind(live, same_slot_guard_.arm(live.position));
+        return s;
+    }
+    // Continue from s for the prompt ids on the planes as they stand: position = s.prefix_len, no page released. Returns
+    // the token chosen after the prefix. Everything is checked before anything changes; an error after that leaves the
+    // graph unusable until reset(). s stays valid, as its rows do.
+    int32_t restore_same_slot_on_live_kv(const ink_state::SameSlotState& s, const std::vector<int32_t>& ids, int mode) {
+        if (const auto m = s.miss(same_slot_live(mode), ids); m != ink_state::SameSlotMiss::none)
+            throw std::invalid_argument(std::string("Inkling same-slot state: ") + ink_state::same_slot_miss_name(m));
+        for (int il = 5; il < Inkling2Rank::applications; il += 6)
+            if (s.mut.h.count[il]) throw std::invalid_argument("Inkling same-slot state: it carries full-attention rows");
+        const int n = int(s.prefix_len);
+        return restore_state_from(s.mut, ink_state::same_slot_geometry(state_geometry()),
+                                  [this, n] { rewind_on_live_kv(n); });
+    }
+
+private:
+    // reset() for a one-card same-slot restore: the paged planes stay mapped with rows [0, n) as they are, and the rows
+    // read after them are zeroed. Nothing of the exchange needs a resync on one card.
+    void rewind_on_live_kv(int n) {
+        usable = false;
+        ink_state::DrainOnThrow drain(all_queues());
+        wait_all();
+        auto& rk = r0();
+        rk.clear_full_kv_rows(n, position);
+        wait_all();
+        for (auto* a : {&rk.decode_prof, &rk.prefill_prof, &rk.verify_prof}) a->pending.clear();
+        clear_request_state();
+    }
+
+public:
     // The parity driver uses this only when recording all greedy logit rows.
     std::vector<float> read_last_logits() {
         if (!usable || last_row < 0) throw std::logic_error("No completed Inkling head");
@@ -4343,6 +4494,7 @@ private:
             if (dump_head) dump_assembled_head(rows);
         }
         if (rows && logits_selection_active()) [[unlikely]] {
+            same_slot_guard_.invalidate();   // #819: only unconstrained greedy requests use one
             try {
                 sample_step_rows(tokens, m, rows, keep ? 0 : rows - 1, keep ? rows : 1, is_check, plan);
             } catch (...) {

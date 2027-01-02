@@ -3071,10 +3071,23 @@ def _parse_think_param(value: Any, field: str = "think") -> bool:
     raise ChatRequestError(f"{field} must be a boolean or a thinking level string")
 
 
+def _is_glm4_model(arch: str, model_name: str) -> bool:
+    name_low = (model_name or "").lower()
+    return (
+        arch in ("glm4moelite", "glm4", "chatglm")
+        or (
+            arch in ("", "custom", "deepseek2")
+            and "deepseek" not in name_low
+            and "mistral" not in name_low
+            and bool(re.search(r"(?:^|[^a-z0-9])glm-?4(?:\b|[._-])", name_low))
+        )
+    )
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
-    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
+    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe") and not _is_glm4_model(arch, model_name):
         return False
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("enable_thinking") is not None:
@@ -3640,9 +3653,10 @@ def _order_tool_results(messages: list[dict], out: list[dict]) -> None:
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
-    def __init__(self, dialect: str, template: str):
+    def __init__(self, dialect: str, template: str, model_name: str = ""):
         self.dialect = dialect
         self.template = template
+        self.model_name = model_name
         self.markers: dict[str, str] = {}
         self.call_tools: list[dict] = []
         self.inkling_tools = []
@@ -3846,12 +3860,16 @@ class ToolPrompt:
                          (name or "") + self.gemma_value(value, self.marker) + self.marker("<tool_response|>")}
                 else:
                     # Native TC and several architecture templates accept only user/assistant turns.
-                    role = "tool" if (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen") else "user"
+                    is_glm4_tool = not native and _is_glm4_model(arch, getattr(self, "model_name", ""))
+                    role = "tool" if (
+                        (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen")
+                        or is_glm4_tool
+                    ) else "user"
                     tags = {"chatml_qwen": ("<tool_response>", "</tool_response>"),
                             "lfm3": ("<|tool_response_start|>", "<|tool_response_end|>"),
                             "gemma4": ("<|tool_response>", "<tool_response|>"),
                             "mistral_deepseek": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]")}
-                    left, right = tags.get(self.dialect, ("", ""))
+                    left, right = ("", "") if is_glm4_tool else tags.get(self.dialect, ("", ""))
                     if self.dialect == "mistral_deepseek" and "tool▁call▁begin" in self.template:
                         left, right = "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"
                     result = {"tool_call_id": cid, "name": name}
@@ -5034,6 +5052,57 @@ def format_chat_segments(
                 segs.append(("</think>", True))
                 segs.append(("\n\n", False))
         return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+    if _is_glm4_model(arch, model_name):
+        # zai-org/GLM-4.7-Flash chat_template.jinja (trim_blocks=True, lstrip_blocks=True).
+        last_user_index = max(
+            (i for i, m in enumerate(messages) if str(m.get("role") or "user") == "user"),
+            default=-1,
+        )
+        segs.extend([("[gMASK]", True), ("<sop>", True)])
+        for i, m in enumerate(messages):
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                segs.append(("<|system|>", True))
+                segs.append((content, False))
+            elif role == "user":
+                segs.append(("<|user|>", True))
+                segs.append((content, False))
+            elif role == "assistant":
+                segs.append(("<|assistant|>", True))
+                rc_field = m.get("reasoning_content")
+                if isinstance(rc_field, str):
+                    reasoning = rc_field
+                elif "</think>" in content:
+                    parts = content.split("</think>")
+                    head = parts[0].rstrip("\n")
+                    reasoning = head.split("<think>")[-1].lstrip("\n")
+                    content = parts[-1].lstrip("\n")
+                else:
+                    reasoning = ""
+                r = reasoning.strip()
+                if i > last_user_index and r:
+                    segs.append(("<think>", True))
+                    segs.append((r, False))
+                    segs.append(("</think>", True))
+                else:
+                    segs.append(("</think>", True))
+                body = content.strip()
+                if body:
+                    segs.append((body, False))
+            elif role == "tool":
+                prev_role = str(messages[i - 1].get("role") or "user") if i > 0 else None
+                if prev_role != "tool":
+                    segs.append(("<|observation|>", True))
+                segs.extend([("<tool_response>", True), (content, False), ("</tool_response>", True)])
+            elif role == "observation":
+                segs.append(("<|observation|>", True))
+                segs.append((content, False))
+        segs.append(("<|assistant|>", True))
+        started_in_think = bool(enable_thinking)
+        segs.append(("<think>", True) if started_in_think else ("</think>", True))
+        return segs, ["<|endoftext|>", "<|user|>", "<|observation|>"], started_in_think
 
     if "deepseek" in low:
         for m in messages:
@@ -9650,6 +9719,7 @@ class EngineWorker:
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
+                self.supports_keep_prefix = self.supports_cancel or self.capabilities.get("keep_prefix") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_logprobs = self.capabilities.get("logprobs") == "1"
@@ -10006,6 +10076,8 @@ class EngineWorker:
 
     def _send_cancel_tx(self, timeout: float = 1.0) -> bool:
         """Transaction-latched cancel write under _tx_lock. True iff X is on the wire (at most once)."""
+        if not getattr(self, "supports_cancel", False):
+            return False
         deadline = time.monotonic() + timeout
         tx_lock = self._get_tx_lock()
         remaining = deadline - time.monotonic()
@@ -10876,7 +10948,7 @@ class EngineWorker:
             if stop_s:
                 json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
             json_cmd += b"\n"
-        if getattr(self, "supports_cancel", False):
+        if getattr(self, "supports_cancel", False) or getattr(self, "supports_keep_prefix", False):
             return self._generate_cancellable(
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
@@ -11050,6 +11122,7 @@ class EngineWorker:
         prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
+        can_cancel = bool(getattr(self, "supports_cancel", False))
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
         poll_interval = _CANCEL_POLL_INTERVAL_S
         with self.lock:
@@ -11094,7 +11167,7 @@ class EngineWorker:
                 nonlocal x_sent, cancel_deadline
                 if not x_sent:
                     x_sent = True
-                    cancel_deadline = time.monotonic() + cancel_drain_budget
+                    cancel_deadline = time.monotonic() + (cancel_drain_budget if can_cancel else self._drain_timeout)
                 return True
 
             def cancelled_exit() -> BaseException:
@@ -11134,7 +11207,7 @@ class EngineWorker:
             try:
                 if self.broken:
                     raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
-                if on_tx_id is not None:
+                if on_tx_id is not None and can_cancel:
                     # Not under _tx_lock: the callback may take locks whose owners are in send_cancel().
                     try:
                         on_tx_id(tx_id)
@@ -11182,7 +11255,7 @@ class EngineWorker:
                 while True:
                     check_cancel_write()
                     if not x_sent and (self._cancel_sent_flag() or self._cancel_requested(cancel_event)):
-                        if self._send_cancel_tx() or self._cancel_sent_flag():
+                        if not can_cancel or self._send_cancel_tx() or self._cancel_sent_flag():
                             start_local_cancel()
                         else:
                             self._retire_locked()
@@ -11280,7 +11353,7 @@ class EngineWorker:
                         want_cancel = (callback_error is not None or latched
                                        or self._cancel_requested(cancel_event))
                         if want_cancel:
-                            if latched:
+                            if not can_cancel or latched:
                                 start_local_cancel()
                             elif b"@@DONE" in self._rx_buf and callback_error is None:
                                 # @@DONE already buffered; no idle X needed, drain local tail.
@@ -20238,7 +20311,7 @@ def make_http_handler(
                         tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
                         dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
                                                                if tool_dialect == "auto" else tool_dialect)
-                    tp_helper = ToolPrompt(dialect_use, tpl_use)
+                    tp_helper = ToolPrompt(dialect_use, tpl_use, model_name=mname_use)
                     prep_msgs = tp_helper.prepare(req, tpl_msgs, arch=arch_use, native=False)
                     en_think = _resolve_thinking(arch_use, req, mname_use)
                     segs, _, _ = format_chat_segments(
@@ -20252,6 +20325,7 @@ def make_http_handler(
                     if not add_gen:
                         rendered = re.sub(
                             r"(?:<\|im_start\|>assistant\n(?:<think>\s*(?:</think>\s*)?)?"
+                            r"|<\|assistant\|>(?:<think>|</think>)?"
                             r"|<\|turn>model\n(?:<\|thought>\n)?"
                             r"|<start_of_turn>model\n"
                             r"|<\|start_header_id\|>assistant<\|end_header_id\|>\n\n)$",
@@ -20415,7 +20489,7 @@ def make_http_handler(
                     muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
                     # All replicas serve the same model and template. Validate tool
                     # history before counting this request against a replica.
-                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    tool_prompt = ToolPrompt(active_dialect, chat_template, model_name=model_name)
                     messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
                                                    native=bool(getattr(primary_eng, "native_text_chat", "")))
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU

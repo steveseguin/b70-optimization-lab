@@ -17,6 +17,7 @@
 #include <cstring>
 #include "dispatch_m.hpp"
 #include "platform.hpp"
+#include "../../include/loaders/ggml_types.hpp"
 
 namespace b70::qwen4_wide {
 
@@ -138,6 +139,41 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 }
 
 } // namespace b70::wide_ple
+
+// Split MoE gate/up experts stored in two different types (e.g. Q4_K gate with Q5_K up).
+// Host-only policy; the kernels are further down.
+namespace b70::qwen4_mixed_gu {
+
+// Exactly the types dot_row_sg<T> decodes. The iq1/iq2/iq3 types need LUT kernels, and the planar *_P and XeBit4
+// layouts interleave the rows of an expert, so none of them can be read one row at a time.
+constexpr bool is_supported_split_gu_type(uint32_t t) noexcept {
+    switch (t) {
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0: case GGML_IQ4_NL: case GGML_IQ4_XS:
+        case GGML_BF16: case GGML_F16: case GGML_F32: case GGML_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+constexpr bool is_mixed(bool fused, uint32_t gate_type, uint32_t up_type) noexcept {
+    return !fused && gate_type != up_type;
+}
+
+// Load-time check of a split pair. Tensor is TensorInfo; a template keeps the GGUF reader out of host-only builds.
+template <class Tensor>
+void require_gate_up_pair(const Tensor& gate, const Tensor& up, int layer) {
+    if (gate.n_dims != up.n_dims || gate.ne[0] != up.ne[0] || gate.ne[1] != up.ne[1] || gate.ne[2] != up.ne[2])
+        throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps shape on layer " + std::to_string(layer));
+    if (!is_mixed(false, gate.type, up.type)) return;
+    if (!is_supported_split_gu_type(gate.type) || !is_supported_split_gu_type(up.type))
+        throw std::runtime_error(std::string("Unsupported mixed ffn_gate_exps / ffn_up_exps types ") +
+                                 ggml_type_name(gate.type) + " / " + ggml_type_name(up.type) +
+                                 " on layer " + std::to_string(layer));
+}
+
+} // namespace b70::qwen4_mixed_gu
 
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -654,6 +690,123 @@ inline void apply_mrope_table(sycl::queue& q, float* x, const sycl::float2* tabl
 }
 
 } // namespace q35_vision
+
+// Gate/up of split MoE experts whose two tensors have different types. One kernel per type and stage (N + N, not N^2):
+// stage 1 leaves the raw gate values in act_out, stage 2 replaces each with silu(gate) * up. No other scratch.
+// Routing, expert indexing and the SwiGLU expression are those of MoeGateUpActScalarKernel.
+namespace qwen4_mixed_gu {
+
+template <uint32_t WType, bool UP_SILU>
+struct StageKernel {
+    static constexpr int WG_SG = 8;
+    const uint8_t* W;          // [n_local_exp, FF, K]
+    const float* X;            // [M, K]
+    const int32_t* exp_ids;    // [M, top_k]
+    float* act_out;            // [M, top_k, FF]
+    size_t rb, eb, total_rows;
+    int top_k, FF, K, exp_lo, exp_hi;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<B70_SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t out = it.get_group(0) * WG_SG + sg.get_group_linear_id();
+        if (out >= total_rows) return;
+        const size_t mk = out / static_cast<size_t>(FF);
+        const size_t row = out % static_cast<size_t>(FF);
+        const int eid = exp_ids[mk];
+        if (eid < exp_lo || eid >= exp_hi) {   // another rank's expert, or a negative id
+            if constexpr (!UP_SILU) {
+                if (lane == 0) act_out[out] = 0.0f;
+            }
+            return;
+        }
+        const uint8_t* wrow = W + static_cast<size_t>(eid - exp_lo) * eb + row * rb;
+        const float v = dot_row_sg<WType>(sg, lane, wrow, X + (mk / static_cast<size_t>(top_k)) * static_cast<size_t>(K), K);
+        if (lane != 0) return;
+        if constexpr (UP_SILU) {
+            const float gv = act_out[out];
+            act_out[out] = (gv / (1.0f + sycl::exp(-gv))) * v;
+        } else {
+            act_out[out] = v;
+        }
+    }
+};
+
+template <uint32_t WType, bool UP_SILU>
+inline void launch_stage(sycl::queue& q, const uint8_t* W, const float* X, const int32_t* exp_ids, float* act_out,
+                         int M, int top_k, int ff, int K, int exp_lo, int exp_hi, size_t rb, size_t eb) {
+    using Kernel = StageKernel<WType, UP_SILU>;
+    const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(ff);
+    constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * B70_SG;
+    const size_t groups = (rows + Kernel::WG_SG - 1) / Kernel::WG_SG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
+                             Kernel{W, X, exp_ids, act_out, rb, eb, rows, top_k, ff, K, exp_lo, exp_hi}));
+}
+
+template <uint32_t GType>
+inline void launch_mixed_gu_stage_gate(sycl::queue& q, const uint8_t* W_gate, const float* X, const int32_t* exp_ids,
+                                       float* act_out, int M, int top_k, int ff, int K, int exp_lo, int exp_hi,
+                                       size_t rb_gate, size_t eb_gate) {
+    launch_stage<GType, false>(q, W_gate, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi, rb_gate, eb_gate);
+}
+
+template <uint32_t UType>
+inline void launch_mixed_gu_stage_up_silu(sycl::queue& q, const uint8_t* W_up, const float* X, const int32_t* exp_ids,
+                                          float* act_out, int M, int top_k, int ff, int K, int exp_lo, int exp_hi,
+                                          size_t rb_up, size_t eb_up) {
+    launch_stage<UType, true>(q, W_up, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi, rb_up, eb_up);
+}
+
+template <class Run>
+inline void visit_type(uint32_t type, Run&& run) {
+    switch (type) {
+        case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
+        case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
+        case GGML_Q5_K:   run(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
+        case GGML_Q6_K:   run(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
+        case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
+        case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q5_0:   run(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;
+        case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
+        case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
+        case GGML_F16:    run(std::integral_constant<uint32_t, GGML_F16>{});    break;
+        case GGML_F32:    run(std::integral_constant<uint32_t, GGML_F32>{});    break;
+        case GGML_MXFP4:  run(std::integral_constant<uint32_t, GGML_MXFP4>{});  break;
+        default: throw std::runtime_error(std::string("Unsupported mixed MoE gate/up type: ") + ggml_type_name(type));
+    }
+}
+
+// Both stages. Writes FP32 [M, top_k, ff] to act_out, as launch_moe_gate_up_act does for a single type.
+inline void launch_mixed_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* X,
+                                 const int32_t* exp_ids, float* act_out, int M, int top_k, int ff, int K,
+                                 int exp_lo, int exp_hi) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen4 mixed MoE gate/up needs an in-order queue");
+    for (const DevWeight* w : {&gate, &up}) {
+        const size_t rb = ggml_row_bytes(w->type, static_cast<uint64_t>(K));
+        if (!w->ptr || !is_supported_split_gu_type(w->type) || w->K != K || w->N != ff ||
+            w->n_experts != exp_hi - exp_lo || w->row_bytes != rb || w->expert_bytes != rb * static_cast<size_t>(ff))
+            throw std::logic_error("Qwen4 mixed MoE gate/up weight does not match its layout");
+    }
+    visit_type(gate.type, [&](auto tag) {
+        launch_mixed_gu_stage_gate<decltype(tag)::value>(q, gate.ptr, X, exp_ids, act_out, M, top_k, ff, K,
+                                                         exp_lo, exp_hi, gate.row_bytes, gate.expert_bytes);
+    });
+    visit_type(up.type, [&](auto tag) {
+        launch_mixed_gu_stage_up_silu<decltype(tag)::value>(q, up.ptr, X, exp_ids, act_out, M, top_k, ff, K,
+                                                            exp_lo, exp_hi, up.row_bytes, up.expert_bytes);
+    });
+}
+
+} // namespace qwen4_mixed_gu
 
 inline bool qwen4_shexp_dpas_eligible(QualityMode mode, bool enabled, bool wide, int m, int e,
                                       bool has_shexp, bool fused, const DevWeight& gu, const DevWeight& down) {
@@ -2607,8 +2760,10 @@ public:
                     repack_kquant_dev_weight(devs[r], w, tmp_repack, tmp_cap, allow_q6k, allow_q5k, allow_q4k);
                 };
                 for (auto& lw : ranks[r].layers) {
-                    if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
-                    if (lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
+                    // The mixed gate/up kernels read raw rows.
+                    const bool mixed_gu = qwen4_mixed_gu::is_mixed(lw.fused_moe_gu, lw.w_gate_exps.type, lw.w_up_exps.type);
+                    if (!mixed_gu && lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
+                    if (!mixed_gu && lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
                     if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
                 }
                 // Planar K-quant overwrites the allocation and tags it _P. Keep the full
@@ -3149,12 +3304,22 @@ public:
                 const TensorInfo* gu_ti  = gguf.find(pre + "ffn_gate_up_exps.weight");
                 const TensorInfo* ge_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_gate_exps.weight");
                 const TensorInfo* ue_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_up_exps.weight");
-                if (ge_ti && ue_ti && (ge_ti->type != ue_ti->type || ge_ti->n_dims != ue_ti->n_dims ||
-                                       ge_ti->ne[0] != ue_ti->ne[0] || ge_ti->ne[1] != ue_ti->ne[1] ||
-                                       ge_ti->ne[2] != ue_ti->ne[2])) {
-                    throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape on layer " + std::to_string(l));
+                if (ge_ti && ue_ti) {
+                    qwen4_mixed_gu::require_gate_up_pair(*ge_ti, *ue_ti, l);
+                    if (ge_ti->ne[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                        ge_ti->ne[1] != static_cast<uint64_t>(cfg.expert_ff_len) ||
+                        ge_ti->ne[2] != static_cast<uint64_t>(cfg.expert_count) ||
+                        ge_ti->ne[3] != 1 || ue_ti->ne[3] != 1) {
+                        throw std::runtime_error("Unexpected ffn_gate_exps / ffn_up_exps shape on layer " + std::to_string(l));
+                    }
                 }
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
+                if (de_ti.ne[0] != static_cast<uint64_t>(cfg.expert_ff_len) ||
+                    de_ti.ne[1] != static_cast<uint64_t>(cfg.n_embd) ||
+                    de_ti.ne[2] != static_cast<uint64_t>(cfg.expert_count) ||
+                    de_ti.ne[3] != 1) {
+                    throw std::runtime_error("Unexpected ffn_down_exps shape on layer " + std::to_string(l));
+                }
                 int layer_ff_ways = moe_ff_ways;
                 const auto down_block = ggml_block_elems(de_ti.type);
                 while (layer_ff_ways > 1 && (cfg.expert_ff_len / layer_ff_ways) % down_block != 0)
@@ -10262,6 +10427,12 @@ private:
                 return false;
 #endif
             };
+            // Every kernel that takes one gate/up type is off limits to a mixed layer.
+            const bool mixed_gu = qwen4_mixed_gu::is_mixed(lw.fused_moe_gu, lw.w_gate_exps.type, lw.w_up_exps.type);
+            auto launch_mixed_gu = [&] {
+                qwen4_mixed_gu::launch_mixed_gate_up(q, lw.w_gate_exps, lw.w_up_exps, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                                                     M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+            };
             const auto layout = lw.moe_layout;
             if (layout.down != MoeReader::Raw) {
                 // A repacked tensor must use its matching reader for every M, including wide prefill.
@@ -10272,13 +10443,15 @@ private:
                     throw std::logic_error("Qwen4 MoE layout does not match the active mode");
                 if (!shexp_gu_done) try_shexp_dpas_gu(nullptr);
                 const bool down_only = layout.gu == MoeReader::Raw;
+                if (mixed_gu && !down_only) throw std::logic_error("Qwen4 mixed MoE gate/up cannot use a packed reader");
                 const uint8_t* up = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
                 if (down_only) {
                     // The fused prefill path also consumes down weights. Run only its gate/up stage
                     // here; both existing GU readers scatter FP32 to [M, eff_top_k, l_ff].
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
-                    if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) && gu_same_type &&
+                    if (mixed_gu) {
+                        launch_mixed_gu();   // the down-only reader below still runs, once
+                    } else if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) &&
                         iquant_moe_small_m::can_launch_gate_up(
                             q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur,
                             rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi)) {
@@ -10496,6 +10669,9 @@ private:
                             q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
+                } else if (mixed_gu) {
+                    ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                    launch_mixed_gu();
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
@@ -10588,6 +10764,18 @@ private:
                 if (!xb_pf_done)
 #endif
                 {
+                if (mixed_gu) {
+                    // The stagewise tail of launch_moe_ffn, with the same FP32 policy for down.
+                    const bool exact_fp32 = wide || vmode || iq1s_exact || quality_mode == QualityMode::Lossless;
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        launch_mixed_gu();
+                    }
+                    ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                    launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts,
+                                           p_out, M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, !exact_fp32,
+                                           kernel_plan::gemv_runtime_plan(), exact_fp32);
+                } else {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
@@ -10596,6 +10784,7 @@ private:
                                /*exact_fp32=*/(wide || iq1s_exact),
                                /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide),
                                kernel_plan::gemv_runtime_plan());
+                }
                 }
                 }
             }
