@@ -270,7 +270,7 @@ b70 pull minicpm-o-5.5 --omni</code></pre>
       <h3>Option A — Managed server via <code>b70 serve</code></h3>
       <p>OpenAI-compatible chat and fresh 1080p vision over loopback port <code>8001</code>:</p>
       <pre class="command"><code>b70 serve minicpm-o-5.5 --gpus 1 --ctx 65536 --kv f16 --mode lossless --host 127.0.0.1 --port 8001</code></pre>
-      <p>Add <code>--api-key "$B70_API_KEY"</code> (or set <code>B70_API_KEY</code>) whenever binding beyond loopback.</p>
+      <p>Add <code>--api-key "$B70_API_KEY"</code> (or set <code>B70_API_KEY</code>) when binding <code>b70 serve</code> beyond loopback; if running <code>universal_server.py</code> directly (Option B below), use <code>--auth-token-file /path/to/token</code> instead (missing files are created automatically; clients send <code>Authorization: Bearer</code> or <code>X-Arcane-Pair-Token</code>).</p>
 
       <h3>Option B — Direct <code>universal_server.py</code> (all 4 towers)</h3>
       <p>Use <strong><code>python3 -B</code></strong> — <strong>not</strong> <code>python3 -I</code>! Isolated mode strips sibling <code>ws_stdlib</code> and <code>realtime_bridge</code> modules from <code>sys.path</code>, which causes <code>/v1/realtime</code> to return HTTP <code>501</code> even when all 4 towers load.</p>

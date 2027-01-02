@@ -223,6 +223,7 @@
       <h2 id="t-configurator">B70 command builder</h2>
       <a id="cfg-link" href="#configurator" hidden>Link to this setup ↗</a>
     </div>
+    <p>Not sure if your graphics card or RAM fits? <a href="can-my-pc-run-this.html">Try the 10-second &ldquo;Can My PC Run This?&rdquo; hardware checker &rarr;</a></p>
     <noscript>Turn on JavaScript to generate a command, or follow the <a href="#cli-install">CLI examples</a> and <a href="#release-results">benchmark tables</a> below.</noscript>
     <div id="cfg-builder" hidden>
       <div class="cfg-shell">
@@ -309,9 +310,9 @@
                 <pre id="cfg-snippet" aria-labelledby="cfg-language"></pre>
               </div>
             </div>
-            <div id="cfg-ajax-win11" class="callout warn" hidden>
-              <strong class="tag">Win11 · Mandatory --lora warning</strong>
-              <p><strong>Do not omit <code>--lora</code></strong> (Hugging Face’s file label and Ollama both miss <code>ajax-adapter-f32.gguf</code>). Without it you run plain <code>Qwen3.5-9B</code>, not Ajax-9B. Studio mode and <code>TP&gt;1</code> reject <code>--lora</code>. On <code>qwen35</code>, prefer <code>--mode lossless --kv f16</code> (<code>balanced</code> regresses prefill by 2.33×). <a href="learn/windows-ajax-9b-odysseus.html">Full Ajax-9B &amp; Odysseus Win11 guide &rarr;</a></p>
+            <div id="cfg-ajax-win11" class="callout good" hidden>
+              <strong class="tag">Zero-flag setup (b38c7a37c8)</strong>
+              <p>Run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> (or pick <strong>Ajax-9B</strong> in Arcane Desktop): the catalog auto-pulls and auto-attaches <code>ajax-adapter-f32.gguf</code> (<code>role="lora"</code>, scale <code>1.0</code>). If launching manually without <code>b70</code>, always pass <code>--lora ajax-adapter-f32.gguf</code> (HF’s UI mislabels it and Ollama skips it). Studio mode and <code>TP&gt;1</code> reject <code>--lora</code>; on <code>qwen35</code> prefer <code>--mode lossless --kv f16</code>. <a href="learn/windows-ajax-9b-odysseus.html">Full Ajax-9B &amp; Odysseus Win11 guide &rarr;</a></p>
             </div>
             <p class="cfg-note" id="cfg-stop">Check the server with <code>b70 ps</code>. Free the cards with <code>b70 stop</code>.</p>
           </div>
@@ -440,7 +441,7 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
           <span class="dl-badge">main / upcoming v2.12 draft · Not yet tagged on GitHub Releases</span>
           <span class="dl-badge">Windows 11 x86_64 &amp; Experimental Hybrid</span>
           <h3 style="margin:10px 0 4px;">Windows 11 portable bundles &amp; experimental multi-vendor Hybrid</h3>
-          <p style="margin:0;color:var(--muted);">No <code>v2.12</code> GitHub Release tag is published yet (final Linux and <code>xelpg</code> SHA-256 sign-off is pending). Today on <code>main</code>, Windows 11 portable ZIPs (<code>bmg_g31</code> for B70/B65 Super, <code>bmg_g21</code> for B580/Pro B50/Pro B60, plus the <code>11.3 MiB</code> zero-Python embeddable overlay) and SHA-256 digests are tracked in the draft release notes — executables are currently unsigned.</p>
+          <p style="margin:0;color:var(--muted);">No <code>v2.12</code> GitHub Release tag is published yet (final Linux and <code>xelpg</code> SHA-256 sign-off is pending). Today on <code>main</code>, Windows 11 portable ZIPs (<code>bmg_g31</code> for B70/B65 Super, <code>bmg_g21</code> for B580/Pro B50/Pro B60, now packaged as ONE unified zero-Python portable ZIP per die via <code>make_windows_release.ps1 -EmbedPythonZip</code> (<code>a66ba1c7fe</code>); legacy <code>11.3 MiB</code> R8B overlay notes remain only for earlier pre-unified draft builds) and SHA-256 digests are tracked in the draft release notes — executables are currently unsigned.</p>
         </div>
       </div>
       <div class="dl-actions">
@@ -642,7 +643,7 @@ b70 ui</pre>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md">Four prompts, Dec 26</a></td>
           </tr>
           <tr data-speed="nemochonk-1">
-            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <th scope="row">Mistral 5 Nano (NemoChonk 95B)<br><small>UD-Q4_K_XL + MTP</small></th>
             <td>1×</td><td>22 to 31<br><small>short prompt</small></td>
             <td><strong>56.0</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">Three short prompts, Dec 28</a></td>
@@ -666,7 +667,7 @@ b70 ui</pre>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Five prompts, Dec 29</a></td>
           </tr>
           <tr data-speed="ajaxq4-1">
-            <th scope="row"><a href="learn/windows-ajax-9b-odysseus.html">Ajax-9B (PewDiePie)</a><br><small>Q4_K_M + mandatory <code>--lora</code> (scale 1.0) · Linux B70 (Win11 base-only: 82.9 tok/s, 13 ms vision)</small></th>
+            <th scope="row"><a href="models/ajax-9b-pewdsiepie.html">Ajax-9B (PewDiePie)</a><br><small>Q4_K_M + auto <code>role="lora"</code> (scale 1.0, <code>b70 run ajax-9b</code>) · Linux B70 (Win11 base-only: 82.9 tok/s, 13 ms vision)</small></th>
             <td>1×</td><td>—</td>
             <td><strong>61.2</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">64-tok greedy, Linux B70</a></td>
@@ -681,6 +682,18 @@ b70 ui</pre>
             <th scope="row">Agent-Venus-35BA3B<br><small>IQ2_XS, MTP=2, Linux 1× B70 (<code>12.55 GiB</code> VRAM)</small></th>
             <td>1×</td><td>223.0<br><small>short prompt</small></td>
             <td><strong>110.6</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a></td>
+          </tr>
+          <tr data-speed="agnesq4-1">
+            <th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><br><small>Q4_K_M, Win11 1× B70 (<code>R8D</code> live run; 263.07 wide-4, 20 ms vision, 0 <code>WHEA 17</code>)</small></th>
+            <td>1×</td><td>5,489.4<br><small>Bal q8 PF</small></td>
+            <td><strong>194.90</strong> / 196.40<br><small>LL 8K / 32K</small></td><td>—</td><td>—</td>
+            <td><a href="models/agnes-3-1-flash.html">R8D (receipt pending)</a></td>
+          </tr>
+          <tr data-speed="agnesiq2-1">
+            <th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><br><small>IQ2_S, MTP=2, Linux 1× B70 (<code>15.38 GiB</code> VRAM, 79.2% accept)</small></th>
+            <td>1×</td><td>319.9<br><small>short prompt</small></td>
+            <td><strong>150.97</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a></td>
           </tr>
           <tr data-speed="minicpmo-1">
@@ -723,19 +736,19 @@ b70 ui</pre>
             <th scope="row">Qwen3.8 27B<br><small>Q4_K_M + MTP</small></th>
             <td>1×</td><td>—</td>
             <td><strong>50.5</strong></td><td>67.9</td><td>—</td>
-            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></td>
           </tr>
           <tr data-speed="glm-1">
             <th scope="row">GLM-4.7-Flash 30B-A3B<br><small>UD-Q4_K_XL, no draft</small></th>
             <td>1×</td><td>—</td>
             <td><strong>100.0</strong></td><td>100.3</td><td>—</td>
-            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></td>
           </tr>
           <tr data-speed="minicpm-1">
             <th scope="row">MiniCPM5 2B<br><small>Q4_K_M, no draft</small></th>
             <td>1×</td><td>—</td>
             <td><strong>179.0</strong></td><td>173.2</td><td>—</td>
-            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></td>
           </tr>
           <tr data-speed="coder-1">
             <th scope="row">DeepSeek-Coder-V2-Lite<br><small>Q4_K_M, no draft</small></th>
@@ -937,16 +950,22 @@ b70 ui</pre>
       gemma:{label:'UD-Q8_K_XL', gib:25.74, id:'gemma-4-26b-a4b', file:'gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf'}
     }},
     ajax: {name:'Ajax-9B (PewDiePie)', media:images, single:true, lora:'ajax-adapter-f32.gguf', mmproj:'mmproj-ajax-f16.gguf', weights:{
-      ajaxq4:{label:'Q4_K_M + mandatory LoRA + vision', gib:6.6, file:'ajax-base-Q4_K_M.gguf',
-        basis:'Approximate total from rounded file sizes: 5.78 GB base + 346 MB mandatory ajax-adapter-f32.gguf (330.2 MiB VRAM) + 918 MB mmproj-ajax-f16.gguf (~6.56 GiB).'},
-      ajaxq8:{label:'Q8_0 + mandatory LoRA + vision', gib:10.3, file:'ajax-base-Q8_0.gguf',
-        basis:'Approximate total from rounded file sizes: 9.79 GB base + 346 MB mandatory ajax-adapter-f32.gguf + 918 MB mmproj-ajax-f16.gguf (~10.29 GiB).'}
+      ajaxq4:{label:'Q4_K_M + auto LoRA + vision', gib:6.56, id:'ajax-9b', file:'ajax-base-Q4_K_M.gguf',
+        basis:'Exact catalog.py sum: 5,780,098,720 B base + 346,260,896 B role="lora" adapter (auto-pulled & auto-attached at scale 1.0) + 918,165,440 B mmproj = 7,044,525,056 B (6.56 GiB).'},
+      ajaxq8:{label:'Q8_0 + auto LoRA + vision', gib:10.29, id:'ajax-9b-q8', file:'ajax-base-Q8_0.gguf',
+        basis:'Exact catalog.py sum: 9,786,068,640 B base + 346,260,896 B role="lora" adapter (auto-pulled & auto-attached at scale 1.0) + 918,165,440 B mmproj = 11,050,494,976 B (10.29 GiB).'}
     }},
     venus: {name:'Agent-Venus-35BA3B', media:images, single:true, weights:{
-      venusq4:{label:'Q4_K_M (host-mapped PLE)', gib:23.5, file:'Agent-Venus-35BA3B-Q4_K_M.gguf',
-        basis:'33.65 GiB file with 13.11 GiB Q5_0 PLE host-mapped/NVMe-streamed -> ~23.5 GiB live VRAM on Win11 1× B70.'},
+      venusq4:{label:'Q4_K_M (host-mapped PLE)', gib:23.5, id:'agent-venus-35ba3b-q4-k-m', file:'Agent-Venus-35BA3B-Q4_K_M.gguf',
+        basis:'32.77 GiB main GGUF (35,184,587,584 B) + 0.84 GiB BF16 mmproj (33.61 GiB combined), with 13.11 GiB Q5_0 PLE host-mapped/NVMe-streamed -> ~23.5 GiB live VRAM on Win11 1× B70.'},
       venusiq2:{label:'IQ2_XS (Linux verified)', gib:12.55, file:'Agent-Venus-35BA3B-IQ2_XS.gguf',
-        basis:'12.55 GiB live VRAM measured on Linux 1× B70 (lossless, mtp=2).'}
+        basis:'12.55 GiB live VRAM measured on TurinD8 Linux 1× B70 (lossless, mtp=2, 110.64 tok/s).'}
+    }},
+    agnes: {name:'Agnes-3.1-Flash', media:images, single:true, weights:{
+      agnesq4:{label:'Q4_K_M (Win11 R8D measured)', gib:null, id:'agnes-3.1-flash-q4-k-m', file:'Agnes-3.1-Flash-Q4_K_M.gguf',
+        basis:'36.08 GiB main GGUF (38,742,420,832 B) + 0.84 GiB BF16 mmproj (902,822,272 B); host-mapped PLE fits 1× B70 32 GiB (Win11 R8D live run, receipt pending: 194.90/196.40 tok/s Lossless, 5,489.4 Bal q8 PF, 263.07 wide-4, 20 ms vision, 0 WHEA 17).'},
+      agnesiq2:{label:'IQ2_S (Linux verified)', gib:24.84, id:'agnes-3.1-flash-iq2-s', file:'Agnes-3.1-Flash-IQ2_S.gguf',
+        basis:'24.84 GiB main GGUF (26,673,311,072 B). TurinD8 Linux 1× B70: 150.97 tok/s lossless mtp=2 (79.2% accept, 15.38 GiB VRAM).'}
     }},
     minicpmo: {name:'MiniCPM-o 5.5', media:'Images + audio + speech (--omni)', single:true, omni:true, weights:{
       minicpmo:{label:'Q4_K_M + 4-tower omni', gib:24.16, id:'minicpm-o-5.5', file:'MiniCPM-o-5_5-Q4_K_M.gguf',
@@ -1067,13 +1086,16 @@ claude --model ${id}`);
     if (model === 'ornith') return ['Embedded MTP · depth 2', '--mtp 2'];
     if (model === 'minicpm') return ['Plain decode', ''];
     if (model === 'ajax') {
-      return ['Mandatory --lora (no draft)', `--lora "$HOME/models/${family.lora}"`];
+      return ['Auto-attached role="lora" (no manual --lora needed)', ''];
     }
     if (model === 'minicpmo') {
       return ['No drafter · 4-tower omni stack', ''];
     }
     if (model === 'venus') {
       return ['MTP · depth 2 (Linux IQ2_XS verified)', '--mtp 2'];
+    }
+    if (model === 'agnes') {
+      return ['MTP · depth 2 (Linux IQ2_S verified)', '--mtp 2'];
     }
     if (model === 'gemma-e4b') {
       return ['MTP · separate Q8_0 head', `--draft "${direct ? '$HOME/models/' : `${pulled}unsloth--gemma-4-E4B-it-GGUF/MTP/`}${family.draft}" ${direct ? '--spec' : '--mtp'} 3`];
@@ -1094,16 +1116,18 @@ claude --model ${id}`);
     const id = weight.id || weight.file.replace(/\.gguf$/, '').toLowerCase().replaceAll('_', '-');
     const source = Boolean(family.source);
     if (model === 'ajax') {
-      set('build', 'Win11 & Odysseus setup guide (Ajax-9B).');
-      field('build').href = 'learn/windows-ajax-9b-odysseus.html';
-      needs.push('Put ajax-base, ajax-adapter-f32.gguf and mmproj-ajax-f16.gguf in C:\\Models\\ajax-9b (or ~/models on Linux).');
-      set('action', direct ? 'Terminal · direct Arcane CLI (Linux)' : 'PowerShell · Win11 portable bundle (arcane-serve.cmd)');
+      set('build', 'Ajax-9B model details & Win11/Odysseus guide.');
+      field('build').href = 'models/ajax-9b-pewdsiepie.html';
+      needs.push(direct
+        ? 'Put ajax-base, ajax-adapter-f32.gguf and mmproj-ajax-f16.gguf in ~/models.'
+        : 'Zero-flag default (b38c7a37c8): b70 auto-pulls and auto-attaches ajax-adapter-f32.gguf:1.0.');
+      set('action', direct ? 'Terminal · direct Arcane CLI (manual --lora)' : 'Terminal · zero-flag b70 pull & run');
       field('stop').hidden = true;
       const cmd = direct
         ? `LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane --model ${local} \\\n  --lora "$HOME/models/${family.lora}" \\\n  --vision "$HOME/models/${family.mmproj}" \\\n  --cards 0 --ctx 8192 --mode ${quality} \\\n  --temp 0 --gen 256 --chat "What causes a solar eclipse?"`
-        : `cd C:\\Arcane\n.\\arcane-serve.cmd \`\n  --model C:\\Models\\ajax-9b\\${weight.file} \`\n  --lora ${family.lora} \`\n  --vision ${family.mmproj} \`\n  --model-name ajax-9b --mode ${quality === 'balanced' ? 'lossless' : quality} --kv f16 --ctx 65536 --port 8001`;
+        : `b70 pull ${weight.id}\nb70 run ${weight.id}`;
       set('command', cmd);
-      return showClient(client, 'ajax-9b');
+      return showClient(client, weight.id);
     }
     if (source) {
       set('build', 'Source build required.');
@@ -1177,11 +1201,11 @@ claude --model ${id}`);
     const kv = lossy && !['inkling', 'muse'].includes(model) ? 'Q8_0' : 'FP16';
     set('fidelity', lossy ? `Lossy · ${kv} KV. Answers can change.` : 'FP16 KV · Verified drafts at the chosen precision.');
     field('fidelity').toggleAttribute('data-warning', lossy);
-    set('fit', !knownGib ? 'VRAM unmeasured · verify GGUF size'
+    set('fit', !knownGib ? 'Host-mapped PLE · fits 1× B70 (Win11 R8D)'
       : `${tooBig ? 'Over capacity' : 'Likely fits'} · ${budget.toFixed(1)} / 32 GiB`);
     field('used').style.width = knownGib ? `${Math.min(100, budget / 32 * 100)}%` : '0%';
-    for (const key of ['fit','used']) field(key).toggleAttribute('data-warning', tooBig || !knownGib);
-    set('budget', !knownGib ? 'File size not yet pinned in catalog.py. Check local GGUF size before launching.'
+    for (const key of ['fit','used']) field(key).toggleAttribute('data-warning', tooBig);
+    set('budget', !knownGib ? 'Live VRAM not pinned separately; see exact GGUF size below.'
       : tooBig ? `About ${(-remaining).toFixed(1)} GiB over budget per rank before KV.`
       : `KV headroom up to ${remaining.toFixed(1)} GiB per rank before overhead.`);
     set('basis', weight.basis || 'The weight file size approximates the model budget.');
@@ -1230,7 +1254,7 @@ claude --model ${id}`);
       return unavailable('A direct Arcane process cannot span these cards. Use the server to run independent copies.',
         'Switch to b70 serve', field('client'));
     }
-    const supportsSpeed = ['inkling', 'qwen4'].includes(model) || (direct && !['lfm2', 'lfm3', 'gemma', 'gemma-e4b', 'minicpmo', 'ajax', 'venus'].includes(model));
+    const supportsSpeed = ['inkling', 'qwen4'].includes(model) || (direct && !['lfm2', 'lfm3', 'gemma', 'gemma-e4b', 'minicpmo', 'ajax', 'venus', 'agnes'].includes(model));
     if (quality === 'speed' && !supportsSpeed) {
       return unavailable('Speed falls back to Balanced on this launch path. Choose Lossless or explicitly select Balanced.',
         'Use Lossless', field('builder').querySelector('[value="lossless"]'));

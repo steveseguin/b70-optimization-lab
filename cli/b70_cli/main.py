@@ -65,6 +65,26 @@ from .planner import (
 )
 
 
+def _cli_cmd_name() -> str:
+    """Return the user-facing CLI launcher name (e.g. b70-cli.cmd on Win11 portable ZIP)."""
+    return (os.environ.get("B70_CLI_NAME") or "").strip() or "b70"
+
+
+def _utf8_or_ascii(text: str, fallback: str) -> str:
+    """Use ASCII fallback when stdout cannot safely carry non-ASCII text on Windows."""
+    enc = getattr(sys.stdout, "encoding", None)
+    if not enc:
+        return text
+    try:
+        text.encode(enc)
+    except (LookupError, UnicodeEncodeError):
+        return fallback
+    norm = enc.lower().replace("-", "").replace("_", "")
+    if WINDOWS and norm not in ("utf8", "utf16", "utf16le", "utf16be", "utf32"):
+        return fallback
+    return text
+
+
 def _fmt_gb(n: int) -> str:
     if not n:
         return "?"
@@ -432,7 +452,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
             if embedded_mtp:
                 # pull has no flag for the embedded MTP runtime check.
                 raise FileNotFoundError(message + "Rerun the original command with --yes to download automatically.")
-            cmd_parts = ["b70", "pull", entry.id]
+            cmd_parts = [_cli_cmd_name(), "pull", entry.id]
             if not include_drafter:
                 cmd_parts.append("--no-drafter")
             if not include_lora:
@@ -694,7 +714,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     for e in t2:
         status = f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path else "[not downloaded]"
         print(f"  {e.id:<26} {status:<20} arch={e.architecture}  engine={e.engine}")
-    print("\nTip: Run any local GGUF directly with: b70 run /path/to/model.gguf")
+    print(f"\nTip: Run any local GGUF directly with: {_cli_cmd_name()} run /path/to/model.gguf")
     return 0
 
 
@@ -717,12 +737,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
             if WINDOWS:
                 escaped = str(path.resolve()).replace("'", "''")
                 print(f"  $env:B70_ENGINE_DIR = '{escaped}'")
-                print("  b70 serve inkling-2-mini")
+                print(f"  {_cli_cmd_name()} serve inkling-2-mini")
             else:
-                print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} b70 serve inkling-2-mini")
+                print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} {_cli_cmd_name()} serve inkling-2-mini")
         return 0
     if not args.model:
-        raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
+        raise SystemExit(f"Specify a model id (e.g. '{_cli_cmd_name()} pull inkling-2-mini') or pass --engine-only")
     entry = resolve_model(args.model)
     ple = validate_ple(entry, getattr(args, "ple", None)) if getattr(args, "ple", None) is not None else None
     extra = {"ple_override": ple} if ple is not None else {}
@@ -744,6 +764,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
         **extra,
     )
     print(f"Ready: {entry.id} -> {entry.local_path}")
+    print(f"Try: {_cli_cmd_name()} run {entry.id}")
     if entry.architecture == "muse-glimmer" and not args.no_drafter and entry.drafter_path:
         flag = ["--draft", str(entry.drafter_path)]
         print("To enable DFlash-2, add " + (subprocess.list2cmdline(flag) if WINDOWS else shlex.join(flag)))
@@ -863,7 +884,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.port is None:
         port = load_config()["default_port"]
         if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
+            raise ValueError(
+                f"default_port must be an integer from 1 to 65535; fix it with {_cli_cmd_name()} config set default_port <port>."
+            )
         args.port = port
 
     if getattr(args, "spec", None) is not None and not args.model:
@@ -1541,7 +1564,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     info["model"] = entry_to_dict(entry)
     cards = ",".join(map(str, info["cards"]))
     target = str(Path(args.model).expanduser().absolute()) if _is_local_model_path(args.model) else args.model
-    cmd = ["b70", "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
+    cmd = [_cli_cmd_name(), "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
     cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
     if ple is not None or entry.ple_path:
         cmd.extend(["--ple", ple or entry.ple_path])
@@ -1568,7 +1591,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"  {entry.architecture} | {info['backend']} | {entry.local_path or 'catalog only'}")
     print(f"  Context       {info['ctx']:,} tokens | requested mode {args.mode}")
     print(f"  Recommended   {info['recommended_cards'] or 'no supported'} {info['gpu_profile'].upper()} card(s)")
-    print(f"  VRAM estimate per rank ({info['rank_count']} × {gib(info['capacity_per_rank_gib'])}"
+    mul = _utf8_or_ascii("×", "x")
+    print(f"  VRAM estimate per rank ({info['rank_count']} {mul} {gib(info['capacity_per_rank_gib'])}"
           + (f", cards {cards}" if cards else "") + ")")
     print(f"    Budget      {gib(info['safe_budget_per_rank_gib'])} after reserve")
     print(f"    Weights     {gib(info['weights_per_rank_gib'])}")
@@ -2296,6 +2320,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf) and getattr(stream, "isatty", lambda: False)():
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except (OSError, ValueError, AttributeError):
+                    pass
     parser = build_parser()
     args = parser.parse_args(argv)
     engine = getattr(args, "engine", None)

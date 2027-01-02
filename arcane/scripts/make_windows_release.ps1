@@ -267,6 +267,10 @@ $b70CliCmdText = (@'
 @echo off
 setlocal EnableExtensions
 
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "B70_CLI_NAME=b70-cli.cmd"
+
 set "ARCANE_ROOT=%~dp0"
 set "B70_CLI_ENTRY=%ARCANE_ROOT%cli\b70"
 if not exist "%B70_CLI_ENTRY%" (

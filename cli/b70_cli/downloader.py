@@ -584,55 +584,70 @@ def pull_model(
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
 
-    for spec in selected_model_files(entry, include_drafter=include_drafter,
-                                     include_vision=include_vision, include_audio=include_audio,
-                                     include_tts=include_tts, include_lora=include_lora,
-                                     ple_override=ple_override, dflash=dflash):
-        if entry.architecture == "qwen4exp" and spec.is_embedding and not directory:
-            sibling = qwen4_implicit_embedding(Path(entry.local_path), spec)
-            if sibling:
-                print(f"Using existing Qwen4 embedding shard {sibling}", file=sys.stderr)
-                continue
-        if spec.role in ("audio", "tts", "token2wav") and spec.hf_subdir:
-            dest = dest_dir / spec.hf_subdir / spec.filename
-        else:
-            dest = (draft_dir if spec.role == "dflash" else dest_dir) / spec.filename
-        url = hf_download_url(spec)
-        print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)
-        try:
-            download_file(url, dest, expected_sha256=spec.sha256, headers=headers)
-            if spec.role == "main":
-                entry.local_path = str(dest_dir if directory else dest)
-            elif spec.role == "drafter":
-                entry.drafter_path = str(dest)
-            elif spec.role == "vision":
-                entry.vision_path = str(dest)
-            elif spec.role == "lora":
-                entry.lora_path = str(dest)
-            elif spec.role == "engram" and spec.hf_subdir == "engram":
-                entry.ple_path = str(dest)
-        except urllib.error.HTTPError as exc:
-            if spec.role == "drafter":
-                print(
-                    f"  note: optional drafter {spec.filename} unavailable ({exc.code}); checking fallback drafter...",
-                    file=sys.stderr,
-                )
-                alt = next((s for s in entry.files if s.role == "drafter_alt" and s.hf_repo), None)
-                if alt:
-                    alt_dest = dest_dir / alt.filename
-                    download_file(hf_download_url(alt), alt_dest, expected_sha256=alt.sha256, headers=headers)
-                    entry.drafter_path = str(alt_dest)
+    lock_candidates: list[tuple[Path, Path]] = []
+    pull_succeeded = False
+    try:
+        for spec in selected_model_files(entry, include_drafter=include_drafter,
+                                         include_vision=include_vision, include_audio=include_audio,
+                                         include_tts=include_tts, include_lora=include_lora,
+                                         ple_override=ple_override, dflash=dflash):
+            if entry.architecture == "qwen4exp" and spec.is_embedding and not directory:
+                sibling = qwen4_implicit_embedding(Path(entry.local_path), spec)
+                if sibling:
+                    print(f"Using existing Qwen4 embedding shard {sibling}", file=sys.stderr)
+                    continue
+            if spec.role in ("audio", "tts", "token2wav") and spec.hf_subdir:
+                dest = dest_dir / spec.hf_subdir / spec.filename
             else:
-                raise
+                dest = (draft_dir if spec.role == "dflash" else dest_dir) / spec.filename
+            url = hf_download_url(spec)
+            print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)
+            lock_candidates.append((dest, dest.with_name(dest.name + ".lock")))
+            try:
+                download_file(url, dest, expected_sha256=spec.sha256, headers=headers)
+                if spec.role == "main":
+                    entry.local_path = str(dest_dir if directory else dest)
+                elif spec.role == "drafter":
+                    entry.drafter_path = str(dest)
+                elif spec.role == "vision":
+                    entry.vision_path = str(dest)
+                elif spec.role == "lora":
+                    entry.lora_path = str(dest)
+                elif spec.role == "engram" and spec.hf_subdir == "engram":
+                    entry.ple_path = str(dest)
+            except urllib.error.HTTPError as exc:
+                if spec.role == "drafter":
+                    print(
+                        f"  note: optional drafter {spec.filename} unavailable ({exc.code}); checking fallback drafter...",
+                        file=sys.stderr,
+                    )
+                    alt = next((s for s in entry.files if s.role == "drafter_alt" and s.hf_repo), None)
+                    if alt:
+                        alt_dest = dest_dir / alt.filename
+                        lock_candidates.append((alt_dest, alt_dest.with_name(alt_dest.name + ".lock")))
+                        download_file(hf_download_url(alt), alt_dest, expected_sha256=alt.sha256, headers=headers)
+                        entry.drafter_path = str(alt_dest)
+                else:
+                    raise
 
-    if entry.architecture == "qwen4exp":
-        entry.drafter_path = str(draft_dir) if draft_dir else None
-        entry.ple_path = None if directory else find_qwen4_ple(Path(entry.local_path))
-    if ple_override is not None:
-        entry.ple_path = str(Path(ple_override).expanduser())
-    if directory:
-        entry.size_bytes = sum(p.stat().st_size for p in dest_dir.glob("*.safetensors") if p.is_file())
-    elif entry.local_path:
-        entry.size_bytes = split_shard_total_bytes(entry.local_path)
-        entry.size_bytes += standalone_ple_bytes(Path(entry.local_path), entry.ple_path)
-    return entry
+        if entry.architecture == "qwen4exp":
+            entry.drafter_path = str(draft_dir) if draft_dir else None
+            entry.ple_path = None if directory else find_qwen4_ple(Path(entry.local_path))
+        if ple_override is not None:
+            entry.ple_path = str(Path(ple_override).expanduser())
+        if directory:
+            entry.size_bytes = sum(p.stat().st_size for p in dest_dir.glob("*.safetensors") if p.is_file())
+        elif entry.local_path:
+            entry.size_bytes = split_shard_total_bytes(entry.local_path)
+            entry.size_bytes += standalone_ple_bytes(Path(entry.local_path), entry.ple_path)
+        pull_succeeded = True
+        return entry
+    finally:
+        if pull_succeeded:
+            for target, lock_path in lock_candidates:
+                part_path = target.with_name(target.name + ".part")
+                try:
+                    if not part_path.exists() and lock_path.is_file() and lock_path.stat().st_size == 0:
+                        lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass

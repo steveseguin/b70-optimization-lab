@@ -19,7 +19,6 @@ import http.client
 import json
 import sys
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -206,6 +205,22 @@ def _http_req(
 
 
 class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
+    def _assert_slot_drained(
+        self,
+        ctrl: b70_daemon.DaemonController,
+        slot: b70_daemon.ManagedSlot,
+        timeout_s: float = 2.0,
+    ) -> None:
+        wait_ev = threading.Event()
+        for _ in range(max(1, int(timeout_s / 0.02))):
+            with ctrl.lock:
+                in_flight = slot.in_flight
+            if in_flight == 0:
+                return
+            wait_ev.wait(0.02)
+        with ctrl.lock:
+            self.assertEqual(slot.in_flight, 0)
+
     def test_daemon_forwards_session_headers_for_sticky_dp_routing_and_cors(self) -> None:
         pool, up_port = _start_universal_server(
             self,
@@ -270,10 +285,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         health = json.loads(raw)
         self.assertEqual(health["sticky_hits"], 3)
         self.assertEqual(health["sticky_fallbacks"], 0)
-        deadline = time.monotonic() + 2.0
-        while slot.in_flight != 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(slot.in_flight, 0)
+        self._assert_slot_drained(_ctrl, slot)
 
         # CORS preflight on both b70d and direct universal_server.py allows session headers.
         st_d, hdrs_d, _ = _http_req(
@@ -349,10 +361,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         exposed = {h.strip() for h in hdrs.get("access-control-expose-headers", "").split(",")}
         for k in (*VISION_HEADERS.keys(), "X-Arcane-Warning"):
             self.assertIn(k, exposed)
-        deadline = time.monotonic() + 2.0
-        while slot.in_flight != 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(slot.in_flight, 0)
+        self._assert_slot_drained(_ctrl, slot)
 
         # Direct universal_server.py also exposes all 6 vision telemetry headers in CORS.
         _pool, us_port = _start_universal_server(self, [_FakeEngine()])
@@ -418,10 +427,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         msg_t = json.loads(raw_t)["error"]["message"]
         self.assertIn("Native omni audio tower (--audio)", msg_t)
         self.assertIn("--audio-helper", msg_t)
-        deadline = time.monotonic() + 2.0
-        while slot.in_flight != 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(slot.in_flight, 0)
+        self._assert_slot_drained(_ctrl, slot)
 
         # 2. Non-omni worker preserves _TTS_HELPER_HINT and _AUDIO_HELPER_HINT verbatim.
         _plain_pool, plain_port = _start_universal_server(self, [_FakeEngine()], model_name="plain-llm")
@@ -484,7 +490,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         self.assertEqual(seen_mp["path"], "/v1/audio/transcriptions")
         self.assertEqual(seen_mp["content_type"], f"multipart/form-data; boundary={boundary}")
         self.assertEqual(seen_mp["body"], mp_body)
-        self.assertEqual(asr_slot.in_flight, 0)
+        self._assert_slot_drained(_asr_ctrl, asr_slot)
 
     def test_all_four_session_headers_unified_across_slots1_prefix_cache_and_b70d(self) -> None:
         """All 4 session headers work identically on --slots 1 prefix-cache, ReplicaPool sticky DP, and b70d."""
@@ -595,10 +601,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
             )
             self.assertEqual(st_b, 400, (bad_hdrs, raw_b))
         self.assertEqual(len(seen_ckpt_sessions), bad_before)
-        deadline = time.monotonic() + 2.0
-        while slot.in_flight != 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(slot.in_flight, 0)
+        self._assert_slot_drained(_ctrl, slot)
 
         # 3. All 4 headers are allowed in CORS preflight on both b70d and direct universal_server.py.
         st_u, hdrs_u, _ = _http_req(
@@ -644,7 +647,7 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         st_h, _hh, raw_h = _http_req(dp_port, "GET", "/health")
         self.assertEqual(st_h, 200)
         self.assertEqual(json.loads(raw_h)["sticky_hits"], 3)
-        self.assertEqual(dp_slot.in_flight, 0)
+        self._assert_slot_drained(_dp_ctrl, dp_slot)
 
 
 if __name__ == "__main__":

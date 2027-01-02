@@ -8,6 +8,7 @@ offline and cross-platform tests remain deterministic and fast.
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime, timezone
 import hashlib
 import math
 import os
@@ -32,6 +33,21 @@ WIN11_B70_KNOWN_GOOD_DRIVERS: tuple[str, ...] = (
 )
 WIN11_B70_MIN_DRIVER_TUPLE = (32, 0, 101, 8629)
 WIN11_ZE_LOADER_EXPECTED_MIN = (1, 2, 3)
+ZE_LOADER_STALE_MAX_MAJOR_MINOR = (1, 32)
+ZE_LOADER_RECOMMENDED_MAJOR_MINOR = (1, 37)  # #481 Timing Checker & #544 DllMain fix
+B65_SUPER_CANDIDATE_DEVICE_IDS: frozenset[str] = frozenset({"0xe222", "0xe220", "0xe221"})
+B65_SUPER_MIN_BOOST_MHZ = 2650
+B65_SUPER_MIN_POWER_LIMIT_W = 230
+B65_SUPER_RACK_POWER_WARN_W = 250
+B65_SUPER_THROTTLE_WARN_MHZ = 2450
+# Intentionally empty until verified retail AIB subsystem dumps land.
+B65_SUPER_KNOWN_SSIDS: frozenset[str] = frozenset()
+WIN11_9261_WHQL_SHA512_PREFIX = "002106c0"
+WIN11_9261_BETA_SHA512_PREFIX = "6284674a"
+WIN11_9261_WHQL_MIN_DATE = "2026-12-08"
+_HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 REQUIRED_L0_EXPORTS: tuple[str, ...] = (
     "zeInit",
     "zeDriverGet",
@@ -89,7 +105,11 @@ _DISPLAY_CLASS_REG_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325
 _VER_RE = re.compile(r"^(?:[0-9]+:)?v?([0-9]+(?:\.[0-9]+){0,5})")
 _ASPM_AC_RE = re.compile(r"Current\s+AC\s+Power\s+Setting\s+Index\s*:\s*(0x[0-9a-fA-F]+)", re.I)
 _ASPM_MODE_NAMES = {0: "Off", 1: "Moderate power savings", 2: "Maximum power savings"}
-_ASPM_REMEDIATION = "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 && powercfg /setactive SCHEME_CURRENT"
+_ASPM_REMEDIATION = "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0; powercfg /setactive SCHEME_CURRENT"
+_WEVT_DATE_RE = re.compile(
+    r"(?im)^\s*Date\s*:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)\s*$"
+)
 _IGPU_NAME_RE = re.compile(
     r"\b(?:uhd|iris|integrated|lunar *lake|arrow *lake|meteor *lake|raptor *lake|alder *lake|xe-lpg)\b",
     re.I,
@@ -155,17 +175,33 @@ def compute_win11_commit_budget_mb(
     )
 
 
-def _pagefile_remediation_mb(required_commit_mb: int, phys_total_mb: int | None, deficit_mb: int) -> str:
+def _pagefile_remediation_mb(
+    required_commit_mb: int,
+    phys_total_mb: int | None,
+    deficit_mb: int,
+    *,
+    system_managed: bool | None = None,
+) -> str:
     min_pf_mb = (
         max(deficit_mb + 4096, max(0, required_commit_mb - phys_total_mb) + 4096)
         if phys_total_mb is not None
         else deficit_mb + 4096
     )
-    return (
+    msg = (
         f"Increase the Windows NVMe pagefile in System Properties -> Advanced -> Performance -> "
         f"Virtual Memory to at least {min_pf_mb} MiB (~{math.ceil(min_pf_mb / 1024)} GiB initial/max) "
         f"so OS commit limit >= {required_commit_mb} MiB."
     )
+    if system_managed is True:
+        msg += (
+            " Note: a Windows system-managed pagefile is enabled and auto-grows under load "
+            "(up to available disk / OS cap), so runtime commit limit can expand beyond the current figure."
+        )
+    elif system_managed is None:
+        msg += (
+            " Note: Windows system-managed pagefiles auto-grow under load up to available disk / OS cap."
+        )
+    return msg
 
 
 def read_commit_status_mb() -> dict[str, int | str | None] | None:
@@ -257,7 +293,7 @@ def _win_file_version(path: Path) -> str | None:
         version_dll = ctypes.windll.version
         handle = ctypes.c_uint32(0)
         size = version_dll.GetFileVersionInfoSizeW(str(path), ctypes.byref(handle))
-        if not size:
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
             return None
         buf = ctypes.create_string_buffer(size)
         if not version_dll.GetFileVersionInfoW(str(path), 0, size, buf):
@@ -266,10 +302,12 @@ def _win_file_version(path: Path) -> str | None:
         length = ctypes.c_uint32(0)
         if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
             return None
-        if length.value < 52 or not ptr.value:
+        if not isinstance(length.value, int) or length.value < 52 or not ptr.value:
             return None
         # VS_FIXEDFILEINFO: dwFileVersionMS at offset 8, dwFileVersionLS at offset 12
         fixed = ctypes.string_at(ptr.value, 20)
+        if not isinstance(fixed, (bytes, bytearray)) or len(fixed) < 20:
+            return None
         sig, _struc_ver, ms, ls = struct.unpack_from("<IIII", fixed, 0)
         if sig != 0xFEEF04BD:
             return None
@@ -438,6 +476,25 @@ _WHEA_WINDOW_MS = _WHEA_WINDOW_DAYS * 86_400 * 1000
 _WHEA_PROVIDERS_XPATH = "(Provider[@Name='Microsoft-Windows-WHEA-Logger'] or Provider[@Name='WHEA-Logger'])"
 
 
+def _parse_wevt_newest_timestamp(stdout: str) -> str | None:
+    """Extract the newest event ISO-8601 UTC timestamp from `wevtutil /rd:true /f:text` output."""
+    if not isinstance(stdout, str) or not stdout:
+        return None
+    m = _WEVT_DATE_RE.search(stdout)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    try:
+        # Trim 7-digit Windows FILETIME fractions to microseconds for datetime.fromisoformat.
+        norm = re.sub(r"(\.\d{6})\d+(?=(?:Z|[+-]))", r"\1", raw)
+        dt = datetime.fromisoformat(norm.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        return dt.isoformat()
+    except ValueError:
+        return raw
+
+
 def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False, window_days: int = _WHEA_WINDOW_DAYS) -> dict[str, Any]:
     """Bounded read-only query of Windows Event Log WHEA-Logger Event ID 17 (<= 3s timeout)."""
     global _whea_cache
@@ -453,7 +510,7 @@ def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False,
     t_start = time.monotonic()
     capped_at = 20
 
-    def _run_wevt(xpath: str, budget_s: float) -> tuple[int | None, str | None]:
+    def _run_wevt(xpath: str, budget_s: float) -> tuple[int | None, str | None, str | None]:
         cmd = ["wevtutil", "qe", "System", f"/q:{xpath}", f"/c:{capped_at}", "/rd:true", "/f:text"]
         try:
             proc = subprocess.run(
@@ -464,32 +521,39 @@ def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False,
                 timeout=max(0.1, budget_s),
             )
         except subprocess.TimeoutExpired:
-            return None, f"wevtutil timed out after {budget_s:.1f}s"
+            return None, None, f"wevtutil timed out after {budget_s:.1f}s"
         except PermissionError:
-            return None, "access denied reading System event log"
+            return None, None, "access denied reading System event log"
         except (OSError, UnicodeError) as exc:
-            return None, str(exc)
-        stderr_l = (proc.stderr or "").lower()
-        if proc.returncode != 0:
+            return None, None, str(exc)
+        stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+        stderr_l = stderr.lower()
+        rc = proc.returncode
+        if not isinstance(rc, int) or isinstance(rc, bool) or rc != 0:
             if "access is denied" in stderr_l or "0x5" in stderr_l or "privilege" in stderr_l:
-                return None, "access denied reading WHEA-Logger events"
-            return None, (proc.stderr or f"wevtutil exited {proc.returncode}").strip()
-        stdout = proc.stdout or ""
-        return len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout)), None
+                return None, None, "access denied reading WHEA-Logger events"
+            return None, None, (stderr or f"wevtutil exited {rc}").strip()
+        if not isinstance(proc.stdout, str):
+            return None, None, "wevtutil stdout unavailable"
+        stdout = proc.stdout
+        count = len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout))
+        return count, _parse_wevt_newest_timestamp(stdout), None
 
     recent_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17 and TimeCreated[timediff(@SystemTime) <= {win_ms}]]]"
-    recent_count, err = _run_wevt(recent_xpath, bounded)
+    recent_count, recent_newest, err = _run_wevt(recent_xpath, bounded)
     if err is not None or recent_count is None:
         return {"skipped": True, "reason": err or "unavailable", "count": None, "window_days": win_days}
 
     total_sample_count: int | None = recent_count
+    all_newest: str | None = None
     rem_s = bounded - (time.monotonic() - t_start)
     if recent_count < capped_at and rem_s >= 0.25:
         all_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17]]"
-        all_count, all_err = _run_wevt(all_xpath, rem_s)
+        all_count, all_newest, all_err = _run_wevt(all_xpath, rem_s)
         if all_err is None and all_count is not None:
             total_sample_count = max(recent_count, all_count)
 
+    newest_event_utc = recent_newest if recent_newest is not None else all_newest
     res: dict[str, Any] = {
         "skipped": False,
         "count": recent_count,
@@ -498,11 +562,32 @@ def _read_whea_17_events(*, timeout_s: float = 2.5, force_refresh: bool = False,
         "total_sample_capped_at": capped_at,
         "window_days": win_days,
         "capped_at": capped_at,
+        "newest_event_utc": newest_event_utc,
         "providers": ["Microsoft-Windows-WHEA-Logger", "WHEA-Logger"],
     }
     with _whea_cache_lock:
         _whea_cache = (time.monotonic(), dict(res))
     return res
+
+
+def _check_glibc_version(rep: Any, is_windows: bool) -> dict[str, Any]:
+    if is_windows:
+        return _check(
+            "glibc_version",
+            "skip",
+            "glibc check skipped on Windows (not applicable; Windows does not use glibc).",
+            "",
+            {"platform": "windows", "version": getattr(rep, "glibc_version", "n/a"), "ok": None},
+        )
+    ver = str(getattr(rep, "glibc_version", "unknown") or "unknown")
+    ok = bool(getattr(rep, "glibc_ok", False))
+    return _check(
+        "glibc_version",
+        "pass" if ok else "fail",
+        f"glibc {ver} meets >= 2.39." if ok else f"glibc {ver} is below required >= 2.39.",
+        "" if ok else "Use Ubuntu 24.04+ (or a host with glibc >= 2.39) for prebuilt bmg_g31 releases.",
+        {"platform": "posix", "version": ver, "ok": ok},
+    )
 
 
 def _check_neo_runtime(rep: Any, is_windows: bool, neo_probe: Callable[[], str | None] | None) -> dict[str, Any]:
@@ -666,26 +751,395 @@ def _check_win11_b70_driver(
     )
 
 
+def _normalize_pci_hex16(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if not cleaned or not re.fullmatch(r"[0-9a-f]{1,4}", cleaned):
+        return None
+    return f"0x{int(cleaned, 16):04x}"
+
+
+def _normalize_ssid(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    parts = raw.strip().lower().replace("-", ":").split(":")
+    if len(parts) != 2:
+        return None
+    sv = _normalize_pci_hex16(parts[0])
+    sd = _normalize_pci_hex16(parts[1])
+    if not sv or not sd:
+        return None
+    return f"{sv[2:]}:{sd[2:]}"
+
+
+def identify_battlemage_sku(
+    vendor_id: str,
+    device_id: str,
+    *,
+    xe_core_count: int | None = None,
+    subsystem_id: str | None = None,
+    max_boost_mhz: int | None = None,
+    power_limit_default_w: int | None = None,
+    sustained_clock_mhz: int | None = None,
+    card_count: int = 1,
+    known_b65_super_ssids: Any = None,
+) -> dict[str, Any]:
+    """Disambiguate Arc Pro B65 vs B65 Super without matching colliding IDs alone."""
+    norm_v = _normalize_pci_hex16(vendor_id)
+    norm_d = _normalize_pci_hex16(device_id)
+    norm_ssid = _normalize_ssid(subsystem_id)
+    codes: list[str] = []
+    if norm_v != "0x8086" or norm_d is None:
+        return {
+            "sku_key": "unknown",
+            "name": "Unknown GPU",
+            "vendor_id": norm_v,
+            "device_id": norm_d,
+            "subsystem_id": norm_ssid,
+            "pci_id_verified": False,
+            "disambiguated_by": [],
+            "estimate_source": "heuristic",
+            "finding_codes": ["UNKNOWN_VENDOR_OR_DEVICE"],
+        }
+    direct = {
+        "0xe223": ("bmg_g31_b70", "Intel Arc Pro B70", 32, True, "measured"),
+        "0xe211": ("bmg_g21_b60", "Intel Arc Pro B60", 20, True, "heuristic"),
+        "0xe212": ("bmg_g21_b50", "Intel Arc Pro B50", 16, True, "heuristic"),
+        "0xe20b": ("bmg_g21_b580", "Intel Arc B580", 20, True, "heuristic"),
+        "0xe20c": ("bmg_g21_b570", "Intel Arc B570", 18, True, "heuristic"),
+    }
+    if norm_d in direct:
+        sku_key, name, exp_xe, verified, src = direct[norm_d]
+        if xe_core_count is not None and xe_core_count != exp_xe:
+            codes.append("XE_CORE_COUNT_MISMATCH")
+        if src == "heuristic":
+            codes.append("SKU_NO_SILICON_RECEIPT")
+        return {
+            "sku_key": sku_key,
+            "name": name,
+            "vendor_id": norm_v,
+            "device_id": norm_d,
+            "subsystem_id": norm_ssid,
+            "xe_core_count": exp_xe if xe_core_count is None else xe_core_count,
+            "pci_id_verified": verified,
+            "disambiguated_by": [f"device_id:{norm_d}"],
+            "estimate_source": src,
+            "finding_codes": codes,
+        }
+    if norm_d in B65_SUPER_CANDIDATE_DEVICE_IDS:
+        allowlist = (
+            B65_SUPER_KNOWN_SSIDS
+            if known_b65_super_ssids is None
+            else frozenset(s for raw in known_b65_super_ssids if (s := _normalize_ssid(raw)) is not None)
+        )
+        if xe_core_count is not None and xe_core_count != 20:
+            return {
+                "sku_key": "unknown_g31",
+                "name": f"Unknown Intel BMG-G31 ({norm_d}, {xe_core_count} Xe)",
+                "vendor_id": norm_v,
+                "device_id": norm_d,
+                "subsystem_id": norm_ssid,
+                "xe_core_count": xe_core_count,
+                "pci_id_verified": False,
+                "disambiguated_by": [],
+                "estimate_source": "heuristic",
+                "finding_codes": ["UNKNOWN_G31_SKU"],
+            }
+        if xe_core_count is None:
+            return {
+                "sku_key": "bmg_g31_b65_unverified",
+                "name": "Intel Arc Pro B65 (unverified bin)",
+                "vendor_id": norm_v,
+                "device_id": norm_d,
+                "subsystem_id": norm_ssid,
+                "xe_core_count": None,
+                "pci_id_verified": False,
+                "disambiguated_by": [],
+                "estimate_source": "heuristic",
+                "finding_codes": ["XE_CORE_COUNT_UNAVAILABLE"],
+            }
+        signals: list[str] = []
+        ssid_match = norm_ssid is not None and norm_ssid in allowlist
+        if ssid_match:
+            signals.append("subsystem_id_allowlist")
+        if max_boost_mhz is not None and max_boost_mhz >= B65_SUPER_MIN_BOOST_MHZ:
+            signals.append(f"max_boost_mhz>={B65_SUPER_MIN_BOOST_MHZ}")
+        if power_limit_default_w is not None and power_limit_default_w >= B65_SUPER_MIN_POWER_LIMIT_W:
+            signals.append(f"power_limit_default_w>={B65_SUPER_MIN_POWER_LIMIT_W}")
+        if signals:
+            codes.append("B65_SUPER_PCI_ID_UNVERIFIED")
+            if not ssid_match:
+                codes.append("SKU_DISAMBIGUATED_BY_POWER_CLOCK")
+            if norm_d in ("0xe220", "0xe221"):
+                codes.append("B65_SUPER_CANDIDATE_G31_ID")
+            if card_count >= 2 and power_limit_default_w is not None and power_limit_default_w >= B65_SUPER_RACK_POWER_WARN_W:
+                codes.append("B65_SUPER_TBP_THERMAL_CHECK")
+            if sustained_clock_mhz is not None and sustained_clock_mhz < B65_SUPER_THROTTLE_WARN_MHZ:
+                codes.append("B65_SUPER_CLOCK_THROTTLE")
+            codes.append("SKU_NO_SILICON_RECEIPT")
+            return {
+                "sku_key": "bmg_g31_b65_super",
+                "name": "Intel Arc Pro B65 Super",
+                "vendor_id": norm_v,
+                "device_id": norm_d,
+                "subsystem_id": norm_ssid,
+                "xe_core_count": 20,
+                "pci_id_verified": False,
+                "disambiguated_by": signals,
+                "estimate_source": "heuristic",
+                "finding_codes": codes,
+            }
+        if norm_d == "0xe222":
+            return {
+                "sku_key": "bmg_g31_b65",
+                "name": "Intel Arc Pro B65",
+                "vendor_id": norm_v,
+                "device_id": norm_d,
+                "subsystem_id": norm_ssid,
+                "xe_core_count": 20,
+                "pci_id_verified": True,
+                "disambiguated_by": ["device_id:0xe222"],
+                "estimate_source": "heuristic",
+                "finding_codes": ["SKU_NO_SILICON_RECEIPT"],
+            }
+        return {
+            "sku_key": "bmg_g31_b65_unverified",
+            "name": "Intel Arc Pro B65 (unverified bin)",
+            "vendor_id": norm_v,
+            "device_id": norm_d,
+            "subsystem_id": norm_ssid,
+            "xe_core_count": 20,
+            "pci_id_verified": False,
+            "disambiguated_by": [],
+            "estimate_source": "heuristic",
+            "finding_codes": ["UNKNOWN_G31_CANDIDATE_ID", "SKU_NO_SILICON_RECEIPT"],
+        }
+    return {
+        "sku_key": "unknown_intel",
+        "name": f"Unknown Intel GPU ({norm_d})",
+        "vendor_id": norm_v,
+        "device_id": norm_d,
+        "subsystem_id": norm_ssid,
+        "xe_core_count": xe_core_count,
+        "pci_id_verified": False,
+        "disambiguated_by": [],
+        "estimate_source": "heuristic",
+        "finding_codes": ["UNKNOWN_INTEL_DEVICE_ID"],
+    }
+
+
+def verify_win11_9261_sha512_prefix(
+    version: str,
+    *,
+    installer_sha512: str | None = None,
+    driver_date: str | None = None,
+) -> dict[str, Any]:
+    """Prefix-only SHA-512 verifier stub for Win11 32.0.101.9261 Beta vs WHQL."""
+    vt = parse_version_tuple(version)
+    out: dict[str, Any] = {
+        "version": version,
+        "hash_stub_mode": "prefix_only_8hex",
+        "whql_9261_verified": None,
+        "beta_9261_collision_risk": False,
+        "date_valid": None,
+        "status": "ok",
+        "reason": "Version is not 32.0.101.9261.",
+    }
+    if not vt or len(vt) < 4 or vt[:4] != (32, 0, 101, 9261):
+        return out
+    date_bad = False
+    if driver_date is not None:
+        ds = driver_date.strip()
+        if _ISO_DATE_RE.fullmatch(ds):
+            out["date_valid"] = ds >= WIN11_9261_WHQL_MIN_DATE
+            date_bad = not out["date_valid"]
+        else:
+            out["date_valid"] = False
+            date_bad = True
+    if not isinstance(installer_sha512, str) or not _HEX128_RE.fullmatch(installer_sha512.strip()):
+        out["beta_9261_collision_risk"] = True
+        out["status"] = "fail" if date_bad else "warn"
+        out["reason"] = "Win11 9261 requires a 128-hex SHA-512 to distinguish Beta (6284674a...) from WHQL (002106c0...)."
+        return out
+    digest = installer_sha512.strip().lower()
+    if digest.startswith(WIN11_9261_BETA_SHA512_PREFIX):
+        out["whql_9261_verified"] = False
+        out["beta_9261_collision_risk"] = True
+        out["status"] = "fail"
+        out["reason"] = "Matched Dec 2 Beta 9261 SHA-512 prefix (6284674a...); Dec 10 WHQL (002106c0...) required."
+        return out
+    if digest.startswith(WIN11_9261_WHQL_SHA512_PREFIX):
+        if date_bad:
+            out["whql_9261_verified"] = False
+            out["beta_9261_collision_risk"] = True
+            out["status"] = "fail"
+            out["reason"] = f"WHQL SHA-512 prefix matched, but driver_date={driver_date!r} precedes {WIN11_9261_WHQL_MIN_DATE}."
+            return out
+        out["whql_9261_verified"] = True
+        out["status"] = "ok"
+        out["reason"] = "Matched Dec 10 WHQL 9261 SHA-512 prefix (002106c0...)."
+        return out
+    out["whql_9261_verified"] = False
+    out["beta_9261_collision_risk"] = True
+    out["status"] = "fail" if date_bad else "warn"
+    out["reason"] = f"Unrecognized Win11 9261 SHA-512 prefix ({digest[:8]}...)."
+    return out
+
+
+def _is_openvino_path(path_str: str | None) -> bool:
+    return bool(path_str and "openvino" in str(path_str).lower())
+
+
+def _discover_openvino_ze_loaders(env: dict[str, str], is_windows: bool) -> list[str]:
+    """Read-only scan of PATH/LD_LIBRARY_PATH for OpenVINO-bundled Level Zero loaders (#194267)."""
+    raw_var = env.get("PATH", "") if is_windows else env.get("LD_LIBRARY_PATH", "")
+    if not raw_var:
+        return []
+    sep = ";" if is_windows else os.pathsep
+    hits: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_var.split(sep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or not _is_openvino_path(cleaned):
+            continue
+        dpath = Path(cleaned)
+        if not dpath.is_dir():
+            continue
+        if is_windows:
+            cand = dpath / "ze_loader.dll"
+            if cand.is_file():
+                s = str(cand)
+                if s not in seen:
+                    seen.add(s)
+                    hits.append(s)
+        else:
+            try:
+                for p in sorted(dpath.iterdir()):
+                    if p.name == "libze_loader.so" or p.name.startswith("libze_loader.so."):
+                        s = str(p)
+                        if s not in seen:
+                            seen.add(s)
+                            hits.append(s)
+            except OSError:
+                continue
+    return hits
+
+
+def _check_b65_super_disambiguation(rep: Any) -> dict[str, Any]:
+    """Check only colliding 0xE220/0xE221/0xE222 GPUs; never misclassify B70 (0xE223)."""
+    gpus = list(getattr(rep, "gpus", ()) or ())
+    candidates = []
+    for g in gpus:
+        vendor = _normalize_pci_hex16(str(getattr(g, "vendor", "")))
+        device = _normalize_pci_hex16(str(getattr(g, "device", "")))
+        if vendor == "0x8086" and device in B65_SUPER_CANDIDATE_DEVICE_IDS:
+            candidates.append((g, device))
+    if not candidates:
+        return _check(
+            "b65_super_disambiguation",
+            "pass",
+            "No colliding 0xE220/0xE221/0xE222 GPU detected (B65 Super PCI ID remains unverified).",
+            "",
+            {
+                "colliding_candidates": 0,
+                "b70_count": int(getattr(rep, "b70_count", 0) or 0),
+                "b65_super_unverified": True,
+            },
+        )
+    warn_codes = {
+        "UNKNOWN_G31_SKU",
+        "XE_CORE_COUNT_UNAVAILABLE",
+        "UNKNOWN_G31_CANDIDATE_ID",
+        "B65_SUPER_TBP_THERMAL_CHECK",
+        "B65_SUPER_CLOCK_THROTTLE",
+    }
+    results: list[dict[str, Any]] = []
+    has_warn = False
+    for g, dev in candidates:
+        xe_cores = getattr(g, "xe_core_count", None)
+        if xe_cores is None:
+            xe_cores = getattr(g, "xe_cores", None)
+        ident = identify_battlemage_sku(
+            "0x8086",
+            dev,
+            xe_core_count=xe_cores,
+            subsystem_id=getattr(g, "subsystem_id", None),
+            max_boost_mhz=getattr(g, "max_boost_mhz", None),
+            power_limit_default_w=getattr(g, "power_limit_default_w", None),
+            sustained_clock_mhz=getattr(g, "sustained_clock_mhz", None),
+            card_count=len(candidates),
+        )
+        results.append(ident)
+        if any(code in warn_codes for code in ident["finding_codes"]):
+            has_warn = True
+    names = ", ".join(f"{r['name']} ({r['device_id']})" for r in results)
+    return _check(
+        "b65_super_disambiguation",
+        "warn" if has_warn else "pass",
+        f"Disambiguated {len(results)} colliding BMG-G31 candidate(s): {names}.",
+        "Confirm exact retail PCI/subsystem ID and xe_core_count via lspci -d 8086: -nnvv / xpu-smi."
+        if has_warn else "",
+        {
+            "colliding_candidates": len(results),
+            "b65_super_unverified": True,
+            "candidates": results,
+        },
+    )
+
+
 def _check_ze_loader_conflict(
     rep: Any,
     is_windows: bool,
     ze_loader_probe: Callable[[], dict[str, Any] | None] | None,
     *,
+    env: dict[str, str] | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     min_str = ".".join(str(x) for x in WIN11_ZE_LOADER_EXPECTED_MIN)
+    eff_env = os.environ if env is None else env
+    tracing_enabled = (eff_env.get("ZE_ENABLE_TRACING_LAYER") or "").strip().lower() in _TRUTHY_ENV
     if not is_windows and ze_loader_probe is None:
+        ov_hits = _discover_openvino_ze_loaders(eff_env, False)
+        if ov_hits:
+            sev = "fail" if tracing_enabled else "warn"
+            return _check(
+                "ze_loader_conflict",
+                sev,
+                f"OpenVINO 2026.5 Level Zero loader collision detected ({', '.join(ov_hits)}; bug #194267 with ze_tracing_layer).",
+                "Remove OpenVINO's libze_loader.so from LD_LIBRARY_PATH and pin Intel's bundled loader (>= 1.37.0).",
+                {
+                    "expected_system32_min": min_str,
+                    "openvino_conflict_194267": True,
+                    "openvino_paths": ov_hits,
+                },
+            )
         return _check(
             "ze_loader_conflict",
             "skip",
             "Win11 ze_loader.dll shadowing check skipped on non-Windows OS.",
             "",
-            {"expected_system32_min": min_str},
+            {
+                "expected_system32_min": min_str,
+                "openvino_conflict_194267": False,
+                "stale_lte_1_32": False,
+                "below_recommended_1_37_0": False,
+            },
         )
+    openvino_paths: list[str] = []
     if ze_loader_probe is not None:
         probe = ze_loader_probe() or {}
         system32 = probe.get("system32")
         bundled = probe.get("bundled")
+        raw_ov = probe.get("openvino")
+        if isinstance(raw_ov, list):
+            for item in raw_ov:
+                if isinstance(item, str) and item.strip():
+                    openvino_paths.append(item.strip())
+                elif isinstance(item, dict) and item.get("path"):
+                    openvino_paths.append(str(item["path"]))
     elif sys.platform == "win32":
         sys_path = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "ze_loader.dll"
         system32 = inspect_windows_dll(sys_path) if sys_path.is_file() else None
@@ -706,13 +1160,19 @@ def _check_ze_loader_conflict(
                 if not same:
                     bundled = inspect_windows_dll(cand)
                     break
+        openvino_paths = _discover_openvino_ze_loaders(eff_env, True)
     else:
         return _check(
             "ze_loader_conflict",
             "skip",
             "Win11 ze_loader.dll inspection unavailable outside native win32.",
             "",
-            {"expected_system32_min": min_str},
+            {
+                "expected_system32_min": min_str,
+                "openvino_conflict_194267": False,
+                "stale_lte_1_32": False,
+                "below_recommended_1_37_0": False,
+            },
         )
 
     def _missing_exports(entry: dict[str, Any] | None) -> list[str]:
@@ -736,16 +1196,38 @@ def _check_ze_loader_conflict(
         required_present = None
         missing_required = None
 
+    active_ver_str = (active_entry.get("version") if isinstance(active_entry, dict) else None)
+    active_tup = parse_version_tuple(active_ver_str)
+    stale_lte_1_32 = bool(active_tup and len(active_tup) >= 2 and active_tup[:2] <= ZE_LOADER_STALE_MAX_MAJOR_MINOR)
+    below_recommended_1_37_0 = bool(
+        active_tup and len(active_tup) >= 2 and active_tup[:2] < ZE_LOADER_RECOMMENDED_MAJOR_MINOR
+    )
+    active_is_openvino = bool(isinstance(active_entry, dict) and _is_openvino_path(active_entry.get("path")))
+    openvino_conflict_194267 = bool(openvino_paths or active_is_openvino)
+
     details = {
         "expected_system32_min": min_str,
         "required_exports": list(REQUIRED_L0_EXPORTS),
         "export_count": export_count,
         "required_exports_present": required_present,
         "missing_required_exports": missing_required,
+        "openvino_conflict_194267": openvino_conflict_194267,
+        "stale_lte_1_32": stale_lte_1_32,
+        "below_recommended_1_37_0": below_recommended_1_37_0,
         "system32": _compact_dll_info(system32, verbose=verbose),
         "bundled": _compact_dll_info(bundled, verbose=verbose),
     }
+    if openvino_paths:
+        details["openvino_paths"] = openvino_paths
     if not system32 and not bundled:
+        if openvino_conflict_194267:
+            return _check(
+                "ze_loader_conflict",
+                "fail",
+                f"Only OpenVINO-bundled ze_loader found ({', '.join(openvino_paths)}); #194267 crash risk with ze_tracing_layer.",
+                "Isolate OpenVINO's ze_loader from PATH/LD_LIBRARY_PATH and install Intel's loader (>= 1.37.0).",
+                details,
+            )
         return _check(
             "ze_loader_conflict",
             "warn",
@@ -760,6 +1242,16 @@ def _check_ze_loader_conflict(
     s_ver = system32.get("version") if system32 else None
     b_tup = parse_version_tuple(b_ver)
     s_tup = parse_version_tuple(s_ver)
+
+    if openvino_conflict_194267 and (active_is_openvino or tracing_enabled):
+        ov_desc = ", ".join(openvino_paths) if openvino_paths else str(active_entry.get("path"))
+        return _check(
+            "ze_loader_conflict",
+            "fail",
+            f"OpenVINO 2026.5 Level Zero loader collision ({ov_desc}); #194267 crash with ze_tracing_layer.",
+            "Remove OpenVINO's bundled ze_loader from PATH/LD_LIBRARY_PATH and pin Intel's loader (>= 1.37.0).",
+            details,
+        )
 
     if bundled:
         if bundled_missing:
@@ -794,6 +1286,14 @@ def _check_ze_loader_conflict(
                 "Prefer System32\\ze_loader.dll (v1.2.3+) or align the bundled loader version to prevent ABI shadowing.",
                 details,
             )
+        if openvino_conflict_194267:
+            return _check(
+                "ze_loader_conflict",
+                "warn",
+                f"OpenVINO Level Zero loader present alongside bundled loader ({', '.join(openvino_paths)}; bug #194267).",
+                "Remove OpenVINO's bundled ze_loader from PATH/LD_LIBRARY_PATH to prevent #194267 tracing collisions.",
+                details,
+            )
         return _check(
             "ze_loader_conflict",
             "pass",
@@ -817,6 +1317,14 @@ def _check_ze_loader_conflict(
             "fail",
             f"System32\\ze_loader.dll ({s_ver}) is older than expected v{min_str}.",
             "Update the Intel Arc Pro Windows driver to obtain ze_loader.dll >= v1.2.3.",
+            details,
+        )
+    if openvino_conflict_194267:
+        return _check(
+            "ze_loader_conflict",
+            "warn",
+            f"OpenVINO Level Zero loader present alongside System32 ({', '.join(openvino_paths)}; bug #194267).",
+            "Remove OpenVINO's bundled ze_loader from PATH/LD_LIBRARY_PATH to prevent #194267 tracing collisions.",
             details,
         )
     return _check(
@@ -858,7 +1366,8 @@ def _check_l0_v2_env(env: dict[str, str], is_windows: bool) -> dict[str, Any]:
             "l0_v2_env",
             "warn",
             "Level Zero v2 adapter is enabled on Windows 11 (can cause instability).",
-            'Set SYCL_UR_USE_LEVEL_ZERO_V2=0 (PowerShell: $env:SYCL_UR_USE_LEVEL_ZERO_V2 = "0").',
+            'PowerShell 5.1: $env:SYCL_UR_USE_LEVEL_ZERO_V2 = "0" '
+            '(persist: [Environment]::SetEnvironmentVariable("SYCL_UR_USE_LEVEL_ZERO_V2", "0", "User")).',
             details,
         )
     if sycl_v2 is not None and sycl_v2.strip() == "0":
@@ -872,7 +1381,7 @@ def _check_l0_v2_env(env: dict[str, str], is_windows: bool) -> dict[str, Any]:
     return _check(
         "l0_v2_env",
         "pass",
-        "Level Zero v2 adapter is not enabled (recommend explicitly setting SYCL_UR_USE_LEVEL_ZERO_V2=0 on Win11).",
+        'Level Zero v2 adapter is not enabled (Win11 PowerShell recommendation: $env:SYCL_UR_USE_LEVEL_ZERO_V2 = "0").',
         "",
         {**details, "recommended": "SYCL_UR_USE_LEVEL_ZERO_V2=0"},
     )
@@ -986,6 +1495,8 @@ def _check_whea_17(
     count = int(res.get("count") or 0)
     win_days = res.get("window_days")
     total_sample = res.get("total_sample_count")
+    raw_newest = res.get("newest_event_utc") or res.get("latest_timestamp")
+    newest_utc = raw_newest.strip() if isinstance(raw_newest, str) and raw_newest.strip() else None
     details = {
         "event_id": 17,
         "provider": "Microsoft-Windows-WHEA-Logger",
@@ -996,7 +1507,9 @@ def _check_whea_17(
         "total_sample_capped_at": res.get("total_sample_capped_at"),
         "window_days": win_days,
         "capped_at": res.get("capped_at"),
+        "newest_event_utc": newest_utc,
     }
+    newest_note = f" Newest event: {newest_utc}." if newest_utc else ""
     if count == 0:
         if isinstance(total_sample, int) and total_sample > 0:
             cap_note = "+" if res.get("total_sample_capped_at") and total_sample >= res["total_sample_capped_at"] else ""
@@ -1004,7 +1517,7 @@ def _check_whea_17(
             return _check(
                 "whea_17_cold_ramp",
                 "pass",
-                f"No WHEA-Logger Event ID 17 errors {win_note} ({total_sample}{cap_note} older event(s) retained in System log).",
+                f"No WHEA-Logger Event ID 17 errors {win_note} ({total_sample}{cap_note} older event(s) retained in System log).{newest_note}",
                 "",
                 details,
             )
@@ -1020,14 +1533,14 @@ def _check_whea_17(
         return _check(
             "whea_17_cold_ramp",
             "warn",
-            f"Detected {count} recent WHEA-Logger Event ID 17 PCIe corrected hardware error(s).",
+            f"Detected {count} recent WHEA-Logger Event ID 17 PCIe corrected hardware error(s).{newest_note}",
             "Check GPU riser/slot seating, test PCIe Gen4 link speed, and disable ASPM during cold-ramp validation.",
             details,
         )
     return _check(
         "whea_17_cold_ramp",
         "fail",
-        f"Detected {count} recent WHEA-Logger Event ID 17 PCIe corrected hardware errors (cold-ramp instability risk).",
+        f"Detected {count} recent WHEA-Logger Event ID 17 PCIe corrected hardware errors (cold-ramp instability risk).{newest_note}",
         "Inspect PCIe slot/riser seating, lock link speed to Gen4 in BIOS, disable PCIe ASPM, and check PSU cables.",
         details,
     )
@@ -1058,11 +1571,14 @@ def _read_win11_pcie_aspm_ac(*, timeout_s: float = 2.5, force_refresh: bool = Fa
         return {"skipped": True, "reason": "access denied querying powercfg ASPM", "ac_index": None}
     except (OSError, UnicodeError) as exc:
         return {"skipped": True, "reason": str(exc), "ac_index": None}
-    if proc.returncode != 0:
-        reason = (proc.stderr or f"powercfg exited {proc.returncode}").strip()
+    stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+    rc = proc.returncode
+    if not isinstance(rc, int) or isinstance(rc, bool) or rc != 0:
+        reason = (stderr or f"powercfg exited {rc}").strip()
         res = {"skipped": True, "reason": reason, "ac_index": None}
     else:
-        m = _ASPM_AC_RE.search(proc.stdout or "")
+        stdout = proc.stdout if isinstance(proc.stdout, str) else ""
+        m = _ASPM_AC_RE.search(stdout)
         if not m:
             res = {"skipped": True, "reason": "AC ASPM setting index not found in powercfg output", "ac_index": None}
         else:
@@ -1130,7 +1646,7 @@ def _check_win11_pcie_aspm_ac(
         return _check(
             "win11_pcie_aspm_ac",
             "warn",
-            f"Win11 PCIe ASPM AC setting is {hex(ac_index)} ({mode}); Balanced ASPM explains WHEA Event 17 corrected PCIe errors during cold-ramp probes (Dell T2 saw 11,802 cumulative WHEA-17 errors including 6,837 in R6 probes vs 0 on sustained 64K/128K runs).",
+            f"Win11 PCIe ASPM AC setting is {hex(ac_index)} ({mode}); {mode} ASPM explains WHEA Event 17 corrected PCIe errors during cold-ramp probes (Dell T2 saw 11,802 cumulative WHEA-17 errors including 6,837 in R6 probes vs 0 on sustained 64K/128K runs).",
             _ASPM_REMEDIATION,
             details,
         )
@@ -1264,6 +1780,34 @@ def _gpu_total_vram_mb(rep: Any) -> int:
     return int(round(total_gib * 1024))
 
 
+def _read_windows_pagefile_system_managed() -> bool | None:
+    """Read Windows HKLM PagingFiles registry value to detect system-managed auto-grow pagefiles."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    reg_path = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as key:
+            raw, _ = winreg.QueryValueEx(key, "PagingFiles")
+    except OSError:
+        return None
+    entries = [str(x).strip() for x in raw] if isinstance(raw, (list, tuple)) else ([str(raw).strip()] if raw else [])
+    entries = [e for e in entries if e]
+    if not entries:
+        return False
+    for entry in entries:
+        low = entry.lower()
+        if low.startswith("?:"):
+            return True
+        parts = entry.split()
+        if len(parts) >= 3 and parts[-2:] == ["0", "0"]:
+            return True
+    return False
+
+
 def _check_win11_wddm_commit_budget(
     rep: Any,
     is_windows: bool,
@@ -1321,20 +1865,34 @@ def _check_win11_wddm_commit_budget(
     limit_mb = int(status_info["commit_limit_mb"])
     avail_mb = int(status_info["commit_avail_mb"]) if status_info.get("commit_avail_mb") is not None else None
     phys_mb = int(status_info["phys_total_mb"]) if status_info.get("phys_total_mb") is not None else None
+    if "pagefile_system_managed" in status_info and status_info.get("pagefile_system_managed") is not None:
+        pf_managed: bool | None = bool(status_info["pagefile_system_managed"])
+    elif sys.platform == "win32" and is_windows:
+        pf_managed = _read_windows_pagefile_system_managed()
+    else:
+        pf_managed = None
+    pagefile_total_gib = round(max(0, limit_mb - phys_mb) / 1024.0, 1) if phys_mb is not None else None
     details.update({
         "commit_limit_mb": limit_mb,
         "commit_avail_mb": avail_mb,
         "phys_total_mb": phys_mb,
+        "pagefile_total_gib": pagefile_total_gib,
+        "pagefile_system_managed": pf_managed,
         "source": status_info.get("source"),
     })
+    pf_note = (
+        " Windows system-managed pagefile auto-grows under load (up to available disk / OS cap)."
+        if pf_managed is True
+        else ""
+    )
     if limit_mb < required_mb:
         deficit_mb = required_mb - limit_mb
         details["deficit_mb"] = deficit_mb
         return _check(
             "win11_wddm_commit_budget",
             "fail",
-            f"OS commit limit {limit_mb} MiB < required {required_mb} MiB (short by {deficit_mb} MiB).",
-            _pagefile_remediation_mb(required_mb, phys_mb, deficit_mb),
+            f"OS commit limit {limit_mb} MiB < required {required_mb} MiB (short by {deficit_mb} MiB).{pf_note}",
+            _pagefile_remediation_mb(required_mb, phys_mb, deficit_mb, system_managed=pf_managed),
             details,
         )
     if avail_mb is not None and avail_mb < required_mb:
@@ -1343,15 +1901,15 @@ def _check_win11_wddm_commit_budget(
         return _check(
             "win11_wddm_commit_budget",
             "warn",
-            f"Available commit {avail_mb} MiB < required {required_mb} MiB (commit limit {limit_mb} MiB is sufficient).",
-            _pagefile_remediation_mb(required_mb, phys_mb, avail_deficit_mb)
+            f"Available commit {avail_mb} MiB < required {required_mb} MiB (commit limit {limit_mb} MiB is sufficient).{pf_note}",
+            _pagefile_remediation_mb(required_mb, phys_mb, avail_deficit_mb, system_managed=pf_managed)
             + " Or close memory-heavy apps before loading.",
             details,
         )
     return _check(
         "win11_wddm_commit_budget",
         "pass",
-        f"OS commit budget OK: {limit_mb} MiB limit ({avail_mb if avail_mb is not None else '?'} MiB avail) >= {required_mb} MiB required.",
+        f"OS commit budget OK: {limit_mb} MiB limit ({avail_mb if avail_mb is not None else '?'} MiB avail) >= {required_mb} MiB required.{pf_note}",
         "",
         details,
     )
@@ -1689,9 +2247,10 @@ def evaluate_doctor_v2_checks(
     else:
         win = bool(is_windows)
     return [
+        _check_glibc_version(rep, win),
         _check_neo_runtime(rep, win, neo_probe),
         _check_win11_b70_driver(rep, win, driver_probe, verbose=verbose),
-        _check_ze_loader_conflict(rep, win, ze_loader_probe, verbose=verbose),
+        _check_ze_loader_conflict(rep, win, ze_loader_probe, env=env, verbose=verbose),
         _check_l0_v2_env(env, win),
         _check_issue_138123_2xbmg_igpu(rep, env, win),
         _check_whea_17(win, whea_probe),
@@ -1706,6 +2265,7 @@ def evaluate_doctor_v2_checks(
             hpc_budget_mb=hpc_budget_mb,
         ),
         _check_opencl_pal_canary(rep, win, opencl_pal_probe),
+        _check_b65_super_disambiguation(rep),
     ]
 
 
@@ -1975,6 +2535,10 @@ def evaluate_hardware_fit(
     commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
     commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
     phys_total_mb = int(commit["phys_total_mb"]) if commit and commit.get("phys_total_mb") is not None else None
+    if commit_status is not None:
+        pf_sys_managed = commit.get("pagefile_system_managed") if isinstance(commit, dict) else None
+    else:
+        pf_sys_managed = _read_windows_pagefile_system_managed()
 
     if host_mapped_ple_mb > 0 and phys_total_mb is not None and host_mapped_ple_mb > phys_total_mb:
         warnings.append(
@@ -2005,12 +2569,25 @@ def evaluate_hardware_fit(
         warnings.append("No discrete GPU VRAM detected to verify against required_vram_mb.")
 
     if commit_limit_mb is not None and required_commit_mb > commit_limit_mb:
-        fit = "no_fit"
         deficit = required_commit_mb - commit_limit_mb
-        warnings.append(
-            f"Required OS commit {required_commit_mb} MiB exceeds commit limit {commit_limit_mb} MiB by {deficit} MiB."
-        )
-        remediation.append(_pagefile_remediation_mb(required_commit_mb, phys_total_mb, deficit))
+        if pf_sys_managed is True:
+            if fit == "ok":
+                fit = "warn"
+            warnings.append(
+                f"Required OS commit {required_commit_mb} MiB exceeds current commit limit "
+                f"{commit_limit_mb} MiB by {deficit} MiB; Windows system-managed pagefile can "
+                "auto-grow to cover it if free system-drive space is available."
+            )
+            remediation.append(
+                _pagefile_remediation_mb(required_commit_mb, phys_total_mb, deficit)
+                + " (Windows system-managed pagefile will typically auto-grow on demand.)"
+            )
+        else:
+            fit = "no_fit"
+            warnings.append(
+                f"Required OS commit {required_commit_mb} MiB exceeds commit limit {commit_limit_mb} MiB by {deficit} MiB."
+            )
+            remediation.append(_pagefile_remediation_mb(required_commit_mb, phys_total_mb, deficit))
     elif commit_avail_mb is not None and required_commit_mb > commit_avail_mb:
         if fit == "ok":
             fit = "warn"
@@ -2033,6 +2610,7 @@ def evaluate_hardware_fit(
         "required_commit_mb": required_commit_mb,
         "commit_limit_mb": commit_limit_mb,
         "commit_avail_mb": commit_avail_mb,
+        "pagefile_system_managed": pf_sys_managed,
         "formula": DELL_T2_COMMIT_FORMULA,
         "slots": slots_i,
         "ctx": ctx_i,

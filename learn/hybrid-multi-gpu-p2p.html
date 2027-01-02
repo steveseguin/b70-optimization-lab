@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Share Your Home PC — or Team Up Two Graphics Cards — neural.download</title>
-<meta name="description" content="Share your home Arcane PC privately with a laptop over an encrypted link, or explore our experimental Intel Arc Pro B70 + AMD Radeon RX 9060 XT team-up test.">
+<title>Use Two Graphics Cards Together — or Share a Friend's PC Safely — neural.download</title>
+<meta name="description" content="A plain-English guide to two optional extras: let your laptop borrow a trusted PC safely, or peek at our early lab test teaming up an Intel and AMD graphics card inside one desktop.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -17,8 +17,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/hybrid-multi-gpu-p2p.html">
-<meta property="og:title" content="Share Your Home PC — or Team Up Two Graphics Cards — neural.download">
-<meta property="og:description" content="Share your home Arcane PC privately with a laptop over an encrypted link, or explore our experimental Intel Arc Pro B70 + AMD Radeon RX 9060 XT team-up test.">
+<meta property="og:title" content="Use Two Graphics Cards Together — or Share a Friend's PC Safely — neural.download">
+<meta property="og:description" content="A plain-English guide to two optional extras: let your laptop borrow a trusted PC safely, or peek at our early lab test teaming up an Intel and AMD graphics card inside one desktop.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -29,15 +29,15 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/hybrid-multi-gpu-p2p.html">
-<meta name="twitter:title" content="Share Your Home PC — or Team Up Two Graphics Cards — neural.download">
-<meta name="twitter:description" content="Share your home Arcane PC privately with a laptop over an encrypted link, or explore our experimental Intel Arc Pro B70 + AMD Radeon RX 9060 XT team-up test.">
+<meta name="twitter:title" content="Use Two Graphics Cards Together — or Share a Friend's PC Safely — neural.download">
+<meta name="twitter:description" content="A plain-English guide to two optional extras: let your laptop borrow a trusted PC safely, or peek at our early lab test teaming up an Intel and AMD graphics card inside one desktop.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"Share Your Home PC — or Team Up Two Graphics Cards","description":"Share your home Arcane PC privately with a laptop over an encrypted link, or explore our experimental Intel Arc Pro B70 + AMD Radeon RX 9060 XT team-up test.","url":"https://neural.download/learn/hybrid-multi-gpu-p2p.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Share Your Home PC — or Team Up Two Graphics Cards","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Use Two Graphics Cards Together — or Share a Friend's PC Safely","description":"A plain-English guide to two optional extras: let your laptop borrow a trusted PC safely, or peek at our early lab test teaming up an Intel and AMD graphics card inside one desktop.","url":"https://neural.download/learn/hybrid-multi-gpu-p2p.html","dateModified":"2027-01-02","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Use Two Graphics Cards Together — or Share a Friend's PC Safely","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Share Your Home PC — or Team Up Two Graphics Cards","item":"https://neural.download/learn/hybrid-multi-gpu-p2p.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Use Two Graphics Cards Together — or Share a Friend's PC Safely","item":"https://neural.download/learn/hybrid-multi-gpu-p2p.html"}]}
 </script>
 <link rel="stylesheet" href="../site.css">
 </head>
@@ -55,141 +55,297 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 14 <span>/</span> Advanced · Research Preview</p>
-  <h1>Use Two Graphics Cards — or Share Your Home PC</h1>
-  <p>This page covers two separate tools. Pick the card below for what you actually want to do: use your home PC privately from a laptop, or peek at our experimental Intel + AMD team-up test.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 14 <span>/</span> Optional · Advanced</p>
+  <h1>Use two different graphics cards together — or share a friend's PC safely</h1>
+  <p>Two separate optional extras, explained simply: let a small laptop borrow a trusted desktop's power, or peek at our early lab test combining an Intel card and an AMD card inside one computer.</p>
 </div></header>
 
 <main id="main"><div class="wrap">
 <div class="reading">
   <aside class="contents" aria-label="Page contents">
     <strong>On this page</strong>
-    <a href="#p2p">1. Use your home PC from a laptop</a>
-    <a href="#caveats">2. Privacy &amp; safety rules</a>
-    <a href="#pool">3. Experimental Intel + AMD test</a>
-    <a href="#receipts">4. Plain-English results</a>
-    <a href="#extras">Lab numbers &amp; engineering notes</a>
+    <a href="#p2p">1. Share a trusted PC</a>
+    <a href="#caveats">Privacy rules</a>
+    <a href="#pool">2. Two cards in one PC</a>
+    <a href="#extras">Extra &amp; technical info</a>
   </aside>
+
   <article class="prose">
     <div class="metrics" aria-label="Quick summary">
-      <div class="metric"><b>2 tools</b><span>pick the one you need</span></div>
-      <div class="metric"><b>Private</b><span>encrypted laptop-to-PC link</span></div>
-      <div class="metric"><b>~2–10%</b><span>faster on Intel + AMD tests</span></div>
-      <div class="metric"><b>48 GB</b><span>combined experimental pool</span></div>
+      <div class="metric"><b>2 extras</b><span>pick the one you need</span></div>
+      <div class="metric"><b>~20–30</b><span>words/sec in our 2-card test</span></div>
+      <div class="metric"><b>48 GB</b><span>combined room in our lab test</span></div>
+      <div class="metric"><b>Off</b><span>sharing starts turned off</span></div>
     </div>
 
-    <aside class="callout key"><strong class="tag">Should I read this page?</strong>
-      <p><strong>Only own one graphics card?</strong> Skip the two-card experiment and jump straight to <a href="#p2p"><strong>Use my home PC from a laptop</strong></a>! The Intel + AMD section is a <em>research preview</em> for tinkerers with two different cards inside the same Windows PC.</p>
-    </aside>
+    <p class="lede"><strong>Not sure where to jump?</strong> This page covers two unrelated ideas — pick the box below that matches what you actually want to do. Only have one regular computer? You can skip this page and start with the <a href="windows-quickstart-ui.html">Windows 11 quick start</a> instead.</p>
 
     <div class="hr-grid" aria-label="Jump to the feature you want">
       <section class="hr-card">
-        <p class="eyebrow">Everyday feature</p>
-        <h3>Use my home PC from my laptop</h3>
-        <p>Chat with the AI running on your home PC from anywhere — without messing with router settings.</p>
-        <p><strong><a href="#p2p">Jump to laptop sharing →</a></strong></p>
+        <p class="eyebrow"><span class="badge lab">Most useful</span></p>
+        <h2>Share a friend's PC or home desktop</h2>
+        <p>Let a small laptop chat using a stronger PC you trust — no tricky router setup required.</p>
+        <p class="hr-links"><a href="#p2p">Jump to laptop sharing →</a></p>
       </section>
       <section class="hr-card">
-        <p class="eyebrow">Advanced · Research preview</p>
-        <h3>Team up an Intel + AMD card</h3>
-        <p>See our lab experiment uniting an Intel Arc Pro B70 and an AMD Radeon RX 9060 XT inside one PC.</p>
-        <p><strong><a href="#pool">Jump to dual-card lab →</a></strong></p>
+        <p class="eyebrow"><span class="badge spec">Early lab test</span></p>
+        <h2>Combine an Intel + AMD card</h2>
+        <p>Have two different brands of graphics cards inside one desktop? See how our test pairs them.</p>
+        <p class="hr-links"><a href="#pool">Jump to dual-card lab →</a></p>
       </section>
     </div>
 
-    <h2 id="p2p">1. Use your home PC from a laptop</h2>
-    <p>When Arcane is running at home, this tiny bridge lets your laptop send chats straight to your home PC over a private, encrypted link — no router port forwarding needed.</p>
-    <p><strong>Quick naming note:</strong> two features share the nickname “P2P.” This one links a <strong>laptop to a home PC over the internet</strong>. The separate <code>b70 serve --p2p</code> option only links two graphics cards <em>inside the same PC</em>.</p>
+    <h2 id="p2p">1. Share a trusted PC safely (from a laptop)</h2>
+    <p>Suppose you have a strong desktop computer at home — or a close friend lets you use theirs — and you want to chat from a smaller laptop while traveling. Direct PC-to-PC sharing connects those two computers over the internet through a locked tunnel, with no central company saving your chats.</p>
 
-    <figure class="chart">
-      <img src="assets/guide-p2p-mesh-flow.jpg" alt="Simple diagram of a laptop connecting privately to a home Intel Arc Pro B70 PC over an encrypted peer-to-peer link." width="1344" height="756">
-      <figcaption>Direct encrypted connection between your laptop and your home PC, with no central cloud server saving your prompts.</figcaption>
-    </figure>
-
-    <aside class="callout warn"><strong class="tag">Good to know before trying</strong>
-      <p><strong>Encrypted while traveling — yes.</strong> Whoever owns the home PC still sees your prompt while running it on their computer, so only join rooms run by people you trust. Also, right now streaming replies arrive all at once instead of word by word, and our first tests ran two peers on one machine rather than two separate buildings.</p>
+    <aside class="callout warn"><strong class="tag">Preview status</strong>
+      <p>So far this has been tested with two setups on the <strong>same computer</strong>, not yet across two separate houses. Right now, replies arrive all at once instead of typing out word by word. Sharing is <strong>off by default</strong> and even pauses automatically if someone launches a full-screen game.</p>
     </aside>
 
-    <h3>How to set it up (home PC → laptop)</h3>
-    <p>Both computers need Python 3.11+, Node.js, and <code>ninja-p2p</code> installed.</p>
-    <ol>
-      <li><strong>Create the same private <code>room.env</code> file on both machines</strong> (keep this secret out of git):
-        <pre class="command"><code>NINJA_ROOM=your-private-room-name
+    <figure class="chart">
+      <img src="assets/guide-p2p-mesh-flow.jpg" alt="Simple diagram showing a laptop sending a locked message directly to a trusted home desktop computer with no middleman saving your chats." width="1344" height="756">
+      <figcaption>Your laptop sends locked messages straight to a trusted home computer. Nobody in the middle can read them on the way there.</figcaption>
+    </figure>
+
+    <div class="tldr">
+      <h3><span class="badge lab">How it works</span> Three simple steps</h3>
+      <div class="metrics" aria-label="Three simple steps for direct sharing">
+        <div class="metric"><b>Step 1</b><span><strong>Make a private room.</strong> Both computers type the same secret room name and a strong password. Never post that file online.</span></div>
+        <div class="metric"><b>Step 2</b><span><strong>Pick who is allowed.</strong> On the strong PC, allow only your laptop’s name so random strangers cannot borrow your computer.</span></div>
+        <div class="metric"><b>Step 3</b><span><strong>Start chatting.</strong> Point your laptop’s chat app at the helper address on your own laptop and talk as usual.</span></div>
+      </div>
+      <p><strong>Needs a quick copy-paste step today:</strong> Direct sharing currently runs through a small helper program rather than a button inside the app. A one-click switch is planned next — open <a href="#p2p-setup">Direct sharing commands</a> below when you are ready to try it.</p>
+    </div>
+
+    <h3 id="caveats">Honest privacy rules (read before sharing)</h3>
+    <p>Think of the locked internet connection like a locked briefcase: nobody walking past on the street can peek inside while it travels. <strong>Once the briefcase arrives, the person who owns the strong PC opens it to write your reply.</strong></p>
+
+    <div class="scroller" role="region" aria-label="Privacy levels for sharing a PC" tabindex="0">
+      <table class="data stack">
+        <thead>
+          <tr>
+            <th scope="col">Who owns the strong PC?</th>
+            <th scope="col">Safety rating</th>
+            <th scope="col">What they can see</th>
+            <th scope="col">Good for</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row" data-label="Who owns the PC">Your own two PCs at home (private network)</th>
+            <td data-label="Safety rating"><span class="badge lab">Safest</span></td>
+            <td data-label="What they can see">Only computers you physically own see your chats.</td>
+            <td data-label="Good for">Private notes, work files, personal questions, and everyday chat.</td>
+          </tr>
+          <tr>
+            <th scope="row" data-label="Who owns the PC">A trusted friend's PC</th>
+            <td data-label="Safety rating"><span class="badge comm">Trusted only</span></td>
+            <td data-label="What they can see">Locked while traveling, <strong>but your friend's PC reads the full prompt and reply</strong> in its memory.</td>
+            <td data-label="Good for">Fun questions and normal projects — skip passwords or banking info.</td>
+          </tr>
+          <tr>
+            <th scope="row" data-label="Who owns the PC">Splitting an AI across semi-trusted PCs (coming later)</th>
+            <td data-label="Safety rating"><span class="badge spec">Not for secrets</span></td>
+            <td data-label="What they can see">Raw words stay on your laptop, <em>yet</em> disguised brain signals still let a determined outsider guess about 1 in 3 to almost half of your words.</td>
+            <td data-label="Good for">Public experiments only — never private data.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <aside class="callout key"><strong class="tag">Two simple safety rules</strong>
+      <p><strong>1.</strong> A “no-saving” setting only works if the host PC follows the rules honestly — a modified computer could still write down what you ask, so only share with people you truly trust. <strong>2.</strong> Splitting one AI across two separate computers only works on two PCs wired together on the same home network, not across the internet.</p>
+    </aside>
+
+    <h2 id="pool">2. Team up two different graphics cards in one PC</h2>
+    <p>Normally, if you put two different brands of graphics cards inside the same desktop — like an Intel card and an AMD card — AI apps pick just one and let the other sit idle. Our early lab test teaches one program to hand work smoothly from one card to the other.</p>
+
+    <h3>10-second graphics card check</h3>
+    <p>Not sure what is inside your computer? On Windows, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Esc</kbd> to open <strong>Task Manager</strong>, click <strong>Performance</strong>, and look for <strong>GPU 0</strong> and <strong>GPU 1</strong> on the left. <em>(If you only see one card, skip this whole section!)</em></p>
+
+    <div class="scroller" role="region" aria-label="Which two-card setups have been tested" tabindex="0">
+      <table class="data stack">
+        <thead>
+          <tr>
+            <th scope="col">Two-card pairing</th>
+            <th scope="col">Status today</th>
+            <th scope="col">What to expect</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row" data-label="Pairing">Intel Arc Pro B70 (32 GB)<br>+ AMD Radeon RX 9060 XT (16 GB)</th>
+            <td data-label="Status today"><span class="badge comm">Lab test works</span></td>
+            <td data-label="What to expect">Runs <strong>2% to 10% faster</strong> than the Intel card alone on models that already fit one card, with the exact same answers — and reads larger pasted prompts noticeably faster. Together they offer <strong>48 GB</strong> of graphics memory.</td>
+          </tr>
+          <tr>
+            <th scope="row" data-label="Pairing">Intel Arc Pro B70 (32 GB)<br>+ NVIDIA TITAN RTX (24 GB)</th>
+            <td data-label="Status today"><span class="badge spec">Waiting on restart</span></td>
+            <td data-label="What to expect">The helper piece builds cleanly on Linux, but combined speed tests (56 GB total) are still waiting for a driver update restart — so no speed is posted yet.</td>
+          </tr>
+          <tr>
+            <th scope="row" data-label="Pairing">Intel Arc B580 / Pro B50 / Pro B60 / Pro B65 pairings</th>
+            <td data-label="Status today"><span class="badge spec">Not tested yet</span></td>
+            <td data-label="What to expect">No real two-card speed tests have been posted for these cards yet.</td>
+          </tr>
+          <tr>
+            <th scope="row" data-label="Pairing">Regular laptop, Mac, or any single-card PC</th>
+            <td data-label="Status today"><span class="badge spec">Skip this part</span></td>
+            <td data-label="What to expect">You only need one card! Jump back to <a href="#p2p">Share a trusted PC</a> above or check our <a href="windows-quickstart-ui.html">Windows 11 quick start</a>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <figure class="chart">
+      <img src="assets/guide-hybrid-multivendor-flow.jpg" alt="Simple diagram showing an Intel Arc Pro B70 graphics card (32 GB) handing work directly to an AMD Radeon RX 9060 XT graphics card (16 GB) inside one Windows 11 desktop to form 48 GB of combined memory." width="1344" height="756">
+      <figcaption>Inside one Windows 11 desktop, the Intel card handles the first stack of thinking steps, then hands the work straight to the AMD card for the final steps — combining 32 GB + 16 GB into 48 GB.</figcaption>
+    </figure>
+
+    <h3>How fast did it feel?</h3>
+    <p>An average person reads about <strong>4 words per second</strong>. On a medium chat AI that already fits on the Intel card by itself, teaming up with the AMD card bumped typing speed from about <strong>28 words per second</strong> to about <strong>30 words per second</strong> (a whole paragraph every 2 seconds) — with the exact same answers. A bigger smart AI also stepped up slightly (~20 words per second), and batching bigger pasted prompts on the AMD card ran about two-thirds faster in our latest sweep.</p>
+
+    <div class="tldr" aria-label="Plain-English typing speeds compared to reading speed">
+      <h3>Reading vs. two-card typing speed</h3>
+      <div class="reading-bar"><span>Human reading</span><meter min="0" max="32" value="4" aria-label="Human reading speed: about 4 words per second"></meter><span>~4 w/s</span></div>
+      <div class="reading-bar"><span>Medium AI (Intel alone)</span><meter min="0" max="32" value="28" aria-label="Medium chat AI on Intel card alone: about 28 words per second"></meter><span>~28 w/s</span></div>
+      <div class="reading-bar"><span>Medium AI (Intel + AMD)</span><meter min="0" max="32" value="30" aria-label="Medium chat AI on Intel plus AMD: about 30 words per second"></meter><span>~30 w/s</span></div>
+      <div class="reading-bar"><span>Larger AI (Intel + AMD)</span><meter min="0" max="32" value="20" aria-label="Larger smart AI on Intel plus AMD: about 20 words per second"></meter><span>~20 w/s</span></div>
+    </div>
+
+    <aside class="callout warn"><strong class="tag">Early lab preview — not the normal app</strong>
+      <p>Two-card mixing currently runs through a standalone test tool, <strong>not</strong> the everyday clickable app. Both tested AIs already fit on the single 32 GB Intel card — we have not yet published a test of a giant AI that truly requires both cards’ combined 48 GB room. Also, don’t mix up the two “sharing” names: teaming up two cards <em>inside one PC</em> is different from letting a laptop borrow a PC <em>across a network</em>.</p>
+    </aside>
+
+    <h2 id="extras">Extra &amp; technical details</h2>
+    <p>Beginners can stop right here! Open any box below for exact copy-paste commands, raw Wave F &amp; Wave G speed receipts, privacy trust tiers, engineering workarounds, or troubleshooting help.</p>
+
+    <details class="archive" id="p2p-setup">
+      <summary>Direct sharing commands &amp; Phase 1 setup (ninja-p2p)</summary>
+      <p>To let a laptop reach a home Arcane server without opening router ports, use <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/arcane_p2p_bridge.py"><code>tools/arcane_p2p_bridge.py</code></a>. It requires <strong>Python 3.11+</strong>, <strong>Node.js</strong>, and <strong><code>ninja-p2p</code></strong> on both machines.</p>
+      <aside class="callout key"><strong class="tag">Do not confuse with b70 serve --p2p</strong>
+        <p>In <code>b70 serve</code>, <code>--p2p</code> accepts <code>auto|off</code> for local multi-GPU peer transfers inside one machine. There is <strong>no</strong> <code>--p2p-password</code> flag on <code>b70 serve</code>.</p>
+      </aside>
+      <h3>Setup (GPU host → laptop)</h3>
+      <ol>
+        <li><strong>Create <code>room.env</code> on both machines</strong> with the same room name and a strong secret password (never commit it to git):
+          <pre class="command"><code>NINJA_ROOM=your-private-room-name
 NINJA_PASSWORD=your-strong-room-secret</code></pre>
-      </li>
-      <li><strong>On your home PC</strong> (with Arcane already running on <code>127.0.0.1:8001</code>):
-        <pre class="command"><code>python tools/arcane_p2p_bridge.py --serve --env-file room.env --id home-b70 --arcane-url http://127.0.0.1:8001 --allow-peer &lt;client-id&gt;</code></pre>
-      </li>
-      <li><strong>On your laptop:</strong>
-        <pre class="command"><code>python tools/arcane_p2p_bridge.py --proxy --env-file room.env --id laptop --listen 127.0.0.1:8081</code></pre>
-      </li>
-      <li><strong>Point your chat app at <code>http://127.0.0.1:8081/v1</code>.</strong> To see who is connected, check <code>GET http://127.0.0.1:8081/v1/p2p/peers</code> on the laptop (not on the home server or inside <code>/ui</code>).</li>
-    </ol>
+        </li>
+        <li><strong>On the GPU host</strong> (with Arcane already running on <code>127.0.0.1:8001</code>):
+          <pre class="command"><code>python tools/arcane_p2p_bridge.py --serve --env-file room.env --id home-b70 --arcane-url http://127.0.0.1:8001 --allow-peer &lt;client-id&gt;</code></pre>
+        </li>
+        <li><strong>On your laptop:</strong>
+          <pre class="command"><code>python tools/arcane_p2p_bridge.py --proxy --env-file room.env --id laptop --listen 127.0.0.1:8081</code></pre>
+        </li>
+        <li><strong>Point your app at <code>http://127.0.0.1:8081/v1</code>.</strong> To inspect connected peers, query <code>GET http://127.0.0.1:8081/v1/p2p/peers</code> on the <strong>laptop proxy</strong> — that endpoint does not exist on the engine server or inside <code>/ui</code>.</li>
+      </ol>
+      <h3>Guardrails &amp; current scope</h3>
+      <ul>
+        <li><strong>Always allowlist peers:</strong> Pass <code>--allow-peer &lt;client-id&gt;</code> on the GPU host so random room members cannot submit requests. Keep room credentials out of logs and source control.</li>
+        <li><strong>Loopback only on both ends:</strong> Both <code>--arcane-url</code> and <code>--listen</code> are restricted to loopback addresses by the bridge.</li>
+        <li><strong>No cross-WAN layer splitting:</strong> <code>arcane_p2p_bridge.py</code> forwards whole HTTP requests (<code>/v1/models</code>, <code>/v1/chat/completions</code>, <code>/v1/messages</code>, <code>/v1/responses</code>, <code>/health</code>); it does not split one model’s layers across two machines.</li>
+        <li><strong><code>--zero-archive</code> honesty:</strong> Zero-archive mode keeps prompts in volatile RAM and skips disk history on cooperative unmodified hosts only. A modified host could still log prompts.</li>
+        <li><strong>Contributor safety (off by default):</strong> Sharing never auto-enables on install, reserves display VRAM on primary monitor GPUs, enforces thermal/power caps, and auto-pauses on fullscreen game launch (<code>pausedReason: "gaming"</code>).</li>
+        <li><strong>Tested scope:</strong> Verified with two peers on one host, not yet across two separate machines. Streaming replies currently arrive all at once.</li>
+      </ul>
+    </details>
 
-    <h2 id="caveats">2. Privacy &amp; safety rules</h2>
-    <ul>
-      <li><strong>Only share with trusted PCs:</strong> Encryption protects your chat on the way there, not from the computer executing it.</li>
-      <li><strong>Always name allowed devices:</strong> Keep <code>--allow-peer &lt;client-id&gt;</code> on the home PC so strangers cannot use your graphics card.</li>
-      <li><strong>Local-only ends:</strong> Both ends stay locked to loopback (<code>127.0.0.1</code>). Never share your <code>room.env</code> password in logs or public repos.</li>
-      <li><strong>Whole chats, not split brains:</strong> The laptop bridge sends normal chat requests — it does not split one AI model across the internet.</li>
-    </ul>
+    <details class="archive" id="trust-tiers">
+      <summary>Trust tiers 0 / 1 / 2 (k ≥ 4) &amp; ninja-p2p Phase 2 protocol</summary>
+      <p><strong>DTLS encrypts the wire — not from the GPU owner.</strong> Because a room name alone is not an authentication boundary (and self-asserted <code>peerId</code> values are spoofable without pinning), the Phase 2 design defines three explicit trust tiers:</p>
+      <div class="scroller" role="region" aria-label="P2P trust tiers 0, 1, and 2" tabindex="0">
+        <table class="data stack">
+          <thead><tr><th scope="col">Tier</th><th scope="col">Name &amp; authentication</th><th scope="col">What leaves your machine</th><th scope="col">Recommended use</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-label="Tier"><strong>Tier 0</strong></th><td data-label="Name &amp; auth"><strong>Local / Pinned LAN</strong> — pinned DTLS certificate fingerprints (<code>--allow-peer-fp sha256:...</code>) + private RFC1918/ULA/Tailscale ICE filter; <code>allowRelayTurn: false</code> default</td><td data-label="Leaves PC">Full prompt &amp; KV state (strictly to machines you physically own)</td><td data-label="Use">Proprietary code, personal email/notes, secrets, Claude Code</td></tr>
+            <tr><th scope="row" data-label="Tier"><strong>Tier 1</strong></th><td data-label="Name &amp; auth"><strong>Trusted Room</strong> — room + strong <code>--password</code> (128-bit+ entropy, auto-generated 128-bit room ID) + <code>--allow-peer &lt;client-id&gt;</code></td><td data-label="Leaves PC">Full plaintext prompt &amp; reply visible in GPU host RAM/VRAM; explicit tool/shell execution never exposed over P2P</td><td data-label="Use">Trusted team or close friend group sharing spare GPUs</td></tr>
+            <tr><th scope="row" data-label="Tier"><strong>Tier 2</strong></th><td data-label="Name &amp; auth"><strong>Experimental U-Shaped Local Split (<code>k &gt;= 4</code> floor)</strong> — any room peer; config enforces <code>uSplitMinK = 4</code></td><td data-label="Leaves PC">Raw text, tokenizer, <code>embed_tokens</code>, layers <code>0..k-1</code>, layers <code>L-k..L-1</code>, <code>RMSNorm</code>, and <code>lm_head</code> stay local; middle hidden states (<code>k..L-k-1</code>) cross WebRTC</td><td data-label="Use">Experimental pooled tests only — <strong>never secrets</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <aside class="callout warn"><strong class="tag">Tier 2 honest threat model (k &gt;= 4)</strong>
+        <p><strong>Tier 2 is NOT zero-knowledge, NOT homomorphic encryption, NOT FHE/MPC, and NOT “encrypted inference.”</strong> Both input (<code>k</code>) and output (<code>L-k</code>) boundaries are invertible, so both ends stay local. Published MLP inversion tests recover roughly <strong>~59%</strong> of input tokens at <code>k = 2</code> (blocked by <code>uSplitMinK = 4</code>), <strong>~44%</strong> at <code>k = 4</code>, and <strong>~35%</strong> at <code>k = 8</code>. Arcane Desktop displays: <em>“Raw text stays local; intermediate hidden states are sent to peers (k ≥ 4 obfuscation only — ~35–44% token recovery possible by a motivated attacker). Use Tier 0 pinned LAN for secrets.”</em></p>
+      </aside>
+      <h3>Phase 2 rollout status (rolling out atop Phase 1+1B)</h3>
+      <ul>
+        <li><strong>Reference test suite:</strong> Two-lane Phase 2 framing passed <strong>78/78</strong> reference protocol tests (expanding from the earlier <strong>26/26</strong> <code>p2p_phase2_ref</code> baseline).</li>
+        <li><strong>Capability handshake (<code>arcane-cap-v1</code>):</strong> Strict fail-closed JSON schema (<code>&lt;= 16 KiB</code>), <code>wireVersion: 1..2</code>, explicit <code>zeroArchive</code> flag, and privacy-tier gating (Tier-0 requests refuse Tier-2 peers).</li>
+        <li><strong>Two-lane WebRTC DataChannel framing:</strong> Uses strictly two channels per PeerConnection (so SCTP’s shared congestion window isn’t split 20 ways):
+          <ul>
+            <li><code>arcane-ctrl</code> (<code>{ ordered: true }</code>): reliable UTF-8 JSON-RPC 2.0 envelopes (<code>&lt;= 16 KiB</code>), <strong>500 ms</strong> monotonic heartbeat (<code>arcane.health.ping</code>), ~260 ms connection rebuild on silent stalls.</li>
+            <li><code>arcane-bin</code> (<code>{ ordered: true }</code>): raw <code>ArrayBuffer</code> binary frames (zero Base64 tax), 32-byte little-endian header, <strong>Castagnoli <code>CRC-32C</code></strong> integrity check, <strong><code>&lt;= 60 KiB</code></strong> (<code>61,440 B</code>) hard chunk ceiling, credit-based backpressure, and transient frames (never replayed after disconnect).</li>
+          </ul>
+        </li>
+        <li><strong>Prefix-sticky routing (HRW):</strong> Uses Rendezvous (HRW) consistent hashing with prefix affinity and a zero-retry-after-first-token latch across eligible peers.</li>
+        <li><strong>STUN vs TURN &amp; LAN-only splitting (<code>PP_PIPE</code>):</strong> Direct WebRTC punches through ~70–90% of home routers. TURN relays see peer IPs, timestamps, sizes, and burst cadence; they are allowed only when <code>allowRelayTurn == true</code> and NOT Tier 0 (text/Opus audio only), and are <strong>hard-blocked for Pipeline Parallelism (<code>PP_PIPE</code>)</strong>. Multi-machine layer splitting requires <strong><code>SRTT &lt; 5 ms</code></strong> (wired LAN / local subnet). Hosted mailboxes retain text for 7 days and are disallowed for <code>arcane-bin</code> and <code>--zero-archive</code>.</li>
+      </ul>
+    </details>
 
-    <h2 id="pool">3. Lab experiment: Intel + AMD team-up <span class="badge spec">Research preview</span></h2>
-    <aside class="callout warn"><strong class="tag">Separate experimental app</strong>
-      <p>This test runs through a standalone lab program (<code>arcane_hybrid_run</code>), <strong>not</strong> the regular Arcane Desktop app or normal server. Every model tested so far already fits on one 32 GB Arc Pro B70 — we have not yet published a test of a giant model that requires the combined 48 GB pool.</p>
-    </aside>
-
-    <p>Normally, teaming up two graphics cards requires two <em>identical</em> cards from the same brand. Our experimental hybrid runtime splits an AI’s layers cleanly across an <strong>Intel Arc Pro B70 (32 GB)</strong> and an <strong>AMD Radeon RX 9060 XT (16 GB)</strong> inside one Windows 11 PC — passing tiny handoff notes across the PC’s motherboard slot with zero special vendor toolkits.</p>
-
-    <figure class="chart">
-      <img src="assets/guide-hybrid-multivendor-flow.jpg" alt="Diagram of Arcane experimental dual-card pooling linking an Intel Arc Pro B70 (32 GB) and an AMD Radeon RX 9060 XT (16 GB) into one 48 GB Windows 11 pipeline." width="1344" height="756">
-      <figcaption>One Windows 11 process splitting an AI’s layers between an Intel Arc Pro B70 and an AMD Radeon RX 9060 XT through the vendor-neutral <a href="../ikc/">IKC v2</a> plugin interface.</figcaption>
-    </figure>
-
-    <h2 id="receipts">4. Plain-English results</h2>
-    <p>Across our Windows 11 lab runs, adding the AMD RX 9060 XT beside the Intel Arc Pro B70 ran <strong>about 2% to 10% faster with the exact same answers</strong> on tested splits — and batching prompt reading on the AMD card jumped <strong>1.68× faster</strong> on larger prompts in Wave G. Full numbers live inside the collapsible boxes below.</p>
-
-    <figure class="chart">
-      <img src="assets/shot-win11-hybrid-b70-amd.png" alt="Windows 11 terminal summary showing Intel Arc Pro B70 and AMD Radeon RX 9060 XT running Qwen3-8B and Qwen3-30B-A3B with exact answer match." width="1440" height="900">
-      <figcaption>Summary of the earlier Wave F Windows 11 hybrid bring-up (<code>Qwen3-8B</code> <code>38.95 tok/s</code> and <code>Qwen3-30B-A3B</code> <code>26.35 / 26.28 tok/s</code>). Newer Wave G split sweeps (<code>39.88</code> and <code>26.77 tok/s</code>) and <code>1.68×</code> batched prefill are in the box right below.</figcaption>
-    </figure>
-
-    <h2 id="extras">Lab numbers &amp; engineering notes</h2>
-    <p>Click any box below for the exact Wave F &amp; Wave G benchmark tables, parity receipts, and low-level AMD/NVIDIA engineering notes.</p>
-
-    <details class="archive" id="wave-g-results">
-      <summary>Full Win11 B70 + RX 9060 XT speed tables (Wave F &amp; Wave G)</summary>
-      <p>Measured on a Windows 11 workstation with an Intel Arc Pro B70 (32 GiB, <code>32.0.101.9261</code>) and an AMD Radeon RX 9060 XT (16 GiB, <code>gfx1200</code>, OpenCL <code>PAL,LC</code>). Wave G swept deeper safe splits and added expert-grouped <code>M&gt;1</code> batched MoE &amp; dense <code>Q4_K</code>/<code>Q6_K</code> prefill (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G receipt</a>):</p>
+    <details class="archive" id="receipts">
+      <summary>Exact Windows 11 hybrid receipts (Intel B70 + AMD RX 9060 XT)</summary>
+      <p id="wave-g-results">Multi-vendor pooling runs through the standalone <code>arcane_hybrid_run</code> binary (<code>tools/hybrid/arcane_hybrid_run.cpp</code>) — <strong>not</strong> the normal <code>arcane-serve.cmd</code> / <code>universal_server.py</code> server. Instead of requiring identical cards for tensor parallelism, contiguous layer ranges run via dynamic plugins behind one vendor-neutral MIT-0 C ABI (<a href="../ikc/">IKC v2</a>). Only the compact boundary hidden state crosses PCIe between stages (measured at <strong>46 µs</strong> on initial B70 + AMD bring-up), while Intel’s main executable has no compile-time CUDA or HIP dependency.</p>
+      <p>Source &amp; contracts: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/plugins/hybrid/ikc_opencl_plugin.c"><code>arcane/plugins/hybrid/ikc_opencl_plugin.c</code></a>, <code>tools/hybrid/arcane_hybrid_run.cpp</code>, and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/hybrid-multi-vendor-rfc.md"><code>docs/hybrid-multi-vendor-rfc.md</code></a>.</p>
+      <p><em>Speed note:</em> Roughly 1 English word is ~1.3 tokens (<code>tok/s</code>), so <code>38.95–39.88 tok/s</code> feels like <strong>~30 words/sec</strong>, <code>36.14–36.20 tok/s</code> feels like <strong>~28 words/sec</strong>, and <code>26.35–26.77 tok/s</code> feels like <strong>~20 words/sec</strong>. Both tested models fit on one <code>32 GiB</code> B70; no receipt is published yet for a model requiring both cards’ combined <code>48 GiB</code> pool.</p>
+      <p>Measured on Windows 11 workstation <code>ai5090</code> with an Intel Arc Pro B70 (<code>32 GiB</code>, <code>32.0.101.9261</code>) and an AMD Radeon RX 9060 XT (<code>16 GiB</code>, <code>gfx1200</code>, OpenCL <code>PAL,LC</code>). Latest <strong>Wave G</strong> (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md"><code>results/hybrid-win11-wave-g-split-and-moe-prefill.md</code></a>) swept deeper safe splits and added expert-grouped <code>M&gt;1</code> batched MoE &amp; dense <code>Q4_K</code>/<code>Q6_K</code> prefill, building on earlier Wave F bring-up:</p>
       <div class="scroller" role="region" aria-label="Windows 11 Intel B70 plus AMD RX 9060 XT measured results" tabindex="0"><table class="data stack">
         <thead><tr><th scope="col">Model &amp; split</th><th scope="col">Solo B70</th><th scope="col">B70 + RX 9060 XT</th><th scope="col">Speedup</th><th scope="col">Parity vs B70</th><th scope="col">Receipt</th></tr></thead>
         <tbody>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>30/6</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>)</th><td data-label="Solo B70">36.20 tok/s</td><td data-label="B70 + AMD"><strong>39.88 tok/s</strong></td><td data-label="Speedup"><strong>1.102×</strong></td><td data-label="Parity vs B70"><strong>24/24 exact</strong> (<code>rel_L2=2.428e-5</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>28/8</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>)</th><td data-label="Solo B70">36.20 tok/s</td><td data-label="B70 + AMD"><strong>39.84 tok/s</strong></td><td data-label="Speedup"><strong>1.101×</strong></td><td data-label="Parity vs B70">Live 8-layer tail sweep</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>45/3</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>)</th><td data-label="Solo B70">25.84 tok/s</td><td data-label="B70 + AMD"><strong>26.77 tok/s</strong></td><td data-label="Speedup"><strong>1.036×</strong></td><td data-label="Parity vs B70">Measured slope: <code>1.57×</code> faster/L on AMD</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>M=64</code> prefill Opt vs Base)</th><td data-label="Solo B70">20.65 ms AMD base</td><td data-label="B70 + AMD"><strong>12.28 ms AMD opt</strong></td><td data-label="Speedup"><strong>1.68×</strong> (<code>M=64</code>)</td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>rel_L2=8.111e-5</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>34/2</code> + <code>lm_head</code>, <code>ctx=128</code>, Wave F)</th><td data-label="Solo B70">36.14 tok/s</td><td data-label="B70 + AMD"><strong>38.95 tok/s</strong></td><td data-label="Speedup"><strong>1.08×</strong></td><td data-label="Parity vs B70">24/24 exact (<code>rel_L2=8.589e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md">Wave F</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>ctx=64, s=24</code>, Wave F)</th><td data-label="Solo B70">25.84 tok/s</td><td data-label="B70 + AMD"><strong>26.35 tok/s</strong></td><td data-label="Speedup"><strong>1.020×</strong></td><td data-label="Parity vs B70">24/24 exact (<code>rel_L2=1.980e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md">Wave F</a></td></tr>
-          <tr><th scope="row" data-label="Model &amp; split"><code>qwen2.5-0.5b-instruct-q8_0</code> (<code>20/4</code>, <code>ctx=64</code>)</th><td data-label="Solo B70">—</td><td data-label="B70 + AMD"><strong>210.73 tok/s</strong></td><td data-label="Speedup">30.7× stage-1 PF</td><td data-label="Parity vs B70">24/24 exact</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-b70-rx9060xt-ai5090.md">Bring-up</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>30/6</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>, Wave G)</th><td data-label="Solo B70">36.20 tok/s</td><td data-label="B70 + AMD"><strong>39.88 tok/s</strong></td><td data-label="Speedup"><strong>1.102×</strong></td><td data-label="Parity vs B70"><strong>24/24 exact</strong> (<code>rel_L2=2.428e-5</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>28/8</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>, Wave G)</th><td data-label="Solo B70">36.20 tok/s</td><td data-label="B70 + AMD"><strong>39.84 tok/s</strong></td><td data-label="Speedup"><strong>1.101×</strong></td><td data-label="Parity vs B70">Live 8-layer tail sweep</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>45/3</code> + AMD <code>lm_head</code>, <code>M=5, ctx=128</code>, Wave G)</th><td data-label="Solo B70">25.84 tok/s</td><td data-label="B70 + AMD"><strong>26.77 tok/s</strong></td><td data-label="Speedup"><strong>1.036×</strong></td><td data-label="Parity vs B70">Slope: <code>1.57×</code> faster/L on AMD</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>M=64</code> batched MoE prefill Opt vs Base)</th><td data-label="Solo B70">20.65 ms AMD base</td><td data-label="B70 + AMD"><strong>12.28 ms AMD opt</strong></td><td data-label="Speedup"><strong>1.68×</strong> (<code>M=64</code>)</td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>rel_L2=8.111e-5</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-wave-g-split-and-moe-prefill.md">Wave G</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>34/2</code> + <code>lm_head</code>, <code>ctx=128</code>, Wave F)</th><td data-label="Solo B70">36.14 tok/s</td><td data-label="B70 + AMD"><strong>38.95 tok/s</strong></td><td data-label="Speedup"><strong>1.08×</strong></td><td data-label="Parity vs B70">24/24 exact (<code>rel_L2=8.589e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md">Qwen3-8B</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-8B-Q4_K_M</code> (<code>35/1</code> and <code>1/35</code>, <code>ctx=64</code>, Wave F)</th><td data-label="Solo B70">36.06 tok/s</td><td data-label="B70 + AMD">38.45 / 34.35 tok/s</td><td data-label="Speedup">1.07× / 0.95×</td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>rel_L2=2.209e-7</code> on <code>35/1</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-8b-q4km-b70-rx9060xt.md">Qwen3-8B</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>ctx=64, s=24</code>, Wave F)</th><td data-label="Solo B70">25.84 tok/s</td><td data-label="B70 + AMD"><strong>26.35 tok/s</strong></td><td data-label="Speedup"><strong>1.020×</strong></td><td data-label="Parity vs B70"><strong>24/24 exact</strong> (<code>rel_L2=1.980e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md">Qwen3-30B-A3B</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>Qwen3-30B-A3B-Q4_K_M</code> MoE (<code>46/2</code>, <code>s=32</code>, Wave F)</th><td data-label="Solo B70">25.69 tok/s (<code>ctx=64</code>)</td><td data-label="B70 + AMD"><strong>26.28 tok/s</strong> (<code>ctx=64</code>)</td><td data-label="Speedup"><strong>1.023×</strong></td><td data-label="Parity vs B70"><strong>32/32 exact</strong> (<code>ctx=128</code>, <code>rel_L2=1.980e-6</code>)</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-qwen3-30b-a3b-q4km-b70-rx9060xt.md">Qwen3-30B-A3B</a></td></tr>
+          <tr><th scope="row" data-label="Model &amp; split"><code>qwen2.5-0.5b-instruct-q8_0</code> (<code>20/4</code>, <code>ctx=64</code>)</th><td data-label="Solo B70">—</td><td data-label="B70 + AMD"><strong>210.73 tok/s</strong></td><td data-label="Speedup">30.7× stage-1 prefill</td><td data-label="Parity vs B70">24/24 exact</td><td data-label="Receipt"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-win11-b70-rx9060xt-ai5090.md">Bring-up</a></td></tr>
         </tbody>
       </table></div>
-      <p>Wave G batched prefill also hit <strong><code>1.59×</code></strong> on <code>47/1</code> (<code>13.39 → 8.41 ms</code>), <strong><code>1.76×</code></strong> on <code>AMD[0,2)</code> (<code>20.83 → 11.82 ms</code>), and <strong><code>2.22×</code></strong> isolated GPU tracked time on <code>46/2 M=64</code> (<code>18,275.3 → 8,222.5 µs</code>) — cutting marginal AMD <code>M=64</code> layer cost from <code>7.26</code> to <code>3.87 ms/L</code> (<code>2.42×</code> faster than B70’s <code>9.35 ms/L</code>). <code>40/8..8/40</code> projections in the Wave G receipt are analytical only (not measured live because an active background server occupied part of the RX 9060 XT).</p>
+      <p>Wave G batched prefill also hit <strong><code>1.59×</code></strong> on <code>47/1</code> (<code>13.39 → 8.41 ms</code>), <strong><code>1.76×</code></strong> on <code>AMD[0,2)</code> (<code>20.83 → 11.82 ms</code>), and <strong><code>2.22×</code></strong> isolated GPU tracked time on <code>46/2 M=64</code> (<code>18,275.3 → 8,222.5 µs</code>) — cutting marginal AMD <code>M=64</code> layer cost from <code>7.26</code> to <code>3.87 ms/L</code> (<code>2.42×</code> faster than B70’s <code>9.35 ms/L</code>). <code>40/8..8/40</code> projections in the Wave G receipt are analytical only (not measured live because an active background server occupied part of the RX 9060 XT). For Wave F <code>Qwen3-30B-A3B-Q4_K_M</code>, <code>26.17 tok/s</code> was also recorded at <code>ctx=128, s=24</code> (<code>1.011×</code> vs solo B70 <code>25.88 tok/s</code>).</p>
+      <figure class="chart">
+        <img src="assets/shot-win11-hybrid-b70-amd.png" alt="Rendered summary screen of the Windows 11 Intel and AMD two-card test showing matching answers across both tested models." width="1440" height="900">
+        <figcaption>Summary of the earlier Wave F Windows 11 test pairing the 32 GB Intel Arc Pro B70 and 16 GB AMD Radeon RX 9060 XT (<code>Qwen3-8B</code> at <code>38.95 tok/s</code> and <code>Qwen3-30B-A3B</code> at <code>26.35 / 26.28 tok/s</code>, exact parity vs solo B70). Newer Wave G split sweeps (<code>39.88</code> and <code>26.77 tok/s</code>) and <code>1.68×</code> batched MoE prefill (<code>20.65 → 12.28 ms</code>) appear in the table above.</figcaption>
+      </figure>
     </details>
 
     <details class="archive" id="engineering-notes">
-      <summary>Engineering notes: IKC ABI, AMD PAL 3661.0 fixes &amp; NVIDIA sm_75 status</summary>
-      <p>The Windows 11 implementation lives in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/plugins/hybrid/ikc_opencl_plugin.c"><code>arcane/plugins/hybrid/ikc_opencl_plugin.c</code></a> and <code>tools/hybrid/arcane_hybrid_run.cpp</code>, using the vendor-neutral MIT-0 C ABI (<a href="../ikc/">IKC v2</a>, <code>46 µs</code> boundary hop on initial bring-up; no compile-time CUDA or HIP dependency). Design contracts live in <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/hybrid-multi-vendor-rfc.md"><code>docs/hybrid-multi-vendor-rfc.md</code></a>.</p>
-      <h3 id="pal-fixes">AMD PAL <code>3661.0</code> workarounds</h3>
+      <summary>AMD PAL 3661.0 workarounds &amp; OpenCL engineering notes</summary>
+      <h3 id="pal-fixes">AMD PAL <code>3661.0</code> workarounds (<code>ikc_opencl_plugin.c</code>)</h3>
+      <p>Windows AMD-APP <code>3661.0 (PAL,LC)</code> on RDNA 4 (<code>gfx1200</code>) exhibited four quirks that <code>ikc_opencl_plugin.c</code> works around using pure <strong>OpenCL 1.2</strong> (no HIP SDK required):</p>
       <ol>
-        <li><strong><code>&gt;= 128 MiB</code> <code>clCreateSubBuffer</code> <code>weight_arena</code>:</strong> Avoids a 64–112 MiB PAL PCIe spill cliff (<strong>1.8 GB/s</strong> vs <strong>218–259 GB/s</strong>; cuts 1 AMD <code>Qwen3-8B</code> layer from 45.1 ms to 1.73 ms).</li>
-        <li><strong>Wave32 LDS &amp; subgroup-528 canary:</strong> Works around PAL <code>3661.0</code> returning <code>136.0f</code> instead of <code>528.0f</code> on <code>sub_group_reduce_add(1..32)</code> via explicit wave32 LDS reductions (<code>IKC_HAVE_WAVE32_LDS</code>) and fused <code>M=1</code> &amp; expert-grouped <code>M&gt;1</code> kernels (<code>ikc_real_moe_group_experts</code>, <code>ikc_real_moe_gu_swiglu_q4_k_batched</code>, <code>ikc_real_moe_down_q6_k_batched</code>, <code>ikc_real_gemm_q4_k_m8</code>/<code>q6_k_m8</code>).</li>
-        <li><strong>Single-queue lending (<code>borrowed_queue</code>):</strong> Avoids a 10.5× AMD PAL dual-queue stall.</li>
-        <li><strong>Lazy-grow <code>scratch_rows</code>:</strong> Eliminates a ~64.8 MiB PAL pool spill on small decode batches.</li>
+        <li><strong><code>&gt;= 128 MiB</code> <code>clCreateSubBuffer</code> <code>weight_arena</code>:</strong> Individual PAL buffers between 64–112 MiB silently spilled to host/PCIe reads (<strong>1.8 GB/s</strong> vs <strong>218–259 GB/s</strong> at <code>&gt;= 128 MiB</code>; <code>267 GB/s</code> on <code>lm_head</code> in <code>34/2</code>). Packing weights into one <code>&gt;= 128 MiB</code> <code>weight_arena</code> carved via <code>clCreateSubBuffer</code> removes the cliff (cutting 1 AMD <code>Qwen3-8B</code> layer from <code>45.1 ms</code> to <code>1.73 ms</code> — <code>26.1×</code> faster).</li>
+        <li><strong>Wave32 LDS &amp; subgroup-528 canary:</strong> <code>cl_khr_subgroups</code> on PAL <code>3661.0</code> miscompiled full-wave reductions (returning <code>136.0f</code> instead of <code>528.0f</code> on <code>sub_group_reduce_add(1..32)</code>). The plugin uses explicit wave32 LDS reductions (<code>IKC_HAVE_WAVE32_LDS</code>, <code>271.2 GB/s</code> on <code>Q4_K</code> and <code>294.2 GB/s</code> on <code>Q6_K</code>), fused <code>40 → 2</code> OpenCL MoE kernels per layer (<code>ikc_real_moe_gu_swiglu_q4_k</code> at <code>242 GB/s</code> and <code>ikc_real_moe_down_all_q6_k</code> at <code>231 GB/s</code>, cutting marginal AMD layer time from <code>1.398</code> to <code>0.493 ms/layer</code>), Wave G expert-grouped <code>M&gt;1</code> batched kernels (<code>ikc_real_moe_group_experts</code>, <code>ikc_real_moe_gu_swiglu_q4_k_batched</code>, <code>ikc_real_moe_down_q6_k_batched</code>, <code>ikc_real_gemm_q4_k_m8</code>/<code>q6_k_m8</code>), and a subgroup-528 canary inside <a href="../ikc/">IKC v2</a> and <code>b70-cli.cmd doctor --json</code>.</li>
+        <li><strong>Single-queue lending (<code>borrowed_queue</code>):</strong> Avoids a <code>10.5×</code> AMD PAL dual-queue stall.</li>
+        <li><strong>Lazy-grow <code>scratch_rows</code>:</strong> Eliminates a <code>~64.8 MiB</code> PAL pool spill on small decode batches.</li>
       </ol>
-      <h3 id="nvidia">Intel + NVIDIA &amp; Win32 HIP status</h3>
+    </details>
+
+    <details class="archive" id="nvidia">
+      <summary>Intel + NVIDIA (TITAN RTX) staged status &amp; Win32 HIP notes</summary>
       <ul>
-        <li><strong>Intel Arc Pro B70 + NVIDIA TITAN RTX (56 GiB, Linux host):</strong> Our <code>nvcc sm_75</code> CUDA plugin compiled with 0 register spills (<code>BF16 → FP16</code> clamping). <code>Qwen3-30B-A3B</code> on B70 verified <code>44+4</code> split parity (8/8 exact, 25.67 tok/s); end-to-end 56 GiB receipts await driver <code>580.196.11</code> activation after host reboot.</li>
-        <li><strong>Win32 HIP plugin:</strong> Not compiled on the Windows 11 validation workstation because no HIP/ROCm compiler SDK was installed; OpenCL and CUDA <code>sm_75</code> DLLs built cleanly with 0 spills.</li>
+        <li><strong>Intel Arc Pro B70 + NVIDIA TITAN RTX (<code>56 GiB</code>, Linux host <code>TurinD8</code>, commit <code>c16aec877f</code>):</strong> Our <code>nvcc sm_75</code> CUDA plugin compiled with <strong><code>0</code> register spills</strong> (with <code>BF16 → FP16</code> clamping because <code>sm_75</code> lacks native BF16 Tensor Cores). <code>Qwen3-30B-A3B</code> on B70 verified <code>44+4</code> split parity (<strong><code>8/8</code> exact</strong>, <code>25.67 tok/s</code>). End-to-end <code>56 GiB</code> live pairing receipts await NVIDIA driver <strong><code>580.196.11</code></strong> activation after 1 host reboot (hosts are never auto-rebooted).</li>
+        <li><strong>Win32 HIP plugin:</strong> Not compiled on the Windows 11 validation workstation because no HIP/ROCm compiler SDK was installed; OpenCL (serving AMD RX 9060 XT directly) and CUDA <code>sm_75</code> DLLs built cleanly with <code>0</code> spills.</li>
       </ul>
+    </details>
+
+    <details class="archive" id="troubleshooting">
+      <summary>Troubleshooting</summary>
+      <div class="scroller" role="region" aria-label="Hybrid GPU and P2P troubleshooting checklist" tabindex="0">
+        <table class="data stack">
+          <thead><tr><th scope="col">Problem</th><th scope="col">Likely cause &amp; fix</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-label="Problem"><code>b70 serve --p2p-password</code> fails as unknown flag</th><td data-label="Likely cause &amp; fix"><code>b70 serve --p2p</code> only accepts <code>auto|off</code> for same-PC multi-GPU transfers. Use <code>tools/arcane_p2p_bridge.py</code> with <code>room.env</code> for remote laptop-to-PC sharing.</td></tr>
+            <tr><th scope="row" data-label="Problem"><code>/v1/p2p/peers</code> returns 404</th><td data-label="Likely cause &amp; fix">Query <code>GET http://127.0.0.1:8081/v1/p2p/peers</code> on the <strong>laptop proxy</strong> — not on port <code>8001</code> or inside <code>/ui</code>.</td></tr>
+            <tr><th scope="row" data-label="Problem">Replies appear all at once instead of streaming</th><td data-label="Likely cause &amp; fix">Known limitation of the current Phase 1 bridge (<code>tools/arcane_p2p_bridge.py</code>). Two-lane streaming arrives with Phase 2 rollout.</td></tr>
+            <tr><th scope="row" data-label="Problem">Bridge refuses to start or rejects peer</th><td data-label="Likely cause &amp; fix">Confirm both <code>--arcane-url</code> and <code>--listen</code> use loopback addresses, <code>room.env</code> matches verbatim on both ends, and the laptop’s <code>--id</code> matches the host’s <code>--allow-peer</code> flag.</td></tr>
+            <tr><th scope="row" data-label="Problem">Second GPU is ignored in normal Arcane server</th><td data-label="Likely cause &amp; fix">Experimental multi-vendor pooling runs through the standalone <code>arcane_hybrid_run</code> binary, not <code>arcane-serve.cmd</code> or <code>universal_server.py</code>.</td></tr>
+            <tr><th scope="row" data-label="Problem">AMD card runs ~25× slower on Windows 11</th><td data-label="Likely cause &amp; fix">Likely hitting the AMD-APP PAL <code>3661.0</code> 64–112 MiB buffer spill or subgroup-528 miscompile. Check <code>b70-cli.cmd doctor --json</code> and make sure <code>ikc_opencl_plugin.c</code> uses <code>weight_arena &gt;= 128 MiB</code> and <code>IKC_HAVE_WAVE32_LDS</code>.</td></tr>
+            <tr><th scope="row" data-label="Problem">Cross-PC layer splitting (<code>PP_PIPE</code>) is blocked</th><td data-label="Likely cause &amp; fix">Pipeline parallelism across machines requires <code>SRTT &lt; 5 ms</code> (wired LAN / local subnet) and is hard-blocked over TURN relays. Over the internet, route whole HTTP requests to one peer instead.</td></tr>
+            <tr><th scope="row" data-label="Problem"><code>TITAN RTX</code> does not appear in hybrid tests</th><td data-label="Likely cause &amp; fix">Expected until driver <code>580.196.11</code> activates after a planned manual host reboot on Linux <code>TurinD8</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </details>
   </article>
 </div>
@@ -197,9 +353,9 @@ NINJA_PASSWORD=your-strong-room-secret</code></pre>
 <section class="related">
   <h2>Keep reading</h2>
   <div class="related-grid">
-    <a href="connect-agents-and-ssn.html"><b>Connect your favorite apps →</b><span>Plug coding helpers, chat apps, and live-stream bots into Arcane.</span></a>
-    <a href="windows-quickstart-ui.html"><b>Windows 11 quick start →</b><span>Check your PC, download Arcane, and open the offline control panel.</span></a>
-    <a href="runtimes.html"><b>Running Arcane on Linux →</b><span>Link multiple matching Intel cards together for bigger models.</span></a>
+    <a href="connect-agents-and-ssn.html"><b>Connect other apps &amp; stream chat →</b><span>Hook up coding helpers, voice tools, and live-stream chat bots.</span></a>
+    <a href="windows-quickstart-ui.html"><b>Windows 11 quick start →</b><span>Simple setup, checking your PC, and opening the status page.</span></a>
+    <a href="runtimes.html"><b>Running Arcane on bigger PCs →</b><span>Options for PCs with matching graphics cards and building from source.</span></a>
   </div>
 </section>
 </div></main>

@@ -114,8 +114,8 @@
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Agent-Venus-35BA3B%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
   </div>
 
-  <aside class="callout warn" id="known-issues"><strong class="tag">Known open items — read before sizing VRAM</strong>
-    <p><strong>1. <code>/v1/fit</code> PLE accounting bug (being fixed):</strong> <code>GET /v1/fit</code> currently misaccounts per-layer embedding (PLE) memory for this model class; a fix is in progress. Cross-check actual residency with <code>--ple-vram=partial</code> and runtime startup logs rather than relying solely on pre-fix <code>/v1/fit</code> projections.</p>
+  <aside class="callout key" id="known-issues"><strong class="tag">Sizing &amp; backlog notes</strong>
+    <p><strong>1. <code>/v1/fit</code> host-mapped PLE accounting (fixed in <code>693e2373c0</code>):</strong> <code>GET /v1/fit</code> now separates host-mapped PLE/Engram bytes from GPU VRAM on <code>main</code>. On older pre-<code>693e2373c0</code> builds, still pass <code>--ple-vram=partial</code> explicitly.</p>
     <p><strong>2. <code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> backlog:</strong> <code>IQ2_S</code> builds with mixed <code>gate</code> and <code>up</code> projection quantization types are not yet supported and remain on the engineering backlog (no speed claim published).</p>
   </aside>
 
@@ -130,7 +130,7 @@
     <div><dt>Stability (Win11)</dt><dd><code>0 WHEA 17</code> · flat <code>2944 MiB</code> pagefile</dd></div>
     <div><dt>Vision encode</dt><dd><code>20 ms</code> (Dell T2 Win11 Home <code>Q4_K_M</code>)</dd></div>
     <div><dt>Good for</dt><dd><span class="use-chip">agents</span> <span class="use-chip">coding</span> <span class="use-chip">long context</span> <span class="use-chip">vision</span></dd></div>
-    <div><dt>Open backlog</dt><dd><code>/v1/fit</code> PLE fix · <code>IQ2_S</code> mixed <code>gate</code>/<code>up</code></dd></div>
+    <div><dt>Open backlog</dt><dd><code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> kernel (<code>ikc_iq_lut_ref</code>)</dd></div>
     <div><dt>Public receipt archive</dt><dd>Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md">Arch screen</a> · Win11 R8C pending</dd></div>
   </dl>
 
@@ -138,7 +138,7 @@
     <p class="missing-tag">Remaining checks &amp; artifacts</p>
     <ul>
       <li><code>TurinD8</code> Linux <code>IQ2_XS</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>12.55 GiB</code> VRAM), and the <code>qwen4exp</code> metadata/PLE screen is in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md"><code>agent-venus-663-intake-screen.md</code></a>; Dell T2 Win11 Home <code>R8C</code> / <code>R8C-2</code> receipt files are not yet archived on <code>main</code>.</li>
-      <li>The <code>/v1/fit</code> PLE accounting fix is still in progress; re-verify preflight sizing once that patch lands.</li>
+      <li>The <code>/v1/fit</code> host-mapped PLE separation patch landed in <code>693e2373c0</code>; re-run <code>GET /v1/fit</code> on current <code>main</code> to verify preflight sizing.</li>
       <li><code>IQ2_S</code> with mixed <code>gate</code>/<code>up</code> tensor formats remains in the backlog (<code>N/A</code>).</li>
     </ul>
   </div>
@@ -347,7 +347,7 @@
   </details>
 
   <h2 id="launch">Quick launch note</h2>
-  <p>Pass <code>--ple-vram=partial</code> explicitly when testing PLE placement on 1× B70 while the <code>/v1/fit</code> PLE accounting fix is pending. Replace the model path with your verified local <code>Q4_K_M</code> GGUF file:</p>
+  <p><code>--ple-vram=partial</code> is only needed on older pre-<code>693e2373c0</code> builds or explicit PLE placement tests. Replace the model path with your verified local <code>Q4_K_M</code> GGUF file:</p>
   <div class="command-bar"><button type="button" class="copy-md" data-copy-target="cmd-venus-win11" aria-label="Copy Agent-Venus launch command" aria-live="polite">Copy command</button></div>
   <pre class="command"><code id="cmd-venus-win11">.\arcane-serve.cmd `
   --model C:\Models\agent-venus-35ba3b\&lt;Q4_K_M-file&gt;.gguf `

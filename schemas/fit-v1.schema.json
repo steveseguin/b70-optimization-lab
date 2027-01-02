@@ -61,6 +61,9 @@
       "type": ["integer", "null"],
       "minimum": 0
     },
+    "pagefile_system_managed": {
+      "type": ["boolean", "null"]
+    },
     "formula": {
       "type": "string",
       "minLength": 1

@@ -133,6 +133,9 @@ class ArcaneTarget:
     api_key_env: str = "ARCANE_API_KEY"
     docker_host_alias: str = "host.docker.internal"
     obs_lan_host: str | None = None
+    include_vdoninja_mcp: bool = False
+    auth_required: bool = False
+    honor_think_false: bool = False
 
     def __post_init__(self) -> None:
         _validate_host(self.host)
@@ -212,41 +215,64 @@ def strip_jsonc_comments(raw: str) -> str:
     return "".join(out)
 
 
-def export_codex_config(target: ArcaneTarget) -> dict[str, Any]:
+def export_codex_config(
+    target: ArcaneTarget,
+    *,
+    include_vdoninja_mcp: bool | None = None,
+) -> dict[str, Any]:
     """Emit user-level ~/.codex/config.toml for Codex CLI v0.118+ (/v1/responses)."""
-    toml_text = "\n".join(
-        [
-            "# Target: user-level ~/.codex/config.toml (Windows: %USERPROFILE%\\.codex\\config.toml)",
-            "# Project-local .codex/config.toml ignores [model_providers.*] by design.",
-            "# Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses,",
-            "# custom freeform apply_patch tool support, reasoning passback, and JSON SSE events.",
-            f"model = {_toml_quote(target.model_id)}",
-            'model_provider = "arcane"',
-            "",
-            "[model_providers.arcane]",
-            'name = "Arcane Local"',
-            f"base_url = {_toml_quote(target.base_v1)}",
-            'wire_api = "responses"',
-            f"env_key = {_toml_quote(target.api_key_env)}",
-            "stream_idle_timeout_ms = 600000",
-            "requires_openai_auth = false",
-            "",
-            "[features]",
-            "# Keep apply_patch enabled; Arcane must preserve type = \"custom\" tools on /v1/responses.",
-            "apply_patch_freeform = true",
-            "",
-            "[mcp_servers.vdoninja_core]",
-            'command = "npx"',
-            'args = ["-y", "@vdoninja/mcp", "--tool-profile", "core"]',
-            'env = { VDON_MCP_TOOL_PROFILE = "core" }',
-            "",
-        ]
+    use_vdoninja_mcp = (
+        target.include_vdoninja_mcp
+        if include_vdoninja_mcp is None
+        else bool(include_vdoninja_mcp)
     )
+    env_key_line = (
+        f"env_key = {_toml_quote(target.api_key_env)}"
+        if target.auth_required
+        else (
+            f"# env_key = {_toml_quote(target.api_key_env)}  "
+            "# Uncomment when universal_server.py uses --auth-token-file."
+        )
+    )
+    lines = [
+        "# Target: user-level ~/.codex/config.toml (Windows: %USERPROFILE%\\.codex\\config.toml)",
+        "# Project-local .codex/config.toml ignores [model_providers.*] by design.",
+        "# Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses,",
+        "# custom freeform apply_patch tool support, reasoning passback, and JSON SSE events.",
+        f"model = {_toml_quote(target.model_id)}",
+        'model_provider = "arcane"',
+        "",
+        "[model_providers.arcane]",
+        'name = "Arcane Local"',
+        f"base_url = {_toml_quote(target.base_v1)}",
+        'wire_api = "responses"',
+        env_key_line,
+        "stream_idle_timeout_ms = 600000",
+        "requires_openai_auth = false",
+        "",
+        "[features]",
+        "# Keep apply_patch enabled; Arcane must preserve type = \"custom\" tools on /v1/responses.",
+        "apply_patch_freeform = true",
+        "",
+    ]
+    if use_vdoninja_mcp:
+        lines.extend(
+            [
+                "[mcp_servers.vdoninja_core]",
+                'command = "npx"',
+                'args = ["-y", "@vdoninja/mcp", "--tool-profile", "core"]',
+                'env = { VDON_MCP_TOOL_PROFILE = "core" }',
+                "",
+            ]
+        )
+    toml_text = "\n".join(lines)
     parsed = tomllib.loads(toml_text) if tomllib is not None else None
     return {
         "app": "codex",
         "target_path": "~/.codex/config.toml",
         "windows_path": "%USERPROFILE%\\.codex\\config.toml",
+        "auth_mode": "env_key" if target.auth_required else "none",
+        "api_key_env": target.api_key_env,
         "toml": toml_text,
         "parsed": parsed,
     }
@@ -354,12 +380,16 @@ def probe_codex_responses_endpoint(base_v1: str, model: str, timeout_s: float = 
 
 def export_claude_code_settings(target: ArcaneTarget) -> dict[str, Any]:
     """Emit ~/.claude/settings.json env config + x-claude-code-request-class peer routing rules."""
-    compact_window = max(100000, int(target.context_length))
+    ctx_len = int(target.context_length)
+    compact_window = min(100000, max(2048, int(ctx_len * 0.75)))
+    if compact_window >= ctx_len and ctx_len > 1:
+        compact_window = max(1, int(ctx_len * 0.75))
+    auth_token = f"${{{target.api_key_env}}}" if target.auth_required else "arcane-local"
     settings = {
         "env": {
             # CRITICAL: Claude Code appends /v1/messages?beta=true; base URL must NOT end in /v1.
             "ANTHROPIC_BASE_URL": target.base_root,
-            "ANTHROPIC_AUTH_TOKEN": f"${{{target.api_key_env}}}",
+            "ANTHROPIC_AUTH_TOKEN": auth_token,
             "ANTHROPIC_MODEL": target.model_id,
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
@@ -372,6 +402,8 @@ def export_claude_code_settings(target: ArcaneTarget) -> dict[str, Any]:
         "app": "claude_code",
         "target_path": "~/.claude/settings.json",
         "windows_path": "%USERPROFILE%\\.claude\\settings.json",
+        "auth_mode": "env_var" if target.auth_required else "local_placeholder",
+        "api_key_env": target.api_key_env,
         "settings": settings,
         "peer_routing_header": "x-claude-code-request-class",
         "peer_routing_rules": CLAUDE_REQUEST_CLASS_ROUTING,
@@ -412,9 +444,23 @@ def route_claude_request_class(
     }
 
 
-def export_opencode_jsonc(target: ArcaneTarget) -> dict[str, Any]:
-    """Emit opencode.jsonc tuned for non-default port 8001, tools=true, and MCP codemode."""
-    payload = {
+def export_opencode_jsonc(
+    target: ArcaneTarget,
+    *,
+    include_vdoninja_mcp: bool | None = None,
+) -> dict[str, Any]:
+    """Emit opencode.jsonc tuned for Arcane's configured port, tools=true, and explicit limits."""
+    use_vdoninja_mcp = (
+        target.include_vdoninja_mcp
+        if include_vdoninja_mcp is None
+        else bool(include_vdoninja_mcp)
+    )
+    ctx_len = int(target.context_length)
+    output_limit = min(int(target.max_output_tokens), max(512, ctx_len // 2))
+    if output_limit >= ctx_len and ctx_len > 1:
+        output_limit = max(1, ctx_len // 2)
+    api_key = f"{{env:{target.api_key_env}}}" if target.auth_required else "arcane-local"
+    payload: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "update": "disable",
         "provider": {
@@ -423,7 +469,7 @@ def export_opencode_jsonc(target: ArcaneTarget) -> dict[str, Any]:
                 "name": "Arcane Local",
                 "options": {
                     "baseURL": target.base_v1,
-                    "apiKey": f"{{env:{target.api_key_env}}}",
+                    "apiKey": api_key,
                     "headerTimeout": 300000,
                     "chunkTimeout": 900000,
                     "encoding": "none",
@@ -442,38 +488,42 @@ def export_opencode_jsonc(target: ArcaneTarget) -> dict[str, Any]:
                         "tools": True,
                         "reasoning": True,
                         "limit": {
-                            "context": target.context_length,
-                            "output": target.max_output_tokens,
+                            "context": ctx_len,
+                            "output": output_limit,
                         },
                     }
                 },
             }
         },
         "model": f"arcane/{target.model_id}",
-        "mcp": {
+    }
+    if use_vdoninja_mcp:
+        payload["mcp"] = {
             "vdoninja_core": {
                 "type": "local",
                 "command": ["npx", "-y", "@vdoninja/mcp", "--tool-profile", "core"],
                 "enabled": True,
                 "codemode": True,
             }
-        },
-    }
+        }
     json_body = json.dumps(payload, indent=2)
-    jsonc_text = "\n".join(
-        [
-            "// Target: ./opencode.jsonc or ~/.config/opencode/opencode.jsonc",
-            "// Arcane runs on port 8001 (not auto-probed 11434/1234/8000) and requires explicit",
-            "// tools: true + explicit context/output limits to prevent 200K fallback OOMs.",
-            "// OpenCode v2 probes MCP 2026-07-28 (server/discover) and wraps tools via codemode.",
-            json_body,
-            "",
-        ]
-    )
+    header_lines = [
+        "// Target: ./opencode.jsonc or ~/.config/opencode/opencode.jsonc",
+        f"// Arcane runs on port {target.port} (not auto-probed 11434/1234/8000) and requires explicit",
+        "// tools: true + explicit context/output limits to prevent 200K fallback OOMs.",
+    ]
+    if use_vdoninja_mcp:
+        header_lines.append(
+            "// OpenCode v2 probes MCP 2026-07-28 (server/discover) and wraps tools via codemode."
+        )
+    header_lines.extend([json_body, ""])
+    jsonc_text = "\n".join(header_lines)
     parsed = json.loads(strip_jsonc_comments(jsonc_text))
     return {
         "app": "opencode",
         "target_path": "opencode.jsonc",
+        "auth_mode": "env_var" if target.auth_required else "local_placeholder",
+        "api_key_env": target.api_key_env,
         "jsonc": jsonc_text,
         "parsed": parsed,
     }
@@ -481,10 +531,11 @@ def export_opencode_jsonc(target: ArcaneTarget) -> dict[str, Any]:
 
 def export_cline_settings(target: ArcaneTarget) -> dict[str, Any]:
     """Emit Cline BYOK compact-prompt settings JSON + isolated MCP settings path."""
+    api_key = f"${{{target.api_key_env}}}" if target.auth_required else "arcane-local"
     settings = {
         "cline.apiProvider": "openai",
         "cline.openAiBaseUrl": target.base_v1,
-        "cline.openAiApiKey": f"${{{target.api_key_env}}}",
+        "cline.openAiApiKey": api_key,
         "cline.openAiModelId": target.model_id,
         "cline.useCompactPrompt": True,
         "cline.enableNativeToolCalling": True,
@@ -501,31 +552,52 @@ def export_cline_settings(target: ArcaneTarget) -> dict[str, Any]:
         "app": "cline",
         "target_path": "~/.cline/data/settings/cline_settings.json",
         "cline_mcp_settings_path": "~/.cline/data/settings/cline_mcp_settings.json",
+        "auth_mode": "env_var" if target.auth_required else "local_placeholder",
+        "api_key_env": target.api_key_env,
         "notes": [
             "ClinePass/Cline credits retire Jan 15, 2027 (Replit transition); local BYOK remains supported.",
             "Keep cline.useCompactPrompt=true so local <=64K context windows do not choke on full prompt.",
             "Cline isolates MCP servers in cline_mcp_settings.json rather than VS Code settings.json.",
+            (
+                f"Export {target.api_key_env} or substitute your token when universal_server.py uses --auth-token-file."
+                if target.auth_required
+                else f"Uses unauthenticated local placeholder 'arcane-local'; enable auth_required and set {target.api_key_env} if server uses --auth-token-file."
+            ),
         ],
         "settings": settings,
     }
 
 
-def export_odysseus_docker_override(target: ArcaneTarget) -> dict[str, Any]:
+def export_odysseus_docker_override(
+    target: ArcaneTarget,
+    *,
+    honor_think_false: bool | None = None,
+) -> dict[str, Any]:
     """Emit Odysseus v1.0.9 Docker override + Ajax-9B / Ajax-Router endpoint contract."""
-    compose_override_yaml = "\n".join(
+    use_honor_think_false = (
+        target.honor_think_false
+        if honor_think_false is None
+        else bool(honor_think_false)
+    )
+    compose_lines = [
+        "# Target: docker-compose.arcane.yml (used alongside Odysseus docker-compose.yml)",
+        "# Example: COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
+        "services:",
+        "  odysseus:",
+        "    environment:",
+        '      APP_BIND: "127.0.0.1"',
+        '      ARCANE_ENDPOINT_URL: "' + target.odysseus_docker_v1 + '"',
+    ]
+    if target.auth_required:
+        compose_lines.append(f'      {target.api_key_env}: "${{{target.api_key_env}}}"')
+    compose_lines.extend(
         [
-            "# Target: docker-compose.arcane.yml (used alongside Odysseus docker-compose.yml)",
-            "# Example: COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
-            "services:",
-            "  odysseus:",
-            "    environment:",
-            '      APP_BIND: "127.0.0.1"',
-            '      ARCANE_ENDPOINT_URL: "' + target.odysseus_docker_v1 + '"',
             "    extra_hosts:",
             '      - "host.docker.internal:host-gateway"',
             "",
         ]
     )
+    compose_override_yaml = "\n".join(compose_lines)
     endpoints = {
         "primary_agent": {
             "name": "Arcane Ajax-9B",
@@ -538,7 +610,13 @@ def export_odysseus_docker_override(target: ArcaneTarget) -> dict[str, Any]:
             "context_length": max(target.context_length, 65536),
             "preserve_thinking": True,
             "reasoning_field": "reasoning_content",
-            "honor_think_false_and_reasoning_effort_none": True,
+            "honor_think_false_and_reasoning_effort_none": use_honor_think_false,
+            "thinking_behavior_note": (
+                "Arcane defaults to preserve_thinking=True; explicit think=false / "
+                "reasoning_effort='none' suppression is opt-in and template/architecture-dependent "
+                "(suppressed on nemochonk/muse/inkling/gemma4, and pre-closed "
+                "<think>\\n\\n</think>\\n\\n on qwen35 only when supported by the chat template)."
+            ),
             "accept_empty_optional_tool_args": True,
             "preserve_kv_prefix_after_tools": True,
         },
@@ -555,6 +633,8 @@ def export_odysseus_docker_override(target: ArcaneTarget) -> dict[str, Any]:
         "app": "odysseus",
         "version_target": "1.0.9",
         "target_path": "docker-compose.arcane.yml",
+        "auth_mode": "env_var" if target.auth_required else "none",
+        "api_key_env": target.api_key_env,
         "docker_compose_override_yaml": compose_override_yaml,
         "endpoints": endpoints,
     }
@@ -724,6 +804,8 @@ def export_ssn_and_mcp_preset(target: ArcaneTarget) -> dict[str, Any]:
         "ssapp_min_version": "0.4.40",
         "ssapp_local_control_url": "http://127.0.0.1:17777",
         "ssapp_ws_relay_url": "ws://127.0.0.1:3003",
+        "auth_mode": "env_var" if target.auth_required else "none",
+        "api_key_env": target.api_key_env,
         "llm_chat_endpoint": f"{target.base_v1}/chat/completions",
         "tts_endpoint": tts_url,
         "obs_dock_url": dock_url,
@@ -814,16 +896,21 @@ def audit_security(payload: Any, label: str = "bundle") -> dict[str, Any]:
     return {"ok": True, "label": label, "findings": []}
 
 
-def export_all(target: ArcaneTarget) -> dict[str, Any]:
+def export_all(
+    target: ArcaneTarget,
+    *,
+    include_vdoninja_mcp: bool | None = None,
+    honor_think_false: bool | None = None,
+) -> dict[str, Any]:
     """Generate and security-audit all Tier-1 Connect-Apps presets (excludes dead Roo/Continue)."""
     bundle = {
         "supported_apps": list(SUPPORTED_APPS),
         "dropped_dead_apps": sorted(DROPPED_DEAD_APPS),
-        "codex": export_codex_config(target),
+        "codex": export_codex_config(target, include_vdoninja_mcp=include_vdoninja_mcp),
         "claude_code": export_claude_code_settings(target),
-        "opencode": export_opencode_jsonc(target),
+        "opencode": export_opencode_jsonc(target, include_vdoninja_mcp=include_vdoninja_mcp),
         "cline": export_cline_settings(target),
-        "odysseus": export_odysseus_docker_override(target),
+        "odysseus": export_odysseus_docker_override(target, honor_think_false=honor_think_false),
         "ssn": export_ssn_and_mcp_preset(target),
     }
     audit_security(bundle, label="export_all")
@@ -860,6 +947,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="qwen3-coder-30b-a3b")
     parser.add_argument("--context-length", type=int, default=65536)
     parser.add_argument("--obs-lan-host", default=None)
+    parser.add_argument(
+        "--include-vdoninja-mcp",
+        action="store_true",
+        help="Opt in to emitting @vdoninja/mcp npx server entries in Codex and OpenCode configs.",
+    )
+    parser.add_argument(
+        "--auth-required",
+        action="store_true",
+        help="Emit env-var references (instead of local unauthenticated placeholders) for servers using --auth-token-file.",
+    )
+    parser.add_argument(
+        "--honor-think-false",
+        action="store_true",
+        help="Set Odysseus honor_think_false_and_reasoning_effort_none=true when targeting compatible templates/models.",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Optional directory to write generated files.")
     args = parser.parse_args(argv)
 
@@ -869,6 +971,9 @@ def main(argv: list[str] | None = None) -> int:
         model_id=args.model,
         context_length=args.context_length,
         obs_lan_host=args.obs_lan_host,
+        include_vdoninja_mcp=args.include_vdoninja_mcp,
+        auth_required=args.auth_required,
+        honor_think_false=args.honor_think_false,
     )
     bundle = export_all(target)
     if args.out is not None:

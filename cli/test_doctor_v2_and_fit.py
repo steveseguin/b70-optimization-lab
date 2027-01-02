@@ -96,6 +96,7 @@ def _build_minimal_pe32_plus_with_exports(names: list[str]) -> bytes:
 
 class TestDoctorV2Checks(unittest.TestCase):
     EXPECTED_IDS = {
+        "glibc_version",
         "neo_runtime_version",
         "win11_b70_driver",
         "ze_loader_conflict",
@@ -106,6 +107,7 @@ class TestDoctorV2Checks(unittest.TestCase):
         "neo_cache_dir",
         "win11_wddm_commit_budget",
         "amd_opencl_pal_subgroup_canary",
+        "b65_super_disambiguation",
     }
 
     def test_neo_runtime_version(self):
@@ -236,6 +238,8 @@ class TestDoctorV2Checks(unittest.TestCase):
         )["l0_v2_env"]
         self.assertEqual(c_warn1["status"], "warn")
         self.assertIn("SYCL_UR_USE_LEVEL_ZERO_V2", c_warn1["remediation"])
+        self.assertIn("PowerShell 5.1", c_warn1["remediation"])
+        self.assertNotIn("export ", c_warn1["remediation"])
 
         c_warn2 = _checks_by_id(
             doctor.evaluate_doctor_v2_checks(rep, environ={"L0_V2": "1"}, is_windows=True)
@@ -247,10 +251,33 @@ class TestDoctorV2Checks(unittest.TestCase):
         )["l0_v2_env"]
         self.assertEqual(c_ok["status"], "pass")
 
+        c_unset_win = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True)
+        )["l0_v2_env"]
+        self.assertEqual(c_unset_win["status"], "pass")
+        self.assertIn("$env:SYCL_UR_USE_LEVEL_ZERO_V2", c_unset_win["summary"])
+        self.assertNotIn("export ", c_unset_win["summary"])
+
         c_linux_skip = _checks_by_id(
             doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
         )["l0_v2_env"]
         self.assertEqual(c_linux_skip["status"], "skip")
+
+    def test_glibc_version_check_skips_on_windows(self):
+        rep_win = _dummy_report(glibc_version="n/a", glibc_ok=False)
+        c_win = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep_win, environ={}, is_windows=True))["glibc_version"]
+        self.assertEqual(c_win["status"], "skip")
+        self.assertIsNone(c_win["details"]["ok"])
+
+        rep_ok = _dummy_report(glibc_version="2.39", glibc_ok=True)
+        c_ok = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep_ok, environ={}, is_windows=False))["glibc_version"]
+        self.assertEqual(c_ok["status"], "pass")
+        self.assertTrue(c_ok["details"]["ok"])
+
+        rep_old = _dummy_report(glibc_version="2.35", glibc_ok=False)
+        c_old = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep_old, environ={}, is_windows=False))["glibc_version"]
+        self.assertEqual(c_old["status"], "fail")
+        self.assertFalse(c_old["details"]["ok"])
 
     def test_issue_138123_2xbmg_igpu(self):
         gpus = [
@@ -336,7 +363,11 @@ class TestDoctorV2Checks(unittest.TestCase):
                 )["win11_pcie_aspm_ac"]
                 self.assertEqual(c_warn["status"], "warn")
                 self.assertIn("WHEA", c_warn["summary"])
+                self.assertIn(f"{mode} ASPM", c_warn["summary"])
+                self.assertNotIn("Balanced ASPM", c_warn["summary"])
                 self.assertIn("powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0", c_warn["remediation"])
+                self.assertNotIn("&&", c_warn["remediation"])
+                self.assertIn(";", c_warn["remediation"])
 
         c_skip = _checks_by_id(
             doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
@@ -419,11 +450,19 @@ class TestDoctorV2Checks(unittest.TestCase):
                 vram_mb=32768,
                 vmm_reserved_va_mb=4096,
                 hpc_budget_mb=1024,
-                commit_probe=lambda: {"commit_limit_mb": req + 8192, "commit_avail_mb": req + 2048, "phys_total_mb": 32768},
+                commit_probe=lambda: {
+                    "commit_limit_mb": req + 8192,
+                    "commit_avail_mb": req + 2048,
+                    "phys_total_mb": 32768,
+                    "pagefile_system_managed": True,
+                },
             )
         )["win11_wddm_commit_budget"]
         self.assertEqual(c_pass["status"], "pass")
         self.assertEqual(c_pass["details"]["required_commit_mb"], req)
+        self.assertTrue(c_pass["details"]["pagefile_system_managed"])
+        self.assertIn("auto-grows", c_pass["summary"])
+        self.assertGreater(c_pass["details"]["pagefile_total_gib"], 0)
 
         c_warn = _checks_by_id(
             doctor.evaluate_doctor_v2_checks(
@@ -532,6 +571,88 @@ class TestDoctorV2Checks(unittest.TestCase):
             )
         )["amd_opencl_pal_subgroup_canary"]
         self.assertEqual(c_pass["status"], "pass")
+
+    def test_b65_super_disambiguation_and_openvino_194267(self):
+        # B70 (0xe223) must never be misclassified as B65 / B65 Super
+        b70 = doctor.identify_battlemage_sku("0x8086", "0xe223", xe_core_count=32)
+        self.assertEqual(b70["sku_key"], "bmg_g31_b70")
+        self.assertTrue(b70["pci_id_verified"])
+        self.assertEqual(b70["estimate_source"], "measured")
+
+        # 0xe222 disambiguated via clock >= 2650 or power >= 230 stays unverified
+        sup = doctor.identify_battlemage_sku("0x8086", "0xe222", xe_core_count=20, max_boost_mhz=2750)
+        self.assertEqual(sup["sku_key"], "bmg_g31_b65_super")
+        self.assertFalse(sup["pci_id_verified"])
+        self.assertIn("B65_SUPER_PCI_ID_UNVERIFIED", sup["finding_codes"])
+
+        base_b65 = doctor.identify_battlemage_sku(
+            "0x8086", "0xe222", xe_core_count=20, max_boost_mhz=2649, power_limit_default_w=229
+        )
+        self.assertEqual(base_b65["sku_key"], "bmg_g31_b65")
+        self.assertTrue(base_b65["pci_id_verified"])
+
+        refused = doctor.identify_battlemage_sku(
+            "0x8086", "0xe222", xe_core_count=32, max_boost_mhz=2800, power_limit_default_w=260
+        )
+        self.assertEqual(refused["sku_key"], "unknown_g31")
+        self.assertIn("UNKNOWN_G31_SKU", refused["finding_codes"])
+
+        # Prefix-only 9261 SHA-512 verifier stub
+        whql_sha = "002106c0" + ("a" * 120)
+        beta_sha = "6284674a" + ("0" * 120)
+        self.assertTrue(
+            doctor.verify_win11_9261_sha512_prefix(
+                "32.0.101.9261", installer_sha512=whql_sha, driver_date="2026-12-10"
+            )["whql_9261_verified"]
+        )
+        self.assertEqual(
+            doctor.verify_win11_9261_sha512_prefix(
+                "32.0.101.9261", installer_sha512=beta_sha, driver_date="2026-12-02"
+            )["status"],
+            "fail",
+        )
+        self.assertEqual(
+            doctor.verify_win11_9261_sha512_prefix("32.0.101.9261")["status"],
+            "warn",
+        )
+
+        # OpenVINO #194267 guard (warn when shadowed, fail when ZE_ENABLE_TRACING_LAYER=1)
+        rep = _dummy_report()
+        full_exports = list(doctor.REQUIRED_L0_EXPORTS)
+        ov_probe = lambda: {
+            "system32": {"path": r"C:\Windows\System32\ze_loader.dll", "version": "1.34.0.0", "exports": full_exports},
+            "bundled": None,
+            "openvino": [r"C:\Program Files\OpenVINO_2026.5\bin\ze_loader.dll"],
+        }
+        ov_warn = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True, ze_loader_probe=ov_probe)
+        )["ze_loader_conflict"]
+        self.assertEqual(ov_warn["status"], "warn")
+        self.assertTrue(ov_warn["details"]["openvino_conflict_194267"])
+        self.assertFalse(ov_warn["details"]["stale_lte_1_32"])
+        self.assertTrue(ov_warn["details"]["below_recommended_1_37_0"])
+
+        ov_fail = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={"ZE_ENABLE_TRACING_LAYER": "1"}, is_windows=True, ze_loader_probe=ov_probe
+            )
+        )["ze_loader_conflict"]
+        self.assertEqual(ov_fail["status"], "fail")
+        self.assertIn("194267", ov_fail["summary"])
+
+        # b65_super_disambiguation check passes on B70 and warns on ambiguous 0xe222 without xe_core_count
+        b70_check = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True))[
+            "b65_super_disambiguation"
+        ]
+        self.assertEqual(b70_check["status"], "pass")
+        self.assertEqual(b70_check["details"]["colliding_candidates"], 0)
+
+        b65_rep = _dummy_report(gpus=[_gpu(0, "0xe222", "Intel Arc Pro B65", 32.0, is_b70=False)], b70_count=0)
+        b65_check = _checks_by_id(doctor.evaluate_doctor_v2_checks(b65_rep, environ={}, is_windows=True))[
+            "b65_super_disambiguation"
+        ]
+        self.assertEqual(b65_check["status"], "warn")
+        self.assertEqual(b65_check["details"]["colliding_candidates"], 1)
 
     def test_doctor_json_v2_schema_and_backward_compat(self):
         rep = _dummy_report()
@@ -1131,7 +1252,14 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
             calls.append(cmd)
             if "timediff" in cmd[3]:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
-            return SimpleNamespace(returncode=0, stdout="Event[0]:\n  ID: 17\nEvent[1]:\n  ID: 17\n", stderr="")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "Event[0]:\n  Date: 2026-12-20T18:45:12.1234567Z\n  ID: 17\n"
+                    "Event[1]:\n  Date: 2026-12-18T09:00:00.0000000Z\n  ID: 17\n"
+                ),
+                stderr="",
+            )
 
         with (
             mock.patch.object(doctor.sys, "platform", "win32"),
@@ -1142,6 +1270,7 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
         self.assertEqual(res["recent_count"], 0)
         self.assertEqual(res["total_sample_count"], 2)
         self.assertEqual(res["window_days"], 7)
+        self.assertEqual(res["newest_event_utc"], "2026-12-20T18:45:12.123456Z")
         self.assertTrue(any("Microsoft-Windows-WHEA-Logger" in c[3] for c in calls))
 
         rep = _dummy_report()
@@ -1151,8 +1280,26 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
         self.assertEqual(chk["status"], "pass")
         self.assertIn("last 7 day(s)", chk["summary"])
         self.assertIn("2 older event(s)", chk["summary"])
+        self.assertIn("2026-12-20T18:45:12.123456Z", chk["summary"])
         self.assertEqual(chk["details"]["window_days"], 7)
         self.assertEqual(chk["details"]["total_sample_count"], 2)
+        self.assertEqual(chk["details"]["newest_event_utc"], "2026-12-20T18:45:12.123456Z")
+
+        # Mocked subprocess.run / ctypes.windll objects must never crash doctor probes.
+        with (
+            mock.patch.object(doctor.sys, "platform", "win32"),
+            mock.patch.object(doctor.subprocess, "run", return_value=mock.Mock(returncode=0)),
+        ):
+            self.assertTrue(doctor._read_whea_17_events(force_refresh=True)["skipped"])
+            self.assertTrue(doctor._read_win11_pcie_aspm_ac(force_refresh=True)["skipped"])
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dll = Path(tmp) / "ze_loader.dll"
+            fake_dll.write_bytes(b"")
+            with (
+                mock.patch.object(doctor.sys, "platform", "win32"),
+                mock.patch.object(doctor.ctypes, "windll", mock.Mock(), create=True),
+            ):
+                self.assertIsNone(doctor._win_file_version(fake_dll))
 
     def test_windows_registry_fallback_detects_b70_and_driverstore_icd(self):
         fake_adapter = {
@@ -1180,6 +1327,97 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
                 self.assertEqual(len(gpus), 1)
                 self.assertTrue(gpus[0].is_b70)
                 self.assertEqual(hardware._windows_ze_intel_gpu(), str(icd))
+
+    def test_windows_glibc_null_swap_gib_and_helper_metadata(self):
+        with mock.patch.object(hardware, "WINDOWS", True):
+            self.assertEqual(hardware.parse_glibc_version(), ("n/a", None))
+
+        def fake_mem(pointer):
+            status = pointer._obj
+            status.total = 64 << 30
+            status.available = 32 << 30
+            status.remaining[0] = 86 << 30  # ullTotalPageFile
+            status.remaining[1] = 48 << 30  # ullAvailPageFile
+            return 1
+
+        fake_windll = mock.Mock()
+        fake_windll.kernel32.GlobalMemoryStatusEx.side_effect = fake_mem
+        with (
+            mock.patch.object(hardware, "WINDOWS", True),
+            mock.patch.object(hardware.sys, "platform", "win32"),
+            mock.patch("ctypes.windll", fake_windll, create=True),
+        ):
+            mem = hardware._read_meminfo_gib()
+        self.assertEqual(mem["SwapTotal"], 22.0)
+        self.assertEqual(mem["SwapFree"], 16.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            serve = bundle / "serve"
+            serve.mkdir()
+            (serve / "audio_helper_server.py").touch()
+            (serve / "tts_helper_server.py").touch()
+            with (
+                mock.patch.object(hardware, "WINDOWS", True),
+                mock.patch.object(hardware.shutil, "which", side_effect=lambda p: p),
+                mock.patch.object(
+                    hardware.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(stdout="torch\n", returncode=0),
+                ),
+            ):
+                asr = hardware.check_asr_helper(bundle)
+                tts = hardware.check_tts_helper(bundle)
+            self.assertTrue(asr["script_present"])
+            self.assertTrue(asr["deps_checked"])
+            self.assertFalse(asr["ok"])
+            self.assertTrue(tts["script_present"])
+            self.assertFalse(tts["deps_checked"])
+            self.assertTrue(tts["ok"])
+            self.assertIn("unchecked", tts["detail"])
+
+    def test_fit_system_managed_pagefile_warns_instead_of_no_fit(self):
+        # Dell T2 R9D scenario: Venus/Agnes fits in 32 GiB GPU VRAM, commit_limit
+        # is initially 18,770 MiB, and Windows pagefile is system-managed (auto-grow).
+        res_autogrow = doctor.evaluate_hardware_fit(
+            vram_mb=23529,
+            gpu_vram_mb=32768,
+            commit_status={
+                "commit_limit_mb": 18770,
+                "commit_avail_mb": 15000,
+                "phys_total_mb": 16384,
+                "pagefile_system_managed": True,
+            },
+        )
+        self.assertEqual(res_autogrow["fit"], "warn")
+        self.assertTrue(res_autogrow["pagefile_system_managed"])
+        self.assertTrue(any("auto-grow" in w for w in res_autogrow["warnings"]))
+
+        # Fixed pagefile (pagefile_system_managed=False) still returns hard no_fit.
+        res_fixed = doctor.evaluate_hardware_fit(
+            vram_mb=23529,
+            gpu_vram_mb=32768,
+            commit_status={
+                "commit_limit_mb": 18770,
+                "commit_avail_mb": 15000,
+                "phys_total_mb": 16384,
+                "pagefile_system_managed": False,
+            },
+        )
+        self.assertEqual(res_fixed["fit"], "no_fit")
+
+        # VRAM overflow remains hard no_fit even when pagefile is system-managed.
+        res_vram_oom = doctor.evaluate_hardware_fit(
+            vram_mb=35000,
+            gpu_vram_mb=32768,
+            commit_status={
+                "commit_limit_mb": 18770,
+                "commit_avail_mb": 15000,
+                "phys_total_mb": 16384,
+                "pagefile_system_managed": True,
+            },
+        )
+        self.assertEqual(res_vram_oom["fit"], "no_fit")
 
 
 if __name__ == "__main__":

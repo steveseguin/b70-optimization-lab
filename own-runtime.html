@@ -276,6 +276,7 @@
       <li><strong>Room for models bigger than your cards.</strong> DeepSeek V4.1 can spill into system RAM and an NVMe drive.</li>
       <li><strong>Pictures, speech and video.</strong> Chat models can read images, and MiniMax-H3 and LTX 2.5 make video with sound. <a href="minicpm-o.html">MiniCPM-o 5.5</a> also listens and speaks, all on one card.</li>
       <li><strong>Several models on one server.</strong> The API server can load models when they are needed and put idle ones aside. <a href="downloads.html#universal-release">How to turn it on</a></li>
+      <li><strong>Wave 5 Wide Split-K GQA (<code>6db478aa61</code>):</strong> <code>222/222</code> oracle pass, <code>0</code> spills, <code>3.54–12.02×</code> multi-user Balanced attention kernel speedups, and <code>+8.8%</code> end-to-end on <code>Qwen3-4B B=4</code> (<code>ARC_WIDE_SPLITK=0</code> rollback; Lossless keeps FP32-accum path). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/r6-perf-wide-splitk-mtp-gate-steve-b70s.md">Receipt</a></li>
       <li><strong>Works with your apps.</strong> It speaks the OpenAI, Ollama and Anthropic APIs, and has its own dashboard.</li>
     </ul>
     <p><a href="index.html#supported-models">Models it runs</a> · <a href="index.html#recent-benchmarks">Speeds</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">Technical design</a></p>
@@ -324,7 +325,7 @@
     <h2>Keep going</h2>
     <div class="related-grid">
       <a href="learn/windows-quickstart-ui.html"><b>Windows 11 quick start &amp; /ui</b><span>Zero-Python portable bundles for B70 &amp; bmg_g21</span></a>
-      <a href="learn/windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Win11</b><span>Native <code>--lora</code>, vision &amp; Docker setup</span></a>
+      <a href="learn/windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Win11</b><span>Auto-attach LoRA (<code>b70 run ajax-9b</code>) &amp; Docker setup</span></a>
       <a href="learn/minicpm-o-55-omni.html"><b>MiniCPM-o 5.5 live omni</b><span>1080p vision, 24 kHz speech &amp; <code>/v1/realtime</code></span></a>
       <a href="learn/hybrid-multi-gpu-p2p.html"><b>Hybrid GPU pooling &amp; P2P</b><span>Experimental B70 + AMD OpenCL &amp; encrypted bridge</span></a>
       <a href="ikc/"><b>IKC Blueprint</b><span>Vendor-neutral layouts, C99 headers &amp; ikc.pyz</span></a>

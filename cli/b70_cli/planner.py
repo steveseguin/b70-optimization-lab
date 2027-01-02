@@ -8,6 +8,7 @@ import math
 import mmap
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -3273,7 +3274,10 @@ class B70UniversalAdapter:
 
         engine_bin = universal_engine_binary(engine_dir)
         # Auto-MTP is optional. Older bundles still serve the plain Qwen target.
+        # Skip auto-MTP when a LoRA adapter is active (prevents --lora + --mtp
+        # warning on models like ajax-9b; an explicit --mtp N still wins).
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
+                and not lora_specs
                 and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
                 and supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
@@ -4223,8 +4227,8 @@ def _catalog_dimensions(model_id: str) -> dict[str, Any]:
         return dict(num_hidden_layers=6, num_key_value_heads=8, head_dim=64)  # six attention layers
     if model_id in ("qwen4-35b-a3b", "ornith-1.5-35b-a3b-q4-k-m"):
         return dict(num_hidden_layers=41, num_key_value_heads=2, head_dim=256, full_attention_interval=4, nextn=1)
-    if model_id in ("qwen3.8-27b-q4km", "qwen3.8-27b-q8", "qwen3.5-4b"):
-        return dict(num_hidden_layers=32 if model_id == "qwen3.5-4b" else 64,
+    if model_id in ("qwen3.8-27b-q4km", "qwen3.8-27b-q8", "qwen3.5-4b", "qwen3.5-9b", "ajax-9b", "ajax-9b-q8"):
+        return dict(num_hidden_layers=32 if model_id in ("qwen3.5-4b", "qwen3.5-9b", "ajax-9b", "ajax-9b-q8") else 64,
                     num_key_value_heads=4, head_dim=256, full_attention_interval=4)
     return {}
 
@@ -4982,8 +4986,19 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                 raise ValueError("A shared-memory GPU cannot supply multiple independent VRAM ranks")
         cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
-            sku_label = profile.key if len({g.profile for g in group}) <= 1 else "Arc B-series"
-            notes.append(f"Detected {len(free)} free {sku_label} cards. The estimate assumes {ranks}.")
+            inv_cards = [
+                g for g in group
+                if WINDOWS and not g.pci_slot.startswith("level_zero:") and g.owner.startswith("inventory only")
+            ]
+            if inv_cards and shutil.which("sycl-ls") is None:
+                sku_label = profile.key if len({g.profile for g in inv_cards}) <= 1 else "Arc B-series"
+                notes.append(
+                    f"Detected {len(inv_cards)} {sku_label} card(s) via Windows PCI/WMI inventory "
+                    f"(sycl-ls not on PATH; Level Zero ordinal unverified). The estimate assumes {ranks}."
+                )
+            else:
+                sku_label = profile.key if len({g.profile for g in group}) <= 1 else "Arc B-series"
+                notes.append(f"Detected {len(free)} free {sku_label} cards. The estimate assumes {ranks}.")
     weight, kv, used = estimates[ranks]
     selected_gpus = ([by_index[i] for i in cards if i in by_index]
                      if dsv41 and len(cards) == DEEPSEEK41_EP_CARDS else [])

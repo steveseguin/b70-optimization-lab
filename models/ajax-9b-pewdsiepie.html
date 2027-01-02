@@ -99,7 +99,7 @@
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / <a href="qwen-9b.html">Qwen3.5 9B</a> / Ajax-9B</p>
   <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · Windows 11 Home &amp; Linux</p>
   <h1>Ajax-9B (pewdsiepie) on one Intel Arc Pro B70</h1>
-  <p><code>pewdsiepie/Ajax-9B-GGUF</code> — refusal-ablated <code>Qwen3.5-9B</code> fine-tune with mandatory runtime <code>--lora</code> adapter, optional <code>--vision</code> projector, and Docker Odysseus access.</p>
+  <p><code>pewdsiepie/Ajax-9B-GGUF</code> — refusal-ablated <code>Qwen3.5-9B</code> fine-tune. Run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code>: Arcane auto-pulls and auto-attaches the required <code>role="lora"</code> adapter (<code>~45 words/sec</code>, <code>0.01 s</code> vision encode).</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="ajax_9b_pewdsiepie" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="lora:1.0" data-ml-measured="61.17" data-ml-quant-label="Q4_K_M + F32 LoRA + F16 mmproj" data-ml-runtime-label="Arcane">
@@ -115,8 +115,9 @@
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Ajax-9B%20(pewdsiepie)%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
   </div>
 
-  <aside class="callout warn" id="lora-warning"><strong class="tag">Mandatory --lora adapter — do not skip</strong>
-    <p>You <strong>must</strong> load <code>ajax-adapter-f32.gguf</code> (<code>346 MB</code>) using <code>--lora</code>. Hugging Face&#x27;s web UI mislabels this file as a standalone 32-bit model, and <code>ollama run</code> on the repo silently skips it. Running <code>ajax-base-Q4_K_M.gguf</code> by itself loads plain untuned <strong><code>Qwen3.5-9B</code></strong> — not Ajax-9B. Arcane refuses to start (<code>rc=2</code>) if a requested <code>--lora</code> file is missing or incompatible. Verify the exact org spelling (extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
+  <aside class="callout good" id="auto-lora"><strong class="tag">Zero-flag setup (b38c7a37c8)</strong>
+    <p>Run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> (or pick <strong>Ajax-9B</strong> in Arcane Desktop). The catalog automatically pulls and attaches <code>ajax-adapter-f32.gguf</code> (<code>role="lora"</code>, scale <code>1.0</code>) so you never have to pass <code>--lora</code> by hand. Verify the exact repo spelling (extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
+    <details><summary>Downloading manually from Hugging Face or Ollama?</summary><p>Hugging Face’s web UI mislabels <code>ajax-adapter-f32.gguf</code> (<code>346 MB</code>) as a standalone 32-bit model, and <code>ollama run</code> silently skips it. If launching manually without <code>b70</code>, always pass <code>--lora ajax-adapter-f32.gguf</code>. Pass <code>--no-lora</code> only if you intentionally want untuned <code>Qwen3.5-9B</code>.</p></details>
   </aside>
 
   <dl class="facts">
@@ -128,7 +129,7 @@
     <div><dt>Download size</dt><dd>~7.05 GB total (<code>5.78 GB</code> base + <code>346 MB</code> LoRA + <code>918 MB</code> vision)</dd></div>
     <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>steve-b70s</code>)</dd></div>
     <div><dt>Host RAM</dt><dd>16 GB tested on Dell T2 Win11 Home</dd></div>
-    <div><dt>Delivery</dt><dd>native (portable Win11 overlay, no oneAPI/Python)</dd></div>
+    <div><dt>Delivery</dt><dd>native (unified zero-Python Win11 ZIP, <code>a66ba1c7fe</code>)</dd></div>
     <div><dt>Good for</dt><dd><span class="use-chip">odysseus</span> <span class="use-chip">tools</span> <span class="use-chip">vision</span></dd></div>
     <div><dt>LoRA footprint</dt><dd><code>330.2 MiB</code> VRAM (rank 32, alpha 64.0, 248 projections)</dd></div>
     <div><dt>Fresh install tested</dt><dd>Win11 setup in <a class="inline" href="../learn/windows-ajax-9b-odysseus.html">Guide 11</a></dd></div>

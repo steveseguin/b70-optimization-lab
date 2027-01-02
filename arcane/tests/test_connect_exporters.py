@@ -57,6 +57,111 @@ class TestConnectExportersStaticAndSecurity(unittest.TestCase):
         self.assertIn("ARCANE_API_KEY", blob)
         self.assertNotIn("sk-ant-real", src)
 
+    def test_track_k5_dell_t2_r9b_regressions(self) -> None:
+        # Exact Dell T2 R9B edge case: ctx=8192, max_output_tokens=8192, port=18005, unauthenticated defaults.
+        target = ce.ArcaneTarget(
+            host="127.0.0.1",
+            port=18005,
+            model_id="ajax-9b",
+            context_length=8192,
+            max_output_tokens=8192,
+        )
+        bundle = ce.export_all(target)
+        self.assertTrue(ce.audit_security(bundle)["ok"])
+
+        # 1. No unconditional vdoninja_core / npx MCP in Codex or OpenCode by default.
+        codex_toml = bundle["codex"]["toml"]
+        self.assertNotIn("vdoninja_core", codex_toml)
+        self.assertNotIn("npx", codex_toml)
+        if bundle["codex"]["parsed"] is not None:
+            self.assertNotIn("mcp_servers", bundle["codex"]["parsed"])
+        opencode_jsonc = bundle["opencode"]["jsonc"]
+        self.assertNotIn("vdoninja_core", opencode_jsonc)
+        self.assertNotIn("npx", opencode_jsonc)
+        self.assertNotIn("mcp", bundle["opencode"]["parsed"])
+
+        # Explicit opt-in re-enables vdoninja_core in Codex & OpenCode (via kwargs and ArcaneTarget).
+        codex_opt = ce.export_codex_config(target, include_vdoninja_mcp=True)
+        self.assertIn("[mcp_servers.vdoninja_core]", codex_opt["toml"])
+        self.assertIn('command = "npx"', codex_opt["toml"])
+        opencode_opt = ce.export_opencode_jsonc(target, include_vdoninja_mcp=True)
+        self.assertIn("vdoninja_core", opencode_opt["parsed"]["mcp"])
+        self.assertEqual(opencode_opt["parsed"]["mcp"]["vdoninja_core"]["command"][0], "npx")
+        bundle_opt = ce.export_all(ce.ArcaneTarget(port=18005, include_vdoninja_mcp=True))
+        self.assertIn("vdoninja_core", bundle_opt["codex"]["toml"])
+        self.assertIn("vdoninja_core", bundle_opt["opencode"]["parsed"]["mcp"])
+
+        # 2. Never emit literal/unexpanded "ARCANE_API_KEY" as a client auth token when unauthenticated.
+        self.assertEqual(bundle["codex"]["auth_mode"], "none")
+        self.assertEqual(bundle["codex"]["api_key_env"], "ARCANE_API_KEY")
+        if bundle["codex"]["parsed"] is not None:
+            self.assertNotIn("env_key", bundle["codex"]["parsed"]["model_providers"]["arcane"])
+        self.assertIn('# env_key = "ARCANE_API_KEY"', codex_toml)
+
+        cc_env = bundle["claude_code"]["settings"]["env"]
+        self.assertEqual(bundle["claude_code"]["auth_mode"], "local_placeholder")
+        self.assertEqual(cc_env["ANTHROPIC_AUTH_TOKEN"], "arcane-local")
+        self.assertNotIn("ARCANE_API_KEY", cc_env["ANTHROPIC_AUTH_TOKEN"])
+
+        oc_opts = bundle["opencode"]["parsed"]["provider"]["arcane"]["options"]
+        self.assertEqual(bundle["opencode"]["auth_mode"], "local_placeholder")
+        self.assertEqual(oc_opts["apiKey"], "arcane-local")
+        self.assertNotIn("ARCANE_API_KEY", oc_opts["apiKey"])
+
+        cline_cfg = bundle["cline"]["settings"]
+        self.assertEqual(bundle["cline"]["auth_mode"], "local_placeholder")
+        self.assertEqual(cline_cfg["cline.openAiApiKey"], "arcane-local")
+        self.assertNotIn("ARCANE_API_KEY", cline_cfg["cline.openAiApiKey"])
+
+        self.assertEqual(bundle["odysseus"]["auth_mode"], "none")
+        self.assertNotIn("ARCANE_API_KEY", bundle["odysseus"]["docker_compose_override_yaml"])
+        self.assertEqual(bundle["ssn"]["auth_mode"], "none")
+
+        # When auth_required=True, emit env-var names/references (never a real secret).
+        auth_bundle = ce.export_all(ce.ArcaneTarget(port=18005, auth_required=True, api_key_env="MY_TOKEN"))
+        if auth_bundle["codex"]["parsed"] is not None:
+            self.assertEqual(auth_bundle["codex"]["parsed"]["model_providers"]["arcane"]["env_key"], "MY_TOKEN")
+        self.assertEqual(auth_bundle["claude_code"]["settings"]["env"]["ANTHROPIC_AUTH_TOKEN"], "${MY_TOKEN}")
+        self.assertEqual(
+            auth_bundle["opencode"]["parsed"]["provider"]["arcane"]["options"]["apiKey"],
+            "{env:MY_TOKEN}",
+        )
+        self.assertEqual(auth_bundle["cline"]["settings"]["cline.openAiApiKey"], "${MY_TOKEN}")
+        self.assertIn('MY_TOKEN: "${MY_TOKEN}"', auth_bundle["odysseus"]["docker_compose_override_yaml"])
+        self.assertEqual(auth_bundle["ssn"]["auth_mode"], "env_var")
+
+        # 3. Claude Code CLAUDE_CODE_AUTO_COMPACT_WINDOW scales dynamically from context_length.
+        self.assertEqual(cc_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "6144")
+        self.assertLess(int(cc_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]), 8192)
+        for ctx, expected in ((2048, 1536), (8192, 6144), (32768, 24576), (65536, 49152), (200000, 100000)):
+            with self.subTest(ctx=ctx):
+                w = int(ce.export_claude_code_settings(ce.ArcaneTarget(context_length=ctx))["settings"]["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+                self.assertEqual(w, expected)
+                self.assertLess(w, ctx)
+
+        # 4. OpenCode uses dynamic port in comments (no stale 8001) and clamps limit.output < context.
+        self.assertIn("port 18005", opencode_jsonc)
+        self.assertNotIn("8001", opencode_jsonc)
+        oc_limit = bundle["opencode"]["parsed"]["provider"]["arcane"]["models"]["ajax-9b"]["limit"]
+        self.assertEqual(oc_limit["context"], 8192)
+        self.assertEqual(oc_limit["output"], 4096)
+        self.assertLess(oc_limit["output"], oc_limit["context"])
+        oc_small = ce.export_opencode_jsonc(
+            ce.ArcaneTarget(port=18005, context_length=512, max_output_tokens=512)
+        )["parsed"]["provider"]["arcane"]["models"]["qwen3-coder-30b-a3b"]["limit"]
+        self.assertLess(oc_small["output"], oc_small["context"])
+
+        # 5. Odysseus accurately preserves Arcane default (preserve_thinking=True) and gates honor_think_false.
+        ody_primary = bundle["odysseus"]["endpoints"]["primary_agent"]
+        self.assertTrue(ody_primary["preserve_thinking"])
+        self.assertFalse(ody_primary["honor_think_false_and_reasoning_effort_none"])
+        self.assertIn("preserve_thinking=True", ody_primary["thinking_behavior_note"])
+        ody_opt = ce.export_odysseus_docker_override(target, honor_think_false=True)["endpoints"]["primary_agent"]
+        self.assertTrue(ody_opt["honor_think_false_and_reasoning_effort_none"])
+        self.assertTrue(
+            ce.export_all(ce.ArcaneTarget(port=18005, honor_think_false=True))["odysseus"]["endpoints"]["primary_agent"]["honor_think_false_and_reasoning_effort_none"]
+        )
+
     def test_rejects_unsafe_hosts_and_secrets(self) -> None:
         for bad_host in ("0.0.0.0", "::", "[::]", "*", ""):
             with self.subTest(host=bad_host):

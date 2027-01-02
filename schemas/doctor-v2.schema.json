@@ -138,7 +138,7 @@
           "minLength": 1
         },
         "ok": {
-          "type": "boolean"
+          "type": ["boolean", "null"]
         }
       }
     },

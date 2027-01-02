@@ -89,7 +89,7 @@
   <ul>
     <li><strong>Qwen4.</strong> Try the built-in block 40 head, then the <a href="speculative-methods.html#mtp-1207">1207 MTP override</a> at the same depth. One slot allows depths 1–7. With 2–8 slots use depths 1–3.</li>
     <li><strong>Qwen3.5 family.</strong> Check for an embedded <code>nextn</code> block or supply an external head. Use one slot and depths 1–4.</li>
-    <li><strong>NemoChonk.</strong> Use the matching MTP file with <code>--spec 1</code> to <code>--spec 3</code> on the engine.</li>
+    <li><strong>Mistral 5 Nano (NemoChonk 95B).</strong> Use the matching MTP file with <code>--spec 1</code> to <code>--spec 3</code> on the engine.</li>
     <li><strong>Gemma 4.</strong> Use a matching assistant head with one slot and depth 1–4. See <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">drafting flags</a> for each family.</li>
   </ul>
   <aside class="callout key"><strong class="tag">Before comparing speed</strong>

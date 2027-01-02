@@ -209,7 +209,7 @@ b70 run ajax-9b</code></pre>
       <pre class="command"><code>Get-FileHash .\ajax-base-Q4_K_M.gguf, .\ajax-adapter-f32.gguf, .\mmproj-ajax-f16.gguf -Algorithm SHA256</code></pre>
 
       <h3 id="launch">Portable Windows 11 launch (<code>arcane-serve.cmd</code>)</h3>
-      <p>Unzip Arcane’s portable Windows 11 bundle for your die (<code>bmg_g31</code> for Arc Pro B70/B65 or <code>bmg_g21</code> for Arc B580/B50/B60) into a fresh folder such as <code>C:\Arcane\</code>. No Intel oneAPI, system Python, or WSL2 is needed — see the <a href="windows-quickstart-ui.html">Windows 11 quick start</a> for SHA-256 digests and current unified/overlay archive notes. Always pass <code>--lora</code> and <code>--vision</code> for the adapter and vision projector:</p>
+      <p>Unzip Arcane’s portable Windows 11 bundle for your die (<code>bmg_g31</code> for Arc Pro B70/B65 Super or <code>bmg_g21</code> for Arc B580/B50/B60) into a fresh folder such as <code>C:\Arcane\</code>. No Intel oneAPI, system Python, or WSL2 is needed — see the <a href="windows-quickstart-ui.html">Windows 11 quick start</a> for unified zero-Python ZIP checksums &amp; archive notes. If launching manually without <code>b70 run ajax-9b</code>, always pass <code>--lora</code> and <code>--vision</code> for the adapter and vision projector:</p>
       <pre class="command"><code>cd C:\Arcane
 .\arcane-serve.cmd `
   --model C:\Models\ajax-9b\ajax-base-Q4_K_M.gguf `

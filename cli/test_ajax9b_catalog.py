@@ -329,5 +329,215 @@ class TestLoraDiscoveryAndAutoAttach(unittest.TestCase):
             self.assertNotIn("lora", st2["slots"][0])
 
 
+class TestWin11PortableUxFixes(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(catalog, "get_model_search_dirs", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_ajax9b_and_qwen35_9b_catalog_dimensions_no_missing_warning(self):
+        from b70_cli import hardware
+
+        b70 = hardware.GpuInfo(
+            0, "level_zero:0", "0x8086", "0xe223",
+            "Intel Arc Pro B70 32 GiB (BMG-G31)", True, 32.0, False, "",
+        )
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[b70]):
+            for mid in ("ajax-9b", "ajax-9b-q8", "qwen3.5-9b"):
+                with self.subTest(model=mid):
+                    entry = catalog.resolve_model(mid)
+                    info = planner.estimate_model_info(entry, planner.LaunchOptions())
+                    self.assertEqual(info["kv_per_rank_gib"], 0.25)
+                    self.assertEqual(info["recommended_cards"], 1)
+                    if mid.startswith("ajax-9b"):
+                        self.assertTrue(info["fits_vram"])
+                        self.assertFalse(
+                            any("Missing size or attention dimensions" in w for w in info["warnings"]),
+                            info["warnings"],
+                        )
+
+    def test_win_inventory_fallback_avoids_false_zero_free_b70(self):
+        from b70_cli import hardware
+
+        igpu = hardware.GpuInfo(
+            0, r"PCI\VEN_8086&DEV_7D67&SUBSYS_0001", "0x8086", "0x7d67",
+            "Intel Core Ultra (Arrow Lake)", False, 0.0, True,
+            "inventory only, verify Level Zero index with sycl-ls",
+        )
+        b70_inv = hardware.GpuInfo(
+            1, r"PCI\VEN_8086&DEV_E223&SUBSYS_0001", "0x8086", "0xe223",
+            "Intel Arc Pro B70 32 GiB (BMG-G31)", True, 32.0, True,
+            "inventory only, verify Level Zero index with sycl-ls",
+        )
+        entry = catalog.resolve_model("ajax-9b")
+        with (
+            mock.patch.object(planner, "WINDOWS", True),
+            mock.patch.object(planner, "detect_intel_gpus", return_value=[igpu, b70_inv]),
+            mock.patch.object(planner.shutil, "which", return_value=None),
+        ):
+            info = planner.estimate_model_info(entry, planner.LaunchOptions())
+        self.assertEqual(info["cards"], [])
+        self.assertEqual(info["rank_count"], 1)
+        joined = " ".join(info["warnings"])
+        self.assertIn("Detected 1 b70 card(s) via Windows PCI/WMI inventory", joined)
+        self.assertNotIn("Detected 0 free b70 cards", joined)
+
+        # When sycl-ls IS present (or cards are locked normally), preserve the 0 free message.
+        with (
+            mock.patch.object(planner, "WINDOWS", True),
+            mock.patch.object(planner, "detect_intel_gpus", return_value=[igpu, b70_inv]),
+            mock.patch.object(planner.shutil, "which", return_value=r"C:\oneAPI\sycl-ls.exe"),
+        ):
+            info_with_sycl = planner.estimate_model_info(entry, planner.LaunchOptions())
+        self.assertIn("Detected 0 free b70 cards", " ".join(info_with_sycl["warnings"]))
+
+    def test_cmd_info_multiplication_sign_encoding_safety(self):
+        from b70_cli import hardware
+
+        b70 = hardware.GpuInfo(
+            0, "level_zero:0", "0x8086", "0xe223",
+            "Intel Arc Pro B70 32 GiB (BMG-G31)", True, 32.0, False, "",
+        )
+        parser = main.build_parser()
+        args = parser.parse_args(["info", "ajax-9b"])
+        for win_flag, enc, expected in (
+            (True, "cp1252", "1 x 32.00 GiB"),
+            (True, "cp437", "1 x 32.00 GiB"),
+            (True, "utf-8", "1 \u00d7 32.00 GiB"),
+            (False, "ascii", "1 x 32.00 GiB"),
+        ):
+            with self.subTest(windows=win_flag, encoding=enc):
+                raw = io.BytesIO()
+                wrapper = io.TextIOWrapper(raw, encoding=enc, errors="strict")
+                with (
+                    mock.patch.object(main, "WINDOWS", win_flag),
+                    mock.patch.object(planner, "detect_intel_gpus", return_value=[b70]),
+                    contextlib.redirect_stdout(wrapper),
+                ):
+                    self.assertEqual(main.cmd_info(args), 0)
+                    wrapper.flush()
+                text = raw.getvalue().decode(enc)
+                self.assertIn(expected, text)
+
+    def test_cli_cmd_name_env_override_and_default(self):
+        from b70_cli import hardware
+
+        b70 = hardware.GpuInfo(
+            0, "level_zero:0", "0x8086", "0xe223",
+            "Intel Arc Pro B70 32 GiB (BMG-G31)", True, 32.0, False, "",
+        )
+        parser = main.build_parser()
+        with (
+            mock.patch.dict(os.environ, {"B70_CLI_NAME": "b70-cli.cmd"}),
+            mock.patch.object(planner, "detect_intel_gpus", return_value=[b70]),
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main.cmd_info(parser.parse_args(["info", "ajax-9b"])), 0)
+            self.assertIn("b70-cli.cmd run ajax-9b", out.getvalue())
+
+            out_pull = io.StringIO()
+            def _fake_pull(entry, **_kw):
+                entry.local_path = "/tmp/ajax-base-Q4_K_M.gguf"
+                return entry
+            with mock.patch.object(main, "pull_model", side_effect=_fake_pull), contextlib.redirect_stdout(out_pull):
+                self.assertEqual(main.cmd_pull(parser.parse_args(["pull", "ajax-9b", "--no-engine"])), 0)
+            self.assertIn("Try: b70-cli.cmd run ajax-9b", out_pull.getvalue())
+
+            out_list = io.StringIO()
+            with contextlib.redirect_stdout(out_list):
+                self.assertEqual(main.cmd_list(parser.parse_args(["list"])), 0)
+            self.assertIn("b70-cli.cmd run /path/to/model.gguf", out_list.getvalue())
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "B70_CLI_NAME"}
+        with (
+            mock.patch.dict(os.environ, env_clean, clear=True),
+            mock.patch.object(planner, "detect_intel_gpus", return_value=[b70]),
+        ):
+            out_default = io.StringIO()
+            with contextlib.redirect_stdout(out_default):
+                self.assertEqual(main.cmd_info(parser.parse_args(["info", "ajax-9b"])), 0)
+            self.assertIn("b70 run ajax-9b", out_default.getvalue())
+            self.assertNotIn("b70-cli.cmd", out_default.getvalue())
+
+    def test_pull_model_cleans_up_empty_lock_files_on_success_only(self):
+        import hashlib
+
+        class _FakeResp(io.BytesIO):
+            status = 200
+            def __init__(self, data: bytes):
+                super().__init__(data)
+                self.headers = {"Content-Length": str(len(data))}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        payload = b"GGUF-ajax-test"
+        digest = hashlib.sha256(payload).hexdigest()
+        rev = "0" * 40
+        repo = "pewdsiepie/Ajax-9B-GGUF"
+
+        def _make_entry():
+            return catalog.ModelEntry(
+                id="ajax-test", name="Ajax Test", tier=1, engine="b70-universal",
+                architecture="qwen35", hf_repo=repo,
+                files=[
+                    catalog.ModelFileSpec("base.gguf", repo, rev, len(payload), sha256=digest, role="main"),
+                    catalog.ModelFileSpec("adapter.gguf", repo, rev, len(payload), sha256=digest, role="lora"),
+                ],
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            models_dir = Path(td)
+            dest_dir = models_dir / "pewdsiepie--Ajax-9B-GGUF"
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(downloader.urllib.request, "urlopen", side_effect=lambda *a, **k: _FakeResp(payload)),
+            ):
+                downloader.pull_model(_make_entry(), models_dir=models_dir, include_engine=False)
+            self.assertTrue((dest_dir / "base.gguf").is_file())
+            self.assertTrue((dest_dir / "adapter.gguf").is_file())
+            self.assertEqual(list(dest_dir.glob("*.lock")), [])
+
+            # OSError during unlink (e.g. another process holding the lock) is safely ignored.
+            orig_unlink = Path.unlink
+            def _busy_unlink(self_path, missing_ok=False):
+                if self_path.name == "adapter.gguf.lock":
+                    raise PermissionError("busy")
+                return orig_unlink(self_path, missing_ok=missing_ok)
+
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(downloader.urllib.request, "urlopen", side_effect=lambda *a, **k: _FakeResp(payload)),
+                mock.patch.object(Path, "unlink", _busy_unlink),
+            ):
+                downloader.pull_model(_make_entry(), models_dir=models_dir, include_engine=False)
+            self.assertFalse((dest_dir / "base.gguf.lock").exists())
+            self.assertTrue((dest_dir / "adapter.gguf.lock").exists())
+
+            # Cleanup must NOT delete locks when a pull fails partway.
+            dest_dir2 = models_dir / "org--fail-dir"
+            fail_entry = catalog.ModelEntry(
+                id="ajax-fail", name="Ajax Fail", tier=1, engine="b70-universal",
+                architecture="qwen35", hf_repo="org/fail-dir",
+                files=[
+                    catalog.ModelFileSpec("base.gguf", "org/fail-dir", rev, len(payload), sha256=digest, role="main"),
+                    catalog.ModelFileSpec("adapter.gguf", "org/fail-dir", rev, len(payload), sha256=digest, role="lora"),
+                ],
+            )
+            def _fail_second(req, **_kw):
+                if "adapter.gguf" in req.full_url:
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
+                return _FakeResp(payload)
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                mock.patch.object(downloader.urllib.request, "urlopen", side_effect=_fail_second),
+                self.assertRaises(urllib.error.HTTPError),
+            ):
+                downloader.pull_model(fail_entry, models_dir=models_dir, include_engine=False)
+            self.assertTrue((dest_dir2 / "base.gguf.lock").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

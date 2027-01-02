@@ -153,7 +153,7 @@ class GpuInfo:
 class DoctorReport:
     os_name: str
     glibc_version: str
-    glibc_ok: bool
+    glibc_ok: bool | None
     gpus: list[GpuInfo] = field(default_factory=list)
     b70_count: int = 0
     free_b70_cards: list[int] = field(default_factory=list)
@@ -204,9 +204,9 @@ def get_locks_dir() -> Path:
     return get_b70_home() / "locks"
 
 
-def parse_glibc_version() -> tuple[str, bool]:
+def parse_glibc_version() -> tuple[str, bool | None]:
     if WINDOWS:
-        return "n/a", False
+        return "n/a", None
     try:
         raw = os.confstr("CS_GNU_LIBC_VERSION") or ""
         parts = raw.split()
@@ -234,8 +234,21 @@ def _read_meminfo_gib() -> dict[str, float]:
                 return {}
         except (AttributeError, OSError):
             return {}
-        return {"MemTotal": round(status.total / 1024**3, 1),
-                "MemAvailable": round(status.available / 1024**3, 1)}
+        total_phys = int(status.total)
+        avail_phys = int(status.available)
+        total_pf = int(status.remaining[0])
+        avail_pf = int(status.remaining[1])
+        out = {
+            "MemTotal": round(total_phys / 1024**3, 1),
+            "MemAvailable": round(avail_phys / 1024**3, 1),
+        }
+        # Only derive pagefile/swap values when ullTotalPageFile was actually populated (>= ullTotalPhys).
+        if total_phys > 0 and total_pf >= total_phys:
+            swap_total = total_pf - total_phys
+            out["SwapTotal"] = round(swap_total / 1024**3, 1)
+            swap_free = max(0, min(swap_total, avail_pf - avail_phys))
+            out["SwapFree"] = round(swap_free / 1024**3, 1)
+        return out
     values = {}
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -577,13 +590,35 @@ def check_asr_helper(bundle: Path | None) -> dict[str, Any]:
     """Check the managed helper's prerequisites without importing torch or starting ASR."""
     script = bundle / "serve" / "audio_helper_server.py" if bundle else None
     if not script or not script.is_file():
-        return {"ok": False, "path": None, "detail": "audio_helper_server.py not installed"}
+        return {
+            "ok": False,
+            "path": None,
+            "script_present": False,
+            "deps_checked": False,
+            "detail": "audio_helper_server.py not installed",
+        }
     override = os.environ.get("ARCANE_ASR_PYTHON", "").strip()
-    candidates = (override,) if override else (sys.executable,) if WINDOWS else (
-        "/mnt/fast-ai/venvs/minimax-h3/bin/python3", "/home/steve/.venvs/vllm-xpu/bin/python3", sys.executable,
-    )
+    if override:
+        candidates: list[str] = [override]
+    elif WINDOWS:
+        candidates = []
+        if os.environ.get("LOCALAPPDATA"):
+            candidates.append(str(Path(os.environ["LOCALAPPDATA"]) / "Programs/Arcane/asr-venv/Scripts/python.exe"))
+        candidates.append(sys.executable)
+    else:
+        candidates = [
+            "/mnt/fast-ai/venvs/minimax-h3/bin/python3",
+            "/home/steve/.venvs/vllm-xpu/bin/python3",
+            sys.executable,
+        ]
     python = next((p for c in candidates if (p := shutil.which(c))), None)
-    status = {"ok": False, "path": str(script), "python": python}
+    status: dict[str, Any] = {
+        "ok": False,
+        "path": str(script),
+        "python": python,
+        "script_present": True,
+        "deps_checked": False,
+    }
     if not python:
         return {**status, "detail": "ASR Python interpreter not found"}
     try:
@@ -596,15 +631,21 @@ def check_asr_helper(bundle: Path | None) -> dict[str, Any]:
         return {**status, "detail": "could not check ASR Python dependencies"}
     missing = probe.stdout.strip()
     if missing:
-        return {**status, "detail": f"missing Python modules: {missing}"}
-    return {**status, "ok": True, "detail": "script and Python dependencies found"}
+        return {**status, "deps_checked": True, "detail": f"missing Python modules: {missing}"}
+    return {**status, "ok": True, "deps_checked": True, "detail": "script and Python dependencies found"}
 
 
 def check_tts_helper(bundle: Path | None) -> dict[str, Any]:
     """Check the managed TTS launcher without loading a model or importing its dependencies."""
     script = bundle / "serve" / "tts_helper_server.py" if bundle else None
     if not script or not script.is_file():
-        return {"ok": False, "path": None, "detail": "tts_helper_server.py not installed"}
+        return {
+            "ok": False,
+            "path": None,
+            "script_present": False,
+            "deps_checked": False,
+            "detail": "tts_helper_server.py not installed",
+        }
     override = os.environ.get("ARCANE_TTS_PYTHON", "").strip()
     candidates = ["/mnt/fast-ai/venvs/arcane-tts/bin/python3", "/mnt/fast-ai/venvs/minimax-h3/bin/python3",
                   "/home/steve/.venvs/vllm-xpu/bin/python3"]
@@ -612,8 +653,18 @@ def check_tts_helper(bundle: Path | None) -> dict[str, Any]:
         candidates.append(str(Path(os.environ["LOCALAPPDATA"]) / "Programs/Arcane/tts-venv/Scripts/python.exe"))
     candidates = [override] if override else [*candidates, sys.executable]
     python = next((p for c in candidates if (p := shutil.which(c))), None)
-    return {"ok": bool(python), "path": str(script), "python": python,
-            "detail": "script and Python found, model dependencies unchecked" if python else "TTS Python interpreter not found"}
+    return {
+        "ok": bool(python),
+        "path": str(script),
+        "python": python,
+        "script_present": True,
+        "deps_checked": False,
+        "detail": (
+            "script and Python found (model dependencies unchecked)"
+            if python
+            else "TTS Python interpreter not found"
+        ),
+    }
 
 
 def _read_int_file(p: Path) -> int | None:
@@ -839,8 +890,8 @@ def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = Fal
         if vram_gib and profile.key != "a770":
             name += f" {vram_gib:g} GiB ({profile.chip})"
         if WINDOWS:
-            # CIM display order cannot be used to choose a Level Zero card.
-            busy, owner = True, "inventory only, verify Level Zero index with sycl-ls"
+            # Keep CIM/registry inventory cards out of automatic selection until sycl-ls confirms L0 ordinals.
+            busy, owner = True, "inventory only (sycl-ls unavailable; Level Zero ordinal unverified)"
         else:
             busy, owner = _is_card_locked(locks, idx)
         gpus.append(
@@ -1000,7 +1051,8 @@ def run_doctor(
         cards = [g for g in gpus if g.is_b70]
         root = get_b70_home()
         root.mkdir(parents=True, exist_ok=True)
-        total, available = read_mem_gib()
+        meminfo = _read_meminfo_gib()
+        total, available = read_mem_gib(meminfo)
         bundle_sycl = find_bundle_sycl_runtime(sel_root)
         host_sycl = find_host_sycl_runtime()
         if sel_err:
@@ -1016,8 +1068,13 @@ def run_doctor(
                 loader = str(sys32_loader)
         ze_gpu = _windows_ze_intel_gpu()
         warnings.append("Verify Resizable BAR separately on Windows.")
-        if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
-            warnings.append("No Level Zero GPU from sycl-ls. CIM indices are inventory only.")
+        if not gpus:
+            warnings.append("No Intel GPU detected via sycl-ls, CIM, or display registry.")
+        elif not gpus[0].pci_slot.startswith("level_zero:"):
+            warnings.append(
+                "sycl-ls not available on PATH; detected GPU(s) via Windows CIM/PCI inventory "
+                "(indices are inventory only, not verified Level Zero ordinals)."
+            )
         if msvcrt is None:
             warnings.append("No msvcrt. Cross-process file locks are unavailable.")
         if not cards:
@@ -1030,13 +1087,14 @@ def run_doctor(
                 "but loader compatibility is not guaranteed"
             )
         return DoctorReport(
-            os_name=f"Windows {platform.release()}" if os.name == "nt" else "Windows", glibc_version="n/a", glibc_ok=False,
+            os_name=f"Windows {platform.release()}" if os.name == "nt" else "Windows", glibc_version="n/a", glibc_ok=None,
             gpus=gpus, b70_count=len(cards), free_b70_cards=[g.index for g in cards if not g.busy],
             supported_arc_count=sum(1 for g in gpus if g.is_supported_arc),
             free_supported_arc_cards=[g.index for g in gpus if g.is_supported_arc and not g.busy],
             sycl_lib_path=sycl, sycl_ok=sycl is not None, ze_loader=loader,
             ze_intel_gpu=ze_gpu,
             ram_total_gib=total, ram_avail_gib=available,
+            swap_total_gib=meminfo.get("SwapTotal"), swap_free_gib=meminfo.get("SwapFree"),
             disk_free_gib=round(shutil.disk_usage(root).free / 1024**3, 1),
             server_python=find_server_python(), llama_server=find_llama_server(),
             ctxkeeper_path=find_ctxkeeper(repo_root),

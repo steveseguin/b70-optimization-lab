@@ -518,6 +518,44 @@ class LoraCliPlannerDaemonTests(unittest.TestCase):
         self.assertEqual([plan.command[i + 1] for i in idxs], [r"C:\path\a.gguf:0.8", "/tmp/b.gguf"])
         self.assertEqual(st["slots"][0]["lora"], [r"C:\path\a.gguf:0.8", "/tmp/b.gguf"])
 
+    def test_auto_mtp_skipped_when_lora_active(self):
+        entry = self._entry("qwen35")
+        backend = planner.B70UniversalAdapter()
+        with (
+            mock.patch.object(planner, "embedded_mtp_layers", return_value=1),
+            mock.patch.object(planner, "supports_embedded_mtp", return_value=True),
+            mock.patch("b70_cli.downloader.supports_embedded_mtp", return_value=True),
+        ):
+            # Without LoRA: auto-MTP defaults to depth 2 on single-slot Qwen3.5 with nextn.
+            plan_no_lora = backend.plan(
+                entry,
+                planner.LaunchOptions(cards=[0], use_lora=False),
+                free_cards=[0],
+            )
+            self.assertIn("--mtp", plan_no_lora.command)
+            self.assertEqual(
+                plan_no_lora.command[plan_no_lora.command.index("--mtp") + 1], "2"
+            )
+
+            # With LoRA active (e.g. ajax-9b): auto-MTP must NOT be auto-enabled.
+            plan_with_lora = backend.plan(
+                entry,
+                planner.LaunchOptions(cards=[0], lora=["/tmp/ajax-adapter.gguf:1.0"]),
+                free_cards=[0],
+            )
+            self.assertNotIn("--mtp", plan_with_lora.command)
+            self.assertIn("--lora", plan_with_lora.command)
+
+            # Explicit --mtp N still wins when caller explicitly asks for it.
+            plan_explicit_mtp = backend.plan(
+                entry,
+                planner.LaunchOptions(
+                    cards=[0], lora=["/tmp/ajax-adapter.gguf:1.0"], mtp=2
+                ),
+                free_cards=[0],
+            )
+            self.assertIn("--mtp", plan_explicit_mtp.command)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,9 @@ class TestWinEmbedPythonStatic(unittest.TestCase):
             "../tools",
             "tools/contrib_kit.ps1",
             "tools/gguf_security_preflight.py",
+            "PYTHONUTF8=1",
+            "PYTHONIOENCODING=utf-8",
+            "B70_CLI_NAME=b70-cli.cmd",
             "For HTTP /ui",
             "exit /b 2",
         ):
@@ -233,6 +236,9 @@ class TestWinEmbedPythonPackaging(unittest.TestCase):
                 cli_cmd_bytes = zf.read(f"{pkg}/b70-cli.cmd")
                 self.assertIn(b"\r\n", cli_cmd_bytes)
                 self.assertIn(b"cli\\b70", cli_cmd_bytes)
+                self.assertIn(b'set "PYTHONUTF8=1"', cli_cmd_bytes)
+                self.assertIn(b'set "PYTHONIOENCODING=utf-8"', cli_cmd_bytes)
+                self.assertIn(b'set "B70_CLI_NAME=b70-cli.cmd"', cli_cmd_bytes)
 
                 sums = [ln for ln in zf.read(f"{pkg}/SHA256SUMS.txt").decode("utf-8").splitlines() if ln]
                 sum_map = {ln.split("  ", 1)[1]: ln.split("  ", 1)[0] for ln in sums}

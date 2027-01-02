@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agnes-3.1-Flash on one Intel Arc Pro B70 — 150.97 tok/s IQ2_S (Linux) — neural.download</title>
-<meta name="description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept (lossless mtp=2). Windows 11 Home Q4_K_M clean-room test is in progress (N/A until receipt lands).">
+<title>Agnes-3.1-Flash on one Intel Arc Pro B70 — 194.90–196.40 tok/s Q4_K_M (Win11) / 150.97 IQ2_S (Linux) — neural.download</title>
+<meta name="description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Windows 11 Home R8D Q4_K_M measured 194.90 tok/s (8K) / 196.40 tok/s (32K) lossless, 5,489.4 tok/s balanced q8 prefill, 263.07 wide-4, 20 ms vision, 0 WHEA 17 (receipt commit pending). TurinD8 Linux IQ2_S: 150.97 tok/s (79.2% MTP accept).">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -17,24 +17,24 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/agnes-3-1-flash.html">
-<meta property="og:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 150.97 tok/s IQ2_S (Linux)">
-<meta property="og:description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept (lossless mtp=2). Windows 11 Home Q4_K_M clean-room test is in progress (N/A until receipt lands).">
+<meta property="og:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 194.90–196.40 tok/s Q4_K_M (Win11)">
+<meta property="og:description" content="Dell T2 Win11 Home R8D Q4_K_M: 194.90 (8K) / 196.40 (32K) tok/s lossless (~145–150 words/sec), 5,489.4 tok/s balanced q8 PF, 263.07 wide-4, 20 ms vision, 0 WHEA 17. Linux IQ2_S: 150.97 tok/s.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Agnes-3.1-Flash on one Intel Arc Pro B70: 150.97 tok/s IQ2_S on TurinD8 Linux; Win11 Home Q4_K_M pending — neural.download">
+<meta property="og:image:alt" content="Agnes-3.1-Flash on one Intel Arc Pro B70: 194.90–196.40 tok/s Q4_K_M on Win11 Home R8D and 150.97 tok/s IQ2_S on TurinD8 Linux — neural.download">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/agnes-3-1-flash.html">
-<meta name="twitter:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 150.97 tok/s IQ2_S (Linux)">
-<meta name="twitter:description" content="Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept (lossless mtp=2). Windows 11 Home Q4_K_M clean-room test is in progress (N/A until receipt lands).">
+<meta name="twitter:title" content="Agnes-3.1-Flash on one Intel Arc Pro B70 — 194.90–196.40 tok/s Q4_K_M (Win11)">
+<meta name="twitter:description" content="Dell T2 Win11 Home R8D Q4_K_M: 194.90 (8K) / 196.40 (32K) tok/s lossless (~145–150 words/sec), 5,489.4 tok/s balanced q8 PF, 263.07 wide-4, 20 ms vision, 0 WHEA 17. Linux IQ2_S: 150.97 tok/s.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="Agnes-3.1-Flash on one Intel Arc Pro B70: 150.97 tok/s IQ2_S on TurinD8 Linux; Win11 Home Q4_K_M pending — neural.download">
+<meta name="twitter:image:alt" content="Agnes-3.1-Flash on one Intel Arc Pro B70: 194.90–196.40 tok/s Q4_K_M on Win11 Home R8D and 150.97 tok/s IQ2_S on TurinD8 Linux — neural.download">
 <script type="application/ld+json">
-{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agnes-3.1-Flash on one Intel Arc Pro B70", "description": "Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept (lossless mtp=2). Windows 11 Home Q4_K_M clean-room test is in progress (N/A until receipt lands).", "url": "https://neural.download/models/agnes-3-1-flash.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agnes-3.1-Flash", "Intel Arc Pro B70", "IQ2_S", "MTP", "local LLM inference"]}
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agnes-3.1-Flash on one Intel Arc Pro B70", "description": "Preyazz/Agnes-3.1-Flash-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R8D Q4_K_M measured 194.90 tok/s (8K) / 196.40 tok/s (32K) lossless, 5,489.4 tok/s balanced q8 prefill, 263.07 wide-4, 20 ms vision, 0 WHEA 17 (receipt commit pending). TurinD8 Linux IQ2_S measured 150.97 tok/s with 79.2% MTP accept.", "url": "https://neural.download/models/agnes-3-1-flash.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agnes-3.1-Flash", "Intel Arc Pro B70", "Q4_K_M", "IQ2_S", "MTP", "Windows 11", "local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Agnes-3.1-Flash on one Intel Arc Pro B70", "item": "https://neural.download/models/agnes-3-1-flash.html"}]}
@@ -96,16 +96,16 @@
 
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / Agnes-3.1-Flash</p>
-  <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · TurinD8 Linux (IQ2_S)</p>
+  <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · Windows 11 Home (Q4_K_M) &amp; TurinD8 Linux (IQ2_S)</p>
   <h1>Agnes-3.1-Flash on one Intel Arc Pro B70</h1>
-  <p><code>Preyazz/Agnes-3.1-Flash-GGUF</code> — lossless <code>mtp=2</code> measured on <code>TurinD8</code> Linux (<code>IQ2_S</code>). Windows 11 Home <code>Q4_K_M</code> clean-room verification is in progress.</p>
+  <p><code>Preyazz/Agnes-3.1-Flash-GGUF</code> — writes at <strong>~145–150 words per second</strong> (a whole page every 2 seconds) on one Windows 11 Arc Pro B70, reads screenshots in <strong>0.02 seconds</strong>, and pulls cleanly with <code>b70 pull agnes-3.1-flash-q4-k-m</code>.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="agnes_3_1_flash" data-ml-quant="IQ2_S" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="mtp:2" data-ml-measured="150.97" data-ml-quant-label="IQ2_S (Linux TurinD8)" data-ml-runtime-label="Arcane">
+<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="agnes_3_1_flash" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="lossless-32k" data-ml-measured="196.40" data-ml-quant-label="Q4_K_M (Win11 R8D) / IQ2_S (Linux TurinD8)" data-ml-runtime-label="Arcane">
 
-  <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span> <span class="badge todo">Win11 pending</span></h2>
-  <div class="measured"><span class="big">150.97</span><span class="unit">tok/s lossless mtp=2 · TurinD8 Linux IQ2_S</span></div>
-  <p class="scope">Measured on <code>TurinD8</code> Linux (<code>1× Intel Arc Pro B70 32 GiB</code>, <code>IQ2_S</code>, lossless <code>mtp=2</code>): <strong>150.97 tok/s</strong> decode with <strong>79.2%</strong> MTP draft acceptance (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>). Windows 11 Home <code>Q4_K_M</code> clean-room test is <strong>in progress (<code>N/A</code>)</strong> until the receipt lands.</p>
+  <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span> <span class="badge comm">R8D receipt pending on main</span></h2>
+  <div class="measured"><span class="big">196.40</span><span class="unit">tok/s lossless 32K · Win11 Home Q4_K_M (194.90 @ 8K)</span></div>
+  <p class="scope"><strong>Dell T2 Windows 11 Home (<code>R8D</code> live run, <code>1× Intel Arc Pro B70 32 GiB</code>, <code>Q4_K_M</code>):</strong> <strong>194.90 tok/s</strong> lossless 8K, <strong>196.40 tok/s</strong> lossless 32K (~145–150 words/sec), <strong>5,489.4 tok/s</strong> Balanced <code>q8_0</code> prefill, <strong>263.07 tok/s</strong> <code>wide4</code> aggregate, <strong>20 ms</strong> vision encode, and <strong>0 <code>WHEA 17</code></strong> errors (markdown receipt pending commit to <code>results/</code> on <code>main</code>). <strong>TurinD8 Linux (<code>IQ2_S</code>, lossless <code>mtp=2</code>):</strong> <strong>150.97 tok/s</strong> decode with <strong>79.2%</strong> MTP draft acceptance (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
 
   <div class="actions">
     <a class="button" href="https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF">Hugging Face repo</a>
@@ -113,102 +113,140 @@
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Agnes-3.1-Flash%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
   </div>
 
-  <aside class="callout warn" id="win11-status"><strong class="tag">Windows 11 Home Q4_K_M status — N/A</strong>
-    <p>The Windows 11 Home <code>Q4_K_M</code> clean-room test is currently <strong>in progress</strong>. All Windows 11 decode, prefill, vision, pagefile, and stability cells are intentionally left as <strong><code>N/A</code></strong> until a verified receipt lands. Do not extrapolate the <code>TurinD8</code> Linux <code>IQ2_S</code> speed (<code>150.97 tok/s</code>) to Windows 11 Home <code>Q4_K_M</code>.</p>
+  <aside class="callout key" id="win11-status"><strong class="tag">Win11 Home Q4_K_M live run complete (R8D)</strong>
+    <p>Keep quality modes separate: <strong>194.90 tok/s</strong> (8K) and <strong>196.40 tok/s</strong> (32K) are <strong>Lossless</strong> single-stream decode rates; <strong>5,489.4 tok/s</strong> is <strong>Balanced</strong> <code>q8_0</code> KV prefill (not comparable to Lossless FP16 prefill); and <strong>263.07 tok/s</strong> is 4-slot <code>wide4</code> aggregate throughput (not single-stream decode). Receipt archive commit on <code>main</code> is pending; <code>IQ4_XS</code>, <code>Q8_0</code>, and Arc <code>B580</code>/<code>Pro B50</code>/<code>Pro B60</code>/<code>B65 Super</code> remain <strong><code>N/A</code></strong> until measured.</p>
   </aside>
 
   <dl class="facts">
-    <div><dt>Model</dt><dd>Agnes-3.1-Flash</dd></div>
+    <div><dt>Model</dt><dd>Agnes-3.1-Flash (<code>qwen4exp</code>)</dd></div>
     <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF"><code>Preyazz/Agnes-3.1-Flash-GGUF</code></a></dd></div>
-    <div><dt>Compression (Linux)</dt><dd><code>IQ2_S</code> (lossless <code>mtp=2</code>)</dd></div>
-    <div><dt>Compression (Win11)</dt><dd><code>Q4_K_M</code> — clean-room test in progress (<code>N/A</code>)</dd></div>
-    <div><dt>Software</dt><dd>Arcane (native B70 runtime)</dd></div>
-    <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB</dd></div>
-    <div><dt>Operating systems</dt><dd>Linux (<code>TurinD8</code> measured) · Win11 Home (pending)</dd></div>
-    <div><dt>Model download</dt><dd>N/A — pin exact file sizes after receipt archive</dd></div>
-    <div><dt>MTP accept (Linux)</dt><dd><strong>79.2%</strong> at lossless <code>mtp=2</code></dd></div>
-    <div><dt>Good for</dt><dd><span class="use-chip">fast decode</span> <span class="use-chip">mtp</span></dd></div>
-    <div><dt>Public receipt archive</dt><dd>Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a> · Win11 pending</dd></div>
-    <div><dt>Fresh Win11 install</dt><dd>In progress — <code>N/A</code> until receipt lands</dd></div>
+    <div><dt>Win11 Q4_K_M (R8D)</dt><dd><strong>194.90</strong> (8K) / <strong>196.40</strong> (32K) tok/s Lossless · <strong>5,489.4</strong> Bal q8 PF · <strong>263.07</strong> wide4</dd></div>
+    <div><dt>Linux IQ2_S (Phase 4C)</dt><dd><strong>150.97 tok/s</strong> lossless <code>mtp=2</code> · <strong>79.2%</strong> accept · <code>15.38 GiB</code> VRAM</dd></div>
+    <div><dt>Vision encode</dt><dd><strong>20 ms</strong> (<code>0.02 s</code>) on Win11 Home <code>1× B70</code> (<code>Q4_K_M</code>)</dd></div>
+    <div><dt>Stability (Win11 R8D)</dt><dd><strong>0</strong> <code>WHEA 17</code> PCIe corrected errors</dd></div>
+    <div><dt>Pinned sizes (catalog.py)</dt><dd><code>Q4_K_M</code>: <code>36.08 GiB</code> (38,742,420,832 B) · <code>IQ2_S</code>: <code>24.84 GiB</code> (26,673,311,072 B) · <code>mmproj</code> BF16: <code>861.0 MiB</code> (902,822,272 B)</dd></div>
+    <div><dt>CLI pull IDs</dt><dd><code>b70 pull agnes-3.1-flash-q4-k-m</code> or <code>b70 pull agnes</code> (<code>IQ2_S</code>)</dd></div>
+    <div><dt>Other GPUs</dt><dd><code>B580</code> / <code>Pro B50</code> / <code>Pro B60</code> / <code>B65 Super</code>: <strong>N/A</strong> (awaiting community silicon receipts)</dd></div>
+    <div><dt>Receipts</dt><dd>Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a> · Win11 <code>R8D</code> commit pending</dd></div>
   </dl>
 
   <div class="missing">
     <p class="missing-tag">Remaining checks &amp; pending receipts</p>
     <ul>
-      <li><strong>Windows 11 Home <code>Q4_K_M</code> clean-room test:</strong> in progress; metrics remain <code>N/A</code> until verified receipt lands.</li>
-      <li><strong>Linux receipt:</strong> <code>TurinD8</code> Linux <code>IQ2_S</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>15.38 GiB</code> VRAM, <code>319.9 tok/s</code> short prefill); exact GGUF byte sizes and SHA-256 digests are not yet pinned in <code>catalog.py</code>.</li>
+      <li><strong>Win11 Home <code>Q4_K_M</code> receipt commit:</strong> <code>R8D</code> live run completed; markdown receipt file is pending commit to <code>results/</code> on <code>main</code>.</li>
+      <li><strong>Linux receipt:</strong> <code>TurinD8</code> Linux <code>IQ2_S</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>15.38 GiB</code> VRAM, <code>319.9 tok/s</code> short prefill).</li>
     </ul>
   </div>
 
   <div class="limitations">
     <p class="limitations-tag">Honesty &amp; comparability note</p>
     <ul>
-      <li>Only the <code>TurinD8</code> Linux <code>IQ2_S</code> lossless <code>mtp=2</code> decode rate (<strong>150.97 tok/s</strong>) and MTP draft acceptance (<strong>79.2%</strong>) are currently measured.</li>
-      <li>Prefill speed, long-context curves, multi-user concurrency, vision latency, and Windows 11 Home results are all <code>N/A</code> rather than estimated.</li>
+      <li>Keep quality modes and batch counts separate: do not compare Balanced <code>q8_0</code> prefill (<strong>5,489.4 tok/s</strong>) or 4-slot <code>wide4</code> aggregate (<strong>263.07 tok/s</strong>) directly against Lossless single-stream decode (<strong>194.90</strong> / <strong>196.40 tok/s</strong>).</li>
+      <li><code>IQ4_XS</code>, <code>Q8_0</code>, and Arc <code>B580</code> / <code>Pro B50</code> / <code>Pro B60</code> / <code>B65 Super</code> remain <strong><code>N/A</code></strong> until measured.</li>
     </ul>
   </div>
 
   <h2 id="results">Platform status &amp; measurements</h2>
-  <div class="scroller" role="region" aria-label="Agnes-3.1-Flash platform measurements and pending Windows 11 Home status" tabindex="0">
+  <div class="scroller" role="region" aria-label="Agnes-3.1-Flash platform measurements across Windows 11 Home Q4_K_M and TurinD8 Linux IQ2_S" tabindex="0">
     <table class="data">
       <thead>
         <tr>
           <th scope="col">Host / OS</th>
           <th scope="col">Quant</th>
-          <th scope="col">Draft mode</th>
+          <th scope="col">Mode / Workload</th>
           <th scope="col" class="num">Decode (tok/s)</th>
-          <th scope="col" class="num">MTP accept</th>
+          <th scope="col" class="num">Prefill / Vision</th>
           <th scope="col">Status</th>
         </tr>
       </thead>
       <tbody>
         <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
+          <td>Lossless <code>8K</code></td>
+          <td class="num best">194.90</td>
+          <td class="num">20 ms vision</td>
+          <td class="wrap-cell">Live <code>R8D</code> run; <code>0</code> <code>WHEA 17</code>. Receipt commit to <code>results/</code> pending.</td>
+        </tr>
+        <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
+          <td>Lossless <code>32K</code></td>
+          <td class="num best">196.40</td>
+          <td class="num">20 ms vision</td>
+          <td class="wrap-cell">Live <code>R8D</code> run; <code>0</code> <code>WHEA 17</code>. Receipt commit to <code>results/</code> pending.</td>
+        </tr>
+        <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
+          <td>Balanced <code>q8_0</code> KV PF</td>
+          <td class="num muted">—</td>
+          <td class="num">5,489.4 tok/s PF</td>
+          <td class="wrap-cell">Balanced mode prefill (keep separate from Lossless).</td>
+        </tr>
+        <tr>
+          <th scope="row">Dell T2 Win11 Home (1× B70)</th>
+          <td><code>Q4_K_M</code></td>
+          <td><code>wide4</code> aggregate (4 slots)</td>
+          <td class="num">263.07 agg</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">4-slot batch aggregate; do not compare directly to single-stream decode.</td>
+        </tr>
+        <tr>
           <th scope="row"><code>TurinD8</code> Linux (1× B70)</th>
           <td><code>IQ2_S</code></td>
-          <td>lossless <code>mtp=2</code></td>
+          <td>Lossless <code>mtp=2</code></td>
           <td class="num best">150.97</td>
-          <td class="num">79.2%</td>
+          <td class="num">319.9 tok/s short PF · 79.2% accept</td>
           <td class="wrap-cell">Lab-measured (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</td>
         </tr>
         <tr>
-          <th scope="row">Windows 11 Home (1× B70)</th>
-          <td><code>Q4_K_M</code></td>
-          <td>N/A</td>
+          <th scope="row"><code>B580</code> / <code>Pro B50</code> / <code>Pro B60</code> / <code>B65 Super</code></th>
+          <td><code>Any</code></td>
+          <td>Native silicon</td>
           <td class="num muted">N/A</td>
           <td class="num muted">N/A</td>
-          <td class="wrap-cell">Clean-room test in progress — awaiting receipt.</td>
+          <td class="wrap-cell">Awaiting community silicon receipts (<a class="inline" href="../learn/intel-b580-b50-b60-testing.html">Guide 16</a>).</td>
         </tr>
       </tbody>
     </table>
   </div>
 
   <details class="profile" open>
-    <summary>Decode &amp; MTP snapshot · <code>TurinD8</code> Linux <code>IQ2_S</code> vs pending Win11 Home <small>· 1× B70</small></summary>
+    <summary>Decode &amp; MTP snapshot · Win11 Home <code>Q4_K_M</code> (<code>R8D</code>) &amp; <code>TurinD8</code> Linux <code>IQ2_S</code> <small>· 1× B70</small></summary>
     <figure class="chart">
-      <svg class="short-plot" viewBox="0 0 640 182" width="100%" role="img" aria-label="Agnes-3.1-Flash snapshot showing 150.97 tok/s measured on TurinD8 Linux IQ2_S with 79.2% MTP acceptance, and an empty dashed N/A slot for the in-progress Windows 11 Home Q4_K_M clean-room test" xmlns="http://www.w3.org/2000/svg">
-        <text x="12" y="18" font-size="13" font-family="var(--mono)" fill="var(--muted)">Decode throughput (tok/s) · dashed slot = unmeasured / N/A</text>
-        <line x1="248" y1="30" x2="248" y2="102" stroke="var(--ink)" stroke-width="2"></line>
-        <line x1="248" y1="102" x2="558" y2="102" stroke="var(--line)" stroke-width="1"></line>
+      <svg class="short-plot" viewBox="0 0 640 218" width="100%" role="img" aria-label="Agnes-3.1-Flash measured throughput on 1x Intel Arc Pro B70: 150.97 tok/s TurinD8 Linux IQ2_S lossless mtp=2, 194.90 tok/s Win11 Q4_K_M lossless 8K, 196.40 tok/s Win11 Q4_K_M lossless 32K, and 263.07 tok/s aggregate 4-slot wide4" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="12" font-family="var(--mono)" fill="var(--muted)">Throughput (tok/s) · Lossless single-stream vs 4-slot aggregate wide4 (clearly separated)</text>
+        <line x1="248" y1="30" x2="248" y2="164" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="164" x2="558" y2="164" stroke="var(--line)" stroke-width="1"></line>
 
-        <text x="240" y="54" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">TurinD8 Linux IQ2_S</text>
-        <rect x="248" y="40" width="260.0" height="20" fill="var(--spot)"><title>TurinD8 Linux IQ2_S (lossless mtp=2): 150.97 tok/s</title></rect>
-        <text x="566" y="54" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">150.97</text>
+        <text x="240" y="53" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux IQ2_S (LL mtp=2)</text>
+        <rect x="248" y="39" width="156.0" height="20" fill="var(--spot)"><title>TurinD8 Linux IQ2_S (lossless mtp=2): 150.97 tok/s</title></rect>
+        <text x="566" y="53" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">150.97</text>
 
-        <text x="240" y="88" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--muted)">Win11 Home Q4_K_M</text>
-        <rect x="248" y="74" width="310" height="20" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="4 4"><title>Windows 11 Home Q4_K_M: N/A (clean-room test in progress)</title></rect>
-        <text x="260" y="88" font-size="11.5" font-family="var(--mono)" fill="var(--muted)">N/A — clean-room test in progress</text>
+        <text x="240" y="85" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 Q4_K_M (LL 8K)</text>
+        <rect x="248" y="71" width="201.4" height="20" fill="var(--spot)"><title>Dell T2 Win11 Home Q4_K_M (lossless 8K, R8D): 194.90 tok/s</title></rect>
+        <text x="566" y="85" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">194.90</text>
 
-        <text x="248" y="120" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
-        <text x="351.3" y="120" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">60</text>
-        <text x="454.7" y="120" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">120</text>
-        <text x="558" y="120" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">180 tok/s</text>
+        <text x="240" y="117" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Win11 Q4_K_M (LL 32K)</text>
+        <rect x="248" y="103" width="202.9" height="20" fill="var(--spot)"><title>Dell T2 Win11 Home Q4_K_M (lossless 32K, R8D): 196.40 tok/s</title></rect>
+        <text x="566" y="117" font-size="11.5" font-family="var(--mono)" fill="var(--spot-dark)">196.40</text>
 
-        <text x="240" y="158" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">MTP accept (mtp=2)</text>
-        <rect x="248" y="144" width="310" height="18" fill="var(--surface)" stroke="var(--line)" stroke-width="1"></rect>
-        <rect x="248" y="144" width="245.5" height="18" fill="var(--good)"><title>TurinD8 Linux IQ2_S lossless mtp=2 draft acceptance: 79.2%</title></rect>
-        <text x="566" y="158" font-size="12" font-family="var(--mono)" fill="var(--good)">79.2%</text>
+        <text x="240" y="149" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--muted)">Win11 wide4 (4-slot agg)</text>
+        <rect x="248" y="135" width="271.8" height="20" fill="var(--good)"><title>Dell T2 Win11 Home Q4_K_M wide4 aggregate (4 slots, R8D): 263.07 tok/s</title></rect>
+        <text x="566" y="149" font-size="11.5" font-family="var(--mono)" fill="var(--good)">263.07</text>
+
+        <text x="248" y="182" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="351.3" y="182" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">100</text>
+        <text x="454.7" y="182" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">200</text>
+        <text x="558" y="182" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">300 tok/s</text>
+
+        <text x="240" y="206" text-anchor="end" font-size="11.5" font-family="var(--mono)" fill="var(--ink)">Linux MTP accept (mtp=2)</text>
+        <rect x="248" y="193" width="310" height="16" fill="var(--surface)" stroke="var(--line)" stroke-width="1"></rect>
+        <rect x="248" y="193" width="245.5" height="16" fill="var(--good)"><title>TurinD8 Linux IQ2_S lossless mtp=2 draft acceptance: 79.2%</title></rect>
+        <text x="566" y="206" font-size="11.5" font-family="var(--mono)" fill="var(--good)">79.2%</text>
       </svg>
-      <figcaption>No value is plotted for Windows 11 Home <code>Q4_K_M</code> because that clean-room run has not completed yet. MTP acceptance tracks exact lossless verification at <code>mtp=2</code> on <code>TurinD8</code> Linux.</figcaption>
+      <figcaption>Win11 Home <code>Q4_K_M</code> figures come from the live <code>R8D</code> run (receipt file pending commit to <code>results/</code> on <code>main</code>). MTP acceptance tracks exact lossless verification at <code>mtp=2</code> on <code>TurinD8</code> Linux.</figcaption>
     </figure>
     <details class="exact-values">
       <summary>Exact measured values</summary>
@@ -216,9 +254,13 @@
         <table>
           <thead><tr><th scope="col">Metric</th><th scope="col">Value</th><th scope="col">Scope</th></tr></thead>
           <tbody>
-            <tr><td>Decode speed</td><td>150.97 tok/s</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
-            <tr><td>MTP draft accept</td><td>79.2%</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
-            <tr><td>Windows 11 Home decode</td><td>N/A</td><td><code>Q4_K_M</code> clean-room test in progress</td></tr>
+            <tr><td>Win11 Lossless 8K decode</td><td>194.90 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · <code>R8D</code> live run (receipt pending)</td></tr>
+            <tr><td>Win11 Lossless 32K decode</td><td>196.40 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · <code>R8D</code> live run (receipt pending)</td></tr>
+            <tr><td>Win11 Balanced q8 prefill</td><td>5,489.4 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · Balanced mode</td></tr>
+            <tr><td>Win11 <code>wide4</code> aggregate</td><td>263.07 tok/s</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · 4 slots</td></tr>
+            <tr><td>Win11 vision encode / WHEA 17</td><td>20 ms / 0</td><td>Dell T2 Win11 Home · <code>Q4_K_M</code> · <code>R8D</code> live run</td></tr>
+            <tr><td>Linux decode speed</td><td>150.97 tok/s</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
+            <tr><td>Linux MTP draft accept</td><td>79.2%</td><td><code>TurinD8</code> Linux · <code>IQ2_S</code> · lossless <code>mtp=2</code></td></tr>
           </tbody>
         </table>
       </div>
