@@ -17,6 +17,7 @@
 #include <cstring>
 #include "dispatch_m.hpp"
 #include "platform.hpp"
+#include "../../include/loaders/ggml_types.hpp"
 
 namespace b70::qwen4_wide {
 
@@ -139,6 +140,41 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 
 } // namespace b70::wide_ple
 
+// Split MoE gate/up experts stored in two different types (e.g. Q4_K gate with Q5_K up).
+// Host-only policy; the kernels are further down.
+namespace b70::qwen4_mixed_gu {
+
+// Exactly the types dot_row_sg<T> decodes. The iq1/iq2/iq3 types need LUT kernels, and the planar *_P and XeBit4
+// layouts interleave the rows of an expert, so none of them can be read one row at a time.
+constexpr bool is_supported_split_gu_type(uint32_t t) noexcept {
+    switch (t) {
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0: case GGML_IQ4_NL: case GGML_IQ4_XS:
+        case GGML_BF16: case GGML_F16: case GGML_F32: case GGML_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+constexpr bool is_mixed(bool fused, uint32_t gate_type, uint32_t up_type) noexcept {
+    return !fused && gate_type != up_type;
+}
+
+// Load-time check of a split pair. Tensor is TensorInfo; a template keeps the GGUF reader out of host-only builds.
+template <class Tensor>
+void require_gate_up_pair(const Tensor& gate, const Tensor& up, int layer) {
+    if (gate.n_dims != up.n_dims || gate.ne[0] != up.ne[0] || gate.ne[1] != up.ne[1] || gate.ne[2] != up.ne[2])
+        throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps shape on layer " + std::to_string(layer));
+    if (!is_mixed(false, gate.type, up.type)) return;
+    if (!is_supported_split_gu_type(gate.type) || !is_supported_split_gu_type(up.type))
+        throw std::runtime_error(std::string("Unsupported mixed ffn_gate_exps / ffn_up_exps types ") +
+                                 ggml_type_name(gate.type) + " / " + ggml_type_name(up.type) +
+                                 " on layer " + std::to_string(layer));
+}
+
+} // namespace b70::qwen4_mixed_gu
+
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "qwen4_vmm_preflight.hpp"
@@ -218,6 +254,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #endif // B70_SHARED_HOST_ONLY
 
 #include <array>
@@ -653,6 +690,123 @@ inline void apply_mrope_table(sycl::queue& q, float* x, const sycl::float2* tabl
 }
 
 } // namespace q35_vision
+
+// Gate/up of split MoE experts whose two tensors have different types. One kernel per type and stage (N + N, not N^2):
+// stage 1 leaves the raw gate values in act_out, stage 2 replaces each with silu(gate) * up. No other scratch.
+// Routing, expert indexing and the SwiGLU expression are those of MoeGateUpActScalarKernel.
+namespace qwen4_mixed_gu {
+
+template <uint32_t WType, bool UP_SILU>
+struct StageKernel {
+    static constexpr int WG_SG = 8;
+    const uint8_t* W;          // [n_local_exp, FF, K]
+    const float* X;            // [M, K]
+    const int32_t* exp_ids;    // [M, top_k]
+    float* act_out;            // [M, top_k, FF]
+    size_t rb, eb, total_rows;
+    int top_k, FF, K, exp_lo, exp_hi;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<B70_SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t out = it.get_group(0) * WG_SG + sg.get_group_linear_id();
+        if (out >= total_rows) return;
+        const size_t mk = out / static_cast<size_t>(FF);
+        const size_t row = out % static_cast<size_t>(FF);
+        const int eid = exp_ids[mk];
+        if (eid < exp_lo || eid >= exp_hi) {   // another rank's expert, or a negative id
+            if constexpr (!UP_SILU) {
+                if (lane == 0) act_out[out] = 0.0f;
+            }
+            return;
+        }
+        const uint8_t* wrow = W + static_cast<size_t>(eid - exp_lo) * eb + row * rb;
+        const float v = dot_row_sg<WType>(sg, lane, wrow, X + (mk / static_cast<size_t>(top_k)) * static_cast<size_t>(K), K);
+        if (lane != 0) return;
+        if constexpr (UP_SILU) {
+            const float gv = act_out[out];
+            act_out[out] = (gv / (1.0f + sycl::exp(-gv))) * v;
+        } else {
+            act_out[out] = v;
+        }
+    }
+};
+
+template <uint32_t WType, bool UP_SILU>
+inline void launch_stage(sycl::queue& q, const uint8_t* W, const float* X, const int32_t* exp_ids, float* act_out,
+                         int M, int top_k, int ff, int K, int exp_lo, int exp_hi, size_t rb, size_t eb) {
+    using Kernel = StageKernel<WType, UP_SILU>;
+    const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(ff);
+    constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * B70_SG;
+    const size_t groups = (rows + Kernel::WG_SG - 1) / Kernel::WG_SG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
+                             Kernel{W, X, exp_ids, act_out, rb, eb, rows, top_k, ff, K, exp_lo, exp_hi}));
+}
+
+template <uint32_t GType>
+inline void launch_mixed_gu_stage_gate(sycl::queue& q, const uint8_t* W_gate, const float* X, const int32_t* exp_ids,
+                                       float* act_out, int M, int top_k, int ff, int K, int exp_lo, int exp_hi,
+                                       size_t rb_gate, size_t eb_gate) {
+    launch_stage<GType, false>(q, W_gate, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi, rb_gate, eb_gate);
+}
+
+template <uint32_t UType>
+inline void launch_mixed_gu_stage_up_silu(sycl::queue& q, const uint8_t* W_up, const float* X, const int32_t* exp_ids,
+                                          float* act_out, int M, int top_k, int ff, int K, int exp_lo, int exp_hi,
+                                          size_t rb_up, size_t eb_up) {
+    launch_stage<UType, true>(q, W_up, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi, rb_up, eb_up);
+}
+
+template <class Run>
+inline void visit_type(uint32_t type, Run&& run) {
+    switch (type) {
+        case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
+        case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
+        case GGML_Q5_K:   run(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
+        case GGML_Q6_K:   run(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
+        case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
+        case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q5_0:   run(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;
+        case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
+        case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
+        case GGML_F16:    run(std::integral_constant<uint32_t, GGML_F16>{});    break;
+        case GGML_F32:    run(std::integral_constant<uint32_t, GGML_F32>{});    break;
+        case GGML_MXFP4:  run(std::integral_constant<uint32_t, GGML_MXFP4>{});  break;
+        default: throw std::runtime_error(std::string("Unsupported mixed MoE gate/up type: ") + ggml_type_name(type));
+    }
+}
+
+// Both stages. Writes FP32 [M, top_k, ff] to act_out, as launch_moe_gate_up_act does for a single type.
+inline void launch_mixed_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* X,
+                                 const int32_t* exp_ids, float* act_out, int M, int top_k, int ff, int K,
+                                 int exp_lo, int exp_hi) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen4 mixed MoE gate/up needs an in-order queue");
+    for (const DevWeight* w : {&gate, &up}) {
+        const size_t rb = ggml_row_bytes(w->type, static_cast<uint64_t>(K));
+        if (!w->ptr || !is_supported_split_gu_type(w->type) || w->K != K || w->N != ff ||
+            w->n_experts != exp_hi - exp_lo || w->row_bytes != rb || w->expert_bytes != rb * static_cast<size_t>(ff))
+            throw std::logic_error("Qwen4 mixed MoE gate/up weight does not match its layout");
+    }
+    visit_type(gate.type, [&](auto tag) {
+        launch_mixed_gu_stage_gate<decltype(tag)::value>(q, gate.ptr, X, exp_ids, act_out, M, top_k, ff, K,
+                                                         exp_lo, exp_hi, gate.row_bytes, gate.expert_bytes);
+    });
+    visit_type(up.type, [&](auto tag) {
+        launch_mixed_gu_stage_up_silu<decltype(tag)::value>(q, up.ptr, X, exp_ids, act_out, M, top_k, ff, K,
+                                                            exp_lo, exp_hi, up.row_bytes, up.expert_bytes);
+    });
+}
+
+} // namespace qwen4_mixed_gu
 
 inline bool qwen4_shexp_dpas_eligible(QualityMode mode, bool enabled, bool wide, int m, int e,
                                       bool has_shexp, bool fused, const DevWeight& gu, const DevWeight& down) {
@@ -2118,8 +2272,10 @@ public:
     std::vector<uint8_t> mtp_tok_ev_valid;
 
     bool prof_on = false;
-    ProfAccum prof_prefill;
+    ProfAccum prof_prefill;   // without the first M > 1 chunk after a reset, which may still be cold
     ProfAccum prof_decode;
+    ProfAccum prof_prefill_first{"prefill_first", prof_on};
+    bool prof_prefill_first_done = false;
     ProfAccum prof_wide_decode{"wide_decode", prof_on};
     ProfAccum prof_wide_mtp{"wide_mtp", prof_on};
     ProfAccum* active_prof = nullptr;
@@ -2604,8 +2760,10 @@ public:
                     repack_kquant_dev_weight(devs[r], w, tmp_repack, tmp_cap, allow_q6k, allow_q5k, allow_q4k);
                 };
                 for (auto& lw : ranks[r].layers) {
-                    if (lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
-                    if (lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
+                    // The mixed gate/up kernels read raw rows.
+                    const bool mixed_gu = qwen4_mixed_gu::is_mixed(lw.fused_moe_gu, lw.w_gate_exps.type, lw.w_up_exps.type);
+                    if (!mixed_gu && lw.w_gate_exps.K >= min_moe_k) rpk(lw.w_gate_exps);
+                    if (!mixed_gu && lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
                     if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
                 }
                 // Planar K-quant overwrites the allocation and tags it _P. Keep the full
@@ -3146,12 +3304,22 @@ public:
                 const TensorInfo* gu_ti  = gguf.find(pre + "ffn_gate_up_exps.weight");
                 const TensorInfo* ge_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_gate_exps.weight");
                 const TensorInfo* ue_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_up_exps.weight");
-                if (ge_ti && ue_ti && (ge_ti->type != ue_ti->type || ge_ti->n_dims != ue_ti->n_dims ||
-                                       ge_ti->ne[0] != ue_ti->ne[0] || ge_ti->ne[1] != ue_ti->ne[1] ||
-                                       ge_ti->ne[2] != ue_ti->ne[2])) {
-                    throw std::runtime_error("Mismatched ffn_gate_exps / ffn_up_exps type or shape on layer " + std::to_string(l));
+                if (ge_ti && ue_ti) {
+                    qwen4_mixed_gu::require_gate_up_pair(*ge_ti, *ue_ti, l);
+                    if (ge_ti->ne[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                        ge_ti->ne[1] != static_cast<uint64_t>(cfg.expert_ff_len) ||
+                        ge_ti->ne[2] != static_cast<uint64_t>(cfg.expert_count) ||
+                        ge_ti->ne[3] != 1 || ue_ti->ne[3] != 1) {
+                        throw std::runtime_error("Unexpected ffn_gate_exps / ffn_up_exps shape on layer " + std::to_string(l));
+                    }
                 }
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
+                if (de_ti.ne[0] != static_cast<uint64_t>(cfg.expert_ff_len) ||
+                    de_ti.ne[1] != static_cast<uint64_t>(cfg.n_embd) ||
+                    de_ti.ne[2] != static_cast<uint64_t>(cfg.expert_count) ||
+                    de_ti.ne[3] != 1) {
+                    throw std::runtime_error("Unexpected ffn_down_exps shape on layer " + std::to_string(l));
+                }
                 int layer_ff_ways = moe_ff_ways;
                 const auto down_block = ggml_block_elems(de_ti.type);
                 while (layer_ff_ways > 1 && (cfg.expert_ff_len / layer_ff_ways) % down_block != 0)
@@ -4786,59 +4954,141 @@ private:
             }
         }
         reset();
-        // Pre-load AOT device modules & pre-allocate XMX/MoE scratch pools across all TP ranks
-        // so the very first prompt does not pay serialized multi-card zeModuleCreate startup latency!
-        if (wide_slots == 1 && max_ctx >= 64 && env_flag("B70_PREWARM", true)) {
-            const bool saved_prof = prof_on;
-            const bool saved_diag = allreduce.diag_on;
-            prof_on = false;
-            allreduce.diag_on = false;
-            try {
-                // Prewarm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel,
-                // and full-256 XMX/MoE scratch pools are already resident before the first P256/P512/P1024 prompt!
-                const int wm = (tp > 1 && pipelined_prefill_enabled)
-                    ? std::min({512, max_ctx, prefill_chunk_cap})
-                    : std::min(MAX_PREFILL_CHUNK, max_ctx);
-                std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
-                (void)forward_chunk(dummy_toks.data(), wm, true);
-                // Prefill uses XMX. The first DFlash verify otherwise loads the Layer 0
-                // ESIMD down/inject code synchronously between its norm and down kernels.
-                // Exercise only the reachable verify widths on initialized HC scratch.
-                if (spec_max > 0 && n_trunk > 0 && (hc_dim % 2048) == 0 && env_flag("B70_ESIMD_DECODE", true)) {
-                    const int widths = std::min({1 + spec_max, ::b70::verify_chunk_width(), wm, prefill_mb_cap});
-                    allreduce.run_parallel([&](int r) {
-                        auto& rk = ranks[r];
-                        const auto& hw = rk.layers[0].hc_attn;
-                        const auto& down = hw.fused_down_inject ? hw.down_inject : hw.down;
-                        if (down.type != GGML_Q8_0_P) return;
-                        ::b70::VerifyScope verify;
-                        for (int rows = 1; rows <= widths; ++rows) {
-                            launch_hc_down_inject_silu(devs[r].q, down.type, down.ptr, rk.d_hc_xn, rk.d_hc_lo,
-                                                       hw.fused_down_inject ? rk.d_hc_inject : nullptr,
-                                                       hc_lr, hc, hc_dim, rows, kernel_plan::gemv_runtime_plan());
-                        }
-                    });
-                }
-                for (int r = 0; r < tp; ++r) {
-                    devs[r].q.wait();
-                    if (r < static_cast<int>(q_copy.size())) q_copy[r].wait();
-                }
-                prof_on = saved_prof;
-                allreduce.diag_on = saved_diag;
-                reset();
-            } catch (...) {
-                // If prewarm throws, C++ skips ~Qwen4Graph(); drain all queues and close P2P imports
-                // before member destruction frees devs[] so no peer read outlives its backing allocation.
-                for (auto& qc : q_copy) { try { qc.wait(); } catch (...) {} }
-                for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
-#if defined(B70_HAS_L0_BCS_INTEROP)
-                bcs_pipe.release();
-#endif
-                allreduce.release_p2p();
-                allreduce.release_l0();
-                throw;
-            }
+        // Before the attachments: DFlash-2 and PLE-in-VRAM size themselves by the memory that the scratch pools leave.
+        try {
+            warmup_prefill_kernels();
+        } catch (...) {
+            // If this throws, C++ skips ~Qwen4Graph(); drain all queues and close P2P imports
+            // before member destruction frees devs[] so no peer read outlives its backing allocation.
+            for (auto& qc : q_copy) { try { qc.wait(); } catch (...) {} }
+            for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+            sync_and_release_bcs_pipe(false);
+            allreduce.release_p2p();
+            allreduce.release_l0();
+            throw;
         }
+    }
+
+    void sync_and_release_bcs_pipe(bool interrupted = false) noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!bcs_pipe.ready()) return;
+        const auto& api = L0FastApi::get();
+        bool all_synced = true;
+        if (api.ok && api.cl_sync) {
+            constexpr uint64_t kSyncTimeoutNs = 5'000'000'000ULL;
+            for (int r = 0; r < TP_MAX_RANKS; ++r) {
+                if (bcs_pipe.cl_bcs[r] && api.cl_sync(bcs_pipe.cl_bcs[r], kSyncTimeoutNs) != ZE_RESULT_SUCCESS) all_synced = false;
+                if (bcs_pipe.cl_ccs[r] && api.cl_sync(bcs_pipe.cl_ccs[r], kSyncTimeoutNs) != ZE_RESULT_SUCCESS) all_synced = false;
+            }
+        } else if (interrupted) {
+            all_synced = false;
+        }
+        if (!all_synced) {
+            std::fprintf(stderr, "[Qwen4] FATAL: raw BCS pipe sync incomplete; terminating immediately to avoid freeing live DMA buffers\n");
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        bcs_pipe.release();
+#else
+        (void)interrupted;
+#endif
+    }
+
+    // ---- Load-time prefill warmup (B70_PREFILL_WARMUP, default on; the older B70_PREWARM=0 still disables it too).
+    // Loads the AOT device modules and allocates the XMX/MoE scratch pools on all TP ranks, so the very first prompt does
+    // not pay serialized multi-card zeModuleCreate startup latency. The constructor's pass runs the Lossless kernels, the
+    // mode every graph starts in, without a drafter or PLE-in-VRAM. rewarm_prefill_kernels() repeats it once at the end of
+    // the load if the prompts will take other kernels.
+    bool prefill_warmup_ok = false, prefill_rewarm_done = false;
+
+    void rewarm_prefill_kernels() {
+        if (std::exchange(prefill_rewarm_done, true) || !prefill_warmup_ok) return;   // off, skipped or failed before
+        if (quality_mode != QualityMode::Lossless || df2 || ple_vram_on) warmup_prefill_kernels();
+    }
+
+    void warmup_prefill_kernels() {
+        prefill_warmup_ok = false;
+        if (!env_flag("B70_PREFILL_WARMUP", true) || !env_flag("B70_PREWARM", true)) return;
+        if (wide_slots > 1) {   // slots are filled through prefill_slot_chunk() and wide batches, not through forward_chunk()
+            std::fprintf(stderr, "[Qwen4] prefill warmup SKIPPED: --slots %d\n", wide_slots);
+            return;
+        }
+        // Only on a fresh graph: reset() below must not end a sequence, and no sampler may see these rows.
+        if (max_ctx < 64 || cur_pos != 0 || wide_state_dirty || active_prof || logits_selection_active()) return;
+        // Warm M=512 pipelined (2x256 on TP>1) or M=256 (TP=1) so BCS pipe, Q16 pack kernel, and full-256 XMX/MoE
+        // scratch pools are already resident before the first P256/P512/P1024 prompt. 256 rows also reach the last row
+        // thresholds of the kernel launchers and of the compact PLE reader (M >= 256).
+        const int wm = (tp > 1 && pipelined_prefill_enabled)
+            ? std::min({512, max_ctx, prefill_chunk_cap})
+            : std::min(MAX_PREFILL_CHUNK, max_ctx);
+        // Establish a throwing queue barrier before entering recoverable warmup so pre-existing async load errors
+        // propagate instead of being swallowed by the warmup catch block.
+        for (auto& vr : ple_vram_ranks) {
+            if (vr && vr->q) { vr->q->wait_and_throw(); vr->check_async_err(); }
+        }
+        for (auto& qc : q_copy) qc.wait_and_throw();
+        for (auto& d : devs) d.q.wait_and_throw();
+        const std::vector<int32_t> dummy_toks(static_cast<size_t>(wm), (cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size) ? cfg.bos_id : 0);
+        const double t0 = now_s();
+        const bool saved_prof = prof_on;
+        const bool saved_diag = allreduce.diag_on;
+        std::exception_ptr warmup_err;
+        prof_on = false;
+        allreduce.diag_on = false;
+        try {
+            (void)forward_chunk(dummy_toks.data(), wm, true);
+            // Prefill uses XMX. The first DFlash verify otherwise loads the Layer 0
+            // ESIMD down/inject code synchronously between its norm and down kernels.
+            // Exercise only the reachable verify widths on initialized HC scratch.
+            if (spec_max > 0 && n_trunk > 0 && (hc_dim % 2048) == 0 && env_flag("B70_ESIMD_DECODE", true)) {
+                const int widths = std::min({1 + spec_max, ::b70::verify_chunk_width(), wm, prefill_mb_cap});
+                allreduce.run_parallel([&](int r) {
+                    auto& rk = ranks[r];
+                    const auto& hw = rk.layers[0].hc_attn;
+                    const auto& down = hw.fused_down_inject ? hw.down_inject : hw.down;
+                    if (down.type != GGML_Q8_0_P) return;
+                    ::b70::VerifyScope verify;
+                    for (int rows = 1; rows <= widths; ++rows) {
+                        launch_hc_down_inject_silu(devs[r].q, down.type, down.ptr, rk.d_hc_xn, rk.d_hc_lo,
+                                                   hw.fused_down_inject ? rk.d_hc_inject : nullptr,
+                                                   hc_lr, hc, hc_dim, rows, kernel_plan::gemv_runtime_plan());
+                    }
+                });
+            }
+            for (auto& qc : q_copy) qc.wait_and_throw();
+            for (auto& d : devs) d.q.wait_and_throw();
+            prefill_warmup_ok = true;
+        } catch (const std::exception& e) {
+            warmup_err = std::current_exception();
+            std::fprintf(stderr, "[Qwen4] WARN: prefill warmup failed (%s); the first prompt will be slower\n", e.what());
+        } catch (...) {
+            warmup_err = std::current_exception();
+            std::fprintf(stderr, "[Qwen4] WARN: prefill warmup failed; the first prompt will be slower\n");
+        }
+        prof_on = saved_prof;
+        allreduce.diag_on = saved_diag;
+        if (!prefill_warmup_ok) {   // drain every queue and take its late errors here, so that reset() sees only its own
+            for (auto& vr : ple_vram_ranks) {
+                if (vr && vr->q) { try { vr->q->wait_and_throw(); vr->check_async_err(); } catch (...) {} }
+            }
+            for (auto& qc : q_copy) { try { qc.wait_and_throw(); } catch (...) {} }
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            // An interrupted raw BCS pipeline can leave outstanding signals that reset() does not clear; sync and
+            // release safely, then fail loudly instead of continuing with unknown BCS state.
+            const bool had_bcs = bcs_pipe.ready();
+            sync_and_release_bcs_pipe(true);
+            if (had_bcs && warmup_err) std::rethrow_exception(warmup_err);
+#endif
+        }
+        // Slot 0 as the constructor left it: position, histories, checkpoints, slab 0 zeroed and active, P2P phase 0, MTP
+        // and DFlash-2 windows; it also ends any PLE read still in flight. The row cache of the PLE table stays: it is keyed
+        // by row id. Outside the try: if this throws, the state is unknown and the load has to fail.
+        reset();
+        for (auto& d : devs) d.q.wait_and_throw();
+        if (prefill_warmup_ok)
+            std::fprintf(stderr, "[Qwen4] prefill warmup (%s kernels): %d rows, %.1f ms (B70_PREFILL_WARMUP=0 disables)\n",
+                         quality_mode == QualityMode::Lossless ? "lossless" : "balanced/speed", wm, (now_s() - t0) * 1e3);
     }
 
 public:
@@ -4855,12 +5105,11 @@ public:
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
-#if defined(B70_HAS_L0_BCS_INTEROP)
-        bcs_pipe.release();
-#endif
+        sync_and_release_bcs_pipe(false);
         allreduce.release_p2p();  // every queue is drained: no reduce still reads a peer mapping
         allreduce.release_l0();
         if (prof_on) {
+            prof_prefill_first.report(stderr);
             prof_prefill.report(stderr);
             prof_decode.report(stderr);
             prof_wide_decode.report(stderr);
@@ -4893,6 +5142,8 @@ private:
         slot_ssm_slab.fill(0);
         slot_has_mtp_h.fill(false);
         if (prof_on) {
+            prof_prefill_first.reset_all();
+            prof_prefill_first_done = false;
             prof_prefill.reset_all();
             prof_decode.reset_all();
             // Wide-bench resets between measurement and its serial parity pass.
@@ -4994,6 +5245,33 @@ public:
             if (rk.vmm_kv) bytes += rk.vmm_kv->total_physical_allocated_bytes();
 #endif
         return bytes;
+    }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank >= ranks.size() || !ranks[rank].vmm_kv) return 0;
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(slot_ctx, 256)));
+        const size_t page = ranks[rank].vmm_kv->page_size();
+        size_t total = 0;
+        for (size_t row : vmm_row_bytes) {
+            if (row > 0 && rows > std::numeric_limits<size_t>::max() / row)
+                return std::numeric_limits<size_t>::max();
+            const size_t raw = rows * row;
+            const size_t plane = page > 0
+                ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                       ? std::numeric_limits<size_t>::max()
+                       : ((raw + page - 1) / page) * page)
+                : raw;
+            if (plane > std::numeric_limits<size_t>::max() / 2) return std::numeric_limits<size_t>::max();
+            const size_t pair = plane * 2;
+            if (pair > std::numeric_limits<size_t>::max() - total) return std::numeric_limits<size_t>::max();
+            total += pair;
+        }
+        const size_t reusable = ranks[rank].vmm_kv->free_pool_bytes();
+        return total > reusable ? (total - reusable) : size_t{0};
+#else
+        (void)rank;
+        return 0;
+#endif
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
@@ -5727,6 +6005,7 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
     void set_serve_mode(bool serve) override {
+        rewarm_prefill_kernels();   // the engine's last call of a load: attachments, mode and decode wire are final
         host_cache_serve_mode = serve;
         init_host_cache();
     }
@@ -10175,6 +10454,12 @@ private:
                 return false;
 #endif
             };
+            // Every kernel that takes one gate/up type is off limits to a mixed layer.
+            const bool mixed_gu = qwen4_mixed_gu::is_mixed(lw.fused_moe_gu, lw.w_gate_exps.type, lw.w_up_exps.type);
+            auto launch_mixed_gu = [&] {
+                qwen4_mixed_gu::launch_mixed_gate_up(q, lw.w_gate_exps, lw.w_up_exps, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                                                     M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+            };
             const auto layout = lw.moe_layout;
             if (layout.down != MoeReader::Raw) {
                 // A repacked tensor must use its matching reader for every M, including wide prefill.
@@ -10185,13 +10470,15 @@ private:
                     throw std::logic_error("Qwen4 MoE layout does not match the active mode");
                 if (!shexp_gu_done) try_shexp_dpas_gu(nullptr);
                 const bool down_only = layout.gu == MoeReader::Raw;
+                if (mixed_gu && !down_only) throw std::logic_error("Qwen4 mixed MoE gate/up cannot use a packed reader");
                 const uint8_t* up = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
                 if (down_only) {
                     // The fused prefill path also consumes down weights. Run only its gate/up stage
                     // here; both existing GU readers scatter FP32 to [M, eff_top_k, l_ff].
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
-                    if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) && gu_same_type &&
+                    if (mixed_gu) {
+                        launch_mixed_gu();   // the down-only reader below still runs, once
+                    } else if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) &&
                         iquant_moe_small_m::can_launch_gate_up(
                             q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur,
                             rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi)) {
@@ -10409,6 +10696,9 @@ private:
                             q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
+                } else if (mixed_gu) {
+                    ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                    launch_mixed_gu();
                 } else {
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
@@ -10501,6 +10791,18 @@ private:
                 if (!xb_pf_done)
 #endif
                 {
+                if (mixed_gu) {
+                    // The stagewise tail of launch_moe_ffn, with the same FP32 policy for down.
+                    const bool exact_fp32 = wide || vmode || iq1s_exact || quality_mode == QualityMode::Lossless;
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        launch_mixed_gu();
+                    }
+                    ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                    launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts,
+                                           p_out, M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, !exact_fp32,
+                                           kernel_plan::gemv_runtime_plan(), exact_fp32);
+                } else {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
@@ -10509,6 +10811,7 @@ private:
                                /*exact_fp32=*/(wide || iq1s_exact),
                                /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide),
                                kernel_plan::gemv_runtime_plan());
+                }
                 }
                 }
             }
@@ -12851,10 +13154,25 @@ public:
 
         const bool own_prof = prof_on && (active_prof == nullptr);
         double step_t0 = 0.0;
+        std::map<std::string, ProfAccum::HostRow> saved_host_rows;
         if (own_prof) {
-            active_prof = (M > 1) ? &prof_prefill : &prof_decode;
+            ProfAccum* next_prof = (M <= 1) ? &prof_decode : prof_prefill_first_done ? &prof_prefill : &prof_prefill_first;
+            saved_host_rows = next_prof->host_rows;
             step_t0 = now_s();
+            active_prof = next_prof;
         }
+        struct ActiveProfGuard {
+            ProfAccum*& slot;
+            bool active;
+            std::map<std::string, ProfAccum::HostRow>& saved_host;
+            ~ActiveProfGuard() noexcept {
+                if (active && slot) {
+                    slot->host_rows = std::move(saved_host);
+                    slot->pending.clear();
+                    slot = nullptr;
+                }
+            }
+        } active_prof_guard{active_prof, own_prof, saved_host_rows};
         // Wave-8G: keep prompt prefill (M > 1, or any non-logit chunk, or pos0 == 0) on exact FP32 allreduce so
         // short prompts and tail prefill chunks never get BF16-rounded by the decode wire.
         PrefillWireGuard prefill_wire_guard(in_prefill_chunk, in_prefill_chunk || (M > 1) || !compute_logits || (cur_pos == 0));
@@ -12880,6 +13198,7 @@ public:
             if (own_prof) {
                 for (auto& d : devs) d.q.wait_and_throw();
                 active_prof->collect((now_s() - step_t0) * 1e3, M);
+                if (active_prof == &prof_prefill_first) prof_prefill_first_done = true;
                 active_prof = nullptr;
             }
             return last;
@@ -12933,6 +13252,7 @@ public:
         if (own_prof) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait();
             active_prof->collect((now_s() - step_t0) * 1e3, M);
+            if (active_prof == &prof_prefill_first) prof_prefill_first_done = true;
             active_prof = nullptr;
         }
         return next_tok;

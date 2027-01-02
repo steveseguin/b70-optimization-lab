@@ -575,6 +575,9 @@ inline std::array<std::array<float, 256>, 3> build_norm_lut(const float mean[3],
             const float val = (float(v) / 255.0f - mean[c]) / std_v[c];
             if (!std::isfinite(val)) throw std::invalid_argument("minicpmo vision: non-finite normalized value");
             table[size_t(c)][size_t(v)] = val;
+            // The slice cache knows a chunk by its normalized values, so two byte values must never share one.
+            if (v > 0 && !(val > table[size_t(c)][size_t(v - 1)]))
+                throw std::runtime_error("minicpmo vision: non-injective norm_lut");
         }
     return table;
 }
@@ -698,6 +701,7 @@ inline PreprocOracleResult run_preproc_patchify_oracle(const uint8_t* rgb, int w
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "minicpmo_slice_cache.hpp"
 #include "qwen35_tap.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
 #include "kernels/dpas/xe2_vit_preproc.hpp"
@@ -802,6 +806,69 @@ struct LayerNormF16Kernel : Props {
     }
 };
 
+// Balanced ESIMD LayerNormF16 for cols == C (1152 = 18 x 64): one work-item per row, zero SLM, zero barriers.
+// Lossless uses FP32 LayerNormKernel and never calls this kernel.
+struct LayerNormF16EsimdKernel : ::b70::vit_xe2::EsimdProps {
+    static_assert(C % 64 == 0);
+    const float *x, *w, *b;
+    hf* y;
+    int rows;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t r = it.get_global_id(0);
+        if (r >= size_t(rows)) return;
+        const float* xr = x + r * size_t(C);
+        hf* yr = y + r * size_t(C);
+        es::simd<float, 64> acc = 0.0f;
+        for (int i = 0; i < C; i += 64) acc += es::block_load<float, 64>(xr + i);
+        const float mean = es::reduce<float>(acc, std::plus<>{}) / float(C);
+        es::simd<float, 64> acc2 = 0.0f;
+        for (int i = 0; i < C; i += 64) {
+            const es::simd<float, 64> d = es::block_load<float, 64>(xr + i) - mean;
+            acc2 += d * d;
+        }
+        const float scale = 1.0f / es::sqrt_ieee(es::simd<float, 1>(es::reduce<float>(acc2, std::plus<>{}) / float(C) + EPS))[0];
+        for (int i = 0; i < C; i += 64) {
+            es::simd<float, 64> v = (es::block_load<float, 64>(xr + i) - mean) * scale;
+            v = v * es::block_load<float, 64>(w + i) + es::block_load<float, 64>(b + i);
+            es::block_store(yr + i, es::convert<hf>(::b70::vit_xe2::clamp_f16<64>(v)));
+        }
+    }
+};
+
+// Local Balanced FP16-input XMX GEMM dispatch tuned for MiniCPM-o 5.5 on BMG-G31 (cold-L2 sweep):
+//   - narrow (MT=2, wg=2x4, PF=2) for n <= 264 && rows <= 1152 (catches 264-row overview o/down/ds_down);
+//   - PF_DIST=0 for non-narrow cols <= 1152 (b.o, b.up, ds_up) and > 4304 (ds_down/mm_down);
+//   - PF_DIST=2 for non-narrow 1152 < cols <= 4304 && rows <= 4304 (b.down).
+// Reuses existing ::b70::vit_xe2::GemmRaw1P with zero edits to shared xe2_vit_ops.hpp (strictly 1-TU qwen35_tu.o).
+template <class YT>
+inline sycl::event matmul_raw_f16_in_minicpmo(sycl::queue& q, const hf* w, const hf* x, YT* y, const float* bias,
+                                              int rows, int cols, int n, bool add_to_y, ::b70::vit_xe2::Activation activation) {
+    namespace vit = ::b70::vit_xe2;
+    constexpr bool out16 = std::is_same_v<YT, hf>;
+    static_assert(out16 || std::is_same_v<YT, float>);
+    vit::check_raw_gemm(q, w, x, sizeof(hf), y, bias, rows, cols, n);
+    if (add_to_y && (out16 || activation != vit::Activation::none))
+        throw std::invalid_argument("ViT GEMM adds only to an FP32 output without activation");
+    const bool narrow = (n <= 264 && rows <= 1152);
+    const bool prefetch = narrow ? true : (cols > 1152 && rows <= 4304 && cols <= 4304);
+    const auto range = narrow ? vit::raw_gemm_range<2, 2, 2, 4>(rows, n) : vit::raw_gemm_range<4, 2>(rows, n);
+    const auto launch = [&]<bool Add, vit::Activation Act>() {
+        const auto submit = [&]<int MT, int PF>() {
+            return q.parallel_for(range, vit::GemmRaw1P<MT, 2, true, out16, Add, Act, PF>{{}, w, x, y, bias, n, cols, rows});
+        };
+        if (narrow) return submit.template operator()<2, 2>();
+        return prefetch ? submit.template operator()<4, 2>() : submit.template operator()<4, 0>();
+    };
+    if constexpr (!out16) {
+        if (add_to_y) return launch.template operator()<true, vit::Activation::none>();
+    }
+    switch (activation) {
+        case vit::Activation::gelu_tanh: return launch.template operator()<false, vit::Activation::gelu_tanh>();
+        case vit::Activation::gelu_erf: return launch.template operator()<false, vit::Activation::gelu_erf>();
+        default: return launch.template operator()<false, vit::Activation::none>();
+    }
+}
+
 // y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats. All chunks of a batch share idx [rows]: chunk b writes
 // y rows b * rows + t and reads x rows b * x_rows + idx[t] (x_rows = 0: every chunk reads the same table).
 template <bool Add>
@@ -896,6 +963,152 @@ struct WindowAttentionKernel : ::b70::vit_xe2::EsimdProps {
     }
 };
 
+// Balanced Q/K/V projection into the packed tiles of FullAttentionPrepacked<72>: the bytes of
+// vit_xe2::GemmPrepackedQkv<72, 4, 2, true, false, 2> with 108 channel slots instead of 144. A 72-wide head is not a
+// multiple of 32, so that kernel spends a whole thread on the last 8 channels of every head. Here a thread owns 32
+// contiguous output channels (1152 = 36 x 32: never two of Q, K and V) x 32 rows of one chunk, and heads are split only
+// when storing. 72 = 9 x 8, so each of its four 8-channel pieces lies in one head and in one half of a 16-channel tile.
+// Every channel keeps its inputs, its K order and its DPAS chain, so only the lane that computes it changes (0 ULP).
+// Two threads may write different halves of one cache line: the stores keep the default cache hints.
+struct QkvPrepack72Kernel : ::b70::vit_xe2::EsimdProps {
+    static constexpr int MT = 4, NT = 2, PF_DIST = 0;
+    static constexpr int N = 3 * C, SLOT = 16 * NT, SLOTS = N / SLOT, KB_PER_THREAD = MT / 2, TILES = (HD + 15) / 16;
+    static_assert(HD == 72 && C % SLOT == 0 && SLOTS == 108 && TILES == 5);
+    const hf *w, *x;             // [3 C][C], [batch * n_chunk][C]
+    hf *pq, *pk, *pv;
+    const float* bias;
+    size_t chunk_stride_hf;      // from a chunk's tiles to the next chunk's, in each of pq, pk and pv
+    int n_chunk, q_blocks, k_blocks;
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace vit = ::b70::vit_xe2;
+        const int c0 = int(it.get_global_id(0)) * SLOT, kb0 = int(it.get_global_id(1)) * KB_PER_THREAD;
+        const size_t chunk = it.get_global_id(2);
+        if (c0 >= N || kb0 >= k_blocks) return;
+        const hf* xc = x + chunk * size_t(n_chunk) * size_t(C);   // rows past the chunk read as zero, not as its neighbour
+        es::simd<float, 128> acc[MT][NT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int r = 0; r < NT; ++r) acc[m][r] = 0.0f;
+        for (int k = 0; k < C; k += 16) {
+            vit::prefetch_weight_tiles<NT, PF_DIST>(w, N, C, k, c0);
+            es::simd<hf, 128> a[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) a[m] = vit::load_activation_tile<hf>(xc, n_chunk, C, k, kb0 * 16 + 8 * m);
+#pragma unroll
+            for (int r = 0; r < NT; ++r) {
+                es::simd<hf, 256> b = vit::load_weight_tile(w, N, C, k, c0 + 16 * r);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[m][r] = vit::xmx::dpas<8, 8, float>(acc[m][r], b, a[m]);
+            }
+        }
+
+        const size_t base = chunk * chunk_stride_hf;
+        const int part = c0 / C;
+#pragma unroll
+        for (int r = 0; r < NT; ++r) {
+            const int c = c0 + 16 * r;
+            es::simd<float, 16> biasv = 0.0f;
+            if (bias) biasv = es::block_load<float, 16>(bias + c);
+#pragma unroll
+            for (int off = 0; off < KB_PER_THREAD; ++off) {
+                const int kb = kb0 + off;
+                if (kb < k_blocks) {
+                    es::simd<hf, 128> left = hf(0.0f), right = hf(0.0f);   // channels c.. and c + 8.. of 16 rows
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        if (kb * 16 + i < n_chunk) {
+                            es::simd<float, 16> v = acc[off * 2 + i / 8][r].template select<16, 1>(i % 8 * 16).read();
+                            v = vit::clamp_f16<16>(v + biasv);
+                            es::simd<hf, 16> row = es::convert<hf>(v);
+                            left.template select<8, 1>(i * 8) = row.template select<8, 1>(0);
+                            right.template select<8, 1>(i * 8) = row.template select<8, 1>(8);
+                        }
+                    }
+                    store_piece(left, base, part, c % C, kb);
+                    store_piece(right, base, part, c % C + 8, kb);
+                }
+            }
+        }
+    }
+
+    // rows: [16 rows from 16 kb][channels pc .. pc + 7] of Q, K or V (part 0, 1, 2). d == 64 is the last, half empty tile
+    // of a head: no other piece writes its upper 8 channels, so this one stores the whole tile with zeros there.
+    ESIMD_INLINE void store_piece(es::simd<hf, 128> rows, size_t base, int part, int pc, int kb) const SYCL_ESIMD_FUNCTION {
+        const int head = pc / HD, d = pc % HD, dt = d / 16, h = d % 16 / 8;
+        const bool last = d == 64;
+        const size_t kv_tile = base + ((size_t(head) * k_blocks + kb) * TILES + dt) * 256;
+        if (part == 0) {          // Q: [query][channel], 8 queries per tile
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int qb = kb * 2 + half;
+                if (qb < q_blocks) {
+                    hf* tile = pq + base + ((size_t(head) * q_blocks + qb) * TILES + dt) * 128;
+                    es::simd<hf, 64> q8 = rows.template select<64, 1>(half * 64).read();
+                    if (last) {
+                        es::simd<hf, 128> full = hf(0.0f);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) full.template select<8, 1>(i * 16) = q8.template select<8, 1>(i * 8);
+                        es::block_store(tile, full);
+                    } else {      // scatter takes [dword][row]
+                        es::simd<uint32_t, 32> in = q8.template bit_cast_view<uint32_t>().read(), out;
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) out.template select<8, 1>(e * 8) = in.template select<8, 4>(e);
+                        const es::simd<uint32_t, 8> at(uint32_t(h * 16), 32u);
+                        es::scatter<uint32_t, 32, 4>(reinterpret_cast<uint32_t*>(tile), at, out);
+                    }
+                }
+            }
+        } else if (part == 1) {   // K: [channel pair][key][2], a piece is 4 whole channel pairs
+            es::simd<uint32_t, 64> in = rows.template bit_cast_view<uint32_t>().read(), out;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) out.template select<16, 1>(p * 16) = in.template select<16, 4>(p);
+            if (last) {
+                es::simd<uint32_t, 128> full = 0u;
+                full.template select<64, 1>(0) = out;
+                es::block_store(pk + kv_tile, full.template bit_cast_view<hf>().read());
+            } else {
+                es::block_store(pk + kv_tile + h * 128, out.template bit_cast_view<hf>().read());
+            }
+        } else {                  // V: [key pair][channel][2]
+            if (last) {
+                es::simd<hf, 256> full = hf(0.0f);
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    full.template select<8, 2>(i / 2 * 32 + i % 2) = rows.template select<8, 1>(i * 8);
+                es::block_store(pv + kv_tile, full);
+            } else {              // scatter takes [dword = channel][key pair]
+                es::simd<hf, 128> out;
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) out.template select<8, 2>(e * 16 + t) = rows.template select<8, 16>(t * 8 + e);
+                const es::simd<uint32_t, 8> at(uint32_t(h * 32), 64u);
+                es::scatter<uint32_t, 64, 8>(reinterpret_cast<uint32_t*>(pv + kv_tile), at,
+                                             out.template bit_cast_view<uint32_t>().read());
+            }
+        }
+    }
+};
+
+// Launches QkvPrepack72Kernel for `batch` chunks of n_chunk rows, with the argument checks of matmul_prepacked_qkv<72>.
+inline sycl::event launch_qkv_prepack72(sycl::queue& q, const hf* w, const hf* x, hf* pq, hf* pk, hf* pv,
+                                        const float* bias, size_t chunk_stride_hf, int n_chunk, int batch) {
+    using Kernel = QkvPrepack72Kernel;
+    if (batch <= 0) throw std::invalid_argument("invalid ViT attention dimensions");
+    ::b70::vit_xe2::check_raw_gemm(q, w, x, sizeof(hf), pq, bias, Kernel::N, C, n_chunk);
+    const int qb = 1 + (n_chunk - 1) / 8, kb = 1 + (n_chunk - 1) / 16;
+    const size_t min_stride = size_t(NH) * Kernel::TILES * (size_t(qb) * 128 + 2 * size_t(kb) * 256);
+    static_assert(C * sizeof(hf) % 64 == 0, "every chunk's rows start on a 64-byte boundary");
+    if ((batch > 1 && (chunk_stride_hf % 8 || chunk_stride_hf < min_stride)) ||
+        ((reinterpret_cast<uintptr_t>(pk) | reinterpret_cast<uintptr_t>(pv)) & 15u) != 0)
+        throw std::invalid_argument("invalid ViT packed Q/K/V layout");
+    const size_t items = (size_t(kb) + Kernel::KB_PER_THREAD - 1) / Kernel::KB_PER_THREAD;
+    return q.parallel_for(sycl::nd_range<3>({size_t(Kernel::SLOTS), (items + 1) / 2 * 2, size_t(batch)}, {4, 2, 1}),
+                          Kernel{{}, w, x, pq, pk, pv, bias, chunk_stride_hf, n_chunk, qb, kb});
+}
+
 // Lays the weights out in one allocation. The same load code runs twice: without a base it only adds up sizes, with a
 // base it uploads. Offsets are therefore identical in both passes.
 class Arena {
@@ -950,6 +1163,7 @@ public:
         if (!q.is_in_order()) throw std::invalid_argument("minicpmo vision: queue must be in-order");
         const GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
         check_metadata(g);
+        vision_weights_sha256_ = ::b70::minicpmo_slice_cache::compute_slice_pixel_sha256(g.file.data, g.file.size);
         detail::Arena sizes(device, nullptr);
         load(g, sizes);
         detail::Arena upload(device, weights.reserve(device, sizes.bytes()));
@@ -1132,6 +1346,177 @@ public:
         return image;
     }
 
+    // The model file's identity, for the slice cache keys.
+    void set_model_weights_sha256(const ::b70::minicpmo_slice_cache::Digest& d) noexcept { model_weights_sha256_ = d; }
+    size_t clear_slice_cache() { return slice_cache_.clear(); }
+    size_t invalidate_slice_cache_session(uint64_t session_id) { return slice_cache_.invalidate_session(session_id); }
+    ::b70::minicpmo_slice_cache::SliceCacheStats slice_cache_stats() const { return slice_cache_.stats(); }
+
+    // Wave 7 (W75M5M), opt-in per request: encode_rgb (dst_dev null, rows in embd) or encode_rgb_to_device (dst_dev set, no
+    // embd) that encodes only the chunks this session has not encoded before. A chunk is known by the SHA-256 of its padded
+    // patches, exactly what the tower reads, so a hit has the bits a new encode would give. The patches are read back and
+    // hashed on the host. Session 0 never touches the cache. The queue is idle on return and after a throw.
+    EncodedImage encode_rgb_cached(const uint8_t* rgb, int w, int h, float* dst_dev, size_t dst_floats, bool fast_fp16,
+                                   ::b70::minicpmo_slice_cache::PrecisionMode pmode, uint64_t session_id,
+                                   int max_slice_nums, ::b70::MiniCpmOSliceCacheTelemetry* telemetry,
+                                   bool check_finite = false) {
+        namespace sc = ::b70::minicpmo_slice_cache;
+        if (telemetry) *telemetry = {};
+        if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
+        const int eff_max_slices = validate_max_slice_nums(max_slice_nums);
+        const auto require_finite = [](const std::vector<float>& rows) {
+            if (!std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("minicpmo vision: non-finite rows");
+        };
+        if (session_id == 0 || !slice_cache_.enabled()) {
+            if (dst_dev)
+                return encode_rgb_to_device(rgb, w, h, dst_dev, dst_floats, fast_fp16, check_finite, eff_max_slices);
+            EncodedImage image = encode_rgb(rgb, w, h, fast_fp16, false, eff_max_slices);
+            if (check_finite)
+                for (const EncodedChunk& c : image.chunks) require_finite(c.embd);
+            return image;
+        }
+
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, eff_max_slices);
+        EncodedImage image;
+        image.grid_x = plan.grid_x;
+        image.grid_y = plan.grid_y;
+        image.chunks.resize(1 + plan.slices.size());
+        std::vector<size_t> chunk_off(image.chunks.size());
+        size_t total_floats = 0;
+        for (size_t i = 0; i < image.chunks.size(); ++i) {
+            const SliceBox box = chunk_box(plan, i);
+            detail::checked_patches(box.w, box.h);
+            EncodedChunk& out = image.chunks[i];
+            out.nx = box.w;
+            out.ny = box.h;
+            out.grid_x = out.nx / ALIGN;
+            out.grid_y = out.ny / ALIGN;
+            out.n_tokens = out.grid_x * out.grid_y;
+            out.is_slice = i > 0;
+            chunk_off[i] = total_floats;
+            total_floats += size_t(out.n_tokens) * size_t(proj);
+        }
+        if (dst_dev && total_floats > dst_floats)
+            throw std::length_error("minicpmo vision: the picture needs " + std::to_string(total_floats) +
+                                    " floats, the device output holds " + std::to_string(dst_floats));
+
+        ::b70::MiniCpmOVisionStageTimers* host_timers = ::b70::minicpmo_vision_active_stage_timers();
+        StageTimers local_t{};
+        StageTimers* stages = host_timers ? &local_t : nullptr;
+        int hits = 0, misses = 0;
+        double cache_ms = 0.0;
+        const auto cache_work = [&cache_ms](auto&& work) {
+            const auto t0 = std::chrono::steady_clock::now();
+            work();
+            cache_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        // Every host buffer of a queued copy is declared before the drains, so it outlives the copy on an exception too.
+        std::vector<float> host_pix, host_out;
+        std::vector<sc::SliceCachePayload> hit_payloads;   // dst_dev only
+        const ::b70::vit_preproc::DrainOnThrow drain_overview(q, taps_overview), drain_refined(q, taps_refined);
+        const detail::DrainOnThrow drain(q);
+        RgbPass pass = begin_rgb(rgb, w, h, plan, stages);
+        for_each_batch(image.chunks, [&](const std::vector<size_t>& members, int nx, int ny) {
+            const int n_chunk = detail::checked_patches(nx, ny), batch = int(members.size());
+            const size_t in_floats = size_t(n_chunk) * KP_PAD;
+            const size_t out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+            reserve_scratch(batch * n_chunk);
+            write_patches(pass, members, stages);
+            host_pix.resize(members.size() * in_floats);
+            stage(stages, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                q.memcpy(host_pix.data(), d_pix, host_pix.size() * sizeof(float));
+                q.wait_and_throw();   // before the host reads them
+            });
+
+            std::vector<size_t> hit_chunks, miss_local, miss_chunks;
+            std::vector<sc::SliceCacheKey> miss_keys;
+            hit_payloads.reserve(members.size());
+            cache_work([&] {
+                for (size_t b = 0; b < members.size(); ++b) {
+                    const size_t ci = members[b];
+                    EncodedChunk& chunk = image.chunks[ci];
+                    sc::SliceCacheKey key;
+                    key.pixel_sha256 = sc::compute_slice_pixel_sha256(host_pix.data() + b * in_floats, in_floats * sizeof(float));
+                    key.width = uint32_t(chunk.nx);
+                    key.height = uint32_t(chunk.ny);
+                    key.slice_kind = ci == 0 ? sc::SliceKind::Overview : sc::SliceKind::Refined;
+                    key.model_weights_sha256 = model_weights_sha256_;
+                    key.vision_weights_sha256 = vision_weights_sha256_;
+                    key.precision_mode = pmode;
+                    key.fast_fp16 = fast_fp16;
+                    key.proj_dim = uint32_t(proj);
+                    key.session_id = session_id;
+                    sc::SliceCachePayload found;
+                    const bool hit = slice_cache_.lookup(key, found) == sc::CacheStatus::Hit &&
+                                     found.grid_x == chunk.grid_x && found.grid_y == chunk.grid_y &&
+                                     found.n_tokens == chunk.n_tokens && found.embd.size() == out_floats;
+                    if (hit && check_finite) require_finite(found.embd);
+                    if (!hit) {
+                        miss_local.push_back(b);
+                        miss_chunks.push_back(ci);
+                        miss_keys.push_back(key);
+                    } else if (dst_dev) {
+                        hit_chunks.push_back(ci);
+                        hit_payloads.push_back(std::move(found));
+                    } else {
+                        chunk.embd = std::move(found.embd);
+                    }
+                }
+            });
+            const size_t n_miss = miss_local.size();
+            hits += int(members.size() - n_miss);
+            misses += int(n_miss);
+
+            if (n_miss) {
+                // Moves the missed chunks to the front. miss_local ascends, so on the in-order queue no copy overwrites a
+                // chunk that a later one still reads.
+                for (size_t m = 0; m < n_miss; ++m)
+                    if (miss_local[m] != m)
+                        q.memcpy(d_pix + m * in_floats, d_pix + miss_local[m] * in_floats, in_floats * sizeof(float));
+                stage(stages, &StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
+                stage(stages, &StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, int(n_miss), fast_fp16); });
+            }
+            host_out.resize(n_miss * out_floats);
+            stage(stages, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                for (size_t i = 0; i < hit_payloads.size(); ++i)
+                    q.memcpy(dst_dev + chunk_off[hit_chunks[i]], hit_payloads[i].embd.data(), out_floats * sizeof(float));
+                if (dst_dev)
+                    for (size_t m = 0; m < n_miss; ++m)
+                        q.memcpy(dst_dev + chunk_off[miss_chunks[m]], d_out + m * out_floats, out_floats * sizeof(float));
+                if (n_miss) q.memcpy(host_out.data(), d_out, host_out.size() * sizeof(float));
+                // The next batch overwrites d_out and the host buffers.
+                q.wait_and_throw();
+            });
+            hit_payloads.clear();
+            if (check_finite) require_finite(host_out);
+            cache_work([&] {
+                for (size_t m = 0; m < n_miss; ++m) {
+                    EncodedChunk& chunk = image.chunks[miss_chunks[m]];
+                    sc::SliceCachePayload payload;
+                    payload.grid_x = chunk.grid_x;
+                    payload.grid_y = chunk.grid_y;
+                    payload.n_tokens = chunk.n_tokens;
+                    payload.embd.resize(out_floats);
+                    std::memcpy(payload.embd.data(), host_out.data() + m * out_floats, out_floats * sizeof(float));
+                    if (!dst_dev) chunk.embd = payload.embd;
+                    slice_cache_.put(miss_keys[m], std::move(payload));
+                }
+            });
+        });
+        if (host_timers) {
+            host_timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
+            host_timers->patchify_hwc_ms += local_t.patchify_hwc_ms;
+            host_timers->index_upload_ms += local_t.index_upload_ms;
+            host_timers->vit_gpu_ms += local_t.vit_gpu_ms;
+            host_timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
+            host_timers->chunks = int(image.chunks.size());
+            host_timers->max_slice_nums = eff_max_slices;
+        }
+        if (telemetry) *telemetry = {hits, misses, hits + misses, cache_ms, true};
+        return image;
+    }
+
     struct GpuPreprocChunk {
         int nx = 0, ny = 0, gw = 0, gh = 0, patches = 0;
         bool is_slice = false;
@@ -1213,6 +1598,11 @@ private:
     ::b70::vit_preproc::TapCache taps_overview, taps_refined;
     float mean[3] = {}, stdv[3] = {};
     int proj = 0;
+    // Host memory only. The object is enabled; a request must still ask for it (encode_rgb_cached), which is off by default.
+    mutable ::b70::minicpmo_slice_cache::MiniCpmOSliceCache slice_cache_{
+        ::b70::minicpmo_slice_cache::SliceCacheConfig{true, 64u * 1024u * 1024u, 512u}};
+    ::b70::minicpmo_slice_cache::Digest vision_weights_sha256_{};
+    ::b70::minicpmo_slice_cache::Digest model_weights_sha256_{};
 
     Linear patch;
     const float* pos_table = nullptr;
@@ -1501,7 +1891,7 @@ private:
         };
         const size_t row = p * C * sizeof(float);
         // [P][FF] also holds [P / 4][DS_FF], [P / 16][CAT] and the packed Q/K/V tiles of launch_attention. [P][3 C] also
-        // holds the packed tiles of matmul_prepacked_qkv and the normalized [P / 4][CAT] and [P / 16][CAT] rows.
+        // holds the packed tiles of launch_qkv_prepack72 and the normalized [P / 4][CAT] and [P / 16][CAT] rows.
         static_assert(FF * WIN >= DS_FF && FF * MERGE * MERGE >= CAT);
         const size_t hidden = p * FF * sizeof(float);
         const size_t pix = take(p * KP_PAD * sizeof(float)), x = take(row), xn = take(row), att = take(row);
@@ -1700,6 +2090,12 @@ private:
         const size_t y_bytes = size_t(n) * size_t(cols) * sizeof(hf);
         if (xa < ya + y_bytes && ya < xa + x_bytes)
             throw std::logic_error("minicpmo vision: FP16 LayerNorm cannot overlap input and output");
+        const uintptr_t align = xa | ya | reinterpret_cast<uintptr_t>(w.w) | reinterpret_cast<uintptr_t>(w.b);
+        if (cols == C && n > 0 && (align & 15u) == 0) {
+            const size_t g = (size_t(n) + 7u) / 8u * 8u;
+            q.parallel_for(sycl::nd_range<1>(g, 8), detail::LayerNormF16EsimdKernel{{}, x, w.w, w.b, y, n});
+            return;
+        }
         q.submit([&](sycl::handler& hd) {
             sycl::local_accessor<float, 1> slm(sycl::range<1>(detail::NORM_WG / detail::SG), hd);
             hd.parallel_for(sycl::nd_range<1>(size_t(n) * detail::NORM_WG, detail::NORM_WG),
@@ -1720,9 +2116,9 @@ private:
         if (fast) {
             hf *xn = reinterpret_cast<hf*>(normed), *hidden = reinterpret_cast<hf*>(d_ff);
             norm_f16(x, ln, xn, n, up.cols);
-            ::b70::vit_xe2::matmul_raw_f16_in(q, up.w, xn, hidden, up.b, up.rows, up.cols, n, false, act);
-            ::b70::vit_xe2::matmul_raw_f16_in(q, down.w, hidden, y, down.b, down.rows, down.cols, n, add,
-                                              Activation::none);
+            detail::matmul_raw_f16_in_minicpmo(q, up.w, xn, hidden, up.b, up.rows, up.cols, n, false, act);
+            detail::matmul_raw_f16_in_minicpmo(q, down.w, hidden, y, down.b, down.rows, down.cols, n, add,
+                                               Activation::none);
         } else {
             norm(x, ln, normed, n, up.cols);
             ::b70::vit_xe2::matmul<hf>(q, up.w, normed, d_ff, up.b, nullptr, up.rows, up.cols, n, false, act, false);
@@ -1756,12 +2152,11 @@ private:
             hf* pq = reinterpret_cast<hf*>(d_qkv);
             hf *pk = pq + chunk_q, *pv = pk + chunk_kv;
             hf* att16 = reinterpret_cast<hf*>(att);   // att holds FP16 rows here
-            ::b70::vit_xe2::matmul_prepacked_qkv<HD>(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk,
-                                                     batch, NH, C, /*two_pass=*/false);
+            detail::launch_qkv_prepack72(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk, batch);
             ::b70::vit_xe2::launch_attention_prepacked_batched<HD>(q, pq, pk, pv, att16, chunk_stride, n_chunk, batch,
                                                                    NH, attention_scale());
-            ::b70::vit_xe2::matmul_raw_f16_in(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,
-                                              Activation::none);
+            detail::matmul_raw_f16_in_minicpmo(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,
+                                               Activation::none);
         } else {
             if (fast)
                 ::b70::vit_xe2::matmul_raw_f16_in(q, b.qkv.w, xn16, d_qkv, b.qkv.b, b.qkv.rows, b.qkv.cols, n, false,

@@ -268,13 +268,23 @@ template<int TP> void check(int m, bool tail) {
 }
 }
 
+namespace ink_wide_loop_detail {
+static bool is_loop_alias(const std::map<std::string, int64_t>&) { return false; }
+}
+
 struct ControllerTest {
     static constexpr int block_width = N;
+    static const char* controller_stem(bool per_block, int j) {
+        static constexpr const char* kLegacy[4] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
+        static constexpr const char* kLocal[4] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"};
+        return (per_block ? kLocal : kLegacy)[j];
+    }
     @visit@
     VisitWeights visit_weights[24];
     struct File { void release_pages(const void*,size_t) {} } file;
     struct TensorInfo { std::string name; const uint8_t *host_ptr; size_t nbytes; File *file_ptr; };
     struct {
+        std::map<std::string,int64_t> meta_i;
         std::map<std::string,TensorInfo> tensors;
         const TensorInfo &require(const std::string& key) const { return tensors.at(key); }
     } gg;

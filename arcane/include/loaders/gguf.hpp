@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -45,6 +46,19 @@ struct TensorInfo {
 };
 
 class GGUFFile;
+
+inline constexpr const char kLcoUnsupportedMsg[] =
+    "Unsupported LCO expert-major packed GGUF format (les.moe.layout=moe.expert_major_packed_v1 / "
+    "*.moe_exps_packed.weight); use standard GGUF quantizations.";
+
+// MiniCPM-o 5.5 / ZYXT exports with general.architecture minicpmo5_5 or zyxt run on the Qwen3.5 graph.
+// cfg.arch and the metadata prefix p = arch + "." stay original; use is_qwen35_family_arch for dispatch.
+constexpr bool is_qwen35_alias_arch(std::string_view arch) noexcept {
+    return arch == "minicpmo5_5" || arch == "zyxt";
+}
+constexpr bool is_qwen35_family_arch(std::string_view arch) noexcept {
+    return arch == "qwen35" || arch == "qwen35moe" || is_qwen35_alias_arch(arch);
+}
 
 // A layer-only tensor directory. Each view points directly into its source mmap.
 struct Qwen4MtpWeights {
@@ -386,6 +400,8 @@ private:
                 }
                 case 8: {
                     std::string s = read_str();
+                    if (k == "les.moe.layout" && s == "moe.expert_major_packed_v1")
+                        throw std::runtime_error(kLcoUnsupportedMsg);
                     if (s.size() <= 4096 && (is_primary || !meta_s.count(k))) meta_s[k] = std::move(s);
                     break;
                 }
@@ -410,6 +426,10 @@ private:
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo ti;
             ti.name = read_str();
+            static constexpr std::string_view kLcoPackedSuffix = ".moe_exps_packed.weight";
+            if (ti.name.size() >= kLcoPackedSuffix.size() &&
+                ti.name.compare(ti.name.size() - kLcoPackedSuffix.size(), kLcoPackedSuffix.size(), kLcoPackedSuffix) == 0)
+                throw std::runtime_error(kLcoUnsupportedMsg);
             ti.n_dims = read_pod<uint32_t>();
             if (ti.n_dims == 0 || ti.n_dims > 4) {
                 throw std::runtime_error("Invalid tensor n_dims=" + std::to_string(ti.n_dims) + " for " + ti.name);
@@ -655,6 +675,9 @@ private:
     }
 
     void finalize_config() {
+        if (auto it = meta_s.find("les.moe.layout");
+            it != meta_s.end() && it->second == "moe.expert_major_packed_v1")
+            throw std::runtime_error(kLcoUnsupportedMsg);
         cfg.arch = meta_s.count("general.architecture") ? meta_s["general.architecture"] : "llama";
         cfg.name = meta_s.count("general.name") ? meta_s["general.name"] : cfg.arch;
         const std::string p = cfg.arch + ".";
@@ -689,7 +712,7 @@ private:
         cfg.nextn_predict_layers = gi("nextn_predict_layers", 0);
         // Wave-16B: qwen35 / qwen35moe GGUFs with an embedded MTP block but no nextn_predict_layers key (41-layer files)
         // would otherwise look for the trunk's blk.<n-1>.attn_norm.weight.
-        if ((cfg.arch == "qwen35" || cfg.arch == "qwen35moe") && cfg.nextn_predict_layers == 0 && cfg.n_layers > 1) {
+        if (is_qwen35_family_arch(cfg.arch) && cfg.nextn_predict_layers == 0 && cfg.n_layers > 1) {
             const std::string last = "blk." + std::to_string(cfg.n_layers - 1) + ".";
             if (find(last + "nextn.eh_proj.weight") && !find(last + "attn_norm.weight")) cfg.nextn_predict_layers = 1;
         }
@@ -734,7 +757,7 @@ private:
 
         cfg.rope_neox = (cfg.arch == "qwen2" || cfg.arch == "qwen3" || cfg.arch == "qwen3moe" ||
                          cfg.arch == "phi3" || cfg.arch == "gemma4" ||
-                         cfg.arch == "qwen35" || cfg.arch == "qwen35moe" ||
+                         is_qwen35_family_arch(cfg.arch) ||
                          cfg.arch == "qwen4exp");
 
         // Gemma 4 and Muse Glimmer per-layer arrays & parameters
@@ -769,7 +792,7 @@ private:
         cfg.ssm_time_step_rank = gi("ssm.time_step_rank", 32);
         cfg.ssm_inner_size = gi("ssm.inner_size", 0);
         cfg.layer_is_recurrent.assign(cfg.n_layers, false);
-        if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe" || cfg.arch == "qwen4exp") {
+        if (is_qwen35_family_arch(cfg.arch) || cfg.arch == "qwen4exp") {
             const int n_trunk = cfg.n_trunk_layers();
             if (auto it = meta_ia.find(p + "attention.recurrent_layers"); it != meta_ia.end()) {
                 for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)

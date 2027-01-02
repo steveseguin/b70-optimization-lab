@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane v2.10 — How the Unified Xe2 Engine Works — neural.download</title>
+<title>Arcane v2.11 — How the Unified Xe2 Engine Works — neural.download</title>
 <meta name="description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -17,7 +17,7 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/own-runtime.html">
-<meta property="og:title" content="Arcane v2.10 — How the Unified Xe2 Engine Works — neural.download">
+<meta property="og:title" content="Arcane v2.11 — How the Unified Xe2 Engine Works — neural.download">
 <meta property="og:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
@@ -29,15 +29,15 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/own-runtime.html">
-<meta name="twitter:title" content="Arcane v2.10 — How the Unified Xe2 Engine Works — neural.download">
+<meta name="twitter:title" content="Arcane v2.11 — How the Unified Xe2 Engine Works — neural.download">
 <meta name="twitter:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.10 — How the Unified Xe2 Engine Works","description":"See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding, multimodal support, and Stage 4 Native Video.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-30","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.10","b70 CLI","Arcane Desktop","Qwen4-35B-A3B","MiniCPM-o 5.5","DeepSeek V4.1 Flash","LTX 2.5","MiniMax-H3"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.11 — How the Unified Xe2 Engine Works","description":"See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding, multimodal support, and Stage 4 Native Video.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-31","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.11","b70 CLI","Arcane Desktop","Qwen4-35B-A3B","MiniCPM-o 5.5","DeepSeek V4.1 Flash","LTX 2.5","MiniMax-H3"]}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Arcane v2.10","item":"https://neural.download/own-runtime.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Arcane v2.11","item":"https://neural.download/own-runtime.html"}]}
 </script>
 <link rel="stylesheet" href="site.css">
 <style>
@@ -142,7 +142,7 @@
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
   <p class="eyebrow">The engine behind this site</p>
-  <h1>Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END --></h1>
+  <h1>Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --></h1>
   <p>One inference engine for Intel Arc GPUs. It runs chat and image models, and makes video with sound. See how the engine, the <code>b70</code> command and the Windows app fit together.</p>
   <div class="run-links">
     <a href="downloads.html">Download &amp; install &rarr;</a>
@@ -276,6 +276,7 @@
       <li><strong>Room for models bigger than your cards.</strong> DeepSeek V4.1 can spill into system RAM and an NVMe drive.</li>
       <li><strong>Pictures, speech and video.</strong> Chat models can read images, and MiniMax-H3 and LTX 2.5 make video with sound. <a href="minicpm-o.html">MiniCPM-o 5.5</a> also listens and speaks, all on one card.</li>
       <li><strong>Several models on one server.</strong> The API server can load models when they are needed and put idle ones aside. <a href="downloads.html#universal-release">How to turn it on</a></li>
+      <li><strong>Wave 5 Wide Split-K GQA (<code>6db478aa61</code>):</strong> <code>222/222</code> oracle pass, <code>0</code> spills, <code>3.54–12.02×</code> multi-user Balanced attention kernel speedups, and <code>+8.8%</code> end-to-end on <code>Qwen3-4B B=4</code> (<code>ARC_WIDE_SPLITK=0</code> rollback; Lossless keeps FP32-accum path). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/r6-perf-wide-splitk-mtp-gate-steve-b70s.md">Receipt</a></li>
       <li><strong>Works with your apps.</strong> It speaks the OpenAI, Ollama and Anthropic APIs, and has its own dashboard.</li>
     </ul>
     <p><a href="index.html#supported-models">Models it runs</a> · <a href="index.html#recent-benchmarks">Speeds</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">Technical design</a></p>
@@ -323,10 +324,13 @@
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
+      <a href="learn/windows-quickstart-ui.html"><b>Windows 11 quick start &amp; /ui</b><span>Zero-Python portable bundles for B70 &amp; bmg_g21</span></a>
+      <a href="learn/windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Win11</b><span>Auto-attach LoRA (<code>b70 run ajax-9b</code>) &amp; Docker setup</span></a>
+      <a href="learn/minicpm-o-55-omni.html"><b>MiniCPM-o 5.5 live omni</b><span>1080p vision, 24 kHz speech &amp; <code>/v1/realtime</code></span></a>
+      <a href="learn/hybrid-multi-gpu-p2p.html"><b>Hybrid GPU pooling &amp; P2P</b><span>Experimental B70 + AMD OpenCL &amp; encrypted bridge</span></a>
       <a href="ikc/"><b>IKC Blueprint</b><span>Vendor-neutral layouts, C99 headers &amp; ikc.pyz</span></a>
       <a href="minicpm-o.html"><b>MiniCPM-o 5.5</b><span>Chat, pictures, audio and speech on one card</span></a>
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Flash-Next on two cards</b><span>Our October engine</span></a>
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>Flash-Next on one card</b><span>Our October engine</span></a>
+      <a href="learn/intel-b580-b50-b60-testing.html"><b>Test B580 / Pro B50 / Pro B60</b><span>No-PII diagnostic kit for community receipts</span></a>
       <a href="learn/runtimes.html"><b>Runtime guide</b><span>Choosing Arcane, llama.cpp or vLLM</span></a>
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
     </div>
@@ -337,7 +341,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Versioned lab results · <a href="index.html#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.10 · Wave-75M4R · 2026-12-30 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Versioned lab results · <a href="index.html#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.11 · Wave-8D · 2026-12-31 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 </body>
 </html>

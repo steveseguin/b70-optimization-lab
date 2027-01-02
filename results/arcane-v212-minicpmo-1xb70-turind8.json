@@ -1,0 +1,382 @@
+{
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1× Intel Arc Pro B70 32 GiB, card 0",
+  "models": [
+    "MiniCPM-o 5.5 Q4_K_M with vision, audio, TTS and token2wav"
+  ],
+  "playbook": "no-change(existing vision and WebSocket smoke checks, no new optimization or hardware limit)",
+  "release_commit": "d502c7272d6becd2882fe5ecfbc081457f0dcccb",
+  "release_bundle_tested": {
+    "name": "arcane-v2.12-universal-bmg_g31-ubuntu2404-x86_64",
+    "bin_arcane_sha256": "2b5f617c154cc520025471d692ed1dbd584de324c8814cae9b8d2f770879f63b",
+    "tarball": "arcane-v2.12-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tarball_sha256": "9ae5d718db43b1794b8182b1e1537cabf2fc93870f3a6dfb84d8505cd9499795",
+    "runpath": "[$ORIGIN/../lib]",
+    "direct_version_check": {
+      "environment": "env -i",
+      "has_ld_library_path": false,
+      "stdout": "Arcane v2.12-universal"
+    },
+    "ldd": {
+      "missing": 0,
+      "oneapi": 0
+    }
+  },
+  "raw_results_sha256": "faef4f55fb211352d0d2fc84010f511f0d8703b85bfc52dca6ebc87e0c39af03",
+  "scope": "One fresh full-detail image request and one separate text-only WebSocket turn. No audio, speech synthesis or repeated-frame test.",
+  "baseline_v211": {
+    "receipt": "results/arcane-v211-minicpm-o55-4tower-realtime-turind8.json",
+    "card": 4,
+    "load_s": 32.02,
+    "fdinfo_ready_gib": 24.156,
+    "comparison": "Same four towers and FP16 KV. Different card, host cache and workload. The v2.11 WebSocket frame timings are not comparable to HTTP vision latency."
+  },
+  "arithmetic_scope": "Only HTTP vision reports token usage. Both goodput rates use its full request wall time. Server predicted_per_second uses predicted_ms.",
+  "schema": "arcane-v212-minicpmo-4tower-smoke-v1",
+  "timestamp_utc_start": "2027-01-01T22:42:17.549946+00:00",
+  "gpu": {
+    "ze_affinity_mask": "0",
+    "expected_drm_pdev": "0000:03:00.0"
+  },
+  "env_mode": "env -i (clean 5-var dict, ZERO LD_LIBRARY_PATH in universal_server.py environment; python3 -B, no -I)",
+  "server_launch_env": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "<TEMP_HOME>",
+    "ZE_AFFINITY_MASK": "0",
+    "B70_HOST_CACHE_MB": "1024",
+    "B70_HOST_CACHE_STATS": "1"
+  },
+  "ld_library_path_in_server_launch_env": false,
+  "baseline_v211_4tower_fdinfo_gib": 24.156,
+  "tower_config": "full 4-tower (--vision --audio --tts --token2wav, ctx=8192, kv=f16, mode=balanced, slots=1) — v2.11 baseline 24.156 GiB fits in 1x B70 32 GiB",
+  "command": [
+    "/usr/bin/python3",
+    "-B",
+    "arcane/serve/universal_server.py",
+    "--engine-bin",
+    "<PKG>/bin/arcane",
+    "--native-tokenizer-helper",
+    "<PKG>/bin/arcane_tokenizer",
+    "--model",
+    "<MODEL_DIR>/MiniCPM-o-5_5-Q4_K_M.gguf",
+    "--model-name",
+    "minicpm-o-5.5-q4-k-m",
+    "--vision",
+    "<MODEL_DIR>/vision/MiniCPM-o-5_5-vision-F16.gguf",
+    "--audio",
+    "<MODEL_DIR>/audio/MiniCPM-o-5_5-audio-F16.gguf",
+    "--tts",
+    "<MODEL_DIR>/tts/MiniCPM-o-5_5-tts-F16.gguf",
+    "--token2wav",
+    "<MODEL_DIR>/token2wav-gguf",
+    "--ctx",
+    "8192",
+    "--kv",
+    "f16",
+    "--mode",
+    "balanced",
+    "--slots",
+    "1",
+    "--card",
+    "0",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18225"
+  ],
+  "fatal_error": null,
+  "test_image": {
+    "path": "test_1080p.png",
+    "generator": "PIL",
+    "width": 1920,
+    "height": 1080,
+    "bytes": 29652
+  },
+  "mem_before": {
+    "mem_available_mib": 13093.8,
+    "swap_free_mib": 36863.5
+  },
+  "mem_avail_before_mib": 13093.8,
+  "swap_free_before_mib": 36863.5,
+  "journal_cursor_baseline_index": "i=7c9e38",
+  "server_pid": 87687,
+  "load_s": 32.013,
+  "health_summary": {
+    "status": "ready",
+    "model": "minicpm-o-5.5-q4-k-m",
+    "arch": "qwen35moe",
+    "mode": "balanced",
+    "kv": "f16",
+    "max_context": 8192,
+    "tool_dialect": "chatml_qwen",
+    "tokenizer": "native-cpu"
+  },
+  "proc_environ_ld_library_path": {
+    "server_pid": 87687,
+    "server": {
+      "present": false,
+      "value": null,
+      "error": null
+    },
+    "engine_pids": [
+      87688
+    ],
+    "engines": {
+      "87688": {
+        "present": true,
+        "value": "<PKG>/lib",
+        "error": null
+      }
+    }
+  },
+  "vram_ready": {
+    "vram_mib": 24735.68,
+    "vram_gib": 24.156,
+    "matched_fd_count": 2,
+    "drm_total_vram0_fds": 2,
+    "drm_resident_vram0_fallback_fds": 0,
+    "filter": {
+      "drm-driver": "xe",
+      "drm-pdev": "0000:03:00.0",
+      "primary_field": "drm-total-vram0",
+      "fallback_field": "drm-resident-vram0"
+    },
+    "per_pid_mib": {
+      "87688": 24735.68
+    },
+    "scanned_pid_count": 3
+  },
+  "engine_vmrss_ready_mib": 193.8,
+  "vision_1080p": {
+    "endpoint": "http://127.0.0.1:18225/v1/chat/completions",
+    "http_status_code": 200,
+    "pt": 650,
+    "ct": 42,
+    "ttft_s": 0.3764,
+    "wall_s": 0.7036,
+    "decode_tps": 130.516,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 650,
+      "prompt_ms": 179.8579,
+      "prompt_per_token_ms": 0.2767,
+      "prompt_per_second": 3613.9642,
+      "predicted_n": 42,
+      "predicted_ms": 321.7994,
+      "predicted_per_token_ms": 7.6619,
+      "predicted_per_second": 130.5161,
+      "vision_encode_ms": 137.0,
+      "arrival_to_fed_ms": 374.577,
+      "ttft_ms": 374.6429
+    },
+    "usage": {
+      "prompt_tokens": 650,
+      "completion_tokens": 42,
+      "total_tokens": 692,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "vision_meta": {
+      "image_count": 1,
+      "vision_policy": "full",
+      "scope_label": "fresh_full_detail",
+      "effective_max_slice_nums": 9,
+      "rows": 578,
+      "chunks": [
+        66,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64
+      ],
+      "cached": false,
+      "vision_encode_ms": 137.0,
+      "vit_gpu_ms": null,
+      "slice_cache_hits": null,
+      "slice_cache_misses": null,
+      "slice_cache_ms": null,
+      "images": [
+        {
+          "key": 184385452,
+          "effective_max_slice_nums": 9,
+          "rows": 578,
+          "chunks": [
+            66,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64
+          ],
+          "cached": false,
+          "vision_encode_ms": 137.0,
+          "vit_gpu_ms": null,
+          "slice_hits": null,
+          "slice_misses": null,
+          "slice_cache_ms": null
+        }
+      ]
+    },
+    "x_arcane_vision_headers": {
+      "x-arcane-vision-policy": "full",
+      "x-arcane-vision-rows": "578",
+      "x-arcane-vision-cached": "0",
+      "x-arcane-vision-chunks": "66,64,64,64,64,64,64,64,64",
+      "x-arcane-vision-encode-ms": "137.0000"
+    },
+    "response_text_snippet": "Based on the image provided:\n\n*   **Top-left quadrant:** Red\n*   **Top-right quadrant:** Blue\n*   **Bottom-left quadrant:** Green\n*   **Bottom-right quadrant:** Yellow",
+    "colors_mentioned": {
+      "red": true,
+      "blue": true,
+      "green": true,
+      "yellow": true
+    },
+    "all_four_colors_mentioned": true,
+    "color_description_accurate": true,
+    "finish_reason": "stop",
+    "error": null,
+    "rows": 578,
+    "slices": 8,
+    "chunk_count": 9,
+    "vision_encode_ms": 137.0,
+    "slice_note": "The first chunk is the overview. The remaining chunks are detail slices.",
+    "requests": [
+      {
+        "pt": 650,
+        "ct": 42,
+        "ttft_s": 0.3764,
+        "wall_s": 0.7036,
+        "error": null,
+        "http_status": 200,
+        "ok": true
+      }
+    ],
+    "total_requests": 1,
+    "total_prompt_tokens": 650,
+    "total_completion_tokens": 42,
+    "http_200_count": 1,
+    "pass_count": 1,
+    "error_count": 0,
+    "completion_goodput_tok_s": 59.693007,
+    "e2e_input_goodput_tok_s": 923.820352
+  },
+  "engine_vmrss_after_vision_mib": 598.4,
+  "realtime_ws": {
+    "endpoint": "ws://127.0.0.1:18225/v1/realtime",
+    "client_impl": "stdlib-rfc6455",
+    "ws_handshake_ok": true,
+    "http_status_code": 101,
+    "events_received": 9,
+    "event_types": [
+      "session.created",
+      "session.updated",
+      "conversation.item.created",
+      "response.created",
+      "response.text.delta",
+      "response.text.delta",
+      "response.text.done",
+      "arcane.video_prompt",
+      "response.done"
+    ],
+    "events": [
+      {
+        "type": "session.created",
+        "modalities": [
+          "text"
+        ],
+        "has_video_block": true
+      },
+      {
+        "type": "session.updated",
+        "modalities": [
+          "text"
+        ]
+      },
+      {
+        "type": "conversation.item.created"
+      },
+      {
+        "type": "response.created"
+      },
+      {
+        "type": "response.text.delta",
+        "delta_chars": 25
+      },
+      {
+        "type": "response.text.delta",
+        "delta_chars": 4
+      },
+      {
+        "type": "response.text.done",
+        "text_preview": "Hello, it's nice to meet you."
+      },
+      {
+        "type": "arcane.video_prompt"
+      },
+      {
+        "type": "response.done",
+        "status": "completed"
+      }
+    ],
+    "first_event_ms": 22.89,
+    "total_ms": 131.216,
+    "response_text": "Hello, it's nice to meet you.",
+    "response_status": "completed",
+    "clean_ws_close": true,
+    "ws_close_detail": {
+      "close_sent": true,
+      "close_received": true,
+      "clean_tcp_eof_after_close": false,
+      "clean_ws_close": true
+    },
+    "error": null
+  },
+  "vram_after_checks": {
+    "vram_mib": 24995.688,
+    "vram_gib": 24.41,
+    "matched_fd_count": 2,
+    "drm_total_vram0_fds": 2,
+    "drm_resident_vram0_fallback_fds": 0,
+    "filter": {
+      "drm-driver": "xe",
+      "drm-pdev": "0000:03:00.0",
+      "primary_field": "drm-total-vram0",
+      "fallback_field": "drm-resident-vram0"
+    },
+    "per_pid_mib": {
+      "87688": 24995.688
+    },
+    "scanned_pid_count": 4
+  },
+  "vram_peak_sampled_mib": 24995.688,
+  "engine_vmrss_mib": 598.4,
+  "engine_vmrss_peak_sampled_mib": 612.0,
+  "sigterm": {
+    "sigterm_sent": true,
+    "sigterm_to_exit_s": 0.615,
+    "returncode": 0,
+    "forced_sigkill": false
+  },
+  "orphans_after_exit": 0,
+  "total_process_elapsed_s": 33.476,
+  "script_total_elapsed_s": 33.611,
+  "mem_after": {
+    "mem_available_mib": 12817.3,
+    "swap_free_mib": 36863.5
+  },
+  "mem_avail_after_mib": 12817.3,
+  "swap_free_after_mib": 36863.5,
+  "journal_fault_delta": 0,
+  "dmesg_fault_delta": null,
+  "dmesg_note": "Not queried; unprivileged dmesg restricted (dmesg_fault_delta=None by contract).",
+  "timestamp_utc_end": "2027-01-01T22:42:51.167496+00:00",
+  "loader_note": "Server and engine environments were read separately. Only the engine had LD_LIBRARY_PATH, pointing to the extracted bundle lib directory. Local paths are abbreviated."
+}

@@ -510,6 +510,19 @@ public:
             out.push_back(bos_id);
         }
 
+        // GLM-4 HTTP E-pipe framing: <think>, </think>, <tool_response>, </tool_response> may be
+        // stored as TOK_TYPE_NORMAL (special=false) in GGUFs and skipped by special_by_first_.
+        if (is_glm4_arch() && parse_special &&
+            (text == "<think>" || text == "</think>" ||
+             text == "<tool_response>" || text == "</tool_response>")) {
+            const int32_t id = token_id(text);
+            if (id >= 0 && token_type(id) != TOK_TYPE_UNUSED) {
+                out.push_back(id);
+                if (add_special && add_eos && eos_id >= 0) out.push_back(eos_id);
+                return out;
+            }
+        }
+
         if ((!parse_special && !qwen35_unicode_) || special_count_ == 0) {
             encode_segment(text, out, true);
         } else {
@@ -568,6 +581,11 @@ public:
         if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat() || is_lfm2_chat() || is_smollm_chat()) {
             add_id(token_id("<|im_end|>"));
             add_id(token_id("<|endoftext|>"));
+        } else if (is_glm4_arch()) {
+            // zai-org/GLM-4.7-Flash generation_config.json: eos_token_id = [154820, 154827, 154829].
+            add_id(token_id("<|endoftext|>"));
+            add_id(token_id("<|user|>"));
+            add_id(token_id("<|observation|>"));
         } else if (arch == "gemma4") {
             add_id(token_id("<turn|>"));
             add_id(token_id("<eos>"));
@@ -593,6 +611,9 @@ public:
 
     // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
     bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
+    bool is_glm4_arch() const {
+        return arch == "glm4moelite" || arch == "glm4" || arch == "chatglm";
+    }
     bool is_muse_arch() const { return arch == "muse-glimmer"; }
     bool is_nemochonk_arch() const { return arch == "nemochonk"; }
     // The generation prompt already ends with "assistant". Only text for
@@ -642,6 +663,24 @@ public:
     bool is_tekken_pre() const {
         // pixtral maps to llama.cpp LLAMA3 (not TEKKEN): BPE merges on, llama3-style spans.
         return pre_type == "tekken" || pre_type == "tekken-num3";
+    }
+    bool is_glm4_pre() const {
+        return pre_type == "glm4" || pre_type == "chatglm4" || pre_type == "glm5";
+    }
+
+    int pre_max_digits() const {
+        if (is_glm4_pre()) return 3;
+        if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
+            uses_joyai_pre() || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
+            pre_type == "minicpm5" || pre_type == "lfm2" || pre_type == "pixtral") {
+            return 3;
+        }
+        // Qwen2 / Qwen3 / Qwen3.5 / Qwen4 split digits 1-by-1
+        return 1;
+    }
+
+    bool uses_ignore_merges() const {
+        return pre_type == "minicpm5" || pre_type == "lfm2" || is_tekken_pre() || is_glm4_pre();
     }
 
     // Inkling-2 chat prompt, text-only subset of the official template: system / user / assistant / tool messages
@@ -732,6 +771,10 @@ public:
         if (is_nemochonk_arch()) return format_nemochonk_chat(msgs, enable_thinking ? "high" : "off", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
+        if (is_glm4_arch()) {
+            glm4_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
         if (is_smollm_chat()) {
             smollm_chat_parts(msgs, [&](std::string_view piece, bool) { s += piece; });
             return s;
@@ -822,6 +865,23 @@ public:
             auto ids = encode(piece, false, allow_special);
             out.insert(out.end(), ids.begin(), ids.end());
         };
+        if (is_glm4_arch()) {
+            glm4_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool framing) {
+                if (piece.empty()) return;
+                if (framing) {
+                    // GLM-4 added framing markers include special=false USER_DEFINED (and possibly
+                    // NORMAL) tokens: emit their vocab IDs directly so they never fall apart into BPE.
+                    const int32_t id = token_id(piece);
+                    if (id >= 0 && token_type(id) != TOK_TYPE_UNUSED) {
+                        out.push_back(id);
+                        return;
+                    }
+                }
+                auto ids = encode(piece, false, false);
+                out.insert(out.end(), ids.begin(), ids.end());
+            });
+            return out;
+        }
         if (is_smollm_chat()) {
             smollm_chat_parts(msgs, append);
             return out;
@@ -1077,11 +1137,17 @@ private:
 
     bool is_qwen_chat_arch() const {
         return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe" ||
-               arch == "qwen3" || arch == "qwen3moe" || arch == "qwen2";
+               arch == "qwen3" || arch == "qwen3moe" || arch == "qwen2" ||
+               arch == "minicpmo5_5" || arch == "zyxt";
     }
 
     bool is_thinking_qwen_arch() const {
-        return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe";
+        if (arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe") return true;
+        if (arch == "qwen3" || arch == "qwen3moe") {
+            return chat_template.find("<think>") != std::string::npos ||
+                   chat_template.find("enable_thinking") != std::string::npos;
+        }
+        return false;
     }
 
     bool is_minicpm5_chat() const {
@@ -1119,6 +1185,75 @@ private:
         for (const auto& m : msgs) turn(m.role, m.content);
         append("<|im_start|>", true);
         append("assistant\n", false);
+    }
+
+    // GLM-4.7-Flash chat_template.jinja (text subset) with transformers' trim_blocks/lstrip_blocks:
+    // [gMASK]<sop> then <|system|>body / <|user|>body / <|assistant|><think|/think>body / tool wrappers,
+    // ending in <|assistant|> plus <think> (thinking on) or </think> (thinking off). Only framing
+    // passes framing=true; all message and reasoning bodies pass framing=false.
+    template<class Append>
+    void glm4_chat_parts(const std::vector<ChatMessage>& msgs, bool enable_thinking, Append append) const {
+        constexpr std::string_view open_think = "<think>";
+        constexpr std::string_view close_think = "</think>";
+        auto strip = [](std::string_view s) noexcept {
+            constexpr std::string_view ws = " \t\n\r\v\f";
+            const size_t first = s.find_first_not_of(ws);
+            if (first == std::string_view::npos) return std::string_view{};
+            const size_t last = s.find_last_not_of(ws);
+            return s.substr(first, last - first + 1);
+        };
+        long long last_user = -1;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            if (msgs[i].role == "user") last_user = static_cast<long long>(i);
+        }
+
+        append("[gMASK]", true);
+        append("<sop>", true);
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.role == "system" || m.role == "developer") {
+                append("<|system|>", true);
+                append(m.content, false);
+            } else if (m.role == "user") {
+                append("<|user|>", true);
+                append(m.content, false);
+            } else if (m.role == "assistant") {
+                append("<|assistant|>", true);
+                std::string_view reasoning, body = m.content;
+                const size_t first_close = m.content.find(close_think);
+                if (first_close != std::string::npos) {
+                    const size_t last_close = m.content.rfind(close_think);
+                    std::string_view head(m.content.data(), first_close);
+                    while (!head.empty() && head.back() == '\n') head.remove_suffix(1);
+                    const size_t open_pos = head.rfind(open_think);
+                    if (open_pos != std::string_view::npos) head.remove_prefix(open_pos + open_think.size());
+                    while (!head.empty() && head.front() == '\n') head.remove_prefix(1);
+                    reasoning = head;
+                    body = std::string_view(m.content).substr(last_close + close_think.size());
+                    while (!body.empty() && body.front() == '\n') body.remove_prefix(1);
+                }
+                const auto r = strip(reasoning);
+                if (static_cast<long long>(i) > last_user && !r.empty()) {
+                    append(open_think, true);
+                    append(r, false);
+                    append(close_think, true);
+                } else {
+                    append(close_think, true);
+                }
+                const auto text = strip(body);
+                if (!text.empty()) append(text, false);
+            } else if (m.role == "tool") {
+                if (i == 0 || msgs[i - 1].role != "tool") append("<|observation|>", true);
+                append("<tool_response>", true);
+                if (!m.content.empty()) append(m.content, false);
+                append("</tool_response>", true);
+            } else if (m.role == "observation") {
+                append("<|observation|>", true);
+                if (!m.content.empty()) append(m.content, false);
+            }
+        }
+        append("<|assistant|>", true);
+        append(enable_thinking ? open_think : close_think, true);
     }
 
     // Text-only branches of the LFM3 GGUF chat template. Only the template can emit control tokens.
@@ -1453,16 +1588,6 @@ private:
     bool uses_joyai_pre() const {
         return pre_type == "joyai-llm" || pre_type == "deepseek-v3" ||
                pre_type == "hunyuan-dense" || pre_type == "hy-v4";
-    }
-
-    int pre_max_digits() const {
-        if (pre_type == "llama-bpe" || pre_type == "llama3" || pre_type == "deepseek-llm" ||
-            uses_joyai_pre() || pre_type == "gpt-4o" || pre_type == "smaug-bpe" ||
-            pre_type == "minicpm5" || pre_type == "lfm2" || pre_type == "pixtral") {
-            return 3;
-        }
-        // Qwen2 / Qwen3 / Qwen3.5 / Qwen4 split digits 1-by-1
-        return 1;
     }
 
     static uint64_t pair_key(int32_t a, int32_t b) noexcept {
@@ -2120,16 +2245,25 @@ private:
         const size_t N = cps.size();
         const int max_digits = pre_max_digits();
         // lfm2 uses the Llama-3 expression: Unicode letters exclude combining marks.
+        // glm4 uses \p{L} and \p{N} (letters and numbers, without combining marks) and \p{N}{1,3}.
         const bool lfm2 = pre_type == "lfm2";
+        const bool glm4 = is_glm4_pre();
         const bool qwen35 = qwen35_unicode_;
-        const auto letter = [lfm2, qwen35](uint32_t c) {
+        const auto letter = [lfm2, glm4, qwen35](uint32_t c) {
+            if (glm4) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                       (c >= 0x80u && gpt4o::code_point_class(c) == 0xD2);
+            }
             if (!lfm2 && !qwen35) return is_unicode_letter_or_mark(c);
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
             if (c < 0x80u) return false;
             const auto cls = gpt4o::code_point_class(c);
             return cls == 0xD2 || (qwen35 && cls == 0xD4);
         };
-        const auto number = [lfm2, qwen35](uint32_t c) {
+        const auto number = [lfm2, glm4, qwen35](uint32_t c) {
+            if (glm4) {
+                return (c >= '0' && c <= '9') || (c >= 0x80u && gpt4o::code_point_class(c) == 0xD1);
+            }
             if (!lfm2 && !qwen35) return is_unicode_number(c);
             return (c >= '0' && c <= '9') || gpt4o::code_point_class(c) == 0xD1;
         };
@@ -2563,7 +2697,7 @@ private:
                 }
                 return;
             }
-            const bool ignore_merges = (pre_type == "minicpm5" || pre_type == "lfm2" || is_tekken_pre());
+            const bool ignore_merges = uses_ignore_merges();
             if (!ignore_merges && seg.size() >= 4096) {
                 // #405 ship-gate winner: adaptive periodic-retry memo (2) on by default;
                 // ARCANE_TOK_SEGMENT_MEMO=0 disables and 1 forces fixed 64-slot memo.

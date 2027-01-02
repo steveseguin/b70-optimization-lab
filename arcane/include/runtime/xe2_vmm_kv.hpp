@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ze_dyn_loader.hpp"
-#include <level_zero/ze_api.h>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include "ze_api_compat.hpp"
 #include <sycl/sycl.hpp>
 
 #include <algorithm>

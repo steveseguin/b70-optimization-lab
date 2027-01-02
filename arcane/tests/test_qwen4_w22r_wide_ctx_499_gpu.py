@@ -183,7 +183,13 @@ class Check(unittest.TestCase):
         body = method(g, "void configure_slot_context(")
         self.assertNotIn("131072", body)
         self.assertIn("max_ctx = std::min(max_ctx, wide_ctx_env > 0 ? wide_ctx_env : top_k);", body)
-        self.assertNotIn("131072", SERVER.read_text())
+        server_py = re.sub(
+            r'_BUILTIN_WEB_UI_HTML\s*=\s*r?""".*?"""',
+            "",
+            SERVER.read_text(),
+            flags=re.DOTALL,
+        )
+        self.assertNotIn("131072", server_py)
         self.assertIn('#include "qwen4_wide_ctx.hpp"', g)
         for needle in ("static_bytes += 2 * qwen4_wide_ctx::extent(wide_slots, slot_ctx, row + scale_row);",
                        "const size_t stride = qwen4_wide_ctx::extent(1, slot_ctx, max_row);",

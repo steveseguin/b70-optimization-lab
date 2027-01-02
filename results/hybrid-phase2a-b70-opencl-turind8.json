@@ -1,0 +1,165 @@
+{
+  "phase": "Hybrid 2a",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "187719b8c9c625eb991c5f34198fc1cc9faeac70",
+  "scope": "Warm IKC q8_0-planar correctness fixture, OpenCL layers [0,5) and CPU layers [5,8).",
+  "models": "Deterministic IKC fixture with FP32 activations and 16-bit BF16 KV storage",
+  "playbook": "no-change(backend-specific pinned allocation bounds and ABI cleanup fixes)",
+  "pci_bdf": "0000:03:00.0",
+  "opencl_global_mem_gib_rounded": 30.3,
+  "opencl": {
+    "loader": "libOpenCL.so.1",
+    "binding": "dlopen + dlsym",
+    "build_time_sdk_dependencies": [],
+    "kernel_standard": "CL1.2"
+  },
+  "live_rc": 0,
+  "journal_fault_delta": 0,
+  "dmesg_fault_delta": null,
+  "run_context": "PCI address, exit code and fault deltas supplied by the live operator. Unprivileged dmesg access was restricted.",
+  "sanitizers": {
+    "asan_ubsan": {
+      "exit_code": 0,
+      "detect_leaks": false,
+      "plugin_or_test_errors": 0
+    },
+    "lsan": {
+      "run": "Pre-fix forward check failed at line 263",
+      "detect_leaks": true,
+      "bytes": 102,
+      "allocations": 3,
+      "direct_bytes": 48,
+      "indirect_bytes": [
+        48,
+        6
+      ],
+      "first_caller_of_malloc": "<unknown module>",
+      "attribution": "Possible ICD or driver-global state during dynamic loading. All three stacks contain PluginRegistry::load_plugin, live and main as callers. No symbolized plugin allocation site. Ownership is unresolved."
+    }
+  },
+  "fp64_limits": {
+    "relative_L2": 0.0001,
+    "max_abs_err": 0.001
+  },
+  "fp32_max_ulp": 0,
+  "measurement": "Host wall clock in ms. Stage 0 includes upload, the ring ends at producer DMA wait completion, stage 1 includes consumption and output. Medians computed independently.",
+  "fixes": {
+    "valid_host_range": "P1 at H=512 iteration 1 on adjacent CL_MEM_ALLOC_HOST_PTR buffers. OpenCL, CUDA and HIP use p >= base && p < end in place of p >= base && p <= end.",
+    "cpu_follow_up": "ref_ikc_cpu_plugin.c:152 still uses p <= end. Unchanged.",
+    "cuda_hip": "Reject device indexes beyond the 64-entry cache and propagate release failures to the host."
+  },
+  "pending_backends": {
+    "ikc_cuda_plugin.cu": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "requires": "nvcc and proprietary NVIDIA driver"
+    },
+    "ikc_hip_plugin.cpp": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "requires": "hipcc and compatible AMD ROCm drivers"
+    }
+  },
+  "evidence_sha256": {
+    "live_results.json": "1c36e42ab9bca200cc36850cba5156ef2f6e90a6982c24533dddaf6ec024d170",
+    "live_lsan1.log": "8c2a944284e24449b0ba9780d2c70a8a4d32e41cb3ca152f6e1f499e35649d7a"
+  },
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "vram_bytes": 32530182144,
+  "warmups": 2,
+  "iterations": 10,
+  "cases": [
+    {
+      "H": 128,
+      "M": 4,
+      "N_layers": 8,
+      "input_scale": 1,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "fp64_oracle": {
+        "relative_L2": 5.1832732665951753e-07,
+        "max_abs_err": 4.3636260130597293e-05,
+        "pass": true
+      },
+      "monolithic_cpu_fp32": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "pass": true
+      },
+      "fp32_byte_exact": true,
+      "kv_snapshot_pass": true,
+      "cancel_pass": true,
+      "teardown_pass": true,
+      "timings": {
+        "stage0_gpu_ms": {
+          "median": 0.039794999999999997,
+          "mean": 0.053629999999999997
+        },
+        "boundary_ring_ms": {
+          "median": 0.0087999999999999988,
+          "mean": 0.010240000000000001
+        },
+        "stage1_cpu_ms": {
+          "median": 4.3843874999999999,
+          "mean": 4.3877915000000005
+        },
+        "total_ms": {
+          "median": 4.4452425,
+          "mean": 4.4516615000000002
+        }
+      },
+      "pass": true
+    },
+    {
+      "H": 512,
+      "M": 8,
+      "N_layers": 8,
+      "input_scale": 0.00390625,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "fp64_oracle": {
+        "relative_L2": 1.1257646155710073e-06,
+        "max_abs_err": 0.00010432588099362761,
+        "pass": true
+      },
+      "monolithic_cpu_fp32": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "pass": true
+      },
+      "fp32_byte_exact": true,
+      "kv_snapshot_pass": true,
+      "cancel_pass": true,
+      "teardown_pass": true,
+      "timings": {
+        "stage0_gpu_ms": {
+          "median": 1.270659,
+          "mean": 1.3026587999999999
+        },
+        "boundary_ring_ms": {
+          "median": 0.016849999999999997,
+          "mean": 0.017097000000000001
+        },
+        "stage1_cpu_ms": {
+          "median": 132.03967699999998,
+          "mean": 132.429598
+        },
+        "total_ms": {
+          "median": 133.65024099999999,
+          "mean": 133.74935379999999
+        }
+      },
+      "pass": true
+    }
+  ],
+  "unloaded": true,
+  "pass": true
+}

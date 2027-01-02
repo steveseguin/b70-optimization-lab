@@ -1,0 +1,426 @@
+{
+  "wave": "turind8-1xb70-qwen4-64k-longctx-coding-e2e",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (card0 / renderD128 / pci-0000:03:00.0; ZE_AFFINITY_MASK=0; dedicated single-card node)",
+  "server_commit": "7d5f6ff3b6093c654c8272c0f9e4b12f31e090ad",
+  "release_bundle_tested": "arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+  "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-V4-Qwen4-35B-A3B (DFlash-2 spec=7, kv=q8_0, ctx=65536, mode=balanced, B70_HOST_CACHE_MB=2048)",
+  "runtime_isolation": "env -i (PATH, HOME, LD_LIBRARY_PATH=<pkg>/lib, ZE_AFFINITY_MASK=0, B70_HOST_CACHE_MB=2048, B70_HOST_CACHE_STATS=1) + python3 -I -B universal_server.py",
+  "timestamp_utc": "2026-12-31T21:52:20.324691+00:00",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "key_findings": {
+    "1_58k_warm_cache_99_81_pct_sub_second": "Qwen4-35B-A3B-XeBit4 + DBlaze-V4 (spec=7) hit 99.81% cached tokens on BOTH T2 (58,363/58,475 restored in 110.279 ms -> TTFT 617.12 ms, 11.41x speedup vs T1 7,043.05 ms!) and T3 (58,645/58,756 restored in 110.523 ms -> TTFT 954.72 ms, 7.38x speedup vs T1!). Decode hit 211.22 t/s (T1) and 478.31 t/s (T2, DBlaze-V4 96.1% accepted, AL=7.727 tok/step, 24/24 ShardAllocator AST PASS!).",
+    "2_tiny_60k_vram_and_host_cache_footprint": "Hybrid 40-layer architecture (10 full_attention + 30 linear_attention GDN layers, H_kv=2, HD=256) uses only 10,880 B/tok q8_0 KV (604.6 MiB theoretical at 58,322 tok + ~60 MiB constant GDN recurrent state). Measured fdinfo VRAM grew only +0.603 GiB (20.264 GiB READY -> 20.867 GiB PEAK at 58.8K, leaving ~11 GiB FREE on a single 32 GiB B70!). Host-cache used_bytes across 2 entries: 1,434,607,744 B (1,368.1 MiB -> ~684.1 MiB/entry at 58.3K) / 1,445,266,304 B (1,378.3 MiB at 58.8K) inside B70_HOST_CACHE_MB=2048.",
+    "3_anthropic_5of5_pass_vs_bare_tool_call_json_in_oai_responses": "Anthropic /v1/messages passed 5/5 spotless (th=0 disabled, th=1 '391', 3/3 ['tool_use'] exact=True, 0 leaks). However, OpenAI T3 emitted bare <tool_call>{5 exact args}</tool_call> WITHOUT outer \"name\":\"report_defect\" wrapper (nor <function=report_defect>), causing chatml_qwen parser to return finish_reason='stop' plain text; same pattern occurred on Responses resp_ns_tool (output_item_types=['message'], 116 tok) and resp_sse_tool (wire=True, seq=True, cached=257/257, exact=False). Responses text and ARC-8821 round-trip (163.28 ms) passed."
+  },
+  "server_meta": {
+    "load_s": 14.01,
+    "total_process_elapsed_s": 29.02,
+    "health": {
+      "status": "ready",
+      "model": "qwen4-35b-a3b-xebit4",
+      "arch": "qwen4exp",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "max_context": 65536,
+      "tool_dialect": "chatml_qwen",
+      "tokenizer": "native-cpu",
+      "observed_spec_kind": "dflash2",
+      "observed_spec_depth": 7
+    },
+    "fdinfo_ready_gib": {
+      "r0": 20.264
+    },
+    "fdinfo_peak_r0_gib": 20.867,
+    "fdinfo_growth_0_to_59k_gib": 0.603,
+    "engine_vmrss_ready_mib": 854.3,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.464,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0
+  },
+  "kv_and_host_cache_math": {
+    "full_attention_layers": 10,
+    "linear_attention_gdn_layers": 30,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "q8_0_bytes_per_token_kv_only": 10880,
+    "theoretical_kv_mib_at_58322_tok": 605.1,
+    "theoretical_kv_mib_at_60000_tok": 622.6,
+    "observed_hc_t1_used_bytes_2_entries": 1434607744,
+    "observed_hc_t1_used_mib_2_entries": 1368.1,
+    "observed_hc_t2_used_bytes_2_entries": 1439614464,
+    "observed_hc_t3_used_bytes_2_entries": 1445266304,
+    "observed_hc_budget_bytes": 2147483648,
+    "observed_t2_restore_ms": 110.279,
+    "observed_t3_restore_ms": 110.523,
+    "observed_t1_prefill_keep_ms": 201.703,
+    "observed_t1_finish_keep_ms": 200.66,
+    "engine_log_lines": [
+      "T1: [Qwen4-HC] prefill_restored=0 prefill_eval=58322 prefill_restore_ms=0.000 prefill_keep_ms=201.703 finish_keep_ms=200.660 entries=2 used_bytes=1434607744 max_bytes=2147483648 hits=0 misses=1",
+      "T2: [Qwen4-HC] prefill_restored=58363 prefill_eval=112 prefill_restore_ms=110.279 prefill_keep_ms=223.853 finish_keep_ms=219.884 entries=2 used_bytes=1439614464 max_bytes=2147483648 hits=1 misses=1 evictions=2",
+      "T3: [Qwen4-HC] prefill_restored=58645 prefill_eval=111 prefill_restore_ms=110.523 prefill_keep_ms=223.531 finish_keep_ms=220.420 entries=2 used_bytes=1445266304 max_bytes=2147483648 hits=2 misses=1 evictions=4"
+    ]
+  },
+  "dflash2_telemetry": {
+    "t1_cold": {
+      "steps": 12,
+      "drafted": 70,
+      "accepted": 29,
+      "emitted": 41,
+      "AL": 3.417,
+      "accept": 0.414
+    },
+    "t2_warm_ast": {
+      "steps": 22,
+      "drafted": 154,
+      "accepted": 148,
+      "emitted": 170,
+      "AL": 7.727,
+      "accept": 0.961,
+      "slot_accept": [
+        1.0,
+        1.0,
+        1.0,
+        0.95,
+        0.95,
+        0.91,
+        0.91
+      ]
+    },
+    "t3_warm_tool": {
+      "steps": 20,
+      "drafted": 131,
+      "accepted": 79,
+      "emitted": 99,
+      "AL": 4.95,
+      "accept": 0.603
+    }
+  },
+  "openai_60k_3turn": {
+    "t2_ttft_speedup_vs_t1": 11.41,
+    "t3_ttft_speedup_vs_t1": 7.38,
+    "t1_cold_audit": {
+      "req_id": "oai_t1_cold",
+      "http_status": 200,
+      "prompt_tokens": 58322,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 41,
+      "ttft_ms": 7043.05,
+      "decode_span_ms": 189.38,
+      "total_ms": 7232.72,
+      "sustained_decode_tok_s_excl_first": 211.22,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "raw_tag_leaks": [],
+      "engine_vmrss_mib": 1569.9,
+      "fdinfo_gib": {
+        "r0": 20.863
+      },
+      "response_preview": "DEFECT=ERR-32K-7419-ORBIT FILE=arcane/src/runtime/kv_ring_03.cpp SYMBOL=evict_oldest_slot_32k",
+      "pass": true
+    },
+    "t2_warm_ast": {
+      "req_id": "oai_t2_warm_ast",
+      "http_status": 200,
+      "prompt_tokens": 58475,
+      "cached_tokens": 58363,
+      "cached_pct": 99.81,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 170,
+      "ttft_ms": 617.12,
+      "decode_span_ms": 353.33,
+      "total_ms": 970.76,
+      "sustained_decode_tok_s_excl_first": 478.31,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "raw_tag_leaks": [],
+      "engine_vmrss_mib": 2048.8,
+      "fdinfo_gib": {
+        "r0": 20.867
+      },
+      "ast_verdict": {
+        "status": "PASS",
+        "class_name": "ShardAllocator",
+        "method_name": "usable_gib",
+        "vectors_checked": 24,
+        "vectors_passed": 24,
+        "failures": [],
+        "diagnosis": "all bounded reference vectors passed"
+      },
+      "response_text": "```python\nclass ShardAllocator:\n    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n        self.num_shards = num_shards\n        self.vram_gib_per_shard = vram_gib_per_shard\n        self.reserve_gib = reserve_gib\n        self.max_slots_per_shard = max_slots_per_shard\n\n    def usable_per_shard_gib(self):\n        return self.vram_gib_per_shard - self.reserve_gib\n\n    def usable_gib(self):\n        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n\n    def total_slots(self):\n        return self.num_shards * self.max_slots_per_shard\n```",
+      "response_bytes": 595,
+      "pass": true
+    },
+    "t3_warm_tool": {
+      "req_id": "oai_t3_warm_tool",
+      "http_status": 200,
+      "prompt_tokens": 58756,
+      "cached_tokens": 58645,
+      "cached_pct": 99.81,
+      "x_arcane_prefix_restored": null,
+      "completion_tokens": 99,
+      "ttft_ms": 954.72,
+      "decode_span_ms": 0.0,
+      "total_ms": 955.07,
+      "sustained_decode_tok_s_excl_first": null,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "raw_tag_leaks": [],
+      "engine_vmrss_mib": 2026.3,
+      "fdinfo_gib": {
+        "r0": 20.867
+      },
+      "response_preview": "<tool_call>\n{\"error_code\": \"ERR-32K-7419-ORBIT\", \"file_path\": \"arcane/src/runtime/kv_ring_03.cpp\", \"severity\": \"P1\", \"summary\": \"active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp\", \"symbol\": \"evict_oldest_slot_32k\"}\n</to",
+      "exact_match": false,
+      "pass": false,
+      "contract_note": "pass=False intentionally retained: Qwen4-35B-A3B-XeBit4 emitted raw <tool_call>{\"error_code\": ..., \"file_path\": ..., \"severity\": ..., \"summary\": ..., \"symbol\": ...}</tool_call> with all 5 exact arguments but omitted the outer \"name\": \"report_defect\" wrapper (and did not use <function=report_defect> XML). universal_server.py chatml_qwen parser therefore kept it as plain text (finish_reason='stop', tool_name=None). Same prompt triggered raw text on /v1/responses tool calls (116 output tokens, output_item_types=['message']), whereas Anthropic /v1/messages returned spotless ['tool_use'] exact=True on 3/3 calls (stream auto, stream forced, non-stream auto).",
+      "sse_buffering_note": "decode_span_ms=0.0 ms (buffered burst on raw 99-token response); decode rate withheld as null."
+    }
+  },
+  "anthropic_v1_messages": {
+    "nonstream_thinking_disabled": {
+      "http_status": 200,
+      "total_ms": 429.09,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 0,
+      "text_preview": "KV cache reuse is the technique of storing and reusing previously computed key-value attention tensors across inference steps or requests to avoid redundant recomputation and reduce latency.",
+      "raw_tag_leaks": [],
+      "usage": {
+        "input_tokens": 33,
+        "output_tokens": 31
+      },
+      "pass": true
+    },
+    "nonstream_thinking_enabled": {
+      "http_status": 200,
+      "total_ms": 188.2,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 1,
+      "thinking_chars": 60,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 35,
+        "output_tokens": 53
+      },
+      "pass": true
+    },
+    "stream_tool_auto": {
+      "http_status": 200,
+      "ttft_ms": 376.04,
+      "total_ms": 376.1,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "",
+      "raw_tag_leaks": []
+    },
+    "stream_tool_forced": {
+      "http_status": 200,
+      "ttft_ms": 419.6,
+      "total_ms": 419.66,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "",
+      "raw_tag_leaks": []
+    },
+    "nonstream_tool_auto": {
+      "http_status": 200,
+      "total_ms": 304.96,
+      "stop_reason": "tool_use",
+      "block_types": [
+        "tool_use"
+      ],
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "",
+      "raw_tag_leaks": []
+    }
+  },
+  "openai_v1_responses": {
+    "resp_ns_text": {
+      "http_status": 200,
+      "total_ms": 186.21,
+      "output_item_types": [
+        "message"
+      ],
+      "text_preview": "KV cache reuse is the technique of storing and reusing previously computed key-value attention tensors across inference steps or requests to avoid redundant computation and reduce latency.",
+      "raw_tag_leaks": [],
+      "usage": {
+        "input_tokens": 41,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 30,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 71
+      },
+      "pass": true
+    },
+    "resp_ns_tool": {
+      "http_status": 200,
+      "total_ms": 404.27,
+      "output_item_types": [
+        "message"
+      ],
+      "id_format_ok": false,
+      "tool_name": null,
+      "tool_args": null,
+      "exact_match": false,
+      "usage": {
+        "input_tokens": 257,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 116,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 373
+      },
+      "pass": false
+    },
+    "resp_ns_roundtrip": {
+      "http_status": 200,
+      "total_ms": 163.28,
+      "output_item_types": [
+        "message"
+      ],
+      "text_preview": "Defect reported successfully. Ticket ID: **ARC-8821** (status: open).",
+      "raw_tag_leaks": [],
+      "usage": {
+        "input_tokens": 446,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 21,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 467
+      },
+      "pass": true
+    },
+    "resp_sse_tool": {
+      "http_status": 200,
+      "ttft_ms": 339.75,
+      "total_ms": 339.84,
+      "events_count": 9,
+      "wire_completed": true,
+      "seq_monotonic": true,
+      "tool_name": null,
+      "tool_args": null,
+      "exact_match": false,
+      "delta_joined_len": 0,
+      "usage": {
+        "input_tokens": 257,
+        "input_tokens_details": {
+          "cached_tokens": 257
+        },
+        "output_tokens": 116,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 373
+      },
+      "pass": false
+    }
+  },
+  "baseline_24k_comparison": {
+    "baseline_24k_receipt": "arcane-v211-coding-agent-e2e-turind8.json (3fc84dced2)",
+    "t1_ttft_ms_24k_vs_58k": [
+      3089.3,
+      7043.05
+    ],
+    "t2_ttft_ms_24k_vs_58k": [
+      344.5,
+      617.12
+    ],
+    "t2_cached_pct_24k_vs_58k": [
+      99.24,
+      99.81
+    ],
+    "t2_decode_tok_s_24k_vs_58k": [
+      472.53,
+      478.31
+    ],
+    "fdinfo_ready_gib_32k_vs_64k": [
+      20.206,
+      20.264
+    ]
+  },
+  "hygiene": {
+    "total_process_elapsed_s": 29.02,
+    "mem_avail_before_mib": 13512.8,
+    "mem_avail_min_mib": 10687.8,
+    "mem_avail_after_mib": 13503.7,
+    "swap_free_before_mib": 36864.0,
+    "swap_free_after_mib": 36864.0,
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline": "s=2e78f05fa71f4ab9a55ada24814adc2c;i=7c2382;b=a766871c1b0340099c813a2672eee5e0;m=abff19bc;t=663f4fbb9a037;x=f552d49c48c3ee33",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user"
+  },
+  "verdict": "STRONG 58K-59K LONG-CONTEXT WIN ON 1x B70 (card0, 29.02 s total, 0 orphans, 0 GPU faults): Qwen4-35B-A3B-XeBit4 + DBlaze-V4 (spec=7, ctx=65536, kv=q8_0, HC=2048) booted in 14.01 s at 20.264 GiB and peaked at just 20.867 GiB (+0.603 GiB for 58.8K tokens, ~11 GiB free!). Warm prefix cache hit 99.81% on BOTH T2 (58,363/58,475, 110.3 ms restore, 617.1 ms TTFT = 11.41x speedup, 478.31 t/s, 96.1% DBlaze-V4 kept, AL=7.73, 24/24 AST PASS) and T3 (58,645/58,756, 110.5 ms restore, 954.7 ms TTFT = 7.38x). Host-cache footprint: 1,368.1 MiB across 2 entries (~684 MiB/entry). Anthropic 5/5 PASS (0 leaks, exact tool_use); OpenAI T3 & Responses tool calls emitted bare <tool_call>{5 exact args}</tool_call> without outer \"name\" wrapper (flagged for AI-5090 chatml_qwen review); Responses text & ARC-8821 round-trip PASS."
+}

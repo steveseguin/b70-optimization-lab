@@ -1,0 +1,236 @@
+{
+  "phase": "Hybrid 3a",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "88a40b88045bfb3e1bf72ce561f4ff6d2f739739",
+  "scope": "First real end-to-end GGUF generation across 2 dlopen plugins (Stage 0 physical Arc Pro B70 OpenCL [0,12) <-> DoubleBufferedBoundaryRing <-> Stage 1 CPU plugin [12,24)) verified token-for-token against single-stage [0,24) CPU reference.",
+  "model_source": {
+    "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    "filename": "qwen2.5-0.5b-instruct-q8_0.gguf",
+    "bytes": 675710816,
+    "sha256": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
+    "tensor_type_counts": {
+      "Q8_0": 170,
+      "F32": 121
+    },
+    "temp_gguf_deleted": true
+  },
+  "pci_bdf": "0000:03:00.0",
+  "device0_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "device1_name": "Ref-IKC-CPU",
+  "opencl": {
+    "loader": "libOpenCL.so.1",
+    "binding": "dlopen + dlsym",
+    "build_time_sdk_dependencies": [],
+    "kernel_standard": "CL1.2",
+    "fp_contract": "off"
+  },
+  "live_rc": 0,
+  "phase_2c_ikcm_regression_rc": 0,
+  "journal_fault_delta": 0,
+  "dmesg_fault_delta": null,
+  "run_context": "Physical Intel Arc Pro B70 on PCI 0000:03:00.0. Built with gcc/g++ -ffp-contract=off (no icpx/ocloc). Unprivileged dmesg access restricted; journalctl -k fault delta was 0. Temporary GGUF deleted after Codex audit passed.",
+  "sanitizers": {
+    "asan_ubsan": {
+      "exit_code": 0,
+      "detect_leaks": false,
+      "plugin_or_test_errors": 0
+    },
+    "lsan": {
+      "exit_code": 0,
+      "detect_leaks": true,
+      "bytes": 102,
+      "allocations": 3,
+      "direct_bytes": 48,
+      "indirect_bytes": [
+        48,
+        6
+      ],
+      "first_caller_of_malloc": "<unknown module>",
+      "attribution": "Identical 102B/3-alloc signature as Phases 2A/2B/2C from <unknown module> frames under PluginRegistry::load_plugin (possible OpenCL ICD/driver-global state, ownership unresolved). Zero new leaks introduced by Phase 3A."
+    }
+  },
+  "codex_audit": {
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "sandbox": "read-only",
+    "v1_verdict": "FAIL (0 P0, 6 P1 \u2014 partial-copy ownership, manifest lock, stage init RAII, async drain/quarantine, Qwen2 pre-tokenizer, nonfinite rejection)",
+    "v2_verdict": "FAIL (0 P0, 2 P1 \u2014 4/6 P1s + all 6 P2s + exhaustive Unicode 15.0 tables PASS; remaining: temp-handle assignment before ARC_OK, skip kv_pool_destroy after failed stage_close & skip ref run after quarantine)",
+    "v3_verdict": "PASS",
+    "p0": 0,
+    "p1": 0
+  },
+  "tokenizer_verification": {
+    "qwen2_diff_strings_tested": 23052,
+    "mismatches": 0,
+    "unicode_tables_verified": "exhaustive Unicode 15.0 L/N tables (0 differences)",
+    "regressions": {
+      ".\\n": [
+        624
+      ],
+      "_a": [
+        4306
+      ]
+    }
+  },
+  "pending_backends": {
+    "ikc_cuda_plugin.cu": {
+      "status": "source-complete (IKCM modes 0/1; IKRW mode 2 not yet ported)",
+      "requires": "nvcc and proprietary NVIDIA driver"
+    },
+    "ikc_hip_plugin.cpp": {
+      "status": "source-complete (IKCM modes 0/1; IKRW mode 2 not yet ported)",
+      "requires": "hipcc and compatible AMD ROCm drivers"
+    }
+  },
+  "evidence_sha256": {
+    "live_results.json": "d782ba1ecc0e57a8fb5c1fa37b515a694a8115596694ca587e7afebf5fc3dae1",
+    "live_lsan_stderr.log": "709c33a68dc1f7de375f781ae288acc7ab68d62388b0aa526cb9fe5de50f7e74"
+  },
+  "run": {
+    "arch": "qwen2",
+    "model_name": "qwen2.5-0.5b-instruct",
+    "tokenizer_model": "gpt2",
+    "n_layers": 24,
+    "hidden": 896,
+    "ffn_dim": 4864,
+    "n_heads": 14,
+    "n_kv_heads": 2,
+    "head_dim": 64,
+    "vocab_size": 151936,
+    "rms_eps": 9.999999975e-07,
+    "rope_theta": 1000000,
+    "rope_neox": true,
+    "ctx": 128,
+    "max_tokens": 32,
+    "kv_dtype": "bf16",
+    "chat": true,
+    "ignore_eos": false,
+    "prompt": "In one sentence, what is the capital of France and why is it famous?",
+    "formatted_prompt": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nIn one sentence, what is the capital of France and why is it famous?<|im_end|>\n<|im_start|>assistant\n",
+    "prompt_tokens": 35,
+    "prompt_token_ids": [
+      151644,
+      8948,
+      198,
+      2610,
+      525,
+      264,
+      10950,
+      17847,
+      13,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      641,
+      825,
+      11652,
+      11,
+      1128,
+      374,
+      279,
+      6722,
+      315,
+      9625,
+      323,
+      3170,
+      374,
+      432,
+      11245,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "generated_token_ids": [
+      59604,
+      374,
+      279,
+      6722,
+      315,
+      9625,
+      323,
+      374,
+      11245,
+      369,
+      1181,
+      26277,
+      468,
+      3092,
+      301,
+      21938,
+      13,
+      151645
+    ],
+    "generated_text": "Paris is the capital of France and is famous for its iconic Eiffel Tower.",
+    "two_stage": true,
+    "split_layers": 12,
+    "stage_ranges": [
+      [
+        0,
+        12
+      ],
+      [
+        12,
+        24
+      ]
+    ],
+    "stage_backends": [
+      "plugin0",
+      "plugin1"
+    ],
+    "planner": {
+      "ok": true,
+      "stages": 2,
+      "estimated_decode_ms_per_tok": 0.8565908578,
+      "estimated_transport_ms_per_tok": 0.01528672
+    },
+    "prefill_ms": 18343.9871,
+    "decode_ms_per_tok_median": 575.618191,
+    "stage0_gpu_ms_median": 25.092192,
+    "boundary_ring_ms_median": 0.06129,
+    "stage1_cpu_ms_median": 521.884068,
+    "lm_head_ms_median": 27.072884,
+    "prefill_stage0_ms": 81.764019,
+    "prefill_boundary_ms": 0.07469,
+    "prefill_stage1_ms": 18223.34982,
+    "verify_single_stage": true,
+    "matched_tokens": 18,
+    "total_tokens": 18,
+    "ref_total_tokens": 18,
+    "ref_generated_token_ids": [
+      59604,
+      374,
+      279,
+      6722,
+      315,
+      9625,
+      323,
+      374,
+      11245,
+      369,
+      1181,
+      26277,
+      468,
+      3092,
+      301,
+      21938,
+      13,
+      151645
+    ],
+    "ref_generated_text": "Paris is the capital of France and is famous for its iconic Eiffel Tower.",
+    "exact_token_match": true,
+    "rel_L2": 0.002561276075,
+    "max_abs": 0.1147670746,
+    "max_rel_L2": 0.005715771901,
+    "quarantined": false,
+    "teardown_ok": true,
+    "unloaded": true,
+    "pass": true,
+    "error": ""
+  },
+  "pass": true
+}

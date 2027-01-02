@@ -45,6 +45,15 @@
 
 namespace b70 {
 
+// Accept GGUF tensors padded with trailing singleton dimensions (e.g. Ajax-9B writes n_dims=4 [..., 1, 1]).
+inline bool q35_match_dims(const TensorInfo& t, uint32_t want) noexcept {
+    if (t.n_dims < want || t.n_dims > 4) return false;
+    for (uint32_t d = want; d < t.n_dims; ++d) {
+        if (t.ne[d] != 1) return false;
+    }
+    return true;
+}
+
 inline void launch_scale_inplace(sycl::queue& q, float* weights, size_t count, float scale) {
     prof_emit(q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { weights[i[0]] *= scale; }));
 }
@@ -165,7 +174,7 @@ public:
         w.n_experts = 1;
         w.row_bytes = ggml_row_bytes(w.type, parts.front()->ne[0]);
         for (const TensorInfo* p : parts) {
-            if (p->type != w.type || p->n_dims != 2 || p->ne[0] != parts.front()->ne[0] ||
+            if (p->type != w.type || !q35_match_dims(*p, 2) || p->ne[0] != parts.front()->ne[0] ||
                 p->nbytes != w.row_bytes * static_cast<size_t>(p->ne[1]))
                 fail("stacked weights differ in type or shape");
             w.N += static_cast<int>(p->ne[1]);
@@ -206,7 +215,7 @@ private:
             const TensorInfo* ti = g.find(pre + name);
             if (!ti) fail("missing tensor " + pre + name + " (is this the MTP GGUF for this target?)");
             const unsigned dims = ne2 ? 3 : ne1 ? 2 : 1;
-            if (ti->n_dims != dims || ti->ne[0] != static_cast<uint64_t>(ne0) ||
+            if (!q35_match_dims(*ti, dims) || ti->ne[0] != static_cast<uint64_t>(ne0) ||
                 (ne1 && ti->ne[1] != static_cast<uint64_t>(ne1)) ||
                 (ne2 && ti->ne[2] != static_cast<uint64_t>(ne2)))
                 fail("tensor " + pre + name + " has unexpected shape");
@@ -224,8 +233,8 @@ private:
         const TensorInfo& o = need("attn_output.weight", qd, E);
         const TensorInfo* qn = g.find(pre + "attn_q_norm.weight");
         const TensorInfo* kn = g.find(pre + "attn_k_norm.weight");
-        if (qn && (qn->n_dims != 1 || qn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_q_norm shape");
-        if (kn && (kn->n_dims != 1 || kn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_k_norm shape");
+        if (qn && (!q35_match_dims(*qn, 1) || qn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_q_norm shape");
+        if (kn && (!q35_match_dims(*kn, 1) || kn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_k_norm shape");
 
         const size_t before = dev.total_vram_bytes;
         std::vector<uint8_t> stage(16u * 1024u * 1024u);

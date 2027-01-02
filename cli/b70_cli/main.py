@@ -59,9 +59,30 @@ from .planner import (
     parse_ctx_size,
     pick_free_port,
     start_worker,
+    validate_lora_args,
     validate_ple,
     stop_worker,
 )
+
+
+def _cli_cmd_name() -> str:
+    """Return the user-facing CLI launcher name (e.g. b70-cli.cmd on Win11 portable ZIP)."""
+    return (os.environ.get("B70_CLI_NAME") or "").strip() or "b70"
+
+
+def _utf8_or_ascii(text: str, fallback: str) -> str:
+    """Use ASCII fallback when stdout cannot safely carry non-ASCII text on Windows."""
+    enc = getattr(sys.stdout, "encoding", None)
+    if not enc:
+        return text
+    try:
+        text.encode(enc)
+    except (LookupError, UnicodeEncodeError):
+        return fallback
+    norm = enc.lower().replace("-", "").replace("_", "")
+    if WINDOWS and norm not in ("utf8", "utf16", "utf16le", "utf16be", "utf32"):
+        return fallback
+    return text
 
 
 def _fmt_gb(n: int) -> str:
@@ -160,6 +181,19 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (.gguf or .gguf_file) for DeepSeek-V4.1 or Qwen4.")
+    p.add_argument(
+        "--lora",
+        action="append",
+        default=[],
+        metavar="PATH[:SCALE]",
+        help="GGUF LoRA adapter PATH with optional scale (repeatable; stacks in given order, "
+             "default scale 1.0). Single-card qwen35/qwen35moe on b70-universal only.",
+    )
+    p.add_argument(
+        "--no-lora",
+        action="store_true",
+        help="Disable automatic attachment of a model's declared LoRA adapter.",
+    )
     p.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                    help="Choose a Qwen4 DFlash-2 drafter by name or local directory (1..8 slots).")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
@@ -333,6 +367,8 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
         ple=normalize_ple(getattr(args, "ple", None)),
+        lora=validate_lora_args(getattr(args, "lora", None)),
+        use_lora=not bool(getattr(args, "no_lora", False)),
         draft=normalize_draft(getattr(args, "draft", None)),
         dflash=qwen4_dflash_key(dflash) or normalize_dflash_dir(dflash),
         dflash_spec=getattr(args, "dflash_spec", None),
@@ -364,12 +400,14 @@ def _is_local_model_path(query: str) -> bool:
 
 def _model_download_size(entry: ModelEntry, *, include_drafter: bool = True,
                          include_vision: bool = False, include_audio: bool = False,
-                         include_tts: bool = False, ple_override: str | None = None,
+                         include_tts: bool = False, include_lora: bool = True,
+                         ple_override: str | None = None,
                          dflash: str | None = None) -> str:
     # Cold selection only, not remaining bytes: engine archives, cache reuse and staging are separate.
     files = list(selected_model_files(entry, include_drafter=include_drafter,
                                       include_vision=include_vision, include_audio=include_audio,
-                                      include_tts=include_tts, ple_override=ple_override, dflash=dflash))
+                                      include_tts=include_tts, include_lora=include_lora,
+                                      ple_override=ple_override, dflash=dflash))
     if not files or any(spec.bytes_size <= 0 for spec in files):
         return "unknown size"
     return f"{sum(spec.bytes_size for spec in files) / 1024**3:.1f} GiB"
@@ -391,6 +429,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         return entry
     dflash = opts.dflash if opts is not None else None
     include_drafter = opts.use_drafter if opts is not None else True
+    include_lora = opts.use_lora if opts is not None else True
     include_omni = bool(opts is not None and opts.use_omni)
     include_vision = bool(opts is not None and (opts.use_vision is True or include_omni))
     include_audio = include_omni
@@ -405,16 +444,19 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         size_str = _model_download_size(
             entry, include_drafter=include_drafter,
             include_vision=include_vision, include_audio=include_audio,
-            include_tts=include_tts, ple_override=ple, dflash=dflash,
+            include_tts=include_tts, include_lora=include_lora,
+            ple_override=ple, dflash=dflash,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             message = f"Model '{entry.id}' is not installed locally ({size_str}). "
             if embedded_mtp:
                 # pull has no flag for the embedded MTP runtime check.
                 raise FileNotFoundError(message + "Rerun the original command with --yes to download automatically.")
-            cmd_parts = ["b70", "pull", entry.id]
+            cmd_parts = [_cli_cmd_name(), "pull", entry.id]
             if not include_drafter:
                 cmd_parts.append("--no-drafter")
+            if not include_lora:
+                cmd_parts.append("--no-lora")
             if dflash:
                 cmd_parts.extend(["--dflash", dflash])
             if include_omni:
@@ -441,6 +483,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         extra["include_audio"] = True
     if include_tts:
         extra["include_tts"] = True
+    if not include_lora:
+        extra["include_lora"] = False
     return pull_model(
         entry,
         include_drafter=include_drafter,
@@ -554,8 +598,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Daemon status requests also use run_doctor().
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
+    doc_dict = report_to_dict(rep, verbose=bool(getattr(args, "verbose", False)))
     if args.json:
-        print(json.dumps(report_to_dict(rep), indent=2))
+        print(json.dumps(doc_dict, indent=2))
         return 0
     print(f"b70 v{__version__} — System & Hardware Doctor")
     print("=" * 56)
@@ -563,7 +608,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if not WINDOWS:
         print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
-    hc_env = report_to_dict(rep)["host_cache_env"]
+    hc_env = doc_dict["host_cache_env"]
     print(f"Host Cache    : B70_HOST_CACHE_MB={hc_env['b70_host_cache_mb'] or 'default (1024 MiB)'} | Inkling {hc_env['inkling_effective_knob']}: {hc_env['inkling_effective_summary']}")
     if rep.swap_free_gib is None or rep.swap_total_gib is None:
         print("Host swap     : unknown")
@@ -625,6 +670,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("\nSuggested Fixes:")
         for f in rep.fixes:
             print(f"  $ {f}")
+    checks_v2 = doc_dict.get("checks_v2") or []
+    flagged_v2 = [c for c in checks_v2 if c.get("status") in ("warn", "fail")]
+    if flagged_v2:
+        print("\nDoctor v2 Checks:")
+        for c in flagged_v2:
+            print(f"  [{c['status']}] {c['id']}: {c['summary']}")
+            if c.get("remediation"):
+                print(f"      -> {c['remediation']}")
     return 0
 
 
@@ -661,7 +714,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     for e in t2:
         status = f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path else "[not downloaded]"
         print(f"  {e.id:<26} {status:<20} arch={e.architecture}  engine={e.engine}")
-    print("\nTip: Run any local GGUF directly with: b70 run /path/to/model.gguf")
+    print(f"\nTip: Run any local GGUF directly with: {_cli_cmd_name()} run /path/to/model.gguf")
     return 0
 
 
@@ -684,12 +737,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
             if WINDOWS:
                 escaped = str(path.resolve()).replace("'", "''")
                 print(f"  $env:B70_ENGINE_DIR = '{escaped}'")
-                print("  b70 serve inkling-2-mini")
+                print(f"  {_cli_cmd_name()} serve inkling-2-mini")
             else:
-                print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} b70 serve inkling-2-mini")
+                print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} {_cli_cmd_name()} serve inkling-2-mini")
         return 0
     if not args.model:
-        raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
+        raise SystemExit(f"Specify a model id (e.g. '{_cli_cmd_name()} pull inkling-2-mini') or pass --engine-only")
     entry = resolve_model(args.model)
     ple = validate_ple(entry, getattr(args, "ple", None)) if getattr(args, "ple", None) is not None else None
     extra = {"ple_override": ple} if ple is not None else {}
@@ -700,6 +753,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         extra["include_audio"] = True
     if getattr(args, "tts", False) or omni:
         extra["include_tts"] = True
+    if getattr(args, "no_lora", False):
+        extra["include_lora"] = False
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
@@ -709,6 +764,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
         **extra,
     )
     print(f"Ready: {entry.id} -> {entry.local_path}")
+    print(f"Try: {_cli_cmd_name()} run {entry.id}")
     if entry.architecture == "muse-glimmer" and not args.no_drafter and entry.drafter_path:
         flag = ["--draft", str(entry.drafter_path)]
         print("To enable DFlash-2, add " + (subprocess.list2cmdline(flag) if WINDOWS else shlex.join(flag)))
@@ -828,7 +884,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.port is None:
         port = load_config()["default_port"]
         if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
+            raise ValueError(
+                f"default_port must be an integer from 1 to 65535; fix it with {_cli_cmd_name()} config set default_port <port>."
+            )
         args.port = port
 
     if getattr(args, "spec", None) is not None and not args.model:
@@ -839,6 +897,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ple = normalize_ple(getattr(args, "ple", None))
     if ple is not None and not args.model:
         raise ValueError("--ple requires an initial model for serve")
+    lora_specs = validate_lora_args(getattr(args, "lora", None))
+    use_lora = not bool(getattr(args, "no_lora", False))
+    if not use_lora and lora_specs:
+        raise ValueError("--lora cannot be combined with --no-lora; pass only one")
+    if lora_specs and not args.model:
+        raise ValueError("--lora requires an initial model for serve")
+    if not use_lora and not args.model:
+        raise ValueError("--no-lora requires an initial model for serve")
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
@@ -918,6 +984,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
+            "use_lora": opts.use_lora,
+            **({"lora": lora_specs} if lora_specs else {}),
             **dsv41_opts,
             **http_options,
         }
@@ -954,6 +1022,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if ple is not None:
             cmd.extend(["--ple", ple])
+        if not use_lora:
+            cmd.append("--no-lora")
+        for lora_spec in lora_specs:
+            cmd.extend(["--lora", lora_spec])
         if draft is not None:
             cmd.extend(["--draft", draft])
         if initial_load and initial_load["dflash"] is not None:
@@ -1069,11 +1141,15 @@ def cmd_switch(args: argparse.Namespace) -> int:
     url = _daemon_url(args.port)
     dflash = getattr(args, "dflash", None)
     dflash_key = qwen4_dflash_key(dflash)
+    lora_specs = validate_lora_args(getattr(args, "lora", None))
     model_arg = args.model
     # Named drafters and their targets belong to the daemon's model search roots.
     model_path = Path(model_arg).expanduser()
     if model_path.exists() and (not dflash_key or not model_path.is_absolute()):
         model_arg = str(model_path.resolve())
+    use_lora = not bool(getattr(args, "no_lora", False))
+    if not use_lora and lora_specs:
+        raise ValueError("--lora cannot be combined with --no-lora; pass only one")
     payload = {
         "model": model_arg,
         "slot": getattr(args, "alias", None),
@@ -1117,6 +1193,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
         "video_audio": bool(getattr(args, "video_audio", False)),
+        "use_lora": use_lora,
+        **({"lora": lora_specs} if lora_specs else {}),
         **deepseek41_options(args),
         **_http_options(args),
     }
@@ -1486,7 +1564,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     info["model"] = entry_to_dict(entry)
     cards = ",".join(map(str, info["cards"]))
     target = str(Path(args.model).expanduser().absolute()) if _is_local_model_path(args.model) else args.model
-    cmd = ["b70", "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
+    cmd = [_cli_cmd_name(), "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
     cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
     if ple is not None or entry.ple_path:
         cmd.extend(["--ple", ple or entry.ple_path])
@@ -1513,7 +1591,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"  {entry.architecture} | {info['backend']} | {entry.local_path or 'catalog only'}")
     print(f"  Context       {info['ctx']:,} tokens | requested mode {args.mode}")
     print(f"  Recommended   {info['recommended_cards'] or 'no supported'} {info['gpu_profile'].upper()} card(s)")
-    print(f"  VRAM estimate per rank ({info['rank_count']} × {gib(info['capacity_per_rank_gib'])}"
+    mul = _utf8_or_ascii("×", "x")
+    print(f"  VRAM estimate per rank ({info['rank_count']} {mul} {gib(info['capacity_per_rank_gib'])}"
           + (f", cards {cards}" if cards else "") + ")")
     print(f"    Budget      {gib(info['safe_budget_per_rank_gib'])} after reserve")
     print(f"    Weights     {gib(info['weights_per_rank_gib'])}")
@@ -2057,6 +2136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Inspect host memory, B70 GPUs, PCIe BARs, runtime libraries and tools.")
     p_doc.add_argument("--fix", action="store_true", help="Create a Python environment for legacy Inkling if needed.")
     p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doc.add_argument("--verbose", action="store_true", help="Include full DLL export symbol lists in doctor --json.")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_list = sub.add_parser("list", help="List B70-optimized Tier-1 models and discovered local GGUF models.")
@@ -2085,6 +2165,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
     p_pull.add_argument("--models-dir", default=None, help="Destination directory for models.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
+    p_pull.add_argument("--no-lora", action="store_true", help="Skip downloading the model's declared LoRA adapter.")
     p_pull.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                         help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
@@ -2239,6 +2320,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf) and getattr(stream, "isatty", lambda: False)():
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except (OSError, ValueError, AttributeError):
+                    pass
     parser = build_parser()
     args = parser.parse_args(argv)
     engine = getattr(args, "engine", None)

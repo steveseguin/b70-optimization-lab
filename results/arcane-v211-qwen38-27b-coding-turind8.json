@@ -1,0 +1,230 @@
+{
+  "wave": "turind8-qwen38-27b-v211-coding-e2e",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (physical Card 4 / 0000:a3:00.0 isolated via ZE_AFFINITY_MASK=4; cards 0..3,5 untouched)",
+  "release_bundle_tested": "arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+  "model": "Qwen3.8-27B-Q4_K_M.gguf (plain, no MTP, 18 GiB NVMe; arch=qwen35, L=64, E=5120, H=24/4, HD=256, V=248320)",
+  "config": "Shipped arcane-v2.11-universal universal_server.py + bin/arcane under clean env -i (ZE_AFFINITY_MASK=4, LD_LIBRARY_PATH=<pkg>/lib, B70_HOST_CACHE_MB=1024, B70_HOST_CACHE_STATS=1), --ctx 32768 --kv q8_0 --mode balanced",
+  "timestamp_utc": "2026-12-31T16:42:54.528985+00:00",
+  "head_commit": "4ed8b48397ac56ada90023ec35ff2304b819e5fb",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "key_findings": {
+    "1_dense_24k_kv_exceeds_1024mb_host_cache": "Qwen3.8-27B is a 64-layer full-attention dense model (gdn_stack=0 layers). Exact 23,726-token q8_0 KV size is 64*4*256*2*23726*(34/32) = 3151.1 MiB (3.08 GiB) \u2014 3.08x larger than B70_HOST_CACHE_MB=1024! Result: cached=0 (0.0%) on T2/T3 even though Host prefix cache logged enabled. Set B70_HOST_CACHE_MB>=4096 for 24K+ warm cache on Qwen3.8-27B.",
+    "2_auto_vs_forced_tool_choice_empty_args": "Anthropic /v1/messages returned clean ['tool_use'] blocks with ZERO stray '</think>' tags on all 3 tool tests, but BOTH unforced auto calls (stream + non-stream) and OpenAI T3 (auto) returned report_defect with empty args={} \u2014 whereas forced tool_choice returned exact verbatim 5 args! Flagged for AI-5090 / Desktop preset review.",
+    "3_head_to_head_vs_qwen4_xebit4_24k_card4": "Compared directly against Qwen4-35B-A3B-XeBit4 + DBlaze-V4 (4ed8b48397) on the same Card 4 and B70_HOST_CACHE_MB=1024: Qwen4 hit 99.24% cached, 344.5 ms T2 TTFT (8.97x), 472.53 t/s decode, and 24/24 AST + exact report_defect; dense plain Qwen3.8-27B hit 0% cached (3.08 GiB KV > 1 GiB cap), 81.7-85.9 s TTFT, 17.17-17.38 t/s decode, and 24/24 AST PASS."
+  },
+  "server_meta": {
+    "load_s": 9.63,
+    "total_process_elapsed_s": 288.49,
+    "health_summary": {
+      "status": "ready",
+      "model": "qwen3.8-27b-q4_k_m",
+      "arch": "qwen35",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "max_context": 32768,
+      "tool_dialect": "chatml_qwen",
+      "tokenizer": "native-cpu"
+    },
+    "fdinfo_ready_gib": {
+      "r4": 19.153
+    },
+    "fdinfo_ready_total_gib": 19.153,
+    "mem_avail_before_mib": 5891.3,
+    "mem_avail_min_mib": 4175.7,
+    "mem_avail_after_mib": 7281.9,
+    "swap_free_before_mib": 22256.7,
+    "swap_free_after_mib": 22256.7,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.464,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0
+  },
+  "anthropic_v1_messages_claude_code": {
+    "nonstream_thinking_disabled": {
+      "http_status": 200,
+      "total_ms": 1503.19,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 0,
+      "text_preview": "KV cache reuse is a technique in large language model inference that stores and reuses previously computed key and value tensors to avoid redundant calculations during the generation of new tokens.",
+      "usage": {
+        "input_tokens": 22,
+        "output_tokens": 33
+      },
+      "pass": true
+    },
+    "nonstream_thinking_enabled": {
+      "http_status": 200,
+      "total_ms": 1807.98,
+      "stop_reason": "end_turn",
+      "thinking_blocks": 1,
+      "thinking_chars": 44,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 23,
+        "output_tokens": 41
+      },
+      "pass": true
+    },
+    "stream_tool_auto": {
+      "http_status": 200,
+      "ttft_ms": 1074.15,
+      "total_ms": 1985.28,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {},
+      "exact_match": false,
+      "raw_text_preview": ""
+    },
+    "stream_tool_forced": {
+      "http_status": 200,
+      "ttft_ms": 1050.23,
+      "total_ms": 6621.1,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": ""
+    },
+    "nonstream_tool_auto": {
+      "http_status": 200,
+      "total_ms": 912.62,
+      "stop_reason": "tool_use",
+      "block_types": [
+        "tool_use"
+      ],
+      "tool_name": "report_defect",
+      "tool_input": {},
+      "exact_match": false,
+      "raw_text_preview": ""
+    }
+  },
+  "openai_v1_chat_completions_24k": {
+    "t2_ttft_speedup_vs_t1": 0.98,
+    "t3_ttft_speedup_vs_t1": 0.95,
+    "t1_cold_audit": {
+      "req_id": "oai_t1_cold",
+      "http_status": 200,
+      "prompt_tokens": 23726,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": "0",
+      "completion_tokens": 41,
+      "ttft_ms": 81720.03,
+      "decode_span_ms": 2328.98,
+      "total_ms": 84049.01,
+      "sustained_decode_tok_s_excl_first": 17.17,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "pass": true,
+      "response_preview": "DEFECT=ERR-32K-7419-ORBIT FILE=arcane/src/runtime/kv_ring_03.cpp SYMBOL=evict_oldest_slot_32k"
+    },
+    "t2_warm_ast": {
+      "req_id": "oai_t2_warm_ast",
+      "http_status": 200,
+      "prompt_tokens": 23951,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": "0",
+      "completion_tokens": 170,
+      "ttft_ms": 83317.59,
+      "decode_span_ms": 9723.02,
+      "total_ms": 93040.61,
+      "sustained_decode_tok_s_excl_first": 17.38,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "ast_verdict": {
+        "status": "PASS",
+        "class_name": "ShardAllocator",
+        "method_name": "usable_gib",
+        "vectors_checked": 24,
+        "vectors_passed": 24,
+        "failures": [],
+        "diagnosis": "all bounded reference vectors passed"
+      },
+      "pass": true,
+      "response_text": "```python\nclass ShardAllocator:\n    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n        self.num_shards = num_shards\n        self.vram_gib_per_shard = vram_gib_per_shard\n        self.reserve_gib = reserve_gib\n        self.max_slots_per_shard = max_slots_per_shard\n\n    def usable_per_shard_gib(self):\n        return self.vram_gib_per_shard - self.reserve_gib\n\n    def usable_gib(self):\n        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n\n    def total_slots(self):\n        return self.num_shards * self.max_slots_per_shard\n```",
+      "response_bytes": 595
+    },
+    "t3_warm_tool": {
+      "req_id": "oai_t3_warm_tool",
+      "http_status": 200,
+      "prompt_tokens": 24243,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": "0",
+      "completion_tokens": 21,
+      "ttft_ms": 85889.29,
+      "decode_span_ms": 57.23,
+      "total_ms": 85946.52,
+      "sustained_decode_tok_s_excl_first": null,
+      "finish_reason": "tool_calls",
+      "reasoning_chars": 0,
+      "tool_name": "report_defect",
+      "tool_args": {},
+      "pass": false,
+      "response_preview": "",
+      "buffered_tool_call_note": "SSE emitted the short 21-token empty-arg tool_calls block in a buffered burst (decode_span_ms=57.23 ms vs 17.17-17.38 t/s true dense decode); decode rate withheld.",
+      "requested_tool_contract": {
+        "name": "report_defect",
+        "args": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        }
+      },
+      "contract_note": "pass=False intentionally retained: under auto tool_choice, Qwen3.8-27B emitted tool_name='report_defect' with empty tool_args={} (ct=21). Same empty input={} occurred on unforced Anthropic /v1/messages auto calls, while forced tool_choice returned exact verbatim 5 args."
+    }
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 7281.9,
+    "swap_free_after_mib": 22256.7
+  },
+  "verdict": "COMPLETE SHIPPED-v2.11 CARD-4 E2E ON DENSE Qwen3.8-27B-Q4_K_M (9.63 s load, 19.153 GiB VRAM, 0 faults): Anthropic /v1/messages thinking-off (1.50 s) & thinking-on (1.81 s, '391') PASS, forced stream tool_use PASS (1.05 s, exact 5 args, clean ['tool_use']); unforced auto tool calls returned empty args={} on both Anthropic (stream + non-stream) and OpenAI T3. OpenAI 24K T1/T2 passed (rsn=0, 24/24 AST PASS, 17.17/17.38 t/s dense decode, 81.7/83.3 s TTFT) with 0% prefix-cache hits because 64-layer dense 24K q8_0 KV (3151.1 MiB) exceeds B70_HOST_CACHE_MB=1024. SIGTERM 0.464 s rc=0, 0 orphans, mem_min=4,175.7 MiB, journal_fault_delta=0."
+}

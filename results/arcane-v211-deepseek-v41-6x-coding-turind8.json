@@ -1,0 +1,438 @@
+{
+  "wave": "turind8-deepseek-v41-6x-v211-coding-e2e",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "6x Intel Arc Pro B70 32 GiB EP6 (0000:03:00.0, 23:00.0, 43:00.0, 83:00.0, a3:00.0, e3:00.0; p2p_edges=30/30)",
+  "provenance": {
+    "universal_server_source": "arcane/serve/universal_server.py @ origin/main 906b552163 (Wave HD, python3 -B, tested at HEAD 173db7d89)",
+    "engine_bundle": "shipped arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+    "env_mode": "clean env -i (LD_LIBRARY_PATH=<pkg>/lib, B70_HOST_CACHE_MB=1024, B70_HOST_CACHE_STATS=1, B70_DSV41_VRAM_LOG=1)",
+    "model": "DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS + engram MXFP8 + DSpark Q8_0 (spec=5, ctx=65536, kv=fp4, mode=balanced, tool_dialect=deepseek_dsml)"
+  },
+  "timestamp_utc": "2026-12-31T17:20:10.474953+00:00",
+  "head_commit": "173db7d8999c85664ce75b2d43944baf6065edf1",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "checks_passed": 13,
+  "checks_total": 13,
+  "ep6_placement_and_dspark": {
+    "blocks": "0-7|8-13|14-19|20-27|28-31|32-39",
+    "experts": "64/64/64/64/64/64",
+    "dspark_experts": "22/22/21/21/21/21",
+    "p2p_edges": "30/30",
+    "vram_engine_gib": 166.7,
+    "vram_fdinfo_gib": {
+      "r0": 28.049,
+      "r1": 27.506,
+      "r2": 27.635,
+      "r3": 27.802,
+      "r4": 27.6,
+      "r5": 28.661
+    },
+    "vram_fdinfo_total_gib": 167.253,
+    "dspark_stats": {
+      "verify_steps": 252,
+      "drafted": 1290,
+      "accepted": 1110,
+      "accepted_pct": 86.0,
+      "tokens_per_step": 5.4,
+      "empty_drafts": 0,
+      "draft_s": 0.85,
+      "verify_s": 8.6,
+      "inject_rows": 2313,
+      "inject_s": 0.012
+    }
+  },
+  "key_findings": {
+    "1_perfect_13_of_13_all_3_coding_apis": "13/13 PASS across ALL 3 coding-agent APIs on 6x B70 DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS + DSpark(k=5): Claude Code /v1/messages 5/5 PASS (thinking off/on + 3/3 exact 5-arg tool_use), Codex /v1/responses 5/5 PASS (plain text, reasoning_tokens=14 '391', fc_*/call_* exact 5 args, ARC-8821 round-trip w/ cached=542, 2.70 ms TTFT SSE tool_call), OpenCode/Cursor /v1/chat/completions 22K 3/3 PASS (24/24 AST PASS + exact report_defect).",
+    "2_39_74x_warm_cache_speedup_and_155_tok_s": "With B70_HOST_CACHE_MB=1024 and kv=fp4 MLA: T1 cold (21,600 tok) 6,085.1 ms / 123.66 t/s -> T2 warm (21,822 tok) 153.1 ms (39.74x!, 99.17% cached) / 149.94 t/s / 24/24 AST PASS -> T3 warm (22,107 tok) 157.3 ms (38.68x!, 99.50% cached) / 155.19 t/s / exact report_defect. DSpark k=5 hit 86.0% acceptance (1,110/1,290 drafted, 5.40 tokens/step, 0 empty drafts).",
+    "3_minor_cosmetic_whitespace_note": "Streaming DSML tool calls (anth stream_auto/forced and oai T3) emitted a harmless '\\n\\n' text prefix ahead of tool_use / tool_calls; non-stream anth/nonstream_auto and Codex resp/ns_tool were spotless ['tool_use'] / ['function_call']."
+  },
+  "server_meta": {
+    "load_s": 47.05,
+    "total_process_elapsed_s": 69.33,
+    "health_summary": {
+      "status": "ready",
+      "model": "deepseek-v4.1-flash-1214",
+      "arch": "deepseek41",
+      "mode": "balanced",
+      "kv": "fp4",
+      "max_context": 65536,
+      "tool_dialect": "deepseek_dsml",
+      "tokenizer": "native-cpu",
+      "observed_spec_kind": "dspark",
+      "observed_spec_depth": 5
+    },
+    "fdinfo_ready_gib": {
+      "r0": 28.049,
+      "r1": 27.506,
+      "r2": 27.635,
+      "r3": 27.802,
+      "r4": 27.6,
+      "r5": 28.661
+    },
+    "fdinfo_ready_total_gib": 167.253,
+    "mem_avail_before_mib": 3930.6,
+    "mem_avail_min_mib": 1673.6,
+    "mem_avail_after_mib": 7552.5,
+    "swap_free_before_mib": 22256.3,
+    "swap_free_after_mib": 19105.5,
+    "sigterm": {
+      "sigterm_to_exit_s": 1.215,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0
+  },
+  "anthropic_v1_messages_claude_code": {
+    "nonstream_thinking_disabled": {
+      "http_status": 200,
+      "total_ms": 1528.74,
+      "stop_reason": "end_turn",
+      "block_types": [
+        "text"
+      ],
+      "thinking_blocks": 0,
+      "thinking_chars": 0,
+      "text_preview": "KV cache reuse is the practice of retaining a model's previously computed key-value attention tensors so subsequent requests or tokens can skip recomputing them.",
+      "usage": {
+        "input_tokens": 14,
+        "output_tokens": 30
+      },
+      "pass": true
+    },
+    "nonstream_thinking_enabled": {
+      "http_status": 200,
+      "total_ms": 413.97,
+      "stop_reason": "end_turn",
+      "block_types": [
+        "thinking",
+        "text"
+      ],
+      "thinking_blocks": 1,
+      "thinking_chars": 36,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 41,
+        "output_tokens": 15
+      },
+      "pass": true
+    },
+    "stream_tool_auto": {
+      "http_status": 200,
+      "ttft_ms": 370.97,
+      "total_ms": 1380.3,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "text",
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "\n\n"
+    },
+    "stream_tool_forced": {
+      "http_status": 200,
+      "ttft_ms": 298.7,
+      "total_ms": 1302.83,
+      "unique_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "block_types": [
+        "text",
+        "tool_use"
+      ],
+      "stop_reason": "tool_use",
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": "\n\n"
+    },
+    "nonstream_tool_auto": {
+      "http_status": 200,
+      "total_ms": 1002.04,
+      "stop_reason": "tool_use",
+      "block_types": [
+        "tool_use"
+      ],
+      "tool_count": 1,
+      "tool_name": "report_defect",
+      "tool_input": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "raw_text_preview": ""
+    }
+  },
+  "responses_nonstream_codex": {
+    "plain_text": {
+      "http_status": 200,
+      "total_ms": 484.28,
+      "status": "completed",
+      "output_item_types": [
+        "message"
+      ],
+      "text_preview": "KV cache reuse is the practice of retaining a model's previously computed key-value attention states so they can be reused across requests or generation steps instead of recomputing them.",
+      "usage": {
+        "input_tokens": 18,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens": 34,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 52
+      },
+      "pass": true
+    },
+    "reasoning_toggle": {
+      "http_status": 200,
+      "total_ms": 155.12,
+      "status": "completed",
+      "output_item_types": [
+        "reasoning",
+        "message"
+      ],
+      "reasoning_tokens": 14,
+      "text_preview": "391",
+      "usage": {
+        "input_tokens": 41,
+        "input_tokens_details": {
+          "cached_tokens": 41
+        },
+        "output_tokens": 15,
+        "output_tokens_details": {
+          "reasoning_tokens": 14
+        },
+        "total_tokens": 56
+      },
+      "pass": true
+    },
+    "flat_function_tool_call": {
+      "http_status": 200,
+      "total_ms": 1002.59,
+      "status": "completed",
+      "output_item_types": [
+        "function_call"
+      ],
+      "fc_id": "fc_0f97c727afd14183853ae113",
+      "call_id": "call_6f04247624a044b9bc18d9f8c380db36",
+      "fc_id_ok": true,
+      "call_id_ok": true,
+      "name": "report_defect",
+      "parsed_args": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "exact_match": true,
+      "usage": {
+        "input_tokens": 542,
+        "input_tokens_details": {
+          "cached_tokens": 542
+        },
+        "output_tokens": 158,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 700
+      },
+      "pass": true
+    },
+    "multiturn_function_call_output": {
+      "http_status": 200,
+      "total_ms": 852.25,
+      "status": "completed",
+      "output_item_types": [
+        "message"
+      ],
+      "text_preview": "Defect reported successfully.\n\n- **Ticket:** ARC-8821 (status: open)\n- **File:** `arcane/src/runtime/kv_ring_03.cpp`\n- **Symbol:** `evict_oldest_slot_32k`\n- **Error code:** `ERR-32K-7419-ORBIT`\n- **Severity:** P1\n- **Summary:** active defec",
+      "usage": {
+        "input_tokens": 740,
+        "input_tokens_details": {
+          "cached_tokens": 542
+        },
+        "output_tokens": 105,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 845
+      },
+      "pass": true
+    }
+  },
+  "responses_stream_sse_codex": {
+    "stream_tool_call": {
+      "http_status": 200,
+      "ttft_ms": 2.7,
+      "total_ms": 1001.94,
+      "event_count": 13,
+      "output_item_types": [
+        "message",
+        "function_call"
+      ],
+      "required_events_present": true,
+      "monotonic_sequence_number": true,
+      "fc_id": "fc_4dc020c705294e9f80b2edf4",
+      "call_id": "call_0adf2ee5f5b44671aaed02eec4e3ccc8",
+      "fc_id_ok": true,
+      "call_id_ok": true,
+      "delta_equals_done": true,
+      "exact_match": true,
+      "usage": {
+        "input_tokens": 542,
+        "input_tokens_details": {
+          "cached_tokens": 542
+        },
+        "output_tokens": 158,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 700
+      },
+      "usage_fields_ok": true,
+      "pass": true
+    }
+  },
+  "openai_v1_chat_completions_22k": {
+    "t2_ttft_speedup_vs_t1": 39.74,
+    "t3_ttft_speedup_vs_t1": 38.68,
+    "t1_cold_audit": {
+      "req_id": "oai_t1_cold",
+      "http_status": 200,
+      "prompt_tokens": 21600,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "x_arcane_prefix_restored": "0",
+      "completion_tokens": 40,
+      "ttft_ms": 6085.14,
+      "decode_span_ms": 315.37,
+      "total_ms": 6400.51,
+      "sustained_decode_tok_s_excl_first": 123.66,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "raw_tool_calls_snippet": [],
+      "pass": true,
+      "response_preview": "DEFECT=ERR-32K-7419-ORBIT FILE=arcane/src/runtime/kv_ring_03.cpp SYMBOL=evict_oldest_slot_32k"
+    },
+    "t2_warm_ast": {
+      "req_id": "oai_t2_warm_ast",
+      "http_status": 200,
+      "prompt_tokens": 21822,
+      "cached_tokens": 21640,
+      "cached_pct": 99.17,
+      "x_arcane_prefix_restored": "21640",
+      "completion_tokens": 175,
+      "ttft_ms": 153.12,
+      "decode_span_ms": 1160.49,
+      "total_ms": 1313.61,
+      "sustained_decode_tok_s_excl_first": 149.94,
+      "finish_reason": "stop",
+      "reasoning_chars": 0,
+      "tool_name": null,
+      "tool_args": null,
+      "raw_tool_calls_snippet": [],
+      "ast_verdict": {
+        "status": "PASS",
+        "class_name": "ShardAllocator",
+        "method_name": "usable_gib",
+        "vectors_checked": 24,
+        "vectors_passed": 24,
+        "failures": [],
+        "diagnosis": "all bounded reference vectors passed"
+      },
+      "pass": true,
+      "response_text": "```python\nclass ShardAllocator:\n    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n        self.num_shards = num_shards\n        self.vram_gib_per_shard = vram_gib_per_shard\n        self.reserve_gib = reserve_gib\n        self.max_slots_per_shard = max_slots_per_shard\n\n    def usable_per_shard_gib(self):\n        return self.vram_gib_per_shard - self.reserve_gib\n\n    def usable_gib(self):\n        return self.num_shards * (self.vram_gib_per_shard - self.reserve_gib)\n\n    def total_slots(self):\n        return self.num_shards * self.max_slots_per_shard\n```",
+      "response_bytes": 595
+    },
+    "t3_warm_tool": {
+      "req_id": "oai_t3_warm_tool",
+      "http_status": 200,
+      "prompt_tokens": 22107,
+      "cached_tokens": 21997,
+      "cached_pct": 99.5,
+      "x_arcane_prefix_restored": "21997",
+      "completion_tokens": 158,
+      "ttft_ms": 157.33,
+      "decode_span_ms": 1011.66,
+      "total_ms": 1168.99,
+      "sustained_decode_tok_s_excl_first": 155.19,
+      "finish_reason": "tool_calls",
+      "reasoning_chars": 0,
+      "tool_name": "report_defect",
+      "tool_args": {
+        "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+        "symbol": "evict_oldest_slot_32k",
+        "error_code": "ERR-32K-7419-ORBIT",
+        "severity": "P1",
+        "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+      },
+      "raw_tool_calls_snippet": [
+        {
+          "name": "report_defect",
+          "raw_arguments": "{\"file_path\":\"arcane/src/runtime/kv_ring_03.cpp\",\"symbol\":\"evict_oldest_slot_32k\",\"error_code\":\"ERR-32K-7419-ORBIT\",\"severity\":\"P1\",\"summary\":\"active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp\"}"
+        }
+      ],
+      "expected_tool": {
+        "name": "report_defect",
+        "args": {
+          "file_path": "arcane/src/runtime/kv_ring_03.cpp",
+          "symbol": "evict_oldest_slot_32k",
+          "error_code": "ERR-32K-7419-ORBIT",
+          "severity": "P1",
+          "summary": "active defect ERR-32K-7419-ORBIT in arcane/src/runtime/kv_ring_03.cpp"
+        }
+      },
+      "pass": true,
+      "response_preview": "\n\n"
+    }
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 7552.5,
+    "swap_free_after_mib": 19105.5
+  },
+  "verdict": "13/13 PERFECT PASS \u2014 CROWN-JEWEL 6x B70 DeepSeek-V4.1-Flash-1214 (UD-IQ2_XXS + engram MXFP8 + DSpark k=5) CODING-AGENT RECEIPT (47.05 s load, 167.253 GiB fdinfo, 30/30 P2P, 0 faults across all 6 cards)! Claude Code /v1/messages 5/5 PASS, Codex /v1/responses 5/5 PASS (reasoning_tokens=14, 2.70 ms SSE tool TTFT, ARC-8821 cached=542 round-trip), OpenCode/Cursor 22K 3/3 PASS (39.74x / 38.68x warm cache: 6,085.1 -> 153.1 / 157.3 ms, 99.17% / 99.50% cached, 123.7 / 149.9 / 155.2 t/s, 24/24 AST PASS, exact report_defect). DSpark k=5: 86.0% accepted, 5.40 tok/step, 0 empty drafts. SIGTERM 1.215 s rc=0, 0 orphans, mem_min=1,673.6 MiB, mem_after=7,552.5 MiB, journal_fault_delta=0."
+}

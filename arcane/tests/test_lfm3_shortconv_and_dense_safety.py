@@ -127,6 +127,7 @@ struct Lfm {
     std::map<int, int> picture_index_{{100, 7}};
     std::map<int, Pic> pics_{{7, {100, 3, 2}}};
     bool tied_emb_q8p_ = false;
+    struct { size_t last_prompt_snapshot_len = 0; } hc;
     void print_q8p_banner() {}
     @mode@
     @picture@
@@ -165,6 +166,7 @@ struct DenseGraph : ModelGraphBase {
     std::vector<int32_t> lookup_hist_;
     struct {
         std::vector<int32_t> hist;
+        size_t last_prompt_snapshot_len = 0;
         void on_reset() { hist.clear(); }
         void on_tokens(int, const int32_t* t, int n) { hist.insert(hist.end(), t, t + n); }
     } hc;

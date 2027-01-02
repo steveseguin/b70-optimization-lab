@@ -13,29 +13,29 @@ from typing import Any
 
 from .config import load_config
 from . import gguf as _gguf
-from .gguf import _SPLIT_SHARD_RE, is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
+from .gguf import _SPLIT_SHARD_RE, _looks_like_lora_filename, is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
 from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 
 
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.10-universal",
-    "version": "v2.10-universal",
-    "asset_name": "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.11-universal",
+    "version": "v2.11-universal",
+    "asset_name": "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.11-universal/arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8",
-    "asset_bytes": 96690255,
+    "asset_sha256": "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7",
+    "asset_bytes": 90333151,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/manifest.json"
+        "arcane-v2.11-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/SHA256SUMS.txt"
+        "arcane-v2.11-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -74,6 +74,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-75M4R (31d3740fdd), arcane-v2.10-universal (MiniCPM-o 5.5 full 4-tower omni + Canvas M-RoPE + 0-ULP duplex SNAP/REWIND, Wave-NC10, Muse O/X/AA).
     ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-8D (5111ab3080), arcane-v2.11-universal (MiniCPM-o 5.5 Stage 5A-5F speech + Waves 1-7 vision/SHM/slice-cache/WS E2E, #804/#805/#810/#812-#816).
+    ("arcane-v2.11-universal", "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 
@@ -211,10 +214,11 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | vision | audio | tts | token2wav | shard | engram
+    role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | lora | vision | audio | tts | token2wav | shard | engram
     hf_subdir: str = ""
     local_filenames: tuple[str, ...] = ()
     supported: bool = True  # False lists a future companion without pulling it.
+    default_scale: float = 1.0  # Used when role == "lora".
 
     @property
     def is_embedding(self) -> bool:
@@ -241,6 +245,7 @@ class ModelEntry:
     local_path: str | None = None
     drafter_path: str | None = None
     vision_path: str | None = None
+    lora_path: str | None = None
     ple_path: str | None = None
     size_bytes: int = 0
     release: dict[str, Any] | None = None
@@ -405,7 +410,7 @@ def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
     repo = "unsloth/gemma-4-E4B-it-GGUF"
     rev = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
     q8 = quant == "UD-Q8_K_XL"
-    return _native_entry(
+    entry = _native_entry(
         "gemma-4-e4b" if q8 else "gemma-4-e4b-q4km", f"Gemma 4 E4B-it ({quant})", "gemma4", aliases,
         [
             ModelFileSpec(f"gemma-4-E4B-it-{quant}.gguf", repo, rev, size,
@@ -415,6 +420,8 @@ def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
         ],
         "Gemma 4 E4B with vision and audio support, optional BF16 projector and Q8_0 MTP drafter.",
     )
+    entry.verified_tps = "Verified live on Win11 1x B70 and Intel Xe1 HTTP smoke (promoted from untested; consolidated tok/s sweep pending)"
+    return entry
 
 
 def _minicpmo55_entry() -> ModelEntry:
@@ -460,16 +467,191 @@ def _minicpmo55_entry() -> ModelEntry:
         summary=(
             "Official Apache-2.0 4-tower omni stack on 1x Arc Pro B70: Qwen3.5-MoE Thinker + SigLIP/minicpmo5 Vision "
             "+ Whisper-medium Audio + Llama-768 TTS + token2wav Conformer/DiT/HiFT vocoder + Canvas M-RoPE + 0-ULP "
-            "duplex SNAP/REWIND. All 10 GGUFs (22.97 GiB) fit simultaneously (23.86 GiB @ 8K, 26.20 GiB @ 131K)."
+            "duplex SNAP/REWIND. All 10 GGUFs (22.97 GiB) fit simultaneously (23.86 GiB @ 8K, 26.20 GiB @ 131K). "
+            "Deeply tuned for live 1080p vision, speech & audio (--omni; native audio/speech/duplex via bin/arcane)."
         ),
     )
     entry.min_b70_cards = 1
     entry.modality = "omni"
     entry.verified_tps = (
-        "1x B70 (Stage 3C source build, Q4_K_M, no draft, 16-bit KV): 129.3-141.2 Lossless / 135.7-141.4 Balanced tok/s; "
+        "1x B70 (Q4_K_M + omni, 16-bit KV): 5.12 FPS Balanced / 2.72 FPS Lossless fresh full-detail 1080p E2E; "
+        "Stage 3C text (no draft): 129.3-141.2 Lossless / 135.7-141.4 Balanced tok/s (mean 135.2 / 137.6); "
         "8K prefill 2,893.7 Lossless / 3,815.9 Balanced tok/s; all 10 omni GGUFs fit 23.86 GiB @ 8K / 26.20 GiB @ 131K"
     )
     return entry
+
+
+def _ajax9b_entries() -> list[ModelEntry]:
+    repo = "pewdsiepie/Ajax-9B-GGUF"
+    rev = "9b5d7f1e836ebf8c3d1061264aedfb482ced73ed"
+
+    def _files(quant_filename: str, main_bytes: int, main_sha: str) -> list[ModelFileSpec]:
+        return [
+            ModelFileSpec(quant_filename, repo, rev, main_bytes, sha256=main_sha, role="main"),
+            ModelFileSpec(
+                "ajax-adapter-f32.gguf", repo, rev, 346260896,
+                sha256="9829109f27c7cd01a9ab11e3e9a1a4d8ed1b000d776d373aad05aec43428184f",
+                role="lora", default_scale=1.0,
+            ),
+            ModelFileSpec(
+                "mmproj-ajax-f16.gguf", repo, rev, 918165440,
+                sha256="c8cdf77cfff9640da21570a7cd9a520eba6385d38f4fd825a3b1a9c6dde16ec9",
+                role="vision",
+            ),
+        ]
+
+    q4 = _native_entry(
+        "ajax-9b",
+        "Ajax-9B (Q4_K_M + LoRA)",
+        "qwen35",
+        ["pewdiepie", "pewdsiepie", "ajax"],
+        _files(
+            "ajax-base-Q4_K_M.gguf", 5780098720,
+            "0484bdb9ce47c5ffc3f2bdee86c1a7a6a91ae3b31a1563baf73d707160b63723",
+        ),
+        summary=(
+            "Ajax-9B Q4_K_M (Qwen3.5-9B base) on single-card b70-universal with lossless FP16 KV default "
+            "and required F32 LoRA adapter (auto-pulled and auto-attached as --lora ajax-adapter-f32.gguf:1.0; "
+            "pass --no-lora for the unadapted base). Optional F16 vision mmproj via --vision. "
+            "Trained upstream for Odysseus tool schemas. SHA-256s verified via HF LFS + SHA256SUMS."
+        ),
+    )
+    q4.verified_tps = (
+        "Live 1x B70 (Q4_K_M, ChatML, lossless FP16 KV): 84.08 tok/s base | "
+        "84.46 tok/s --lora :0.0 (64/64 bit-exact) | 61.17 tok/s --lora :1.0"
+    )
+    q8 = _native_entry(
+        "ajax-9b-q8",
+        "Ajax-9B (Q8_0 + LoRA)",
+        "qwen35",
+        ["ajax-q8", "ajax-9b-q8-0"],
+        _files(
+            "ajax-base-Q8_0.gguf", 9786068640,
+            "b3fea3baa3442cb3480754d34107311e7f7649445f8628d25a8ea4db319bafe9",
+        ),
+        summary=(
+            "Ajax-9B Q8_0 (Qwen3.5-9B base) on single-card b70-universal with lossless FP16 KV default "
+            "and required F32 LoRA adapter (auto-pulled and auto-attached as --lora ajax-adapter-f32.gguf:1.0; "
+            "pass --no-lora for the unadapted base). Optional F16 vision mmproj via --vision. "
+            "Trained upstream for Odysseus tool schemas. SHA-256s verified via HF LFS + SHA256SUMS."
+        ),
+    )
+    return [q4, q8]
+
+
+def _agent_venus_entries() -> list[ModelEntry]:
+    repo = "netprojects/Agent-Venus-35BA3B-GGUF"
+    rev = "7288739da16fdf3704f75194a76f53bc1e3b1c7c"
+    mmproj = ModelFileSpec(
+        "mmproj-Agent-Venus-35BA3B-BF16.gguf", repo, rev, 902822592,
+        sha256="7b55a9bf58096182e6c3bf2dc0a203895fed306e48657c67e492c67eba086742",
+        role="vision",
+    )
+    specs = (
+        (
+            "agent-venus-35ba3b-q4-k-m", "Agent-Venus-35BA3B (Q4_K_M)",
+            ["agent-venus", "agent-venus-35ba3b", "venus", "venus-35b", "agent-venus-q4km"],
+            "Agent-Venus-35BA3B-Q4_K_M.gguf", 35184587584,
+            "874cf2eb5d62506f8e6233d2efe3e75aed4f3a9a8c1f15cffe31d85cdc26191e",
+            "Win11 1x B70 (Q4_K_M, lossless, host-mapped PLE): 165.6 tok/s | 2,837 PF | 271.5 wide-4 | 20 ms vision",
+        ),
+        (
+            "agent-venus-35ba3b-q4-k-xl", "Agent-Venus-35BA3B (Q4_K_XL)",
+            ["agent-venus-q4kxl", "venus-q4kxl"],
+            "Agent-Venus-35BA3B-Q4_K_XL.gguf", 38799422272,
+            "6e402ff33e053c70b787d3d05693a04eb8e57c6b8d11937ebcbbb4cadefad649",
+            "",
+        ),
+        (
+            "agent-venus-35ba3b-q5-k-xl", "Agent-Venus-35BA3B (Q5_K_XL)",
+            ["agent-venus-q5kxl", "venus-q5kxl"],
+            "Agent-Venus-35BA3B-Q5_K_XL.gguf", 41918952768,
+            "70a1accf5b3f47493371362f30adf575d986dcdfccef5967c04b38529075e2e2",
+            "",
+        ),
+        (
+            "agent-venus-35ba3b-q6-k-xl", "Agent-Venus-35BA3B (Q6_K_XL)",
+            ["agent-venus-q6kxl", "venus-q6kxl"],
+            "Agent-Venus-35BA3B-Q6_K_XL.gguf", 44531315520,
+            "e14ed2bf63f49eb6e51d553bf0dafa476442091a71518aefe64974a721596a42",
+            "",
+        ),
+        (
+            "agent-venus-35ba3b-q8-0", "Agent-Venus-35BA3B (Q8_0)",
+            ["agent-venus-q8", "venus-q8"],
+            "Agent-Venus-35BA3B-Q8_0.gguf", 59993232192,
+            "4e23def09bff94e695bd7d6b34e91086ec889d9b7b3b529aa3e2714bd739c78a",
+            "",
+        ),
+    )
+    entries: list[ModelEntry] = []
+    for model_id, name, aliases, filename, size, sha, tps in specs:
+        entry = _native_entry(
+            model_id, name, "qwen4exp", aliases,
+            [ModelFileSpec(filename, repo, rev, size, sha256=sha, role="main"), mmproj],
+            summary=(
+                "inclusionAI Agent-Venus-35BA3B (qwen4exp) on native b70-universal with host-mapped "
+                "per_layer_token_embd and optional BF16 vision mmproj via --vision. "
+                "SHA-256 pinned from HF API LFS oid.sha256 only (upstream repo publishes no SHA256SUMS)."
+            ),
+        )
+        entry.verified_tps = tps
+        entries.append(entry)
+    return entries
+
+
+def _agnes_31_flash_entries() -> list[ModelEntry]:
+    repo = "Preyazz/Agnes-3.1-Flash-GGUF"
+    rev = "8346791a749fdf9c5fc7b2cf7b7f92a0b287c981"
+    mmproj = ModelFileSpec(
+        "mmproj-Agnes-3.1-Flash-BF16.gguf", repo, rev, 902822272,
+        sha256="166d38a51e8d3d1814a183eac8156010f770f675dd1294c9f3669b54b7775c85",
+        role="vision",
+    )
+    specs = (
+        (
+            "agnes-3.1-flash-iq2-s", "Agnes-3.1-Flash (IQ2_S)",
+            ["agnes", "agnes-3.1-flash", "agnes-3.1", "agnes-iq2s", "agnes-3.1-flash-iq2s"],
+            "Agnes-3.1-Flash-IQ2_S.gguf", 26673311072,
+            "5f9541735b44a1befd7c1b0428eb730f9ee2f09289339ba9348e5db9e6bbcf7d",
+            "1x B70 (IQ2_S, lossless, mtp=2): 150.97 tok/s | 319.9 tok/s prefill | 79.2% spec acceptance (2.58 tok/step)",
+        ),
+        (
+            "agnes-3.1-flash-iq4-xs", "Agnes-3.1-Flash (IQ4_XS)",
+            ["agnes-iq4xs", "agnes-3.1-flash-iq4xs"],
+            "Agnes-3.1-Flash-IQ4_XS.gguf", 35778882912,
+            "e04507eab31b829b876e29d408af94ad76295edbf31cb4f303adc8ad1324e23e",
+            "",
+        ),
+        (
+            "agnes-3.1-flash-q4-k-m", "Agnes-3.1-Flash (Q4_K_M)",
+            ["agnes-q4km", "agnes-3.1-flash-q4km"],
+            "Agnes-3.1-Flash-Q4_K_M.gguf", 38742420832,
+            "061654ce221a73874615d5ede66f7c393c60d05d060743d656fd8f16dec060ed",
+            "",
+        ),
+        (
+            "agnes-3.1-flash-q8-0", "Agnes-3.1-Flash (Q8_0)",
+            ["agnes-q8", "agnes-3.1-flash-q8"],
+            "Agnes-3.1-Flash-Q8_0.gguf", 67233033344,
+            "ee6488670adb02d682181398a62e8f6eb3728f4c007466b6c21aead1b2c9cd4e",
+            "",
+        ),
+    )
+    entries: list[ModelEntry] = []
+    for model_id, name, aliases, filename, size, sha, tps in specs:
+        entry = _native_entry(
+            model_id, name, "qwen4exp", aliases,
+            [ModelFileSpec(filename, repo, rev, size, sha256=sha, role="main"), mmproj],
+            summary=(
+                "Agnes-AI Agnes-3.1-Flash (qwen4exp) on native b70-universal with per_layer_token_embd "
+                "bundled inline in each quant GGUF and optional BF16 vision mmproj via --vision. "
+                "SHA-256s verified via HF LFS + SHA256SUMS.txt."
+            ),
+        )
+        entry.verified_tps = tps
+        entries.append(entry)
+    return entries
 
 
 def built_in_catalog() -> list[ModelEntry]:
@@ -1018,6 +1200,9 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=B70_RUNTIME_RELEASE,
         ),
+        *_ajax9b_entries(),
+        *_agent_venus_entries(),
+        *_agnes_31_flash_entries(),
         ModelEntry(
             id="qwen3.5-4b",
             name="Qwen3.5-4B (Q4_K_M + Vision Helper)",
@@ -1180,7 +1365,9 @@ def _model_tokens(path: Path) -> set[str]:
     stem = re.sub(r"-\d{5}-of-\d{5}$", "", path.stem.casefold())
     stem = re.sub(r"(?<![a-z0-9])(?:ud[-_])?(?:i?q\d(?:_[a-z0-9]+)*|mxfp4|mxfp8|bf16|fp?16|fp?32)(?![a-z0-9])",
                   " ", stem)
-    return set(re.findall(r"[a-z0-9]+(?:\.\d+[a-z]*)*", stem)) - {"mmproj", "dflash2", "dflash", "dspark", "engram"}
+    return set(re.findall(r"[a-z0-9]+(?:\.\d+[a-z]*)*", stem)) - {
+        "mmproj", "dflash2", "dflash", "dspark", "engram", "lora", "adapter",
+    }
 
 
 def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
@@ -1192,6 +1379,8 @@ def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) ->
         if p == main_gguf:
             continue
         low = p.name.lower()
+        if roles.get(low) == "lora" or _looks_like_lora_filename(low):
+            continue
         if roles.get(low) in ("drafter", "drafter_alt") or "dflash" in low or "dspark" in low:
             drafters.append(p)
         elif roles.get(low) == "vision" or "mmproj" in low:
@@ -1209,6 +1398,28 @@ def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) ->
         return str(hit) if hit else None
 
     return best(drafters), best(projectors)
+
+
+def _find_lora_sidecar(main_gguf: Path, files: list[ModelFileSpec] | None = None) -> str | None:
+    """Locate the first declared role='lora' companion beside main_gguf or in spec.hf_subdir."""
+    if not files:
+        return None
+    for spec in files:
+        if spec.role != "lora":
+            continue
+        names = (*spec.local_filenames, spec.filename)
+        folders = [main_gguf.parent]
+        if spec.hf_subdir:
+            folders.append(main_gguf.parent / spec.hf_subdir)
+        for folder in folders:
+            for fname in names:
+                cand = folder / fname
+                try:
+                    if cand.is_file():
+                        return str(cand)
+                except OSError:
+                    continue
+    return None
 
 
 def _dflash2_config(path: str | Path | None) -> dict | None:
@@ -1577,7 +1788,7 @@ def _local_gguf_name(path: Path, meta: dict[str, Any]) -> str:
 
 
 _COMPANION_ROLES = frozenset({
-    "vision", "audio", "tts", "token2wav", "drafter", "drafter_alt", "shard", "engram",
+    "vision", "audio", "tts", "token2wav", "drafter", "drafter_alt", "lora", "shard", "engram",
 })
 
 
@@ -1709,6 +1920,7 @@ def discover_models(
             if not entry.local_path:
                 entry.local_path = str(hit)
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
+                entry.lora_path = _find_lora_sidecar(hit, entry.files)
                 entry.ple_path = (
                     str(Path(allow_standalone_ple).expanduser()) if omit_engram
                     else _gguf_ple(hit, entry.architecture)
@@ -1736,7 +1948,9 @@ def discover_models(
         else:
             tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
-        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
+        matched_files = _catalog_files_for_main(p)
+        drafter, vision = _gguf_sidecars(p, arch, matched_files)
+        lora = _find_lora_sidecar(p, matched_files)
         ple = _gguf_ple(p, arch)
         entries.append(
             ModelEntry(
@@ -1751,6 +1965,7 @@ def discover_models(
                 local_path=str(p),
                 drafter_path=drafter,
                 vision_path=vision,
+                lora_path=lora,
                 ple_path=ple,
                 size_bytes=split_shard_total_bytes(p) + standalone_ple_bytes(p, ple),
                 release=rel,
@@ -1856,7 +2071,9 @@ def resolve_model(
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None
-        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
+        matched_files = _catalog_files_for_main(p)
+        drafter, vision = _gguf_sidecars(p, arch, matched_files)
+        lora = _find_lora_sidecar(p, matched_files)
         standalone_ok = bool(
             allow_standalone_ple and isinstance(allow_standalone_ple, str)
             and arch in ("qwen4exp", DEEPSEEK41_ARCH)
@@ -1878,6 +2095,7 @@ def resolve_model(
             local_path=str(p.resolve()),
             drafter_path=drafter,
             vision_path=vision,
+            lora_path=lora,
             ple_path=ple,
             size_bytes=split_shard_total_bytes(p) + standalone_ple_bytes(p, ple),
             release=rel,
@@ -1941,6 +2159,7 @@ def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
         "local_path": e.local_path,
         "drafter_path": e.drafter_path,
         "vision_path": e.vision_path,
+        "lora_path": e.lora_path,
         "ple_path": e.ple_path,
         "size_bytes": e.size_bytes,
         "min_b70_cards": e.min_b70_cards,

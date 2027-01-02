@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Issue #794 read-only host audit & dispatch extraction test for LFM3 non-MoE XMX.
+"""Issue #794 host contract & dispatch extraction test for LFM3 non-MoE XMX.
 
 Pure-stdlib, deterministic, offline CPU ``unittest`` suite (zero GPU, zero
 subprocess, zero ``time.sleep``, Windows + WSL Linux portable).
@@ -22,7 +22,10 @@ Audit Scope
      ``repack_planar_weights`` (+4 planar formats: ``Q8_0_P``, ``Q6_K_P``,
      ``Q5_K_P``, ``Q4_K_P``; ``w_router`` excluded from repacking).
 
-2. ``arcane/include/kernels/dpas/xe2_gemv.hpp`` (non-``B70_XE_LPG`` Xe2 path):
+2. ``arcane/src/models/lfm3_xmx_lossless.hpp``: ``select_nonmoe_route``, the policy behind
+   ``Lfm3Graph::launch_gemm``, and the exact 3-plane BF16 XMX kernels for ``Q8_0`` / ``Q8_0_P``.
+
+3. ``arcane/include/kernels/dpas/xe2_gemv.hpp`` (non-``B70_XE_LPG`` Xe2 path):
    - ``launch_gemm`` XMX DPAS gate (``use_xmx && !df2_esimd_m8 && !prefer_simd_wide
      && Md >= 8 && (N >= 16)``), sub-gates, K-alignment predicates, pointer-alignment
      predicates, ``dispatch_xmx_wide`` / ``dispatch_xmx_small_n`` tile/ksplit rules,
@@ -37,47 +40,33 @@ Audit Scope
      currently UNCALLED by ``lfm3_graph.hpp``).
    - Header purity: zero ``getenv`` calls anywhere in ``xe2_gemv.hpp``.
 
-Issue #794 Current Gaps & Opportunities Documented by This Audit
-================================================================
-A. **Fast 1-part FP16 / ESIMD XMX & ``reuse_p`` unused by LFM3 non-MoE projections**:
-   ``Lfm3Graph::launch_gemm`` always calls ``::b70::launch_gemm(..., reuse_p=false,
-   wide_fp32=false, fp16_policy=std::nullopt, ...)`` and NEVER calls
-   ``launch_gemm_normed_xmx``. Consequently:
-   - ``EsimdXmxQ8PFp16Kernel`` (requires ``WType == GGML_Q8_0_P && FORCE_FP16``) is
-     NEVER reached for LFM3 non-MoE projections, even in ``Balanced`` prefill at
-     ``M >= 33`` where inputs (``d_norm``) are already RMSNormed O(1) tensors.
-   - ``reuse_p`` is always ``false``, so ``launch_xmx_split_x`` runs redundantly on
-     ``d_norm`` for ``wq``/``wk``/``wv`` (3x) and dense ``wgate``/``wup`` (2x).
-   - Note hazard in ``xe2_gemv.hpp::launch_gemm_normed_xmx``: it checks raw
-     ``M >= 33`` rather than ``plan.family_rows(M) >= 33``; any future caller MUST
-     explicitly guard ``!verify_mode_on()`` and ``quality_mode_ != Lossless``.
+Sealed Issue #794 Contract
+==========================
+A. **Lossless never rounds activations (Option A default)**: ``Lfm3Graph::launch_gemm`` asks
+   ``select_nonmoe_route`` first. With default ``B70_LFM3_LOSSLESS_XMX3P=0``, ``QualityMode::Lossless``
+   stays strictly on ``SerialFp32``. With opt-in ``B70_LFM3_LOSSLESS_XMX3P=1``, ``Q8_0_P``
+   (``K % 64 == 0``, ``M % 8 in {0,5,6,7}``, 16B ``W``) and ``Q8_0`` (``K % 32 == 0``, 2B ``W``)
+   prefill at ``M >= 8``, ``N > 512``, ``!(K <= 512 && N <= 2048)``, 16B ``X``, 4B ``Y``, ``!drafter``
+   runs the 3-plane BF16 kernels (guaranteeing every admitted shape maps strictly to ``GemvMRKernel``
+   under ``SerialFp32``). Every other format, shape, misalignment, or missing scratch runs
+   ``::b70::launch_gemm`` with ``xmx_prefill = false`` and ``fp16_policy = false``. That closes the
+   1-part FP16 leak (``IQ3_S`` / ``IQ4_XS`` at ``M >= 64``) and the 2-part BF16 one (``M >= 8``).
+   ``F32`` and ``NVFP4``, whose shared XMX path has 3 parts, also run FP32 kernels in Lossless.
 
-B. **Lossless precision / mode-gating asymmetry vs MoE experts**:
-   Unlike MoE experts (which block XMX/DPAS in Lossless via ``q8p_moe_dpas()`` and
-   ``lfm3_raw_moe_exact_fp32``), ``Lfm3Graph::launch_gemm`` does NOT pass
-   ``quality_mode_`` or ``fp16_policy = false`` in Lossless mode:
-   - At ``M >= 8`` in ``Lossless`` prefill (``verifying=False``, ``outer_verify=False``),
-     ``plan.verify`` is ``False`` (``Md == M``), so ``Q8_0_P`` / ``Q8_0`` / ``BF16`` /
-     ``F16`` / ``Q4_K(_P)`` / ``Q5_K(_P)`` / ``Q6_K(_P)`` enter 2-part BF16 XMX
-     (``A_PARTS=2``, 16-bit mantissa split) rather than 3-part FP32 or serial GEMV.
-   - Worse, because ``fp16_policy = std::nullopt`` defaults to
-     ``allow_fp16 = (wtype != GGML_IQ1_S)``, ``GGML_IQ3_S`` and ``GGML_IQ4_XS`` enter
-     1-part FP16 clamped XMX (``launch_xmx_split_x<1>`` -> ``sycl::half``) at
-     ``M >= 64`` even in ``Lossless`` prefill! (``GGML_IQ1_S`` stays blocked.)
+B. **Verify is serial in both modes**: ``VerifyScope`` in ``forward_rows`` is
+   ``outer_verify || verifying || M == 1``, so ``M = 8`` verify rows no longer enter XMX in
+   Balanced. Balanced prefill keeps its XMX dispatch unchanged.
 
-C. **Speculative verify ``M = 8`` divergence between Lossless and Balanced**:
-   ``VerifyScope`` in ``forward_rows`` is
-   ``outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1``.
-   - In ``Lossless`` verify at ``M = 8`` (1 anchor + 7 DSpark/lookup drafts),
-     ``plan.verify = True`` -> ``Md = 1`` -> stays on serial-equivalent GEMV.
-   - In ``Balanced`` verify at ``M = 8`` (full ``kVerifyChunkMax``),
-     ``plan.verify = False`` -> ``Md = 8`` -> enters XMX DPAS (while ``M = 2..7``
-     stay on GEMV because ``Md < 8``).
+C. **Host-cache keys**: ``hc_key()`` always holds ``key.quality_mode = int(quality_mode_)``,
+   bit ``1u << 24`` of ``decode_wire_req`` encodes ``B70_LFM3_LOSSLESS_XMX3P``, and bit
+   ``1u << 25`` encodes ``B70_XMX_PREFILL``.
 
+Remaining facts about the Balanced dispatch
+===========================================
 D. **Small-N / short-K ``prefer_simd_wide`` cutoff at ``M = 32`` vs ``M = 33``**:
    ``w_router`` (``N <= 256, K <= 2048``) and ``w_head_gate`` (``N <= 256, K <= 2048``)
    stay on SIMD16 ``gemv_kpar`` / ``gemv_mr`` for ``M <= 32`` (``simd_wide_max = 32``)
-   and flip to XMX small-N at ``M >= 33`` (``M = 33, 64, 102``).
+   and flip to XMX small-N at ``M >= 33`` (``M = 33, 64, 102``). Lossless keeps them on FP32.
 
 E. **Formats with zero XMX coverage (12 of 26 LFM3 non-MoE formats)**:
    ``Q4_0``, ``Q5_0``, ``Q2_K``, ``Q3_K``, ``IQ4_NL``, ``MXFP4``, ``IQ1_S`` (under
@@ -86,28 +75,15 @@ E. **Formats with zero XMX coverage (12 of 26 LFM3 non-MoE formats)**:
    ``NVFP4`` falls back to GEMV for ``M <= 16`` (requires ``Md >= 17``), and
    ``IQ3_S`` / ``IQ4_XS`` fall back for ``M < 64`` (require ``Md >= 64``).
 
-Preconditions for Future Live Card 0 Qualification
-==================================================
-Before enabling any new non-MoE XMX path (such as ``launch_gemm_normed_xmx`` or
-new quant XMX kernels) on Card 0 (Arc Pro B70 / Xe2 BMG):
-1. Gate any 1-part FP16 or lossy rounding path strictly on
-   ``quality_mode_ != QualityMode::Lossless && !verify_mode_on()`` (never rely on
-   ``fp16_policy = std::nullopt`` in Lossless).
-2. Enforce exact alignment preconditions per format:
-   - ``Q8_0_P``: ``K % 64 == 0`` (and ``K % 256 == 0``, 64B-aligned ``W``/``dP`` for
-     ESIMD FP16 XMX); ``Q8_0`` / ``BF16`` / ``F16``: ``K % 32 == 0``;
-   - ``F32``: ``K % 32 == 0`` and 16B-aligned ``W``;
-   - ``NVFP4``: ``K % 64 == 0``, ``Md >= 17``, 4B-aligned ``W``;
-   - ``Q4_K(_P)`` / ``Q5_K(_P)`` / ``Q6_K(_P)``: ``K % 256 == 0``;
-   - ``IQ1_S`` / ``IQ3_S`` / ``IQ4_XS``: ``K % 256 == 0``, ``Md >= 64``, 4B-aligned
-     ``X``/``Y``/``bias``, in-order queue;
-   - All XMX paths: ``N >= 16``, ``M > 0``, ``Md = plan.family_rows(M) >= 8``.
-3. Run lossless bit-exactness verification (``M=1`` serial decode vs speculative
-   verify ``M=2..8``) and Balanced perplexity/logit-drift checks on Card 0.
+F. ``launch_gemm_normed_xmx`` (1-part FP16) stays uncalled by ``lfm3_graph.hpp``. It checks raw
+   ``M >= 33`` rather than ``plan.family_rows(M)``: a future caller has to exclude verify and
+   Lossless itself.
+
+This file models dispatch only. Kernel exactness and speed need the GPU tests.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import unittest
@@ -115,6 +91,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LFM3_GRAPH_HPP = REPO_ROOT / "arcane" / "src" / "models" / "lfm3_graph.hpp"
+LFM3_XMX_LOSSLESS_HPP = REPO_ROOT / "arcane" / "src" / "models" / "lfm3_xmx_lossless.hpp"
 XE2_GEMV_HPP = REPO_ROOT / "arcane" / "include" / "kernels" / "dpas" / "xe2_gemv.hpp"
 KERNEL_PLAN_TYPES_HPP = REPO_ROOT / "arcane" / "include" / "runtime" / "kernel_plan_types.hpp"
 Q8P_GATE_UP_HPP = REPO_ROOT / "arcane" / "src" / "models" / "xe2_q8p_gate_up_r2.hpp"
@@ -354,7 +331,7 @@ def lfm3_set_quality_mode_accepted(
     q8_kv: bool = False,
     tied_emb_q8p: bool = False,
 ) -> bool:
-    """Mirrors Lfm3Graph::set_quality_mode (lfm3_graph.hpp:863-869)."""
+    """Mirrors Lfm3Graph::set_quality_mode."""
     if cur_pos != 0:
         return False
     if mode not in ("lossless", "balanced"):
@@ -373,13 +350,15 @@ def lfm3_effective_verify(
     *,
     outer_verify: bool = False,
 ) -> bool:
-    """Mirrors VerifyScope in Lfm3Graph::forward_rows (lfm3_graph.hpp:1378-1379):
-    ``VerifyScope scope(outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);``
+    """Mirrors VerifyScope in Lfm3Graph::forward_rows, the same in every ``mode``:
+    ``VerifyScope scope(outer_verify || verifying || M == 1);``
     """
+    if mode not in ("lossless", "balanced", "speed"):
+        raise ValueError(f"Unknown quality mode: {mode!r}")
     if path not in ("prefill", "decode", "verify"):
         raise ValueError(f"Unknown execution path: {path!r}")
     verifying = (path == "verify")
-    return bool(outer_verify or (verifying and mode == "lossless") or (m == 1))
+    return bool(outer_verify or verifying or m == 1)
 
 
 def can_launch_q8p_gate_up_r2_host(
@@ -836,6 +815,29 @@ def dispatch_xe2_launch_gemm(
     )
 
 
+def select_nonmoe_route(
+    is_lossless: bool,
+    verify: bool,
+    xmx_prefill: bool,
+    wtype: str,
+    m: int,
+    n: int,
+    k: int,
+    drafter: bool,
+    lossless_xmx3p: bool = False,
+) -> str:
+    """Mirrors b70::lfm3::xmx_lossless::select_nonmoe_route."""
+    if verify or m <= 1 or not xmx_prefill or n < 16 or k <= 0:
+        return "SerialFp32"
+    if not is_lossless:
+        return "BalancedXmx"
+    if n <= 512 or (k <= 512 and n <= 2048):
+        return "SerialFp32"
+    q8p = wtype == "GGML_Q8_0_P" and k >= 64 and k % 64 == 0 and ((m & 7) == 0 or (m & 7) >= 5)
+    q80 = wtype == "GGML_Q8_0" and k >= 32 and k % 32 == 0
+    return "LosslessXmx3p" if lossless_xmx3p and m >= 8 and not drafter and (q8p or q80) else "SerialFp32"
+
+
 def dispatch_lfm3_nonmoe_projection(
     projection: str,
     wtype: str,
@@ -847,6 +849,7 @@ def dispatch_lfm3_nonmoe_projection(
     k: int | None = None,
     outer_verify: bool = False,
     xmx_prefill: bool = True,
+    lossless_xmx3p: bool = False,
     q8p_gate_up_fused: bool = True,
     drafter: bool = False,
     w_addr: int = 64,
@@ -870,7 +873,7 @@ def dispatch_lfm3_nonmoe_projection(
     eff_verify = lfm3_effective_verify(mode, path, m, outer_verify=outer_verify)
     plan = GemvPlanModel(xmx_prefill=xmx_prefill, verify=eff_verify)
 
-    # Dense FFN fused Q8_0_P gate+up special case (lfm3_graph.hpp:1929-1934)
+    # Dense FFN fused Q8_0_P gate+up special case
     if projection in ("wgate", "wup") and can_launch_q8p_gate_up_r2_host(
         m, wtype, wtype, eff_n, eff_k,
         q8p_gate_up_fused=q8p_gate_up_fused,
@@ -885,12 +888,35 @@ def dispatch_lfm3_nonmoe_projection(
             reason="lfm3_dense_fused_q8p_gate_up_r2",
         )
 
-    # All other non-MoE projections call Lfm3Graph::launch_gemm(..., fp16_policy=std::nullopt)
+    # Production forward_rows() passes logits_rows=1 during ordinary prefill (lm_head sees M=1).
+    eff_m = 1 if (projection == "lm_head" and path == "prefill") else m
+    # All other non-MoE projections call Lfm3Graph::launch_gemm.
+    route = select_nonmoe_route(
+        mode == "lossless", plan.verify, plan.xmx_prefill, wtype, eff_m, eff_n, eff_k, drafter, lossless_xmx3p
+    )
+    xmx3p_aligned = (
+        ((w_addr & 15) == 0 if wtype == "GGML_Q8_0_P" else (w_addr & 1) == 0)
+        and (x_addr & 15) == 0
+        and (y_addr & 3) == 0
+    )
+    if route == "LosslessXmx3p" and xmx3p_aligned:
+        return DispatchDecision(
+            backend="lfm3_xmx_3p_bf16",
+            uses_xmx=True,
+            precision_class="XMX_3PART_BF16_EXACT",
+            effective_verify=eff_verify,
+            family_m=plan.family_rows(eff_m),
+            mt=1 if eff_m < 16 else 2,
+            nsg=8,
+            a_parts=3,
+            reason="lossless_q8_3plane_exact",
+        )
+    serial = route == "SerialFp32" or (route == "LosslessXmx3p" and not xmx3p_aligned)
     return dispatch_xe2_launch_gemm(
-        wtype, eff_n, eff_k, m,
-        plan=plan,
+        wtype, eff_n, eff_k, eff_m,
+        plan=replace(plan, xmx_prefill=False) if serial else plan,
         wide_fp32=False,
-        fp16_policy=None,  # std::nullopt in lfm3_graph.hpp:1282!
+        fp16_policy=False if serial else None,
         drafter=drafter,
         w_addr=w_addr,
         x_addr=x_addr,
@@ -902,7 +928,7 @@ def lossless_precision_guard(mode: str, decision: DispatchDecision) -> tuple[boo
     """Precision contract guard for Issue #794 qualification.
 
     Returns ``(compliant, reason)``.
-    In ``lossless`` mode, 1-part FP16 clamped XMX (``sycl::half``) and unverified
+    In ``lossless`` mode, 1-part FP16 clamped XMX (``sycl::half``) and
     2-part BF16 XMX (``A_PARTS=2``) do NOT preserve full 24-bit FP32 exactness.
     """
     if mode != "lossless":
@@ -912,8 +938,8 @@ def lossless_precision_guard(mode: str, decision: DispatchDecision) -> tuple[boo
     if decision.precision_class == "XMX_3PART_BF16_EXACT":
         return (True, "3part_bf16_exact_split_24bit")
     if decision.precision_class == "XMX_1PART_FP16_CLAMPED":
-        return (False, "VIOLATION: 1-part FP16 clamped XMX reached in Lossless mode (fp16_policy=std::nullopt)")
-    return (False, "GAP_794: 2-part BF16 XMX (A_PARTS=2) reached in Lossless prefill without mode gate")
+        return (False, "VIOLATION: 1-part FP16 clamped XMX reached in Lossless mode")
+    return (False, "VIOLATION: 2-part BF16 XMX (A_PARTS=2) reached in Lossless mode")
 
 
 # ---------------------------------------------------------------------------
@@ -929,28 +955,31 @@ CURRENT_DISPATCH_MATRIX: dict[tuple[str, str, int, str], dict[str, object]] = {
     ("balanced", "decode", 1, "Q4_K"):     {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("lossless", "decode", 1, "IQ4_XS"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "decode", 1, "IQ4_XS"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
-    # M=8 speculative verify: Lossless blocks XMX (VerifyScope -> Md=1), Balanced hits XMX (Md=8)!
+    # M=8 speculative verify: VerifyScope -> Md=1 -> no XMX in either mode
     ("lossless", "verify", 8, "Q8_0_P"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
-    ("balanced", "verify", 8, "Q8_0_P"):   {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
+    ("balanced", "verify", 8, "Q8_0_P"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("lossless", "verify", 8, "Q6_K_P"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
-    ("balanced", "verify", 8, "Q6_K_P"):   {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
+    ("balanced", "verify", 8, "Q6_K_P"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("lossless", "verify", 8, "F32"):      {"uses_xmx": False, "precision": "FP32_EXACT"},
-    ("balanced", "verify", 8, "F32"):      {"uses_xmx": True,  "precision": "XMX_3PART_BF16_EXACT"},
-    ("balanced", "verify", 8, "NVFP4"):    {"uses_xmx": False, "precision": "FP32_EXACT"},  # needs Md>=17
-    ("balanced", "verify", 8, "IQ4_XS"):   {"uses_xmx": False, "precision": "FP32_EXACT"},  # needs Md>=64
-    ("balanced", "verify", 8, "Q4_0"):     {"uses_xmx": False, "precision": "FP32_EXACT"},  # no XMX path
-    # Prefill M=8..102: Lossless and Balanced take identical launch_gemm path (no mode gate!)
-    ("lossless", "prefill", 8,   "Q8_0_P"): {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
+    ("balanced", "verify", 8, "F32"):      {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("balanced", "verify", 8, "NVFP4"):    {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("balanced", "verify", 8, "IQ4_XS"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("balanced", "verify", 8, "Q4_0"):     {"uses_xmx": False, "precision": "FP32_EXACT"},
+    # Prefill M=8..102: default Lossless (Option A) stays strictly on FP32 serial GEMV; Balanced takes shared XMX path
+    ("lossless", "prefill", 8,   "Q8_0_P"): {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "prefill", 8,   "Q8_0_P"): {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
-    ("lossless", "prefill", 32,  "NVFP4"):  {"uses_xmx": True,  "precision": "XMX_3PART_BF16_EXACT"},
+    ("lossless", "prefill", 32,  "NVFP4"):  {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "prefill", 32,  "NVFP4"):  {"uses_xmx": True,  "precision": "XMX_3PART_BF16_EXACT"},
-    ("lossless", "prefill", 33,  "Q8_0_P"): {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
+    ("lossless", "prefill", 33,  "Q8_0_P"): {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "prefill", 33,  "Q8_0_P"): {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
-    ("lossless", "prefill", 33,  "IQ4_XS"): {"uses_xmx": False, "precision": "FP32_EXACT"},  # needs Md>=64
-    ("lossless", "prefill", 64,  "IQ4_XS"): {"uses_xmx": True,  "precision": "XMX_1PART_FP16_CLAMPED"},
+    ("lossless", "prefill", 64,  "Q8_0"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("lossless", "prefill", 64,  "Q4_K"):   {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("lossless", "prefill", 64,  "F32"):    {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("lossless", "prefill", 33,  "IQ4_XS"): {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("lossless", "prefill", 64,  "IQ4_XS"): {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "prefill", 64,  "IQ4_XS"): {"uses_xmx": True,  "precision": "XMX_1PART_FP16_CLAMPED"},
-    ("lossless", "prefill", 64,  "IQ3_S"):  {"uses_xmx": True,  "precision": "XMX_1PART_FP16_CLAMPED"},
-    ("lossless", "prefill", 64,  "IQ1_S"):  {"uses_xmx": False, "precision": "FP32_EXACT"},  # allow_fp16=False
+    ("lossless", "prefill", 64,  "IQ3_S"):  {"uses_xmx": False, "precision": "FP32_EXACT"},
+    ("lossless", "prefill", 64,  "IQ1_S"):  {"uses_xmx": False, "precision": "FP32_EXACT"},
     ("balanced", "prefill", 102, "Q8_0_P"): {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
     ("balanced", "prefill", 102, "Q4_K"):   {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
     ("balanced", "prefill", 102, "Q5_K"):   {"uses_xmx": True,  "precision": "XMX_2PART_BF16_ROUNDED"},
@@ -970,11 +999,13 @@ class TestLfm3NonMoeSourceAnchors794(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.lfm3_raw = LFM3_GRAPH_HPP.read_text(encoding="utf-8")
+        cls.xl_raw = LFM3_XMX_LOSSLESS_HPP.read_text(encoding="utf-8")
         cls.gemv_raw = XE2_GEMV_HPP.read_text(encoding="utf-8")
         cls.plan_raw = KERNEL_PLAN_TYPES_HPP.read_text(encoding="utf-8")
         cls.q8p_gu_raw = Q8P_GATE_UP_HPP.read_text(encoding="utf-8")
 
         cls.lfm3 = strip_cpp_comments(cls.lfm3_raw)
+        cls.xl = strip_cpp_comments(cls.xl_raw)
         cls.gemv = strip_cpp_comments(cls.gemv_raw)
         cls.plan = strip_cpp_comments(cls.plan_raw)
         cls.q8p_gu = strip_cpp_comments(cls.q8p_gu_raw)
@@ -990,15 +1021,60 @@ class TestLfm3NonMoeSourceAnchors794(unittest.TestCase):
         self.assertNotIn("getenv", lgn)
 
     def test_02_lfm3_launch_gemm_wrapper_anchor(self) -> None:
-        """Lfm3Graph::launch_gemm forwards fixed args (reuse_p=false, fp16_policy=std::nullopt)."""
-        blk = normalize_ws(extract_function_block(self.lfm3, "static void launch_gemm("))
-        self.assertIn(
-            "::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, "
-            "std::nullopt, kernel_plan::gemv_runtime_plan(), drafter_mode_on());",
-            blk,
-        )
-        # Document #794 gap: lfm3_graph.hpp never calls launch_gemm_normed_xmx.
+        """Lfm3Graph::launch_gemm routes through select_nonmoe_route; only Balanced keeps the default FP16 policy."""
+        self.assertNotIn("static void launch_gemm(", self.lfm3)
+        self.assertIn('#include "lfm3_xmx_lossless.hpp"', self.lfm3)
+        blk = normalize_ws(extract_function_block(self.lfm3, "void launch_gemm("))
+        steps = [
+            "auto plan = kernel_plan::gemv_runtime_plan();",
+            "xl::select_nonmoe_route(quality_mode_ == QualityMode::Lossless, plan.verify, false, "
+            "plan.xmx_prefill, wtype, M, N, K, drafter, lossless_xmx3p_env_);",
+            "if (route == xl::NonMoeRoute::BalancedXmx) { ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, "
+            "false, false, false, std::nullopt, plan, drafter); return; }",
+            "#if !defined(B70_XE_LPG) if (route == xl::NonMoeRoute::LosslessXmx3p && &q == &dev->q && ensure_xmx3p_scratch(M, K) && "
+            "xl::try_launch_lossless_xmx3p(q, wtype, W, X, Y, N, K, M, xmx3p_scratch_, xmx3p_scratch_bytes_)) return; #endif",
+            "plan.xmx_prefill = false; ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, "
+            "std::optional<bool>(false), plan, drafter);",
+        ]
+        at = [blk.find(step) for step in steps]
+        self.assertNotIn(-1, at, blk)
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(blk.count("std::nullopt"), 1)
+        self.assertEqual(blk.count("::b70::launch_gemm("), 2)
         self.assertNotIn("launch_gemm_normed_xmx", self.lfm3)
+
+        # Scratch: allocated by the first exact launch, fails closed, and the old buffer is drained before its free.
+        ens = normalize_ws(extract_function_block(self.lfm3, "bool ensure_xmx3p_scratch("))
+        self.assertIn("dev->alloc_dev_aligned<uint8_t>(64, bytes);", ens)
+        self.assertIn("catch (const std::exception& e) { xmx3p_alloc_failed_ = true;", ens)
+        self.assertLess(ens.index("dev->q.wait();"), ens.index("sycl::free(xmx3p_scratch_, dev->ctx);"))
+        self.assertEqual(self.lfm3.count("ensure_xmx3p_scratch("), 2)   # its definition and launch_gemm
+
+    def test_02b_route_policy_and_host_cache_key_anchors(self) -> None:
+        """select_nonmoe_route is the policy modelled below; hc_key() holds the mode and the XMX switch."""
+        fn = normalize_ws(extract_function_block(self.xl, "constexpr NonMoeRoute select_nonmoe_route("))
+        for anchor in (
+            "if (verifying || outer_verify || M <= 1 || !xmx_prefill_enabled || N < 16 || K <= 0) return NonMoeRoute::SerialFp32;",
+            "if (is_lossless) { if (N <= 512 || (K <= 512 && N <= 2048)) return NonMoeRoute::SerialFp32;",
+            "const bool q8p = wtype == GGML_Q8_0_P && K >= 64 && K % 64 == 0 && ((M & 7) == 0 || (M & 7) >= 5);",
+            "const bool q80 = wtype == GGML_Q8_0 && K >= 32 && K % 32 == 0;",
+            "if (lossless_xmx3p_enabled && M >= 8 && !drafter && (q8p || q80)) return NonMoeRoute::LosslessXmx3p; return NonMoeRoute::SerialFp32; }",
+        ):
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, fn)
+        self.assertTrue(fn.endswith("return NonMoeRoute::BalancedXmx; }"))
+
+        key = normalize_ws(extract_function_block(self.lfm3, "HostCacheKey hc_key() const noexcept"))
+        self.assertIn("make_key(q8_kv); key.quality_mode = int(quality_mode_);", key)   # unconditional
+        self.assertEqual(key.count("key.quality_mode"), 1)
+        self.assertIn("if (lossless_xmx3p_env_) planar |= 1u << 24;", key)
+        self.assertIn("if (kernel_plan::gemv_runtime_plan().xmx_prefill) planar |= 1u << 25;", key)
+        bits = re.findall(r"planar \|= 1u << (\d+);", key)
+        self.assertEqual(len(bits), len(set(bits)))
+
+        self.assertNotIn("getenv", self.xl)
+        for sig in ("void launch_gemm(", "bool ensure_xmx3p_scratch(", "HostCacheKey hc_key() const noexcept"):
+            self.assertNotIn("getenv", extract_function_block(self.lfm3, sig))
 
     def test_03_lfm3_quality_mode_and_verify_scope_anchors(self) -> None:
         """Verify set_quality_mode (Lossless/Balanced only; Speed rejected) and VerifyScope."""
@@ -1013,9 +1089,7 @@ class TestLfm3NonMoeSourceAnchors794(unittest.TestCase):
         fr = normalize_ws(extract_function_block(self.lfm3, "void forward_rows("))
         self.assertIn("if (M <= 0 || M > MAX_PREFILL_CHUNK)", fr)
         self.assertIn(
-            "VerifyScope scope(outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);",
-            fr,
-        )
+            "const bool outer_verify = verify_mode_on(); VerifyScope scope(outer_verify || verifying || M == 1);", fr)
         self.assertIn(
             "launch_gemm(dev->q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, logits_rows);",
             fr,
@@ -1200,7 +1274,11 @@ class TestLfm3NonMoeDispatchMatrix794(unittest.TestCase):
                         self.assertEqual(dec.family_m, md)
 
                         with self.subTest(mode=mode, path=path, M=m, wtype=wtype):
-                            if md < 8:
+                            if mode == "lossless" and md >= 8:
+                                self.assertFalse(dec.uses_xmx)
+                                self.assertIsNone(dec.a_parts)
+                                self.assertEqual(dec.precision_class, "FP32_EXACT")
+                            elif md < 8:
                                 self.assertFalse(dec.uses_xmx)
                                 self.assertEqual(dec.precision_class, "FP32_EXACT")
                             elif wtype in xmx_m8_2part:
@@ -1241,26 +1319,18 @@ class TestLfm3NonMoeDispatchMatrix794(unittest.TestCase):
                 self.assertEqual(dec.uses_xmx, expected["uses_xmx"])
                 self.assertEqual(dec.precision_class, expected["precision"])
 
-    def test_04_verify_m8_lossless_vs_balanced_divergence(self) -> None:
-        """Verify M=8 blocks XMX in Lossless (Md=1) but enters XMX in Balanced (Md=8)."""
-        for proj in ("wconv_in", "wconv_out", "wq", "wk_hd64", "wk_hd128", "wo", "wgate", "wdown", "lm_head"):
-            for wtype in ("GGML_Q8_0_P", "GGML_Q8_0", "GGML_Q4_K", "GGML_Q6_K_P", "GGML_BF16", "GGML_F32"):
-                d_lossless = dispatch_lfm3_nonmoe_projection(proj, wtype, "lossless", "verify", 8)
-                d_balanced = dispatch_lfm3_nonmoe_projection(proj, wtype, "balanced", "verify", 8)
-                with self.subTest(proj=proj, wtype=wtype):
-                    self.assertTrue(d_lossless.effective_verify)
-                    self.assertEqual(d_lossless.family_m, 1)
-                    self.assertFalse(d_lossless.uses_xmx)
-
-                    self.assertFalse(d_balanced.effective_verify)
-                    self.assertEqual(d_balanced.family_m, 8)
-                    self.assertTrue(d_balanced.uses_xmx)
-
-        # In Balanced verify at M=2..7, Md < 8 -> still stays off XMX.
-        for m in range(2, 8):
-            d = dispatch_lfm3_nonmoe_projection("wq", "GGML_Q8_0_P", "balanced", "verify", m)
-            self.assertFalse(d.uses_xmx)
-            self.assertEqual(d.family_m, m)
+    def test_04_verify_is_serial_in_both_modes(self) -> None:
+        """Verify M=1..8 takes the same non-XMX kernels in Lossless and Balanced (Md=1)."""
+        for proj in LFM3_PROJECTION_SHAPES:
+            for wtype in LFM3_ALL_NONMOE_FORMATS:
+                for m in range(1, K_VERIFY_CHUNK_MAX + 1):
+                    d_lossless = dispatch_lfm3_nonmoe_projection(proj, wtype, "lossless", "verify", m)
+                    d_balanced = dispatch_lfm3_nonmoe_projection(proj, wtype, "balanced", "verify", m)
+                    with self.subTest(proj=proj, wtype=wtype, M=m):
+                        self.assertEqual(d_lossless, d_balanced)
+                        self.assertTrue(d_balanced.effective_verify)
+                        self.assertEqual(d_balanced.family_m, 1)
+                        self.assertFalse(d_balanced.uses_xmx)
 
     def test_05_m32_vs_m33_boundary_across_all_lfm3_projections(self) -> None:
         """Exact behavior at the M=32 / M=33 boundary for small-N, router, wide, and FFN shapes."""
@@ -1299,10 +1369,19 @@ class TestLfm3NonMoeDispatchMatrix794(unittest.TestCase):
             self.assertEqual(d33.backend, "xmx_dpas_wide")
             self.assertEqual((d33.mt, d33.nsg, d33.k_splits), (4, 8, 1))
 
-        # 5. lm_head (128000x2048, N>=16384): NSG=8 at M=8/32/33
-        d8_lm = dispatch_lfm3_nonmoe_projection("lm_head", "GGML_Q8_0_P", "balanced", "verify", 8)
-        self.assertEqual(d8_lm.backend, "xmx_dpas_wide")
-        self.assertEqual((d8_lm.mt, d8_lm.nsg), (1, 8))
+        # 5. lm_head (128000x2048, N>=16384): ordinary prefill requests logits_rows=1 (M=1 serial GEMV)
+        d8_lm = dispatch_lfm3_nonmoe_projection("lm_head", "GGML_Q8_0_P", "balanced", "prefill", 8)
+        self.assertFalse(d8_lm.uses_xmx)
+        self.assertEqual(d8_lm.precision_class, "FP32_EXACT")
+
+        # 6. Lossless: default (Option A) stays FP32 on every projection; opt-in enables 3P-BF16 on non-small, non-lm_head prefill.
+        for proj in LFM3_PROJECTION_SHAPES:
+            for m in (32, 33):
+                d_def = dispatch_lfm3_nonmoe_projection(proj, "GGML_Q8_0", "lossless", "prefill", m)
+                self.assertEqual(d_def.precision_class, "FP32_EXACT")
+                d_opt = dispatch_lfm3_nonmoe_projection(proj, "GGML_Q8_0", "lossless", "prefill", m, lossless_xmx3p=True)
+                stay_fp32 = proj in ("wk_hd64", "wv_hd64", "w_router", "w_head_gate", "lm_head")
+                self.assertEqual(d_opt.precision_class, "FP32_EXACT" if stay_fp32 else "XMX_3PART_BF16_EXACT")
 
     def test_06_dense_ffn_fused_q8p_gate_up_r2_and_q6k_lm_head_special_paths(self) -> None:
         """Dense Q8_0_P wgate/wup take fused ESIMD r2 ONLY at M in {1,2}; Q6_K lm_head takes ESIMD small-M."""
@@ -1316,13 +1395,13 @@ class TestLfm3NonMoeDispatchMatrix794(unittest.TestCase):
             self.assertTrue(d.uses_xmx)
             self.assertNotEqual(d.backend, "gemv_q8p_gate_up_r2_esimd")
 
-        # Q6_K lm_head (128000x2048) at M=1 decode and M=8 lossless verify hits Q6KSmallMEsimdKernel.
+        # Q6_K lm_head (128000x2048) at M=1 decode and M=8 verify hits Q6KSmallMEsimdKernel.
         d_lm1 = dispatch_lfm3_nonmoe_projection("lm_head", "GGML_Q6_K", "lossless", "decode", 1)
         d_lm8_l = dispatch_lfm3_nonmoe_projection("lm_head", "GGML_Q6_K", "lossless", "verify", 8)
         d_lm8_b = dispatch_lfm3_nonmoe_projection("lm_head", "GGML_Q6_K", "balanced", "verify", 8)
         self.assertEqual(d_lm1.backend, "gemv_q6k_esimd_small_m")
         self.assertEqual(d_lm8_l.backend, "gemv_q6k_esimd_small_m")
-        self.assertTrue(d_lm8_b.uses_xmx)  # Balanced verify M=8 -> Md=8 -> XMX wide!
+        self.assertEqual(d_lm8_b, d_lm8_l)
 
 
 class TestLfm3NonMoeNegativeControlsAndPrecision794(unittest.TestCase):
@@ -1403,50 +1482,62 @@ class TestLfm3NonMoeNegativeControlsAndPrecision794(unittest.TestCase):
                 d_off = dispatch_lfm3_nonmoe_projection("wq", wtype, "balanced", "prefill", m, xmx_prefill=False)
                 self.assertFalse(d_off.uses_xmx, f"xmx_prefill=False entered XMX: {wtype} M={m}")
 
-    def test_05_lossless_precision_contract_catches_794_gaps(self) -> None:
-        """Lossless precision guard flags unverified FP16 / 2-part XMX paths and passes exact ones."""
-        # 1. Exact paths pass Lossless guard: M=1 decode, M=8 lossless verify, F32/NVFP4 3-part XMX,
-        #    and IQ1_S (blocked by allow_fp16 default).
-        for wt, path, m in (
-            ("GGML_Q8_0_P", "decode", 1),
-            ("GGML_Q8_0_P", "verify", 8),
-            ("GGML_Q4_K",   "verify", 8),
-            ("GGML_F32",    "prefill", 64),
-            ("GGML_NVFP4",  "prefill", 64),
-            ("GGML_IQ1_S",  "prefill", 102),
-            ("GGML_Q4_0",   "prefill", 102),
+    def test_05_lossless_precision_contract_is_sealed(self) -> None:
+        """No projection, format or M reaches a rounding XMX kernel in Lossless; Balanced keeps the fast ones."""
+        for proj in LFM3_PROJECTION_SHAPES:
+            for wt in LFM3_ALL_NONMOE_FORMATS:
+                for m in MATRIX_M_VALUES:
+                    d = dispatch_lfm3_nonmoe_projection(proj, wt, "lossless", "prefill", m)
+                    ok, why = lossless_precision_guard("lossless", d)
+                    with self.subTest(proj=proj, wtype=wt, M=m):
+                        self.assertTrue(ok, why)
+                        self.assertIn(d.precision_class, ("FP32_EXACT", "XMX_3PART_BF16_EXACT"))
+
+        # The guard still catches both former leaks: the dispatch before #794 passed fp16_policy=std::nullopt.
+        for wt, m, parts in (("GGML_IQ3_S", 64, 1), ("GGML_IQ4_XS", 64, 1), ("GGML_Q8_0_P", 33, 2), ("GGML_Q4_K", 33, 2)):
+            old = dispatch_xe2_launch_gemm(wt, 2048, 2048, m)
+            self.assertEqual(old.a_parts, parts)
+            ok, why = lossless_precision_guard("lossless", old)
+            self.assertFalse(ok)
+            self.assertIn(f"{parts}-part", why)
+            # Balanced prefill is unchanged by the route.
+            self.assertEqual(dispatch_lfm3_nonmoe_projection("wq", wt, "balanced", "prefill", m), old)
+
+    def test_06_lossless_xmx3p_negative_controls(self) -> None:
+        """Default stays FP32; opt-in respects rollback, drafter, verify, M < 8 and bad K."""
+        def lossless(wt: str, m: int = 64, **kw) -> DispatchDecision:
+            return dispatch_lfm3_nonmoe_projection("wq", wt, "lossless", "prefill", m, **kw)
+
+        for wt in ("GGML_Q8_0_P", "GGML_Q8_0"):
+            self.assertFalse(lossless(wt).uses_xmx)
+            self.assertEqual(lossless(wt).precision_class, "FP32_EXACT")
+            self.assertEqual(lossless(wt, lossless_xmx3p=True).backend, "lfm3_xmx_3p_bf16")
+            for d in (
+                lossless(wt, lossless_xmx3p=True, xmx_prefill=False),
+                lossless(wt, lossless_xmx3p=True, drafter=True),
+                lossless(wt, lossless_xmx3p=True, outer_verify=True),
+                lossless(wt, 7, lossless_xmx3p=True),
+                lossless(wt, lossless_xmx3p=True, k=2064),
+            ):
+                self.assertFalse(d.uses_xmx)
+                self.assertEqual(d.precision_class, "FP32_EXACT")
+        self.assertTrue(lossless("GGML_Q8_0", lossless_xmx3p=True, k=2080).uses_xmx)      # K % 32 == 0
+        self.assertFalse(lossless("GGML_Q8_0_P", lossless_xmx3p=True, k=2080).uses_xmx)   # K % 64 != 0
+        # v3: N <= 512 (kpar), Q8_0_P M % 8 in {1..4} (ESIMD tail), and misaligned W/X/Y all stay on SerialFp32.
+        for d in (
+            dispatch_lfm3_nonmoe_projection("wk_hd64", "GGML_Q8_0_P", "lossless", "prefill", 64, lossless_xmx3p=True),
+            dispatch_lfm3_nonmoe_projection("wk_hd64", "GGML_Q8_0", "lossless", "prefill", 64, lossless_xmx3p=True),
+            lossless("GGML_Q8_0_P", 33, lossless_xmx3p=True),
+            lossless("GGML_Q8_0_P", lossless_xmx3p=True, w_addr=8),
+            lossless("GGML_Q8_0", lossless_xmx3p=True, w_addr=1),
+            lossless("GGML_Q8_0_P", lossless_xmx3p=True, x_addr=8),
+            lossless("GGML_Q8_0", lossless_xmx3p=True, x_addr=8),
+            lossless("GGML_Q8_0_P", lossless_xmx3p=True, y_addr=2),
+            lossless("GGML_Q8_0", lossless_xmx3p=True, y_addr=2),
         ):
-            d = dispatch_lfm3_nonmoe_projection("wq", wt, "lossless", path, m)
-            ok, why = lossless_precision_guard("lossless", d)
-            with self.subTest(exact=(wt, path, m)):
-                self.assertTrue(ok, f"Expected lossless-compliant: {wt} {path} M={m} ({why})")
-
-        # 2. #794 FP16 leak: IQ3_S and IQ4_XS enter 1-part FP16 XMX at M>=64 in Lossless prefill
-        #    because Lfm3Graph::launch_gemm passes fp16_policy=std::nullopt!
-        for wt in ("GGML_IQ3_S", "GGML_IQ4_XS"):
-            d = dispatch_lfm3_nonmoe_projection("wq", wt, "lossless", "prefill", 64)
-            self.assertTrue(d.uses_xmx)
-            self.assertEqual(d.precision_class, "XMX_1PART_FP16_CLAMPED")
-            ok, why = lossless_precision_guard("lossless", d)
-            self.assertFalse(ok)
-            self.assertIn("1-part FP16 clamped XMX", why)
-
-            # Confirm that passing fp16_policy=False directly to xe2_gemv.hpp::launch_gemm
-            # closes the leak cleanly (exact remediation precondition for #794!).
-            d_fixed = dispatch_xe2_launch_gemm(wt, 2048, 2048, 64, fp16_policy=False)
-            self.assertFalse(d_fixed.uses_xmx)
-            self.assertTrue(lossless_precision_guard("lossless", d_fixed)[0])
-
-        # 3. #794 2-part BF16 gap: Q8_0_P / K-quants / BF16 / F16 enter 2-part BF16 XMX in
-        #    Lossless prefill at M>=8 without mode gating; guard flags them explicitly.
-        for wt in ("GGML_Q8_0_P", "GGML_Q8_0", "GGML_Q4_K", "GGML_Q5_K", "GGML_Q6_K", "GGML_BF16", "GGML_F16"):
-            d = dispatch_lfm3_nonmoe_projection("wq", wt, "lossless", "prefill", 33)
-            self.assertEqual(d.precision_class, "XMX_2PART_BF16_ROUNDED")
-            ok, why = lossless_precision_guard("lossless", d)
-            self.assertFalse(ok)
-            self.assertIn("GAP_794", why)
-            # Balanced mode permits 2-part XMX rounding.
-            self.assertTrue(lossless_precision_guard("balanced", d)[0])
+            self.assertFalse(d.uses_xmx)
+            self.assertEqual(d.precision_class, "FP32_EXACT")
+        self.assertTrue(lossless("GGML_Q8_0", 33, lossless_xmx3p=True).uses_xmx)
 
 
 if __name__ == "__main__":

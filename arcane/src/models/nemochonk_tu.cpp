@@ -43,10 +43,11 @@ std::unique_ptr<ModelGraphBase> make_nemochonk_graph(const GGUFFile& gguf, const
         if (ec != std::errc{} || end != spec.data() + spec.size() || spec_k < 1 || spec_k > NemoChonkGraph::kMaxSpec)
             throw std::invalid_argument("B70_NEMOCHONK_MTP_SPEC must be 1..5 (got '" + spec + "')");
     }
-    if (cards.size() != 1 || num_slots != 1)
-        throw std::invalid_argument("nemochonk requires exactly one GPU and one sequence slot");
+    if ((cards.size() != 1 && cards.size() != 2 && cards.size() != 4) || num_slots != 1)
+        throw std::invalid_argument("nemochonk requires one, two or four GPUs and one sequence slot (got " + std::to_string(cards.size()) +
+                                    " GPUs, " + std::to_string(num_slots) + " slots)");
     if (use_q8_kv) throw std::invalid_argument("nemochonk supports FP16 KV only (--kv f16)");
-    return std::make_unique<NemoChonkGraph>(gguf, cards.front(), ctx_limit, draft, spec_k);
+    return std::make_unique<NemoChonkGraph>(gguf, cards, ctx_limit, draft, spec_k);
 }
 
 } // namespace b70

@@ -41,6 +41,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -644,5 +645,247 @@ template <class Graph> struct Snapshot {
     int32_t restore(Graph& g) { return g.restore_state(st); }
     void clear() { st = State{}; }
 };
+
+// ---- Same-slot prefix (#819) -----------------------------------------------------------------------------------
+// The full-attention visits hold 32 KiB per position, so past ~24K positions a portable State exceeds the 1 GiB
+// INK_SNAP_MAX_MB and nothing was kept. Those rows are append-only, though: after a prompt of n tokens, decoding only
+// writes rows >= n. A same-slot state keeps just what decoding overwrites (the windowed tails, convolutions, drafter
+// taps, logits row, tokens: ~239 MiB at any length) and leaves rows [0, n) of the 16 full-attention K/V planes on the
+// card. It is valid only on exactly those planes, so it names them: the VMM allocation generation (every release bumps
+// it, which also catches a re-grown plane at the same address), the V pitch, the 16 plane addresses, and the ticket of
+// the graph's SameSlotGuard (a rewind below n or a sampled step voids it). It is never written to a file.
+// Everything here is host-only, without SYCL: tests/test_inkling2_same_slot_wire_819_cpu.cpp runs it directly.
+// Oracle: tests/test_inkling2_same_slot_prefix_reuse_819_cpu.cpp. Its per-plane digests are not computed here (that
+// would read every kept row back from the card); generation, pitch, addresses and ticket stand in for them.
+
+inline constexpr int same_slot_planes = 16;   // 8 full-attention visits: K in plane 2 i, V in plane 2 i + 1
+
+// Why a same-slot state cannot be taken or used (none: it can).
+enum class SameSlotMiss : int {
+    none = 0, disabled, longer_file, not_held, unusable, cancelled, unchecked_rows, selection, pictures, multi_rank,
+    not_paged, identity, alloc_generation, addresses, pitch, coverage, voided, prefix,
+};
+inline const char* same_slot_miss_name(SameSlotMiss m) noexcept {
+    constexpr const char* names[] = {"none", "disabled", "the held cache file covers more", "nothing held",
+                                     "the graph needs a reset", "cancelled", "unchecked rows", "sampling or JSON",
+                                     "pictures", "more than one card", "no paged KV", "model or mode changed",
+                                     "KV planes released", "KV planes moved", "V pitch changed", "rows not covered",
+                                     "rewound or sampled since", "the prompt does not start with it"};
+    const auto i = static_cast<size_t>(m);
+    return i < std::size(names) ? names[i] : "?";
+}
+
+// What the kept values depend on besides the tokens.
+struct SameSlotIdentity {
+    uint64_t model_id = 0, arith_id = 0;   // as in Header
+    uint64_t draft_id = 0, vision_id = 0;  // drafter geometry and draft ceiling; image projector (0: none)
+    int mode = 0;                          // the engine's QualityMode
+    bool operator==(const SameSlotIdentity&) const = default;
+};
+
+// The planes a graph holds now (Inkling2Rank::full_kv_planes).
+struct SameSlotPlanes {
+    uint64_t vmm_alloc_gen = 0;
+    size_t v_pitch = 0;      // rows of every V channel; 0 when unset or not the same on all eight visits
+    size_t committed = 0;    // rows mapped on every plane
+    std::array<uintptr_t, same_slot_planes> va_tags{};
+    bool paged = false;
+};
+
+// A graph's live state as far as a same-slot state is concerned (Inkling2Graph::same_slot_live).
+struct SameSlotLive {
+    SameSlotPlanes planes;
+    SameSlotIdentity id;
+    uint64_t ticket = 0;     // SameSlotGuard::ticket()
+    size_t position = 0;
+    int tp_world = 1;
+    bool usable = true, cancelled = false, unchecked_rows = false, selection = false, pictures = false;
+};
+
+// The graph's side of the contract: which captured prefix is still intact below the live position. One prefix at a
+// time; arm() voids the one before.
+class SameSlotGuard {
+public:
+    uint64_t arm(size_t prefix_len) noexcept { prefix_len_ = prefix_len; return ticket_ = ++issued_; }
+    void invalidate() noexcept { ticket_ = 0; prefix_len_ = 0; }
+    // The position went back to new_pos: rows >= new_pos will be written again.
+    void rewound(size_t new_pos) noexcept { if (new_pos < prefix_len_) invalidate(); }
+    uint64_t ticket() const noexcept { return ticket_; }   // 0: none
+
+private:
+    uint64_t issued_ = 0, ticket_ = 0;
+    size_t prefix_len_ = 0;
+};
+
+// The live state allows neither taking nor using a same-slot state.
+inline SameSlotMiss same_slot_state_miss(const SameSlotLive& live) noexcept {
+    if (!live.usable) return SameSlotMiss::unusable;
+    if (live.cancelled) return SameSlotMiss::cancelled;
+    if (live.unchecked_rows) return SameSlotMiss::unchecked_rows;
+    if (live.selection) return SameSlotMiss::selection;
+    if (live.pictures) return SameSlotMiss::pictures;
+    if (live.tp_world != 1) return SameSlotMiss::multi_rank;
+    if (!live.planes.paged) return SameSlotMiss::not_paged;
+    return SameSlotMiss::none;
+}
+
+struct SameSlotState {
+    uint64_t vmm_alloc_gen = 0, ticket = 0;
+    size_t bound_v_pitch = 0, prefix_len = 0;
+    std::array<uintptr_t, same_slot_planes> va_tags{};
+    SameSlotIdentity id;
+    State mut;   // a State whose full-attention applications hold no rows (omit_full_attention)
+
+    bool held() const { return prefix_len > 0 && mut.held(); }
+    size_t bytes() const { return mut.bytes(); }
+    void bind(const SameSlotLive& live, uint64_t guard_ticket) noexcept {
+        vmm_alloc_gen = live.planes.vmm_alloc_gen;
+        bound_v_pitch = live.planes.v_pitch;
+        va_tags = live.planes.va_tags;
+        id = live.id;
+        prefix_len = live.position;
+        ticket = guard_ticket;
+    }
+    // none: req_tokens can continue from this state on the live planes, [0, prefix_len) as they stand.
+    SameSlotMiss miss(const SameSlotLive& live, const std::vector<int32_t>& req_tokens) const noexcept {
+        if (!held() || mut.tokens.size() != prefix_len || !mut.pictures.empty()) return SameSlotMiss::not_held;
+        if (const auto m = same_slot_state_miss(live); m != SameSlotMiss::none) return m;
+        if (live.id != id) return SameSlotMiss::identity;
+        const auto& p = live.planes;
+        if (p.vmm_alloc_gen != vmm_alloc_gen) return SameSlotMiss::alloc_generation;
+        if (p.va_tags != va_tags || std::find(va_tags.begin(), va_tags.end(), uintptr_t(0)) != va_tags.end())
+            return SameSlotMiss::addresses;
+        if (p.v_pitch != bound_v_pitch) return SameSlotMiss::pitch;
+        if (p.v_pitch < prefix_len || p.committed < prefix_len || live.position < prefix_len)
+            return SameSlotMiss::coverage;
+        if (!ticket || live.ticket != ticket) return SameSlotMiss::voided;
+        if (req_tokens.size() < prefix_len ||
+            !std::equal(mut.tokens.begin(), mut.tokens.end(), req_tokens.begin()))
+            return SameSlotMiss::prefix;
+        if (std::any_of(req_tokens.begin(), req_tokens.end(), [](int32_t t) { return t >= picture_id0; }))
+            return SameSlotMiss::pictures;
+        return SameSlotMiss::none;
+    }
+    bool matches_live_kv(const SameSlotLive& live, const std::vector<int32_t>& req_tokens) const noexcept {
+        return miss(live, req_tokens) == SameSlotMiss::none;
+    }
+};
+
+// The header of a same-slot state from a whole state's: no rows for the full-attention applications (il % 6 == 5).
+// header_error refuses it wherever a portable state is wanted (Geometry::keep asks for every position there).
+inline void omit_full_attention(Header& h) noexcept {
+    for (uint64_t il = 5; il < std::min(h.applications, uint64_t(max_applications)); il += 6) h.count[il] = 0;
+}
+// What a graph requires of a same-slot state: its own geometry, without the full-attention rows.
+inline Geometry same_slot_geometry(Geometry g) noexcept {
+    for (uint64_t il = 5; il < std::min(g.applications, uint64_t(max_applications)); il += 6) g.keep[size_t(il)] = 0;
+    return g;
+}
+
+// Serving: the one same-slot state an engine keeps. Opt-in with INK_SAME_SLOT=1; INK_SNAP=0 turns it off too.
+struct SameSlot {
+    SameSlotState st;
+    size_t accepted = 0, skipped = 0, rolled_back = 0, hits = 0;
+    int mode = 0;   // SameSlotIdentity::mode of the engine
+    bool on = env_flag("INK_SAME_SLOT", false);
+    void clear() { st = SameSlotState{}; }
+};
+
+// want more bytes next to `held` stay within cap.
+inline bool snap_fits(uint64_t want, uint64_t held, uint64_t cap) noexcept { return want <= cap && held <= cap - want; }
+inline size_t snap_cap_bytes() { return size_t(std::max(1, env_int("INK_SNAP_MAX_MB", 1024))) << 20; }
+
+// The reset before a prompt read from position 0 has released the planes: free the state bound to them.
+// (Keeper: NativeInklingEngine::Impl; the engine tests' keepers may have no same_slot.)
+template <class Keeper> void drop_same_slot(Keeper& k) {
+    if constexpr (requires { k.same_slot.clear(); }) k.same_slot.clear();
+}
+
+// Serving: keep the state after a prompt, for a later request that starts with it, within INK_SNAP_MAX_MB (1024) of
+// host memory including the held cache file. Either the portable snapshot or the same-slot state, never both: the
+// snapshot whenever it fits (it survives a reset), otherwise the same-slot state where the graph allows one. A
+// replacement is built privately. Without host memory for it, or on any error, the same-slot path leaves what was kept
+// as it was; on success the old state is freed before the new one is published. (The snapshot itself is still
+// replaced free-first, Snapshot::try_take.) keep_ms grows by the time spent copying.
+template <class Keeper, class Graph>
+void keep_prompt_state(Keeper& k, Graph& g, const std::vector<int32_t>& ids, State* saved, double& keep_ms) {
+    using clock = std::chrono::steady_clock;
+    const auto add_ms = [&](clock::time_point t) {
+        const double ms = std::chrono::duration<double, std::milli>(clock::now() - t).count();
+        keep_ms += ms;
+        return ms;
+    };
+    constexpr double mib = double(1u << 20);
+    constexpr bool has_same_slot = requires { k.same_slot.st; };
+    const size_t want = g.capture_bytes(), kept = k.held.held() ? k.held.bytes() : 0, cap = snap_cap_bytes();
+    if (snap_fits(want, kept, cap)) {
+        const auto t = clock::now();
+        bool captured = false;
+        if constexpr (has_same_slot) {   // set aside, so the two are never both kept; back if nothing replaces it
+            SameSlotState prior = std::exchange(k.same_slot.st, SameSlotState{});
+            try {
+                captured = k.snap.try_take(g, ids, saved);
+            } catch (...) {
+                k.same_slot.st = std::move(prior);
+                throw;
+            }
+            if (!captured) k.same_slot.st = std::move(prior);
+        } else {
+            captured = k.snap.try_take(g, ids, saved);
+        }
+        const double ms = add_ms(t);
+        if (captured)
+            std::fprintf(stderr, "[b70_engine] snapshot: %zu positions kept (%.1f MiB, %.3f s)\n", ids.size(),
+                         double(k.snap.st.bytes()) / mib, ms / 1e3);
+        return;
+    }
+    ++k.snap.skipped;
+    std::fprintf(stderr, "[b70_engine] snapshot: %zu positions not kept (%.1f MiB%s exceeds INK_SNAP_MAX_MB)\n",
+                 ids.size(), double(want) / mib, kept ? " with the held cache file" : "");
+    if constexpr (has_same_slot) {
+        auto& slot = k.same_slot;
+        if (!slot.on) return;
+        if (const auto m = same_slot_state_miss(g.same_slot_live(slot.mode)); m != SameSlotMiss::none) {
+            ++slot.skipped;
+            std::fprintf(stderr, "[b70_engine] same-slot: not kept (%s)\n", same_slot_miss_name(m));
+            return;
+        }
+        const size_t part = g.same_slot_capture_bytes();
+        if (!part || !snap_fits(part, kept, cap)) {
+            ++slot.skipped;
+            slot.clear();
+            if (k.snap.st.held() && !snap_fits(k.snap.st.bytes(), kept, cap)) k.snap.clear();
+            std::fprintf(stderr, "[b70_engine] same-slot: %zu positions not kept (%.1f MiB exceeds INK_SNAP_MAX_MB)\n",
+                         ids.size(), double(part) / mib);
+            return;
+        }
+        const auto t = clock::now();
+        SameSlotState next = g.capture_same_slot(ids, slot.mode);
+        const double ms = add_ms(t);
+        if (!next.held()) {
+            ++slot.rolled_back;
+            std::fprintf(stderr, "[b70_engine] same-slot: skipped (%zu positions, host reservation failed)\n", ids.size());
+            return;
+        }
+        k.snap.clear();
+        slot.clear();
+        slot.st = std::move(next);
+        ++slot.accepted;
+        std::fprintf(stderr, "[b70_engine] same-slot: %zu positions kept in place (%.1f MiB on the host, %.3f s)\n",
+                     ids.size(), double(slot.st.bytes()) / mib, ms / 1e3);
+    }
+}
+
+// Before any reset: whether a prompt that replaces the live sequence can continue from the kept same-slot state.
+// Changes nothing. An explicit cache file to load or save, or a held one that covers more, goes the ordinary way.
+template <class Keeper, class Graph>
+SameSlotMiss same_slot_probe(const Keeper& k, const Graph& g, const std::vector<int32_t>& ids) {
+    if (!k.snapshots || !k.same_slot.on || !k.cache_load_path.empty() || !k.cache_save_path.empty())
+        return SameSlotMiss::disabled;
+    if (const auto m = k.same_slot.st.miss(g.same_slot_live(k.same_slot.mode), ids); m != SameSlotMiss::none) return m;
+    if (k.held.held() && k.held.tokens.size() > k.same_slot.st.prefix_len && g.state_matches(k.held, ids))
+        return SameSlotMiss::longer_file;
+    return SameSlotMiss::none;
+}
 
 } // namespace b70::ink_state

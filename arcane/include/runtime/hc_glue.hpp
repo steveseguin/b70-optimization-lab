@@ -132,10 +132,17 @@ struct GraphHostCache {
     bool hist_ok = true;
     std::vector<int32_t> hist;
     PrefillCacheStats last{};
+    // Issue #811: length of the saved (or restored) prompt entry of this request. finish_request() names it as the
+    // protected prefix, so the decode-end snapshot is skipped instead of evicting the prompt the next turn needs. 0: none.
+    size_t last_prompt_snapshot_len = 0;
+    bool stats = false;        // B70_HOST_CACHE_STATS
+    const char* tag = "HC";    // a string literal of the graph
 
     bool active(int wide_slots) const noexcept { return wide_slots == 1 && cache.enabled(); }
 
-    void init(const char* tag, int wide_slots) {
+    void init(const char* tag_in, int wide_slots) {
+        tag = tag_in ? tag_in : "HC";
+        stats = env_flag("B70_HOST_CACHE_STATS", false);
         const HostCacheEnvConfig ec = parse_host_cache_env(wide_slots, serve_mode);
         if (!warned) {
             if (ec.invalid_flag) std::fprintf(stderr, "[%s] unknown B70_HOST_CACHE=%s; using auto\n", tag, ec.raw_flag.c_str());
@@ -146,19 +153,42 @@ struct GraphHostCache {
             warned = ec.invalid_flag || ec.invalid_mb_flag || ec.invalid_min_flag;
         }
         cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
-        if (!cache.enabled()) hist.clear();
+        if (!cache.enabled()) {
+            hist.clear();
+            last_prompt_snapshot_len = 0;
+        }
         if (cache.enabled() && !logged) {
             logged = true;
             std::fprintf(stderr, "[%s] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable)\n",
                          tag, cache.max_bytes() >> 20, cache.min_tokens());
         }
     }
-    void on_reset() noexcept { hist.clear(); hist_ok = true; }
+    void on_reset() noexcept { hist.clear(); hist_ok = true; last_prompt_snapshot_len = 0; }
     void on_tokens(int wide_slots, const int32_t* t, int M) {
         if (!active(wide_slots) || !hist_ok) return;
         try { hist.insert(hist.end(), t, t + M); } catch (...) { hist.clear(); hist_ok = false; }
     }
-    void invalidate() noexcept { hist.clear(); hist_ok = false; }
+    void invalidate() noexcept { hist.clear(); hist_ok = false; last_prompt_snapshot_len = 0; }
+    void report_finish(int pos, double finish_keep_ms, size_t prot_len) const {
+        if (!stats || !cache.enabled()) return;
+        std::fprintf(stderr,
+                     "[%s-HC] req_done: pos=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
+                     "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
+                     "evictions=%zu skips_oversize=%zu skips_protected=%zu prot_len=%zu\n",
+                     tag, pos, last.restored, last.evaluated, last.restore_ms, last.keep_ms, finish_keep_ms,
+                     cache.entry_count(), cache.used_bytes(), cache.max_bytes(), cache.hits(), cache.misses(),
+                     cache.evictions(), cache.skips_oversize(), cache.skips_protected(), prot_len);
+    }
+};
+
+// Sets `len` when a prefill ends: to the committed length, or to 0 after a cancel or an exception, so that
+// finish_request() never protects the prompt of another request.
+struct PromptProtectGuard {
+    size_t& len;
+    size_t commit_len = 0;
+    bool committed = false;
+    void commit(size_t n) noexcept { commit_len = n; committed = true; }
+    ~PromptProtectGuard() { len = committed ? commit_len : 0; }
 };
 
 // Key fields a lossless non-Qwen4 graph can change at runtime (no MoE pruning, no drafter, no BF16 wire).
@@ -175,8 +205,10 @@ inline HostCacheKey make_key(bool q8_kv) noexcept {
 // size_t hc_visit(int r, int pos, Fn fn) with fn(void* dev, size_t off, size_t bytes, bool vmm);
 // void hc_copy(int r, bool to_dev, void* dev, uint8_t* host, size_t bytes, bool vmm);
 // void hc_before_restore(int pos); void hc_after_restore(int pos); int current_pos(); forward_chunk; reset.
+// protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
 template <class G>
-bool save_snapshot(G& g, int32_t next_tok) {
+bool save_snapshot(G& g, int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+    if (already_present) *already_present = false;
     GraphHostCache& hc = g.hc;
     if constexpr (requires { g.last_req_cancelled(); })
         if (g.last_req_cancelled()) return false;   // finish_request() of a cancelled request
@@ -196,7 +228,14 @@ bool save_snapshot(G& g, int32_t next_tok) {
             rank_bytes[static_cast<size_t>(r)] = rb;
             total += rb;
         }
-        if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok)) return false;
+        const size_t ov_before = hc.cache.skips_oversize();
+        const size_t pr_before = hc.cache.skips_protected();
+        if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok, protected_prefix_len)) {
+            if (already_present && total > 0 &&
+                hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                *already_present = true;
+            return false;
+        }
         entry.key = key;
         entry.tokens = hc.hist;
         entry.next_tok = next_tok;
@@ -215,7 +254,7 @@ bool save_snapshot(G& g, int32_t next_tok) {
         });
     }
     try {
-        return hc.cache.insert(std::move(entry));
+        return hc.cache.insert(std::move(entry), protected_prefix_len);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -263,6 +302,10 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
     mark_prefill_cancelled(g, false);
     if (!tokens || n == 0) return -1;
     const int cur = g.current_pos();
+    const size_t prev_prompt_len = (cur == 0) ? 0 : hc.last_prompt_snapshot_len;
+    if (cur == 0) hc.last_prompt_snapshot_len = 0;
+    PromptProtectGuard prompt_guard{hc.last_prompt_snapshot_len};
+    size_t commit_len = (cur == 0) ? 0 : prev_prompt_len;
     if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
         throw std::runtime_error("Context limit exceeded (" + std::to_string(g.hc_max_ctx()) + ")");
     const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
@@ -283,7 +326,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             }
             hc.last.restore_ms = (now_s() - t0) * 1e3;
             restored = hit->tokens.size();
-            if (restored == n) next_tok = hit->next_tok;
+            if (restored == n) {
+                if (cancel_polled(g)) {
+                    mark_prefill_cancelled(g, true);
+                    hc.last.restored = restored;
+                    hc.last.evaluated = 0;
+                    return -1;
+                }
+                next_tok = hit->next_tok;
+            }
+            commit_len = restored;
         }
     }
     if (restored < n) {
@@ -321,11 +373,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
         }();
         if (hc.active(g.hc_wide_slots()) && !graph_saves) {
             const double t0 = now_s();
-            if (save_snapshot(g, sampling ? -1 : next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            // No protection here: the longer prompt of the next turn may replace the one of this turn.
+            bool already_present = false;
+            const bool saved = save_snapshot(g, sampling ? -1 : next_tok, /*protected_prefix_len=*/0, &already_present);
+            if (saved) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            if (saved || already_present) commit_len = static_cast<size_t>(g.current_pos());
         }
     }
     hc.last.restored = restored;
     hc.last.evaluated = n - restored;
+    if (!cancel_polled(g)) prompt_guard.commit(commit_len);
     return next_tok;
 }
 

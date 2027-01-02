@@ -102,6 +102,33 @@ public:
             if (b.rank == rank) bytes += b.pool->total_physical_allocated_bytes();
         return bytes;
     }
+    // Minimum page-rounded physical KV bytes still needed for `tokens` rows across every attached bank on `rank`
+    // (including e.g. a rank-0 MTP drafter bank). Returns 0 when inactive.
+    size_t min_uncommitted_bytes(int rank, int tokens) const {
+        if (!active() || tokens <= 0) return 0;
+        const size_t rows = static_cast<size_t>(std::min(limit_, tokens));
+        size_t total = 0;
+        for (const auto& b : banks_) {
+            if (b.rank != rank || !b.pool || b.slots <= 0) continue;
+            const size_t page = b.pool->page_size();
+            if (b.row > 0 && rows > std::numeric_limits<size_t>::max() / b.row)
+                return std::numeric_limits<size_t>::max();
+            const size_t raw = rows * b.row;
+            const size_t per_slot = page > 0
+                ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                       ? std::numeric_limits<size_t>::max()
+                       : ((raw + page - 1) / page) * page)
+                : raw;
+            const size_t n_slots = static_cast<size_t>(b.slots);
+            if (n_slots > 0 && per_slot > std::numeric_limits<size_t>::max() / n_slots)
+                return std::numeric_limits<size_t>::max();
+            const size_t bank_bytes = per_slot * n_slots;
+            if (bank_bytes > std::numeric_limits<size_t>::max() - total)
+                return std::numeric_limits<size_t>::max();
+            total += bank_bytes;
+        }
+        return total;
+    }
 
     // budget(rank) is the usable device cap less static allocations. Count
     // page padding and both banks on rank zero before mapping the first slot.

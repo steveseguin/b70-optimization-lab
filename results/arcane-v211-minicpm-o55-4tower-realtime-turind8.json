@@ -1,0 +1,215 @@
+{
+  "wave": "turind8-minicpm-o55-4tower-realtime-ws-e2e",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (physical Card 4 / 0000:a3:00.0 isolated via ZE_AFFINITY_MASK=4; cards 0..3,5 untouched)",
+  "provenance": {
+    "universal_server_source": "arcane/serve/universal_server.py @ origin/main 906b552163 (Wave HD, tested at HEAD 833a6bb7b)",
+    "engine_bundle": "shipped arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+    "env_mode": "clean env -i (python3 -B, ZE_AFFINITY_MASK=4, LD_LIBRARY_PATH=<pkg>/lib, B70_HOST_CACHE_MB=0)",
+    "model": "MiniCPM-o-5_5-Q4_K_M.gguf + all 4 towers (--vision --audio --tts --token2wav, ctx=8192, kv=f16, mode=balanced)"
+  },
+  "timestamp_utc": "2026-12-31T17:17:09.570700+00:00",
+  "head_commit": "833a6bb7b31b84422879e8382f69fbcde47a640d",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "four_tower_vram_breakdown": {
+    "picture_slab_mib": 128.0,
+    "vision_encoder_mib": 1288,
+    "audio_encoder_mib": 687,
+    "tts_talker_mib": 1000,
+    "token2wav_mib": 1060,
+    "total_engine_log_gib": 24.04,
+    "total_fdinfo_gib": 24.156,
+    "load_s": 32.02
+  },
+  "key_findings": {
+    "1_full_4tower_realtime_ws_1080p_slice_cache_live": "Full 4-tower MiniCPM-o 5.5 Omni loaded cleanly in 32.02 s at 24.156 GiB fdinfo (24.04 GiB engine). GET /v1/realtime upgraded HTTP 101 cleanly (has_video=True, default policy='full'). Synthetic 1920x1080 RGB frame under exact_slice_cache: cold frame1 207.57 ms (596 tok, shm) -> identical repeat frame2 77.47 ms (2.68x speedup!, slice_hits=9/9, slice_misses=0, 11.14 ms slice cache!). request_hd, response.create ('I am ready to assist you.' + arcane.video_prompt event), cancel ack ('response_cancel_not_active'), and input_video_buffer.reset all passed cleanly!",
+    "2_bonus_python_isolated_mode_501_bug": "Running universal_server.py under 'python3 -I -B' (isolated mode) strips the script dir from sys.path, causing _ensure_voice_bridge() (universal_server.py:15871) to hit ImportError on sibling ws_stdlib/realtime_bridge and return HTTP 501 even with all 4 towers loaded! Dropping '-I' (keeping '-B' + clean env -i) immediately succeeded with HTTP 101. Flagged for AI-5090.",
+    "3_adaptive_overview_normalized_to_adaptive": "Sending session.update video.policy='adaptive_overview' returned session.updated with video.policy='adaptive' (error=None). Noted for ArcaneRealtimeClient.cs exact policy comparisons."
+  },
+  "server_meta": {
+    "load_s": 32.02,
+    "total_process_elapsed_s": 35.75,
+    "health_summary": {
+      "status": "ready",
+      "model": "minicpm-o-5.5-q4-k-m",
+      "arch": "qwen35moe",
+      "mode": "balanced",
+      "kv": "f16",
+      "max_context": 8192,
+      "tool_dialect": "chatml_qwen",
+      "tokenizer": "native-cpu"
+    },
+    "fdinfo_ready_gib": {
+      "r4": 24.156
+    },
+    "fdinfo_ready_total_gib": 24.156,
+    "mem_avail_before_mib": 4092.6,
+    "mem_avail_min_mib": 3419.8,
+    "mem_avail_after_mib": 3897.8,
+    "swap_free_before_mib": 22256.3,
+    "swap_free_after_mib": 22256.3,
+    "sigterm": {
+      "sigterm_to_exit_s": 0.514,
+      "returncode": 0,
+      "forced_sigkill": false
+    },
+    "orphans_after_exit": 0,
+    "journal_fault_delta": 0
+  },
+  "realtime_ws_checks": {
+    "ws_handshake_and_session_created": {
+      "type": "session.created",
+      "session_keys": [
+        "id",
+        "input_audio_format",
+        "input_audio_sample_rate",
+        "instructions",
+        "max_response_output_tokens",
+        "modalities",
+        "model",
+        "object",
+        "output_audio_format",
+        "temperature",
+        "turn_detection",
+        "video",
+        "voice"
+      ],
+      "has_video_block": true,
+      "default_video_policy": "full",
+      "pass": true
+    },
+    "update_exact_slice_cache": {
+      "last_type": "session.updated",
+      "observed_policy": "exact_slice_cache",
+      "error": null,
+      "pass": true
+    },
+    "update_adaptive_overview": {
+      "last_type": "session.updated",
+      "observed_policy": "adaptive",
+      "error": null,
+      "pass": false,
+      "normalization_note": "Server accepted session.update policy='adaptive_overview' (error=None) and returned policy='adaptive' in session.updated \u2014 note for ArcaneRealtimeClient.cs."
+    },
+    "restore_exact_slice_cache": {
+      "last_type": "session.updated",
+      "observed_policy": "exact_slice_cache",
+      "error": null,
+      "pass": true
+    },
+    "frame1_1080p_cold": {
+      "elapsed_ms": 207.57,
+      "last_type": "input_video_buffer.processed",
+      "committed": true,
+      "committed_tokens": 596,
+      "cache_hit": null,
+      "error": null,
+      "event_types": [
+        "input_video_buffer.appended",
+        "input_video_buffer.committed",
+        "input_video_buffer.processed"
+      ],
+      "pass": true
+    },
+    "frame2_1080p_repeat": {
+      "elapsed_ms": 77.47,
+      "speedup_vs_f1": 2.68,
+      "last_type": "input_video_buffer.processed",
+      "committed": true,
+      "committed_tokens": 596,
+      "cache_hit": null,
+      "receipt_summary": {
+        "policy": "exact_slice_cache",
+        "metadata": {
+          "worker_id": "worker-140520244687360",
+          "worker_pid": 2048848,
+          "worker_generation": 0,
+          "adapter_reset_epoch": 0,
+          "picture_key": 487506681,
+          "first_id": 1073742402,
+          "total_rows": 578,
+          "chunks": [
+            66,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64,
+            64
+          ],
+          "effective_slice_count": 8,
+          "cached": false,
+          "slice_hits": 9,
+          "slice_misses": 0,
+          "slice_total": 9,
+          "slice_cache_ms": 11.1399,
+          "engine_slice_cache_supported": true,
+          "transport": "shm",
+          "max_slice_nums": 9,
+          "wrapped_token_id_count": 596
+        }
+      },
+      "error": null,
+      "pass": true
+    },
+    "request_hd": {
+      "last_type": "input_video_buffer.hd_requested",
+      "payload_keys": [
+        "applied_on_next_frame",
+        "event_id",
+        "pending_hd",
+        "policy",
+        "reason",
+        "type"
+      ],
+      "error": null,
+      "pass": true
+    },
+    "conversation_item_create": {
+      "last_type": "conversation.item.created",
+      "pass": true
+    },
+    "response_turn": {
+      "last_type": "response.done",
+      "status": "completed",
+      "response_id": "resp_fd85b0187e21436aa994",
+      "prompt_id": null,
+      "unique_event_types": [
+        "response.created",
+        "response.text.delta",
+        "response.text.done",
+        "arcane.video_prompt",
+        "response.done"
+      ],
+      "text_preview": "I am ready to assist you.",
+      "audio_delta_count": 0,
+      "error": null,
+      "pass": true
+    },
+    "cancel": {
+      "last_type": "error",
+      "error_code": "response_cancel_not_active",
+      "pass": true
+    },
+    "video_reset": {
+      "last_type": "input_video_buffer.reset",
+      "pass": true
+    }
+  },
+  "hygiene": {
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline_index": "i=7be3d1",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user",
+    "mem_avail_after_mib": 3897.8,
+    "swap_free_after_mib": 22256.3
+  },
+  "verdict": "FULL 4-TOWER MiniCPM-o 5.5 /v1/realtime WEBSOCKET OMNI LIVE ON 1x B70 (Card 4, 24.156 GiB fdinfo, 32.02 s load, 0 GPU faults)! HTTP 101 handshake PASS (default policy='full'), exact_slice_cache PASS, 1080p RGB cold 207.57 ms -> identical repeat 77.47 ms (2.68x!, 9/9 slice cache hits over shm in 11.14 ms!), request_hd PASS, response.create PASS (arcane.video_prompt + 'I am ready to assist you.'), cancel & reset PASS. Two bonus catches for AI-5090 / Desktop: (1) 'python3 -I' breaks _ensure_voice_bridge() imports -> HTTP 501; (2) session.update 'adaptive_overview' normalizes to 'adaptive' in session.updated. SIGTERM 0.514 s rc=0, 0 orphans, mem_min=3,419.8 MiB, journal_fault_delta=0."
+}

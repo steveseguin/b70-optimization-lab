@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.10-universal"
+VERSION="v2.12-universal"
 TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
@@ -326,7 +326,7 @@ if [[ -f "$ENG_ROOT/serve/tts_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/tts_helper_server.py" "$STAGE/serve/tts_helper_server.py"
   chmod 0755 "$STAGE/serve/tts_helper_server.py"
 fi
-for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py; do
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py connect_exporters.py; do
   if [[ -f "$ENG_ROOT/serve/$helper_mod" ]]; then
     cp -p "$ENG_ROOT/serve/$helper_mod" "$STAGE/serve/$helper_mod"
     chmod 0644 "$STAGE/serve/$helper_mod"
@@ -433,7 +433,7 @@ import importlib, sys
 from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "audio_helper_server", "tts_helper_server"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "connect_exporters", "audio_helper_server", "tts_helper_server"):
     if (serve_dir / f"{mod_name}.py").is_file():
         importlib.import_module(mod_name)
 PY
@@ -539,6 +539,7 @@ manifest = {
     "realtime_bridge": (stage / "serve" / "realtime_bridge.py").is_file(),
     "vision_shm_ring": (stage / "serve" / "vision_shm_ring.py").is_file(),
     "omni_vision_policy": (stage / "serve" / "omni_vision_policy.py").is_file(),
+    "connect_exporters": (stage / "serve" / "connect_exporters.py").is_file(),
     "ltx25": (stage / "bin" / "arcane_ltx25").is_file(),
     "minimax_h3": (stage / "bin" / "arcane_minimax_h3").is_file(),
     "tensor_parallel": [1, 2, 4, 6],
@@ -586,6 +587,7 @@ manifest = {
         **({"realtime_bridge": finfo("serve/realtime_bridge.py")} if (stage / "serve/realtime_bridge.py").is_file() else {}),
         **({"vision_shm_ring": finfo("serve/vision_shm_ring.py")} if (stage / "serve/vision_shm_ring.py").is_file() else {}),
         **({"omni_vision_policy": finfo("serve/omni_vision_policy.py")} if (stage / "serve/omni_vision_policy.py").is_file() else {}),
+        **({"connect_exporters": finfo("serve/connect_exporters.py")} if (stage / "serve/connect_exporters.py").is_file() else {}),
         **({"tts_browser_demo": finfo("serve/examples/tts_browser_demo.html")} if (stage / "serve/examples/tts_browser_demo.html").is_file() else {}),
         **({"studio_config_example": finfo("serve/examples/arcane-studio.example.json")} if (stage / "serve/examples/arcane-studio.example.json").is_file() else {}),
         **({"studio_phase3_example": finfo("serve/examples/arcane-studio.phase3.example.json")} if (stage / "serve/examples/arcane-studio.phase3.example.json").is_file() else {}),
@@ -630,7 +632,7 @@ fi
 if [[ -f "$UNP/serve/tts_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/tts_helper_server.py"
 fi
-for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py; do
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py vision_shm_ring.py omni_vision_policy.py connect_exporters.py; do
   if [[ -f "$UNP/serve/$helper_mod" ]]; then
     python3 -m py_compile "$UNP/serve/$helper_mod"
   fi
@@ -641,7 +643,7 @@ from pathlib import Path
 serve_dir = Path(sys.argv[1])
 sys.path.insert(0, str(serve_dir))
 loaded = {}
-for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "audio_helper_server", "tts_helper_server"):
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy", "connect_exporters", "audio_helper_server", "tts_helper_server"):
     if (serve_dir / f"{mod_name}.py").is_file():
         loaded[mod_name] = importlib.import_module(mod_name)
 ex_dir = serve_dir / "examples"

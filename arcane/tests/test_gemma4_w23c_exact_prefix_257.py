@@ -287,6 +287,8 @@ struct Gemma4GraphHost : public ModelGraph {
 #ifndef B70_XE_LPG
     std::unique_ptr<MtpStandIn> mtp_;
     bool mtp_h_valid_ = false;
+    void drop_slot_mtp_h(int) noexcept {}
+    void share_serial_mtp_h() {}
     bool spec_stats_ = false;
     long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
 #endif

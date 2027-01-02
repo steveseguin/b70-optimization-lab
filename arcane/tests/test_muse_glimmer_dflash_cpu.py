@@ -120,12 +120,14 @@ class MuseDFlash(unittest.TestCase):
         server.validate_draft_arch("draft.gguf", "muse-glimmer")
         args = dict(card_groups=["2", "3"], slots=1, dflash="", mtp=-1, mtp_adaptive=False,
                     draft="draft.gguf", spec=3)
-        for change in ({}, {"spec": 7}, {"spec": 15}, {"spec": None}, {"draft": "", "spec": None},
-                       {"card_groups": ["2,3", "4,5"]}, {"card_groups": ["0,1,2,3"]}):
+        for change in ({}, {"spec": 7}, {"spec": server.MUSE_DFLASH_SPEC_MAX}, {"spec": None},
+                       {"draft": "", "spec": None}, {"card_groups": ["2,3", "4,5"]},
+                       {"card_groups": ["0,1,2,3"]}):
             server.validate_muse_args(**(args | change))
-        for change in ({"spec": 0}, {"spec": 16}, {"spec": True}, {"draft": ""}, {"dflash": "dir"},
-                       {"slots": 2}, {"mtp": 1}, {"mtp": -2}, {"mtp_adaptive": True}, {"mtp_tau": 0.6},
-                       {"mtp_weights": "file"}, {"card_groups": ["2,3,4"]}, {"card_groups": []}):
+        for change in ({"spec": 0}, {"spec": server.MUSE_DFLASH_SPEC_MAX + 1}, {"spec": True},
+                       {"draft": ""}, {"dflash": "dir"}, {"slots": 2}, {"mtp": 1}, {"mtp": -2},
+                       {"mtp_adaptive": True}, {"mtp_tau": 0.6}, {"mtp_weights": "file"},
+                       {"card_groups": ["2,3,4"]}, {"card_groups": []}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 server.validate_muse_args(**(args | change))
         pipe = SimpleNamespace(arch="muse-glimmer", draft="draft.gguf", dflash_spec=3,

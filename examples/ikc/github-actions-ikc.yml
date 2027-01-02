@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT-0
+# Drop-in GitHub Actions CI gate for any external engine adopting IKC.
+# Copy to .github/workflows/ikc.yml in your repository and point the three
+# commands at your compiled kernel artifact, layout packer, and oracle runner.
+name: IKC Conformance Gate
+on: [push, pull_request]
+jobs:
+  ikc:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build consumer harness
+        run: gcc -std=c99 -O2 -Wall -Wextra -Werror -Ispec/ikc/reference examples/ikc/c99/ikc_consumer_example.c -o /tmp/ikc_consumer
+      - name: Static spill & resource audit (SARIF)
+        run: python3 -I -S ikc/ikc.pyz scan build/kernel.log --profile intel-xe --sarif ikc-scan.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with: { sarif_file: ikc-scan.sarif }
+      - name: Weight layout & cross-engine oracle parity
+        run: |
+          python3 -I -S ikc/ikc.pyz check-layout q8_0-planar --cmd /tmp/ikc_consumer
+          python3 -I -S ikc/ikc.pyz check-layout xetile16    --cmd /tmp/ikc_consumer
+          python3 -I -S ikc/ikc.pyz check-oracle q8_0_planar_gemv_exact_v0 --cmd /tmp/ikc_consumer
+          python3 -I -S ikc/ikc.pyz check-oracle q8_0_planar_gemm_m1_8_v0  --cmd /tmp/ikc_consumer
+          python3 -I -S ikc/ikc.pyz check-oracle xetile16_q4_k_gemv_fp32_v0 --cmd /tmp/ikc_consumer

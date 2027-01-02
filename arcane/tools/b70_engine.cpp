@@ -13,6 +13,7 @@
 // to the model TUs, even when the build driver enables SYCL for all sources.
 #define B70_GGUF_METADATA_ONLY
 #include "../src/engine.hpp"
+#include "../include/loaders/lora.hpp"   // --lora specs: the host part only, no device code
 #undef B70_GGUF_METADATA_ONLY
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
@@ -250,7 +251,7 @@ static bool dump_prompt_tap(Engine& eng, const std::string& logits_path, const s
     b70::Qwen35TapInterface* tap = nullptr;
     if constexpr (requires { eng.graph; }) tap = dynamic_cast<b70::Qwen35TapInterface*>(eng.graph.get());
     if (!tap) {
-        std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a qwen35 or qwen35moe model\n");
+        std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a qwen35 / qwen35moe / minicpmo5_5 / zyxt model\n");
         return false;
     }
     std::vector<float> logits, hidden;
@@ -364,6 +365,11 @@ static bool ink_wide_q4_kv_env(bool q8_kv) {
 #endif
 
 static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
+    if (!eng.graph) return false;
+    if constexpr (requires { eng.graph->supports_host_cache(); }) {
+        const int ov = eng.graph->supports_host_cache();
+        if (ov >= 0) return ov != 0;
+    }
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
 }
 
@@ -381,7 +387,7 @@ static bool serve_cancel_ok(const Engine& eng) {
         if (is({"qwen4exp", "deepseek41", "deepseek2", "glm4moelite"})) return false;
         if (!eng.graph->supports_host_prefill()) return true;   // UniversalEngine::prefill's own loop
         if (is({"lfm2", "lfm2moe", "lfm3"})) return !eng.graph->supports_vision();   // its picture loop does not poll
-        return is({"qwen35", "qwen35moe", "muse-glimmer", "gemma4",
+        return is({"qwen35", "qwen35moe", "minicpmo5_5", "zyxt", "muse-glimmer", "gemma4", "nemochonk",
                    "llama", "qwen2", "qwen3", "phi3", "qwen3moe", "minicpm5"});   // the last six: DenseGraph
     }
 }
@@ -391,14 +397,14 @@ static bool serve_cancel_ok(const Engine& eng) {
 template <class Engine>
 static bool serve_append_ok(const Engine& eng) {
     const std::string& arch = eng.cfg.arch;
-    return eng.cards.size() == 1 || arch == "qwen35" || arch == "qwen35moe" || arch == "muse-glimmer";
+    return eng.cards.size() == 1 || b70::is_qwen35_family_arch(arch) || arch == "muse-glimmer";
 }
 
 // Pictures and audio may be part of the appended rows where forward_chunk() alone checks, places and marks them. Only
 // Qwen35Graph::run_trunk is known to: it refuses an unloaded or stale row before that chunk changes anything.
 template <class Engine>
 static bool serve_append_pictures_ok(const Engine& eng) {
-    return eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe";
+    return b70::is_qwen35_family_arch(eng.cfg.arch);
 }
 
 static const char* engine_kv_name(const b70::UniversalEngine& eng) { return eng.kv_name(); }
@@ -414,12 +420,68 @@ static const char* engine_kv_name(const CliInklingEngine& eng) {
 
 static std::string engine_actual_kv_layout(const b70::UniversalEngine& eng) { return eng.actual_kv_layout(); }
 static std::string engine_actual_kv_layout(const CliInklingEngine& eng) { return engine_kv_name(eng); }
+template <class Engine>
+static std::string engine_actual_kv_layout(const Engine& eng) {
+    if constexpr (requires { eng.actual_kv_layout(); }) return eng.actual_kv_layout();
+    else return engine_kv_name(eng);
+}
 static std::string engine_actual_kv_scale(const b70::UniversalEngine& eng) { return eng.actual_kv_scale(); }
 static std::string engine_actual_kv_scale(const CliInklingEngine&) { return {}; }
+template <class Engine>
+static std::string engine_actual_kv_scale(const Engine& eng) {
+    if constexpr (requires { eng.actual_kv_scale(); }) return eng.actual_kv_scale();
+    else return {};
+}
 
 static bool serve_host_cache_active(const CliInklingEngine& eng) {
     return eng.host_cache_active();
 }
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+namespace b70 {
+// In dynamic-pack builds other_models_tu.o lives in libarcane_other.so, not in the host executable.
+// The weak reference lets the host link on its own; static builds bind the strong definition.
+bool check_capped_vram_min_kv(const ModelConfig& cfg, const std::vector<int>& cards, bool q8_kv, bool fp4_kv,
+                              const std::vector<size_t>& graph_min_uncommitted_kv_per_rank)
+    __attribute__((weak));
+}
+#endif
+
+// Load-time guard for simulated smaller cards (B70_VRAM_CAP_MIB), implemented in other_models_tu.cpp so this
+// TU stays device-API-free. Fail closed before @@READY when any capped card cannot fit ~256 tokens of KV.
+static bool check_capped_vram_min_kv_for_engine(const b70::UniversalEngine& eng) {
+    const char* raw = std::getenv("B70_VRAM_CAP_MIB");
+    if (!raw || !*raw) return true;   // normal non-capped loads are untouched
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+    if (!b70::check_capped_vram_min_kv) {
+        std::fprintf(stderr,
+                     "[b70_engine] FATAL: B70_VRAM_CAP_MIB load-time check unavailable with dynamic packs; use static "
+                     "arcane binary or unset B70_VRAM_CAP_MIB\n");
+        return false;
+    }
+#endif
+    std::vector<size_t> min_uncommitted(eng.cards.size(), std::numeric_limits<size_t>::max());
+    if (eng.graph) {
+        for (size_t r = 0; r < eng.cards.size(); ++r)
+            min_uncommitted[r] = eng.graph->min_uncommitted_kv_bytes_per_rank(r);
+    }
+    return b70::check_capped_vram_min_kv(eng.cfg, eng.cards, eng.q8_kv, eng.fp4_kv, min_uncommitted);
+}
+#ifndef B70_XE_LPG
+static bool check_capped_vram_min_kv_for_engine(const CliInklingEngine& eng) {
+    const char* raw = std::getenv("B70_VRAM_CAP_MIB");
+    if (!raw || !*raw) return true;
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+    if (!b70::check_capped_vram_min_kv) {
+        std::fprintf(stderr,
+                     "[b70_engine] FATAL: B70_VRAM_CAP_MIB load-time check unavailable with dynamic packs; use static "
+                     "arcane binary or unset B70_VRAM_CAP_MIB\n");
+        return false;
+    }
+#endif
+    return b70::check_capped_vram_min_kv(eng.cfg, eng.cards, eng.q8_kv, false, {});
+}
+#endif
 
 // Wave-18N (Issue #416): the --prefix-cache-dir session of a UniversalEngine worker, or nullptr with the reason on
 // stderr (@@CAP prefix_ckpt=0) when this model or launch cannot resume exactly.
@@ -484,6 +546,52 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
     }
 }
 
+// One chunk of WCB. The tokens are separate from b70::SlotPrefillItem, which only points at them.
+struct WcbChunk {
+    int slot = -1, pos0 = -1, want = -1;
+    std::vector<int32_t> toks;
+};
+// "WCB <S> <slot>:<pos0>:<want>:<tok,tok,...> x S": distinct slots, at most max_rows tokens in all. "" or the reason.
+static std::string parse_wcb_fields(const std::vector<std::string_view>& fields, int slots, int ctx, int vocab_limit, int max_rows,
+                                    std::vector<WcbChunk>& out) {
+    int S = 0;
+    if (fields.size() < 2 || !b70::cli::parse_int(fields[1], S) || S < 1 || S > slots)
+        return "WCB batch size must be 1.." + std::to_string(slots);
+    if (fields.size() != 2 + static_cast<size_t>(S))
+        return "WCB expects " + std::to_string(S) + " <slot>:<pos0>:<0|1>:<tok,tok,...> chunks";
+    std::vector<WcbChunk> chunks;
+    chunks.reserve(static_cast<size_t>(S));
+    std::vector<bool> seen(static_cast<size_t>(slots));
+    size_t rows = 0;
+    for (size_t i = 2; i < fields.size(); ++i) {
+        const std::string_view f = fields[i];
+        const size_t c1 = f.find(':');
+        const size_t c2 = c1 == std::string_view::npos ? c1 : f.find(':', c1 + 1);
+        const size_t c3 = c2 == std::string_view::npos ? c2 : f.find(':', c2 + 1);
+        WcbChunk c;
+        if (c3 == std::string_view::npos || !b70::cli::parse_int(f.substr(0, c1), c.slot) ||
+            !b70::cli::parse_int(f.substr(c1 + 1, c2 - c1 - 1), c.pos0) ||
+            !b70::cli::parse_int(f.substr(c2 + 1, c3 - c2 - 1), c.want) || (c.want != 0 && c.want != 1))
+            return "WCB expects <slot>:<pos0>:<0|1>:<tok,tok,...>";
+        if (c.slot < 0 || c.slot >= slots) return "slot " + std::to_string(c.slot) + " is out of range";
+        if (seen[static_cast<size_t>(c.slot)]) return "slot " + std::to_string(c.slot) + " is listed twice";
+        seen[static_cast<size_t>(c.slot)] = true;
+        const size_t budget = static_cast<size_t>(std::max(0, max_rows));
+        if (rows >= budget) return "WCB takes at most " + std::to_string(max_rows) + " tokens in all";
+        if (std::string err = parse_wide_tokens(f.substr(c3 + 1), vocab_limit, c.toks, budget - rows); !err.empty()) {
+            if (err.starts_with("too many entries"))
+                return "WCB takes at most " + std::to_string(max_rows) + " tokens in all";
+            return err;
+        }
+        if (c.pos0 < 0 || static_cast<int64_t>(c.pos0) + static_cast<int64_t>(c.toks.size()) > static_cast<int64_t>(ctx))
+            return "rows exceed the context";
+        rows += c.toks.size();
+        chunks.push_back(std::move(c));
+    }
+    out = std::move(chunks);
+    return {};
+}
+
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
@@ -497,6 +605,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
+    // #242 P0-2: wc_batch=1 -> WCB accepted (Gemma 4 on one card). Printed only when it is, so other workers' line is unchanged.
     // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
     // Wave-P0: cancel=1 -> `X` cancels the commands received before it (@@FED ... cancelled=1, @@DONE ...
     // reason=cancelled for G2), and `KP <tok> ...` is an F of the whole prompt that keeps a live prefix. cancel=0 ->
@@ -573,11 +682,17 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const bool minicpmo_max_slices_cap = minicpmo_vision_ok && eng.graph->supports_vision();
     const bool shm_ring_cap =
         eng.graph->supports_vision() &&
-        (eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe" || eng.cfg.arch == "qwen4exp");
+        (b70::is_qwen35_family_arch(eng.cfg.arch) || eng.cfg.arch == "qwen4exp");
+    const bool kp_only_cap = !cancel_ok && [&] {
+        if constexpr (requires(Engine& e, const std::vector<int32_t>& t, int32_t& o) { e.try_prefill_keep_prefix(t, o); })
+            return true;
+        else
+            return false;
+    }();
     std::optional<b70::vision_shm::VisionShmRingConsumer> vision_shm_ring;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -588,7 +703,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 tts_cap && tts_cap->supports_tts() ? 1 : 0, tts_cap && tts_cap->supports_token2wav() ? 1 : 0,
                 duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
                 shm_ring_cap ? 1 : 0,
-                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1" : "",
+                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 exact_slice_cache=1" : "",
+                wide_ok && eng.graph->supports_prefill_slots_batch() ? " wc_batch=1" : "",   // #242 P0-2: WCB accepted
+                kp_only_cap ? " keep_prefix=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -683,6 +800,29 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         capture.tokens.clear();
         capture.hidden.clear();
     };
+    // The slice cache session of this worker (`O slice_cache_session <n>`), kept across R. 0 turns the cache off.
+    uint64_t vision_slice_cache_session_id = 1;
+    // The optional trailing fields of I and IS, each at most once, in any order: max_slices=1..9 and slice_cache=0|1.
+    // Returns what is wrong with them, or nullptr.
+    auto parse_vision_options = [&](const auto& fields, size_t first, int& max_slices, bool& slice_cache) -> const char* {
+        bool has_max_slices = false, has_slice_cache = false;
+        for (size_t i = first; i < fields.size(); ++i) {
+            if (b70::parse_vision_i_command_max_slices(fields[i], max_slices)) {
+                if (has_max_slices) return "duplicate max_slices";
+                has_max_slices = true;
+            } else if (b70::parse_vision_i_command_slice_cache(fields[i], slice_cache)) {
+                if (has_slice_cache) return "duplicate slice_cache";
+                has_slice_cache = true;
+            } else {
+                return "max_slices must be an integer in 1..9 (max_slices=N), slice_cache must be 0 or 1 (slice_cache=0|1)";
+            }
+        }
+        if (max_slices != 9 && !minicpmo_max_slices_cap)
+            return "max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)";
+        if (slice_cache && !minicpmo_max_slices_cap)
+            return "slice_cache=1 requires minicpmo5 vision (exact_slice_cache=1)";
+        return nullptr;
+    };
     std::atomic<bool> active_cancel{false};
     struct CancelFlagGuard {
         Engine& eng;
@@ -691,7 +831,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
     // The parked weights. Freed by UNPARK, or with this loop: Q, EOF or an exception.
     struct FreeParked {
-        void operator()(b70::ParkedDenseHandle* h) const noexcept { b70::other_park_destroy(h); }
+        void operator()(b70::ParkedDenseHandle* h) const noexcept {
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) b70::other_park_destroy(h);
+            else (void)h;
+        }
     };
     std::unique_ptr<b70::ParkedDenseHandle, FreeParked> parked_handle;
 #endif
@@ -869,7 +1012,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     continue;
                 }
                 const std::string key(fields[1] == "lookup" ? "prompt_lookup" : fields[1]);
-                reply(eng.set_runtime_option(key, val) ? "@@OK" : "@@ERR bad_option");
+                const bool ok = eng.set_runtime_option(key, val);
+                if (ok && key == "slice_cache_session") vision_slice_cache_session_id = static_cast<uint64_t>(val);
+                reply(ok ? "@@OK" : "@@ERR bad_option");
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -922,12 +1067,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 failed(e);
             }
         } else if (cmd == "I") {
-            // I <key> <width> <height> <rgb file>: encode a picture (8-bit RGB rows, top first; a regular file of exactly
-            // width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
+            // I <key> <width> <height> <rgb file>[ max_slices=1..9][ slice_cache=0|1]:
+            // encode a picture (8-bit RGB rows, top first; a regular file of exactly width x height x 3 bytes) with the --vision encoder and register its rows; a later F prompt feeds them as
             // the contiguous ids first .. first + rows - 1 from the reply. Keys are in [0, 2^30 - 2].
             // Inkling also requires key + rows <= 2^30 - 1. Qwen allocates row IDs independently of the key.
             // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
             // other content under a held key: image-id-collision); nothing in the sequence changes.
+            // slice_cache=1 (MiniCPM-o 5.5, @@CAP exact_slice_cache=1) reuses the rows of slices with the same pixels, bit for
+            // bit, and adds " slice_hits= slice_misses= slice_total= slice_cache_ms=" to the reply.
             // Model-agnostic: the engine forwards to ModelGraphBase::add_picture; a graph without an encoder throws
             // NoVisionError ("@@ERR no_vision"). A UniversalEngine graph without an encoder answers no_vision before
             // the fields are parsed (as before Wave-10C); the native Inkling engine keeps its bad-request answers.
@@ -938,18 +1085,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
             }
             int key = 0, w = 0, h = 0, max_slices = 9;
-            const bool has_max_slices_field = (fields.size() == 6);
-            if ((fields.size() != 5 && !has_max_slices_field) || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            bool slice_cache = false;
+            if (fields.size() < 5 || fields.size() > 7 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+                key > (1 << 30) - 2 ||
                 !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
-                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9]");
+                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9][ slice_cache=0|1]");
                 continue;
             }
-            if (has_max_slices_field && !b70::parse_vision_i_command_max_slices(fields[5], max_slices)) {
-                reply("@@ERR bad_request I: max_slices must be an integer in 1..9 (max_slices=N)");
-                continue;
-            }
-            if (max_slices != 9 && !minicpmo_max_slices_cap) {
-                reply("@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
+            if (const char* bad = parse_vision_options(fields, 5, max_slices, slice_cache)) {
+                reply(std::string("@@ERR bad_request I: ") + bad);
                 continue;
             }
             if (is_cancelled()) {
@@ -960,8 +1104,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 std::string out;
                 const bool vision_prof = b70::env_flag("B70_PROF", false);
                 b70::MiniCpmOVisionStageTimers vision_timers{};
+                b70::MiniCpmOSliceCacheTelemetry slice_telem{};
                 {
-                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    b70::ScopedMiniCpmOVisionRequest req_scope(
+                        max_slices, vision_prof ? &vision_timers : nullptr, slice_cache,
+                        slice_cache ? vision_slice_cache_session_id : 0, slice_cache ? &slice_telem : nullptr);
                     eng.add_picture(key, w, h, std::string(fields[4]), out);
                 }
                 if (vision_prof && vision_timers.chunks > 0) {
@@ -1023,7 +1170,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             // Fire-and-forget detach/unmap matching universal_server._close_worker_shm_ring (no reply).
             vision_shm_ring.reset();
         } else if (cmd == "IS") {
-            // Wave CO (W75M5I-Host): IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]
+            // Wave CO (W75M5I-Host): IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9][ slice_cache=0|1]
             // Zero-tempfile raw-RGB24 ingest from attached shared-memory ring -> SHA-NI hash + vision encoder.
             if (!shm_ring_cap) {
                 reply("@@ERR no_vision");
@@ -1047,23 +1194,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             };
             int key = 0, slot_idx = 0, w = 0, h = 0, max_slices = 9;
             uint64_t seq = 0, byte_len = 0;
-            const bool has_ms = (fields.size() == 8);
-            if ((fields.size() != 7 && !has_ms) ||
-                !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            bool slice_cache = false;
+            if (fields.size() < 7 || fields.size() > 9 ||
+                !b70::cli::parse_int(fields[1], key) || key < 0 || key > (1 << 30) - 2 ||
                 !b70::cli::parse_int(fields[2], slot_idx) || slot_idx < 0 ||
                 !parse_u64(fields[3], seq) || seq == 0 ||
                 !b70::cli::parse_int(fields[4], w) || w < 1 ||
                 !b70::cli::parse_int(fields[5], h) || h < 1 ||
                 !parse_u64(fields[6], byte_len) || byte_len == 0) {
-                reply("@@ERR bad_request IS: IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]");
+                reply("@@ERR bad_request IS: IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9][ slice_cache=0|1]");
                 continue;
             }
-            if (has_ms && !b70::parse_vision_i_command_max_slices(fields[7], max_slices)) {
-                reply("@@ERR bad_request IS: max_slices must be an integer in 1..9 (max_slices=N)");
-                continue;
-            }
-            if (max_slices != 9 && !minicpmo_max_slices_cap) {
-                reply("@@ERR bad_request IS: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
+            if (const char* bad = parse_vision_options(fields, 7, max_slices, slice_cache)) {
+                reply(std::string("@@ERR bad_request IS: ") + bad);
                 continue;
             }
             if (is_cancelled()) {
@@ -1082,10 +1225,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 std::string out;
                 const bool vision_prof = b70::env_flag("B70_PROF", false);
                 b70::MiniCpmOVisionStageTimers vision_timers{};
+                b70::MiniCpmOSliceCacheTelemetry slice_telem{};
                 {
                     b70::vision_shm::ScopedShmRgbSource shm_scope(
                         slot.payload_ptr, static_cast<size_t>(slot.byte_len), shm_token);
-                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    b70::ScopedMiniCpmOVisionRequest req_scope(
+                        max_slices, vision_prof ? &vision_timers : nullptr, slice_cache,
+                        slice_cache ? vision_slice_cache_session_id : 0, slice_cache ? &slice_telem : nullptr);
                     eng.add_picture(key, w, h, shm_token, out);
                 }
                 vision_shm_ring->ack(slot.seq);
@@ -1480,6 +1626,21 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         }
                     }
                 }
+                // #819: a KP that would reset. An engine that kept the previous prompt's state on its live KV continues
+                // from it (never for F, and R has dropped it). false: nothing changed, so reset and read it all.
+                if constexpr (requires { eng.try_prefill_keep_prefix(toks, pending_tok); }) {
+                    if (keep_prefix && !reused && !needs_reset && !capture && (!ckpt || !ckpt->armed()) &&
+                        eng.try_prefill_keep_prefix(toks, pending_tok)) {
+                        live_tokens.clear();
+                        clear_tts_turn();
+                        clear_snaps();
+                        (void)b70::serve::sync_after_prefill(live_tokens, toks, 0, eng.cur_pos);
+                        restored = eng.last_prefill.restored;
+                        evaluated = eng.last_prefill.evaluated;
+                        restore_ms = eng.last_prefill.restore_ms;
+                        reused = true;
+                    }
+                }
                 if (!reused) {
                     if (keep_prefix) {
                         live_tokens.clear();
@@ -1526,7 +1687,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WCB" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -1753,6 +1914,65 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("@@WCOK %d %.2f\n", next, ms);
                 std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
+                // request with this text, and it does so before it changes a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+        } else if (cmd == "WCB") {
+            // #242 P0-2: WCB <S> <slot>:<pos0>:<want 0|1>:<tok,tok,...> x S: the WC chunks of S distinct slots in one pass, at most
+            // max_prefill_chunk() rows in all. Reply "@@WCBOK <next|-1>,... <ms>", in request order. With wc_batch=1 only.
+            if (!eng.graph->supports_wide_batch() || eng.wide_slots <= 1 || !eng.graph->supports_prefill_slots_batch()) {
+                reply("@@ERR no_wcb");
+                continue;
+            }
+            std::vector<WcbChunk> chunks;
+            std::string err = parse_wcb_fields(fields, eng.wide_slots, eng.max_ctx, vocab_limit,
+                                               std::min(256, eng.graph->max_prefill_chunk()), chunks);
+            if constexpr (requires { eng.wide_request_error(std::vector<int32_t>{}, std::vector<int32_t>{}, std::vector<int32_t>{}); }) {
+                for (size_t i = 0; err.empty() && i < chunks.size(); ++i)
+                    err = eng.wide_request_error({chunks[i].toks[0]}, {chunks[i].slot}, {chunks[i].pos0});
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::vector<b70::SlotPrefillItem> items;
+                items.reserve(chunks.size());
+                bool slot0 = false;
+                for (const WcbChunk& c : chunks) {
+                    items.push_back({c.slot, c.pos0, c.toks.data(), static_cast<int>(c.toks.size()), c.want == 1});
+                    slot0 |= c.slot == 0;
+                }
+                std::vector<int32_t> next(items.size(), -1);
+                if constexpr (requires { eng.prefill_slots_batch(items, next); }) {
+                    eng.prefill_slots_batch(items, next);
+                } else {
+                    eng.graph->prefill_slots_batch(items.data(), static_cast<int>(items.size()), next.data());
+                }
+                if (slot0) {   // as after WC: no serial continuation
+                    eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
+                    pending_tok = -1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::string csv;
+                for (const int32_t t : next) csv += (csv.empty() ? "" : ",") + std::to_string(t);
+                std::printf("@@WCBOK %s %.2f\n", csv.c_str(), ms);
+                std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // As in WC: this text comes only from the checks before the first change of a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -1859,6 +2079,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 std::printf(" %.2f\n", ms);
                 std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                // Kernel launchers throw this type as well, after rows have changed. Only Gemma 4's check_slot_floor() refuses a
+                // request with this text, and it does so before it changes a slot.
+                if (std::string_view(e.what()).starts_with("Gemma4 SWA ring: slot ")) reply("@@ERR bad_wide_args " + one_line(e.what()));
+                else failed(e);
             } catch (const std::exception& e) {
                 failed(e);
             }
@@ -2040,7 +2265,7 @@ static int run_wide_bench(
     for (int b = 0; b < B; ++b) {
         if (!user_prompt.empty()) {
             slot_prompts[static_cast<size_t>(b)] = user_prompt;
-            if (b > 0) {
+            if (b > 0 && !(user_prompt.size() == 1 && eng.cfg.bos_id >= 0 && user_prompt[0] == eng.cfg.bos_id)) {
                 slot_prompts[static_cast<size_t>(b)].back() =
                     safe_tok(static_cast<int64_t>(user_prompt.back()) + static_cast<int64_t>(b) * 7);
             }
@@ -2173,7 +2398,16 @@ static int run_wide_bench(
             eng.reset();
             if (wide_spec && !eng.set_runtime_option(wide_df2 ? "dflash" : "mtp", 0))
                 throw std::runtime_error("cannot disable speculation for the single-sequence greedy reference");
-            int32_t ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            int32_t ref_tok = -1;
+            if (eng.cfg.arch == "gemma4" && B >= 2 && B <= 8 && !slot_prompts[static_cast<size_t>(b)].empty()) {
+                // Match decode_wide's tokenwise M=1 prompt replay so reference prompt KV never drifts via XMX prefill.
+                const auto& sp = slot_prompts[static_cast<size_t>(b)];
+                for (size_t p = 0; p < sp.size(); ++p) {
+                    ref_tok = eng.forward_chunk(&sp[p], 1, p + 1 == sp.size());
+                }
+            } else {
+                ref_tok = eng.prefill(slot_prompts[static_cast<size_t>(b)]);
+            }
             bool slot_ok = true;
             ++total_toks;
             if (ref_tok == wide_gen[static_cast<size_t>(b)][0]) {
@@ -2220,6 +2454,15 @@ static int run_wide_bench(
     }
     std::printf("\n");
     return parity_failed ? 1 : 0;
+}
+
+// Token ids of a raw --prompt. Gemma-4 needs <bos> first and produces garbage without it. Like llama.cpp, add it even if the
+// GGUF says add_bos_token = false, and never twice. Every other architecture gets the text as written, as before.
+static std::vector<int32_t> encode_raw_prompt(const b70::GGUFTokenizer& tok, std::string_view text) {
+    std::vector<int32_t> ids = tok.encode(text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+    if (tok.arch == "gemma4" && tok.bos_id >= 0 && (ids.empty() || ids.front() != tok.bos_id))
+        ids.insert(ids.begin(), tok.bos_id);
+    return ids;
 }
 
 static std::string path_basename(const char* p) {
@@ -2332,6 +2575,10 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // Native Inkling-2-Mini (Wave-8V): b70::NativeInklingEngine (src/models/model_factories.hpp), implemented in
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
+#ifndef ARCANE_VERSION
+#define ARCANE_VERSION "v2.12-universal"   // as VERSION in scripts/make-release.sh
+#endif
+
 int main(int argc, char** argv) {
     if (!b70::set_binary_stdio()) {
         std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
@@ -2342,6 +2589,7 @@ int main(int argc, char** argv) {
     unset_env_var("B70_QWEN35_AUDIO_PATH");
     unset_env_var("B70_QWEN35_TTS_PATH");
     unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
+    unset_env_var(b70::lora::kSpecsEnv);
     unset_env_var("B70_GEMMA4_VISION_PATH");
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
@@ -2370,6 +2618,7 @@ int main(int argc, char** argv) {
     std::string vision_path;
     std::string audio_path;   // Wave-75M4A2: MiniCPM-o 5.5 audio encoder GGUF
     std::string tts_path, token2wav_dir;   // Wave-75M4B2: MiniCPM-o 5.5 Talker GGUF and token2wav directory
+    std::vector<b70::lora::LoraSpec> lora_specs;   // --lora <adapter.gguf>[:scale], repeatable: the deltas add up
     std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
     // Wave-18N (#416): Dense --serve exact-prefix checkpoint directory and byte budget (PC save|load).
     std::string prefix_cache_dir;
@@ -2530,6 +2779,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
             out = argv[++i];
+        }
+        else if (a == "--lora") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: --lora needs <adapter.gguf>[:scale]\n");
+                return 2;
+            }
+            b70::lora::LoraSpec spec;
+            if (const std::string err = b70::lora::parse_lora_spec(argv[++i], spec); !err.empty()) {
+                std::fprintf(stderr, "ERROR: --lora: %s\n", err.c_str());
+                return 2;
+            }
+            if (spec.path.find('\n') != std::string::npos) {   // the factory handoff holds one adapter per line
+                std::fprintf(stderr, "ERROR: --lora: the path must not contain a newline\n");
+                return 2;
+            }
+            lora_specs.push_back(std::move(spec));
         }
         else if (a == "--prefix-cache-dir") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
@@ -2770,6 +3035,10 @@ int main(int argc, char** argv) {
         else if ((a == "--tokens" || a == "--prompt-ids") && i + 1 < argc) tokens_csv = argv[++i];
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) int_arg(a, argv[++i], gen_n);
+        else if (a == "-V" || a == "--version") {
+            std::printf("Arcane " ARCANE_VERSION "\n");
+            return 0;
+        }
         else if (a == "-h" || a == "--help") {
 #ifdef _WIN32
             constexpr auto command = "arcane.exe";
@@ -2802,14 +3071,18 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft, FP16 KV default),\n"
-                "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts),\n"
+                "                 nemochonk (NemoChonk-Nano-95B-A7B: 1/2/4 cards, --slots 1, FP16 KV, MXFP4 experts in host RAM on 1 card or VRAM on 2/4),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--audio <audio.gguf>]   (qwen35: MiniCPM-o 5.5; one sequence, no --draft, --spec, --mtp or --lookup)\n"
+                "                  [--lora <adapter.gguf>[:scale]]   (qwen35 / qwen35moe on one card; default scale 1.0; repeatable, adapters\n"
+                "                    add up; works with --vision and MTP; an adapter tensor without a matching projection is an error)\n"
                 "                  [--tts <tts.gguf>] [--token2wav <directory>]   (MiniCPM-o 5.5 speech output; one card, limits as --audio)\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
-                "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
+                "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; one sequence, more --slots are clamped to 1; default k=3)\n"
+                "                  [--draft <gemma4-assistant MTP gguf> [--spec 1..4]]   (gemma4 MTP; default k=4; with --slots 2..64 on one\n"
+                "                    card it drafts for slot 0 only, and the wide commands run the target alone)\n"
                 "                  [--draft <mtp-NemoChonk-*.gguf> [--spec 1..3]]   (nemochonk blk.40 MTP; default k=3; B70_NEMOCHONK_MTP=0 turns it off)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
@@ -2874,10 +3147,13 @@ int main(int argc, char** argv) {
                 "                  [--dump-logits <path>] [--dump-hidden <path>] (qwen35 / qwen35moe, one prompt)\n"
                 "                    write the last prompt row before decoding as raw float32 without a header:\n"
                 "                    vocab_size logits (greedy only), or n_embd hidden values after output_norm\n"
+                "                  [-V | --version] print the version and exit\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
                 "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp), Gemma-4 12B (gemma4uv),\n"
                 "                    Muse Glimmer 1.5 (muse-glimmer, optional --draft DFlash-2 GGUF) or\n"
                 "                    LFM2-VL (lfm2 / lfm2moe / lfm3, clip.projector_type lfm2), one sequence.\n"
+                "                    Gemma-4 also takes --slots 2..64 on one card (pictures in slot 0 only; needs\n"
+                "                    B70_GEMMA4_SWA_KV_RING=0 once the context exceeds the sliding window + 256).\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
                 "                  --audio <audio.gguf>: the MiniCPM-o 5.5 audio encoder, on the first card. In serve mode,\n"
@@ -2951,6 +3227,7 @@ int main(int argc, char** argv) {
         if (!tts_path.empty()) out.push_back(tts_path);
         if (!token2wav_dir.empty())
             for (auto& file : token2wav_files(token2wav_dir)) out.push_back(std::move(file));
+        for (const auto& spec : lora_specs) out.push_back(spec.path);
         return out;
     };
     if (!dump_logits_path.empty() || !dump_hidden_path.empty()) {
@@ -3065,14 +3342,29 @@ int main(int argc, char** argv) {
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
     }
 #endif
+    // B70_VRAM_CAP_MIB's load-time free-VRAM check needs Level Zero Sysman on ALL platforms (Linux, Windows, Xe-LPG)
+    // before the first SYCL call (and before --pci-cards below enumerates runtime device BDFs).
+    if (const char* cap_env = std::getenv("B70_VRAM_CAP_MIB"); cap_env && *cap_env) {
+#ifdef _WIN32
+        if (!std::getenv("ZES_ENABLE_SYSMAN")) (void)::_putenv_s("ZES_ENABLE_SYSMAN", "1");
+#else
+        (void)::setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
+    }
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
-    // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
-    // lossless (compressed KV). Resolve that conflict after native Inkling-2 checks the original mode.
+    // wins; --kv q8_0 without --mode auto-selects balanced with a stderr NOTICE. Explicit lossless + --kv q8_0
+    // cannot be lossless (compressed KV): fail closed after native Inkling-2 checks the original mode.
     // Note: ViT image encoding defaults to Xe2 XMX DPAS (B70_VIT_XMX=1; B70_VIT_XMX=0 or INK_VISION_MM=exact selects
     // scalar SIMT reference arithmetic).
     const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule
+    bool kv_auto_balanced_notice = false;
     if (kv_explicit) {
-        if ((q8_kv || fp4_kv) && !mode_explicit) quality = b70::QualityMode::Balanced;
+        if ((q8_kv || fp4_kv) && !mode_explicit) {
+            // Balanced KV rule still applies to non-Inkling models; the NOTICE itself is emitted only after native
+            // Inkling has resolved so Inkling's lossless FP16 fallback never announces Balanced.
+            quality = b70::QualityMode::Balanced;
+            kv_auto_balanced_notice = true;
+        }
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
@@ -3114,7 +3406,7 @@ int main(int argc, char** argv) {
             }
         } else if (!tokenize_only && b70::is_safetensors_dir(model_path)) {
             if (!mtp_weights.empty() || !vision_path.empty() || !audio_path.empty() || !tts_path.empty() ||
-                !token2wav_dir.empty() || print_dispatch || lookup_explicit)
+                !token2wav_dir.empty() || !lora_specs.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only) {
             detected_arch = peek_gguf_architecture(model_path);
@@ -3190,7 +3482,7 @@ int main(int argc, char** argv) {
                 msgs.push_back({"user", chat_text});
                 ids = tok.encode_chat_effort(msgs, chat_effort(tok));
             } else {
-                ids = tok.encode(prompt_text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
+                ids = encode_raw_prompt(tok, prompt_text);
             }
             std::printf("TOKENS ");
             for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
@@ -3273,6 +3565,10 @@ int main(int argc, char** argv) {
 #endif
         }
         if (b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+            if (wide_bench > 0 && eng.cfg.arch == "gemma4") {
+                std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+                return 2;
+            }
             if (!eng.graph->supports_sampling()) {
                 std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
                              eng.cfg.arch.c_str());
@@ -3307,7 +3603,7 @@ int main(int argc, char** argv) {
             msgs.push_back({"user", chat_text});
             prompt = tok->encode_chat_effort(msgs, chat_effort(*tok), &chat_stops);
         } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, tok->is_muse_arch() || tok->arch == "nemochonk", true);
+            prompt = encode_raw_prompt(*tok, prompt_text);
             chat_stops = tok->default_stop_ids();
         } else if (!tokens_csv.empty()) {
             prompt = cli_tokens;
@@ -3468,9 +3764,35 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Checked before any architecture branch, so no model silently ignores --lora. The graph reads the files and refuses
+    // an adapter that does not fit the model (std::invalid_argument, exit 2).
+    std::string lora_disp, lora_handoff;
+    if (!lora_specs.empty()) {
+#ifdef B70_XE_LPG
+        constexpr bool lora_xe_lpg = true;
+#else
+        constexpr bool lora_xe_lpg = false;
+#endif
+        std::string err = b70::cli::check_lora_target(detected_arch, cards.size(), lora_xe_lpg);
+        if (err.empty() && b70::is_safetensors_dir(model_path)) err = "--lora requires a GGUF model";
+        if (!err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        for (const auto& spec : lora_specs) {
+            if (!readable_nonempty_file(spec.path)) {
+                std::fprintf(stderr, "ERROR: --lora %s must be a readable, non-empty regular file\n", spec.path.c_str());
+                return 2;
+            }
+            const std::string item = b70::lora::format_lora_spec(spec);
+            lora_disp += (lora_disp.empty() ? " lora=" : ",") + item;
+            lora_handoff += (lora_handoff.empty() ? "" : "\n") + item;
+        }
+    }
+
     // Wave-75M4A2: checked before any architecture branch, so no model silently ignores --audio.
     if (!audio_path.empty()) {
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+        if (!b70::is_qwen35_family_arch(detected_arch)) {
             std::fprintf(stderr, "ERROR: --audio requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
@@ -3493,7 +3815,7 @@ int main(int argc, char** argv) {
     // Wave-75M4B2: the same for --tts and --token2wav.
     if (!tts_path.empty() || !token2wav_dir.empty()) {
         const char* flag = tts_path.empty() ? "--token2wav" : "--tts";
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+        if (!b70::is_qwen35_family_arch(detected_arch)) {
             std::fprintf(stderr, "ERROR: %s requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n", flag,
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
@@ -3702,6 +4024,10 @@ int main(int argc, char** argv) {
                                       : "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for eligible compact NVFP4 "
                                         "experts at 4..8 rows (can change tokens)\n",
                              b70::quality_mode_name(eng.mode), engine_kv_name(eng));
+            if (!check_capped_vram_min_kv_for_engine(eng)) {
+                std::fprintf(stderr, "[b70_engine] FATAL: load-time B70_VRAM_CAP_MIB minimum-KV guard failed; refusing @@READY.\n");
+                return 1;
+            }
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {
@@ -3711,10 +4037,15 @@ int main(int argc, char** argv) {
     }
 
 #endif
-    if (kv_explicit && q8_kv && quality == b70::QualityMode::Lossless) {
-        std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
-                             "running --mode balanced\n");
-        quality = b70::QualityMode::Balanced;
+    if (kv_auto_balanced_notice) {
+        std::fprintf(stderr, "[b70_engine] NOTICE: --kv %s compresses the KV cache, so mode=balanced was "
+                             "auto-selected (pass --mode balanced explicitly to silence this notice)\n",
+                     fp4_kv ? "fp4" : "q8_0");
+    }
+    if (kv_explicit && q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {
+        std::fprintf(stderr, "ERROR: --mode lossless cannot be combined with --kv q8_0 (q8_0 compresses the KV cache "
+                             "and is not lossless); use --kv f16 for lossless or --mode balanced for q8_0 KV\n");
+        return 2;
     }
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
@@ -3734,7 +4065,7 @@ int main(int argc, char** argv) {
             return 2;
         }
 #endif
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&
+        if (!b70::is_qwen35_family_arch(detected_arch) && detected_arch != "gemma4" &&
             detected_arch != "qwen4exp" && detected_arch != "lfm3" && detected_arch != "lfm2" &&
             detected_arch != "lfm2moe" && detected_arch != "muse-glimmer") {
             std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2, "
@@ -3754,7 +4085,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --vision %s must be a readable, non-empty regular file\n", vision_path.c_str());
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
+        // Gemma 4 on one card: pictures go to slot 0, the other slots take text.
+        const bool vision_slots_ok = slots == 1 || (detected_arch == "gemma4" && cards.size() == 1);
+        if (!vision_slots_ok || wide_bench > 0) {
             std::fprintf(stderr, "ERROR: %s --vision runs one sequence (--slots 1, no --wide-bench)\n",
                          detected_arch.c_str());
             return 2;
@@ -3869,11 +4202,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Wave-NC1: one card, one sequence, FP16 KV in every mode. Wave-NC4: --draft <mtp-NemoChonk-*.gguf> (blk.40).
+    // Wave-NC1: one sequence, FP16 KV in every mode. One card, or two or four with every expert on a card (EP2, EP4).
+    // Wave-NC4: --draft <mtp-NemoChonk-*.gguf> (blk.40).
     int nemochonk_mtp_k = 0;
     if (detected_arch == "nemochonk") {
-        if (cards.size() != 1 || requested_slots != 1 || slots != 1 || force_wide || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: nemochonk needs one card and one sequence (--card N --slots 1, no --wide / --wide-bench)\n");
+        if ((cards.size() != 1 && cards.size() != 2 && cards.size() != 4) || requested_slots != 1 || slots != 1 ||
+            force_wide || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: nemochonk needs 1, 2 or 4 cards and one sequence (--slots 1, no --wide / --wide-bench)\n");
             return 2;
         }
         q8_kv = kv_explicit && q8_kv;
@@ -4022,7 +4357,7 @@ int main(int argc, char** argv) {
             lfm_dspark_k = spec_explicit ? spec_k : 7;
         }
     }
-    const bool is_qwen35_family = (detected_arch == "qwen35" || detected_arch == "qwen35moe");
+    const bool is_qwen35_family = b70::is_qwen35_family_arch(detected_arch);
     if (is_qwen35_family && (!draft_path.empty() || spec_explicit || (mtp_explicit && mtp_draft != 0))) {
         if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
             std::fprintf(stderr, "ERROR: --spec must be 1..4 with %s MTP (got %d)\n", detected_arch.c_str(), spec_k);
@@ -4032,9 +4367,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --mtp must be 0..4 with %s MTP (got %d)\n", detected_arch.c_str(), mtp_draft);
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: %s MTP drafting runs one sequence (--slots 1, no --wide-bench)\n", detected_arch.c_str());
+        if (wide_bench > 0 || (cards.size() > 1 && slots != 1)) {
+            std::fprintf(stderr, "ERROR: %s MTP drafting does not support --wide-bench or multi-card --slots > 1\n",
+                         detected_arch.c_str());
             return 2;
+        }
+        if (slots > 1) {   // the graph has no wide path: clamp CLI value too so DISPATCH/DECODE match @@READY slots=1
+            std::fprintf(stderr, "[b70_engine] NOTE: %s MTP runs slot 0 serially; --slots %d is clamped to 1\n",
+                         detected_arch.c_str(), slots);
+            slots = 1;
         }
         qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
@@ -4053,8 +4394,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --mtp must be 0..4 with a Gemma-4 --draft (got %d)\n", mtp_draft);
             return 2;
         }
-        if (slots != 1 || wide_bench > 0) {
-            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence (--slots 1, no --wide-bench)\n");
+        // On one card MTP drafts for slot 0 (the serial path), and W / WN / WC / WCB run the target alone on every slot.
+        if (wide_bench > 0 || (cards.size() > 1 && slots != 1)) {
+            std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting does not support --wide-bench, and needs --slots 1 on more than one card\n");
             return 2;
         }
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 4);
@@ -4073,6 +4415,10 @@ int main(int argc, char** argv) {
         p2p_enabled = dsv41_ep_mode != b70::dsv41_ep::EpP2pMode::Off;
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
+    if (wide_bench > 0 && detected_arch == "gemma4" && b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+        std::fprintf(stderr, "ERROR: --wide-bench parity on gemma4 requires greedy decoding (no sampling flags)\n");
+        return 2;
+    }
     if (print_dispatch) {
         int muse_disp_spec = spec_k;
         if (detected_arch == "muse-glimmer" && !dflash_dir.empty() && !spec_explicit) {
@@ -4091,7 +4437,7 @@ int main(int argc, char** argv) {
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
             : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s tts=%d token2wav=%d lookup=%d%s",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s tts=%d token2wav=%d lookup=%d%s%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"), serve ? 1 : 0,
@@ -4100,7 +4446,7 @@ int main(int argc, char** argv) {
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
                     audio_path.empty() ? "none" : audio_path.c_str(), tts_path.empty() ? 0 : 1, token2wav_dir.empty() ? 0 : 1,
-                    effective_lookup_k, prefix_disp.c_str());
+                    effective_lookup_k, prefix_disp.c_str(), lora_disp.c_str());
         if (lfm_dspark_k > 0) std::printf(" draft=%s", draft_path.c_str());
         if (detected_arch == "deepseek41") {
             std::printf(" ep=%zu", cards.size());
@@ -4135,12 +4481,13 @@ int main(int argc, char** argv) {
     }
 #endif
     if (cards.size() > 1 && !p2p_enabled) {
-        const std::string tag = (detected_arch == "deepseek41" ? "EP=" : "TP=") + std::to_string(cards.size());
+        const bool ep_arch = detected_arch == "deepseek41" || detected_arch == "nemochonk";
+        const std::string tag = (ep_arch ? "EP=" : "TP=") + std::to_string(cards.size());
         std::fprintf(stderr, "[b70_engine] %s P2P disabled (%s); using %s\n",
                      tag.c_str(),
                      p2p_explicit ? "--p2p off / --no-p2p"
                                   : (detected_arch == "deepseek41" ? "B70_TP_P2P=0 / B70_DSV41_EP_P2P=0|off" : "B70_TP_P2P=0"),
-                     detected_arch == "deepseek41" ? "host-staged EP transport" : "host-staging AllReduce");
+                     ep_arch ? "host-staged EP transport" : "host-staging AllReduce");
     }
     // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
     // On TP=2/4, per-step TP AllReduce is fixed overhead while marginal verify cost per extra draft
@@ -4261,7 +4608,8 @@ int main(int argc, char** argv) {
             const char* key;
             ~EnvClearGuard() { if (key) unset_env_var(key); }
         } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"}, audio_path_guard{"B70_QWEN35_AUDIO_PATH"},
-          tts_path_guard{"B70_QWEN35_TTS_PATH"}, token2wav_dir_guard{"B70_QWEN35_TOKEN2WAV_DIR"};
+          tts_path_guard{"B70_QWEN35_TTS_PATH"}, token2wav_dir_guard{"B70_QWEN35_TOKEN2WAV_DIR"},
+          lora_guard{b70::lora::kSpecsEnv};
         unset_env_var("B70_QWEN35_AUDIO_PATH");
         if (!audio_path.empty() && !set_env_var("B70_QWEN35_AUDIO_PATH", audio_path.c_str()))
             throw std::runtime_error("failed to pass --audio path to model factory");
@@ -4271,6 +4619,9 @@ int main(int argc, char** argv) {
         unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
         if (!token2wav_dir.empty() && !set_env_var("B70_QWEN35_TOKEN2WAV_DIR", token2wav_dir.c_str()))
             throw std::runtime_error("failed to pass --token2wav path to model factory");
+        unset_env_var(b70::lora::kSpecsEnv);
+        if (!lora_handoff.empty() && !set_env_var(b70::lora::kSpecsEnv, lora_handoff.c_str()))
+            throw std::runtime_error("failed to pass --lora to model factory");
         unset_env_var("B70_DSV41_INITIAL_MODE");
         if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
             throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");
@@ -4280,6 +4631,17 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
+        // The graph clears the handoff once the adapters are in place. An older dynamic pack never reads it: refuse to run
+        // the base model as if it were adapted.
+        if (!check_capped_vram_min_kv_for_engine(eng)) {
+            std::fprintf(stderr, "[b70_engine] FATAL: load-time B70_VRAM_CAP_MIB minimum-KV guard failed; refusing @@READY.\n");
+            b70::set_dsv41_kv_fp4(false);
+            return 1;
+        }
+        if (!lora_handoff.empty() && std::getenv(b70::lora::kSpecsEnv) != nullptr) {
+            unset_env_var(b70::lora::kSpecsEnv);
+            throw std::runtime_error("loaded model pack did not consume --lora (incompatible dynamic pack)");
+        }
         if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
             !err.empty()) {
             throw std::runtime_error(err);

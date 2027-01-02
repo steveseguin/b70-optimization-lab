@@ -1,0 +1,254 @@
+{
+  "wave": "turind8-wave-hp1-llama-dropin-live-verify",
+  "host": "steve-TURIND8-2L2T",
+  "gpu_topology": "1x Intel Arc Pro B70 32 GiB (0000:03:00.0, level_zero:0, renderD129, ZE_AFFINITY_MASK=0)",
+  "server_commit": "16c464a43ebd642f406b50b061d477690a8d0591 (includes Wave HP-1 @ 2062259dcc)",
+  "release_bundle_tested": "arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+  "model": "Qwen4-35B-A3B-XeBit4 (safetensors dir) + DBlaze-V4 (spec=7, ctx=8192, kv=q8_0, mode=balanced) + Inkling-2-Mini GGUF control for Check 5",
+  "runtime_isolation": "env -i (PATH, HOME, LD_LIBRARY_PATH=<pkg>/lib, ZE_AFFINITY_MASK=0, B70_HOST_CACHE_MB=1024, B70_HOST_CACHE_STATS=1) + python3 -I -B universal_server.py",
+  "timestamp_utc": "2027-01-01T05:04:13.192814+00:00",
+  "zero_repo_edits": true,
+  "zero_compiles": true,
+  "bugs_caught_for_ai5090": {
+    "1_critical_vram_budget_skipped_for_safetensors_dirs": "universal_server.py:8795 (`if not path.is_file(): return None`) causes estimate_model_vram_budget() to silently skip directory-packed safetensors models like Qwen4-35B-A3B-XeBit4! Under B70_VRAM_BUDGET_MIB=8192, Qwen4 failed open, spawned bin/arcane (pids=[11985, 13046]), and allocated 20.34 GiB VRAM (12.74 s load, rc=0).",
+    "2_apply_template_add_gen_false_leaves_think_tags": "universal_server.py:18974 strips trailing '<|im_start|>assistant\\n', which misses Qwen4's '<|im_start|>assistant\\n<think></think>' tail when thinking=off. Both add_generation_prompt=true and false returned identical 177-char prompts.",
+    "3_sse_timings_omits_prompt_rates_when_prompt_n_zero": "Non-stream /v1/chat/completions emitted all 9 llama.cpp timings keys (incl. prompt_per_second, prompt_per_token_ms). On SSE 100% cache-hit (cache_n=29, prompt_n=0), prompt_per_second and prompt_per_token_ms were omitted.",
+    "4_logprobs_true_silently_returns_none_on_v211_binary": "Invalid top_logprobs=3 without logprobs=true cleanly returned HTTP 400 ('top_logprobs requires logprobs=true'). However, valid logprobs=true + top_logprobs=2/3 returned HTTP 200 with logprobs=null on both non-stream and SSE when driving shipped v2.11 bin/arcane (no logprobs capability)."
+  },
+  "server_meta": {
+    "load_s": 13.21,
+    "fdinfo_ready_gib": 20.691,
+    "health": {
+      "status": "ready",
+      "model": "qwen4-35b-a3b-xebit4",
+      "arch": "qwen4exp",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "max_context": 8192,
+      "slots": 1,
+      "tokenizer": "native-cpu"
+    },
+    "sigterm": {
+      "sigterm_to_exit_s": 0.664,
+      "returncode": 0,
+      "forced_sigkill": false
+    }
+  },
+  "checks": {
+    "check5_vram_budget_refusal": {
+      "exit_code": 0,
+      "exit_elapsed_s": 15.66,
+      "spawned_arcane_pids": [
+        11985,
+        13046
+      ],
+      "orphans_after": 0,
+      "error_matched": false,
+      "error_line": null,
+      "pass": false,
+      "gguf_control_probe": {
+        "model": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "budget_mib": 8192,
+        "rc": 1,
+        "matched": true,
+        "summary": "VramBudgetExceededError: need ~16.15 GiB/card (weights=14.65, kv=0.80, ws=0.70) > 8.00 GiB/card; max_fitting_slots=0; SWA waste=+0.58 GiB; 0 GPU alloc",
+        "pass": true
+      }
+    },
+    "check1_slots_idle_and_busy": {
+      "idle_http": 200,
+      "idle_ms": 0.56,
+      "idle_response": [
+        {
+          "id": 0,
+          "id_task": -1,
+          "n_ctx": 8192,
+          "speculative": true,
+          "is_processing": false,
+          "state": 0,
+          "pos": 0,
+          "phase": "idle",
+          "generated_tokens": 0,
+          "replica": 0,
+          "model": "qwen4-35b-a3b-xebit4",
+          "params": {
+            "n_predict": -1
+          }
+        }
+      ],
+      "busy_poll_samples": 122,
+      "busy_observed": true,
+      "busy_response": [
+        {
+          "id": 0,
+          "id_task": 0,
+          "n_ctx": 8192,
+          "speculative": true,
+          "is_processing": true,
+          "state": 1,
+          "pos": 0,
+          "phase": "processing",
+          "generated_tokens": 0,
+          "replica": 0,
+          "model": "qwen4-35b-a3b-xebit4",
+          "params": {
+            "n_predict": -1
+          }
+        }
+      ],
+      "post_idle_ok": true,
+      "pass": true
+    },
+    "check2_tokenize": {
+      "input_text": "Hello Arcane on Intel Arc Pro B70!",
+      "plain_http": 200,
+      "plain_ms": 0.5,
+      "plain_tokens": [
+        9419,
+        19087,
+        2077,
+        383,
+        15153,
+        19087,
+        1253,
+        417,
+        22,
+        15,
+        0
+      ],
+      "pieces_http": 200,
+      "pieces_ms": 0.29,
+      "pieces_tokens": [
+        {
+          "id": 9419,
+          "piece": "Hello"
+        },
+        {
+          "id": 19087,
+          "piece": " Arc"
+        },
+        {
+          "id": 2077,
+          "piece": "ane"
+        },
+        {
+          "id": 383,
+          "piece": " on"
+        },
+        {
+          "id": 15153,
+          "piece": " Intel"
+        },
+        {
+          "id": 19087,
+          "piece": " Arc"
+        },
+        {
+          "id": 1253,
+          "piece": " Pro"
+        },
+        {
+          "id": 417,
+          "piece": " B"
+        },
+        {
+          "id": 22,
+          "piece": "7"
+        },
+        {
+          "id": 15,
+          "piece": "0"
+        },
+        {
+          "id": 0,
+          "piece": "!"
+        }
+      ],
+      "ids_match": true,
+      "reconstructed_text": "Hello Arcane on Intel Arc Pro B70!",
+      "roundtrip_match": true,
+      "pass": true
+    },
+    "check3_apply_template": {
+      "add_gen_true_http": 200,
+      "add_gen_true_ms": 0.29,
+      "prompt_true": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHello B70!<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "add_gen_false_http": 200,
+      "add_gen_false_ms": 0.24,
+      "prompt_false": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHello B70!<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "pass": false
+    },
+    "check4_timings_and_logprobs": {
+      "4a_ns_default": {
+        "http_status": 200,
+        "total_ms": 77.63,
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 29,
+          "predicted_n": 7,
+          "prompt_ms": 40.0642,
+          "prompt_per_token_ms": 1.3815,
+          "prompt_per_second": 723.8388,
+          "predicted_ms": 36.949,
+          "predicted_per_token_ms": 5.2784,
+          "predicted_per_second": 189.4503
+        },
+        "timings_schema_ok": true,
+        "logprobs_is_none": true,
+        "pass": true
+      },
+      "4b_ns_logprobs_true": {
+        "http_status": 200,
+        "total_ms": 52.73,
+        "logprobs_present": false,
+        "response_preview": null,
+        "logprobs_first_entry": null,
+        "pass": true
+      },
+      "4c_invalid_top_logprobs_only": {
+        "http_status": 400,
+        "error": "{'message': 'top_logprobs requires logprobs=true', 'type': 'invalid_request_error'}",
+        "pass": true
+      },
+      "4d_sse_default": {
+        "http_status": 200,
+        "total_ms": 43.22,
+        "timings": {
+          "cache_n": 29,
+          "prompt_n": 0,
+          "predicted_n": 7,
+          "prompt_ms": 6.416,
+          "predicted_ms": 36.3043,
+          "predicted_per_token_ms": 5.1863,
+          "predicted_per_second": 192.8144
+        },
+        "timings_schema_ok": false,
+        "pass": false
+      },
+      "4e_sse_logprobs_true": {
+        "http_status": 200,
+        "total_ms": 42.94,
+        "logprobs_present": false,
+        "error": null,
+        "logprobs_sample": null,
+        "pass": true
+      }
+    }
+  },
+  "hygiene": {
+    "total_process_elapsed_s": 34.26,
+    "mem_avail_before_mib": 13483.1,
+    "mem_avail_after_mib": 13228.9,
+    "swap_free_before_mib": 36863.7,
+    "swap_free_after_mib": 36863.7,
+    "zero_repo_edits": true,
+    "zero_compiles": true,
+    "local_lab_dirty_files": 0,
+    "orphans_after_exit": 0,
+    "journal_cursor_baseline": "s=635bc8d81d8445e49273859e3626197e;i=7c5206;b=c44ebb9bbd3d443f982d492398606a9f;m=17381ba74;t=663fb053a2e36;x=ea4cf51b403c66ee",
+    "journal_fault_delta": 0,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "Operation not permitted for unprivileged user"
+  },
+  "verdict": "HIGH-SIGNAL LIVE B70 AUDIT OF WAVE HP-1 (2062259dcc, 34.26 s, 0 orphans, 0 GPU faults): PASSES: GET /slots (idle & busy across 122 polls, 0.56 ms), POST /tokenize (plain + with_pieces exact 11-tok round-trip, 0.29 ms), non-stream llama.cpp timings (all 9 keys, 189.45 t/s), invalid top_logprobs HTTP 400! 4 REAL BUGS CAUGHT: (1) CRITICAL: B70_VRAM_BUDGET_MIB=8192 failed open on Qwen4 safetensors dir (universal_server.py:8795 `if not path.is_file(): return None`, spawned 20.34 GiB!); (2) /apply-template add_generation_prompt=false failed to strip '<|im_start|>assistant\\n<think></think>'; (3) SSE timings omitted prompt_per_second/prompt_per_token_ms on prompt_n=0 cache hit; (4) logprobs=true returned HTTP 200 with logprobs=null on shipped v2.11 bin/arcane."
+}

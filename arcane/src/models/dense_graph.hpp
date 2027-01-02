@@ -16,6 +16,9 @@
 #include "xebit4_int8_mode.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#ifndef B70_XE_LPG
+#include "xe2_wide_splitk_gqa.hpp"
+#endif
 #include "hc_glue.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "prof_step.hpp"
@@ -56,7 +59,9 @@ concept ChecksSnapshots = requires(G& g, const HostCacheEntry* hit, HostCacheEnt
 
 // Rows [0, ids.size()) of the slot that `view` shows, into the cache. False: not saved, and nothing lost.
 template <ChecksSnapshots G, class View>
-bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect, View&& view) {
+bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect, View&& view,
+               bool* already_present = nullptr) {
+    if (already_present) *already_present = false;
     GraphHostCache& hc = g.hc;
     const int pos = static_cast<int>(ids.size());
     if (!hc.active(g.hc_wide_slots()) || pos <= 0 || pos > g.hc_max_ctx() || ids.size() < hc.cache.min_tokens()) return false;
@@ -72,7 +77,14 @@ bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t p
             rank_bytes[static_cast<size_t>(r)] = rb;
             total += rb;
         }
-        if (!hc.cache.prepare_slot(key, ids.data(), ids.size(), total, next_tok, protect)) return false;
+        const size_t ov_before = hc.cache.skips_oversize();
+        const size_t pr_before = hc.cache.skips_protected();
+        if (!hc.cache.prepare_slot(key, ids.data(), ids.size(), total, next_tok, protect)) {
+            if (already_present && total > 0 &&
+                hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                *already_present = true;
+            return false;
+        }
         entry.key = key;
         entry.tokens = ids;
         entry.next_tok = next_tok;
@@ -101,10 +113,11 @@ bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t p
 
 // The rules of the unchecked save_snapshot().
 template <ChecksSnapshots G>
-bool save_snapshot(G& g, int32_t next_tok) {
+bool save_snapshot(G& g, int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+    if (already_present) *already_present = false;
     const GraphHostCache& hc = g.hc;
     if (g.last_req_cancelled() || !hc.hist_ok || hc.hist.size() != static_cast<size_t>(std::max(0, g.current_pos()))) return false;
-    return save_rows(g, hc.hist, next_tok, 0, [](auto&& copy) { copy(); });
+    return save_rows(g, hc.hist, next_tok, protected_prefix_len, [](auto&& copy) { copy(); }, already_present);
 }
 
 // The rules of the unchecked prefill(). A snapshot that changed in memory is a miss (with B70_RAM_INTEGRITY_STRICT=1 an error).
@@ -115,6 +128,10 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
     mark_prefill_cancelled(g, false);
     if (!tokens || n == 0) return -1;
     const int cur = g.current_pos();
+    const size_t prev_prompt_len = (cur == 0) ? 0 : hc.last_prompt_snapshot_len;
+    if (cur == 0) hc.last_prompt_snapshot_len = 0;
+    PromptProtectGuard prompt_guard{hc.last_prompt_snapshot_len};
+    size_t commit_len = (cur == 0) ? 0 : prev_prompt_len;
     if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
         throw std::runtime_error("Context limit exceeded (" + std::to_string(g.hc_max_ctx()) + ")");
     const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
@@ -137,7 +154,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             g.on_serial_restore(*hit);
             hc.last.restore_ms = (now_s() - t0) * 1e3;
             restored = hit->tokens.size();
-            if (restored == n) next_tok = hit->next_tok;
+            if (restored == n) {
+                if (cancel_polled(g)) {
+                    mark_prefill_cancelled(g, true);
+                    hc.last.restored = restored;
+                    hc.last.evaluated = 0;
+                    return -1;
+                }
+                next_tok = hit->next_tok;
+            }
+            commit_len = restored;
         }
     }
     if (restored < n) {
@@ -170,11 +196,16 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
         }();
         if (hc.active(g.hc_wide_slots()) && !graph_saves) {
             const double t0 = now_s();
-            if (save_snapshot(g, sampling ? -1 : next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            // No protection here: the longer prompt of the next turn may replace the one of this turn.
+            bool already_present = false;
+            const bool saved = save_snapshot(g, sampling ? -1 : next_tok, /*protected_prefix_len=*/0, &already_present);
+            if (saved) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            if (saved || already_present) commit_len = static_cast<size_t>(g.current_pos());
         }
     }
     hc.last.restored = restored;
     hc.last.evaluated = n - restored;
+    if (!cancel_polled(g)) prompt_guard.commit(commit_len);
     return next_tok;
 }
 
@@ -354,6 +385,9 @@ public:
         float* d_v = nullptr;
         float* d_attn = nullptr;
         b70::GqaSplitKWorkspace gqa_splitk_ws;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+        b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+#endif
         float* d_gate = nullptr;
         float* d_up = nullptr;
         float* d_act = nullptr;
@@ -386,6 +420,9 @@ public:
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
     bool in_prefill_ = false;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+    const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);   // 0: launch_gqa_attn_wide_impl for every wide batch
+#endif
 
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
@@ -406,6 +443,9 @@ public:
             throw std::runtime_error("DenseGraph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (ctx_limit > cfg.max_ctx_train) {
+            std::fprintf(stderr, "[Dense] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
+        }
         max_ctx = slot_ctx;
         validate_projections(gguf);
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
@@ -774,6 +814,9 @@ public:
         lookup_.configure(lookup_draft_k_);
         has_moe = cfg.expert_count > 0;
         slot_ctx = max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (ctx_limit > cfg.max_ctx_train) {
+            std::fprintf(stderr, "[Dense] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
+        }
         // The GGUF has one table of rope factors per context class, and only the one in use was parked.
         rope_factor_kind_ = image.rope_factor_kind;
         rope_factor_count_ = image.rope_factor_count;
@@ -916,6 +959,7 @@ public:
         const auto next = static_cast<QualityMode>(mode);
         if (!decode_wire_allowed(decode_wire_, next)) return false;
         quality_mode_ = next;
+        hc.last_prompt_snapshot_len = 0;
         return true;
     }
     const char* decode_wire_active() const override {
@@ -935,6 +979,8 @@ public:
     }
     // Validate the whole prompt before splitting it, even with the host cache disabled.
     bool supports_host_prefill() const override { return true; }
+    int supports_host_cache() const override { return hc.active(hc_wide_slots()) ? 1 : 0; }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t /*rank*/ = 0) const override { return 0; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // Wave-18N: a checkpoint staged by PC load lives until this prefill at most. Take it before anything can throw.
@@ -990,7 +1036,13 @@ public:
     std::optional<PrefixCkptArmed> armed_ckpt_;  // staged by PC load; the next prefill consumes or drops it
     void finish_request() override {
         prof_.report();
-        if (hc.active(hc_wide_slots())) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (hc.active(hc_wide_slots())) {
+            const size_t prot = hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
     }
     int hc_wide_slots() const noexcept { return hc_env_slots(); }
     int hc_max_ctx() const noexcept { return slot_ctx; }
@@ -1915,11 +1967,29 @@ private:
                     if (!q8_kv) {
                         launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless)
+                            rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
+                        if (!wide_splitk_enabled_ || quality_mode_ == QualityMode::Lossless ||
+                            !b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<false>(
+                                q, rk.wide_splitk_ws, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M,
+                                rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0,
+                                ::b70::prof_emit))
+#endif
                         launch_gqa_attn_wide_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                          rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     } else {
                         launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless)
+                            rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
+                        if (!wide_splitk_enabled_ || quality_mode_ == QualityMode::Lossless ||
+                            !b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<true>(
+                                q, rk.wide_splitk_ws, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, rk.d_attn, M,
+                                rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0,
+                                ::b70::prof_emit))
+#endif
                         launch_gqa_attn_wide_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                         rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     }

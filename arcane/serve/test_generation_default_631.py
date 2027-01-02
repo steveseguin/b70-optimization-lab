@@ -394,11 +394,15 @@ class OmittedGenerationLimitTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(self.calls[-1][1], 200)
 
-    def test_v1_responses_is_not_a_generation_route(self):
-        # /v1/responses appears in _GENERATION_PATHS for admission, but _post serves no Responses handler.
-        status, _, _ = self.post("/v1/responses", {"input": "hi"})
-        self.assertEqual(status, 404)
-        self.assertEqual(self.calls, [])
+    def test_v1_responses_defaults_unbounded_and_honors_max_output_tokens(self):
+        status, _, body = self.post("/v1/responses", {"input": "hi"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["object"], "response")
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(self.calls[-1][1], self.engine.ctx - self.calls[-1][0])
+        status, _, body = self.post("/v1/responses", {"input": "hi", "max_output_tokens": 128})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.calls[-1][1], 128)
 
 
 class EngineWorkerUnboundedBudgetTests(unittest.TestCase):

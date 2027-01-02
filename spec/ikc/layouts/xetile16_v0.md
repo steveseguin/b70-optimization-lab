@@ -29,9 +29,11 @@ A shape is valid when `N > 0`, `N % 16 == 0`, `K > 0`, `K % 256 == 0` and `K <= 
 
 | Type | `type_id` | `block_elems` | `native_block_bytes` | `block_bytes_per_256` | `block_hw` | `dword_fields` | `tile_dw` | `hw_tail_rule`: source halfwords |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Q4_0` | 2 | 32 | 18 | 144 | 72 | 32 | 576 | `0, 9, 18, 27, 36, 45, 54, 63` |
 | `Q2_K` | 10 | 256 | 84 | 84 | 42 | 21 | 336 | none |
 | `Q3_K` | 11 | 256 | 110 | 110 | 55 | 27 | 440 | `54` |
 | `Q4_K` | 12 | 256 | 144 | 144 | 72 | 36 | 576 | none |
+| `Q6_K` | 14 | 256 | 210 | 210 | 105 | 52 | 840 | `104` |
 | `IQ2_XXS` | 16 | 256 | 66 | 66 | 33 | 16 | 264 | `0` |
 | `IQ2_XS` | 17 | 256 | 74 | 74 | 37 | 18 | 296 | `0` |
 | `IQ3_XXS` | 18 | 256 | 98 | 98 | 49 | 24 | 392 | `0` |
@@ -42,6 +44,7 @@ A shape is valid when `N > 0`, `N % 16 == 0`, `K > 0`, `K % 256 == 0` and `K <= 
 | `IQ1_M` | 29 | 256 | 56 | 56 | 28 | 14 | 224 | none |
 | `MXFP4` | 39 | 32 | 17 | 136 | 68 | 34 | 544 | none |
 | `Q2_0` | 42 | 64 | 18 | 72 | 36 | 16 | 288 | `0, 9, 18, 27` |
+| `MXFP8` | 44 | 32 | 33 | 264 | 132 | 66 | 1056 | none |
 
 ```text
 block_bytes_per_256 = native_block_bytes * (256 / block_elems)
@@ -56,8 +59,11 @@ Points that are easy to get wrong:
   never by block size. `IQ4_XS` and `MXFP4` also share a size (`136` bytes) and differ in both `dword_fields` and map.
 - **`Q2_0` has 64-element blocks.** A row slice holds four blocks of 18 bytes (9 halfwords). `block_bytes_per_256` is 72,
   the native block is 18. Its tail is the first halfword of each block: `0, 9, 18, 27`.
-- **`MXFP4` has 17-byte blocks.** A row slice holds eight. Halfwords cross the boundary between an even block and the
-  next odd one, so a single block cannot be moved by itself.
+- **`MXFP4` and `MXFP8` have odd-byte 32-element blocks** (`17` and `33` bytes respectively; `MXFP8` stores one E8M0 shared
+  block exponent followed by 32 E4M3FN element codes). A row slice holds eight blocks. Halfwords cross the boundary
+  between an even block and the next odd one, so a single block cannot be moved by itself.
+- **`Q4_0` and `Q4_K` share `block_bytes_per_256 = 144`** (`block_hw = 72`), but `Q4_0` holds eight 18-byte blocks with
+  eight FP16 scale tail halfwords (`0, 9, ..., 63`) whereas `Q4_K` has zero tail halfwords. Select the map by type.
 - `type_id` is the number the reference header uses. Not every file format assigns these numbers the same way, `42` for
   `Q2_0` in particular. Exchange the type name.
 
@@ -80,8 +86,8 @@ that form 32-bit field `d`, for `0 <= d < F`:
 | `IQ2_XXS` | `1 + 4d` for `d < 8`; `3 + 4(d - 8)` for `8 <= d < 16` |
 | `IQ4_XS` | `4 + 2d` for `d < 32`; `2` for `d = 32` |
 | `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ1_S` | `1 + 2d` |
-| `IQ1_M`, `MXFP4` | `2d` |
-| `Q2_0` | `9 * (d / 4) + 1 + 2 * (d % 4)` |
+| `IQ1_M`, `MXFP4`, `Q6_K`, `MXFP8` | `2d` |
+| `Q2_0`, `Q4_0` | `9 * (d / 4) + 1 + 2 * (d % 4)` |
 
 `raw_pos(t, i) = (row, field)` gives the source of tile halfword `i`, for `0 <= i < 16 * bhw`:
 
@@ -92,8 +98,8 @@ if i < 32 * F:                      32-bit fields: field d for rows 0..15, then 
 else:                               tail: one halfword for rows 0..15, then the next
     j     = i - 32 * F
     row   = j % 16
-    field = bhw - 1                 if t is Q3_K      (always 54)
-            9 * (j / 16)            if t is Q2_0
+    field = bhw - 1                 if t is Q3_K or Q6_K  (54 or 104)
+            9 * (j / 16)            if t is Q2_0 or Q4_0
             j / 16                  for every other type
 ```
 
@@ -128,7 +134,7 @@ packed_bytes = N * (K/256) * block_bytes_per_256
 ```
 
 There is no padding, header or extra resident byte. Every entry of `band_map` fits 32 bits. The largest is
-`4,423,751`, for `Q4_K` at `K = 1048576`.
+`8,110,211`, for `MXFP8` at `K = 1048576`.
 
 With `K = 256` there is one tile and `row_hw = bhw`. Test `K >= 512` and `N >= 32` too, because an error in the tile or
 band stride does not show at `16 x 256`.
@@ -149,7 +155,7 @@ does not fail, the map is one-to-one between two sets of equal size, so it is a 
 It then holds for any valid shape. Tile `b` of band `a` takes its halfwords from columns `256b .. 256b + 255` of rows
 `16a .. 16a + 15`. These sets are disjoint and cover the matrix, and so do the packed ranges.
 
-An implementation should run this check for all 13 types, at compile time or in a test.
+An implementation should run this check for all 16 types, at compile time or in a test.
 
 ## 8. Alignment
 
@@ -179,8 +185,8 @@ scratch bytes              = (K/256) * 16 * block_bytes_per_256
 ```
 
 The in-place operation copies one band at a time to scratch and writes the permuted band back. Scratch does not depend on
-`N`. The maximum is 9,437,184 bytes, for `Q4_K` at `K = 1048576`. A table of `band_map` takes at most
-`1152 * 4 = 4,608` bytes more.
+`N`. The maximum is 17,301,504 bytes, for `MXFP8` at `K = 1048576`. A table of `band_map` takes at most
+`2112 * 4 = 8,448` bytes more.
 
 ## 10. Failure
 
@@ -199,7 +205,7 @@ Buffers that only touch (`end(a) == start(b)`) are valid. Addresses must be comp
 ## 11. Conformance
 
 - C99 reference: [`ikc_xetile16.h`](../reference/ikc_xetile16.h).
-- Vectors: `tools/ikc/vectors/`, all 13 types at `16 x 256` and `IQ1_S` at `32 x 512`, with sizes and SHA-256 digests in
+- Vectors: `tools/ikc/vectors/`, all 16 types at `16 x 256` and `IQ1_S` at `32 x 512`, with sizes and SHA-256 digests in
   `manifest.json`.
 - `ikc check-layout xetile16 [--type TYPE] --cmd CMD` tests another packer. It runs `CMD pack|unpack TYPE N K IN OUT`
   on the vectors, and on a generated `32 x 512` matrix of each type.
