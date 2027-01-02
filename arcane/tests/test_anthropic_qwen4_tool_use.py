@@ -150,8 +150,9 @@ class TestQwen4R10ToolParsingAndPrompts(unittest.TestCase):
             [("lookup_port", {"service": "http"}), ("lookup_port", {"service": "https"})],
         )
 
-    def test_tool_prompt_shows_schema_args_not_empty_object(self) -> None:
-        # Hermes JSON mode
+    def test_tool_prompt_preserves_frozen_format_example(self) -> None:
+        # Keep frozen Qwen4 prompt parity intact (test_qwen4_agent_prompt_parity.py):
+        # ToolPrompt.prepare emits the canonical format line while parser hardening lives response-side.
         tp_json = server.ToolPrompt("chatml_qwen", HERMES_QWEN_TEMPLATE)
         msgs_json = tp_json.prepare(
             {"tools": [OAI_GET_TEMP]},
@@ -160,11 +161,8 @@ class TestQwen4R10ToolParsingAndPrompts(unittest.TestCase):
             arch="qwen4exp",
         )
         sys_json = msgs_json[0]["content"]
-        self.assertIn('<tool_call>{"name":"get_temp","arguments":{"city":"<city>"}}</tool_call>', sys_json)
-        self.assertIn('Always include both "name"', sys_json)
-        self.assertNotIn('"arguments":{}', sys_json)
+        self.assertIn('<tool_call>{"name":"get_temp","arguments":{}}</tool_call>', sys_json)
 
-        # Qwen4 XML mode
         tp_xml = server.ToolPrompt("chatml_qwen", XML_QWEN_TEMPLATE)
         msgs_xml = tp_xml.prepare(
             {"tools": [OAI_GET_TEMP]},
@@ -173,7 +171,7 @@ class TestQwen4R10ToolParsingAndPrompts(unittest.TestCase):
             arch="qwen4exp",
         )
         sys_xml = msgs_xml[0]["content"]
-        self.assertIn("<function=get_temp>\n<parameter=city>\n<city>\n</parameter>", sys_xml)
+        self.assertIn("<tool_call>\n<function=get_temp>\n</function>\n</tool_call>", sys_xml)
 
 
 class TestAnthropicAndResponsesR10HTTP(unittest.TestCase):

@@ -133,6 +133,7 @@
       <a href="#quickstart">3. Try in 30s</a>
       <a href="#layers">4. The 4 layers</a>
       <a href="#backends">5. Backend matrix</a>
+      <a href="#ikcxv01-wave-q">Cross-vendor 7/7</a>
       <a href="#peers">6. Community &amp; models</a>
     </nav>
   </div>
@@ -336,7 +337,7 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr>
             <td><code>intel-xe</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryExA("ze_loader.dll")</code> verified), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets.</td>
+            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryExA("ze_loader.dll")</code> verified), live <a href="#ikcxv01-wave-q">Wave Q3 dual-vendor <code>IKCXV01</code> <strong>7/7</strong> within tolerance</a> vs RX 9060 XT (139.10–144.96 dB SQNR), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets.</td>
             <td>B50/B60 live calibrated sheets.</td>
           </tr>
           <tr>
@@ -348,7 +349,7 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr>
             <td><code>amd-rocm</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a>; <a href="#amd-rocm-wave-o">Wave O <strong>57-HSACO</strong> hill-climb</a> hitting <strong>298.31 GB/s</strong> with 0 spills / 0 B scratch and flagging 2 real stack-using candidates; plus <a href="#amd-rocm-wave-p3">Wave P3 <strong>42/43</strong> fused <code>Q4_K</code> SwiGLU/Down+Res HSACOs</a> with 0 spills / 0 B scratch / 0 <code>scratch_*</code> ops), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; <a href="#ikcxv01-wave-q">Wave Q3 <strong>51/51</strong> clean production HSACOs PASS</a> + live <code>IKCXV01</code> <strong>7/7</strong> within tolerance vs B70; <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a>; <a href="#amd-rocm-wave-o">Wave O <strong>57-HSACO</strong> hill-climb</a> hitting <strong>298.31 GB/s</strong> with 0 spills / 0 B scratch and flagging 2 real stack-using candidates; plus <a href="#amd-rocm-wave-p3">Wave P3 <strong>42/43</strong> fused <code>Q4_K</code> SwiGLU/Down+Res HSACOs</a> with 0 spills / 0 B scratch / 0 <code>scratch_*</code> ops), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
           </tr>
           <tr>
@@ -360,6 +361,65 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
         </tbody>
       </table>
     </div>
+    <h3 id="ikcxv01-wave-q">Live dual-vendor proof (Wave Q3): <code>IKCXV01</code> 7/7 within tolerance &amp; 51/51 zero-spill HSACOs</h3>
+    <p>Verified live on Windows 11 (<code>ai-5090</code>) across physical <strong>Intel Arc Pro B70</strong> (Xe2, OpenCL 3.0 NEO, driver <code>32.0.101.9261</code>, SG16) and <strong>AMD Radeon RX 9060 XT</strong> (<code>gfx1200</code> RDNA4, HIP <code>7.0.51384</code>, COMGR 3.0, Wave32) using the unchanged <code>ikc.pyz</code> — see full receipt <a href="../results/hybrid-win11-wave-q-ikcxv01-cross-vendor-and-35-of-35.md"><code>results/hybrid-win11-wave-q-ikcxv01-cross-vendor-and-35-of-35.md</code></a>.</p>
+    <div class="callout key">
+      <span class="tag">Wave Q3 Headline Proof · Dual-Vendor Silicon + Fail-Closed Container</span>
+      <p><strong>7/7 golden cases (37 <code>.bin</code> files, 383,456 B, SHA-256 verified)</strong> pass all 4 tolerance profiles (<code>strict_fp32_same_vendor</code>, <code>xe2_dpas</code>, <code>rdna4_wmma</code>, <code>cuda_mma_sm75</code>) on <strong>both</strong> live GPUs (0 NaN/Inf, <code>bad_count=0</code>, <strong>139.10–144.96 dB SQNR</strong> vs FP64 golden, <code>&lt;= 0.0070×</code> of strict bound). Direct B70 vs RX 9060 XT outputs are only <strong>19.9%–31.2% bitwise equal</strong> — a live example of the cross-vendor non-bit-exactness described in <code>arXiv:2612.37941</code> — yet overall error stays at <strong><code>rel_l2 = 9.48e-08 – 1.49e-07</code> (136.56–140.46 dB SQNR)</strong>. Plus <strong>51/51 (100.0%)</strong> clean production <code>gfx1200</code> HSACOs pass <code>ikc.pyz scan --profile amd-rocm --json</code> with 0 spills, 0 B scratch, and 0 <code>scratch_*</code> ops.</p>
+    </div>
+    <p class="ikc-sha">Vector pack <code>ikc_cross_vendor_vectors.tar.gz</code> (418,485 B) SHA-256:<br><code>899b1c3732d8c673857343e05ffa027c34c2cb0cc1ff9ad96b3f85e877f6958e</code><br><code>ikc/ikc.pyz</code> (147,051 B, unchanged) SHA-256:<br><code>6e2894d9c285c63f8e4b746fdd5586cab6f8f9e29d6a351ae52b4bd14e274f1f</code></p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th scope="col"><code>IKCXV01</code> case (strict IEEE-754)</th>
+            <th scope="col">B70 SQNR (ratio <code>strict</code>/<code>xe2</code>)</th>
+            <th scope="col">AMD SQNR (ratio <code>strict</code>/<code>rdna4</code>)</th>
+            <th scope="col">B70 vs AMD <code>rel_l2</code> (SQNR)</th>
+            <th scope="col">Bitwise equal</th>
+            <th scope="col">Verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>gqa_hd128_linear</code></th><td>141.39 dB (<code>0.0038</code> / <code>0.00002</code>)</td><td>142.56 dB (<code>0.0032</code> / <code>0.00002</code>)</td><td><code>1.003e-07</code> (139.97 dB)</td><td>422/1536 (27.5%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>gqa_hd128_swa</code></th><td>139.41 dB (<code>0.0070</code> / <code>0.00005</code>)</td><td>143.12 dB (<code>0.0030</code> / <code>0.00002</code>)</td><td><code>1.365e-07</code> (137.30 dB)</td><td>337/1536 (21.9%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>gqa_hd256_linear</code></th><td>140.32 dB (<code>0.0021</code> / <code>0.00002</code>)</td><td>140.87 dB (<code>0.0027</code> / <code>0.00002</code>)</td><td><code>1.064e-07</code> (139.47 dB)</td><td>534/2048 (26.1%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>gqa_hd256_swa</code></th><td>144.96 dB (<code>0.0013</code> / <code>0.00002</code>)</td><td>143.22 dB (<code>0.0014</code> / <code>0.00002</code>)</td><td><code>9.552e-08</code> (140.40 dB)</td><td>319/1024 (31.2%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>gqa_hd512_linear</code></th><td>140.17 dB (<code>0.0011</code> / <code>0.00003</code>)</td><td>141.16 dB (<code>0.0010</code> / <code>0.00002</code>)</td><td><code>1.487e-07</code> (136.56 dB)</td><td>296/1024 (28.9%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>gqa_hd512_swa</code></th><td>142.46 dB (<code>0.0009</code> / <code>0.00002</code>)</td><td>142.72 dB (<code>0.0011</code> / <code>0.00002</code>)</td><td><code>9.484e-08</code> (140.46 dB)</td><td>581/2048 (28.4%)</td><td><strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>q4k_swiglu_m3_h256_i256</code></th><td>139.10 dB (<code>0.0054</code> / <code>0.00062</code>)</td><td>140.08 dB (<code>0.0040</code> / <code>0.00035</code>)</td><td><code>1.442e-07</code> (136.82 dB)</td><td>153/768 (19.9%)</td><td><strong>PASS</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="ikc-note"><strong>No live NVIDIA run:</strong> <code>cuda_mma_sm75</code> was evaluated only as a <strong>tolerance profile</strong> against B70 and AMD outputs.</p>
+    <p><strong>Fast-<code>exp2</code> path:</strong> <code>native_exp2</code> (B70) and <code>__builtin_amdgcn_exp2f</code> (<code>gfx1200</code>) pass all 4 profiles on <strong>6/6</strong> Flash-GQA cases (139.57–144.96 dB, cross-vendor <code>rel_l2 = 9.557e-08–1.464e-07</code>). B70 <code>b70_q4k_swiglu_fast</code> also passes (139.11 dB, ratio <code>0.0054</code>/<code>0.00062</code>, 36.46 µs; not run separately on AMD fast-<code>exp2</code>).</p>
+    <p><strong>Precision note (<code>q4k_swiglu_m3_h256_i256</code>):</strong> across <code>gate_pre_act ∈ [-140.84, +127.71]</code> with guarded SiLU, <code>rms_ref = 2393.55</code>. Reported <code>max_abs</code> is <code>1.926e-03</code> (B70) / <code>1.592e-03</code> (AMD), roughly 3× tighter than the sequential CPU <code>ref_f32</code> (<code>6.024e-03</code>, 129.35 dB) thanks to SG16/Wave32 tree reductions.</p>
+    <p><strong>Host oracles &amp; fail-closed container checks:</strong> 163,043 C99 assertions (0 failures) on both WSL <code>gcc 13.3.0</code> (<code>-Werror -fsanitize=address,undefined</code>) and Win11 MSVC <code>14.44.35207</code> (<code>/W4</code>); 5/5 Python tests OK (1.123 s); 37/37 <code>.bin</code> files parsed; and <strong>4/4 fail-closed tamper tests rejected (<code>rc=1</code>)</strong>: <code>IKC_XV_ERR_BAD_SHA256</code>, <code>IKC_XV_ERR_NONFINITE</code> (<code>NaN</code> &amp; <code>+Inf</code> w/ recomputed SHA-256), and <code>IKC_XV_ERR_TRUNCATED</code>.</p>
+    <p><strong>Combined <code>gfx1200</code> HSACO gate — 51/51 (100.0%) clean production PASS:</strong> Wave P3's on-disk <code>hsaco/</code> directory holds 43 HSACOs — <strong>42</strong> clean production HSACOs (re-scanned live, 42/42 PASS) plus 1 deliberate negative control (<code>neg_scratch_swiglu_ctrl</code>), rather than the <code>35-of-35</code> shorthand in the receipt filename. Adding Wave Q3's <strong>9/9</strong> new HSACOs yields <strong>51/51</strong> clean production HSACOs passing <code>ikc.pyz scan --profile amd-rocm --json</code> (<code>rc=0</code>, 0 spills, 0 B scratch, 0 <code>scratch_*</code> ops), while keeping the live Radeon server untouched (+0.00 MiB post-exit delta, WHEA 17 = 0).</p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th scope="col">Wave Q3 <code>gfx1200</code> HSACO</th>
+            <th scope="col">Status (<code>rc</code>)</th>
+            <th scope="col">VGPR / SGPR / LDS (B)</th>
+            <th scope="col">Spill (V/S)</th>
+            <th scope="col"><code>scratch</code> (B) / ops</th>
+            <th scope="col">Role / Verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>clean_swiglu_ctrl</code></th><td><strong>pass</strong> (0)</td><td>10 / 10 / 0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>Clean counterpart to neg control — <strong>PASS</strong>*</td></tr>
+          <tr><th scope="row"><code>ikcxv_gqa_hd128_linear</code> · <code>_swa</code></th><td><strong>pass</strong> (0)</td><td>25 / 31 / 0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>Strict HD=128 pair — <strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>ikcxv_gqa_hd256_linear</code> · <code>_swa</code></th><td><strong>pass</strong> (0)</td><td>31 / 31 / 0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>Strict HD=256 pair — <strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>ikcxv_gqa_hd512_linear</code> · <code>_swa</code></th><td><strong>pass</strong> (0)</td><td>55 / 31 / 0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>Strict HD=512 pair — <strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>ikcxv_q4k_swiglu_m3_h256_i256</code></th><td><strong>pass</strong> (0)</td><td>34 / 30 / 2,048</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>Strict <code>Q4_K</code> SwiGLU + res — <strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>ikcxv_gqa_fastexp2_sweep</code></th><td><strong>pass</strong> (0)</td><td>25–64 / 31 / 0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td>3 fast-<code>exp2</code> kernels (HD=128/256/512) — <strong>PASS</strong></td></tr>
+          <tr><th scope="row"><code>neg_scratch_swiglu_ctrl</code> <em>(isolated)</em></th><td><strong>warn</strong> (0)</td><td>65 / 10 / 0</td><td>0 / 0</td><td><strong>272 / 17</strong></td><td>Deliberate stack-array control — <strong>CAUGHT / REJECTED</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="ikc-note">*<code>clean_swiglu_ctrl</code> silicon smoke check over <code>x[7..22] ∈ [-126, -94]</code>: 0 NaN/Inf, <code>max_abs = 5.045e-44</code> (<code>gfx1200</code> default denorm FTZ flushes subnormal SiLU values to <code>0.0</code>, well inside <code>2.0e-6</code> <code>abs_tol</code>). Micro-vector timings (1.98–36.98 µs B70, 18.20–214.25 µs AMD, median of 50 runs) are launch-overhead dominated on shared-WDDM RX 9060 XT.</p>
     <h3 id="amd-rocm-wave-n">Live <code>amd-rocm</code> proof: Wave N Flash-GQA &amp; Split-K spill audit (<code>8/8</code> PASS)</h3>
     <p>Compiled the <code>gfx1200</code> Flash-GQA and Split-K HIP kernel suite on Windows 11 (AMD Radeon RX 9060 XT, driver HIP <code>7.0.51384</code>, COMGR <code>v3.0</code>, <code>-O3 -ffp-contract=off</code>, HSACO <code>50,688 B</code>) and verified it with the standalone <code>ikc.pyz</code> scanner — see full receipt <a href="../results/hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md"><code>results/hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md</code></a>.</p>
     <pre class="ikc-pre"><code>python -B ikc/ikc.pyz scan &lt;temp&gt;/flash_gqa_gfx1200.hsaco --profile amd-rocm --json</code></pre>

@@ -3381,46 +3381,6 @@ def _dsml_calls_segments(calls: list[tuple[str, dict]]) -> list[tuple[str, bool]
     return segs
 
 
-def _tool_example_args(fn: dict) -> dict[str, Any]:
-    """Build a minimal JSON-valid example arguments object from a tool's schema."""
-    params = fn.get("parameters")
-    if not isinstance(params, dict):
-        return {}
-    props = params.get("properties")
-    if not isinstance(props, dict) or not props:
-        return {}
-    req = params.get("required")
-    keys = [k for k in req if isinstance(k, str) and k in props] if isinstance(req, list) else []
-    if not keys:
-        keys = [k for k in props if isinstance(k, str)][:3]
-    out: dict[str, Any] = {}
-    for k in keys:
-        spec = props.get(k)
-        if not isinstance(spec, dict):
-            out[k] = f"<{k}>"
-            continue
-        enum = spec.get("enum")
-        if isinstance(enum, list) and enum:
-            out[k] = enum[0]
-            continue
-        kind = spec.get("type")
-        if isinstance(kind, list):
-            kind = next((t for t in kind if isinstance(t, str) and t != "null"), None)
-        if kind == "integer":
-            out[k] = 0
-        elif kind == "number":
-            out[k] = 0.0
-        elif kind == "boolean":
-            out[k] = True
-        elif kind == "array":
-            out[k] = []
-        elif kind == "object":
-            out[k] = {}
-        else:
-            out[k] = f"<{k}>"
-    return out
-
-
 def _tool_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -4110,18 +4070,8 @@ class ToolPrompt:
                     schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
                 system = "Available functions:\n" + schemas + "\n" + instruction
             if self.call_tools:
-                example_fn = self.call_tools[0]["function"]
-                example_name = example_fn["name"]
-                if self.dialect == "chatml_qwen":
-                    example_args = _tool_example_args(example_fn)
-                    system += "\nFunction call format:\n" + self.call(example_name, example_args, example=True)
-                    if "<function=" not in self.template:
-                        system += (
-                            '\nAlways include both "name" (exact function name) and "arguments" '
-                            "(a JSON object matching the parameter schema) inside <tool_call>...</tool_call>."
-                        )
-                else:
-                    system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
+                example_name = self.call_tools[0]["function"]["name"]
+                system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
             if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
                 out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
             else:
