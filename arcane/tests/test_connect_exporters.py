@@ -277,6 +277,18 @@ class TestConnectExportersBehavior(unittest.TestCase):
             for p in rep["written"]:
                 self.assertTrue(Path(p).is_file())
 
+    def test_cline_clamps_max_tokens_to_context_window(self) -> None:
+        # Default max_output_tokens=16384 with ctx=8192 must clamp maxTokens <= contextWindow.
+        small = ce.export_cline_settings(ce.ArcaneTarget(port=18005, context_length=8192))
+        info = small["settings"]["cline.openAiModelInfo"]
+        self.assertEqual(info["contextWindow"], 8192)
+        self.assertLessEqual(info["maxTokens"], info["contextWindow"])
+        self.assertEqual(info["maxTokens"], 8192)
+
+        # Larger context keeps default 16384 intact.
+        large = ce.export_cline_settings(ce.ArcaneTarget(port=18005, context_length=65536))
+        self.assertEqual(large["settings"]["cline.openAiModelInfo"]["maxTokens"], 16384)
+
 
 if __name__ == "__main__":
     unittest.main()

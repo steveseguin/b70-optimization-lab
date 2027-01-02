@@ -126,23 +126,29 @@ def emit_result(args, code, result):
     if getattr(args, "sarif", None) is not None or getattr(args, "badge", None) is not None:
         from . import reporting
         sarif_target = getattr(args, "sarif", None)
+        sarif_emitted = bool(getattr(args, "_sarif_emitted", False))
         badge_target = getattr(args, "badge", None)
         badge_fmt = getattr(args, "badge_format", None)
         if str(sarif_target) == "-" and str(badge_target) == "-":
             raise ValueError("cannot write both --sarif and --badge to stdout ('-')")
         cmd = getattr(args, "cmd", None)
         uri = reporting.default_source_uri(args)
-        if sarif_target is not None and str(sarif_target) != "-":
+        if sarif_target is not None and str(sarif_target) != "-" and not sarif_emitted:
             reporting.write_sarif(sarif_target, cmd, code, result, source_uri=uri, args=args)
         if badge_target is not None and str(badge_target) != "-":
             reporting.write_badge(badge_target, cmd, code, result, badge_format=badge_fmt)
         if str(sarif_target) == "-":
-            print(reporting.format_sarif(cmd, code, result, source_uri=uri, args=args), end="")
+            if sarif_emitted:
+                print(result, end="" if str(result).endswith("\n") else "\n")
+            else:
+                print(reporting.format_sarif(cmd, code, result, source_uri=uri, args=args), end="")
             return
         if str(badge_target) == "-":
             fmt = reporting.resolve_badge_format(badge_target, badge_fmt)
             print(reporting.format_badge(cmd, code, result, badge_format=fmt), end="")
             return
+    if getattr(args, "_sarif_emitted", False) and result == "":
+        return
     if getattr(args, "cmd", None) == "scan" and not getattr(args, "json", False):
         from .offline import format_scan
         source_label = getattr(args, "artifact", None)

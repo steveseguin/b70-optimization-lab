@@ -532,6 +532,8 @@ def export_opencode_jsonc(
 def export_cline_settings(target: ArcaneTarget) -> dict[str, Any]:
     """Emit Cline BYOK compact-prompt settings JSON + isolated MCP settings path."""
     api_key = f"${{{target.api_key_env}}}" if target.auth_required else "arcane-local"
+    ctx_len = int(target.context_length)
+    max_tokens = min(int(target.max_output_tokens), ctx_len)
     settings = {
         "cline.apiProvider": "openai",
         "cline.openAiBaseUrl": target.base_v1,
@@ -541,8 +543,8 @@ def export_cline_settings(target: ArcaneTarget) -> dict[str, Any]:
         "cline.enableNativeToolCalling": True,
         "cline.reasoningEffort": "medium",
         "cline.openAiModelInfo": {
-            "maxTokens": target.max_output_tokens,
-            "contextWindow": target.context_length,
+            "maxTokens": max_tokens,
+            "contextWindow": ctx_len,
             "supportsImages": False,
             "supportsPromptCache": True,
             "supportsReasoningEffort": True,

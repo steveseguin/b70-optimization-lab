@@ -5,6 +5,7 @@ import re
 from ...headers import cmd_env_check
 from .contracts import cmd_g0_validate
 from .gates import cmd_isa_diff, cmd_spill_check
+from .numerics import add_arguments as add_audit_pack_args, cmd_audit_pack
 
 
 def _generic_env_check(args):
@@ -56,6 +57,14 @@ def register(sub, root):
     p.add_argument("--layouts", type=Path)
     p.add_argument("--oracles", type=Path)
     p.set_defaults(func=cmd_g0_validate, default_root=root, conformance=False)
+
+    p = sub.add_parser(
+        "audit-pack",
+        aliases=["audit-numerics"],
+        help="Audit packs, .ze_info reports, SPIR-V, manifests, and headers (XE2001-XE2006 + NUM001-NUM006)",
+    )
+    add_audit_pack_args(p)
+    p.set_defaults(func=cmd_audit_pack)
 
 
 _ZEINFO_TOP_RE = re.compile(

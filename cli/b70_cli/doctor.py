@@ -477,11 +477,16 @@ _WHEA_WINDOW_MS = _WHEA_WINDOW_DAYS * 86_400 * 1000
 _WHEA_PROVIDERS_XPATH = "(Provider[@Name='Microsoft-Windows-WHEA-Logger'] or Provider[@Name='WHEA-Logger'])"
 
 
+_WEVT_XML_TIME_RE = re.compile(r"<TimeCreated\b[^>]*\bSystemTime=['\"]([^'\"]+)['\"]", re.IGNORECASE)
+
+
 def _parse_wevt_newest_timestamp(stdout: str, *, local_tz: tzinfo | None = None) -> str | None:
-    """Extract the newest event ISO-8601 UTC timestamp from `wevtutil /rd:true /f:text` output."""
+    """Extract the newest event ISO-8601 UTC timestamp from `wevtutil /rd:true` XML or text output."""
     if not isinstance(stdout, str) or not stdout:
         return None
-    m = _WEVT_DATE_RE.search(stdout)
+    # Prefer `/f:xml` <TimeCreated SystemTime='...Z'/> (guaranteed true UTC on Windows;
+    # `/f:text` notoriously prints local wall-clock time with a bogus trailing `Z`).
+    m = _WEVT_XML_TIME_RE.search(stdout) or _WEVT_DATE_RE.search(stdout)
     if not m:
         return None
     raw = m.group(1).strip()
@@ -520,7 +525,8 @@ def _read_whea_17_events(
     capped_at = 20
 
     def _run_wevt(xpath: str, budget_s: float) -> tuple[int | None, str | None, str | None]:
-        cmd = ["wevtutil", "qe", "System", f"/q:{xpath}", f"/c:{capped_at}", "/rd:true", "/f:text"]
+        # Use /f:xml so TimeCreated/@SystemTime is genuine UTC (wevtutil /f:text prints local time with a literal Z).
+        cmd = ["wevtutil", "qe", "System", f"/q:{xpath}", f"/c:{capped_at}", "/rd:true", "/f:xml"]
         try:
             proc = subprocess.run(
                 cmd,
@@ -545,7 +551,8 @@ def _read_whea_17_events(
         if not isinstance(proc.stdout, str):
             return None, None, "wevtutil stdout unavailable"
         stdout = proc.stdout
-        count = len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout))
+        xml_count = len(re.findall(r"<Event\b", stdout))
+        count = xml_count if xml_count > 0 else len(re.findall(r"(?m)^\s*Event\[\d+\]:?", stdout))
         return count, _parse_wevt_newest_timestamp(stdout, local_tz=local_tz), None
 
     recent_xpath = f"*[System[{_WHEA_PROVIDERS_XPATH} and EventID=17 and TimeCreated[timediff(@SystemTime) <= {win_ms}]]]"

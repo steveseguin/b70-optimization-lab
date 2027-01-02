@@ -1,0 +1,2913 @@
+{
+  "track": "wave-s-track-s3",
+  "host": "ai-5090",
+  "os": "Windows 11 x86_64",
+  "ikc_pyz_sha256": "f49dcf03cbaeba0e9d846684067f6c3ee09312ec4d6031da19f4c242aa72aa2b",
+  "archives": {
+    "ikc_6backend_minimal_examples.tar.gz": {
+      "bytes": 16942,
+      "sha256": "ca6a50f42f8911573d4ad0db796f807af9a695f9b02399560a2c364c91fcfb26"
+    },
+    "hybrid_wc_ring_ref.tar.gz": {
+      "bytes": 36820,
+      "sha256": "96c37bcac1e41bd46e26728d1f1dadde7b8d421218bc965e3da77bd109384dd6"
+    }
+  },
+  "safety": {
+    "llama_server_pid": 11556,
+    "llama_start_time": "2027-01-01T22:20:00.0478923-05:00",
+    "llama_alive_before": true,
+    "llama_alive_after": true,
+    "rx9060xt_luid": "luid_0x00000000_0x00016396_phys_0",
+    "rx9060xt_dedicated_before_mib": 14802.07,
+    "rx9060xt_dedicated_before_bytes": 15521099776,
+    "rx9060xt_dedicated_after_exit_mib": 14802.07,
+    "rx9060xt_dedicated_after_exit_bytes": 15521099776,
+    "rx9060xt_net_post_exit_delta_mib": 0.0,
+    "rx9060xt_peak_active_delta_mib": 221.5,
+    "rx9060xt_cap_mib": 1280.0,
+    "b70_dedicated_after_exit_mib": 0.0,
+    "orphan_arcane": 0,
+    "whea17_24h": 0,
+    "lint_core_errors": 0
+  },
+  "host_tests": {
+    "i3_test_examples_py_wsl": {
+      "toolchain": "WSL Ubuntu Python 3.12.3 + gcc 13.3.0 (ASan+UBSan) + clang 18.1.3",
+      "result": "7/7 tests OK (0.823 s, rc=0)"
+    },
+    "i3_c99_cpu_dot_msvc": {
+      "toolchain": "Win11 MSVC /TC /O2 /W4 /WX /fp:precise",
+      "result": "IKC_C99_SELF_TEST PASS 14/14",
+      "max_abs": 6.103516e-05,
+      "max_bound_ratio": 0.0008591919
+    },
+    "i3_sycl_esimd_oneapi_2026_3": {
+      "toolchain": "Intel oneAPI DPC++/C++ 2026.3.0 Build 20261206 (icx -fsycl)",
+      "unmodified_compile_error": "line 164: error: no matching member function for call to 'bit_cast_view' (xv is const esimd::simd<float, 32> while bit_cast_view is non-const &); line 111: deprecated parallel_for(nd, props, ...); Win11 clang-cl requires -Qstd=c++20; ocloc -device bmg rejects -options -fno-fast-math (-11)",
+      "patched_1token_fix_live_b70": {
+        "patch": "drop const on line 164 (esimd::simd<float, 32> xv = ...); compile -fsycl -fsycl-targets=spir64_gen -Xs \"-device bmg\" -Qstd=c++20 -O2 -fp:precise",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics (level_zero:gpu)",
+        "bmg_obj_bytes": 37842,
+        "ikc_scan_coff_obj": "unsupported (rc=5, COFF .obj not raw ELF/ocloc binary)",
+        "y_f32": [
+          -616.5625,
+          236.753128,
+          -61.375,
+          1000.00342
+        ],
+        "max_abs": 6.103516e-05,
+        "rel_l2": 5.102888e-08,
+        "max_bound_ratio": 0.0008591919,
+        "neg_mxfp4_rejected": true,
+        "rc": 0
+      }
+    },
+    "h1_test_hybrid_wc_ring_msvc": {
+      "toolchain": "Win11 MSVC /TC /O2 /W4",
+      "assertions": 231685,
+      "failures": 0,
+      "warnings": "4x benign C4127 in test_hybrid_wc_ring.c(235-238)",
+      "sqnr_db": {
+        "gaussian_n01": 45.41,
+        "laplace_01": 43.41,
+        "outlier_spiked_1pct_x8": 41.56,
+        "small_scale_1e3_n01": 45.42
+      }
+    },
+    "h1_test_hybrid_wc_ring_wsl_gcc": {
+      "c99_asan_ubsan": "assertions=231685 failures=0",
+      "c11_asan_ubsan": "assertions=231685 failures=0"
+    },
+    "h1_test_hybrid_wc_ring_mt_wsl_gcc": {
+      "note": "WSL2 ASLR triggers TSan memory-mapping exit 66 without setarch x86_64 -R",
+      "c11_release_fences_on": "fail=0 frames=4096/4096 raw_fp32=1536 q8_0=2560 min_q8_sqnr=47.84 dB timeout=10 ms wall=0.070 s",
+      "builtin_release_fences_on": "fail=0 frames=4096/4096 raw_fp32=1536 q8_0=2560 min_q8_sqnr=47.84 dB timeout=10 ms wall=0.070 s",
+      "c11_tsan_setarch_R": "fail=0 frames=4096/4096 raw_fp32=1536 q8_0=2560 min_q8_sqnr=47.84 dB timeout=10 ms wall=0.335 s data_races=0",
+      "builtin_tsan_setarch_R": "fail=0 frames=4096/4096 raw_fp32=1536 q8_0=2560 min_q8_sqnr=47.84 dB timeout=10 ms wall=0.337 s data_races=0"
+    },
+    "h1_msvc_c11_atomics_compile": {
+      "flags": "/TC /O2 /std:c11 /experimental:c11atomics /DHWCR_USE_C11_ATOMICS=1",
+      "atomic_mode": "c11-stdatomic",
+      "rc": 0
+    }
+  },
+  "part1_i3_live": {
+    "safety": {
+      "before": {
+        "label": "part1_before",
+        "llama_alive": true,
+        "llama_start": "2027-01-01T22:20:00.0478923-05:00",
+        "llama_ws_bytes": 15358255104,
+        "orphan_arcane": 0,
+        "whea17": 0,
+        "dedicated_mib": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0.0,
+          "luid_0x00000000_0x00016261_phys_0": 0.0,
+          "luid_0x00000000_0x000162d3_phys_0": 0.0,
+          "luid_0x00000000_0x00016396_phys_0": 14802.07,
+          "luid_0x00000000_0x01add3a4_phys_0": 0.0
+        },
+        "dedicated_bytes": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0,
+          "luid_0x00000000_0x00016261_phys_0": 0,
+          "luid_0x00000000_0x000162d3_phys_0": 0,
+          "luid_0x00000000_0x00016396_phys_0": 15521099776,
+          "luid_0x00000000_0x01add3a4_phys_0": 0
+        }
+      },
+      "after_hip": {
+        "label": "part1_after_hip",
+        "llama_alive": true,
+        "llama_start": "2027-01-01T22:20:00.0478923-05:00",
+        "llama_ws_bytes": 15358255104,
+        "orphan_arcane": 0,
+        "whea17": 0,
+        "dedicated_mib": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0.0,
+          "luid_0x00000000_0x00016261_phys_0": 0.0,
+          "luid_0x00000000_0x000162d3_phys_0": 0.0,
+          "luid_0x00000000_0x00016396_phys_0": 14992.11,
+          "luid_0x00000000_0x01add3a4_phys_0": 0.0
+        },
+        "dedicated_bytes": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0,
+          "luid_0x00000000_0x00016261_phys_0": 0,
+          "luid_0x00000000_0x000162d3_phys_0": 0,
+          "luid_0x00000000_0x00016396_phys_0": 15720370176,
+          "luid_0x00000000_0x01add3a4_phys_0": 0
+        }
+      },
+      "after_all": {
+        "label": "part1_after_all",
+        "llama_alive": true,
+        "llama_start": "2027-01-01T22:20:00.0478923-05:00",
+        "llama_ws_bytes": 15358255104,
+        "orphan_arcane": 0,
+        "whea17": 0,
+        "dedicated_mib": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0.0,
+          "luid_0x00000000_0x00016261_phys_0": 0.0,
+          "luid_0x00000000_0x000162d3_phys_0": 0.0,
+          "luid_0x00000000_0x00016396_phys_0": 15023.57,
+          "luid_0x00000000_0x01add3a4_phys_0": 76.27
+        },
+        "dedicated_bytes": {
+          "luid_0x00000000_0x00015eb5_phys_0": 0,
+          "luid_0x00000000_0x00016261_phys_0": 0,
+          "luid_0x00000000_0x000162d3_phys_0": 0,
+          "luid_0x00000000_0x00016396_phys_0": 15753355264,
+          "luid_0x00000000_0x01add3a4_phys_0": 79974400
+        }
+      }
+    },
+    "hip_wave32": {
+      "comgr_version": "3.0",
+      "unmodified_comgr_compile": {
+        "ok": false,
+        "error": "COMGR compile failed (1): | [kind=5] <temp>\\input\\hip_wave32_unmodified.hip:22:10: fatal error: 'hip/hip_runtime.h' file not found |    22 | #include <hip/hip_runtime.h> |       |          ^~~~~~~~~~~~~~~~~~~"
+      },
+      "hsaco_bytes": 7264,
+      "hsaco_sha256": "2e28a8d850b6ff544ff1c6a32fbf77cbc86390d9ab024a75187fbb2fcc39208e",
+      "disasm_scratch_inst_count": 0,
+      "amdhsa_meta": {
+        "ikc_q8_0_planar_dot_hip_wave32": {
+          "vgpr_count": 9,
+          "vgpr_spill_count": 0,
+          "sgpr_count": 20,
+          "sgpr_spill_count": 0,
+          "lds_bytes": 0,
+          "private_bytes": 0,
+          "wavefront_size": 32
+        }
+      },
+      "ikc_scan": {
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "spill_registers": 0,
+        "sgpr_spill_count": 0,
+        "vgpr_spill_count": 0,
+        "scratch_bytes": 0,
+        "spills": 0,
+        "scratch_warnings": 0,
+        "spill_kernels": [],
+        "scratch_warning_kernels": [],
+        "kernels": [
+          {
+            "name": "ikc_q8_0_planar_dot_hip_wave32",
+            "spill_bytes": 0,
+            "spill_status": "pass",
+            "scratch_bytes": 0,
+            "scratch_reported": true,
+            "spill_registers": 0,
+            "sgpr_spill_count": 0,
+            "vgpr_spill_count": 0,
+            "status": "pass"
+          }
+        ],
+        "kernel_count": 1,
+        "violating_kernels": 0,
+        "profile_id": "amd-rocm",
+        "sha256": "2e28a8d850b6ff544ff1c6a32fbf77cbc86390d9ab024a75187fbb2fcc39208e",
+        "_returncode": 0
+      },
+      "runtime_version": 70051384,
+      "driver_version": 70051384,
+      "device": "AMD Radeon RX 9060 XT",
+      "vectors": {
+        "c99_4x128": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 6.103515625e-05,
+          "rms_err": 3.672032611809389e-05,
+          "rel_l2": 6.120107559471888e-08,
+          "sqnr_db": 144.2648189032501,
+          "max_bound_ratio": 0.0010475370343939337,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 0.7,
+          "y_f32": [
+            -616.5625,
+            236.75308227539062,
+            -61.375,
+            1000.00341796875
+          ],
+          "ref_f64": [
+            -616.5625,
+            236.75312311947346,
+            -61.375,
+            1000.0033569335938
+          ]
+        },
+        "stress_64x4096": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.0003023659232042064,
+          "rms_err": 0.00014434694682772847,
+          "rel_l2": 2.671271196905662e-07,
+          "sqnr_db": 131.46564037255084,
+          "max_bound_ratio": 0.00028610683113753044,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 47.4
+        },
+        "stress_128x1024": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.00010645718475643662,
+          "rms_err": 3.981846227155464e-05,
+          "rel_l2": 1.269357262356835e-07,
+          "sqnr_db": 137.92832255836547,
+          "max_bound_ratio": 0.0006896968260772536,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 16.6
+        }
+      },
+      "negative_tests": {
+        "passed": 11,
+        "total": 11,
+        "all_pass": true,
+        "checks": {
+          "bad_layout_Q8I0": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_MXF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_NVF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP32": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_BF16": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FN": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FNUZ": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_shape_k32": {
+            "gs": -3,
+            "y_untouched": true,
+            "pass": true
+          },
+          "null_packed": {
+            "gs": -1,
+            "y_untouched": true,
+            "pass": true
+          },
+          "nan_scale_row1": {
+            "gs": 0,
+            "rs": [
+              0,
+              -4,
+              0,
+              0
+            ],
+            "y1_untouched": true,
+            "pass": true
+          },
+          "nan_activation": {
+            "gs": 0,
+            "rs": [
+              -4,
+              -4,
+              -4,
+              -4
+            ],
+            "y_all_untouched": true,
+            "pass": true
+          }
+        }
+      }
+    },
+    "opencl_amd": {
+      "platform": "AMD Accelerated Parallel Processing",
+      "device": "gfx1200",
+      "device_version": "OpenCL 2.0 AMD-APP (3661.0)",
+      "driver_version": "3661.0 (PAL,LC)",
+      "build_opts": "-cl-std=CL1.2 -cl-mad-enable -cl-no-signed-zeros",
+      "build_log": "",
+      "kernel_info": {
+        "max_work_group_size": 32,
+        "local_mem_bytes": 384,
+        "private_mem_bytes": 0
+      },
+      "vectors": {
+        "c99_4x128": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.0001220703125,
+          "rms_err": 6.125315888449815e-05,
+          "rel_l2": 1.0208948567747881e-07,
+          "sqnr_db": 139.82037968272584,
+          "max_bound_ratio": 0.0017183838568993375,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 27.2,
+          "y_f32": [
+            -616.5625,
+            236.75311279296875,
+            -61.375,
+            1000.0032348632812
+          ]
+        },
+        "stress_64x4096": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.00033804787972258055,
+          "rms_err": 0.00013716206328362243,
+          "rel_l2": 2.538308409078929e-07,
+          "sqnr_db": 131.90911222935094,
+          "max_bound_ratio": 0.0002858628026556279,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 89.56
+        },
+        "stress_128x1024": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.00016025194463509251,
+          "rms_err": 5.618378150758543e-05,
+          "rel_l2": 1.791060905289419e-07,
+          "sqnr_db": 134.9377929130431,
+          "max_bound_ratio": 0.0009801346982415728,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 38.76
+        }
+      },
+      "negative_tests": {
+        "passed": 10,
+        "total": 10,
+        "all_pass": true,
+        "checks": {
+          "bad_layout_Q8I0": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_MXF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_NVF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP32": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_BF16": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FN": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FNUZ": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_shape_k32": {
+            "gs": -3,
+            "y_untouched": true,
+            "pass": true
+          },
+          "nan_scale_row1": {
+            "gs": 0,
+            "rs": [
+              0,
+              -4,
+              0,
+              0
+            ],
+            "y1_untouched": true,
+            "pass": true
+          },
+          "nan_activation": {
+            "gs": 0,
+            "rs": [
+              -4,
+              -4,
+              -4,
+              -4
+            ],
+            "y_all_untouched": true,
+            "pass": true
+          }
+        }
+      }
+    },
+    "opencl_b70": {
+      "platform": "Intel(R) OpenCL Graphics (discrete)",
+      "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+      "device_version": "OpenCL 3.0 NEO ",
+      "driver_version": "32.0.101.9261",
+      "build_opts": "-cl-std=CL1.2 -cl-mad-enable -cl-no-signed-zeros",
+      "build_log": "",
+      "kernel_info": {
+        "max_work_group_size": 1024,
+        "local_mem_bytes": 288,
+        "private_mem_bytes": 0
+      },
+      "vectors": {
+        "c99_4x128": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.0001220703125,
+          "rms_err": 6.125315888449815e-05,
+          "rel_l2": 1.0208948567747881e-07,
+          "sqnr_db": 139.82037968272584,
+          "max_bound_ratio": 0.0017183838568993375,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 4.375,
+          "y_f32": [
+            -616.5625,
+            236.75311279296875,
+            -61.375,
+            1000.0032348632812
+          ]
+        },
+        "stress_64x4096": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.00033804787972258055,
+          "rms_err": 0.00013716206328362243,
+          "rel_l2": 2.538308409078929e-07,
+          "sqnr_db": 131.90911222935094,
+          "max_bound_ratio": 0.0002858628026556279,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 42.291
+        },
+        "stress_128x1024": {
+          "pass": true,
+          "nonfinite": 0,
+          "max_abs": 0.00016025194463509251,
+          "rms_err": 5.618378150758543e-05,
+          "rel_l2": 1.791060905289419e-07,
+          "sqnr_db": 134.9377929130431,
+          "max_bound_ratio": 0.0009801346982415728,
+          "gs": 0,
+          "all_rs_ok": true,
+          "gpu_us": 11.458
+        }
+      },
+      "negative_tests": {
+        "passed": 10,
+        "total": 10,
+        "all_pass": true,
+        "checks": {
+          "bad_layout_Q8I0": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_MXF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_layout_NVF4": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP32": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_BF16": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FN": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_scale_FP8_E4M3FNUZ": {
+            "gs": -2,
+            "y_untouched": true,
+            "pass": true
+          },
+          "bad_shape_k32": {
+            "gs": -3,
+            "y_untouched": true,
+            "pass": true
+          },
+          "nan_scale_row1": {
+            "gs": 0,
+            "rs": [
+              0,
+              -4,
+              0,
+              0
+            ],
+            "y1_untouched": true,
+            "pass": true
+          },
+          "nan_activation": {
+            "gs": 0,
+            "rs": [
+              -4,
+              -4,
+              -4,
+              -4
+            ],
+            "y_all_untouched": true,
+            "pass": true
+          }
+        }
+      }
+    },
+    "cross_vendor": {
+      "c99_4x128": {
+        "hip_vs_amd_ocl": {
+          "count": 4,
+          "max_abs": 0.00018310546875,
+          "rel_l2": 1.546940088534602e-07,
+          "bitwise_eq": 2
+        },
+        "hip_vs_b70_ocl": {
+          "count": 4,
+          "max_abs": 0.00018310546875,
+          "rel_l2": 1.546940088534602e-07,
+          "bitwise_eq": 2
+        },
+        "amd_ocl_vs_b70_ocl": {
+          "count": 4,
+          "max_abs": 0.0,
+          "rel_l2": 0.0,
+          "bitwise_eq": 4
+        }
+      },
+      "stress_64x4096": {
+        "hip_vs_amd_ocl": {
+          "count": 64,
+          "max_abs": 0.000244140625,
+          "rel_l2": 2.0753301922593166e-07,
+          "bitwise_eq": 8
+        },
+        "hip_vs_b70_ocl": {
+          "count": 64,
+          "max_abs": 0.000244140625,
+          "rel_l2": 2.0753301922593166e-07,
+          "bitwise_eq": 8
+        },
+        "amd_ocl_vs_b70_ocl": {
+          "count": 64,
+          "max_abs": 0.0,
+          "rel_l2": 0.0,
+          "bitwise_eq": 64
+        }
+      },
+      "stress_128x1024": {
+        "hip_vs_amd_ocl": {
+          "count": 128,
+          "max_abs": 0.0001983642578125,
+          "rel_l2": 1.7165127624325704e-07,
+          "bitwise_eq": 22
+        },
+        "hip_vs_b70_ocl": {
+          "count": 128,
+          "max_abs": 0.0001983642578125,
+          "rel_l2": 1.7165127624325704e-07,
+          "bitwise_eq": 22
+        },
+        "amd_ocl_vs_b70_ocl": {
+          "count": 128,
+          "max_abs": 0.0,
+          "rel_l2": 0.0,
+          "bitwise_eq": 128
+        }
+      }
+    }
+  },
+  "part2_h1_live": {
+    "devices": {
+      "b70_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+      "b70_opencl": "OpenCL 3.0 NEO ",
+      "b70_driver": "32.0.101.9261",
+      "amd_hip_name": "AMD Radeon RX 9060 XT",
+      "hip_runtime": 70051384,
+      "hip_driver": 70051384,
+      "amd_ocl_available": true,
+      "amd_ocl_name": "gfx1200",
+      "amd_ocl_version": "OpenCL 2.0 AMD-APP (3661.0)",
+      "amd_ocl_driver": "3661.0 (PAL,LC)",
+      "hwcr_atomic_mode": "c11-stdatomic",
+      "hwcr_default_timeout_ns": 45000000,
+      "hip_host_malloc_wc_ok": true,
+      "hip_host_malloc_mapped_ok": true,
+      "amd_pin_align128": true,
+      "amd_wc_align128": true,
+      "amd_hip_dev_alloc_mib": 16.0,
+      "amd_ocl_dev_alloc_mib": 16.0
+    },
+    "memory_probe_4MiB": {
+      "wb_cpu_wr_GBps": 37.25,
+      "wb_cpu_rd_GBps": 18.635,
+      "wb_amd_h2d_GBps": 1.634,
+      "wb_amd_d2h_GBps": 1.486,
+      "wc_cpu_wr_GBps": 42.599,
+      "wc_cpu_rd_256KiB_GBps": 12.193,
+      "wc_amd_h2d_GBps": 1.554,
+      "wc_amd_d2h_GBps": 1.472,
+      "b70_d2h_to_wb_GBps": 18.992,
+      "b70_d2h_to_wc_GBps": 19.544,
+      "b70_d2h_to_ocl_pin_GBps": 37.22
+    },
+    "single_hop_sweep": [
+      {
+        "label": "M1_d2048",
+        "m": 1,
+        "d": 2048,
+        "reps": 80,
+        "fp16_bytes": 4096,
+        "fp32_bytes": 8192,
+        "q8_bytes": 2176,
+        "b70_d2h_f16": {
+          "p50": 7.5,
+          "p95": 8.1,
+          "p99": 24.0,
+          "gbps": 0.546
+        },
+        "amd_h2d_f16": {
+          "p50": 68.95,
+          "p95": 99.1,
+          "p99": 135.3,
+          "gbps": 0.059
+        },
+        "amd_h2d_q8": {
+          "p50": 97.95,
+          "p95": 156.2,
+          "p99": 230.8,
+          "gbps": 0.022
+        },
+        "base_sync_pg_f16": {
+          "p50": 85.3,
+          "p95": 138.8,
+          "p99": 291.8,
+          "gbps": 0.048
+        },
+        "base_sync_pin_f16": {
+          "p50": 88.65,
+          "p95": 112.7,
+          "p99": 203.4,
+          "gbps": 0.046
+        },
+        "base_sync_ocl_f16": {
+          "p50": 18.95,
+          "p95": 43.3,
+          "p99": 58.4,
+          "gbps": 0.216
+        },
+        "wc_hip_f16": {
+          "p50": 106.2,
+          "p95": 156.5,
+          "p99": 837.4,
+          "gbps": 0.039
+        },
+        "base_sync_pg_f32": {
+          "p50": 100.5,
+          "p95": 164.1,
+          "p99": 478.0,
+          "gbps": 0.082
+        },
+        "base_sync_pin_f32": {
+          "p50": 97.95,
+          "p95": 156.0,
+          "p99": 438.1,
+          "gbps": 0.084
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 99.3,
+          "p95": 202.9,
+          "p99": 352.1,
+          "eff_fp32_gbps": 0.082
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 91.85,
+          "p95": 167.2,
+          "p99": 515.5,
+          "eff_fp32_gbps": 0.089
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 89.45,
+          "p95": 138.9,
+          "p99": 358.5,
+          "eff_fp32_gbps": 0.092,
+          "wire_q8_gbps": 0.024
+        },
+        "rt_base_pg_f16": {
+          "p50": 166.85,
+          "p95": 271.1,
+          "p99": 902.1
+        },
+        "rt_pin_f16": {
+          "p50": 170.25,
+          "p95": 229.3,
+          "p99": 659.5
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 170.45,
+          "p95": 351.9,
+          "p99": 646.1
+        },
+        "q8_gpu_sqnr_db": 45.428,
+        "q8_gpu_rel_l2": 0.005353241,
+        "q8_gpu_max_abs": 0.01224518,
+        "q8_gpu_outlier_sqnr_db": 0.0,
+        "q8_gpu_outlier_rel_l2": 0.0
+      },
+      {
+        "label": "M1_d4096",
+        "m": 1,
+        "d": 4096,
+        "reps": 80,
+        "fp16_bytes": 8192,
+        "fp32_bytes": 16384,
+        "q8_bytes": 4352,
+        "b70_d2h_f16": {
+          "p50": 7.8,
+          "p95": 9.3,
+          "p99": 96.3,
+          "gbps": 1.05
+        },
+        "amd_h2d_f16": {
+          "p50": 126.9,
+          "p95": 228.5,
+          "p99": 699.0,
+          "gbps": 0.065
+        },
+        "amd_h2d_q8": {
+          "p50": 132.7,
+          "p95": 231.5,
+          "p99": 301.5,
+          "gbps": 0.033
+        },
+        "base_sync_pg_f16": {
+          "p50": 138.85,
+          "p95": 167.4,
+          "p99": 205.4,
+          "gbps": 0.059
+        },
+        "base_sync_pin_f16": {
+          "p50": 132.2,
+          "p95": 233.8,
+          "p99": 665.8,
+          "gbps": 0.062
+        },
+        "base_sync_ocl_f16": {
+          "p50": 30.0,
+          "p95": 59.6,
+          "p99": 63.0,
+          "gbps": 0.273
+        },
+        "wc_hip_f16": {
+          "p50": 146.6,
+          "p95": 250.7,
+          "p99": 359.7,
+          "gbps": 0.056
+        },
+        "base_sync_pg_f32": {
+          "p50": 133.65,
+          "p95": 196.4,
+          "p99": 383.3,
+          "gbps": 0.123
+        },
+        "base_sync_pin_f32": {
+          "p50": 124.85,
+          "p95": 204.4,
+          "p99": 439.6,
+          "gbps": 0.131
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 137.95,
+          "p95": 220.8,
+          "p99": 514.1,
+          "eff_fp32_gbps": 0.119
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 122.7,
+          "p95": 208.4,
+          "p99": 331.4,
+          "eff_fp32_gbps": 0.134
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 123.7,
+          "p95": 196.8,
+          "p99": 238.8,
+          "eff_fp32_gbps": 0.132,
+          "wire_q8_gbps": 0.035
+        },
+        "rt_base_pg_f16": {
+          "p50": 272.65,
+          "p95": 376.6,
+          "p99": 591.1
+        },
+        "rt_pin_f16": {
+          "p50": 264.6,
+          "p95": 383.9,
+          "p99": 729.6
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 238.0,
+          "p95": 328.4,
+          "p99": 455.5
+        },
+        "q8_gpu_sqnr_db": 45.456,
+        "q8_gpu_rel_l2": 0.005336112,
+        "q8_gpu_max_abs": 0.01449347,
+        "q8_gpu_outlier_sqnr_db": 0.0,
+        "q8_gpu_outlier_rel_l2": 0.0
+      },
+      {
+        "label": "M1_d8192",
+        "m": 1,
+        "d": 8192,
+        "reps": 80,
+        "fp16_bytes": 16384,
+        "fp32_bytes": 32768,
+        "q8_bytes": 8704,
+        "b70_d2h_f16": {
+          "p50": 8.1,
+          "p95": 9.3,
+          "p99": 27.0,
+          "gbps": 2.023
+        },
+        "amd_h2d_f16": {
+          "p50": 120.3,
+          "p95": 146.3,
+          "p99": 198.6,
+          "gbps": 0.136
+        },
+        "amd_h2d_q8": {
+          "p50": 137.05,
+          "p95": 246.3,
+          "p99": 286.3,
+          "gbps": 0.064
+        },
+        "base_sync_pg_f16": {
+          "p50": 125.5,
+          "p95": 203.5,
+          "p99": 459.4,
+          "gbps": 0.131
+        },
+        "base_sync_pin_f16": {
+          "p50": 122.7,
+          "p95": 196.0,
+          "p99": 255.2,
+          "gbps": 0.134
+        },
+        "base_sync_ocl_f16": {
+          "p50": 21.9,
+          "p95": 45.0,
+          "p99": 118.6,
+          "gbps": 0.748
+        },
+        "wc_hip_f16": {
+          "p50": 139.65,
+          "p95": 232.1,
+          "p99": 352.4,
+          "gbps": 0.117
+        },
+        "base_sync_pg_f32": {
+          "p50": 150.25,
+          "p95": 233.4,
+          "p99": 358.7,
+          "gbps": 0.218
+        },
+        "base_sync_pin_f32": {
+          "p50": 145.15,
+          "p95": 262.3,
+          "p99": 366.4,
+          "gbps": 0.226
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 139.3,
+          "p95": 239.8,
+          "p99": 259.9,
+          "eff_fp32_gbps": 0.235
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 123.7,
+          "p95": 239.0,
+          "p99": 299.4,
+          "eff_fp32_gbps": 0.265
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 123.15,
+          "p95": 216.6,
+          "p99": 393.0,
+          "eff_fp32_gbps": 0.266,
+          "wire_q8_gbps": 0.071
+        },
+        "rt_base_pg_f16": {
+          "p50": 248.55,
+          "p95": 375.1,
+          "p99": 604.3
+        },
+        "rt_pin_f16": {
+          "p50": 256.85,
+          "p95": 412.7,
+          "p99": 514.4
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 238.9,
+          "p95": 351.2,
+          "p99": 387.3
+        },
+        "q8_gpu_sqnr_db": 45.483,
+        "q8_gpu_rel_l2": 0.005319238,
+        "q8_gpu_max_abs": 0.01449347,
+        "q8_gpu_outlier_sqnr_db": 0.0,
+        "q8_gpu_outlier_rel_l2": 0.0
+      },
+      {
+        "label": "M4_d4096",
+        "m": 4,
+        "d": 4096,
+        "reps": 60,
+        "fp16_bytes": 32768,
+        "fp32_bytes": 65536,
+        "q8_bytes": 17408,
+        "b70_d2h_f16": {
+          "p50": 9.1,
+          "p95": 10.4,
+          "p99": 15.0,
+          "gbps": 3.601
+        },
+        "amd_h2d_f16": {
+          "p50": 124.35,
+          "p95": 143.9,
+          "p99": 382.5,
+          "gbps": 0.264
+        },
+        "amd_h2d_q8": {
+          "p50": 135.95,
+          "p95": 222.8,
+          "p99": 325.9,
+          "gbps": 0.128
+        },
+        "base_sync_pg_f16": {
+          "p50": 135.15,
+          "p95": 205.2,
+          "p99": 223.7,
+          "gbps": 0.242
+        },
+        "base_sync_pin_f16": {
+          "p50": 133.45,
+          "p95": 199.2,
+          "p99": 240.0,
+          "gbps": 0.246
+        },
+        "base_sync_ocl_f16": {
+          "p50": 25.0,
+          "p95": 39.1,
+          "p99": 64.1,
+          "gbps": 1.311
+        },
+        "wc_hip_f16": {
+          "p50": 156.65,
+          "p95": 246.7,
+          "p99": 351.5,
+          "gbps": 0.209
+        },
+        "base_sync_pg_f32": {
+          "p50": 168.0,
+          "p95": 247.2,
+          "p99": 276.6,
+          "gbps": 0.39
+        },
+        "base_sync_pin_f32": {
+          "p50": 157.85,
+          "p95": 196.2,
+          "p99": 310.2,
+          "gbps": 0.415
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 141.0,
+          "p95": 216.0,
+          "p99": 249.4,
+          "eff_fp32_gbps": 0.465
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 132.45,
+          "p95": 215.0,
+          "p99": 263.9,
+          "eff_fp32_gbps": 0.495
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 126.3,
+          "p95": 195.7,
+          "p99": 226.3,
+          "eff_fp32_gbps": 0.519,
+          "wire_q8_gbps": 0.138
+        },
+        "rt_base_pg_f16": {
+          "p50": 269.55,
+          "p95": 343.0,
+          "p99": 385.2
+        },
+        "rt_pin_f16": {
+          "p50": 275.6,
+          "p95": 345.4,
+          "p99": 380.8
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 249.6,
+          "p95": 327.6,
+          "p99": 363.2
+        },
+        "q8_gpu_sqnr_db": 45.552,
+        "q8_gpu_rel_l2": 0.005277123,
+        "q8_gpu_max_abs": 0.01449347,
+        "q8_gpu_outlier_sqnr_db": 41.916,
+        "q8_gpu_outlier_rel_l2": 0.008020284
+      },
+      {
+        "label": "M8_d4096",
+        "m": 8,
+        "d": 4096,
+        "reps": 60,
+        "fp16_bytes": 65536,
+        "fp32_bytes": 131072,
+        "q8_bytes": 34816,
+        "b70_d2h_f16": {
+          "p50": 12.1,
+          "p95": 14.3,
+          "p99": 31.2,
+          "gbps": 5.416
+        },
+        "amd_h2d_f16": {
+          "p50": 168.65,
+          "p95": 216.5,
+          "p99": 263.1,
+          "gbps": 0.389
+        },
+        "amd_h2d_q8": {
+          "p50": 153.6,
+          "p95": 192.6,
+          "p99": 265.6,
+          "gbps": 0.227
+        },
+        "base_sync_pg_f16": {
+          "p50": 196.6,
+          "p95": 309.2,
+          "p99": 381.9,
+          "gbps": 0.333
+        },
+        "base_sync_pin_f16": {
+          "p50": 173.35,
+          "p95": 285.7,
+          "p99": 440.7,
+          "gbps": 0.378
+        },
+        "base_sync_ocl_f16": {
+          "p50": 46.5,
+          "p95": 108.9,
+          "p99": 150.0,
+          "gbps": 1.409
+        },
+        "wc_hip_f16": {
+          "p50": 210.6,
+          "p95": 342.6,
+          "p99": 399.9,
+          "gbps": 0.311
+        },
+        "base_sync_pg_f32": {
+          "p50": 225.0,
+          "p95": 308.0,
+          "p99": 432.6,
+          "gbps": 0.583
+        },
+        "base_sync_pin_f32": {
+          "p50": 223.35,
+          "p95": 268.0,
+          "p99": 346.2,
+          "gbps": 0.587
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 165.5,
+          "p95": 225.9,
+          "p99": 253.5,
+          "eff_fp32_gbps": 0.792
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 166.15,
+          "p95": 231.9,
+          "p99": 267.2,
+          "eff_fp32_gbps": 0.789
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 153.45,
+          "p95": 192.0,
+          "p99": 246.9,
+          "eff_fp32_gbps": 0.854,
+          "wire_q8_gbps": 0.227
+        },
+        "rt_base_pg_f16": {
+          "p50": 376.6,
+          "p95": 463.8,
+          "p99": 557.1
+        },
+        "rt_pin_f16": {
+          "p50": 352.95,
+          "p95": 518.7,
+          "p99": 578.1
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 306.6,
+          "p95": 424.4,
+          "p99": 501.9
+        },
+        "q8_gpu_sqnr_db": 45.585,
+        "q8_gpu_rel_l2": 0.005257151,
+        "q8_gpu_max_abs": 0.01449347,
+        "q8_gpu_outlier_sqnr_db": 41.611,
+        "q8_gpu_outlier_rel_l2": 0.008307363
+      },
+      {
+        "label": "M16_d4096",
+        "m": 16,
+        "d": 4096,
+        "reps": 50,
+        "fp16_bytes": 131072,
+        "fp32_bytes": 262144,
+        "q8_bytes": 69632,
+        "b70_d2h_f16": {
+          "p50": 17.5,
+          "p95": 27.4,
+          "p99": 33.9,
+          "gbps": 7.49
+        },
+        "amd_h2d_f16": {
+          "p50": 194.75,
+          "p95": 285.6,
+          "p99": 362.4,
+          "gbps": 0.673
+        },
+        "amd_h2d_q8": {
+          "p50": 166.9,
+          "p95": 229.6,
+          "p99": 264.1,
+          "gbps": 0.417
+        },
+        "base_sync_pg_f16": {
+          "p50": 223.6,
+          "p95": 301.2,
+          "p99": 308.4,
+          "gbps": 0.586
+        },
+        "base_sync_pin_f16": {
+          "p50": 213.65,
+          "p95": 298.5,
+          "p99": 333.0,
+          "gbps": 0.613
+        },
+        "base_sync_ocl_f16": {
+          "p50": 257.3,
+          "p95": 377.9,
+          "p99": 391.7,
+          "gbps": 0.509
+        },
+        "wc_hip_f16": {
+          "p50": 242.3,
+          "p95": 339.0,
+          "p99": 355.5,
+          "gbps": 0.541
+        },
+        "base_sync_pg_f32": {
+          "p50": 349.55,
+          "p95": 428.6,
+          "p99": 456.1,
+          "gbps": 0.75
+        },
+        "base_sync_pin_f32": {
+          "p50": 292.95,
+          "p95": 366.2,
+          "p99": 539.7,
+          "gbps": 0.895
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 185.75,
+          "p95": 293.1,
+          "p99": 316.5,
+          "eff_fp32_gbps": 1.411
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 173.35,
+          "p95": 285.7,
+          "p99": 297.2,
+          "eff_fp32_gbps": 1.512
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 155.8,
+          "p95": 192.0,
+          "p99": 211.2,
+          "eff_fp32_gbps": 1.683,
+          "wire_q8_gbps": 0.447
+        },
+        "rt_base_pg_f16": {
+          "p50": 449.0,
+          "p95": 636.7,
+          "p99": 696.2
+        },
+        "rt_pin_f16": {
+          "p50": 439.7,
+          "p95": 533.1,
+          "p99": 579.1
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 330.7,
+          "p95": 423.5,
+          "p99": 628.6
+        },
+        "q8_gpu_sqnr_db": 45.569,
+        "q8_gpu_rel_l2": 0.005266839,
+        "q8_gpu_max_abs": 0.01573277,
+        "q8_gpu_outlier_sqnr_db": 41.481,
+        "q8_gpu_outlier_rel_l2": 0.008432686
+      },
+      {
+        "label": "M64_d4096",
+        "m": 64,
+        "d": 4096,
+        "reps": 30,
+        "fp16_bytes": 524288,
+        "fp32_bytes": 1048576,
+        "q8_bytes": 278528,
+        "b70_d2h_f16": {
+          "p50": 50.5,
+          "p95": 64.0,
+          "p99": 92.3,
+          "gbps": 10.382
+        },
+        "amd_h2d_f16": {
+          "p50": 411.85,
+          "p95": 477.2,
+          "p99": 639.1,
+          "gbps": 1.273
+        },
+        "amd_h2d_q8": {
+          "p50": 294.45,
+          "p95": 381.4,
+          "p99": 384.7,
+          "gbps": 0.946
+        },
+        "base_sync_pg_f16": {
+          "p50": 523.95,
+          "p95": 598.1,
+          "p99": 603.1,
+          "gbps": 1.001
+        },
+        "base_sync_pin_f16": {
+          "p50": 474.95,
+          "p95": 554.0,
+          "p99": 596.8,
+          "gbps": 1.104
+        },
+        "base_sync_ocl_f16": {
+          "p50": 525.1,
+          "p95": 729.3,
+          "p99": 865.0,
+          "gbps": 0.998
+        },
+        "wc_hip_f16": {
+          "p50": 517.35,
+          "p95": 563.1,
+          "p99": 591.0,
+          "gbps": 1.013
+        },
+        "base_sync_pg_f32": {
+          "p50": 940.55,
+          "p95": 993.3,
+          "p99": 994.1,
+          "gbps": 1.115
+        },
+        "base_sync_pin_f32": {
+          "p50": 843.0,
+          "p95": 883.8,
+          "p99": 1152.3,
+          "gbps": 1.244
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 336.4,
+          "p95": 374.3,
+          "p99": 392.4,
+          "eff_fp32_gbps": 3.117
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 328.55,
+          "p95": 380.7,
+          "p99": 382.2,
+          "eff_fp32_gbps": 3.192
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 309.8,
+          "p95": 372.2,
+          "p99": 395.8,
+          "eff_fp32_gbps": 3.385,
+          "wire_q8_gbps": 0.899
+        },
+        "rt_base_pg_f16": {
+          "p50": 1083.15,
+          "p95": 1402.6,
+          "p99": 1511.8
+        },
+        "rt_pin_f16": {
+          "p50": 992.4,
+          "p95": 1283.2,
+          "p99": 1321.7
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 620.55,
+          "p95": 709.4,
+          "p99": 742.6
+        },
+        "q8_gpu_sqnr_db": 45.555,
+        "q8_gpu_rel_l2": 0.00527544,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.298,
+        "q8_gpu_outlier_rel_l2": 0.008612245
+      },
+      {
+        "label": "M128_d4096",
+        "m": 128,
+        "d": 4096,
+        "reps": 20,
+        "fp16_bytes": 1048576,
+        "fp32_bytes": 2097152,
+        "q8_bytes": 557056,
+        "b70_d2h_f16": {
+          "p50": 98.3,
+          "p95": 126.3,
+          "p99": 144.2,
+          "gbps": 10.667
+        },
+        "amd_h2d_f16": {
+          "p50": 724.35,
+          "p95": 756.0,
+          "p99": 778.1,
+          "gbps": 1.448
+        },
+        "amd_h2d_q8": {
+          "p50": 444.65,
+          "p95": 558.3,
+          "p99": 609.7,
+          "gbps": 1.253
+        },
+        "base_sync_pg_f16": {
+          "p50": 957.65,
+          "p95": 993.0,
+          "p99": 1044.9,
+          "gbps": 1.095
+        },
+        "base_sync_pin_f16": {
+          "p50": 853.95,
+          "p95": 900.5,
+          "p99": 1273.2,
+          "gbps": 1.228
+        },
+        "base_sync_ocl_f16": {
+          "p50": 904.6,
+          "p95": 962.2,
+          "p99": 1006.5,
+          "gbps": 1.159
+        },
+        "wc_hip_f16": {
+          "p50": 891.15,
+          "p95": 965.7,
+          "p99": 968.5,
+          "gbps": 1.177
+        },
+        "base_sync_pg_f32": {
+          "p50": 1739.0,
+          "p95": 1831.5,
+          "p99": 1976.8,
+          "gbps": 1.206
+        },
+        "base_sync_pin_f32": {
+          "p50": 1466.3,
+          "p95": 1512.6,
+          "p99": 1550.7,
+          "gbps": 1.43
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 526.8,
+          "p95": 643.6,
+          "p99": 646.7,
+          "eff_fp32_gbps": 3.981
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 494.25,
+          "p95": 575.0,
+          "p99": 618.3,
+          "eff_fp32_gbps": 4.243
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 488.6,
+          "p95": 528.7,
+          "p99": 560.8,
+          "eff_fp32_gbps": 4.292,
+          "wire_q8_gbps": 1.14
+        },
+        "rt_base_pg_f16": {
+          "p50": 1838.75,
+          "p95": 2084.1,
+          "p99": 2105.2
+        },
+        "rt_pin_f16": {
+          "p50": 1757.75,
+          "p95": 1850.2,
+          "p99": 1857.4
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 993.7,
+          "p95": 1085.7,
+          "p99": 1095.6
+        },
+        "q8_gpu_sqnr_db": 45.563,
+        "q8_gpu_rel_l2": 0.005270757,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.303,
+        "q8_gpu_outlier_rel_l2": 0.0086067
+      },
+      {
+        "label": "M256_d4096",
+        "m": 256,
+        "d": 4096,
+        "reps": 15,
+        "fp16_bytes": 2097152,
+        "fp32_bytes": 4194304,
+        "q8_bytes": 1114112,
+        "b70_d2h_f16": {
+          "p50": 140.6,
+          "p95": 296.2,
+          "p99": 296.2,
+          "gbps": 14.916
+        },
+        "amd_h2d_f16": {
+          "p50": 1337.6,
+          "p95": 1399.8,
+          "p99": 1399.8,
+          "gbps": 1.568
+        },
+        "amd_h2d_q8": {
+          "p50": 829.1,
+          "p95": 858.4,
+          "p99": 858.4,
+          "gbps": 1.344
+        },
+        "base_sync_pg_f16": {
+          "p50": 1784.2,
+          "p95": 1969.0,
+          "p99": 1969.0,
+          "gbps": 1.175
+        },
+        "base_sync_pin_f16": {
+          "p50": 1488.8,
+          "p95": 1537.9,
+          "p99": 1537.9,
+          "gbps": 1.409
+        },
+        "base_sync_ocl_f16": {
+          "p50": 1541.8,
+          "p95": 1704.2,
+          "p99": 1704.2,
+          "gbps": 1.36
+        },
+        "wc_hip_f16": {
+          "p50": 1533.0,
+          "p95": 1587.9,
+          "p99": 1587.9,
+          "gbps": 1.368
+        },
+        "base_sync_pg_f32": {
+          "p50": 3441.0,
+          "p95": 3831.2,
+          "p99": 3831.2,
+          "gbps": 1.219
+        },
+        "base_sync_pin_f32": {
+          "p50": 2851.0,
+          "p95": 3005.9,
+          "p99": 3005.9,
+          "gbps": 1.471
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 1066.1,
+          "p95": 1142.3,
+          "p99": 1142.3,
+          "eff_fp32_gbps": 3.934
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 980.7,
+          "p95": 1024.5,
+          "p99": 1024.5,
+          "eff_fp32_gbps": 4.277
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 942.3,
+          "p95": 1095.8,
+          "p99": 1095.8,
+          "eff_fp32_gbps": 4.451,
+          "wire_q8_gbps": 1.182
+        },
+        "rt_base_pg_f16": {
+          "p50": 3721.0,
+          "p95": 3919.6,
+          "p99": 3919.6
+        },
+        "rt_pin_f16": {
+          "p50": 3065.1,
+          "p95": 3446.8,
+          "p99": 3446.8
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 1933.8,
+          "p95": 2278.2,
+          "p99": 2278.2
+        },
+        "q8_gpu_sqnr_db": 45.571,
+        "q8_gpu_rel_l2": 0.005265918,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.274,
+        "q8_gpu_outlier_rel_l2": 0.008635383
+      },
+      {
+        "label": "M4_d8192",
+        "m": 4,
+        "d": 8192,
+        "reps": 50,
+        "fp16_bytes": 65536,
+        "fp32_bytes": 131072,
+        "q8_bytes": 34816,
+        "b70_d2h_f16": {
+          "p50": 12.45,
+          "p95": 27.3,
+          "p99": 32.7,
+          "gbps": 5.264
+        },
+        "amd_h2d_f16": {
+          "p50": 165.55,
+          "p95": 190.6,
+          "p99": 207.9,
+          "gbps": 0.396
+        },
+        "amd_h2d_q8": {
+          "p50": 182.9,
+          "p95": 241.0,
+          "p99": 272.8,
+          "gbps": 0.19
+        },
+        "base_sync_pg_f16": {
+          "p50": 184.45,
+          "p95": 225.7,
+          "p99": 282.4,
+          "gbps": 0.355
+        },
+        "base_sync_pin_f16": {
+          "p50": 179.2,
+          "p95": 206.0,
+          "p99": 223.3,
+          "gbps": 0.366
+        },
+        "base_sync_ocl_f16": {
+          "p50": 76.4,
+          "p95": 91.2,
+          "p99": 109.6,
+          "gbps": 0.858
+        },
+        "wc_hip_f16": {
+          "p50": 202.95,
+          "p95": 264.1,
+          "p99": 278.6,
+          "gbps": 0.323
+        },
+        "base_sync_pg_f32": {
+          "p50": 307.9,
+          "p95": 398.5,
+          "p99": 406.4,
+          "gbps": 0.426
+        },
+        "base_sync_pin_f32": {
+          "p50": 234.85,
+          "p95": 287.9,
+          "p99": 343.0,
+          "gbps": 0.558
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 186.7,
+          "p95": 225.3,
+          "p99": 326.3,
+          "eff_fp32_gbps": 0.702
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 183.45,
+          "p95": 248.8,
+          "p99": 491.5,
+          "eff_fp32_gbps": 0.714
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 162.8,
+          "p95": 257.5,
+          "p99": 275.2,
+          "eff_fp32_gbps": 0.805,
+          "wire_q8_gbps": 0.214
+        },
+        "rt_base_pg_f16": {
+          "p50": 358.1,
+          "p95": 432.3,
+          "p99": 504.9
+        },
+        "rt_pin_f16": {
+          "p50": 352.95,
+          "p95": 490.8,
+          "p99": 724.3
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 330.8,
+          "p95": 387.6,
+          "p99": 475.1
+        },
+        "q8_gpu_sqnr_db": 45.585,
+        "q8_gpu_rel_l2": 0.005257151,
+        "q8_gpu_max_abs": 0.01449347,
+        "q8_gpu_outlier_sqnr_db": 41.611,
+        "q8_gpu_outlier_rel_l2": 0.008307363
+      },
+      {
+        "label": "M8_d8192",
+        "m": 8,
+        "d": 8192,
+        "reps": 40,
+        "fp16_bytes": 131072,
+        "fp32_bytes": 262144,
+        "q8_bytes": 69632,
+        "b70_d2h_f16": {
+          "p50": 17.5,
+          "p95": 23.2,
+          "p99": 24.5,
+          "gbps": 7.49
+        },
+        "amd_h2d_f16": {
+          "p50": 204.6,
+          "p95": 255.6,
+          "p99": 517.6,
+          "gbps": 0.641
+        },
+        "amd_h2d_q8": {
+          "p50": 156.8,
+          "p95": 192.5,
+          "p99": 218.3,
+          "gbps": 0.444
+        },
+        "base_sync_pg_f16": {
+          "p50": 288.9,
+          "p95": 316.5,
+          "p99": 435.8,
+          "gbps": 0.454
+        },
+        "base_sync_pin_f16": {
+          "p50": 230.45,
+          "p95": 283.3,
+          "p99": 331.8,
+          "gbps": 0.569
+        },
+        "base_sync_ocl_f16": {
+          "p50": 298.6,
+          "p95": 387.4,
+          "p99": 549.3,
+          "gbps": 0.439
+        },
+        "wc_hip_f16": {
+          "p50": 272.25,
+          "p95": 366.3,
+          "p99": 645.5,
+          "gbps": 0.481
+        },
+        "base_sync_pg_f32": {
+          "p50": 328.15,
+          "p95": 428.6,
+          "p99": 482.9,
+          "gbps": 0.799
+        },
+        "base_sync_pin_f32": {
+          "p50": 283.1,
+          "p95": 412.2,
+          "p99": 622.3,
+          "gbps": 0.926
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 176.8,
+          "p95": 220.9,
+          "p99": 224.9,
+          "eff_fp32_gbps": 1.483
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 172.15,
+          "p95": 270.4,
+          "p99": 336.7,
+          "eff_fp32_gbps": 1.523
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 139.75,
+          "p95": 209.0,
+          "p99": 391.8,
+          "eff_fp32_gbps": 1.876,
+          "wire_q8_gbps": 0.498
+        },
+        "rt_base_pg_f16": {
+          "p50": 534.65,
+          "p95": 663.6,
+          "p99": 885.8
+        },
+        "rt_pin_f16": {
+          "p50": 473.95,
+          "p95": 815.3,
+          "p99": 1035.3
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 302.95,
+          "p95": 633.7,
+          "p99": 688.8
+        },
+        "q8_gpu_sqnr_db": 45.569,
+        "q8_gpu_rel_l2": 0.005266839,
+        "q8_gpu_max_abs": 0.01573277,
+        "q8_gpu_outlier_sqnr_db": 41.481,
+        "q8_gpu_outlier_rel_l2": 0.008432686
+      },
+      {
+        "label": "M16_d8192",
+        "m": 16,
+        "d": 8192,
+        "reps": 30,
+        "fp16_bytes": 262144,
+        "fp32_bytes": 524288,
+        "q8_bytes": 139264,
+        "b70_d2h_f16": {
+          "p50": 27.6,
+          "p95": 35.2,
+          "p99": 41.5,
+          "gbps": 9.498
+        },
+        "amd_h2d_f16": {
+          "p50": 256.25,
+          "p95": 498.3,
+          "p99": 500.7,
+          "gbps": 1.023
+        },
+        "amd_h2d_q8": {
+          "p50": 183.15,
+          "p95": 230.8,
+          "p99": 254.7,
+          "gbps": 0.76
+        },
+        "base_sync_pg_f16": {
+          "p50": 323.95,
+          "p95": 387.4,
+          "p99": 494.3,
+          "gbps": 0.809
+        },
+        "base_sync_pin_f16": {
+          "p50": 285.05,
+          "p95": 353.8,
+          "p99": 377.2,
+          "gbps": 0.92
+        },
+        "base_sync_ocl_f16": {
+          "p50": 339.05,
+          "p95": 527.2,
+          "p99": 554.4,
+          "gbps": 0.773
+        },
+        "wc_hip_f16": {
+          "p50": 325.95,
+          "p95": 416.7,
+          "p99": 452.1,
+          "gbps": 0.804
+        },
+        "base_sync_pg_f32": {
+          "p50": 501.55,
+          "p95": 724.5,
+          "p99": 744.0,
+          "gbps": 1.045
+        },
+        "base_sync_pin_f32": {
+          "p50": 447.2,
+          "p95": 515.0,
+          "p99": 817.4,
+          "gbps": 1.172
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 203.65,
+          "p95": 259.7,
+          "p99": 439.3,
+          "eff_fp32_gbps": 2.574
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 196.55,
+          "p95": 279.2,
+          "p99": 369.3,
+          "eff_fp32_gbps": 2.667
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 183.2,
+          "p95": 234.8,
+          "p99": 398.0,
+          "eff_fp32_gbps": 2.862,
+          "wire_q8_gbps": 0.76
+        },
+        "rt_base_pg_f16": {
+          "p50": 619.3,
+          "p95": 702.9,
+          "p99": 756.5
+        },
+        "rt_pin_f16": {
+          "p50": 595.8,
+          "p95": 698.4,
+          "p99": 901.0
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 372.8,
+          "p95": 454.7,
+          "p99": 472.4
+        },
+        "q8_gpu_sqnr_db": 45.568,
+        "q8_gpu_rel_l2": 0.005267152,
+        "q8_gpu_max_abs": 0.01574612,
+        "q8_gpu_outlier_sqnr_db": 41.38,
+        "q8_gpu_outlier_rel_l2": 0.008531468
+      },
+      {
+        "label": "M64_d8192",
+        "m": 64,
+        "d": 8192,
+        "reps": 20,
+        "fp16_bytes": 1048576,
+        "fp32_bytes": 2097152,
+        "q8_bytes": 557056,
+        "b70_d2h_f16": {
+          "p50": 98.3,
+          "p95": 122.0,
+          "p99": 136.0,
+          "gbps": 10.667
+        },
+        "amd_h2d_f16": {
+          "p50": 715.1,
+          "p95": 768.7,
+          "p99": 779.5,
+          "gbps": 1.466
+        },
+        "amd_h2d_q8": {
+          "p50": 456.6,
+          "p95": 531.6,
+          "p99": 534.2,
+          "gbps": 1.22
+        },
+        "base_sync_pg_f16": {
+          "p50": 932.3,
+          "p95": 1011.7,
+          "p99": 1042.2,
+          "gbps": 1.125
+        },
+        "base_sync_pin_f16": {
+          "p50": 829.5,
+          "p95": 907.4,
+          "p99": 929.5,
+          "gbps": 1.264
+        },
+        "base_sync_ocl_f16": {
+          "p50": 900.6,
+          "p95": 979.0,
+          "p99": 1050.2,
+          "gbps": 1.164
+        },
+        "wc_hip_f16": {
+          "p50": 896.0,
+          "p95": 942.9,
+          "p99": 1036.2,
+          "gbps": 1.17
+        },
+        "base_sync_pg_f32": {
+          "p50": 1746.7,
+          "p95": 1849.7,
+          "p99": 1878.5,
+          "gbps": 1.201
+        },
+        "base_sync_pin_f32": {
+          "p50": 1462.65,
+          "p95": 1547.2,
+          "p99": 1573.9,
+          "gbps": 1.434
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 540.15,
+          "p95": 617.9,
+          "p99": 625.4,
+          "eff_fp32_gbps": 3.883
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 509.75,
+          "p95": 601.2,
+          "p99": 753.1,
+          "eff_fp32_gbps": 4.114
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 495.2,
+          "p95": 561.6,
+          "p99": 755.8,
+          "eff_fp32_gbps": 4.235,
+          "wire_q8_gbps": 1.125
+        },
+        "rt_base_pg_f16": {
+          "p50": 1865.3,
+          "p95": 2043.7,
+          "p99": 2101.4
+        },
+        "rt_pin_f16": {
+          "p50": 1719.85,
+          "p95": 1875.1,
+          "p99": 1885.8
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 998.95,
+          "p95": 1076.4,
+          "p99": 1089.3
+        },
+        "q8_gpu_sqnr_db": 45.563,
+        "q8_gpu_rel_l2": 0.005270757,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.303,
+        "q8_gpu_outlier_rel_l2": 0.0086067
+      },
+      {
+        "label": "M128_d8192",
+        "m": 128,
+        "d": 8192,
+        "reps": 15,
+        "fp16_bytes": 2097152,
+        "fp32_bytes": 4194304,
+        "q8_bytes": 1114112,
+        "b70_d2h_f16": {
+          "p50": 139.2,
+          "p95": 201.8,
+          "p99": 201.8,
+          "gbps": 15.066
+        },
+        "amd_h2d_f16": {
+          "p50": 1352.2,
+          "p95": 1448.5,
+          "p99": 1448.5,
+          "gbps": 1.551
+        },
+        "amd_h2d_q8": {
+          "p50": 858.2,
+          "p95": 954.3,
+          "p99": 954.3,
+          "gbps": 1.298
+        },
+        "base_sync_pg_f16": {
+          "p50": 1800.9,
+          "p95": 1869.2,
+          "p99": 1869.2,
+          "gbps": 1.165
+        },
+        "base_sync_pin_f16": {
+          "p50": 1511.1,
+          "p95": 1560.9,
+          "p99": 1560.9,
+          "gbps": 1.388
+        },
+        "base_sync_ocl_f16": {
+          "p50": 1563.3,
+          "p95": 1610.2,
+          "p99": 1610.2,
+          "gbps": 1.341
+        },
+        "wc_hip_f16": {
+          "p50": 1539.7,
+          "p95": 1618.6,
+          "p99": 1618.6,
+          "gbps": 1.362
+        },
+        "base_sync_pg_f32": {
+          "p50": 3411.2,
+          "p95": 3565.3,
+          "p99": 3565.3,
+          "gbps": 1.23
+        },
+        "base_sync_pin_f32": {
+          "p50": 2830.5,
+          "p95": 3007.5,
+          "p99": 3007.5,
+          "gbps": 1.482
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 1018.7,
+          "p95": 1092.9,
+          "p99": 1092.9,
+          "eff_fp32_gbps": 4.117
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 921.4,
+          "p95": 957.2,
+          "p99": 957.2,
+          "eff_fp32_gbps": 4.552
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 909.3,
+          "p95": 1042.3,
+          "p99": 1042.3,
+          "eff_fp32_gbps": 4.613,
+          "wire_q8_gbps": 1.225
+        },
+        "rt_base_pg_f16": {
+          "p50": 3564.3,
+          "p95": 3877.9,
+          "p99": 3877.9
+        },
+        "rt_pin_f16": {
+          "p50": 3118.7,
+          "p95": 3234.2,
+          "p99": 3234.2
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 1858.9,
+          "p95": 1916.6,
+          "p99": 1916.6
+        },
+        "q8_gpu_sqnr_db": 45.571,
+        "q8_gpu_rel_l2": 0.005265918,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.274,
+        "q8_gpu_outlier_rel_l2": 0.008635383
+      },
+      {
+        "label": "M256_d8192",
+        "m": 256,
+        "d": 8192,
+        "reps": 12,
+        "fp16_bytes": 4194304,
+        "fp32_bytes": 8388608,
+        "q8_bytes": 2228224,
+        "b70_d2h_f16": {
+          "p50": 229.45,
+          "p95": 396.4,
+          "p99": 396.4,
+          "gbps": 18.28
+        },
+        "amd_h2d_f16": {
+          "p50": 2588.85,
+          "p95": 2930.0,
+          "p99": 2930.0,
+          "gbps": 1.62
+        },
+        "amd_h2d_q8": {
+          "p50": 1520.5,
+          "p95": 1814.1,
+          "p99": 1814.1,
+          "gbps": 1.465
+        },
+        "base_sync_pg_f16": {
+          "p50": 3436.5,
+          "p95": 3581.4,
+          "p99": 3581.4,
+          "gbps": 1.221
+        },
+        "base_sync_pin_f16": {
+          "p50": 2945.3,
+          "p95": 3192.8,
+          "p99": 3192.8,
+          "gbps": 1.424
+        },
+        "base_sync_ocl_f16": {
+          "p50": 2948.7,
+          "p95": 3189.6,
+          "p99": 3189.6,
+          "gbps": 1.422
+        },
+        "wc_hip_f16": {
+          "p50": 2923.85,
+          "p95": 3040.0,
+          "p99": 3040.0,
+          "gbps": 1.435
+        },
+        "base_sync_pg_f32": {
+          "p50": 6608.1,
+          "p95": 7425.5,
+          "p99": 7425.5,
+          "gbps": 1.269
+        },
+        "base_sync_pin_f32": {
+          "p50": 5499.4,
+          "p95": 5670.3,
+          "p99": 5670.3,
+          "gbps": 1.525
+        },
+        "gpu_q8_pin_e2e": {
+          "p50": 1862.8,
+          "p95": 2049.8,
+          "p99": 2049.8,
+          "eff_fp32_gbps": 4.503
+        },
+        "gpu_q8_wc_e2e": {
+          "p50": 1692.9,
+          "p95": 1847.3,
+          "p99": 1847.3,
+          "eff_fp32_gbps": 4.955
+        },
+        "gpu_q8_xfer_only": {
+          "p50": 1627.75,
+          "p95": 1867.6,
+          "p99": 1867.6,
+          "eff_fp32_gbps": 5.153,
+          "wire_q8_gbps": 1.369
+        },
+        "rt_base_pg_f16": {
+          "p50": 7109.65,
+          "p95": 8110.1,
+          "p99": 8110.1
+        },
+        "rt_pin_f16": {
+          "p50": 5985.85,
+          "p95": 7093.2,
+          "p99": 7093.2
+        },
+        "rt_gpu_q8_wc": {
+          "p50": 3474.65,
+          "p95": 3786.1,
+          "p99": 3786.1
+        },
+        "q8_gpu_sqnr_db": 45.565,
+        "q8_gpu_rel_l2": 0.00526927,
+        "q8_gpu_max_abs": 0.01855803,
+        "q8_gpu_outlier_sqnr_db": 41.264,
+        "q8_gpu_outlier_rel_l2": 0.008645643
+      }
+    ],
+    "h1_ref_protocol_pipelined": [
+      {
+        "label": "M1_d2048_raw",
+        "m": 1,
+        "d": 2048,
+        "hops": 80,
+        "codec": "FP32_RAW",
+        "payload_bytes": 8192,
+        "raw_fp32_bytes": 8192,
+        "err": 0,
+        "serial_pg_f32_total_us": 9686.4,
+        "serial_per_hop_us": 121.08,
+        "h1_pipe_total_us": 10496.6,
+        "h1_per_hop_us": 131.21,
+        "speedup_vs_serial_pg_f32": 0.923,
+        "eff_fp32_gbps": 0.062,
+        "sqnr_db": 999.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "label": "M1_d4096_raw",
+        "m": 1,
+        "d": 4096,
+        "hops": 80,
+        "codec": "FP32_RAW",
+        "payload_bytes": 16384,
+        "raw_fp32_bytes": 16384,
+        "err": 0,
+        "serial_pg_f32_total_us": 10090.5,
+        "serial_per_hop_us": 126.13,
+        "h1_pipe_total_us": 12352.1,
+        "h1_per_hop_us": 154.4,
+        "speedup_vs_serial_pg_f32": 0.817,
+        "eff_fp32_gbps": 0.106,
+        "sqnr_db": 999.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "label": "M4_d4096_q8",
+        "m": 4,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 17408,
+        "raw_fp32_bytes": 65536,
+        "err": 0,
+        "serial_pg_f32_total_us": 4992.0,
+        "serial_per_hop_us": 208.0,
+        "h1_pipe_total_us": 5954.9,
+        "h1_per_hop_us": 248.12,
+        "speedup_vs_serial_pg_f32": 0.838,
+        "eff_fp32_gbps": 0.264,
+        "sqnr_db": 45.552,
+        "rel_l2": 0.005277123,
+        "max_abs": 0.01449347
+      },
+      {
+        "label": "M16_d4096_q8",
+        "m": 16,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 69632,
+        "raw_fp32_bytes": 262144,
+        "err": 0,
+        "serial_pg_f32_total_us": 9604.4,
+        "serial_per_hop_us": 400.18,
+        "h1_pipe_total_us": 20807.5,
+        "h1_per_hop_us": 866.98,
+        "speedup_vs_serial_pg_f32": 0.462,
+        "eff_fp32_gbps": 0.302,
+        "sqnr_db": 45.569,
+        "rel_l2": 0.005266839,
+        "max_abs": 0.01573277
+      },
+      {
+        "label": "M64_d4096_q8",
+        "m": 64,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 278528,
+        "raw_fp32_bytes": 1048576,
+        "err": 0,
+        "serial_pg_f32_total_us": 23968.0,
+        "serial_per_hop_us": 998.67,
+        "h1_pipe_total_us": 85368.0,
+        "h1_per_hop_us": 3557.0,
+        "speedup_vs_serial_pg_f32": 0.281,
+        "eff_fp32_gbps": 0.295,
+        "sqnr_db": 45.555,
+        "rel_l2": 0.00527544,
+        "max_abs": 0.01855803
+      },
+      {
+        "label": "M256_d4096_q8",
+        "m": 256,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 1114112,
+        "raw_fp32_bytes": 4194304,
+        "err": 0,
+        "serial_pg_f32_total_us": 85186.9,
+        "serial_per_hop_us": 3549.45,
+        "h1_pipe_total_us": 352915.0,
+        "h1_per_hop_us": 14704.79,
+        "speedup_vs_serial_pg_f32": 0.241,
+        "eff_fp32_gbps": 0.285,
+        "sqnr_db": 45.571,
+        "rel_l2": 0.005265918,
+        "max_abs": 0.01855803
+      },
+      {
+        "label": "M64_d8192_q8",
+        "m": 64,
+        "d": 8192,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 557056,
+        "raw_fp32_bytes": 2097152,
+        "err": 0,
+        "serial_pg_f32_total_us": 45319.1,
+        "serial_per_hop_us": 1888.3,
+        "h1_pipe_total_us": 173510.1,
+        "h1_per_hop_us": 7229.59,
+        "speedup_vs_serial_pg_f32": 0.261,
+        "eff_fp32_gbps": 0.29,
+        "sqnr_db": 45.563,
+        "rel_l2": 0.005270757,
+        "max_abs": 0.01855803
+      },
+      {
+        "label": "M256_d8192_q8",
+        "m": 256,
+        "d": 8192,
+        "hops": 24,
+        "codec": "Q8_0",
+        "payload_bytes": 2228224,
+        "raw_fp32_bytes": 8388608,
+        "err": 0,
+        "serial_pg_f32_total_us": 167997.1,
+        "serial_per_hop_us": 6999.88,
+        "h1_pipe_total_us": 673737.5,
+        "h1_per_hop_us": 28072.4,
+        "speedup_vs_serial_pg_f32": 0.249,
+        "eff_fp32_gbps": 0.299,
+        "sqnr_db": 45.565,
+        "rel_l2": 0.00526927,
+        "max_abs": 0.01855803
+      }
+    ],
+    "h1_echo_integrity": {
+      "m1_d4096_bit_exact": true,
+      "m1_crc_match": true,
+      "m4_d4096_q8_crc_match": true,
+      "m4_d4096_q8_sqnr_db": 45.552,
+      "m4_d4096_q8_rel_l2": 0.005277123
+    },
+    "pipelined_multi_hop": [
+      {
+        "label": "M1_d4096_f16_h24",
+        "m": 1,
+        "d": 4096,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 8192,
+        "fp16_bytes": 8192,
+        "ser_pg_f16_per_hop_us": 93.32,
+        "ser_pin_f16_per_hop_us": 105.2,
+        "pipe_wb_per_hop_us": 102.46,
+        "pipe_wc_per_hop_us": 88.41,
+        "speedup_wb_vs_ser_pg": 0.911,
+        "speedup_wc_vs_ser_pg": 1.056,
+        "eff_fp16_gbps_wc": 0.093,
+        "wire_gbps_wc": 0.093
+      },
+      {
+        "label": "M1_d4096_f16_h80",
+        "m": 1,
+        "d": 4096,
+        "hops": 80,
+        "codec": "FP16",
+        "xfer_bytes": 8192,
+        "fp16_bytes": 8192,
+        "ser_pg_f16_per_hop_us": 85.26,
+        "ser_pin_f16_per_hop_us": 101.37,
+        "pipe_wb_per_hop_us": 80.54,
+        "pipe_wc_per_hop_us": 75.59,
+        "speedup_wb_vs_ser_pg": 1.059,
+        "speedup_wc_vs_ser_pg": 1.128,
+        "eff_fp16_gbps_wc": 0.108,
+        "wire_gbps_wc": 0.108
+      },
+      {
+        "label": "M1_d8192_f16_h24",
+        "m": 1,
+        "d": 8192,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 16384,
+        "fp16_bytes": 16384,
+        "ser_pg_f16_per_hop_us": 75.39,
+        "ser_pin_f16_per_hop_us": 98.44,
+        "pipe_wb_per_hop_us": 123.46,
+        "pipe_wc_per_hop_us": 84.74,
+        "speedup_wb_vs_ser_pg": 0.611,
+        "speedup_wc_vs_ser_pg": 0.89,
+        "eff_fp16_gbps_wc": 0.193,
+        "wire_gbps_wc": 0.193
+      },
+      {
+        "label": "M1_d8192_f16_h80",
+        "m": 1,
+        "d": 8192,
+        "hops": 80,
+        "codec": "FP16",
+        "xfer_bytes": 16384,
+        "fp16_bytes": 16384,
+        "ser_pg_f16_per_hop_us": 81.59,
+        "ser_pin_f16_per_hop_us": 100.22,
+        "pipe_wb_per_hop_us": 93.67,
+        "pipe_wc_per_hop_us": 74.92,
+        "speedup_wb_vs_ser_pg": 0.871,
+        "speedup_wc_vs_ser_pg": 1.089,
+        "eff_fp16_gbps_wc": 0.219,
+        "wire_gbps_wc": 0.219
+      },
+      {
+        "label": "M16_d4096_f16_h24",
+        "m": 16,
+        "d": 4096,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 131072,
+        "fp16_bytes": 131072,
+        "ser_pg_f16_per_hop_us": 188.14,
+        "ser_pin_f16_per_hop_us": 276.9,
+        "pipe_wb_per_hop_us": 205.47,
+        "pipe_wc_per_hop_us": 160.11,
+        "speedup_wb_vs_ser_pg": 0.916,
+        "speedup_wc_vs_ser_pg": 1.175,
+        "eff_fp16_gbps_wc": 0.819,
+        "wire_gbps_wc": 0.819
+      },
+      {
+        "label": "M16_d4096_q8_h24",
+        "m": 16,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "xfer_bytes": 69632,
+        "fp16_bytes": 131072,
+        "ser_pg_f16_per_hop_us": 173.5,
+        "ser_pin_f16_per_hop_us": 206.35,
+        "pipe_wb_per_hop_us": 152.6,
+        "pipe_wc_per_hop_us": 133.79,
+        "speedup_wb_vs_ser_pg": 1.137,
+        "speedup_wc_vs_ser_pg": 1.297,
+        "eff_fp16_gbps_wc": 0.98,
+        "wire_gbps_wc": 0.52
+      },
+      {
+        "label": "M64_d4096_f16_h24",
+        "m": 64,
+        "d": 4096,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 524288,
+        "fp16_bytes": 524288,
+        "ser_pg_f16_per_hop_us": 534.45,
+        "ser_pin_f16_per_hop_us": 490.18,
+        "pipe_wb_per_hop_us": 466.72,
+        "pipe_wc_per_hop_us": 483.27,
+        "speedup_wb_vs_ser_pg": 1.145,
+        "speedup_wc_vs_ser_pg": 1.106,
+        "eff_fp16_gbps_wc": 1.085,
+        "wire_gbps_wc": 1.085
+      },
+      {
+        "label": "M64_d4096_q8_h24",
+        "m": 64,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "xfer_bytes": 278528,
+        "fp16_bytes": 524288,
+        "ser_pg_f16_per_hop_us": 547.0,
+        "ser_pin_f16_per_hop_us": 516.28,
+        "pipe_wb_per_hop_us": 318.68,
+        "pipe_wc_per_hop_us": 324.94,
+        "speedup_wb_vs_ser_pg": 1.716,
+        "speedup_wc_vs_ser_pg": 1.683,
+        "eff_fp16_gbps_wc": 1.613,
+        "wire_gbps_wc": 0.857
+      },
+      {
+        "label": "M256_d4096_f16_h24",
+        "m": 256,
+        "d": 4096,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 2097152,
+        "fp16_bytes": 2097152,
+        "ser_pg_f16_per_hop_us": 1867.78,
+        "ser_pin_f16_per_hop_us": 1590.14,
+        "pipe_wb_per_hop_us": 1479.2,
+        "pipe_wc_per_hop_us": 1384.35,
+        "speedup_wb_vs_ser_pg": 1.263,
+        "speedup_wc_vs_ser_pg": 1.349,
+        "eff_fp16_gbps_wc": 1.515,
+        "wire_gbps_wc": 1.515
+      },
+      {
+        "label": "M256_d4096_q8_h24",
+        "m": 256,
+        "d": 4096,
+        "hops": 24,
+        "codec": "Q8_0",
+        "xfer_bytes": 1114112,
+        "fp16_bytes": 2097152,
+        "ser_pg_f16_per_hop_us": 1869.27,
+        "ser_pin_f16_per_hop_us": 1565.38,
+        "pipe_wb_per_hop_us": 855.05,
+        "pipe_wc_per_hop_us": 786.46,
+        "speedup_wb_vs_ser_pg": 2.186,
+        "speedup_wc_vs_ser_pg": 2.377,
+        "eff_fp16_gbps_wc": 2.667,
+        "wire_gbps_wc": 1.417
+      },
+      {
+        "label": "M64_d8192_f16_h24",
+        "m": 64,
+        "d": 8192,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 1048576,
+        "fp16_bytes": 1048576,
+        "ser_pg_f16_per_hop_us": 1002.55,
+        "ser_pin_f16_per_hop_us": 892.05,
+        "pipe_wb_per_hop_us": 760.06,
+        "pipe_wc_per_hop_us": 786.96,
+        "speedup_wb_vs_ser_pg": 1.319,
+        "speedup_wc_vs_ser_pg": 1.274,
+        "eff_fp16_gbps_wc": 1.332,
+        "wire_gbps_wc": 1.332
+      },
+      {
+        "label": "M64_d8192_q8_h24",
+        "m": 64,
+        "d": 8192,
+        "hops": 24,
+        "codec": "Q8_0",
+        "xfer_bytes": 557056,
+        "fp16_bytes": 1048576,
+        "ser_pg_f16_per_hop_us": 947.35,
+        "ser_pin_f16_per_hop_us": 858.57,
+        "pipe_wb_per_hop_us": 468.57,
+        "pipe_wc_per_hop_us": 476.78,
+        "speedup_wb_vs_ser_pg": 2.022,
+        "speedup_wc_vs_ser_pg": 1.987,
+        "eff_fp16_gbps_wc": 2.199,
+        "wire_gbps_wc": 1.168
+      },
+      {
+        "label": "M256_d8192_f16_h24",
+        "m": 256,
+        "d": 8192,
+        "hops": 24,
+        "codec": "FP16",
+        "xfer_bytes": 4194304,
+        "fp16_bytes": 4194304,
+        "ser_pg_f16_per_hop_us": 3554.28,
+        "ser_pin_f16_per_hop_us": 2916.1,
+        "pipe_wb_per_hop_us": 2649.35,
+        "pipe_wc_per_hop_us": 2632.43,
+        "speedup_wb_vs_ser_pg": 1.342,
+        "speedup_wc_vs_ser_pg": 1.35,
+        "eff_fp16_gbps_wc": 1.593,
+        "wire_gbps_wc": 1.593
+      },
+      {
+        "label": "M256_d8192_q8_h24",
+        "m": 256,
+        "d": 8192,
+        "hops": 24,
+        "codec": "Q8_0",
+        "xfer_bytes": 2228224,
+        "fp16_bytes": 4194304,
+        "ser_pg_f16_per_hop_us": 3543.28,
+        "ser_pin_f16_per_hop_us": 2924.76,
+        "pipe_wb_per_hop_us": 1475.92,
+        "pipe_wc_per_hop_us": 1557.89,
+        "speedup_wb_vs_ser_pg": 2.401,
+        "speedup_wc_vs_ser_pg": 2.274,
+        "eff_fp16_gbps_wc": 2.692,
+        "wire_gbps_wc": 1.43
+      }
+    ]
+  },
+  "part2b_ocl_pal_and_crc": {
+    "crc32c_rfc3720_portable": "0xE3069283",
+    "crc32c_rfc3720_sse42": "0xE3069283",
+    "crc32c_match_expected": true,
+    "cpu_codec_breakdown": [
+      {
+        "wire_bytes": 4096,
+        "elems": 1024,
+        "crc_portable_us": 4.74,
+        "crc_portable_GBps": 0.864,
+        "crc_sse42_us": 0.41,
+        "crc_sse42_GBps": 10.015,
+        "crc_speedup": 11.6,
+        "q8_encode_us": 2.4,
+        "q8_decode_us": 0.38
+      },
+      {
+        "wire_bytes": 17408,
+        "elems": 16384,
+        "crc_portable_us": 20.18,
+        "crc_portable_GBps": 0.863,
+        "crc_sse42_us": 1.9,
+        "crc_sse42_GBps": 9.184,
+        "crc_speedup": 10.6,
+        "q8_encode_us": 42.15,
+        "q8_decode_us": 6.03
+      },
+      {
+        "wire_bytes": 69632,
+        "elems": 65536,
+        "crc_portable_us": 80.91,
+        "crc_portable_GBps": 0.861,
+        "crc_sse42_us": 7.61,
+        "crc_sse42_GBps": 9.155,
+        "crc_speedup": 10.6,
+        "q8_encode_us": 162.02,
+        "q8_decode_us": 26.2
+      },
+      {
+        "wire_bytes": 2228224,
+        "elems": 2097152,
+        "crc_portable_us": 2615.43,
+        "crc_portable_GBps": 0.852,
+        "crc_sse42_us": 242.88,
+        "crc_sse42_GBps": 9.174,
+        "crc_speedup": 10.8,
+        "q8_encode_us": 5308.57,
+        "q8_decode_us": 893.01
+      }
+    ],
+    "ocl_pal_cliff_and_q8": [
+      {
+        "label": "M1_d2048",
+        "fp16_bytes": 4096,
+        "q8_bytes": 2176,
+        "f16_p50_us": 17.3,
+        "f16_p95_us": 26.8,
+        "f16_p99_us": 54.1,
+        "amd_h2d_f16_p50_us": 10.0,
+        "amd_h2d_q8_p50_us": 10.0,
+        "q8_e2e_p50_us": 23.3,
+        "q8_xfer_p50_us": 17.8,
+        "rt_f16_p50_us": 146.9,
+        "rt_f16_p95_us": 240.3,
+        "rt_f16_p99_us": 473.8,
+        "pipe_ocl_f16_per_hop_us": 17.05,
+        "pipe_ocl_q8_per_hop_us": 14.79
+      },
+      {
+        "label": "M1_d4096",
+        "fp16_bytes": 8192,
+        "q8_bytes": 4352,
+        "f16_p50_us": 17.8,
+        "f16_p95_us": 34.3,
+        "f16_p99_us": 64.9,
+        "amd_h2d_f16_p50_us": 10.3,
+        "amd_h2d_q8_p50_us": 10.3,
+        "q8_e2e_p50_us": 23.6,
+        "q8_xfer_p50_us": 18.1,
+        "rt_f16_p50_us": 158.7,
+        "rt_f16_p95_us": 263.8,
+        "rt_f16_p99_us": 424.7,
+        "pipe_ocl_f16_per_hop_us": 15.71,
+        "pipe_ocl_q8_per_hop_us": 16.11
+      },
+      {
+        "label": "M1_d8192",
+        "fp16_bytes": 16384,
+        "q8_bytes": 8704,
+        "f16_p50_us": 25.9,
+        "f16_p95_us": 47.7,
+        "f16_p99_us": 68.7,
+        "amd_h2d_f16_p50_us": 11.5,
+        "amd_h2d_q8_p50_us": 10.6,
+        "q8_e2e_p50_us": 25.5,
+        "q8_xfer_p50_us": 19.2,
+        "rt_f16_p50_us": 201.4,
+        "rt_f16_p95_us": 305.5,
+        "rt_f16_p99_us": 365.7,
+        "pipe_ocl_f16_per_hop_us": 22.36,
+        "pipe_ocl_q8_per_hop_us": 30.9
+      },
+      {
+        "label": "M4_d4096",
+        "fp16_bytes": 32768,
+        "q8_bytes": 17408,
+        "f16_p50_us": 46.6,
+        "f16_p95_us": 51.7,
+        "f16_p99_us": 72.5,
+        "amd_h2d_f16_p50_us": 37.3,
+        "amd_h2d_q8_p50_us": 30.1,
+        "q8_e2e_p50_us": 49.1,
+        "q8_xfer_p50_us": 39.9,
+        "rt_f16_p50_us": 234.9,
+        "rt_f16_p95_us": 337.4,
+        "rt_f16_p99_us": 673.6,
+        "pipe_ocl_f16_per_hop_us": 44.62,
+        "pipe_ocl_q8_per_hop_us": 27.33
+      },
+      {
+        "label": "M8_d4096",
+        "fp16_bytes": 65536,
+        "q8_bytes": 34816,
+        "f16_p50_us": 72.7,
+        "f16_p95_us": 88.6,
+        "f16_p99_us": 106.3,
+        "amd_h2d_f16_p50_us": 60.0,
+        "amd_h2d_q8_p50_us": 37.6,
+        "q8_e2e_p50_us": 66.8,
+        "q8_xfer_p50_us": 50.1,
+        "rt_f16_p50_us": 296.5,
+        "rt_f16_p95_us": 409.8,
+        "rt_f16_p99_us": 477.4,
+        "pipe_ocl_f16_per_hop_us": 80.81,
+        "pipe_ocl_q8_per_hop_us": 57.48
+      },
+      {
+        "label": "M12_d4096",
+        "fp16_bytes": 98304,
+        "q8_bytes": 52224,
+        "f16_p50_us": 222.5,
+        "f16_p95_us": 270.8,
+        "f16_p99_us": 337.8,
+        "amd_h2d_f16_p50_us": 176.2,
+        "amd_h2d_q8_p50_us": 51.9,
+        "q8_e2e_p50_us": 75.3,
+        "q8_xfer_p50_us": 64.1,
+        "rt_f16_p50_us": 422.1,
+        "rt_f16_p95_us": 549.3,
+        "rt_f16_p99_us": 801.1,
+        "pipe_ocl_f16_per_hop_us": 253.81,
+        "pipe_ocl_q8_per_hop_us": 59.28
+      },
+      {
+        "label": "M16_d4096",
+        "fp16_bytes": 131072,
+        "q8_bytes": 69632,
+        "f16_p50_us": 217.4,
+        "f16_p95_us": 303.3,
+        "f16_p99_us": 331.1,
+        "amd_h2d_f16_p50_us": 197.1,
+        "amd_h2d_q8_p50_us": 159.3,
+        "q8_e2e_p50_us": 195.1,
+        "q8_xfer_p50_us": 177.2,
+        "rt_f16_p50_us": 461.2,
+        "rt_f16_p95_us": 590.6,
+        "rt_f16_p99_us": 619.3,
+        "pipe_ocl_f16_per_hop_us": 253.08,
+        "pipe_ocl_q8_per_hop_us": 171.37
+      },
+      {
+        "label": "M8_d8192",
+        "fp16_bytes": 131072,
+        "q8_bytes": 69632,
+        "f16_p50_us": 213.9,
+        "f16_p95_us": 332.4,
+        "f16_p99_us": 545.1,
+        "amd_h2d_f16_p50_us": 200.9,
+        "amd_h2d_q8_p50_us": 159.7,
+        "q8_e2e_p50_us": 197.7,
+        "q8_xfer_p50_us": 178.9,
+        "rt_f16_p50_us": 438.9,
+        "rt_f16_p95_us": 591.0,
+        "rt_f16_p99_us": 749.9,
+        "pipe_ocl_f16_per_hop_us": 230.13,
+        "pipe_ocl_q8_per_hop_us": 180.15
+      },
+      {
+        "label": "M16_d8192",
+        "fp16_bytes": 262144,
+        "q8_bytes": 139264,
+        "f16_p50_us": 332.3,
+        "f16_p95_us": 423.1,
+        "f16_p99_us": 563.7,
+        "amd_h2d_f16_p50_us": 284.7,
+        "amd_h2d_q8_p50_us": 208.6,
+        "q8_e2e_p50_us": 275.3,
+        "q8_xfer_p50_us": 258.1,
+        "rt_f16_p50_us": 665.2,
+        "rt_f16_p95_us": 840.9,
+        "rt_f16_p99_us": 1033.7,
+        "pipe_ocl_f16_per_hop_us": 318.59,
+        "pipe_ocl_q8_per_hop_us": 225.09
+      },
+      {
+        "label": "M64_d4096",
+        "fp16_bytes": 524288,
+        "q8_bytes": 278528,
+        "f16_p50_us": 467.9,
+        "f16_p95_us": 551.9,
+        "f16_p99_us": 646.4,
+        "amd_h2d_f16_p50_us": 416.4,
+        "amd_h2d_q8_p50_us": 258.7,
+        "q8_e2e_p50_us": 329.4,
+        "q8_xfer_p50_us": 312.2,
+        "rt_f16_p50_us": 935.0,
+        "rt_f16_p95_us": 1211.2,
+        "rt_f16_p99_us": 1272.1,
+        "pipe_ocl_f16_per_hop_us": 455.39,
+        "pipe_ocl_q8_per_hop_us": 260.12
+      },
+      {
+        "label": "M256_d4096",
+        "fp16_bytes": 2097152,
+        "q8_bytes": 1114112,
+        "f16_p50_us": 1514.7,
+        "f16_p95_us": 1687.3,
+        "f16_p99_us": 1800.7,
+        "amd_h2d_f16_p50_us": 1384.3,
+        "amd_h2d_q8_p50_us": 800.5,
+        "q8_e2e_p50_us": 1046.4,
+        "q8_xfer_p50_us": 971.4,
+        "rt_f16_p50_us": 3230.5,
+        "rt_f16_p95_us": 3542.1,
+        "rt_f16_p99_us": 3556.4,
+        "pipe_ocl_f16_per_hop_us": 1470.69,
+        "pipe_ocl_q8_per_hop_us": 837.66
+      }
+    ]
+  },
+  "model_boundary_savings": {
+    "baseline_cited_win11_hop_us": [
+      46.0,
+      67.0
+    ],
+    "qwen3_30b_a3b_46_2": {
+      "hidden_dim": 2048,
+      "fp16_bytes": 4096,
+      "hops_per_decode_token": 1,
+      "best_decode_p50_us": 17.3,
+      "best_decode_pipe_us": 17.05,
+      "hip_sync_pg_p50_us": 85.3,
+      "decode_saving_vs_46_67_us": [
+        28.7,
+        49.7
+      ],
+      "decode_saving_vs_hip_sync_us": 68.0
+    },
+    "llama_70b_56_24": {
+      "hidden_dim": 8192,
+      "fp16_bytes": 16384,
+      "hops_per_decode_token": 1,
+      "best_decode_p50_us": 25.9,
+      "best_decode_pipe_us": 22.36,
+      "hip_sync_pg_p50_us": 125.5,
+      "decode_saving_vs_46_67_us": [
+        20.1,
+        41.1
+      ],
+      "decode_saving_vs_hip_sync_us": 99.6,
+      "prefill_m256_d8192_fp16_ser_pg_us": 3554.28,
+      "prefill_m256_d8192_q8_pipe_wb_us": 1475.92,
+      "prefill_m256_d8192_q8_pipe_wc_us": 1557.89,
+      "prefill_m256_d8192_saving_ms_per_hop": 2.078,
+      "prefill_m256_d8192_speedup": 2.41
+    },
+    "fine_grained_24_and_80_hops_note": {
+      "d4096_m1_24_hops_ser_pg_ms": 2.24,
+      "d4096_m1_24_hops_ocl_pipe_ms": 0.377,
+      "d8192_m1_80_hops_ser_pg_ms": 6.527,
+      "d8192_m1_80_hops_ocl_pipe_ms": 1.789,
+      "d4096_m256_24_hops_ser_pg_f16_ms": 44.83,
+      "d4096_m256_24_hops_hip_wc_q8_pipe_ms": 18.88
+    }
+  }
+}

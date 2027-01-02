@@ -1357,6 +1357,30 @@ class TestDoctorV2Win11CompactionAndWhea(unittest.TestCase):
             res = doctor._read_whea_17_events(force_refresh=True, local_tz=est)
         self.assertEqual(res["newest_event_utc"], "2027-01-02T03:30:34.123000Z")
 
+        # Verify wevtutil is invoked with /f:xml (true UTC SystemTime) and XML events are parsed accurately.
+        xml_out = (
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>"
+            "<System><Provider Name='Microsoft-Windows-WHEA-Logger'/><EventID>17</EventID>"
+            "<TimeCreated SystemTime='2027-01-02T10:06:51.5369130Z'/><EventRecordID>14026</EventRecordID></System></Event>\n"
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>"
+            "<System><Provider Name='Microsoft-Windows-WHEA-Logger'/><EventID>17</EventID>"
+            "<TimeCreated SystemTime='2027-01-02T09:00:00.0000000Z'/><EventRecordID>14025</EventRecordID></System></Event>\n"
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout=xml_out, stderr="")
+
+        with (
+            mock.patch.object(doctor.sys, "platform", "win32"),
+            mock.patch.object(doctor.subprocess, "run", side_effect=_fake_run),
+        ):
+            res_xml = doctor._read_whea_17_events(force_refresh=True, local_tz=est)
+        self.assertTrue(seen_cmds and "/f:xml" in seen_cmds[0])
+        self.assertEqual(res_xml["count"], 2)
+        self.assertEqual(res_xml["newest_event_utc"], "2027-01-02T10:06:51.536913Z")
+
     def test_windows_registry_fallback_detects_b70_and_driverstore_icd(self):
         fake_adapter = {
             "subkey": "0006",
