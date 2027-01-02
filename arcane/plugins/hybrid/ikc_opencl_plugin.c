@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <dlfcn.h>
 #include <time.h>
 
@@ -39,6 +40,9 @@ enum {
     CL_DEVICE_MEM_BASE_ADDR_ALIGN = 0x1019, CL_DEVICE_GLOBAL_MEM_SIZE = 0x101f,
     CL_DEVICE_ENDIAN_LITTLE = 0x1026, CL_DEVICE_NAME = 0x102b,
     CL_DEVICE_VENDOR = 0x102c, CL_DRIVER_VERSION = 0x102d,
+    CL_DEVICE_MAX_WORK_GROUP_SIZE = 0x1004,
+    CL_DEVICE_LOCAL_MEM_SIZE = 0x1023,
+    CL_KERNEL_WORK_GROUP_SIZE = 0x11B0,
     CL_DEVICE_PCI_BUS_INFO_KHR = 0x410f,
     CL_MEM_READ_WRITE = 1, CL_MEM_READ_ONLY = 4, CL_MEM_ALLOC_HOST_PTR = 16,
     CL_MEM_COPY_HOST_PTR = 32, CL_MAP_READ = 1, CL_MAP_WRITE = 2,
@@ -68,6 +72,7 @@ enum {
     X(cl_int, EnqueueMarkerWithWaitList, (cl_command_queue, cl_uint, const cl_event *, cl_event *)) \
     X(cl_int, EnqueueBarrierWithWaitList, (cl_command_queue, cl_uint, const cl_event *, cl_event *)) \
     X(cl_int, GetEventInfo, (cl_event, cl_uint, size_t, void *, size_t *)) \
+    X(cl_int, GetKernelWorkGroupInfo, (cl_kernel, cl_device_id, cl_uint, size_t, void *, size_t *)) \
     X(cl_int, WaitForEvents, (cl_uint, const cl_event *)) \
     X(cl_int, Flush, (cl_command_queue)) \
     X(cl_int, Finish, (cl_command_queue)) \
@@ -133,6 +138,10 @@ typedef struct Object {
     void *data;
     uint32_t layout, mode;
     IkcRealLayerDesc *real_layers; /* mode 2: tensor descs whose data field holds cl_mem */
+    cl_mem lm_onorm, lm_head_w, lm_xn, lm_part_val, lm_part_id, lm_part_bad, lm_out;
+    uint32_t lm_out_host[3]; /* persistent 12-byte host staging for lm_head readback */
+    int in_flight_quarantined, lm_busy;
+    uint32_t vocab_size, has_lm_head, lm_groups, lm_head_type;
     uint32_t ffn_dim, n_heads, rope_neox, real_flags;
     float rms_eps, rope_theta;
     ArcStageDesc desc;
@@ -143,11 +152,13 @@ enum {
     K_TF_RMSNORM, K_TF_ROPE, K_TF_KV_STORE, K_TF_GQA, K_TF_SWIGLU, K_TF_RESID,
     K_REAL_Q8_MV, K_REAL_F16_MV, K_REAL_F32_MV, K_REAL_ADD_BIAS, K_REAL_RMSNORM, K_REAL_ROPE,
     K_REAL_Q5_0_MV, K_REAL_Q5_1_MV, K_REAL_Q4_K_MV, K_REAL_Q6_K_MV, K_REAL_QK_NORM,
+    K_LM_RMSNORM, K_LM_ARGMAX, K_LM_REDUCE_FINAL,
     K_TOTAL
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static Object *g_objects;
+static int g_quarantined;
 static uint64_t g_next_token = UINT64_C(0x434c000000000001);
 static __thread char g_error[1024];
 
@@ -168,6 +179,7 @@ static ArcStatus finish(ArcStatus st, const char *msg) {
 }
 
 #define LOCK() ((void)pthread_mutex_lock(&g_lock))
+#define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
 #define FAIL(code, msg) return finish((code), (msg))
 #define DONE() return finish(ARC_OK, NULL)
 #define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
@@ -223,19 +235,29 @@ static Object *new_object(enum ObjKind kind, Object *owner) {
     return o;
 }
 
-/* Keep the first release failure and never repeat a release. */
-static cl_int dispose(Object *o) {
+/* Attempt every release, never repeat a release, and report non-zero if ANY
+ * release failed. Quarantined in-flight objects are left untouched so GPU
+ * writes into lm_out_host or device buffers never race host teardown. */
+static int dispose(Object *o) {
     Object **link = &g_objects;
-    cl_int first = CL_SUCCESS;
-#define RELEASE(call) do { cl_int rc_ = (call); if (!first) first = rc_; } while (0)
-    while (*link != o) link = &(*link)->next;
-    *link = o->next;
+    int failed = 0;
+#define RELEASE(call) do { if ((call) != CL_SUCCESS) failed = 1; } while (0)
+    if (o->in_flight_quarantined) return 1;
+    while (*link && *link != o) link = &(*link)->next;
+    if (*link) *link = o->next;
     if (o->queue) RELEASE(cl.Finish(o->queue));
     if (o->data) {
         RELEASE(cl.EnqueueUnmapMemObject(o->owner->queue, o->mem, o->data, 0, NULL, NULL));
         RELEASE(cl.Finish(o->owner->queue));
     }
     if (o->event) RELEASE(cl.ReleaseEvent(o->event));
+    if (o->lm_out) RELEASE(cl.ReleaseMemObject(o->lm_out));
+    if (o->lm_part_bad) RELEASE(cl.ReleaseMemObject(o->lm_part_bad));
+    if (o->lm_part_id) RELEASE(cl.ReleaseMemObject(o->lm_part_id));
+    if (o->lm_part_val) RELEASE(cl.ReleaseMemObject(o->lm_part_val));
+    if (o->lm_xn) RELEASE(cl.ReleaseMemObject(o->lm_xn));
+    if (o->lm_head_w) RELEASE(cl.ReleaseMemObject(o->lm_head_w));
+    if (o->lm_onorm) RELEASE(cl.ReleaseMemObject(o->lm_onorm));
     while (o->scratch_count) RELEASE(cl.ReleaseMemObject(o->scratch[--o->scratch_count]));
     free(o->scratch);
     while (o->norm_count) RELEASE(cl.ReleaseMemObject(o->norms[--o->norm_count]));
@@ -250,22 +272,28 @@ static cl_int dispose(Object *o) {
     if (o->context) RELEASE(cl.ReleaseContext(o->context));
 #undef RELEASE
     free(o);
-    return first;
+    return failed;
 }
 
 static ArcStatus discard(Object *o, cl_int rc, const char *op) {
-    dispose(o);
+    if (dispose(o)) g_quarantined = 1;
+    if (g_quarantined) FAIL(ARC_DRIVER, op);
     return driver_error(rc, op);
 }
 
 static ArcStatus destroy(Object *o) {
     Object *c;
-    cl_int rc;
+    int failed;
     REQUIRE(o);
+    if (g_quarantined || o->in_flight_quarantined)
+        FAIL(ARC_DRIVER, "backend quarantined; teardown refused");
     for (c = g_objects; c; c = c->next)
         if (c->owner == o || c->pool == o) FAIL(ARC_INVALID, "handle still in use");
-    rc = dispose(o);
-    if (rc) return driver_error(rc, "resource release");
+    failed = dispose(o);
+    if (failed) {
+        g_quarantined = 1;
+        FAIL(ARC_DRIVER, "resource release failed");
+    }
     DONE();
 }
 
@@ -993,6 +1021,228 @@ static const char kernel_source[] =
 "    q0 = buf[off]; q1 = buf[off2];\n"
 "    buf[off] = q0 * cs - q1 * sn;\n"
 "    buf[off2] = q0 * sn + q1 * cs;\n"
+"}\n"
+"\n"
+/* Fused output_norm RMSNorm + lm_head matvec/argmax (IKRW v3 lm_head_v1). */
+"inline float lm_row_partial(__global const uchar *packed, __global const float *xn,\n"
+"                           uint v, uint type, uint in_cols, uint lid) {\n"
+"    float acc = 0.0f;\n"
+"    if (type == 0u) {\n"
+"        const __global float *wrow = (const __global float *)(packed + (size_t)v * (size_t)in_cols * 4u);\n"
+"        for (uint k = lid; k < in_cols; k += 64u) acc += wrow[k] * xn[k];\n"
+"    } else if (type == 1u) {\n"
+"        const __global uchar *wrow = packed + (size_t)v * (size_t)in_cols * 2u;\n"
+"        for (uint k = lid; k < in_cols; k += 64u) {\n"
+"            uint hb = (uint)wrow[2u * k] | ((uint)wrow[2u * k + 1u] << 8);\n"
+"            acc += decode_scale(hb) * xn[k];\n"
+"        }\n"
+"    } else if (type == 8u) {\n"
+"        uint nb = in_cols / 32u;\n"
+"        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 34u;\n"
+"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
+"            const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
+"            const __global char *qs = (const __global char *)(blk + 2u);\n"
+"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"            for (uint j = 0u; j < 32u; ++j) acc += (d * (float)qs[j]) * xn[sb * 32u + j];\n"
+"        }\n"
+"    } else if (type == 6u) {\n"
+"        uint nb = in_cols / 32u;\n"
+"        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 22u;\n"
+"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
+"            const __global uchar *blk = row_w + (size_t)sb * 22u;\n"
+"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"            uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
+"            const __global uchar *qs = blk + 6u;\n"
+"            for (uint j = 0u; j < 16u; ++j) {\n"
+"                uint xh0 = ((qh >> j) & 1u) << 4u;\n"
+"                uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
+"                float w0 = d * (float)((int)((qs[j] & 15u) | xh0) - 16);\n"
+"                float w1 = d * (float)((int)((qs[j] >> 4u) | xh1) - 16);\n"
+"                acc += w0 * xn[sb * 32u + j];\n"
+"                acc += w1 * xn[sb * 32u + j + 16u];\n"
+"            }\n"
+"        }\n"
+"    } else if (type == 7u) {\n"
+"        uint nb = in_cols / 32u;\n"
+"        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 24u;\n"
+"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
+"            const __global uchar *blk = row_w + (size_t)sb * 24u;\n"
+"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"            float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"            uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
+"            const __global uchar *qs = blk + 8u;\n"
+"            for (uint j = 0u; j < 16u; ++j) {\n"
+"                uint xh0 = ((qh >> j) & 1u) << 4u;\n"
+"                uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
+"                float w0 = d * (float)((qs[j] & 15u) | xh0) + m;\n"
+"                float w1 = d * (float)((qs[j] >> 4u) | xh1) + m;\n"
+"                acc += w0 * xn[sb * 32u + j];\n"
+"                acc += w1 * xn[sb * 32u + j + 16u];\n"
+"            }\n"
+"        }\n"
+"    } else if (type == 12u) {\n"
+"        uint nb = in_cols / 256u;\n"
+"        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 144u;\n"
+"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
+"            const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
+"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"            float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"            const __global uchar *sc = blk + 4u;\n"
+"            const __global uchar *qs = blk + 16u;\n"
+"            for (uint g = 0u; g < 8u; ++g) {\n"
+"                uint scale = g < 4u ? (sc[g] & 63u) : ((sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6u) << 4u));\n"
+"                uint mn = g < 4u ? (sc[g + 4u] & 63u) : ((sc[g + 4u] >> 4u) | ((sc[g] >> 6u) << 4u));\n"
+"                float a = d * (float)scale, b = dmin * (float)mn;\n"
+"                for (uint l = 0u; l < 32u; ++l) {\n"
+"                    uint k = sb * 256u + g * 32u + l;\n"
+"                    uint q = (qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;\n"
+"                    float w = a * (float)q - b;\n"
+"                    acc += w * xn[k];\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    } else {\n"
+"        uint nb = in_cols / 256u;\n"
+"        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 210u;\n"
+"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
+"            const __global uchar *blk = row_w + (size_t)sb * 210u;\n"
+"            float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
+"            for (uint j = 0u; j < 256u; ++j) {\n"
+"                float w = q6k_weight(blk, j, d);\n"
+"                acc += w * xn[sb * 256u + j];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"\n"
+"__kernel void ikc_lm_rmsnorm(__global const float *x, __global const float *w,\n"
+"                            __global float *out, uint h, uint rows, float eps,\n"
+"                            __global uint *lm_out) {\n"
+"    __local float lsum[64];\n"
+"    __local uint lbad[64];\n"
+"    __local float linv;\n"
+"    const uint lid = get_local_id(0);\n"
+"    const __global float *xl = x + (size_t)(rows - 1u) * (size_t)h;\n"
+"    float ms = 0.0f;\n"
+"    uint bad = 0u;\n"
+"    for (uint k = lid; k < h; k += 64u) {\n"
+"        float v = xl[k];\n"
+"        float wv = w[k];\n"
+"        if (!isfinite(v) || !isfinite(wv)) bad = 1u;\n"
+"        ms += v * v;\n"
+"    }\n"
+"    lsum[lid] = ms;\n"
+"    lbad[lid] = bad;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) { lsum[lid] += lsum[lid + s]; lbad[lid] |= lbad[lid + s]; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) {\n"
+"        float sum = lsum[0];\n"
+"        float mean = sum / (float)h;\n"
+"        float denom = mean + eps;\n"
+"        float inv = 1.0f / sqrt(denom);\n"
+"        uint fail = lbad[0];\n"
+"        if (!isfinite(sum) || !isfinite(mean) || !isfinite(denom) ||\n"
+"            !isfinite(inv) || !(inv > 0.0f)) fail = 1u;\n"
+"        linv = fail ? 0.0f : inv;\n"
+"        lm_out[2] = fail;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    {\n"
+"        uint xbad = 0u;\n"
+"        for (uint k = lid; k < h; k += 64u) {\n"
+"            float xn = (xl[k] * linv) * w[k];\n"
+"            if (!isfinite(xn)) { xbad = 1u; xn = 0.0f; }\n"
+"            out[k] = xn;\n"
+"        }\n"
+"        lbad[lid] = xbad;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) lbad[lid] |= lbad[lid + s];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        if (lid == 0u && lbad[0]) lm_out[2] = 1u;\n"
+"    }\n"
+"}\n"
+"\n"
+"__kernel void ikc_lm_argmax(__global const uchar *weights, __global const float *xn,\n"
+"                            uint type, uint vocab_size, uint in_cols, uint n_groups,\n"
+"                            __global float *part_val, __global uint *part_id,\n"
+"                            __global uint *part_bad) {\n"
+"    __local float lsum[64];\n"
+"    const uint lid = get_local_id(0), wg = get_global_id(1);\n"
+"    float best_v = as_float(0xff800000u);\n"
+"    uint best_i = 0xffffffffu, bad = 0u;\n"
+"    for (uint v = wg; v < vocab_size; v += n_groups) {\n"
+"        float acc = lm_row_partial(weights, xn, v, type, in_cols, lid);\n"
+"        lsum[lid] = acc;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        if (lid == 0u) {\n"
+"            float val = lsum[0];\n"
+"            if (!isfinite(val)) bad = 1u;\n"
+"            else if (val > best_v || (val == best_v && v < best_i)) { best_v = val; best_i = v; }\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) {\n"
+"        part_val[wg] = best_v;\n"
+"        part_id[wg] = best_i;\n"
+"        part_bad[wg] = bad;\n"
+"    }\n"
+"}\n"
+"\n"
+"__kernel void ikc_lm_reduce_final(__global const float *part_val,\n"
+"                                  __global const uint *part_id,\n"
+"                                  __global const uint *part_bad,\n"
+"                                  uint n_groups, __global uint *lm_out) {\n"
+"    __local float lval[64];\n"
+"    __local uint lidx[64], lbad[64];\n"
+"    const uint lid = get_local_id(0);\n"
+"    float bv = as_float(0xff800000u);\n"
+"    uint bi = 0xffffffffu, bad = 0u;\n"
+"    for (uint g = lid; g < n_groups; g += 64u) {\n"
+"        float val = part_val[g];\n"
+"        uint id = part_id[g];\n"
+"        if (part_bad[g] || !isfinite(val)) bad = 1u;\n"
+"        if (id != 0xffffffffu && isfinite(val)) {\n"
+"            if (val > bv || (val == bv && id < bi)) { bv = val; bi = id; }\n"
+"        }\n"
+"    }\n"
+"    lval[lid] = bv;\n"
+"    lidx[lid] = bi;\n"
+"    lbad[lid] = bad;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"        if (lid < s) {\n"
+"            uint other_id = lidx[lid + s];\n"
+"            float other_v = lval[lid + s];\n"
+"            if (other_id != 0xffffffffu && isfinite(other_v) &&\n"
+"                (lidx[lid] == 0xffffffffu || other_v > lval[lid] ||\n"
+"                 (other_v == lval[lid] && other_id < lidx[lid]))) {\n"
+"                lval[lid] = other_v;\n"
+"                lidx[lid] = other_id;\n"
+"            }\n"
+"            lbad[lid] |= lbad[lid + s];\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    if (lid == 0u) {\n"
+"        uint bad_in = lm_out[2];\n"
+"        uint best_i = lidx[0];\n"
+"        float best_v = lval[0];\n"
+"        uint fail = (bad_in != 0u ? 1u : 0u) | (lbad[0] != 0u ? 1u : 0u) |\n"
+"                    (best_i == 0xffffffffu ? 1u : 0u);\n"
+"        lm_out[0] = fail ? 0u : best_i;\n"
+"        lm_out[1] = fail ? 0u : as_uint(best_v);\n"
+"        lm_out[2] = fail;\n"
+"    }\n"
 "}\n";
 
 static ArcStatus build_failure(Object *dev, cl_int rc) {
@@ -1006,7 +1256,8 @@ static ArcStatus build_failure(Object *dev, cl_int rc) {
     }
     snprintf(msg, sizeof(msg), "clBuildProgram failed (%d): %.950s", rc, log ? log : "");
     free(log);
-    dispose(dev);
+    if (dispose(dev)) g_quarantined = 1;
+    if (g_quarantined) FAIL(ARC_DRIVER, msg);
     FAIL(ARC_KERNEL, msg);
 }
 
@@ -1016,7 +1267,8 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_tf_residual_add", "ikc_real_matvec_q8_0", "ikc_real_matvec_f16", "ikc_real_matvec_f32",
     "ikc_real_add_bias", "ikc_real_rmsnorm", "ikc_real_rope",
     "ikc_real_matvec_q5_0", "ikc_real_matvec_q5_1", "ikc_real_matvec_q4_k",
-    "ikc_real_matvec_q6_k", "ikc_real_qk_norm"
+    "ikc_real_matvec_q6_k", "ikc_real_qk_norm",
+    "ikc_lm_rmsnorm", "ikc_lm_argmax", "ikc_lm_reduce_final"
 };
 
 static ArcStatus open_device(uint32_t index, ArcDevice *out) {
@@ -1027,6 +1279,7 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     uint32_t ki;
     LOCK();
     REQUIRE(out);
+    if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
     st = enumerate();
     if (st != ARC_OK) return st;
     REQUIRE(index < device_count);
@@ -1165,7 +1418,15 @@ static ArcStatus record(Object *s, Object *e, cl_event ev) {
     cl_int rc = cl.Flush(s->queue);
     if (e->event) {
         cl_int prev = cl.ReleaseEvent(e->event);
-        if (!rc) rc = prev;
+        if (prev != CL_SUCCESS) {
+            g_quarantined = 1;
+            if (ev) {
+                cl_int rel = cl.ReleaseEvent(ev);
+                if (rel != CL_SUCCESS)
+                    FAIL(ARC_DRIVER, "previous and new OpenCL event releases failed; backend quarantined");
+            }
+            FAIL(ARC_DRIVER, "previous OpenCL event release failed; backend quarantined");
+        }
     }
     e->event = ev;
     e->waited_ns = 0;
@@ -1198,10 +1459,11 @@ static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
     DONE();
 }
 
-static uint64_t monotonic_ns(void) {
+static int monotonic_ns_checked(uint64_t *out) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    *out = (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+    return 1;
 }
 
 /* Optional host timing for the live test. V1 has no callback between a
@@ -1217,28 +1479,41 @@ ARCANE_BACKEND_EXPORT uint64_t arcane_ikc_opencl_event_wait_ns(ArcEvent event) {
 }
 
 static ArcStatus wait_for(cl_event ev, uint64_t timeout_ns) {
-    uint64_t start = monotonic_ns();
+    uint64_t start = 0, now = 0;
     if (timeout_ns == UINT64_MAX) return cl.WaitForEvents(1, &ev) ? ARC_DRIVER : ARC_OK;
+    if (!monotonic_ns_checked(&start)) {
+        g_quarantined = 1;
+        return ARC_DRIVER;
+    }
     for (;;) {
         cl_int state;
         if (cl.GetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(state), &state, NULL) ||
             state < 0) return ARC_DRIVER;
         if (state == CL_COMPLETE) return ARC_OK;
-        if (monotonic_ns() - start >= timeout_ns) return ARC_TIMEOUT;
-        if (monotonic_ns() - start > 100000) nanosleep(&(struct timespec){0, 20000}, NULL);
+        if (!monotonic_ns_checked(&now)) {
+            g_quarantined = 1;
+            return ARC_DRIVER;
+        }
+        if (now - start >= timeout_ns) return ARC_TIMEOUT;
+        if (now - start > 100000) nanosleep(&(struct timespec){0, 20000}, NULL);
     }
 }
 
 static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
     Object *e;
     ArcStatus st;
+    uint64_t done_ns = 0;
     LOCK();
     e = lookup(event, OBJ_EVENT);
     REQUIRE(e && e->event);
     st = wait_for(e->event, timeout_ns);
     if (st == ARC_TIMEOUT) FAIL(st, "event wait timed out");
     if (st != ARC_OK) FAIL(st, "event wait failed");
-    e->waited_ns = monotonic_ns();
+    if (!monotonic_ns_checked(&done_ns)) {
+        g_quarantined = 1;
+        FAIL(ARC_DRIVER, "clock_gettime failed after event wait; backend quarantined");
+    }
+    e->waited_ns = done_ns;
     DONE();
 }
 
@@ -1563,6 +1838,8 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
         if (!ikc_real_manifest_header_valid(&rm, d->layer_begin, d->layer_end, d->hidden,
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
+        if (!ikc_real_opt_lm_head_valid(&rm))
+            FAIL(ARC_INVALID, "invalid IKRW output_norm/lm_head pair");
         if (rm.layers) {
             if (rm.layer_count != (uint64_t)count ||
                 !valid_host_range(rm.layers, (uint64_t)count * sizeof(IkcRealLayerDesc)))
@@ -1640,6 +1917,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     IkcRealWeightManifest rm;
     LOCK();
     REQUIRE(out && args && args->struct_size == sizeof(*args));
+    if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
     d = args->desc;
     pool = lookup(args->kv_pool, OBJ_POOL);
     REQUIRE(pool && pool->owner->id == dev && d && d->struct_size == sizeof(*d));
@@ -1677,14 +1955,28 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
 
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
-        uint32_t max_dim = ffn > H ? ffn : H, j;
-        uint64_t wbytes = 0, scr_one, scr_total, total_all;
+        uint32_t max_dim = ffn > H ? ffn : H, j, lm_groups = 0;
+        uint64_t wbytes = 0, scr_one, scr_total, total_all, lm_extra = 0;
+        if (!ikc_real_opt_lm_head_valid(&rm))
+            FAIL(ARC_INVALID, "invalid IKRW output_norm/lm_head pair");
         if (pool->mode != IKC_STAGE_MODE_REAL_TF || pool->layout != IKC_REAL_LAYOUT_TAG ||
             pool->seed != 0u || pool->ffn_dim != ffn)
             FAIL(ARC_INVALID, "IKRW pool mode/layout/ffn_dim mismatch");
         if (!rm.layers || rm.layer_count != (uint64_t)count ||
             !valid_host_range(rm.layers, (uint64_t)count * sizeof(IkcRealLayerDesc)))
             FAIL(ARC_INVALID, "IKRW stage requires layer_count == stage layer count");
+        if (rm.lm_head.data) {
+            uint64_t lx, lpv;
+            if (!valid_host_range(rm.output_norm.data, rm.output_norm.bytes) ||
+                !valid_host_range(rm.lm_head.data, rm.lm_head.bytes))
+                FAIL(ARC_INVALID, "IKRW lm_head host range invalid");
+            lm_groups = rm.lm_head.rows < 2048u ? rm.lm_head.rows : 2048u;
+            lx = (uint64_t)H * (uint64_t)sizeof(float);
+            lpv = (uint64_t)lm_groups * (uint64_t)sizeof(float);
+            if (rm.lm_head.bytes > UINT64_MAX - rm.output_norm.bytes - lx - 3u * lpv - 12u)
+                FAIL(ARC_OOM, "IKRW lm_head byte overflow");
+            lm_extra = rm.output_norm.bytes + rm.lm_head.bytes + lx + 3u * lpv + 12u;
+        }
         for (i = 0; i < count; ++i) {
             const IkcRealLayerDesc *L = &rm.layers[i];
             if (!real_layer_valid(L, H, kv_dim, ffn, d->head_dim) || !real_layer_host_ranges_valid(L))
@@ -1700,9 +1992,10 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         scr_one = (uint64_t)d->max_rows * max_dim * (uint64_t)sizeof(float);
         if (scr_one > SIZE_MAX / 7u) FAIL(ARC_OOM, "IKRW scratch overflow");
         scr_total = scr_one * 7u;
-        if (wbytes > UINT64_MAX - scr_total || wbytes + scr_total > SIZE_MAX)
+        if (wbytes > UINT64_MAX - scr_total || lm_extra > UINT64_MAX - wbytes - scr_total ||
+            wbytes + scr_total + lm_extra > SIZE_MAX)
             FAIL(ARC_OOM, "IKRW stage byte total overflow");
-        total_all = wbytes + scr_total;
+        total_all = wbytes + scr_total + lm_extra;
         if (total_all > left) FAIL(ARC_OOM, "insufficient VRAM for IKRW weights and scratch");
 
         o = new_object(OBJ_STAGE, owner);
@@ -1724,7 +2017,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         o->scratch = calloc(7u, sizeof(cl_mem));
         o->real_layers = calloc((size_t)count, sizeof(IkcRealLayerDesc));
         if (!o->layers || !o->scratch || !o->real_layers) {
-            dispose(o);
+            if (dispose(o)) g_quarantined = 1;
             FAIL(ARC_OOM, "IKRW stage arrays allocation failed");
         }
         /* Upload weights/norms first, then scratch, so dispose releases in strict reverse order. */
@@ -1750,6 +2043,31 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
             cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)scr_one, NULL, &rc);
             if (cm) o->scratch[o->scratch_count++] = cm;
             if (rc || !cm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW scratch");
+        }
+        if (rm.lm_head.data) {
+            /* Created after layers and scratch; dispose() releases these first in reverse order. */
+            o->lm_onorm = cl.CreateBuffer(owner->context,
+                                          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                          (size_t)rm.output_norm.bytes, (void *)rm.output_norm.data, &rc);
+            if (rc || !o->lm_onorm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW output_norm");
+            o->lm_head_w = cl.CreateBuffer(owner->context,
+                                           CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                           (size_t)rm.lm_head.bytes, (void *)rm.lm_head.data, &rc);
+            if (rc || !o->lm_head_w) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload IKRW lm_head");
+            o->lm_xn = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)H * sizeof(float), NULL, &rc);
+            if (rc || !o->lm_xn) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_xn");
+            o->lm_part_val = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)lm_groups * sizeof(float), NULL, &rc);
+            if (rc || !o->lm_part_val) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_part_val");
+            o->lm_part_id = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)lm_groups * sizeof(uint32_t), NULL, &rc);
+            if (rc || !o->lm_part_id) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_part_id");
+            o->lm_part_bad = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)lm_groups * sizeof(uint32_t), NULL, &rc);
+            if (rc || !o->lm_part_bad) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_part_bad");
+            o->lm_out = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, 12u, NULL, &rc);
+            if (rc || !o->lm_out) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW lm_out");
+            o->vocab_size = rm.lm_head.rows;
+            o->lm_groups = lm_groups;
+            o->lm_head_type = rm.lm_head.ggml_type;
+            o->has_lm_head = 1u;
         }
         *out = o->id;
         DONE();
@@ -1796,13 +2114,13 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         o->layers = calloc((size_t)count * IKC_TF_M_COUNT, sizeof(cl_mem));
         o->norms = calloc((size_t)count * 2u, sizeof(cl_mem));
         o->scratch = calloc(7u, sizeof(cl_mem));
-        if (!o->layers || !o->norms || !o->scratch) { dispose(o); FAIL(ARC_OOM, "stage arrays allocation failed"); }
+        if (!o->layers || !o->norms || !o->scratch) { if (dispose(o)) g_quarantined = 1; FAIL(ARC_OOM, "stage arrays allocation failed"); }
 
         host_w = (uint8_t *)malloc(max_mat_bytes);
         host_norms = (float *)malloc(norms_total);
         if (!host_w || !host_norms) {
             free(host_w); free(host_norms);
-            dispose(o);
+            if (dispose(o)) g_quarantined = 1;
             FAIL(ARC_OOM, "host Transformer fixture allocation failed");
         }
         for (i = 0; i < count; ++i) {
@@ -1820,7 +2138,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                 cl_mem cm;
                 if (!fill_tf_mat_into(host_w, layout, n_out, d->hidden, gl, TF_MAT_ROLES_OCL[m], seed)) {
                     free(host_w); free(host_norms);
-                    dispose(o);
+                    if (dispose(o)) g_quarantined = 1;
                     FAIL(ARC_OOM, "Transformer weight fixture generation failed");
                 }
                 cm = cl.CreateBuffer(owner->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
@@ -1868,7 +2186,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     o->pool = pool;
     o->bytes = scratch + (uint64_t)layer_bytes * count;
     o->layers = calloc(count, sizeof(*o->layers));
-    if (!o->layers) { dispose(o); FAIL(ARC_OOM, "stage layer table allocation failed"); }
+    if (!o->layers) { if (dispose(o)) g_quarantined = 1; FAIL(ARC_OOM, "stage layer table allocation failed"); }
     o->mem = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, (size_t)scratch, NULL, &rc);
     if (rc || !o->mem) return discard(o, rc, "create stage scratch");
     for (i = 0; i < count; ++i) {
@@ -1880,7 +2198,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                : build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes));
         if (!packed || bytes != layer_bytes) {
             free(packed);
-            dispose(o);
+            if (dispose(o)) g_quarantined = 1;
             FAIL(ARC_OOM, "stage weight generation failed");
         }
         o->layers[i] = cl.CreateBuffer(owner->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
@@ -2292,9 +2610,198 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     return record(s, e, ev);
 }
 
+static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, uint32_t rows,
+                                       ArcStream stream, ArcEvent done,
+                                       uint32_t *best_id_out, float *best_logit_out) {
+    Object *o, *b, *s, *e;
+    uint32_t H, best_id, bad_flag;
+    float best_logit;
+    cl_kernel kern;
+    cl_event ev = NULL, read_ev = NULL;
+    cl_command_queue q;
+    cl_int rc = CL_SUCCESS, status = -1, rel_rc;
+    struct timespec start_ts, now_ts, nap_ts;
+    uint64_t deadline_ns;
+    LOCK();
+    if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
+    o = lookup(stage, OBJ_STAGE);
+    b = lookup(activations, OBJ_BUFFER);
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(done, OBJ_EVENT);
+    REQUIRE(o && b && s && e);
+    if (o->in_flight_quarantined) FAIL(ARC_TIMEOUT, "stage quarantined");
+    if (o->lm_busy) FAIL(ARC_DRIVER, "lm_head already in flight for stage");
+    REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
+    REQUIRE(o->mode == IKC_STAGE_MODE_REAL_TF && o->has_lm_head);
+    REQUIRE(o->desc.wire_dtype == ARC_DT_FP32);
+    REQUIRE(rows >= 1u && rows <= o->desc.max_rows);
+    REQUIRE(best_id_out && best_logit_out &&
+            valid_host_range(best_id_out, sizeof(uint32_t)) &&
+            valid_host_range(best_logit_out, sizeof(float)));
+    H = o->desc.hidden;
+    REQUIRE((uint64_t)rows * (uint64_t)H <= b->bytes / sizeof(float));
+    q = s->queue;
+
+    {
+        cl_mem x = b->mem, wn = o->lm_onorm, xn = o->lm_xn, lout = o->lm_out;
+        cl_mem ww = o->lm_head_w, pv = o->lm_part_val, pi = o->lm_part_id, pb = o->lm_part_bad;
+        const cl_uint h_u = H, rows_u = rows, type_u = o->lm_head_type;
+        const cl_uint vocab_u = o->vocab_size, ngroups_u = o->lm_groups;
+        const float eps_f = o->rms_eps;
+        size_t g1[1] = {64u}, l1[1] = {64u};
+        size_t g2[2] = {64u, (size_t)o->lm_groups}, l2[2] = {64u, 1u};
+#define LMKARG(k, i, val) do { if (!rc) rc = cl.SetKernelArg((k), (cl_uint)(i), sizeof(val), &(val)); } while (0)
+        kern = o->owner->kernels[K_LM_RMSNORM];
+        LMKARG(kern, 0, x); LMKARG(kern, 1, wn); LMKARG(kern, 2, xn);
+        LMKARG(kern, 3, h_u); LMKARG(kern, 4, rows_u); LMKARG(kern, 5, eps_f); LMKARG(kern, 6, lout);
+        if (!rc) rc = cl.EnqueueNDRangeKernel(q, kern, 1, NULL, g1, l1, 0, NULL, NULL);
+
+        kern = o->owner->kernels[K_LM_ARGMAX];
+        LMKARG(kern, 0, ww); LMKARG(kern, 1, xn); LMKARG(kern, 2, type_u);
+        LMKARG(kern, 3, vocab_u); LMKARG(kern, 4, h_u); LMKARG(kern, 5, ngroups_u);
+        LMKARG(kern, 6, pv); LMKARG(kern, 7, pi); LMKARG(kern, 8, pb);
+        if (!rc) rc = cl.EnqueueNDRangeKernel(q, kern, 2, NULL, g2, l2, 0, NULL, NULL);
+
+        kern = o->owner->kernels[K_LM_REDUCE_FINAL];
+        LMKARG(kern, 0, pv); LMKARG(kern, 1, pi); LMKARG(kern, 2, pb);
+        LMKARG(kern, 3, ngroups_u); LMKARG(kern, 4, lout);
+        if (!rc) rc = cl.EnqueueNDRangeKernel(q, kern, 1, NULL, g1, l1, 0, NULL, NULL);
+#undef LMKARG
+
+        if (!rc)
+            rc = cl.EnqueueReadBuffer(q, lout, CL_FALSE, 0, sizeof(o->lm_out_host),
+                                      o->lm_out_host, 0, NULL, &read_ev);
+        if (!rc)
+            rc = cl.EnqueueMarkerWithWaitList(q, 0, NULL, &ev);
+        if (!rc) rc = cl.Flush(q);
+        if (!rc && !read_ev) rc = -1;
+        if (!rc && clock_gettime(CLOCK_MONOTONIC, &start_ts) != 0) {
+            g_quarantined = 1;
+            o->in_flight_quarantined = 1;
+            FAIL(ARC_DRIVER, "clock_gettime failed after lm_head enqueue; backend quarantined");
+        }
+        if (rc) {
+            if (read_ev && cl.ReleaseEvent(read_ev) != CL_SUCCESS) g_quarantined = 1;
+            if (ev && cl.ReleaseEvent(ev) != CL_SUCCESS) g_quarantined = 1;
+            if (g_quarantined) FAIL(ARC_DRIVER, "lm_head event release failed; backend quarantined");
+            if (rc == -1) FAIL(ARC_DRIVER, "lm_head submission returned null read_ev");
+            return driver_error(rc, "lm_head enqueue/flush");
+        }
+    }
+
+    deadline_ns = (uint64_t)start_ts.tv_sec * UINT64_C(1000000000) +
+                  (uint64_t)start_ts.tv_nsec + UINT64_C(120) * UINT64_C(1000000000);
+    nap_ts.tv_sec = 0;
+    nap_ts.tv_nsec = 100000L; /* 100us */
+    o->lm_busy = 1;
+    UNLOCK();
+
+    /* Poll outside the plugin mutex so unrelated host calls cannot deadlock
+     * behind a stalled GPU readback. read_ev/ev and all GPU buffers stay alive
+     * on quarantine because the GPU may still reference them. */
+    for (;;) {
+        rc = cl.GetEventInfo(read_ev, CL_EVENT_COMMAND_EXECUTION_STATUS,
+                             sizeof(status), &status, NULL);
+        if (rc != CL_SUCCESS || status < 0) {
+            LOCK();
+            g_quarantined = 1;
+            o->in_flight_quarantined = 1;
+            FAIL(ARC_DRIVER, "lm_head readback event reported driver failure");
+        }
+        if (status == CL_COMPLETE) break;
+        if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0) {
+            LOCK();
+            g_quarantined = 1;
+            o->in_flight_quarantined = 1;
+            FAIL(ARC_DRIVER, "clock_gettime failed during lm_head poll; backend quarantined");
+        }
+        {
+            uint64_t now_ns = (uint64_t)now_ts.tv_sec * UINT64_C(1000000000) +
+                              (uint64_t)now_ts.tv_nsec;
+            if (now_ns >= deadline_ns) {
+                LOCK();
+                g_quarantined = 1;
+                o->in_flight_quarantined = 1;
+                FAIL(ARC_TIMEOUT, "lm_head readback timed out; backend quarantined");
+            }
+        }
+        nanosleep(&nap_ts, NULL);
+    }
+
+    LOCK();
+    o->lm_busy = 0;
+    rel_rc = cl.ReleaseEvent(read_ev);
+    if (rel_rc != CL_SUCCESS) {
+        g_quarantined = 1;
+        FAIL(ARC_DRIVER, "lm_head read_ev release failed");
+    }
+
+    best_id = o->lm_out_host[0];
+    memcpy(&best_logit, &o->lm_out_host[1], sizeof(best_logit));
+    bad_flag = o->lm_out_host[2];
+    if (bad_flag != 0u || !isfinite(best_logit) || best_id >= o->vocab_size) {
+        if (ev) {
+            cl_int erc = cl.ReleaseEvent(ev);
+            if (erc != CL_SUCCESS) {
+                g_quarantined = 1;
+                FAIL(ARC_DRIVER, "lm_head event release failed; backend quarantined");
+            }
+        }
+        FAIL(ARC_INVALID, "nonfinite activation or logit");
+    }
+    *best_id_out = best_id;
+    *best_logit_out = best_logit;
+    return record(s, e, ev);
+}
+
+/* Plain status return (never touches g_lock or calls driver_error/FAIL):
+ *   0 = supported, 1 = measured insufficient limits, 2 = driver/quarantine error. */
+static int lm_head_device_supported(const Object *owner, const char **err_out) {
+    static const unsigned lm_kernels[3] = {
+        K_LM_RMSNORM, K_LM_ARGMAX, K_LM_REDUCE_FINAL
+    };
+    size_t max_wg = 0, kwg = 0;
+    cl_ulong local_mem = 0;
+    unsigned i;
+    cl_int rc;
+    if (!owner || !owner->gpu || g_quarantined) {
+        if (err_out) *err_out = "backend quarantined or invalid device for lm_head_v1 query";
+        return 2;
+    }
+    rc = cl.GetDeviceInfo(owner->gpu->id, CL_DEVICE_MAX_WORK_GROUP_SIZE,
+                          sizeof(max_wg), &max_wg, NULL);
+    if (rc != CL_SUCCESS) {
+        if (err_out) *err_out = "clGetDeviceInfo(MAX_WORK_GROUP_SIZE) failed";
+        return 2;
+    }
+    if (max_wg < 64u) return 1;
+    /* 64 * 12 == 768 B, covering ikc_lm_reduce_final's lval+lidx+lbad arrays. */
+    rc = cl.GetDeviceInfo(owner->gpu->id, CL_DEVICE_LOCAL_MEM_SIZE,
+                          sizeof(local_mem), &local_mem, NULL);
+    if (rc != CL_SUCCESS) {
+        if (err_out) *err_out = "clGetDeviceInfo(LOCAL_MEM_SIZE) failed";
+        return 2;
+    }
+    if (local_mem < (cl_ulong)(64u * 12u)) return 1;
+    for (i = 0; i < 3u; ++i) {
+        kwg = 0;
+        rc = cl.GetKernelWorkGroupInfo(owner->kernels[lm_kernels[i]], owner->gpu->id,
+                                       CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, NULL);
+        if (rc != CL_SUCCESS) {
+            if (err_out) *err_out = "clGetKernelWorkGroupInfo(WORK_GROUP_SIZE) failed";
+            return 2;
+        }
+        if (kwg < 64u) return 1;
+    }
+    return 0;
+}
+
 static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *bytes) {
     static const ArcKvSnapshotV1 snapshots = {
         sizeof(ArcKvSnapshotV1), ARCANE_BACKEND_ABI_V1, snap_bytes, snap_save, snap_restore
+    };
+    static const IkcLmHeadV1 lm_heads = {
+        sizeof(IkcLmHeadV1), ARCANE_BACKEND_ABI_V1, lm_head_argmax_opencl
     };
     Object *owner;
     static const uint64_t caps = CAPS;
@@ -2310,6 +2817,16 @@ static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *by
     else if (strcmp(key, "capability_flags") == 0) { src = &caps; n = sizeof(caps); }
     else if (strcmp(key, "supported_layouts_mask") == 0) { src = &layouts; n = sizeof(layouts); }
     else if (strcmp(key, "kv_snapshot_v1") == 0) { src = &snapshots; n = sizeof(snapshots); }
+    else if (strcmp(key, IKC_LM_HEAD_CAP_KEY) == 0) {
+        const char *qerr = "lm_head_v1 device capability query failed";
+        int sup = lm_head_device_supported(owner, &qerr);
+        if (sup == 1)
+            FAIL(ARC_UNSUPPORTED, "device does not meet lm_head_v1 workgroup/local memory requirements");
+        if (sup != 0)
+            FAIL(ARC_DRIVER, qerr);
+        src = &lm_heads;
+        n = sizeof(lm_heads);
+    }
     else FAIL(ARC_UNSUPPORTED, "unknown capability key");
     if (value && *bytes < n) {
         *bytes = n;

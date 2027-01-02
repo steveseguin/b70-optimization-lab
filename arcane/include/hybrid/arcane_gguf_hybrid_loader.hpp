@@ -4,6 +4,7 @@
 // host embedding / final RMSNorm / parallel Q8_0-F16-F32-Q4_K-Q6_K lm_head argmax.
 // Requires -Iarcane/plugins/hybrid for ikc_real_weights_common.h and Q4_K/Q6_K helpers.
 
+#include "arcane_backend_abi.h"
 #include "ikc_real_weights_common.h"
 #include "ikc_q4_k_common.h"
 #include "ikc_q6_k_common.h"
@@ -340,13 +341,16 @@ public:
     const IkcRealTensorDesc& lm_head() const { return lm_head_; }
     const std::vector<IkcRealLayerDesc>& layers() const { return layers_; }
 
-    ModelProfile build_model_profile(uint32_t ctx_tokens) const {
+    ModelProfile build_model_profile(uint32_t ctx_tokens, bool include_lm_head_on_last = true) const {
         ModelProfile m;
         m.model_name = model_name_.empty() ? arch_ : model_name_;
         m.hidden_size = hidden_;
         m.vocab_size = vocab_size_;
-        m.embedding_bytes = token_embd_.bytes;
-        m.lm_head_bytes = lm_head_.bytes;
+        m.embedding_bytes = 0;
+        m.lm_head_bytes = include_lm_head_on_last
+            ? (lm_head_.bytes + output_norm_.bytes + static_cast<uint64_t>(hidden_) * 4u +
+               static_cast<uint64_t>(std::min<uint32_t>(vocab_size_, 2048u)) * 12u + 12u)
+            : 0;
         m.kv_overhead_bytes = 0;
         m.scratch_bytes = 16ULL * kPlannerMiB;
         m.default_ctx_tokens = ctx_tokens ? ctx_tokens : 4096u;
@@ -381,12 +385,26 @@ public:
     }
 
     IkcRealWeightManifest build_stage_manifest(uint32_t layer_begin, uint32_t layer_end,
-                                               std::vector<IkcRealLayerDesc>& storage) const {
+                                               std::vector<IkcRealLayerDesc>& storage,
+                                               bool include_lm_head = false) const {
+        if (include_lm_head && layer_end != n_layers_)
+            throw std::invalid_argument("build_stage_manifest: lm_head only allowed on final layer range");
         if (!(layer_begin < layer_end) || layer_end > n_layers_)
             throw std::out_of_range("build_stage_manifest: invalid layer range");
         storage.assign(layers_.begin() + layer_begin, layers_.begin() + layer_end);
         IkcRealWeightManifest m{};
         fill_manifest_header(m);
+#ifdef IKC_LM_HEAD_CAP_KEY
+        if (include_lm_head) {
+            m.output_norm = output_norm_;
+            m.lm_head = lm_head_;
+        } else {
+            m.output_norm = IkcRealTensorDesc{};
+            m.lm_head = IkcRealTensorDesc{};
+        }
+#else
+        (void)include_lm_head;
+#endif
         m.layers = storage.data();
         m.layer_count = storage.size();
         return m;
@@ -421,15 +439,38 @@ public:
 
     void final_rmsnorm(float* x) const {
         if (!x) throw std::invalid_argument("final_rmsnorm: null x");
-        float ms = 0.0f;
-        for (uint32_t i = 0; i < hidden_; ++i) ms += x[i] * x[i];
-        ms = ms / static_cast<float>(hidden_);
-        const float inv = 1.0f / std::sqrt(ms + rms_eps_);
-        const float* w = static_cast<const float*>(output_norm_.data);
+        const uint8_t* wbytes = static_cast<const uint8_t*>(output_norm_.data);
+        if (!wbytes) throw std::runtime_error("final_rmsnorm: null output_norm data");
+        for (uint32_t i = 0; i < hidden_; ++i) {
+            if (!std::isfinite(x[i]))
+                throw std::runtime_error("final_rmsnorm: nonfinite input x[" + std::to_string(i) + "]");
+        }
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < hidden_; ++i) {
+            sum += x[i] * x[i];
+            if (!std::isfinite(sum))
+                throw std::runtime_error("final_rmsnorm: nonfinite sum");
+        }
+        if (!std::isfinite(sum))
+            throw std::runtime_error("final_rmsnorm: nonfinite reduced sum");
+        const float mean = sum / static_cast<float>(hidden_);
+        if (!std::isfinite(mean))
+            throw std::runtime_error("final_rmsnorm: nonfinite mean");
+        const float denom = mean + rms_eps_;
+        if (!std::isfinite(denom))
+            throw std::runtime_error("final_rmsnorm: nonfinite denom");
+        const float inv = 1.0f / std::sqrt(denom);
+        if (!std::isfinite(inv) || !(inv > 0.0f))
+            throw std::runtime_error("final_rmsnorm: nonfinite or non-positive inv");
         for (uint32_t i = 0; i < hidden_; ++i) {
             float wi;
-            std::memcpy(&wi, reinterpret_cast<const uint8_t*>(w) + i * 4, 4);
-            x[i] = x[i] * inv * wi;
+            std::memcpy(&wi, wbytes + i * 4, 4);
+            if (!std::isfinite(wi))
+                throw std::runtime_error("final_rmsnorm: nonfinite output_norm[" + std::to_string(i) + "]");
+            const float out = x[i] * inv * wi;
+            if (!std::isfinite(out))
+                throw std::runtime_error("final_rmsnorm: nonfinite output at " + std::to_string(i));
+            x[i] = out;
         }
     }
 
@@ -445,7 +486,17 @@ public:
             return fail("lm_head_argmax: incompatible lm_head shape");
         for (uint32_t i = 0; i < hidden_; ++i) {
             if (!std::isfinite(x[i]))
-                return fail("lm_head_argmax: nonfinite input activation at column " + std::to_string(i));
+                return fail("lm_head_argmax: nonfinite input activation at column " +
+                            std::to_string(i));
+        }
+        const uint8_t* norm_w = static_cast<const uint8_t*>(output_norm_.data);
+        if (!norm_w) return fail("lm_head_argmax: null output_norm data");
+        for (uint32_t i = 0; i < hidden_; ++i) {
+            float wi;
+            std::memcpy(&wi, norm_w + i * 4, 4);
+            if (!std::isfinite(wi))
+                return fail("lm_head_argmax: nonfinite output_norm[" +
+                            std::to_string(i) + "]");
         }
 
         std::vector<float> logits(vocab_size_);
@@ -554,6 +605,26 @@ public:
     std::string format_chatml(const std::string& user_prompt) const {
         return "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
                "<|im_start|>user\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n";
+    }
+    std::string format_chatml_messages(const std::vector<std::pair<std::string, std::string>>& msgs) const {
+        bool has_system = false;
+        for (const auto& kv : msgs) {
+            if (kv.first != "system" && kv.first != "user" && kv.first != "assistant")
+                throw std::invalid_argument("format_chatml_messages: unsupported role: " + kv.first);
+            if (kv.first == "system") has_system = true;
+        }
+        std::string out;
+        if (!has_system)
+            out += "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
+        for (const auto& kv : msgs) {
+            out += "<|im_start|>";
+            out += kv.first;
+            out.push_back('\n');
+            out += kv.second;
+            out += "<|im_end|>\n";
+        }
+        out += "<|im_start|>assistant\n";
+        return out;
     }
 
 private:

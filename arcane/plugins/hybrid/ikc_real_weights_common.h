@@ -3,7 +3,8 @@
  * Hybrid Phase 3A real GGUF weight execution (IKRW mode 2).
  *
  * Pure C99 and C++ compatible; depends only on <stddef.h>, <stdint.h>,
- * <string.h>. Finiteness checks use IEEE-754 bit inspection only.
+ * <string.h>, and "arcane_backend_abi.h". Finiteness checks use IEEE-754
+ * bit inspection only.
  */
 #ifndef IKC_REAL_WEIGHTS_COMMON_H
 #define IKC_REAL_WEIGHTS_COMMON_H
@@ -11,13 +12,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "arcane_backend_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define IKC_REAL_MANIFEST_MAGIC   UINT32_C(0x57524B49) /* "IKRW" */
-#define IKC_REAL_MANIFEST_VERSION UINT32_C(2)
+#define IKC_REAL_MANIFEST_VERSION UINT32_C(3)
 #define IKC_STAGE_MODE_REAL_TF    UINT32_C(2)
 #define IKC_REAL_LAYOUT_TAG       UINT32_C(0x5245414C) /* "REAL" */
 
@@ -61,7 +63,7 @@ typedef struct IkcRealLayerDesc {
 typedef struct IkcRealWeightManifest {
     uint32_t struct_size;
     uint32_t magic;       /* IKC_REAL_MANIFEST_MAGIC */
-    uint32_t version;     /* IKC_REAL_MANIFEST_VERSION */
+    uint32_t version;     /* IKC_REAL_MANIFEST_VERSION == 3 */
     uint32_t flags;       /* bitmask of IKC_REAL_FLAG_* */
     uint32_t n_layers;    /* total model layers */
     uint32_t hidden;
@@ -73,7 +75,29 @@ typedef struct IkcRealWeightManifest {
     float rope_theta;
     const IkcRealLayerDesc *layers; /* array of layer_count entries for [layer_begin, layer_end) */
     uint64_t layer_count;
+    IkcRealTensorDesc output_norm;  /* optional F32 [hidden], or data=NULL,bytes=0 */
+    IkcRealTensorDesc lm_head;      /* optional [vocab_size, hidden] (F32/F16/Q5_0/Q5_1/Q8_0/Q4_K/Q6_K), or data=NULL,bytes=0 */
 } IkcRealWeightManifest;
+
+#define IKC_LM_HEAD_CAP_KEY "lm_head_v1"
+
+/* lm_head_v1 accumulation & tie-breaking contract:
+ * - GPU plugins (OpenCL/CUDA/HIP) use 64-lane parallel FP32 dot-product
+ *   reduction inside lm_head_v1 kernels (note: CUDA/HIP stage_forward matvecs
+ *   use sequential F32; this 64-lane contract applies to LM reduction only).
+ *   It is not guaranteed bit-identical to sequential scalar FP32 on
+ *   ill-conditioned cancellation ties, while guaranteeing deterministic
+ *   lowest-ID tie-breaking and strict nonfinite rejection.
+ * - The CPU plugin lm_head_v1 implementation uses the exact same sequential
+ *   accumulation order as host fallback lm_head_argmax() across all 7 GGML
+ *   types (bit-identical). */
+typedef struct IkcLmHeadV1 {
+    uint32_t struct_size;
+    uint32_t abi_version; /* ARCANE_BACKEND_ABI_V1 */
+    ArcStatus (*argmax)(ArcStage stage, ArcBuffer activations, uint32_t rows,
+                        ArcStream stream, ArcEvent done,
+                        uint32_t *best_id_out, float *best_logit_out);
+} IkcLmHeadV1;
 
 /* Row byte size for supported GGML types; checks block alignment and overflow. */
 static inline int ikc_real_row_bytes(uint32_t ggml_type, uint32_t cols, size_t *out) {
@@ -154,6 +178,30 @@ static inline int ikc_real_opt_bias_valid(const IkcRealTensorDesc *t, uint32_t l
 
 static inline int ikc_real_opt_norm_valid(const IkcRealTensorDesc *t, uint32_t len) {
     return ikc_real_opt_bias_valid(t, len);
+}
+
+/* Optional paired output_norm + lm_head: either both absent (NULL, 0 bytes) or
+ * both present and valid (strict F32 norm, supported quantized/F32/F16 lm_head). */
+static inline int ikc_real_opt_lm_head_valid(const IkcRealWeightManifest *m) {
+    size_t rb = 0;
+    int on_absent, lm_absent;
+    if (!m || m->hidden == 0u) return 0;
+    on_absent = (m->output_norm.data == NULL && m->output_norm.bytes == 0u);
+    lm_absent = (m->lm_head.data == NULL && m->lm_head.bytes == 0u);
+    if (on_absent || lm_absent)
+        return on_absent && lm_absent &&
+               m->output_norm.reserved == 0u && m->lm_head.reserved == 0u;
+    if (!ikc_real_opt_norm_valid(&m->output_norm, m->hidden)) return 0;
+    if (!m->lm_head.data || m->lm_head.reserved != 0u) return 0;
+    if (m->lm_head.cols != m->hidden) return 0;
+    if (m->lm_head.rows == 0u || m->lm_head.rows > 1048576u) return 0;
+    if (m->lm_head.ggml_type != IKC_GGML_TYPE_F32 && m->lm_head.ggml_type != IKC_GGML_TYPE_F16 &&
+        m->lm_head.ggml_type != IKC_GGML_TYPE_Q5_0 && m->lm_head.ggml_type != IKC_GGML_TYPE_Q5_1 &&
+        m->lm_head.ggml_type != IKC_GGML_TYPE_Q8_0 && m->lm_head.ggml_type != IKC_GGML_TYPE_Q4_K &&
+        m->lm_head.ggml_type != IKC_GGML_TYPE_Q6_K) return 0;
+    if (!ikc_real_row_bytes(m->lm_head.ggml_type, m->lm_head.cols, &rb)) return 0;
+    if ((uint64_t)m->lm_head.rows > UINT64_MAX / (uint64_t)rb) return 0;
+    return m->lm_head.bytes == (uint64_t)m->lm_head.rows * (uint64_t)rb;
 }
 
 /* Exact binary16 -> binary32 conversion via IEEE-754 bit manipulation. */

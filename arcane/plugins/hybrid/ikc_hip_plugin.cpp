@@ -49,6 +49,9 @@
  * HIP/ROCm; it loads this .so with dlopen(RTLD_NOW | RTLD_LOCAL) and dlsym
  * "arcane_backend_get_v1".
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define ARCANE_BACKEND_BUILD_PLUGIN
 #include "arcane_backend_abi.h"
 #include "ikc_q8_0_planar.h"
@@ -58,6 +61,7 @@
 #include "ikc_real_weights_common.h"
 
 #include <hip/hip_runtime.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -115,6 +119,13 @@ typedef struct Object {
     uint32_t real_layer_count;
     uint32_t ffn_dim, n_heads, rope_neox, real_flags;
     float rms_eps, rope_theta;
+    IkcRealTensorDesc lm_output_norm; /* IKRW v3: optional device output_norm (data=NULL if absent) */
+    IkcRealTensorDesc lm_head_dev;    /* IKRW v3: optional device lm_head (data=NULL if absent) */
+    void *lm_xn, *lm_part_val, *lm_part_id, *lm_part_bad, *lm_out;
+    uint32_t *lm_out_host;            /* persistent pinned D2H staging: id, logit bits, bad */
+    hipEvent_t lm_read_ev;           /* stage-owned reusable disable-timing read event */
+    int in_flight_quarantined;        /* set on readback timeout/driver error */
+    uint32_t lm_g_count;              /* min(vocab_size, 2048), 0 when lm_head absent */
     ArcStageDesc desc;
     LayerPacked *layers;
     uint32_t layer_count;
@@ -126,6 +137,7 @@ typedef struct Object {
 } Object;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_quarantined; /* sticky: in-flight timeout or cleanup failure; caller skips dlclose */
 static Object *g_objects;
 static uint64_t g_next_token = UINT64_C(0x100000);
 static thread_local char g_error[256];
@@ -164,6 +176,7 @@ static ArcStatus status_for_hip(hipError_t rc) {
 }
 
 #define LOCK() ((void)pthread_mutex_lock(&g_lock))
+#define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
 #define FAIL(code, msg) return finish((code), (msg))
 #define DONE() return finish(ARC_OK, NULL)
 #define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
@@ -238,12 +251,34 @@ static hipError_t free_object(Object *o) {
     while (*link && *link != o) link = &(*link)->next;
     if (*link) *link = o->next;
 
+    if (g_quarantined || o->in_flight_quarantined) {
+        /* Quarantined: GPU work may still write in-flight buffers, events or
+         * streams. Retire only host bookkeeping and never free device/context
+         * resources until process exit (close paths return ARC_DRIVER so the
+         * host skips dlclose and unloads at process teardown). */
+        free(o->layers);
+        free(o->real_layers);
+        free(o);
+        g_quarantined = 1;
+        return hipSuccess;
+    }
+
     if (o->kind == OBJ_STAGE) {
         if (o->layers) {
             for (i = 0; i < o->layer_count; ++i)
                 if (o->layers[i].dev_packed) release(hipFree(o->layers[i].dev_packed));
             free(o->layers);
         }
+        /* IKRW v3 lm_head buffers are allocated after scratch: free in reverse. */
+        if (o->lm_read_ev) release(hipEventDestroy(o->lm_read_ev));
+        if (o->lm_out_host) release(hipHostFree(o->lm_out_host));
+        if (o->lm_out) release(hipFree(o->lm_out));
+        if (o->lm_part_bad) release(hipFree(o->lm_part_bad));
+        if (o->lm_part_id) release(hipFree(o->lm_part_id));
+        if (o->lm_part_val) release(hipFree(o->lm_part_val));
+        if (o->lm_xn) release(hipFree(o->lm_xn));
+        if (o->lm_output_norm.data) release(hipFree((void *)o->lm_output_norm.data));
+        if (o->lm_head_dev.data) release(hipFree((void *)o->lm_head_dev.data));
         if (o->scratch) release(hipFree(o->scratch));
         if (o->norms_dev) release(hipFree(o->norms_dev));
         if (o->real_layers) {
@@ -269,13 +304,16 @@ static hipError_t free_object(Object *o) {
         }
     }
     free(o);
+    if (first != hipSuccess) g_quarantined = 1;
     return first;
 }
 
 static ArcStatus release_object(Object *o) {
-    HIP_CHECK(hipSetDevice(o->dev_index));
-    hipError_t rc = free_object(o);
+    hipError_t rc;
+    if (!g_quarantined) HIP_CHECK(hipSetDevice(o->dev_index));
+    rc = free_object(o);
     if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "resource release", rc);
+    if (g_quarantined) FAIL(ARC_DRIVER, "plugin quarantined after cleanup");
     DONE();
 }
 
@@ -609,6 +647,247 @@ static __global__ void ikc_real_rmsnorm(
     inv = __fdiv_rn(1.0f, sqrtf(__fadd_rn(ms, eps)));
     for (k = 0; k < h; ++k)
         out[base + k] = __fmul_rn(__fmul_rn(x[base + k], inv), w[k]);
+}
+
+/* IEEE-754 binary32 finiteness check via exponent bits (rejects NaN and +-Inf). */
+static __device__ __forceinline__ int ikc_lm_nonfinite_f32(float v) {
+    return (__float_as_uint(v) & 0x7F800000u) == 0x7F800000u;
+}
+
+static __device__ __forceinline__ size_t ikc_lm_row_bytes_dev(uint32_t ggml_type, uint32_t hidden) {
+    switch (ggml_type) {
+    case IKC_GGML_TYPE_F32:   return (size_t)hidden * 4u;
+    case IKC_GGML_TYPE_F16:   return (size_t)hidden * 2u;
+    case IKC_GGML_TYPE_Q5_0:  return (size_t)(hidden / 32u) * 22u;
+    case IKC_GGML_TYPE_Q5_1:  return (size_t)(hidden / 32u) * 24u;
+    case IKC_GGML_TYPE_Q8_0:  return (size_t)(hidden / 32u) * 34u;
+    case IKC_GGML_TYPE_Q4_K:  return (size_t)(hidden / 256u) * 144u;
+    case IKC_GGML_TYPE_Q6_K:  return (size_t)(hidden / 256u) * 210u;
+    default:                  return 0u;
+    }
+}
+
+/* Non-FMA dequantization of a single GGML weight element at column k. */
+static __device__ __forceinline__ float ikc_lm_elem_dev(
+    const uint8_t *row_w, uint32_t ggml_type, uint32_t k) {
+    switch (ggml_type) {
+    case IKC_GGML_TYPE_F32:
+        return ((const float *)row_w)[k];
+    case IKC_GGML_TYPE_F16: {
+        uint16_t hb = (uint16_t)((uint16_t)row_w[2u * k] | ((uint16_t)row_w[2u * k + 1u] << 8));
+        return ikc_fp16_bits_to_f32(hb);
+    }
+    case IKC_GGML_TYPE_Q8_0: {
+        const uint8_t *blk = row_w + (size_t)(k / 32u) * 34u;
+        float d = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+        const int8_t *qs = (const int8_t *)(blk + 2u);
+        return __fmul_rn(d, (float)qs[k % 32u]);
+    }
+    case IKC_GGML_TYPE_Q5_0: {
+        const uint8_t *blk = row_w + (size_t)(k / 32u) * 22u;
+        const uint32_t j = k % 32u;
+        float d = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+        const uint32_t qh = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8) |
+                            ((uint32_t)blk[4] << 16) | ((uint32_t)blk[5] << 24);
+        const uint8_t *qs = blk + 6u;
+        uint32_t q;
+        if (j < 16u) q = (uint32_t)(qs[j] & 15u) | (((qh >> j) & 1u) << 4);
+        else q = (uint32_t)(qs[j - 16u] >> 4u) | (((qh >> (j)) & 1u) << 4);
+        return __fmul_rn(d, (float)((int)q - 16));
+    }
+    case IKC_GGML_TYPE_Q5_1: {
+        const uint8_t *blk = row_w + (size_t)(k / 32u) * 24u;
+        const uint32_t j = k % 32u;
+        float d = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+        float m = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8)));
+        const uint32_t qh = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) |
+                            ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+        const uint8_t *qs = blk + 8u;
+        uint32_t q;
+        if (j < 16u) q = (uint32_t)(qs[j] & 15u) | (((qh >> j) & 1u) << 4);
+        else q = (uint32_t)(qs[j - 16u] >> 4u) | (((qh >> (j)) & 1u) << 4);
+        return __fadd_rn(__fmul_rn(d, (float)q), m);
+    }
+    case IKC_GGML_TYPE_Q4_K: {
+        const uint8_t *blk = row_w + (size_t)(k / 256u) * 144u;
+        const uint32_t c = k % 256u, g = c / 32u, l = c % 32u;
+        const uint8_t *sc = blk + 4u;
+        const uint8_t *qs = blk + 16u;
+        float d = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+        float dmin = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8)));
+        uint32_t scale, mn, q;
+        float af, bf;
+        if (g < 4u) {
+            scale = sc[g] & 63u;
+            mn = sc[g + 4u] & 63u;
+        } else {
+            scale = (sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6) << 4);
+            mn = (sc[g + 4u] >> 4) | ((sc[g] >> 6) << 4);
+        }
+        q = ((uint32_t)qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;
+        af = __fmul_rn(d, (float)scale);
+        bf = __fmul_rn(dmin, (float)mn);
+        return __fsub_rn(__fmul_rn(af, (float)q), bf);
+    }
+    case IKC_GGML_TYPE_Q6_K: {
+        const uint8_t *blk = row_w + (size_t)(k / 256u) * 210u;
+        const uint32_t j = k % 256u;
+        uint32_t hb_part = j >> 7u, sub = (j >> 5u) & 3u, l = j & 31u, is = l >> 4u;
+        uint32_t ql_idx = 64u * hb_part + ((sub & 1u) ? (l + 32u) : l);
+        uint32_t q6, sc_idx;
+        int q, scale;
+        float d = ikc_fp16_bits_to_f32((uint16_t)((uint16_t)blk[208] | ((uint16_t)blk[209] << 8)));
+        const uint8_t *qh = blk + 128u;
+        const int8_t *sc = (const int8_t *)(blk + 192u);
+        if (sub == 0u) {
+            q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * hb_part + l]) >> 0u) & 3u) << 4u;
+            sc_idx = 8u * hb_part + is + 0u;
+        } else if (sub == 1u) {
+            q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * hb_part + l]) >> 2u) & 3u) << 4u;
+            sc_idx = 8u * hb_part + is + 2u;
+        } else if (sub == 2u) {
+            q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * hb_part + l]) >> 4u) & 3u) << 4u;
+            sc_idx = 8u * hb_part + is + 4u;
+        } else {
+            q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * hb_part + l]) >> 6u) & 3u) << 4u;
+            sc_idx = 8u * hb_part + is + 6u;
+        }
+        scale = (int)sc[sc_idx];
+        q = (int)q6 - 32;
+        return __fmul_rn(__fmul_rn(d, (float)scale), (float)q);
+    }
+    default:
+        return 0.0f;
+    }
+}
+
+/* Final-row RMSNorm over hidden elements with non-finite detection.
+ * 1 block x 256 threads; all __syncthreads() are reached uniformly. */
+static __global__ void ikc_lm_rmsnorm_kernel(
+    const float *__restrict__ x_last, const float *__restrict__ norm_w,
+    float *__restrict__ xn, uint32_t *bad_flag, uint32_t hidden, float eps) {
+    __shared__ float s_ms[256];
+    __shared__ uint32_t s_bad[256];
+    __shared__ float s_inv;
+    const uint32_t t = threadIdx.x;
+    float ms = 0.0f;
+    uint32_t bad = 0u, k;
+    for (k = t; k < hidden; k += 256u) {
+        const float xv = x_last[k], wv = norm_w[k];
+        if (ikc_lm_nonfinite_f32(xv) || ikc_lm_nonfinite_f32(wv)) bad = 1u;
+        ms = __fadd_rn(ms, __fmul_rn(xv, xv));
+    }
+    if (ikc_lm_nonfinite_f32(ms)) bad = 1u;
+    s_ms[t] = ms;
+    s_bad[t] = bad;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (t < stride) {
+            s_ms[t] = __fadd_rn(s_ms[t], s_ms[t + stride]);
+            s_bad[t] |= s_bad[t + stride];
+        }
+        __syncthreads();
+    }
+    if (t == 0u) {
+        const float sum = s_ms[0];
+        const float mean = __fdiv_rn(sum, (float)hidden);
+        const float denom = __fadd_rn(mean, eps);
+        const float inv = __fdiv_rn(1.0f, sqrtf(denom));
+        uint32_t rb = s_bad[0];
+        if (ikc_lm_nonfinite_f32(sum) || ikc_lm_nonfinite_f32(mean) ||
+            ikc_lm_nonfinite_f32(denom) || ikc_lm_nonfinite_f32(inv) || !(inv > 0.0f))
+            rb = 1u;
+        s_inv = inv;
+        *bad_flag = rb;
+    }
+    __syncthreads();
+    for (k = t; k < hidden; k += 256u) {
+        const float xv = x_last[k], wv = norm_w[k];
+        const float y = __fmul_rn(__fmul_rn(xv, s_inv), wv);
+        xn[k] = y;
+        if (ikc_lm_nonfinite_f32(xv) || ikc_lm_nonfinite_f32(wv) || ikc_lm_nonfinite_f32(y))
+            atomicOr(bad_flag, 1u);
+    }
+}
+
+/* G blocks x 64 threads cooperative partial argmax over vocab_size rows.
+ * Block b scans rows b, b+G, ...; threadIdx.x == 0 tracks (best_v, best_i,
+ * local_bad) with lowest vocab id on ties. */
+static __global__ void ikc_lm_argmax_kernel(
+    const uint8_t *__restrict__ lm_head_w, const float *__restrict__ xn,
+    uint32_t ggml_type, uint32_t vocab_size, uint32_t hidden,
+    float *__restrict__ part_val, uint32_t *__restrict__ part_id,
+    uint32_t *__restrict__ part_bad) {
+    __shared__ float s_part[64];
+    __shared__ uint32_t s_bad[64];
+    const uint32_t t = threadIdx.x;
+    const size_t row_b = ikc_lm_row_bytes_dev(ggml_type, hidden);
+    float best_v = __uint_as_float(0xFF800000u); /* -inf */
+    uint32_t best_i = UINT32_MAX, local_bad = 0u, v;
+    for (v = blockIdx.x; v < vocab_size; v += gridDim.x) {
+        const uint8_t *row_w = lm_head_w + (size_t)v * row_b;
+        float acc = 0.0f;
+        uint32_t tbad = 0u, k;
+        for (k = t; k < hidden; k += 64u) {
+            const float w = ikc_lm_elem_dev(row_w, ggml_type, k);
+            const float x = xn[k];
+            if (ikc_lm_nonfinite_f32(w) || ikc_lm_nonfinite_f32(x)) tbad = 1u;
+            acc = __fadd_rn(acc, __fmul_rn(w, x));
+            if (ikc_lm_nonfinite_f32(acc)) tbad = 1u;
+        }
+        s_part[t] = acc;
+        s_bad[t] = tbad;
+        __syncthreads();
+        if (t == 0u) {
+            float row_sum = 0.0f;
+            uint32_t row_bad = 0u, j;
+            for (j = 0u; j < 64u; ++j) {
+                row_sum = __fadd_rn(row_sum, s_part[j]);
+                row_bad |= s_bad[j];
+            }
+            if (row_bad || ikc_lm_nonfinite_f32(row_sum)) local_bad = 1u;
+            if (row_sum > best_v || (row_sum == best_v && v < best_i)) {
+                best_v = row_sum;
+                best_i = v;
+            }
+        }
+        __syncthreads();
+    }
+    if (t == 0u) {
+        part_val[blockIdx.x] = best_v;
+        part_id[blockIdx.x] = (best_i == UINT32_MAX) ? 0u : best_i;
+        part_bad[blockIdx.x] = local_bad;
+    }
+}
+
+/* Single-thread merge of G partials with lowest id on tie and bad_flag OR. */
+static __global__ void ikc_lm_reduce_final_kernel(
+    const float *__restrict__ part_val, const uint32_t *__restrict__ part_id,
+    const uint32_t *__restrict__ part_bad, uint32_t g_count,
+    uint32_t *__restrict__ out_id, float *__restrict__ out_val,
+    uint32_t *__restrict__ out_bad) {
+    float best_v;
+    uint32_t best_i, bad, g;
+    if (g_count == 0u) {
+        *out_id = 0u;
+        *out_val = 0.0f;
+        *out_bad = 1u;
+        return;
+    }
+    best_v = part_val[0];
+    best_i = part_id[0];
+    bad = (*out_bad != 0u || part_bad[0] != 0u || ikc_lm_nonfinite_f32(best_v)) ? 1u : 0u;
+    for (g = 1u; g < g_count; ++g) {
+        const float pv = part_val[g];
+        if (part_bad[g] || ikc_lm_nonfinite_f32(pv)) bad = 1u;
+        if (pv > best_v || (pv == best_v && part_id[g] < best_i)) {
+            best_v = pv;
+            best_i = part_id[g];
+        }
+    }
+    *out_id = best_i;
+    *out_val = best_v;
+    *out_bad = bad;
 }
 
 /* Per-head RMSNorm in place over heads*head_dim elements of each row. */
@@ -1159,12 +1438,15 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
 
 static ArcStatus close_device(ArcDevice dev) {
     Object *o, *c;
+    hipError_t rc;
     LOCK();
+    if (g_quarantined) FAIL(ARC_DRIVER, "plugin quarantined");
     o = lookup(dev, OBJ_DEVICE);
     REQUIRE(o);
     for (c = g_objects; c; c = c->next)
         if (c->owner == dev) FAIL(ARC_INVALID, "device still has live child handles");
-    free_object(o);
+    rc = free_object(o);
+    if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "device cleanup release", rc);
     DONE();
 }
 
@@ -1293,6 +1575,7 @@ static ArcStatus event_create(ArcDevice dev, ArcEvent *out) {
 static ArcStatus destroy_simple(uint64_t id, enum ObjKind kind) {
     Object *o, *c;
     LOCK();
+    if (g_quarantined) FAIL(ARC_DRIVER, "plugin quarantined");
     o = lookup(id, kind);
     REQUIRE(o);
     if (kind == OBJ_POOL)
@@ -1327,10 +1610,11 @@ static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
     DONE();
 }
 
-static uint64_t monotonic_ns(void) {
+static int monotonic_ns_checked(uint64_t *out) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    *out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return 1;
 }
 
 static void sleep_ns(uint64_t ns) {
@@ -1343,7 +1627,7 @@ static void sleep_ns(uint64_t ns) {
 static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
     Object *e;
     hipError_t rc;
-    uint64_t start, deadline = UINT64_MAX;
+    uint64_t start = 0, now = 0, deadline = UINT64_MAX;
     LOCK();
     e = lookup(event, OBJ_EVENT);
     REQUIRE(e && e->recorded);
@@ -1352,13 +1636,20 @@ static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
         if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipEventSynchronize", rc);
         DONE();
     }
-    start = monotonic_ns();
+    if (!monotonic_ns_checked(&start)) {
+        g_quarantined = 1;
+        FAIL(ARC_DRIVER, "clock_gettime failed in event_wait; backend quarantined");
+    }
     deadline = timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     for (;;) {
         rc = hipEventQuery(e->event);
         if (rc == hipSuccess) DONE();
         if (rc != hipErrorNotReady) return fail_hip(ARC_DRIVER, "hipEventQuery", rc);
-        if (monotonic_ns() >= deadline) FAIL(ARC_TIMEOUT, "event wait timed out");
+        if (!monotonic_ns_checked(&now)) {
+            g_quarantined = 1;
+            FAIL(ARC_DRIVER, "clock_gettime failed in event_wait; backend quarantined");
+        }
+        if (now >= deadline) FAIL(ARC_TIMEOUT, "event wait timed out");
         sleep_ns(UINT64_C(200000)); /* 0.2 ms backoff */
     }
 }
@@ -1366,7 +1657,7 @@ static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {
 static ArcStatus synchronize(ArcStream stream, uint64_t timeout_ns) {
     Object *s;
     hipError_t rc;
-    uint64_t start, deadline = UINT64_MAX;
+    uint64_t start = 0, now = 0, deadline = UINT64_MAX;
     LOCK();
     s = lookup(stream, OBJ_STREAM);
     REQUIRE(s);
@@ -1375,13 +1666,20 @@ static ArcStatus synchronize(ArcStream stream, uint64_t timeout_ns) {
         if (rc != hipSuccess) return fail_hip(ARC_DRIVER, "hipStreamSynchronize", rc);
         DONE();
     }
-    start = monotonic_ns();
+    if (!monotonic_ns_checked(&start)) {
+        g_quarantined = 1;
+        FAIL(ARC_DRIVER, "clock_gettime failed in synchronize; backend quarantined");
+    }
     deadline = timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     for (;;) {
         rc = hipStreamQuery(s->stream);
         if (rc == hipSuccess) DONE();
         if (rc != hipErrorNotReady) return fail_hip(ARC_DRIVER, "hipStreamQuery", rc);
-        if (monotonic_ns() >= deadline) FAIL(ARC_TIMEOUT, "stream synchronize timed out");
+        if (!monotonic_ns_checked(&now)) {
+            g_quarantined = 1;
+            FAIL(ARC_DRIVER, "clock_gettime failed in synchronize; backend quarantined");
+        }
+        if (now >= deadline) FAIL(ARC_TIMEOUT, "stream synchronize timed out");
         sleep_ns(UINT64_C(200000));
     }
 }
@@ -1442,6 +1740,8 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
         if (!ikc_real_manifest_header_valid(&rm, d->layer_begin, d->layer_end, d->hidden,
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
+        if (!ikc_real_opt_lm_head_valid(&rm))
+            FAIL(ARC_INVALID, "invalid IKRW v3 output_norm/lm_head manifest pair");
         if (rm.layers) {
             if (rm.layer_count != (uint64_t)count ||
                 !valid_host_range(rm.layers, (uint64_t)count * sizeof(IkcRealLayerDesc)))
@@ -1560,6 +1860,8 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         if (!ikc_real_manifest_header_valid(&rm, d->layer_begin, d->layer_end, d->hidden,
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
+        if (!ikc_real_opt_lm_head_valid(&rm))
+            FAIL(ARC_INVALID, "invalid IKRW v3 output_norm/lm_head manifest pair");
     } else {
         if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
     }
@@ -1586,7 +1888,8 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, hd = d->head_dim, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
         uint32_t max_dim = ffn > H ? ffn : H, j, neox = (rm.flags & IKC_REAL_FLAG_ROPE_NEOX) ? 1u : 0u;
-        uint64_t wbytes = 0, scr_elems, scr_total, total_all;
+        uint64_t wbytes = 0, scr_elems, scr_total, total_all, lm_wbytes = 0, lm_scr_bytes = 0;
+        uint32_t lm_g = 0;
         void *scr_ptr = NULL;
         if (pool->mode != IKC_STAGE_MODE_REAL_TF || pool->layout != IKC_REAL_LAYOUT_TAG ||
             pool->seed != 0u || pool->ffn_dim != ffn || pool->n_heads != rm.n_heads ||
@@ -1613,9 +1916,24 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
             FAIL(ARC_OOM, "IKRW scratch size overflow");
         scr_elems = (uint64_t)d->max_rows * max_dim;
         scr_total = scr_elems * 7u * (uint64_t)sizeof(float);
-        if (wbytes > (uint64_t)SIZE_MAX - scr_total)
+        if (rm.lm_head.data) {
+            const uint64_t norm_b = (uint64_t)H * (uint64_t)sizeof(float);
+            const uint32_t vocab = rm.lm_head.rows;
+            if (!vocab || !real_norm_valid(&rm.output_norm, H) ||
+                !ikc_real_tensor_valid(&rm.lm_head, vocab, H, 0) ||
+                !valid_host_range(rm.output_norm.data, norm_b) ||
+                !valid_host_range(rm.lm_head.data, rm.lm_head.bytes) ||
+                rm.lm_head.bytes > (uint64_t)SIZE_MAX - norm_b)
+                FAIL(ARC_INVALID, "invalid IKRW v3 lm_head/output_norm tensor descriptors");
+            lm_g = vocab < 2048u ? vocab : 2048u;
+            lm_scr_bytes = norm_b + (uint64_t)lm_g * 12u + 12u;
+            lm_wbytes = rm.lm_head.bytes + norm_b;
+        }
+        if (wbytes > (uint64_t)SIZE_MAX - scr_total ||
+            lm_wbytes > (uint64_t)SIZE_MAX - lm_scr_bytes ||
+            wbytes + scr_total > (uint64_t)SIZE_MAX - (lm_wbytes + lm_scr_bytes))
             FAIL(ARC_OOM, "IKRW stage byte total overflow");
-        total_all = wbytes + scr_total;
+        total_all = wbytes + scr_total + lm_wbytes + lm_scr_bytes;
         if (total_all > available_vram(owner->dev_index, owner->vram_total))
             FAIL(ARC_OOM, "insufficient VRAM for IKRW weights and scratch");
 
@@ -1672,6 +1990,47 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
                 return stage_open_dev_abort(o, src_rc, "IKRW scratch hipMalloc failed");
         }
         o->scratch = scr_ptr;
+        if (lm_g != 0u) {
+            void *dp = NULL;
+            hipError_t rc;
+            o->lm_g_count = lm_g;
+            o->lm_head_dev = rm.lm_head;
+            o->lm_head_dev.data = NULL;
+            o->lm_output_norm = rm.output_norm;
+            o->lm_output_norm.data = NULL;
+            rc = hipMalloc(&dp, (size_t)rm.lm_head.bytes);
+            if (rc != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_head hipMalloc failed");
+            o->lm_head_dev.data = dp;
+            rc = hipMemcpy(dp, rm.lm_head.data, (size_t)rm.lm_head.bytes, hipMemcpyHostToDevice);
+            if (rc != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_head hipMemcpy failed");
+            dp = NULL;
+            rc = hipMalloc(&dp, (size_t)rm.output_norm.bytes);
+            if (rc != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW output_norm hipMalloc failed");
+            o->lm_output_norm.data = dp;
+            rc = hipMemcpy(dp, rm.output_norm.data, (size_t)rm.output_norm.bytes, hipMemcpyHostToDevice);
+            if (rc != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW output_norm hipMemcpy failed");
+            if ((rc = hipMalloc(&o->lm_xn, (size_t)H * sizeof(float))) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_xn hipMalloc failed");
+            if ((rc = hipMalloc(&o->lm_part_val, (size_t)lm_g * sizeof(float))) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_part_val hipMalloc failed");
+            if ((rc = hipMalloc(&o->lm_part_id, (size_t)lm_g * sizeof(uint32_t))) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_part_id hipMalloc failed");
+            if ((rc = hipMalloc(&o->lm_part_bad, (size_t)lm_g * sizeof(uint32_t))) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_part_bad hipMalloc failed");
+            if ((rc = hipMalloc(&o->lm_out, 12u)) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_out hipMalloc failed");
+            if ((rc = hipMemset(o->lm_out, 0, 12u)) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_out hipMemset failed");
+            if ((rc = hipHostMalloc((void **)&o->lm_out_host, 3u * sizeof(uint32_t), hipHostMallocDefault)) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_out_host hipHostMalloc failed");
+            memset(o->lm_out_host, 0, 3u * sizeof(uint32_t));
+            if ((rc = hipEventCreateWithFlags(&o->lm_read_ev, hipEventDisableTiming)) != hipSuccess)
+                return stage_open_dev_abort(o, rc, "IKRW lm_read_ev hipEventCreateWithFlags failed");
+        }
         *out = o->id;
         DONE();
     }
@@ -2182,9 +2541,143 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     DONE();
 }
 
+/* Optional lm_head_v1 capability: last-row RMSNorm + full-vocab argmax of
+ * activations[(rows-1)*hidden .. rows*hidden) for IKRW v3 stages. */
+static ArcStatus lm_head_argmax(ArcStage stage, ArcBuffer activations, uint32_t rows,
+                                ArcStream stream, ArcEvent done,
+                                uint32_t *best_id_out, float *best_logit_out) {
+    Object *o, *b, *s, *e;
+    const ArcStageDesc *d;
+    uint32_t H, best_id = 0u, bad = 0u;
+    float best_logit = 0.0f;
+    uint8_t *lm_out;
+    const float *x_last;
+    hipEvent_t read_ev;
+    uint64_t deadline;
+    hipError_t lrc;
+    LOCK();
+    if (g_quarantined) FAIL(ARC_DRIVER, "plugin quarantined");
+    o = lookup(stage, OBJ_STAGE);
+    b = lookup(activations, OBJ_BUFFER);
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(done, OBJ_EVENT);
+    REQUIRE(o && b && s && e && best_id_out && best_logit_out);
+    REQUIRE(valid_host_range(best_id_out, sizeof(*best_id_out)) &&
+            valid_host_range(best_logit_out, sizeof(*best_logit_out)));
+    if (o->in_flight_quarantined) FAIL(ARC_DRIVER, "stage has quarantined in-flight work");
+    REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
+    d = &o->desc;
+    H = d->hidden;
+    if (o->mode != IKC_STAGE_MODE_REAL_TF || o->layout != IKC_REAL_LAYOUT_TAG ||
+        !o->lm_g_count || !o->lm_head_dev.data || !o->lm_output_norm.data ||
+        !o->lm_xn || !o->lm_part_val || !o->lm_part_id || !o->lm_part_bad || !o->lm_out ||
+        !o->lm_out_host || !o->lm_read_ev)
+        FAIL(ARC_INVALID, "stage does not have IKRW v3 lm_head_v1 weights");
+    if (!rows || rows > d->max_rows || d->wire_dtype != ARC_DT_FP32)
+        FAIL(ARC_INVALID, "lm_head rows out of [1, max_rows] or wire_dtype not FP32");
+    if ((uint64_t)rows * H > SIZE_MAX / sizeof(float))
+        FAIL(ARC_INVALID, "lm_head activation byte count overflow");
+    if (b->bytes < (uint64_t)rows * H * sizeof(float))
+        FAIL(ARC_INVALID, "lm_head activation buffer smaller than rows*hidden*4");
+
+    HIP_CHECK(hipSetDevice(s->dev_index));
+    lm_out = (uint8_t *)o->lm_out;
+    x_last = (const float *)b->data + (size_t)(rows - 1u) * (size_t)H;
+    ikc_lm_rmsnorm_kernel<<<1u, 256u, 0, s->stream>>>(
+        x_last, (const float *)o->lm_output_norm.data, (float *)o->lm_xn,
+        (uint32_t *)(lm_out + 8), H, o->rms_eps);
+    lrc = hipGetLastError();
+    if (lrc != hipSuccess) {
+        /* Abort immediately: do not enqueue dependent kernels after launch error. */
+        FAIL(ARC_KERNEL, hipGetErrorString(lrc));
+    }
+    ikc_lm_argmax_kernel<<<o->lm_g_count, 64u, 0, s->stream>>>(
+        (const uint8_t *)o->lm_head_dev.data, (const float *)o->lm_xn,
+        o->lm_head_dev.ggml_type, o->lm_head_dev.rows, H,
+        (float *)o->lm_part_val, (uint32_t *)o->lm_part_id, (uint32_t *)o->lm_part_bad);
+    lrc = hipGetLastError();
+    if (lrc != hipSuccess) {
+        FAIL(ARC_KERNEL, hipGetErrorString(lrc));
+    }
+    ikc_lm_reduce_final_kernel<<<1u, 1u, 0, s->stream>>>(
+        (const float *)o->lm_part_val, (const uint32_t *)o->lm_part_id,
+        (const uint32_t *)o->lm_part_bad, o->lm_g_count,
+        (uint32_t *)lm_out, (float *)(lm_out + 4), (uint32_t *)(lm_out + 8));
+    lrc = hipGetLastError();
+    if (lrc != hipSuccess) {
+        FAIL(ARC_KERNEL, hipGetErrorString(lrc));
+    }
+    lrc = hipMemcpyAsync(o->lm_out_host, o->lm_out, 3u * sizeof(uint32_t),
+                          hipMemcpyDeviceToHost, s->stream);
+    if (lrc != hipSuccess) return fail_hip(status_for_hip(lrc), "hipMemcpyAsync lm_out_host", lrc);
+    read_ev = o->lm_read_ev;
+    lrc = hipEventRecord(read_ev, s->stream);
+    if (lrc != hipSuccess) return fail_hip(ARC_DRIVER, "hipEventRecord lm read", lrc);
+
+    if (!monotonic_ns_checked(&deadline)) {
+        g_quarantined = 1;
+        o->in_flight_quarantined = 1;
+        FAIL(ARC_DRIVER, "clock_gettime failed starting lm_head poll; backend quarantined");
+    }
+    deadline = deadline > UINT64_MAX - UINT64_C(120000000000)
+             ? UINT64_MAX : deadline + UINT64_C(120000000000);
+    UNLOCK();
+
+    for (;;) {
+        uint64_t now_ns = 0;
+        lrc = hipEventQuery(read_ev);
+        if (lrc == hipSuccess) break;
+        if (lrc != hipErrorNotReady) {
+            Object *oq;
+            LOCK();
+            g_quarantined = 1;
+            oq = lookup(stage, OBJ_STAGE);
+            if (oq) oq->in_flight_quarantined = 1;
+            return fail_hip(ARC_DRIVER, "hipEventQuery lm read", lrc);
+        }
+        if (!monotonic_ns_checked(&now_ns)) {
+            Object *oq;
+            LOCK();
+            g_quarantined = 1;
+            oq = lookup(stage, OBJ_STAGE);
+            if (oq) oq->in_flight_quarantined = 1;
+            FAIL(ARC_DRIVER, "clock_gettime failed during lm_head poll; backend quarantined");
+        }
+        if (now_ns >= deadline) {
+            Object *oq;
+            LOCK();
+            g_quarantined = 1;
+            oq = lookup(stage, OBJ_STAGE);
+            if (oq) oq->in_flight_quarantined = 1;
+            FAIL(ARC_TIMEOUT, "lm_head readback timed out");
+        }
+        sleep_ns(UINT64_C(100000)); /* 100 us */
+    }
+
+    LOCK();
+    o = lookup(stage, OBJ_STAGE);
+    s = lookup(stream, OBJ_STREAM);
+    e = lookup(done, OBJ_EVENT);
+    if (!o || !s || !e) FAIL(ARC_INVALID, "lm_head handle released during readback");
+    best_id = o->lm_out_host[0];
+    memcpy(&best_logit, &o->lm_out_host[1], sizeof(best_logit));
+    bad = o->lm_out_host[2];
+    lrc = hipEventRecord(e->event, s->stream);
+    if (lrc != hipSuccess) return fail_hip(ARC_DRIVER, "hipEventRecord lm done", lrc);
+    e->recorded = 1;
+    if (bad != 0u || !isfinite(best_logit) || best_id >= o->lm_head_dev.rows)
+        FAIL(ARC_INVALID, "lm_head produced non-finite logit or bad flag");
+    *best_id_out = best_id;
+    *best_logit_out = best_logit;
+    DONE();
+}
+
 static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *bytes) {
     static const ArcKvSnapshotV1 snapshots = {
         sizeof(ArcKvSnapshotV1), ARCANE_BACKEND_ABI_V1, snap_bytes, snap_save, snap_restore
+    };
+    static const IkcLmHeadV1 lm_head_cap = {
+        sizeof(IkcLmHeadV1), ARCANE_BACKEND_ABI_V1, lm_head_argmax
     };
     static const uint32_t vendor = IKC_HIP_VENDOR_ENUM;
     static const uint64_t caps = IKC_HIP_CAPS;
@@ -2197,6 +2690,7 @@ static ArcStatus query(ArcDevice dev, const char *key, void *value, uint32_t *by
     else if (strcmp(key, "capability_flags") == 0) { src = &caps; n = sizeof(caps); }
     else if (strcmp(key, "supported_layouts_mask") == 0) { src = &layouts; n = sizeof(layouts); }
     else if (strcmp(key, "kv_snapshot_v1") == 0) { src = &snapshots; n = sizeof(snapshots); }
+    else if (strcmp(key, IKC_LM_HEAD_CAP_KEY) == 0) { src = &lm_head_cap; n = sizeof(lm_head_cap); }
     else FAIL(ARC_UNSUPPORTED, "unknown capability key");
     if (value && *bytes < n) {
         *bytes = n;
