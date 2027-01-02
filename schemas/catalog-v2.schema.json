@@ -29,6 +29,7 @@
         "local_path",
         "drafter_path",
         "vision_path",
+        "lora_path",
         "ple_path",
         "size_bytes",
         "min_b70_cards",
@@ -72,6 +73,9 @@
           "type": ["string", "null"]
         },
         "vision_path": {
+          "type": ["string", "null"]
+        },
+        "lora_path": {
           "type": ["string", "null"]
         },
         "ple_path": {

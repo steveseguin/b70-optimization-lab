@@ -39,6 +39,7 @@ from .catalog import (
     QWEN35_EMBEDDED_MTP_ARCHS,
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
+    ModelFileSpec,
     _deepseek41_engine_supports,
     _deepseek41_engine_supports_multi_ep,
     _deepseek41_engine_supports_offload_flags,
@@ -185,6 +186,7 @@ class LaunchOptions:
     prefill_borrow: bool | None = None
     kv: str | None = None             # KV override: Inkling-2 f16/q8_0; DeepSeek-V4.1 f16 or fp4 (balanced/speed)
     lora: list[str] = field(default_factory=list)  # Repeatable native GGUF LoRA PATH[:SCALE] specs (qwen35/qwen35moe)
+    use_lora: bool = True  # Auto-attach catalog-declared role="lora" adapters when explicit lora is empty
 
 
 def deepseek41_flags(opts: LaunchOptions) -> list[str]:
@@ -507,6 +509,83 @@ def validate_lora_args(lora_specs: Sequence[str] | None) -> list[str]:
         parse_lora_spec(spec)
         result.append(spec)
     return result
+
+
+def _resolve_lora_candidate(entry: ModelEntry, spec: ModelFileSpec) -> Path | None:
+    candidates: list[Path] = []
+    if entry.lora_path:
+        lp = Path(entry.lora_path).expanduser()
+        if lp.name.lower() in {n.lower() for n in (*spec.local_filenames, spec.filename)}:
+            candidates.append(lp)
+    if entry.local_path:
+        base = Path(entry.local_path).expanduser().parent
+        folders = [base]
+        if spec.hf_subdir:
+            folders.append(base / spec.hf_subdir)
+        for folder in folders:
+            for fname in (*spec.local_filenames, spec.filename):
+                candidates.append(folder / fname)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def resolve_effective_lora_specs(
+    entry: ModelEntry,
+    *,
+    explicit_lora: Sequence[str] | None = None,
+    use_lora: bool = True,
+    require_exists: bool = True,
+    require_explicit_exists: bool = False,
+    verify_size: bool = False,
+) -> list[str]:
+    """Resolve effective --lora PATH[:SCALE] specs with default-on auto-attach and fail-closed errors."""
+    validated_explicit = validate_lora_args(explicit_lora)
+    if not use_lora:
+        if validated_explicit:
+            raise ValueError("--lora cannot be combined with --no-lora; pass only one")
+        return []
+
+    if validated_explicit:
+        if require_explicit_exists:
+            for spec_str in validated_explicit:
+                path_str, _scale = parse_lora_spec(spec_str)
+                p = Path(path_str).expanduser()
+                if not p.is_file() or p.stat().st_size <= 0:
+                    raise FileNotFoundError(
+                        f"LoRA adapter file not found or empty: {path_str!r}. "
+                        f"Verify the path or pass --no-lora."
+                    )
+        return validated_explicit
+
+    declared = [f for f in getattr(entry, "files", ()) if f.supported and f.role == "lora"]
+    if not declared:
+        return []
+
+    specs: list[str] = []
+    for fspec in declared:
+        cand = _resolve_lora_candidate(entry, fspec)
+        if not require_exists:
+            path_str = str(cand.resolve()) if cand is not None else fspec.filename
+            specs.append(f"{path_str}:{float(fspec.default_scale)}")
+            continue
+        if cand is None or cand.stat().st_size <= 0:
+            raise FileNotFoundError(
+                f"Required LoRA adapter '{fspec.filename}' for '{entry.id}' is missing or empty "
+                f"(expected beside {entry.local_path or '<model>'}). "
+                f"Run 'b70 pull {entry.id}' or pass --no-lora to run the base model without its adapter."
+            )
+        if verify_size and fspec.bytes_size and cand.stat().st_size != fspec.bytes_size:
+            raise ValueError(
+                f"LoRA adapter '{fspec.filename}' size mismatch for '{entry.id}': "
+                f"expected {fspec.bytes_size} bytes, got {cand.stat().st_size} bytes."
+            )
+        specs.append(f"{cand.resolve()}:{float(fspec.default_scale)}")
+    return validate_lora_args(specs)
 
 
 def is_safetensors_model_dir(path: str | Path | None) -> bool:
@@ -2322,7 +2401,7 @@ class Inkling2Adapter:
         return 0
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
-        if validate_lora_args(opts.lora):
+        if resolve_effective_lora_specs(entry, explicit_lora=opts.lora, use_lora=opts.use_lora, require_exists=False):
             raise ValueError("--lora requires a qwen35 or qwen35moe model on b70-universal")
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("Inkling-2 uses --draft <dflash2.gguf> instead of --dflash or --dflash-spec")
@@ -2889,7 +2968,12 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_low = (entry.architecture or "").lower()
-        lora_specs = validate_lora_args(opts.lora)
+        lora_specs = resolve_effective_lora_specs(
+            entry,
+            explicit_lora=opts.lora,
+            use_lora=opts.use_lora,
+            require_exists=True,
+        )
         if lora_specs and arch_low not in LORA_UNIVERSAL_ARCHS:
             raise ValueError(
                 f"--lora requires arch 'qwen35' or 'qwen35moe' on b70-universal (got {entry.architecture!r})"
@@ -3937,7 +4021,7 @@ class LlamaServerAdapter:
         return 10
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
-        if validate_lora_args(opts.lora):
+        if resolve_effective_lora_specs(entry, explicit_lora=opts.lora, use_lora=opts.use_lora, require_exists=False):
             raise ValueError("--lora requires a qwen35 or qwen35moe model on b70-universal")
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("--dflash and --dflash-spec require Qwen4 on b70-universal, unavailable on llama-server")

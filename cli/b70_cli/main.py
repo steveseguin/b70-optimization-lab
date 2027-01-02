@@ -169,6 +169,11 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         help="GGUF LoRA adapter PATH with optional scale (repeatable; stacks in given order, "
              "default scale 1.0). Single-card qwen35/qwen35moe on b70-universal only.",
     )
+    p.add_argument(
+        "--no-lora",
+        action="store_true",
+        help="Disable automatic attachment of a model's declared LoRA adapter.",
+    )
     p.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                    help="Choose a Qwen4 DFlash-2 drafter by name or local directory (1..8 slots).")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
@@ -343,6 +348,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp_weights=getattr(args, "mtp_weights", None),
         ple=normalize_ple(getattr(args, "ple", None)),
         lora=validate_lora_args(getattr(args, "lora", None)),
+        use_lora=not bool(getattr(args, "no_lora", False)),
         draft=normalize_draft(getattr(args, "draft", None)),
         dflash=qwen4_dflash_key(dflash) or normalize_dflash_dir(dflash),
         dflash_spec=getattr(args, "dflash_spec", None),
@@ -374,12 +380,14 @@ def _is_local_model_path(query: str) -> bool:
 
 def _model_download_size(entry: ModelEntry, *, include_drafter: bool = True,
                          include_vision: bool = False, include_audio: bool = False,
-                         include_tts: bool = False, ple_override: str | None = None,
+                         include_tts: bool = False, include_lora: bool = True,
+                         ple_override: str | None = None,
                          dflash: str | None = None) -> str:
     # Cold selection only, not remaining bytes: engine archives, cache reuse and staging are separate.
     files = list(selected_model_files(entry, include_drafter=include_drafter,
                                       include_vision=include_vision, include_audio=include_audio,
-                                      include_tts=include_tts, ple_override=ple_override, dflash=dflash))
+                                      include_tts=include_tts, include_lora=include_lora,
+                                      ple_override=ple_override, dflash=dflash))
     if not files or any(spec.bytes_size <= 0 for spec in files):
         return "unknown size"
     return f"{sum(spec.bytes_size for spec in files) / 1024**3:.1f} GiB"
@@ -401,6 +409,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         return entry
     dflash = opts.dflash if opts is not None else None
     include_drafter = opts.use_drafter if opts is not None else True
+    include_lora = opts.use_lora if opts is not None else True
     include_omni = bool(opts is not None and opts.use_omni)
     include_vision = bool(opts is not None and (opts.use_vision is True or include_omni))
     include_audio = include_omni
@@ -415,7 +424,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         size_str = _model_download_size(
             entry, include_drafter=include_drafter,
             include_vision=include_vision, include_audio=include_audio,
-            include_tts=include_tts, ple_override=ple, dflash=dflash,
+            include_tts=include_tts, include_lora=include_lora,
+            ple_override=ple, dflash=dflash,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             message = f"Model '{entry.id}' is not installed locally ({size_str}). "
@@ -425,6 +435,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
             cmd_parts = ["b70", "pull", entry.id]
             if not include_drafter:
                 cmd_parts.append("--no-drafter")
+            if not include_lora:
+                cmd_parts.append("--no-lora")
             if dflash:
                 cmd_parts.extend(["--dflash", dflash])
             if include_omni:
@@ -451,6 +463,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         extra["include_audio"] = True
     if include_tts:
         extra["include_tts"] = True
+    if not include_lora:
+        extra["include_lora"] = False
     return pull_model(
         entry,
         include_drafter=include_drafter,
@@ -719,6 +733,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         extra["include_audio"] = True
     if getattr(args, "tts", False) or omni:
         extra["include_tts"] = True
+    if getattr(args, "no_lora", False):
+        extra["include_lora"] = False
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
@@ -859,8 +875,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if ple is not None and not args.model:
         raise ValueError("--ple requires an initial model for serve")
     lora_specs = validate_lora_args(getattr(args, "lora", None))
+    use_lora = not bool(getattr(args, "no_lora", False))
+    if not use_lora and lora_specs:
+        raise ValueError("--lora cannot be combined with --no-lora; pass only one")
     if lora_specs and not args.model:
         raise ValueError("--lora requires an initial model for serve")
+    if not use_lora and not args.model:
+        raise ValueError("--no-lora requires an initial model for serve")
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
@@ -940,6 +961,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
+            "use_lora": opts.use_lora,
             **({"lora": lora_specs} if lora_specs else {}),
             **dsv41_opts,
             **http_options,
@@ -977,6 +999,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if ple is not None:
             cmd.extend(["--ple", ple])
+        if not use_lora:
+            cmd.append("--no-lora")
         for lora_spec in lora_specs:
             cmd.extend(["--lora", lora_spec])
         if draft is not None:
@@ -1100,6 +1124,9 @@ def cmd_switch(args: argparse.Namespace) -> int:
     model_path = Path(model_arg).expanduser()
     if model_path.exists() and (not dflash_key or not model_path.is_absolute()):
         model_arg = str(model_path.resolve())
+    use_lora = not bool(getattr(args, "no_lora", False))
+    if not use_lora and lora_specs:
+        raise ValueError("--lora cannot be combined with --no-lora; pass only one")
     payload = {
         "model": model_arg,
         "slot": getattr(args, "alias", None),
@@ -1143,6 +1170,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
         "video_audio": bool(getattr(args, "video_audio", False)),
+        "use_lora": use_lora,
         **({"lora": lora_specs} if lora_specs else {}),
         **deepseek41_options(args),
         **_http_options(args),
@@ -2113,6 +2141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
     p_pull.add_argument("--models-dir", default=None, help="Destination directory for models.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
+    p_pull.add_argument("--no-lora", action="store_true", help="Skip downloading the model's declared LoRA adapter.")
     p_pull.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                         help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")

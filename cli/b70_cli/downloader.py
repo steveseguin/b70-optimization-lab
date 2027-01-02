@@ -499,7 +499,7 @@ def _selected_dflash(entry: ModelEntry, include_drafter: bool, dflash: str | Non
 
 def selected_model_files(
     entry: ModelEntry, *, include_drafter: bool = True, include_vision: bool = False,
-    include_audio: bool = False, include_tts: bool = False,
+    include_audio: bool = False, include_tts: bool = False, include_lora: bool = True,
     ple_override: str | None = None, dflash: str | None = None,
 ) -> Iterator[ModelFileSpec]:
     """Select files for a normal pull; a fallback drafter is only tried after an HTTP error."""
@@ -513,6 +513,8 @@ def selected_model_files(
         if spec.role in ("tts", "token2wav") and not include_tts:
             continue
         if spec.role == "drafter" and not include_drafter:
+            continue
+        if spec.role == "lora" and not include_lora:
             continue
         if spec.is_embedding and ple_override is not None:
             continue
@@ -543,6 +545,7 @@ def pull_model(
     dflash: str | None = None,
     include_audio: bool = False,
     include_tts: bool = False,
+    include_lora: bool = True,
 ) -> ModelEntry:
     """Download a GGUF or directory checkpoint and its selected companions."""
     # Older Python callers pull only the original two Qwen4 GGUFs when this option is
@@ -583,7 +586,8 @@ def pull_model(
 
     for spec in selected_model_files(entry, include_drafter=include_drafter,
                                      include_vision=include_vision, include_audio=include_audio,
-                                     include_tts=include_tts, ple_override=ple_override, dflash=dflash):
+                                     include_tts=include_tts, include_lora=include_lora,
+                                     ple_override=ple_override, dflash=dflash):
         if entry.architecture == "qwen4exp" and spec.is_embedding and not directory:
             sibling = qwen4_implicit_embedding(Path(entry.local_path), spec)
             if sibling:
@@ -603,6 +607,8 @@ def pull_model(
                 entry.drafter_path = str(dest)
             elif spec.role == "vision":
                 entry.vision_path = str(dest)
+            elif spec.role == "lora":
+                entry.lora_path = str(dest)
             elif spec.role == "engram" and spec.hf_subdir == "engram":
                 entry.ple_path = str(dest)
         except urllib.error.HTTPError as exc:

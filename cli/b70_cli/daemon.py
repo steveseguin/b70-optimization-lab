@@ -906,6 +906,9 @@ class DaemonController:
         if kv is not None and kv not in ("f16", "q8_0", "fp4"):
             raise ValueError("kv must be f16, q8_0 or fp4")
         lora_specs = validate_lora_args(payload.get("lora"))
+        use_lora_val = _payload_bool(payload.get("use_lora", True), "use_lora")
+        if not use_lora_val and lora_specs:
+            raise ValueError("--lora cannot be combined with --no-lora; pass only one")
         lookup_raw = payload.get("lookup")
         if lookup_raw is not None and (type(lookup_raw) is not int or not 0 <= lookup_raw <= 7):
             raise ValueError("lookup must be an integer from 0 to 7")
@@ -1007,6 +1010,7 @@ class DaemonController:
             prefix_cache_dir=payload.get("prefix_cache_dir"),
             prefix_cache_max_bytes=payload.get("prefix_cache_max_bytes"),
             lora=lora_specs,
+            use_lora=use_lora_val,
         )
         if opts.vision_helper is not None and not isinstance(opts.vision_helper, str):
             raise ValueError("vision_helper must be a string")
@@ -2319,6 +2323,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         entry,
                         include_drafter=bool(payload.get("include_drafter", True)),
                         include_vision=bool(payload.get("include_vision", False)),
+                        include_lora=_payload_bool(payload.get("include_lora", True), "include_lora"),
                         **extra,
                     )
                     self._send_json(200, {"status": "pulled", "model": entry_to_dict(entry)})
