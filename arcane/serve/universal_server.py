@@ -728,10 +728,32 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
         args[key] = _xml_parameter_value(value, params.get(key) if isinstance(params, dict) else None)
 
 
+_QWEN_FUNC_EQ_HEAD = re.compile(r"function=([\w.-]{1,256})\s*\(")
+
+
+def _qwen_func_eq_call(body: str, pos: int) -> tuple[dict[str, Any], int]:
+    """Decode Qwen-style `function=<name>({...json...})` inside a <tool_call> block."""
+    head = _QWEN_FUNC_EQ_HEAD.match(body, pos)
+    if not head:
+        raise ValueError("invalid Qwen function= call")
+    name = head[1]
+    pos = _skip_space(body, head.end())
+    if pos < len(body) and body[pos] == ")":
+        return {"name": name, "arguments": {}}, pos + 1
+    args, pos = _JSON_DECODER.raw_decode(body, pos)
+    if not isinstance(args, dict):
+        raise ValueError("Qwen function= arguments must be a JSON object")
+    pos = _skip_space(body, pos)
+    if pos >= len(body) or body[pos] != ")":
+        raise ValueError("unterminated Qwen function= call")
+    return {"name": name, "arguments": args}, pos + 1
+
+
 def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -> list:
-    """Decode a chatml_qwen <tool_call> body: any sequence of Hermes JSON payloads and
-    <function=name> blocks. A stray repeated <tool_call>/</tool_call> marker between
-    whole calls is markup, not content, and is skipped."""
+    """Decode a chatml_qwen <tool_call> body: any sequence of Hermes JSON payloads,
+    `function=name({...})` calls, and <function=name> blocks. A stray repeated
+    <tool_call>/</tool_call> marker between whole calls is markup, not content,
+    and is skipped."""
     items: list = []
     pos = 0
     while True:
@@ -745,6 +767,10 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
         else:
             if body.startswith("<function=", pos):
                 call, pos = _xml_function_call(body, pos, schemas, closed)
+                items.append(call)
+                continue
+            if body.startswith("function=", pos):
+                call, pos = _qwen_func_eq_call(body, pos)
                 items.append(call)
                 continue
             value, pos = _JSON_DECODER.raw_decode(body, pos)
@@ -1107,7 +1133,8 @@ _MISTRAL_V15_HEAD = re.compile(r"([\w.-]{1,256})\[ARGS\]")
 
 
 def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
-                        closed: bool = True, *, allow_mistral_v15: bool = False) -> list[dict]:
+                        closed: bool = True, *, allow_mistral_v15: bool = False,
+                        required: dict[str, tuple[str, ...]] | None = None) -> list[dict]:
     """Decode one complete native payload; reject the whole block if any call is invalid.
 
     allow_mistral_v15 admits a <name>[ARGS]{...} body, which is a call only after [TOOL_CALLS].
@@ -1156,8 +1183,43 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
     result = []
     for item in payload if isinstance(payload, list) else [payload]:
         fn = item.get("function", item) if isinstance(item, dict) else None
-        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+        if not isinstance(fn, dict):
             raise ValueError("tool call needs a function name")
+        if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            # Recover bare-args payloads (e.g. {"city":"Denver"}) ONLY for chatml_qwen when
+            # "name" and "function" are absent and exactly ONE tool is declared whose schema
+            # unambiguously matches the emitted object keys. Never guess across multiple tools.
+            if (
+                dialect == "chatml_qwen"
+                and "name" not in fn
+                and "function" not in item
+                and isinstance(schemas, dict)
+                and len(schemas) == 1
+            ):
+                only_name, only_props = next(iter(schemas.items()))
+                req_keys = (required or {}).get(only_name, ())
+                if not fn and not only_props and not req_keys:
+                    fn = {"name": only_name, "arguments": {}}
+                elif isinstance(only_props, dict) and only_props and fn:
+                    if set(fn).issubset(only_props) and set(req_keys).issubset(fn):
+                        fn = {"name": only_name, "arguments": fn}
+                    elif len(fn) == 1:
+                        wk, wv = next(iter(fn.items()))
+                        if wk in ("arguments", "args", "parameters", "input") and wk not in only_props:
+                            if isinstance(wv, str):
+                                try:
+                                    wv = _strict_json(wv)
+                                except ValueError:
+                                    wv = None
+                            if (
+                                isinstance(wv, dict)
+                                and wv
+                                and set(wv).issubset(only_props)
+                                and set(req_keys).issubset(wv)
+                            ):
+                                fn = {"name": only_name, "arguments": wv}
+            if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                raise ValueError("tool call needs a function name")
         # Hermes/Llama/Inkling JSON calls usually nest args under "arguments", "args", or "parameters".
         # Avoid silently dropping arguments to {} when a model uses an alias wrapper ("params", "input",
         # "tool_args", "kwargs") or flat schema-declared argument keys alongside "name".
@@ -1439,6 +1501,7 @@ class ToolCallParser:
         # None before the first decoded call; afterwards True while only whitespace followed it.
         self.after_call: bool | None = None
         self.empty_marker = ""
+        self.pending_qwen_reopen = ""
         self.qwen_tag = ""
         self.pending = ""
         self.start = ""
@@ -1594,6 +1657,18 @@ class ToolCallParser:
             return False
         return "".join(reversed(tail_chunks)) == suffix
 
+    def _can_close_qwen_body(self, body: str) -> bool:
+        """True when a chatml_qwen body before a duplicate <tool_call> decodes cleanly."""
+        try:
+            fns = _tool_call_functions("chatml_qwen", body, self.schemas, True, required=self.required)
+        except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
+            return False
+        if not fns:
+            return False
+        if self.restrict_names and not any(fn["name"] in self.schemas for fn in fns):
+            return False
+        return True
+
     def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
         if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
             body = prefix + body + end
@@ -1602,9 +1677,11 @@ class ToolCallParser:
         if self.dialect == "chatml_qwen" and prefix == _BARE_FUNCTION[0]:
             if not _BARE_FUNCTION_NAME.match(body):
                 raise ValueError("invalid bare function name")
-            return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
+            return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True,
+                                        required=self.required)
         return _tool_call_functions(self.dialect, body, self.schemas, closed,
-                                    allow_mistral_v15=prefix == _TOOL_FRAMES["mistral_deepseek"][0])
+                                    allow_mistral_v15=prefix == _TOOL_FRAMES["mistral_deepseek"][0],
+                                    required=self.required)
 
     def _complete(self, end: str, closed: bool = True) -> list[dict]:
         prefix = self.start
@@ -1758,6 +1835,30 @@ class ToolCallParser:
         events = []
         while text:
             if not self.start:
+                if self.pending_qwen_reopen:
+                    reopen_openers = ("<function=", "<tool_call>", "function=", "{", "[")
+                    gap = _skip_space(text, 0)
+                    if len(self.pending_qwen_reopen) + gap <= _BARE_ARGS_SPACE_LIMIT:
+                        self.pending_qwen_reopen += text[:gap]
+                        text = text[gap:]
+                        if not text:
+                            break
+                        if any(op.startswith(text) and text != op for op in reopen_openers):
+                            self.pending = text
+                            break
+                    gap_text = self.pending_qwen_reopen[len(_TOOL_FRAMES["chatml_qwen"][0]):]
+                    self.pending_qwen_reopen = ""
+                    if text.startswith(reopen_openers):
+                        self.start = _TOOL_FRAMES["chatml_qwen"][0]
+                        self.depth = 0
+                        self.quoted = self.escaped = False
+                        self.json_frame = None
+                        self.qwen_tag = ""
+                        self.deferred = None
+                        self.parameter_scan = 0
+                        continue
+                    if gap_text:
+                        events.append(self._content(gap_text))
                 if self.empty_marker:
                     # Hold only a bounded gap and partial opener. If the bare
                     # call fails, _content restores the pair and gap verbatim.
@@ -1908,11 +2009,12 @@ class ToolCallParser:
                 text = text[boundary.end():]
                 continue
             if end:
-                close_markers = (
-                    ("<|tool_call|>", "<tool_call|>")
-                    if self.dialect == "gemma4" and self.start in ("<|tool_call|>", "<|tool_call>")
-                    else (end,)
-                )
+                if self.dialect == "gemma4" and self.start in ("<|tool_call|>", "<|tool_call>"):
+                    close_markers: tuple[str, ...] = ("<|tool_call|>", "<tool_call|>")
+                elif self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]:
+                    close_markers = (end, "<tool_call>")
+                else:
+                    close_markers = (end,)
                 pos, matched_end = min(
                     ((i, m) for m in close_markers if (i := text.find(m)) >= 0),
                     default=(-1, end),
@@ -1934,6 +2036,19 @@ class ToolCallParser:
                     break
                 end = matched_end
                 if self._inside_string(text[:pos]):
+                    self.parts.append(text[:pos + len(end)])
+                    text = text[pos + len(end):]
+                    continue
+                if (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
+                        and end == "<tool_call>"):
+                    body_so_far = "".join(self.parts) + text[:pos]
+                    if (body_so_far.strip() and not self._open_parameter(body_so_far)
+                            and self._can_close_qwen_body(body_so_far)):
+                        self.parts.append(text[:pos])
+                        events.extend(self._complete(end))
+                        self.pending_qwen_reopen = end
+                        text = text[pos + len(end):]
+                        continue
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
                     continue
@@ -2043,6 +2158,7 @@ class ToolCallParser:
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
         self.pending = self.start = self.bare = self.mistral = ""
+        self.pending_qwen_reopen = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -3265,6 +3381,46 @@ def _dsml_calls_segments(calls: list[tuple[str, dict]]) -> list[tuple[str, bool]
     return segs
 
 
+def _tool_example_args(fn: dict) -> dict[str, Any]:
+    """Build a minimal JSON-valid example arguments object from a tool's schema."""
+    params = fn.get("parameters")
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if not isinstance(props, dict) or not props:
+        return {}
+    req = params.get("required")
+    keys = [k for k in req if isinstance(k, str) and k in props] if isinstance(req, list) else []
+    if not keys:
+        keys = [k for k in props if isinstance(k, str)][:3]
+    out: dict[str, Any] = {}
+    for k in keys:
+        spec = props.get(k)
+        if not isinstance(spec, dict):
+            out[k] = f"<{k}>"
+            continue
+        enum = spec.get("enum")
+        if isinstance(enum, list) and enum:
+            out[k] = enum[0]
+            continue
+        kind = spec.get("type")
+        if isinstance(kind, list):
+            kind = next((t for t in kind if isinstance(t, str) and t != "null"), None)
+        if kind == "integer":
+            out[k] = 0
+        elif kind == "number":
+            out[k] = 0.0
+        elif kind == "boolean":
+            out[k] = True
+        elif kind == "array":
+            out[k] = []
+        elif kind == "object":
+            out[k] = {}
+        else:
+            out[k] = f"<{k}>"
+    return out
+
+
 def _tool_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -3940,8 +4096,18 @@ class ToolPrompt:
                     schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
                 system = "Available functions:\n" + schemas + "\n" + instruction
             if self.call_tools:
-                example_name = self.call_tools[0]["function"]["name"]
-                system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
+                example_fn = self.call_tools[0]["function"]
+                example_name = example_fn["name"]
+                if self.dialect == "chatml_qwen":
+                    example_args = _tool_example_args(example_fn)
+                    system += "\nFunction call format:\n" + self.call(example_name, example_args, example=True)
+                    if "<function=" not in self.template:
+                        system += (
+                            '\nAlways include both "name" (exact function name) and "arguments" '
+                            "(a JSON object matching the parameter schema) inside <tool_call>...</tool_call>."
+                        )
+                else:
+                    system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
             if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
                 out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
             else:
@@ -16866,6 +17032,7 @@ def _llama_timings_obj(
     if clock.gen_start <= boundary <= end:
         prompt_ms = (boundary - clock.gen_start) / 1_000_000.0
         receipt = observer.receipt if observer is not None else None
+        fed_words: list[bytes] = []
         if receipt is not None:
             fed_words = receipt[0].split()
             if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(prompt_tokens).encode()]:
@@ -16876,15 +17043,36 @@ def _llama_timings_obj(
         if prompt_n > 0 and prompt_ms > 0.0:
             out["prompt_per_token_ms"] = round(prompt_ms / prompt_n, 4)
             out["prompt_per_second"] = round(prompt_n * 1000.0 / prompt_ms, 4)
-        pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
-        pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
-        out["predicted_ms"] = round(pred_ms, 4)
-        # Wide slots lack a per-request prefill-end marker, so boundary is first_token
-        # and (last_token - first_token) spans (eval_count - 1) inter-token intervals.
-        rate_count = eval_count if used_prefill_boundary else max(0, eval_count - 1)
-        if rate_count > 0 and pred_ms > 0.0:
-            out["predicted_per_token_ms"] = round(pred_ms / rate_count, 4)
-            out["predicted_per_second"] = round(rate_count * 1000.0 / pred_ms, 4)
+        # Prefill F already produces token 1 on single-slot, and wide-slot anchors at
+        # first_token: both paths only observe (eval_count - 1) post-first decode steps.
+        # For eval_count <= 1 there are 0 decode steps, so keep predicted_* at 0.0 rather
+        # than dividing 1 token by stdout pipe latency (e.g. 6k-34k tok/s).
+        if eval_count >= 2:
+            rate_count = eval_count - 1
+            pred_ns = 0
+            if (
+                receipt is not None
+                and len(fed_words) >= 4
+                and fed_words[:2] == [b"@@FED", str(prompt_tokens).encode()]
+                and receipt[1] is not None
+                and fed_words[2] == str(receipt[1]).encode()
+                and len(receipt[2]) >= 3
+                and receipt[2][:2] == [b"@@DONE", str(eval_count).encode()]
+            ):
+                pred_ns = _worker_ns(receipt[2][2])
+            if pred_ns <= 0:
+                pred_start = (
+                    clock.first_token
+                    if (clock.first_token is not None and boundary <= clock.first_token <= end)
+                    else boundary
+                )
+                if clock.last_token is not None and pred_start <= clock.last_token <= end:
+                    pred_ns = clock.last_token - pred_start
+            if pred_ns > 0:
+                pred_ms = pred_ns / 1_000_000.0
+                out["predicted_ms"] = round(pred_ms, 4)
+                out["predicted_per_token_ms"] = round(pred_ms / rate_count, 4)
+                out["predicted_per_second"] = round(rate_count * 1000.0 / pred_ms, 4)
     return out
 
 

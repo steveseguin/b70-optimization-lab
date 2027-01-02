@@ -11,6 +11,8 @@ param(
     [string]$GpuTarget = '',
     [string]$EmbedPythonZip = '',
     [string]$EmbedPythonSha256 = '',
+    [string]$EmbedPillowWheel = '',
+    [switch]$SkipPillow,
     [switch]$VerifyBarePath
 )
 $ErrorActionPreference = 'Stop'
@@ -86,8 +88,17 @@ function Get-Sha256Hex([string]$Path) {
 if ($EmbedPythonSha256 -and !$EmbedPythonZip) {
     throw '-EmbedPythonSha256 requires -EmbedPythonZip'
 }
+if ($EmbedPillowWheel -and !$EmbedPythonZip) {
+    throw '-EmbedPillowWheel requires -EmbedPythonZip'
+}
+if ($EmbedPillowWheel -and $SkipPillow) {
+    throw '-EmbedPillowWheel cannot be combined with -SkipPillow'
+}
 $embedZipItem = $null
 $embedZipSha = ''
+$pillowWheelItem = $null
+$pillowWheelSha = ''
+$pillowDownloadDir = $null
 if ($EmbedPythonZip) {
     $embedZipFull = (Resolve-Path -LiteralPath $EmbedPythonZip).Path
     $embedZipItem = Assert-NonEmptyFile $embedZipFull 'embeddable Python ZIP (-EmbedPythonZip)'
@@ -100,6 +111,54 @@ if ($EmbedPythonZip) {
         if ($embedZipSha -ne $expectedEmbedSha) {
             throw "Embeddable Python ZIP SHA-256 mismatch for $($embedZipItem.Name): expected $expectedEmbedSha, got $embedZipSha"
         }
+    }
+    if (!$SkipPillow) {
+        if ($EmbedPillowWheel) {
+            $pillowWheelFull = (Resolve-Path -LiteralPath $EmbedPillowWheel).Path
+            $pillowWheelItem = Assert-NonEmptyFile $pillowWheelFull 'Pillow wheel (-EmbedPillowWheel)'
+            if ($pillowWheelItem.Extension -ine '.whl') {
+                throw "Expected a .whl file for -EmbedPillowWheel, got: $($pillowWheelItem.Name)"
+            }
+        } else {
+            # Check sibling directory of -EmbedPythonZip first, then $env:TEMP for cached cp312 win_amd64 wheel.
+            $searchDirs = @((Split-Path -Parent $embedZipItem.FullName))
+            if ($env:TEMP -and ($searchDirs -notcontains $env:TEMP)) {
+                $searchDirs += $env:TEMP
+            }
+            foreach ($sdir in $searchDirs) {
+                if ($sdir -and (Test-Path -LiteralPath $sdir -PathType Container)) {
+                    $foundWhl = Get-ChildItem -LiteralPath $sdir -File -Filter 'pillow-*-cp312-cp312-win_amd64.whl' -ErrorAction SilentlyContinue |
+                        Sort-Object Name -Descending | Select-Object -First 1
+                    if ($foundWhl -and $foundWhl.Length -gt 0) {
+                        $pillowWheelItem = $foundWhl
+                        break
+                    }
+                }
+            }
+            if (!$pillowWheelItem) {
+                $pillowDownloadDir = Join-Path $env:TEMP ("arcane-pillow-dl-" + [Guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $pillowDownloadDir -Force | Out-Null
+                $dlOk = $false
+                foreach ($pySpec in @(@('python', @()), @('py', @('-3')))) {
+                    $cmdObj = Get-Command $pySpec[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if (!$cmdObj) { continue }
+                    $pipArgs = @($pySpec[1]) + @('-m', 'pip', 'download', '--only-binary=:all:', '--platform', 'win_amd64', '--python-version', '312', '--no-deps', '--dest', $pillowDownloadDir, 'pillow')
+                    & $cmdObj.Source @pipArgs | Out-Host
+                    if ($LASTEXITCODE -eq 0) {
+                        $dlOk = $true
+                        break
+                    }
+                }
+                if ($dlOk) {
+                    $pillowWheelItem = Get-ChildItem -LiteralPath $pillowDownloadDir -File -Filter 'pillow-*-cp312-cp312-win_amd64.whl' |
+                        Sort-Object Name -Descending | Select-Object -First 1
+                }
+                if (!$pillowWheelItem -or $pillowWheelItem.Length -le 0) {
+                    throw "Failed to resolve cp312 win_amd64 Pillow wheel for embedded Python. Pass -EmbedPillowWheel <path.whl> or -SkipPillow."
+                }
+            }
+        }
+        $pillowWheelSha = Get-Sha256Hex $pillowWheelItem.FullName
     }
 }
 
@@ -187,7 +246,9 @@ Redistributable Intel oneAPI DPC++/C++ Compiler & Unified Runtime libraries dist
 the Intel Simplified Software License (Version October 2022) for zero-oneAPI Windows x64 execution on $gpuLabel (target $GpuTarget, runtime layout $oneApiMode).
 "@ -replace "`r`n", "`n"
 
-$pythonModeNote = if ($embedZipItem) {
+$pythonModeNote = if ($embedZipItem -and $pillowWheelItem) {
+    "Bundled Windows embeddable Python (``python\python.exe``) with Pillow (``python\Lib\site-packages``) for HTTP PNG/JPEG decode, unified ``cli/b70``, ``b70-cli.cmd``, ``tools/contrib_kit.ps1``, and ``tools/gguf_security_preflight.py``; no system Python required."
+} elseif ($embedZipItem) {
     "Bundled Windows embeddable Python (``python\python.exe``) with unified ``cli/b70``, ``b70-cli.cmd``, ``tools/contrib_kit.ps1``, and ``tools/gguf_security_preflight.py``; no system Python required."
 } else {
     "Uses system Python 3.10+ on ``PATH`` (or re-package with ``-EmbedPythonZip`` for zero-Python execution). ``bin\arcane.exe`` CLI works without Python."
@@ -411,7 +472,7 @@ if ($embedZipItem) {
             } finally {
                 $inStream.Dispose()
             }
-            # Patch top-level python3*._pth so isolated zero-Python runtime resolves ../serve, ../cli, ../tools.
+            # Patch top-level python3*._pth so isolated zero-Python runtime resolves ../serve, ../cli, ../tools (and Lib/site-packages when Pillow is bundled).
             if ($rawName -match '^python[0-9]*\._pth$') {
                 $pthText = [System.IO.File]::ReadAllText($destPath, $utf8NoBom)
                 $pthLines = New-Object 'System.Collections.Generic.List[string]'
@@ -421,7 +482,11 @@ if ($embedZipItem) {
                 while ($pthLines.Count -gt 0 -and $pthLines[$pthLines.Count - 1] -eq '') {
                     $pthLines.RemoveAt($pthLines.Count - 1)
                 }
-                foreach ($relAdd in @('../serve', '../cli', '../tools')) {
+                $pthAdditions = @('../serve', '../cli', '../tools')
+                if ($pillowWheelItem) {
+                    $pthAdditions += 'Lib/site-packages'
+                }
+                foreach ($relAdd in $pthAdditions) {
                     $normAdd = $relAdd -replace '\\', '/'
                     $already = $false
                     foreach ($existing in $pthLines) {
@@ -448,6 +513,70 @@ if ($embedZipItem) {
 
     if (!$entryByRel.ContainsKey('python/python.exe') -or $entryByRel['python/python.exe'].bytes -le 0) {
         throw "Extracted -EmbedPythonZip is missing non-empty top-level python.exe: $($embedZipItem.FullName)"
+    }
+
+    # Optional Pillow wheel extraction into python/Lib/site-packages/ for HTTP PNG/JPEG decode.
+    $pillowMeta = $null
+    if ($pillowWheelItem) {
+        $sitePackagesRoot = [System.IO.Path]::GetFullPath((Join-Path $embedStageRoot 'Lib\site-packages'))
+        if (!$sitePackagesRoot.EndsWith('\')) { $sitePackagesRoot += '\' }
+        New-Item -ItemType Directory -Path $sitePackagesRoot -Force | Out-Null
+        $seenWheelRels = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $pillowFileCount = 0
+        [int64]$pillowTotalBytes = 0
+        $wheelArchive = [System.IO.Compression.ZipFile]::OpenRead($pillowWheelItem.FullName)
+        try {
+            foreach ($ze in $wheelArchive.Entries) {
+                $rawName = $ze.FullName -replace '\\', '/'
+                if ([string]::IsNullOrEmpty($rawName) -or $rawName.EndsWith('/')) { continue }
+                if ($rawName.StartsWith('/') -or $rawName -match '^[A-Za-z]:') {
+                    throw "Unsafe absolute path in Pillow wheel: $($ze.FullName)"
+                }
+                $segments = $rawName.Split('/')
+                if ($segments -contains '..' -or $segments -contains '.' -or $segments -contains '') {
+                    throw "Unsafe path segment in Pillow wheel: $($ze.FullName)"
+                }
+                if (!$seenWheelRels.Add($rawName)) {
+                    throw "Duplicate entry in Pillow wheel: $rawName"
+                }
+                $destPath = [System.IO.Path]::GetFullPath((Join-Path $sitePackagesRoot ($rawName -replace '/', '\')))
+                if (!$destPath.StartsWith($sitePackagesRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Path traversal detected in Pillow wheel: $($ze.FullName)"
+                }
+                $destParent = Split-Path -Parent $destPath
+                if ($destParent -and !(Test-Path -LiteralPath $destParent)) {
+                    New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+                }
+                $inStream = $ze.Open()
+                try {
+                    $outStream = [System.IO.File]::Open($destPath, [System.IO.FileMode]::CreateNew)
+                    try { $inStream.CopyTo($outStream) }
+                    finally { $outStream.Dispose() }
+                } finally {
+                    $inStream.Dispose()
+                }
+                $item = Get-Item -LiteralPath $destPath
+                $entryRel = "python/Lib/site-packages/" + $rawName
+                if ($entryByRel.ContainsKey($entryRel)) {
+                    throw "Pillow wheel entry collides with embedded Python file: $entryRel"
+                }
+                Add-FileEntry $entryRel $item
+                $embedFileCount++
+                $embedTotalBytes += [int64]$item.Length
+                $pillowFileCount++
+                $pillowTotalBytes += [int64]$item.Length
+            }
+        } finally {
+            $wheelArchive.Dispose()
+        }
+        $pillowMeta = [ordered]@{
+            source_wheel  = $pillowWheelItem.Name
+            source_bytes  = [int64]$pillowWheelItem.Length
+            source_sha256 = $pillowWheelSha
+            site_packages = 'python/Lib/site-packages'
+            files         = $pillowFileCount
+            total_bytes   = $pillowTotalBytes
+        }
     }
 
     # Bundle unified CLI (cli/b70, cli/b70_cli/*.py, b70-cli.cmd) and zero-dep tools inside the single portable ZIP.
@@ -486,6 +615,9 @@ if ($embedZipItem) {
         source_sha256 = $embedZipSha
         files         = $embedFileCount
         total_bytes   = $embedTotalBytes
+    }
+    if ($pillowMeta) {
+        $pythonRuntimeMeta['pillow'] = $pillowMeta
     }
     $cliBundleMeta = [ordered]@{
         entrypoint = 'cli/b70'
@@ -539,7 +671,7 @@ $manifestObj = [ordered]@{
     vision_shm_ring      = $true
     omni_vision_policy   = $true
     python_bundled       = $pythonBundled
-    python_deps          = if ($pythonBundled) { 'bundled Windows embeddable Python 3 (stdlib only; zero system Python required)' } else { 'none (Python 3 stdlib only)' }
+    python_deps          = if ($pythonBundled -and $pillowWheelItem) { 'bundled Windows embeddable Python 3 (stdlib + Pillow for HTTP PNG/JPEG decode; zero system Python required)' } elseif ($pythonBundled) { 'bundled Windows embeddable Python 3 (stdlib only; zero system Python required)' } else { 'none (Python 3 stdlib only)' }
     binaries             = [ordered]@{
         engine           = Make-Finfo 'bin/arcane.exe'
         arcane           = Make-Finfo 'bin/arcane.exe'
@@ -615,6 +747,9 @@ Write-Host ("Packaged {0} ({1:N1} MiB, {2} bytes, sha256={3}, runtime={4}, pytho
 } finally {
     if ($embedStageDir -and (Test-Path -LiteralPath $embedStageDir)) {
         Remove-Item -Recurse -Force -LiteralPath $embedStageDir -ErrorAction SilentlyContinue
+    }
+    if ($pillowDownloadDir -and (Test-Path -LiteralPath $pillowDownloadDir)) {
+        Remove-Item -Recurse -Force -LiteralPath $pillowDownloadDir -ErrorAction SilentlyContinue
     }
 }
 
@@ -725,6 +860,32 @@ print(f'Verified {len(mods)}/10 serve modules under python -I -B ({sys.executabl
                     throw "Bundled b70-cli.cmd --help failed under bare PATH (rc=$($cliHelpRes.ExitCode)): $($cliHelpRes.Stdout)`n$($cliHelpRes.Stderr)"
                 }
                 Write-Host 'Bare-PATH b70-cli.cmd --help PASS (rc=0, bundled python\python.exe)'
+            }
+
+            if (Test-Path -LiteralPath (Join-Path $root 'python\Lib\site-packages\PIL') -PathType Container) {
+                $verifyPilPy = Join-Path $tmpVerify 'verify_pillow.py'
+                $pilCheck = @'
+import io
+import PIL
+from PIL import Image
+
+img = Image.new("RGB", (4, 4), (17, 136, 221))
+for fmt in ("PNG", "JPEG"):
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    buf.seek(0)
+    with Image.open(buf, formats=("PNG", "JPEG", "PPM", "GIF", "BMP", "WEBP", "TIFF")) as decoded:
+        rgb = decoded.convert("RGB")
+        assert rgb.size == (4, 4), f"{fmt} bad size {rgb.size}"
+        assert len(rgb.tobytes()) == 4 * 4 * 3, f"{fmt} bad byte len"
+print(f"Bare-PATH Pillow PNG+JPEG round-trip PASS (PIL {PIL.__version__})")
+'@ -replace "`r`n", "`n"
+                [System.IO.File]::WriteAllBytes($verifyPilPy, $utf8NoBom.GetBytes($pilCheck))
+                $pilRes = Invoke-BarePath $bundledPyExe ('-I -B "{0}"' -f $verifyPilPy) $root 30000
+                if ($pilRes.ExitCode -ne 0) {
+                    throw "Bundled Pillow PNG+JPEG check failed under bare PATH (rc=$($pilRes.ExitCode)): $($pilRes.Stdout)`n$($pilRes.Stderr)"
+                }
+                Write-Host $pilRes.Stdout.Trim()
             }
         } else {
             $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

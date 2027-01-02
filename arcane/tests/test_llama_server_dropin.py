@@ -232,9 +232,9 @@ class _MockPool:
         return srv.ReplicaPool.slots_snapshot(self, model_name=model_name)
 
 
-def _start_test_server(engine: _MockEngine, *, strict_params: bool = False):
+def _start_test_server(engine: _MockEngine, *, strict_params: bool = False, with_scheduler: bool = True):
     tok = _MockTokenizer()
-    pool = _MockPool(engine)
+    pool = _MockPool(engine, with_scheduler=with_scheduler)
     handler_cls = srv.make_http_handler(
         pool=pool,
         tok=tok,
@@ -668,6 +668,118 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
             server.shutdown()
             server.server_close()
             th.join(timeout=2)
+
+    def test_single_slot_and_wide_slot_one_token_timings_zero_rate_and_post_first_accuracy(self) -> None:
+        # 1) Single-slot (native_prefill=True) with eval_count=1 and tiny 0.03 ms pipe read gap:
+        #    MUST report 0.0 (never 1 * 1000 / 0.03 = 33,333 tok/s!).
+        clk_s1 = srv._GenerationClock(1_000_000_000)
+        clk_s1.gen_start = 1_000_000_000
+        clk_s1.prefill_end = 1_100_000_000
+        clk_s1.first_token = 1_100_030_000  # 0.03 ms pipe read latency
+        clk_s1.last_token = 1_100_030_000
+        clk_s1.timed_tokens = 1
+        clk_s1.end = 1_100_200_000
+        t_s1 = srv._llama_timings_obj(clk_s1, prompt_tokens=91, eval_count=1, cached_tokens=0, native_prefill=True)
+        self.assertEqual(t_s1["predicted_n"], 1)
+        self.assertEqual(t_s1["predicted_ms"], 0.0)
+        self.assertEqual(t_s1["predicted_per_token_ms"], 0.0)
+        self.assertEqual(t_s1["predicted_per_second"], 0.0)
+        self.assertAlmostEqual(t_s1["prompt_ms"], 100.0, places=3)
+
+        # 2) Wide-slot (native_prefill=False) with eval_count=1: also strictly 0.0.
+        t_w1 = srv._llama_timings_obj(clk_s1, prompt_tokens=91, eval_count=1, cached_tokens=0, native_prefill=False)
+        self.assertEqual(t_w1["predicted_ms"], 0.0)
+        self.assertEqual(t_w1["predicted_per_token_ms"], 0.0)
+        self.assertEqual(t_w1["predicted_per_second"], 0.0)
+
+        # 3) Single-slot eval_count=2 without receipt uses (eval_count - 1 = 1) over (last_token - first_token).
+        clk_s2 = srv._GenerationClock(1_000_000_000)
+        clk_s2.gen_start = 1_000_000_000
+        clk_s2.prefill_end = 1_100_000_000
+        clk_s2.first_token = 1_100_050_000
+        clk_s2.last_token = 1_120_050_000  # 20 ms for 1 post-first decode step -> 50 tok/s
+        clk_s2.timed_tokens = 2
+        clk_s2.end = 1_121_000_000
+        t_s2 = srv._llama_timings_obj(clk_s2, prompt_tokens=10, eval_count=2, cached_tokens=0, native_prefill=True)
+        self.assertAlmostEqual(t_s2["predicted_ms"], 20.0, places=3)
+        self.assertAlmostEqual(t_s2["predicted_per_token_ms"], 20.0, places=3)
+        self.assertAlmostEqual(t_s2["predicted_per_second"], 50.0, places=3)
+
+        # 4) Single-slot eval_count=5 WITH observer receipt uses @@FED wall ms & @@DONE wall ms / (eval_count - 1).
+        obs = type("_FakeObs", (), {"receipt": (b"@@FED 10 99 12.5", 99, [b"@@DONE", b"5", b"100.0"])})()
+        clk_s5 = srv._GenerationClock(1_000_000_000)
+        clk_s5.gen_start = 1_000_000_000
+        clk_s5.prefill_end = 1_100_000_000
+        clk_s5.first_token = 1_100_050_000
+        clk_s5.last_token = 1_210_050_000
+        clk_s5.timed_tokens = 5
+        clk_s5.end = 1_211_000_000
+        t_s5 = srv._llama_timings_obj(
+            clk_s5, prompt_tokens=10, eval_count=5, cached_tokens=0, native_prefill=True, observer=obs,
+        )
+        self.assertAlmostEqual(t_s5["prompt_ms"], 12.5, places=3)
+        self.assertAlmostEqual(t_s5["predicted_ms"], 100.0, places=3)
+        self.assertAlmostEqual(t_s5["predicted_per_token_ms"], 25.0, places=3)
+        self.assertAlmostEqual(t_s5["predicted_per_second"], 40.0, places=3)
+
+        # 5) End-to-end HTTP checks on BOTH single-slot (with_scheduler=False) and wide-slot (with_scheduler=True):
+        #    1-token response -> predicted_per_second == 0.0; 3-token single-slot -> positive accurate rate.
+        for with_sched in (False, True):
+            with self.subTest(with_scheduler=with_sched):
+                eng_1 = _MockEngine(supports_logprobs=False)
+
+                def _one_tok_gen(prompt_ids, max_tokens, stop_ids, on_token, on_prefill=None, **kwargs):
+                    if on_prefill is not None:
+                        on_prefill(0)
+                    on_token(1)
+                    return 1, "stop"
+
+                eng_1.generate_with_reason = _one_tok_gen  # type: ignore[method-assign]
+                server_1, port_1, th_1 = _start_test_server(eng_1, with_scheduler=with_sched)
+                try:
+                    status, _, data = _http_json(port_1, "POST", "/v1/chat/completions", {
+                        "model": "gemma-4-26b-test",
+                        "messages": [{"role": "user", "content": "Say red"}],
+                        "max_tokens": 1,
+                    })
+                    self.assertEqual(status, 200)
+                    timings = json.loads(data)["timings"]
+                    self.assertEqual(timings["predicted_n"], 1)
+                    self.assertEqual(timings["predicted_ms"], 0.0)
+                    self.assertEqual(timings["predicted_per_token_ms"], 0.0)
+                    self.assertEqual(timings["predicted_per_second"], 0.0)
+                finally:
+                    server_1.shutdown()
+                    server_1.server_close()
+                    th_1.join(timeout=2)
+
+        eng_3 = _MockEngine(supports_logprobs=False)
+
+        def _three_tok_gen(prompt_ids, max_tokens, stop_ids, on_token, on_prefill=None, **kwargs):
+            if on_prefill is not None:
+                on_prefill(0)
+            for tid in (1, 2, 3):
+                time.sleep(0.005)
+                on_token(tid)
+            return 3, "stop"
+
+        eng_3.generate_with_reason = _three_tok_gen  # type: ignore[method-assign]
+        server_3, port_3, th_3 = _start_test_server(eng_3, with_scheduler=False)
+        try:
+            status, _, data = _http_json(port_3, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Say three words"}],
+            })
+            self.assertEqual(status, 200)
+            timings = json.loads(data)["timings"]
+            self.assertEqual(timings["predicted_n"], 3)
+            self.assertGreater(timings["predicted_ms"], 0.0)
+            self.assertGreater(timings["predicted_per_second"], 0.0)
+            self.assertGreater(timings["predicted_per_token_ms"], 0.0)
+        finally:
+            server_3.shutdown()
+            server_3.server_close()
+            th_3.join(timeout=2)
 
 
 if __name__ == "__main__":

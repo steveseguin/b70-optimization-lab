@@ -198,6 +198,7 @@ class TestWinEmbedPythonPackaging(unittest.TestCase):
                 str(pyzip),
                 "-EmbedPythonSha256",
                 pyzip_sha.upper(),
+                "-SkipPillow",
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
@@ -290,9 +291,79 @@ class TestWinEmbedPythonPackaging(unittest.TestCase):
                     zf.writestr("python.exe", b"MZ1")
                     zf.writestr("sub/a.txt", b"1")
                     zf.writestr("sub\\a.txt", b"2")
-            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(dup_zip))
+            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(dup_zip), "-SkipPillow")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Duplicate entry", proc.stdout + proc.stderr)
+
+            # 6) -EmbedPillowWheel requires -EmbedPythonZip, conflicts with -SkipPillow, rejects non-.whl & ZipSlip
+            good_whl = Path(td) / "pillow-13.1.0-cp312-cp312-win_amd64.whl"
+            _make_zip(good_whl, {"PIL/__init__.py": b"__version__='13.1.0'\n"})
+            proc = _run_packager(bdir, odir, "-EmbedPillowWheel", str(good_whl))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("-EmbedPillowWheel requires -EmbedPythonZip", proc.stdout + proc.stderr)
+
+            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(good_zip), "-EmbedPillowWheel", str(good_whl), "-SkipPillow")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("cannot be combined with -SkipPillow", proc.stdout + proc.stderr)
+
+            bad_ext = Path(td) / "pillow.zip"
+            _make_zip(bad_ext, {"PIL/__init__.py": b"x"})
+            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(good_zip), "-EmbedPillowWheel", str(bad_ext))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Expected a .whl file", proc.stdout + proc.stderr)
+
+            slip_whl = Path(td) / "pillow-bad-cp312-cp312-win_amd64.whl"
+            _make_zip(slip_whl, {"../evil.py": b"boom"})
+            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(good_zip), "-EmbedPillowWheel", str(slip_whl))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Unsafe path segment in Pillow wheel", proc.stdout + proc.stderr)
+
+    def test_embed_pillow_wheel_explicit_and_sibling_autodiscovery(self):
+        with tempfile.TemporaryDirectory(prefix="arcane-pillow-") as td:
+            bdir = Path(td) / "build"
+            odir = Path(td) / "out"
+            pyzip = Path(td) / "synthetic-python-embed.zip"
+            whl = Path(td) / "pillow-13.1.0-cp312-cp312-win_amd64.whl"
+            _seed_build_dir(bdir)
+            embed_files = {
+                "python.exe": b"MZ\x90\x00SYNTH_PY",
+                "python312._pth": b"python312.zip\r\n.\r\n",
+                "python312.zip": b"PK\x05\x06" + b"\x00" * 18,
+            }
+            whl_files = {
+                "PIL/__init__.py": b"__version__ = '13.1.0'\n",
+                "PIL/Image.py": b"# stub\n",
+                "pillow-13.1.0.dist-info/METADATA": b"Name: pillow\nVersion: 13.1.0\n",
+            }
+            _make_zip(pyzip, embed_files)
+            _make_zip(whl, whl_files)
+            whl_sha = _sha256_bytes(whl.read_bytes())
+
+            # Test sibling auto-discovery (no -EmbedPillowWheel flag passed!)
+            proc = _run_packager(bdir, odir, "-EmbedPythonZip", str(pyzip))
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+            pkg = "arcane-v2.12-universal-bmg_g31-win64-x86_64"
+            with zipfile.ZipFile(odir / f"{pkg}.zip", "r") as zf:
+                manifest = json.loads(zf.read(f"{pkg}/manifest.json").decode("utf-8"))
+                self.assertIn("Pillow", manifest["python_deps"])
+                pr = manifest["python_runtime"]
+                self.assertEqual(pr["files"], len(embed_files) + len(whl_files))
+                pil_meta = pr["pillow"]
+                self.assertEqual(pil_meta["source_wheel"], whl.name)
+                self.assertEqual(pil_meta["source_sha256"], whl_sha)
+                self.assertEqual(pil_meta["site_packages"], "python/Lib/site-packages")
+                self.assertEqual(pil_meta["files"], len(whl_files))
+                self.assertEqual(
+                    zf.read(f"{pkg}/python/python312._pth"),
+                    b"python312.zip\r\n.\r\n../serve\r\n../cli\r\n../tools\r\nLib/site-packages\r\n",
+                )
+                for rel, raw in whl_files.items():
+                    self.assertEqual(zf.read(f"{pkg}/python/Lib/site-packages/{rel}"), raw)
+                sums = [ln for ln in zf.read(f"{pkg}/SHA256SUMS.txt").decode("utf-8").splitlines() if ln]
+                sum_map = {ln.split("  ", 1)[1]: ln.split("  ", 1)[0] for ln in sums}
+                for rel, raw in whl_files.items():
+                    self.assertEqual(sum_map[f"python/Lib/site-packages/{rel}"], _sha256_bytes(raw))
 
     def test_arcane_serve_cmd_resolution_and_bare_path_exit_2(self):
         with tempfile.TemporaryDirectory(prefix="arcane-cmd-") as td:

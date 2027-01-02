@@ -348,7 +348,7 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr>
             <td><code>amd-rocm</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a>; plus <a href="#amd-rocm-wave-o">Wave O <strong>57-HSACO</strong> hill-climb</a> hitting <strong>298.31 GB/s</strong> with 0 spills / 0 B scratch and flagging 2 real stack-using candidates for rejection), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a>; <a href="#amd-rocm-wave-o">Wave O <strong>57-HSACO</strong> hill-climb</a> hitting <strong>298.31 GB/s</strong> with 0 spills / 0 B scratch and flagging 2 real stack-using candidates; plus <a href="#amd-rocm-wave-p3">Wave P3 <strong>42/43</strong> fused <code>Q4_K</code> SwiGLU/Down+Res HSACOs</a> with 0 spills / 0 B scratch / 0 <code>scratch_*</code> ops), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
           </tr>
           <tr>
@@ -417,6 +417,33 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr><td><code>sk_g8_bc16_dbuf</code></td><td>0</td><td><strong>pass</strong></td><td>41 / 26</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (Split-K <code>1K–4K</code> winner)</td></tr>
           <tr><td><code>sk_g8_bc32_vec4</code></td><td>0</td><td><strong>pass</strong></td><td>40 / 26</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (Split-K <code>8K–16K</code> winner)</td></tr>
           <tr><td><code>r2_gemm_m16_w128</code></td><td>0</td><td><strong>pass</strong></td><td>106 / 22</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>PASS</strong> (<code>Q4_K</code> GEMM <code>M=16</code> winner)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 id="amd-rocm-wave-p3">Wave P3 sync: fused <code>Q4_K</code> SwiGLU &amp; Down/Wo+Residual (<code>42/43</code> PASS)</h3>
+    <p>Follow-up scan using the unchanged <code>ikc.pyz</code> SHA-256 above on Windows 11 (<code>gfx1200</code>, HIP <code>7.0.51384</code>, COMGR <code>v3.0</code>, raw GDDR6 ceiling <code>301.61 GB/s</code>) passed <strong><code>42/43</code></strong> unique HSACOs with <code>0</code> VGPR/SGPR spills, <code>0 B</code> scratch, and <code>0</code> <code>scratch_*</code> disassembly instructions — rejecting only the deliberate negative scratch control <code>neg_scratch_swiglu_ctrl</code> (<code>warn</code>, <code>rc=0</code>, <code>scratch=272 B</code>, <code>17</code> <code>scratch_*</code> ops). See full receipt <a href="../results/hybrid-win11-wave-p-fused-q4k-swiglu-down-residual.md"><code>results/hybrid-win11-wave-p-fused-q4k-swiglu-down-residual.md</code></a>.</p>
+    <p class="ikc-note"><strong>Key verified 0-spill wins:</strong> interleaving <code>gate+up</code> loads cut <code>gfx1200</code> VGPRs <strong><code>110 → 83</code></strong> (<code>0</code> spills, <code>0 B</code> LDS), lifting cold <code>216 MiB</code> MoE by <strong><code>+15.4%</code></strong> (<code>0.0706 → 0.0612 ms</code>). <code>Qwen3-30B-A3B</code> 8-expert MoE fused SwiGLU (<code>24 → 1</code>) hit <strong><code>3.92×</code> GPU</strong> (<code>0.0491 ms</code>; R2 <code>fmoe_gu_4sb_w64_ilv</code> <code>0.0466 ms</code>, <code>303.8 GB/s</code>), fused Down+Res (<code>17 → 1</code>) hit <strong><code>1.91×</code> GPU</strong> (<code>0.0370 ms</code>), <code>8B M=1</code> hit <code>1.187×</code> / <code>1.197×</code> GPU, <code>M=16</code> SwiGLU GEMM reached <strong><code>3,284.0 GFLOP/s</code></strong>, and live 80L 70B-geometry AMD <code>24L</code> (<code>168 → 72</code> launches, rotating slab, synthetic weights) hit <code>1.105–1.120×</code> (<code>44.29 → 40.08 ms</code> at <code>4K</code>; projected, not measured, full-resident <code>42.56 GB</code> 70B: <code>5.13/5.23 tok/s</code> isolated/live bounds @ <code>4K</code>, no local 70B GGUF).</p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th>Candidate</th>
+            <th><code>rc</code></th>
+            <th>Status</th>
+            <th>VGPR / SGPR</th>
+            <th>LDS (B)</th>
+            <th>VGPR / SGPR spill</th>
+            <th><code>scratch_bytes</code> / <code>scratch_*</code></th>
+            <th>Gate decision</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>neg_scratch_swiglu_ctrl</code></td><td>0</td><td><strong>warn</strong></td><td>65 / 10</td><td>0</td><td>0 / 0</td><td>272 / 17</td><td><strong>REJECTED</strong> (negative control: stack scratch)</td></tr>
+          <tr><td><code>fgup_4sb_1r_w128_ilv</code></td><td>0</td><td><strong>pass</strong></td><td>83 / 16</td><td>0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td><strong>PASS</strong> (<code>8B M=1</code> SwiGLU, 1.187× GPU)</td></tr>
+          <tr><td><code>fgup_m16_w128</code></td><td>0</td><td><strong>pass</strong></td><td>184 / 24</td><td>0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td><strong>PASS</strong> (<code>70B M=16</code> SwiGLU, 3,284.0 GFLOP/s)</td></tr>
+          <tr><td><code>fmoe_gu_4sb_w128</code></td><td>0</td><td><strong>pass</strong></td><td>110 / 22</td><td>0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td><strong>PASS</strong> (baseline MoE GU, 3.92× vs 24 launches)</td></tr>
+          <tr><td><code>fmoe_gu_4sb_w64_ilv</code></td><td>0</td><td><strong>pass</strong></td><td>83 / 22</td><td>0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td><strong>PASS</strong> (R2 interleaved MoE GU, 0.0466 ms)</td></tr>
+          <tr><td><code>fmoe_dn_4sb_w256</code></td><td>0</td><td><strong>pass</strong></td><td>94 / 23</td><td>0</td><td>0 / 0</td><td><strong>0 / 0</strong></td><td><strong>PASS</strong> (MoE Down+Res, 0.0369 ms)</td></tr>
         </tbody>
       </table>
     </div>
