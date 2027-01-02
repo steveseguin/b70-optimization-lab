@@ -19,6 +19,7 @@ import http.client
 import json
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -269,6 +270,9 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         health = json.loads(raw)
         self.assertEqual(health["sticky_hits"], 3)
         self.assertEqual(health["sticky_fallbacks"], 0)
+        deadline = time.monotonic() + 2.0
+        while slot.in_flight != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(slot.in_flight, 0)
 
         # CORS preflight on both b70d and direct universal_server.py allows session headers.
@@ -345,6 +349,9 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         exposed = {h.strip() for h in hdrs.get("access-control-expose-headers", "").split(",")}
         for k in (*VISION_HEADERS.keys(), "X-Arcane-Warning"):
             self.assertIn(k, exposed)
+        deadline = time.monotonic() + 2.0
+        while slot.in_flight != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(slot.in_flight, 0)
 
         # Direct universal_server.py also exposes all 6 vision telemetry headers in CORS.
@@ -411,6 +418,9 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         msg_t = json.loads(raw_t)["error"]["message"]
         self.assertIn("Native omni audio tower (--audio)", msg_t)
         self.assertIn("--audio-helper", msg_t)
+        deadline = time.monotonic() + 2.0
+        while slot.in_flight != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(slot.in_flight, 0)
 
         # 2. Non-omni worker preserves _TTS_HELPER_HINT and _AUDIO_HELPER_HINT verbatim.
@@ -585,6 +595,9 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
             )
             self.assertEqual(st_b, 400, (bad_hdrs, raw_b))
         self.assertEqual(len(seen_ckpt_sessions), bad_before)
+        deadline = time.monotonic() + 2.0
+        while slot.in_flight != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(slot.in_flight, 0)
 
         # 3. All 4 headers are allowed in CORS preflight on both b70d and direct universal_server.py.

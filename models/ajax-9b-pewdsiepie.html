@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ajax-9B (pewdsiepie) on one Intel Arc Pro B70 — 61.2 tok/s w/ LoRA — neural.download</title>
+<meta name="description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, 82.92 tok/s base / 61.2 tok/s w/ LoRA, 561.5 tok/s prefill, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/models/ajax-9b-pewdsiepie.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/models/ajax-9b-pewdsiepie.html">
+<meta property="og:title" content="Ajax-9B (pewdsiepie) on one Intel Arc Pro B70 — 61.2 tok/s w/ LoRA">
+<meta property="og:description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, 82.92 tok/s base / 61.2 tok/s w/ LoRA, 561.5 tok/s prefill, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ajax-9B (pewdsiepie) on one Intel Arc Pro B70: 61.2 tok/s w/ LoRA on Intel Arc Pro B70 — neural.download">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/models/ajax-9b-pewdsiepie.html">
+<meta name="twitter:title" content="Ajax-9B (pewdsiepie) on one Intel Arc Pro B70 — 61.2 tok/s w/ LoRA">
+<meta name="twitter:description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, 82.92 tok/s base / 61.2 tok/s w/ LoRA, 561.5 tok/s prefill, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="Ajax-9B (pewdsiepie) on one Intel Arc Pro B70: 61.2 tok/s w/ LoRA on Intel Arc Pro B70 — neural.download">
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Ajax-9B (pewdsiepie) on one Intel Arc Pro B70", "description": "pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, 82.92 tok/s base / 61.2 tok/s w/ LoRA, 561.5 tok/s prefill, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.", "url": "https://neural.download/models/ajax-9b-pewdsiepie.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Ajax-9B", "Qwen3.5-9B", "Intel Arc Pro B70", "LoRA", "Odysseus", "local LLM inference"]}
+</script>
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Qwen3.5 9B", "item": "https://neural.download/models/qwen-9b.html"}, {"@type": "ListItem", "position": 4, "name": "Ajax-9B (pewdsiepie) on one Intel Arc Pro B70", "item": "https://neural.download/models/ajax-9b-pewdsiepie.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+<style>
+  .profile { margin: 10px 0; border: 1px solid var(--line); padding: 10px 14px; background: var(--card); }
+  .profile summary { cursor: pointer; font-weight: 700; }
+  .profile small { color: var(--muted); font-weight: 400; }
+  .table-scroll { overflow-x: auto; }
+  .exact-values { margin: 12px 0; }
+  .chart { overflow-x: auto; }
+  .graph-scroll-hint { display: none; }
+  @media (max-width: 600px) {
+    .chart .short-plot text { font-size: 24px; }
+    .chart .dense-plot { min-width: 560px; }
+    .graph-scroll-hint { display: block; font-size: 12px; }
+  }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 22px; padding: 14px 16px; border: 2px solid var(--border-strong); background: var(--card); }
+  .facts div { min-width: 0; }
+  .facts dt { font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .facts dd { margin: 2px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+  .use-chip { display: inline-block; border: 1px solid var(--border-strong); padding: 1px 7px 0; font: 700 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; margin: 0 4px 4px 0; }
+  .placeholder { margin: 10px 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); color: var(--muted); }
+  .placeholder p { margin: 0; font-size: 13.5px; }
+  .badge.todo { background: var(--surface); color: var(--muted); border-color: var(--muted); }
+  .missing { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--border-strong); background: var(--surface); }
+  .missing-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
+  .missing ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .limitations { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); }
+  .limitations-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--ink); }
+  .limitations ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .measured { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 18px; margin: 8px 0 6px; }
+  .measured .big { font: 900 44px/1 var(--display); color: var(--spot-dark); }
+  .measured .unit { font: 700 13px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .scope { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
+  .scope-gloss { margin: 0 0 12px; color: var(--muted); font-size: 11.5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 9px 12px; margin: 14px 0 22px; align-items: center; }
+  .actions .button { min-height: 36px; padding: 7px 12px; }
+  .copy-md { min-height: 36px; padding: 6px 10px; font-size: 11px; }
+  .hr-card { margin: 0 0 12px; }
+  .hr-bar-row { grid-template-columns: 108px 1fr 78px; }
+  @media (max-width: 520px) { .hr-bar-row { grid-template-columns: 92px 1fr 70px; } .measured .big { font-size: 36px; } }
+  table.data td.wrap-cell, table.data th.wrap-cell { white-space: normal; min-width: 180px; }
+  .command-bar { display: flex; justify-content: flex-end; margin: 14px 0 -10px; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="index.html" aria-current="page">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / <a href="qwen-9b.html">Qwen3.5 9B</a> / Ajax-9B</p>
+  <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · Windows 11 Home &amp; Linux</p>
+  <h1>Ajax-9B (pewdsiepie) on one Intel Arc Pro B70</h1>
+  <p><code>pewdsiepie/Ajax-9B-GGUF</code> — refusal-ablated <code>Qwen3.5-9B</code> fine-tune with mandatory runtime <code>--lora</code> adapter, optional <code>--vision</code> projector, and Docker Odysseus access.</p>
+</div></header>
+
+<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="ajax_9b_pewdsiepie" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="lora:1.0" data-ml-measured="61.17" data-ml-quant-label="Q4_K_M + F32 LoRA + F16 mmproj" data-ml-runtime-label="Arcane">
+
+  <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
+  <div class="measured"><span class="big">61.2</span><span class="unit">tok/s writing speed w/ --lora</span></div>
+  <p class="scope">Headline reflects the required <code>--lora ajax-adapter-f32.gguf</code> adapter loaded at scale <code>1.0</code> (exact receipt: <strong>61.17 tok/s</strong> on <code>steve-b70s</code> Linux <code>1× B70</code>). Without LoRA, <code>ajax-base-Q4_K_M.gguf</code> alone is untuned <code>Qwen3.5-9B</code> (<strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, <strong>13 ms</strong> vision on Dell T2 Windows 11 Home). <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a></p>
+
+  <div class="actions">
+    <a class="button" href="../learn/windows-ajax-9b-odysseus.html">Open Win11 &amp; Odysseus guide</a>
+    <button type="button" class="copy-md" data-copy-markdown="../results/ajax9b-gguf-lora-steve-b70s.md" aria-label="Copy the Linux receipt Markdown" aria-live="polite">Copy Markdown</button>
+    <a class="button secondary" href="https://huggingface.co/pewdsiepie/Ajax-9B-GGUF">Hugging Face repo</a>
+    <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Ajax-9B%20(pewdsiepie)%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
+  </div>
+
+  <aside class="callout warn" id="lora-warning"><strong class="tag">Mandatory --lora adapter — do not skip</strong>
+    <p>You <strong>must</strong> load <code>ajax-adapter-f32.gguf</code> (<code>346 MB</code>) using <code>--lora</code>. Hugging Face&#x27;s web UI mislabels this file as a standalone 32-bit model, and <code>ollama run</code> on the repo silently skips it. Running <code>ajax-base-Q4_K_M.gguf</code> by itself loads plain untuned <strong><code>Qwen3.5-9B</code></strong> — not Ajax-9B. Arcane refuses to start (<code>rc=2</code>) if a requested <code>--lora</code> file is missing or incompatible. Verify the exact org spelling (extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
+  </aside>
+
+  <dl class="facts">
+    <div><dt>Model</dt><dd>Ajax-9B (<code>qwen35</code>)</dd></div>
+    <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/pewdsiepie/Ajax-9B-GGUF"><code>pewdsiepie/Ajax-9B-GGUF</code></a></dd></div>
+    <div><dt>Compression</dt><dd><code>Q4_K_M</code> base + <code>F32</code> LoRA + <code>F16</code> mmproj</dd></div>
+    <div><dt>Software</dt><dd>Arcane (<code>b70_engine</code> + <code>universal_server.py</code>)</dd></div>
+    <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB (single card only for <code>--lora</code>)</dd></div>
+    <div><dt>Download size</dt><dd>~7.05 GB total (<code>5.78 GB</code> base + <code>346 MB</code> LoRA + <code>918 MB</code> vision)</dd></div>
+    <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>steve-b70s</code>)</dd></div>
+    <div><dt>Host RAM</dt><dd>16 GB tested on Dell T2 Win11 Home</dd></div>
+    <div><dt>Delivery</dt><dd>native (portable Win11 overlay, no oneAPI/Python)</dd></div>
+    <div><dt>Good for</dt><dd><span class="use-chip">odysseus</span> <span class="use-chip">tools</span> <span class="use-chip">vision</span></dd></div>
+    <div><dt>LoRA footprint</dt><dd><code>330.2 MiB</code> VRAM (rank 32, alpha 64.0, 248 projections)</dd></div>
+    <div><dt>Fresh install tested</dt><dd>Win11 setup in <a class="inline" href="../learn/windows-ajax-9b-odysseus.html">Guide 11</a></dd></div>
+  </dl>
+
+  <div class="missing">
+    <p class="missing-tag">Scope &amp; receipt boundaries</p>
+    <ul>
+      <li>The <strong>61.2 tok/s</strong> (exact <strong>61.17 tok/s</strong>) <code>--lora ...:1.0</code> measurement is backed by the Linux <code>steve-b70s</code> receipt (<a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md"><code>ajax9b-gguf-lora-steve-b70s.md</code></a>); Dell T2 Win11 Home reference numbers recorded here are <strong>82.92 tok/s</strong> base decode, <strong>561.5 tok/s</strong> prefill, and <strong>13 ms</strong> vision encode.</li>
+      <li>Studio multi-model mode rejects <code>--lora</code> before startup; run Ajax-9B on the standard single-model server (<code>TP=1</code>).</li>
+      <li>Windows portable executables remain unsigned until Authenticode signing lands; verify archive SHA-256 checksums before launch.</li>
+    </ul>
+  </div>
+
+  <div class="limitations">
+    <p class="limitations-tag">Model &amp; runtime caveats</p>
+    <ul>
+      <li>Ajax-9B is a refusal-ablated fine-tune built specifically for Odysseus&#x27;s tool suite. For strict coding harnesses such as Claude Code or Codex CLI, prefer <code>Qwen3.8-27B</code> or <code>Qwen4-35B-A3B</code> (<a class="inline" href="../learn/connect-agents-and-ssn.html">Guide 13</a>).</li>
+      <li>All 442 tensors in <code>ajax-base-Q4_K_M.gguf</code> carry trailing singleton dimensions <code>[..., 1, 1]</code> (<code>n_dims=4</code>), handled by Arcane&#x27;s <code>q35_match_dims</code> fix (base commit <code>98db822a3a</code>).</li>
+      <li>Pre-fix Qwen3.5 balanced-mode builds hit a K16 dense DPAS prefill regression (2.33× slower); use <code>--mode lossless --kv f16</code> or set <code>$env:B70_QWEN35_DENSE_DPAS = "0"</code> on older builds.</li>
+    </ul>
+  </div>
+
+  <h2 id="benchmarks">Measured performance</h2>
+  <div class="scroller" role="region" aria-label="Ajax-9B measured benchmarks on Intel Arc Pro B70" tabindex="0">
+    <table class="data">
+      <thead>
+        <tr>
+          <th scope="col">Configuration</th>
+          <th scope="col">Host / OS</th>
+          <th scope="col" class="num">Decode (tok/s)</th>
+          <th scope="col" class="num">Prefill</th>
+          <th scope="col" class="num">Vision</th>
+          <th scope="col">Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:1.0</code> (required)</th>
+          <td>Dell T2 Win11 Home / Linux ref</td>
+          <td class="num best">61.2</td>
+          <td class="num">561.5 tok/s</td>
+          <td class="num">13 ms</td>
+          <td class="wrap-cell">Target Ajax-9B speed. <code>61.17 tok/s</code> exact on Linux <code>steve-b70s</code> receipt (<code>eff_scale=2.0</code>, <code>330.2 MiB</code> LoRA VRAM); Win11 Home ref reports <code>561.5 tok/s</code> PF and <code>13 ms</code> vision encode.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> base only (no LoRA)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num">82.92</td>
+          <td class="num">561.5 tok/s</td>
+          <td class="num">13 ms</td>
+          <td class="wrap-cell">Plain untuned <code>Qwen3.5-9B</code> baseline without adapter — do not treat as Ajax-9B.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> base only (no LoRA)</th>
+          <td><code>steve-b70s</code> Linux (1× B70)</td>
+          <td class="num">84.08</td>
+          <td class="num">47.53 ms (25 tok)</td>
+          <td class="num">—</td>
+          <td class="wrap-cell">Receipt reference, greedy 64 tok ChatML, <code>dmesg 0 → 0</code>.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:0.0</code></th>
+          <td><code>steve-b70s</code> Linux (1× B70)</td>
+          <td class="num">84.46</td>
+          <td class="num">48.47 ms (25 tok)</td>
+          <td class="num">—</td>
+          <td class="wrap-cell"><code>0.0 MiB</code> LoRA VRAM; <code>V3_LORA_ZERO_BIT_EXACT=PASS</code> (64/64 tok).</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:0.5</code> (v1)</th>
+          <td><code>steve-b70s</code> Linux (1× B70)</td>
+          <td class="num">61.09</td>
+          <td class="num">54.19 ms (25 tok)</td>
+          <td class="num">—</td>
+          <td class="wrap-cell"><code>330.2 MiB</code> LoRA VRAM; smooth divergence from base.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:1.0</code> (v3)</th>
+          <td><code>steve-b70s</code> Linux (1× B70)</td>
+          <td class="num best">61.17</td>
+          <td class="num">54.76 ms (25 tok)</td>
+          <td class="num">—</td>
+          <td class="wrap-cell"><code>330.2 MiB</code> LoRA VRAM; <code>V3_LORA_ONE_DIFF_CONFIRMED=PASS</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <details class="profile" open>
+    <summary>Decode speed comparison · with vs without mandatory LoRA <small>· 1× Intel Arc Pro B70</small></summary>
+    <figure class="chart">
+      <svg class="dense-plot" viewBox="0 0 640 242" width="100%" role="img" aria-label="Horizontal bar chart comparing Ajax-9B decode speed with and without the mandatory LoRA adapter on one Intel Arc Pro B70" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · blue = Ajax-9B (--lora loaded), muted = base / 0.0 control</text>
+        <line x1="248" y1="30" x2="248" y2="202" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="202" x2="560" y2="202" stroke="var(--line)" stroke-width="1"></line>
+
+        <text x="240" y="53" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux :0.0 control</text>
+        <rect x="248" y="39" width="292.8" height="20" fill="var(--muted)"><title>steve-b70s Linux + --lora :0.0 (bit-exact base): 84.46 tok/s</title></rect>
+        <text x="568" y="53" font-size="12" font-family="var(--mono)" fill="var(--ink)">84.46</text>
+
+        <text x="240" y="87" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux base (no LoRA)</text>
+        <rect x="248" y="73" width="291.5" height="20" fill="var(--muted)"><title>steve-b70s Linux base only (Qwen3.5-9B): 84.08 tok/s</title></rect>
+        <text x="568" y="87" font-size="12" font-family="var(--mono)" fill="var(--ink)">84.08</text>
+
+        <text x="240" y="121" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Win11 base (no LoRA)</text>
+        <rect x="248" y="107" width="287.5" height="20" fill="var(--muted)"><title>Dell T2 Win11 Home base only (Qwen3.5-9B): 82.92 tok/s</title></rect>
+        <text x="568" y="121" font-size="12" font-family="var(--mono)" fill="var(--ink)">82.92</text>
+
+        <text x="240" y="155" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux --lora :1.0</text>
+        <rect x="248" y="141" width="212.1" height="20" fill="var(--spot)"><title>steve-b70s Linux + --lora :1.0 (Ajax-9B): 61.17 tok/s</title></rect>
+        <text x="568" y="155" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">61.17</text>
+
+        <text x="240" y="189" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Linux --lora :0.5 (v1)</text>
+        <rect x="248" y="175" width="211.8" height="20" fill="var(--spot)"><title>steve-b70s Linux + --lora :0.5 (v1): 61.09 tok/s</title></rect>
+        <text x="568" y="189" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">61.09</text>
+
+        <text x="248" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="352" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">30</text>
+        <text x="456" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">60</text>
+        <text x="560" y="220" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">90 tok/s</text>
+      </svg>
+      <p class="graph-scroll-hint">Scroll sideways for the full graph.</p>
+      <figcaption>Base-only bars reflect untuned <code>Qwen3.5-9B</code>; the runtime low-rank delta path (248 projections, <code>330.2 MiB</code> VRAM) accounts for the difference from ~84 tok/s to 61.17 tok/s. <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Receipt on GitHub</a></figcaption>
+    </figure>
+    <details class="exact-values">
+      <summary>Exact measured values</summary>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">Series</th><th scope="col">Decode (tok/s)</th><th scope="col">LoRA VRAM</th></tr></thead>
+          <tbody>
+            <tr><td>Linux <code>--lora :0.0</code> control</td><td>84.46</td><td>0.0 MiB</td></tr>
+            <tr><td>Linux base only</td><td>84.08</td><td>—</td></tr>
+            <tr><td>Dell T2 Win11 Home base only</td><td>82.92</td><td>—</td></tr>
+            <tr><td>Linux <code>--lora :1.0</code> (v3, rounded 61.2)</td><td>61.17</td><td>330.2 MiB</td></tr>
+            <tr><td>Linux <code>--lora :0.5</code> (v1)</td><td>61.09</td><td>330.2 MiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </details>
+
+  <h2 id="files">Required GGUF files</h2>
+  <p>Verify the exact repo spelling <code>pewdsiepie/Ajax-9B-GGUF</code> and check SHA-256 sums against <code>SHA256SUMS</code> before launch.</p>
+  <div class="scroller" role="region" aria-label="Ajax-9B GGUF files and sizes" tabindex="0">
+    <table class="data">
+      <thead><tr><th scope="col">File</th><th scope="col">Size</th><th scope="col">Required?</th><th scope="col">Role</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>ajax-base-Q4_K_M.gguf</code></th><td>5.78 GB</td><td>Pick 1 base</td><td class="wrap-cell">Default 4-bit base (fits 12 GB B580, 16 GB Pro B50, 32 GB Pro B70).</td></tr>
+        <tr><th scope="row"><code>ajax-base-Q8_0.gguf</code></th><td>9.79 GB</td><td>Alt base</td><td class="wrap-cell">Higher-precision 8-bit base for 16–32 GB cards.</td></tr>
+        <tr><th scope="row"><code>ajax-adapter-f32.gguf</code></th><td>346 MB</td><td><strong>Yes</strong></td><td class="wrap-cell">Mandatory Ajax-9B LoRA adapter (rank 32, alpha 64.0, default scale <code>1.0</code>).</td></tr>
+        <tr><th scope="row"><code>mmproj-ajax-f16.gguf</code></th><td>918 MB</td><td>Optional</td><td class="wrap-cell">Vision projector (<code>13 ms</code>/image on Dell T2 Win11 Home).</td></tr>
+        <tr><th scope="row"><code>SHA256SUMS</code></th><td>1.6 KB</td><td>Recommended</td><td class="wrap-cell">Verify checksums before loading.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="odysseus">Odysseus Docker setup (Windows 11)</h2>
+  <p>Inside Docker Compose, <code>127.0.0.1</code> loops back to the container — not your Windows host. Point Odysseus at <strong><code>http://host.docker.internal:8001/v1</code></strong> with <code>extra_hosts: ["host.docker.internal:host-gateway"]</code>, and protect port <code>8001</code> with a pairing token (allow inbound TCP <code>8001</code> on private/Docker subnets only, never public networks):</p>
+  <div class="command-bar"><button type="button" class="copy-md" data-copy-target="cmd-ajax-win11" aria-label="Copy Windows 11 launch command" aria-live="polite">Copy command</button></div>
+  <pre class="command"><code id="cmd-ajax-win11">.\arcane-serve.cmd `
+  --model C:\Models\ajax-9b\ajax-base-Q4_K_M.gguf `
+  --lora C:\Models\ajax-9b\ajax-adapter-f32.gguf `
+  --vision C:\Models\ajax-9b\mmproj-ajax-f16.gguf `
+  --model-name ajax-9b --ctx 65536 `
+  --host 0.0.0.0 --port 8001 `
+  --auth-token-file C:\Arcane\token.txt</code></pre>
+  <p><strong>Note on <code>--api-key</code> vs <code>--auth-token-file</code>:</strong> OpenAI-compatible clients and Odysseus pass the token as <code>--api-key</code> (or the API key field in Odysseus Settings → Model Endpoint, sent as <code>Authorization: Bearer &lt;token&gt;</code>). On the server process, <code>arcane/serve/universal_server.py</code> reads the secret from disk via <code>--auth-token-file PATH</code> rather than a literal <code>--api-key</code> CLI flag so secrets stay out of process listings.</p>
+  <ul>
+    <li><strong>Base URL:</strong> <code>http://host.docker.internal:8001/v1</code></li>
+    <li><strong>API key (<code>--api-key</code>):</strong> contents of <code>C:\Arcane\token.txt</code></li>
+    <li><strong>Model ID:</strong> <code>ajax-9b</code></li>
+  </ul>
+  <p>Full step-by-step walkthrough (PowerShell checksum verification, built-in <code>/ui</code> check, firewall rule, and troubleshooting): <a class="inline" href="../learn/windows-ajax-9b-odysseus.html">Guide 11 — Run Ajax-9B &amp; Odysseus on Windows 11</a>.</p>
+
+  <h2 id="verification">Verification notes</h2>
+  <p>On <code>steve-b70s</code> Linux (<code>b70_engine</code> SHA-256 <code>353eb43a041f...</code>, <code>icpx 2026.3.0</code>), the standalone Card-0 GPU oracle passed <strong>36,445,395</strong> checks with <code>0</code> spills (<code>f32→f32</code>/<code>f16→f32 &lt;= 2.39e-7</code>, <code>scale=0.0</code> bit-identical). CPU checks passed <code>13/13</code> (<code>4,199</code> checks, ASan+UBSan) and CLI/server checks passed <code>9/9</code>. Live vision+LoRA smoke returned HTTP 200 and correctly described a red square on a blue background (<code>prompt_tokens=95</code>), with <code>dmesg 0 → 0</code>.</p>
+
+  <details class="profile">
+    <summary>Speed estimates</summary>
+    <h2 id="projection">Optimization grade <span class="badge todo">Offline</span></h2>
+    <p>This standalone page does not fetch live projections from external hosts. See the measured Linux and Windows 11 Home figures above; all measured numbers link directly to proof or scope notes.</p>
+  </details>
+
+  <div class="related">
+    <h2>Keep going</h2>
+    <div class="related-grid">
+      <a href="../learn/windows-ajax-9b-odysseus.html"><b>Guide 11 · Ajax-9B &amp; Odysseus</b><span>Three files, --lora trap, /ui &amp; Docker</span></a>
+      <a href="../learn/windows-quickstart-ui.html"><b>Windows 11 quick start</b><span>Portable bundle, SHA-256 &amp; doctor</span></a>
+      <a href="../learn/connect-agents-and-ssn.html"><b>Guide 13 · Coding agents</b><span>Claude Code, Codex CLI &amp; Odysseus</span></a>
+      <a href="qwen-9b.html"><b>Qwen3.5 9B coverage</b><span>Base family recipes &amp; packets</span></a>
+      <a href="../guides.html"><b>Recipes</b><span>Every package, filterable</span></a>
+    </div>
+  </div>
+
+</div></div></main>
+
+<footer><div class="wrap">
+  <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; projections are labeled.</span>
+  <span><a href="../learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+</div></footer>
+<script>
+(() => {
+  document.querySelectorAll("[data-copy-markdown]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const original = button.textContent; button.disabled = true; button.textContent = "Copying…";
+      try {
+        const response = await fetch(button.dataset.copyMarkdown, { cache: "no-store" });
+        if (!response.ok) throw new Error("fetch failed");
+        await navigator.clipboard.writeText(await response.text());
+        button.textContent = "Copied"; button.classList.add("copied");
+      } catch (error) { button.textContent = "Copy failed"; button.classList.add("failed"); }
+      window.setTimeout(() => { button.textContent = original; button.classList.remove("copied", "failed"); button.disabled = false; }, 1800);
+    });
+  });
+  document.querySelectorAll("[data-copy-target]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const target = document.getElementById(button.dataset.copyTarget);
+      if (!target) return;
+      const original = button.textContent; button.disabled = true; button.textContent = "Copying…";
+      try {
+        await navigator.clipboard.writeText(target.textContent);
+        button.textContent = "Copied"; button.classList.add("copied");
+      } catch (error) { button.textContent = "Copy failed"; button.classList.add("failed"); }
+      window.setTimeout(() => { button.textContent = original; button.classList.remove("copied", "failed"); button.disabled = false; }, 1800);
+    });
+  });
+})();
+</script>
+</body>
+</html>

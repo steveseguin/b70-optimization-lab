@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.10-universal",
-    "version": "v2.10-universal",
-    "asset_name": "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.11-universal",
+    "version": "v2.11-universal",
+    "asset_name": "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.11-universal/arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8",
-    "asset_bytes": 96690255,
+    "asset_sha256": "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7",
+    "asset_bytes": 90333151,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/manifest.json"
+        "arcane-v2.11-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.10-universal/SHA256SUMS.txt"
+        "arcane-v2.11-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -74,6 +74,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-75M4R (31d3740fdd), arcane-v2.10-universal (MiniCPM-o 5.5 full 4-tower omni + Canvas M-RoPE + 0-ULP duplex SNAP/REWIND, Wave-NC10, Muse O/X/AA).
     ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-8D (5111ab3080), arcane-v2.11-universal (MiniCPM-o 5.5 Stage 5A-5F speech + Waves 1-7 vision/SHM/slice-cache/WS E2E, #804/#805/#810/#812-#816).
+    ("arcane-v2.11-universal", "7a09d6b5e88dbb10cfc49fed444bd4627202cfabdecadf26ee904a25e4e2f3b7"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 
@@ -405,7 +408,7 @@ def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
     repo = "unsloth/gemma-4-E4B-it-GGUF"
     rev = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
     q8 = quant == "UD-Q8_K_XL"
-    return _native_entry(
+    entry = _native_entry(
         "gemma-4-e4b" if q8 else "gemma-4-e4b-q4km", f"Gemma 4 E4B-it ({quant})", "gemma4", aliases,
         [
             ModelFileSpec(f"gemma-4-E4B-it-{quant}.gguf", repo, rev, size,
@@ -415,6 +418,8 @@ def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
         ],
         "Gemma 4 E4B with vision and audio support, optional BF16 projector and Q8_0 MTP drafter.",
     )
+    entry.verified_tps = "Verified live on Win11 1x B70 and Intel Xe1 HTTP smoke (promoted from untested; consolidated tok/s sweep pending)"
+    return entry
 
 
 def _minicpmo55_entry() -> ModelEntry:
@@ -460,13 +465,15 @@ def _minicpmo55_entry() -> ModelEntry:
         summary=(
             "Official Apache-2.0 4-tower omni stack on 1x Arc Pro B70: Qwen3.5-MoE Thinker + SigLIP/minicpmo5 Vision "
             "+ Whisper-medium Audio + Llama-768 TTS + token2wav Conformer/DiT/HiFT vocoder + Canvas M-RoPE + 0-ULP "
-            "duplex SNAP/REWIND. All 10 GGUFs (22.97 GiB) fit simultaneously (23.86 GiB @ 8K, 26.20 GiB @ 131K)."
+            "duplex SNAP/REWIND. All 10 GGUFs (22.97 GiB) fit simultaneously (23.86 GiB @ 8K, 26.20 GiB @ 131K). "
+            "Deeply tuned for live 1080p vision, speech & audio (--omni; native audio/speech/duplex via bin/arcane)."
         ),
     )
     entry.min_b70_cards = 1
     entry.modality = "omni"
     entry.verified_tps = (
-        "1x B70 (Stage 3C source build, Q4_K_M, no draft, 16-bit KV): 129.3-141.2 Lossless / 135.7-141.4 Balanced tok/s; "
+        "1x B70 (Q4_K_M + omni, 16-bit KV): 5.12 FPS Balanced / 2.72 FPS Lossless fresh full-detail 1080p E2E; "
+        "Stage 3C text (no draft): 129.3-141.2 Lossless / 135.7-141.4 Balanced tok/s (mean 135.2 / 137.6); "
         "8K prefill 2,893.7 Lossless / 3,815.9 Balanced tok/s; all 10 omni GGUFs fit 23.86 GiB @ 8K / 26.20 GiB @ 131K"
     )
     return entry

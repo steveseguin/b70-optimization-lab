@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech — neural.download</title>
-<meta name="description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta name="description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/minicpm-o.html">
 <meta property="og:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
-<meta property="og:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta property="og:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/minicpm-o.html">
 <meta name="twitter:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
-<meta name="twitter:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta name="twitter:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.11: chat, pictures, real-time video, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"MiniCPM-o 5.5 on One Intel Arc Pro B70","description":"Speeds, memory use, accuracy checks and commands for the full MiniCPM-o 5.5 model on one 32 GiB Intel Arc Pro B70 with Arcane v2.10.","url":"https://neural.download/minicpm-o.html","image":"https://neural.download/og-image.png","datePublished":"2026-12-30","dateModified":"2026-12-30","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["MiniCPM-o 5.5","omni model","Intel Arc Pro B70","Arcane v2.10","speech synthesis","local LLM inference"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"MiniCPM-o 5.5 on One Intel Arc Pro B70","description":"Speeds, memory use, accuracy checks and commands for the full MiniCPM-o 5.5 model on one 32 GiB Intel Arc Pro B70 with Arcane v2.11.","url":"https://neural.download/minicpm-o.html","image":"https://neural.download/og-image.png","datePublished":"2026-12-30","dateModified":"2026-12-31","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["MiniCPM-o 5.5","omni model","Intel Arc Pro B70","Arcane v2.11","speech synthesis","local LLM inference"]}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"MiniCPM-o 5.5","item":"https://neural.download/minicpm-o.html"}]}
@@ -143,7 +143,7 @@
     <g stroke="white" stroke-linecap="round" stroke-width="5"><path d="M106 62v16M128 50v40M150 38v64M172 50v40M194 62v16"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">One Intel Arc Pro B70 · Arcane v2.10</p>
+  <p class="eyebrow">One Intel Arc Pro B70 · Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --></p>
   <h1>MiniCPM-o 5.5</h1>
   <p>One model that chats, looks at pictures, listens and talks back. All of it fits on a single 32 GiB card.</p>
   <div class="run-links">
@@ -152,6 +152,7 @@
     <a href="#memory">Memory</a>
     <a href="#checks">Accuracy</a>
     <a href="downloads.html#universal-release">Download Arcane</a>
+    <a href="learn/minicpm-o-55-omni.html">Live 1080p omni &amp; /v1/realtime guide &rarr;</a>
   </div>
 </div></header>
 
@@ -210,7 +211,7 @@
     </div>
 
     <h3>Use every part with the engine</h3>
-    <p>This is for developers. Unpack the <a href="downloads.html#universal-release">v2.10 download</a> and run this from its folder. The paths are where <code>b70 pull</code> puts the files.</p>
+    <p>This is for developers. Unpack the <a href="downloads.html#universal-release">v2.11 download</a> and run this from its folder. The paths are where <code>b70 pull</code> puts the files.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-engine">Copy</button>
       <pre id="cmd-engine">M="${B70_HOME:-$HOME/.local/share/b70}/models/openbmb--MiniCPM-o-5_5-gguf"
@@ -326,7 +327,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
         <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>129.8 ms</strong></td><td>0.0411</td></tr>
       </tbody>
     </table></div>
-    <p>The talker is next on our list. It uses only about 3% of the card’s memory speed, and we are aiming for about 1.1 to 2.0 ms per code. That is a goal, not a result. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Speech test</a></p>
+    <p><strong>Updated in v2.11 (Stage 5A–5F speech &amp; Waves 1–7 vision):</strong> Standalone TTS talker dropped from <code>534.03 ms</code> (Stage 4B) to <strong><code>27.63 ms</code></strong> (<code>0.967 ms/code</code>, <code>19.33×</code> standalone, <code>RTF 0.0276</code>; integrated live <code>TTS_UNIT 34.56 ms</code>); Token2Mel dropped to <strong><code>34.01 ms</code></strong> (<code>RTF 0.0108</code>); CausalVocoder dropped to <strong><code>14.97 ms</code></strong> (<code>8.16×</code> vs Stage 4B, <code>RTF 0.00474</code>; live <code>token2wav_ref 62.80 ms</code> for <code>3.16 s</code> WAV, <code>cos=0.9999999493</code>). On vision, XMX ViT fusion + zero-VRAM exact temporal slice cache cut 8-frame <code>1080p</code> encode from <code>94.43 → 51.29 ms</code> (<code>1.84×</code> Balanced) and <code>177.43 → 83.71 ms</code> (<code>2.12×</code> Lossless) with <code>8/8</code> bit-exact token parity and live <code>/v1/realtime</code> WebSocket video passing <code>5/5</code> checks. On fresh full-detail 1080p E2E, OCR runs at <strong><code>5.12 FPS</code></strong> (<code>195.17 ms</code>, Balanced) / <strong><code>2.72 FPS</code></strong> (<code>367.99 ms</code>, Lossless FP16 KV). <a href="learn/minicpm-o-55-omni.html">Live 1080p omni &amp; <code>/v1/realtime</code> guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">Stage 5D talker</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Stage 5F vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Wave 7 E2E vision</a></p>
   </section>
 
   <section id="memory">
@@ -398,10 +399,11 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
-      <a href="downloads.html#universal-release"><b>Download Arcane v2.10</b><span>The engine, server and Intel libraries</span></a>
+      <a href="downloads.html#universal-release"><b>Download Arcane v2.11</b><span>The engine, server and Intel libraries</span></a>
+      <a href="learn/minicpm-o-55-omni.html"><b>Live 1080p omni &amp; /v1/realtime</b><span>Full 10-GGUF pack, flags &amp; WebSocket flow</span></a>
       <a href="own-runtime.html"><b>How Arcane works</b><span>Quality modes and features</span></a>
       <a href="index.html#supported-models"><b>Other models</b><span>What else runs on a B70</span></a>
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.10-universal.md"><b>v2.10 release notes</b><span>Everything that changed, on GitHub</span></a>
+      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.11-universal.md"><b>v2.11 release notes</b><span>Everything that changed, on GitHub</span></a>
     </div>
   </div>
 
@@ -410,7 +412,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 <footer><div class="wrap">
   <span>Independent community lab. Intel and OpenBMB have no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Tested December 30, 2026 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Full test</a></span>
+  <span class="lab-stamp">Tested December 31, 2026 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Wave 7 E2E test</a></span>
 </div></footer>
 
 <script>
