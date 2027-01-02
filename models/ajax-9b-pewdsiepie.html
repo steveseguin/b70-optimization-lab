@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ajax-9B (pewdsiepie) on one Intel Arc Pro B70 — 61.2 tok/s w/ LoRA — neural.download</title>
-<meta name="description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, R10B Wave 5 Win11 (gdn_stack=24: 1,577.6 PF / 60.08 DC lossless 8K, 1,650.1 PF / 58.97 DC balanced f16 8K), Linux 61.17 tok/s w/ LoRA / 84.08 base, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
+<meta name="description" content="pewdsiepie/Ajax-9B-GGUF on one Intel Arc Pro B70 (Windows 11 Home and Linux): mandatory --lora ajax-adapter-f32.gguf warning, R10B/R10D/R10E Wave 5 Win11 (gdn_stack=24: 1,577.6 PF / 60.08 DC lossless 8K, 1,650.1 PF / 58.97 DC balanced f16 8K, 128K allocated ctx load+recall 9.71 GiB LL / 7.83 GiB Bal q8 EXACT PASS, R10E 5-turn 18.6K prefix cache 28.5–35.9× TTFT speedup + 2-client HTTP --slots 2 200 OK, WHEA 17 delta 0), Linux 61.17 tok/s w/ LoRA / 84.08 base, 13 ms vision encode, and Odysseus Docker setup at host.docker.internal:8001/v1.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -106,11 +106,11 @@
 
   <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
   <div class="measured"><span class="big">61.2</span><span class="unit">tok/s writing speed w/ --lora</span></div>
-  <p class="scope">Headline reflects the required <code>--lora ajax-adapter-f32.gguf</code> adapter loaded at scale <code>1.0</code> (exact Linux receipt: <strong>61.17 tok/s</strong> on <code>steve-b70s</code>; <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a>). <strong>Dell T2 Windows 11 Home (<code>R10B</code> Wave 5, <code>gdn_stack=24</code> default):</strong> <strong>1,577.6 PF / 60.08 DC</strong> lossless <code>f16 8K</code>, <strong>1,650.1 PF / 58.97 DC</strong> balanced <code>f16 8K</code>, <strong>1,639.8 PF / 57.65 DC</strong> balanced <code>q8_0 8K</code>, and <strong>1,578.1 PF / 60.17 DC</strong> lossless <code>32K</code> (<code>0</code> uncorrectable <code>WHEA 17</code>, flat <code>2,944 MiB</code> pagefile; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>). Without LoRA, <code>ajax-base-Q4_K_M.gguf</code> alone is untuned <code>Qwen3.5-9B</code> (<strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, <strong>13 ms</strong> vision on Win11).</p>
+  <p class="scope">Headline reflects the required <code>--lora ajax-adapter-f32.gguf</code> adapter loaded at scale <code>1.0</code> (exact Linux receipt: <strong>61.17 tok/s</strong> on <code>steve-b70s</code>; <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md">Linux receipt on GitHub</a>). <strong>Dell T2 Windows 11 Home (<code>R10B</code>/<code>R10D</code>/<code>R10E</code> Wave 5, <code>gdn_stack=24</code> default):</strong> <strong>1,577.6 PF / 60.08 DC</strong> lossless <code>f16 8K</code>, <strong>1,650.1 PF / 58.97 DC</strong> balanced <code>f16 8K</code>, <strong>1,639.8 PF / 57.65 DC</strong> balanced <code>q8_0 8K</code>, and <strong>1,578.1 PF / 60.17 DC</strong> lossless <code>32K</code>; <code>R10D</code> <strong><code>128K</code> allocated ctx load + recall EXACT PASS</strong> at <strong>1,487.6 PF / 50.8 DC</strong> (<code>9.71 GiB</code>, lossless <code>f16</code>) and <strong>1,418.7 PF / 47.2 DC</strong> (<code>7.83 GiB</code>, balanced <code>q8_0</code>); <code>R10E</code> <strong>5-turn <code>18.6K</code> prefix cache</strong> (<code>ll-f16</code>) cut TTFT <code>12,425 ms → 346–436 ms</code> (<strong>28.5–35.9×</strong>) + 2-client HTTP <code>--slots 2</code> clamped cleanly &amp; both <code>200 OK</code> (<code>WHEA 17 DELTA = 0</code>, flat <code>2,944 MiB</code> pagefile; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B/R10D/R10E receipt</a>). Without LoRA, <code>ajax-base-Q4_K_M.gguf</code> alone is untuned <code>Qwen3.5-9B</code> (<strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, <strong>13 ms</strong> vision on Win11).</p>
 
   <div class="actions">
     <a class="button" href="../learn/windows-ajax-9b-odysseus.html">Open Win11 &amp; Odysseus guide</a>
-    <a class="button secondary" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B Wave 5 receipt</a>
+    <a class="button secondary" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B/R10D/R10E Wave 5 receipt</a>
     <button type="button" class="copy-md" data-copy-markdown="../results/ajax9b-gguf-lora-steve-b70s.md" aria-label="Copy the Linux receipt Markdown" aria-live="polite">Copy Markdown</button>
     <a class="button secondary" href="https://huggingface.co/pewdsiepie/Ajax-9B-GGUF">Hugging Face repo</a>
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Ajax-9B%20(pewdsiepie)%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
@@ -139,7 +139,7 @@
   <div class="missing">
     <p class="missing-tag">Scope &amp; receipt boundaries</p>
     <ul>
-      <li><strong>Win11 <code>R10B</code> Wave 5 archived (<code>gdn_stack=24</code> default):</strong> All 4 <code>--lora</code> runs passed on Dell T2 Win11 Home (<code>60.08 DC / 1,577.6 PF</code> lossless 8K, <code>58.97 DC / 1,650.1 PF</code> balanced <code>f16</code> 8K, <code>57.65 DC / 1,639.8 PF</code> balanced <code>q8_0</code> 8K, <code>60.17 DC / 1,578.1 PF</code> lossless 32K; <a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>).</li>
+      <li><strong>Win11 <code>R10B</code>/<code>R10D</code>/<code>R10E</code> Wave 5 archived (<code>gdn_stack=24</code> default):</strong> All 4 <code>--lora</code> runs passed on Dell T2 Win11 Home (<code>60.08 DC / 1,577.6 PF</code> lossless 8K, <code>58.97 DC / 1,650.1 PF</code> balanced <code>f16</code> 8K, <code>57.65 DC / 1,639.8 PF</code> balanced <code>q8_0</code> 8K, <code>60.17 DC / 1,578.1 PF</code> lossless 32K), plus <code>R10D</code> <code>128K</code> allocated ctx load + recall <strong>EXACT PASS</strong> (<code>9.71 GiB</code> / <code>1,487.6 PF</code> / <code>50.8 DC</code> lossless <code>f16</code>; <code>7.83 GiB</code> / <code>1,418.7 PF</code> / <code>47.2 DC</code> balanced <code>q8_0</code> — load + recall, not full-fill <code>128K</code> NIAH), and <code>R10E</code> 5-turn <code>18.6K</code> shared-doc prefix cache (<code>ll-f16</code>, <code>12,425 ms → 346–436 ms</code>, <strong>28.5–35.9×</strong> TTFT speedup) + 2-client HTTP <code>--slots 2</code> clamped cleanly &amp; both <code>200 OK</code> (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md"><code>results/windows-b70-wave5-r10b-agnes-venus-ajax.md</code></a>).</li>
       <li>The <strong>61.2 tok/s</strong> (exact <strong>61.17 tok/s</strong>) Linux <code>--lora ...:1.0</code> measurement is backed by <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ajax9b-gguf-lora-steve-b70s.md"><code>ajax9b-gguf-lora-steve-b70s.md</code></a>. Earlier Win11 base-only reference figures are <strong>82.92 tok/s</strong> decode, <strong>561.5 tok/s</strong> prefill, and <strong>13 ms</strong> vision encode.</li>
       <li>Studio multi-model mode rejects <code>--lora</code> before startup; run Ajax-9B on the standard single-model server (<code>TP=1</code>).</li>
       <li>Windows portable executables remain unsigned until Authenticode signing lands; verify archive SHA-256 checksums before launch.</li>
@@ -200,6 +200,22 @@
           <td class="num">1,578.1 tok/s</td>
           <td class="num">—</td>
           <td class="wrap-cell">Wave 5 <code>gdn_stack=24</code> default, <code>6.71 GiB</code> VRAM, <code>minFR 6,574.7 MiB</code>.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Lossless <code>f16 128K ctx</code> (<code>R10D</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num">50.8</td>
+          <td class="num">1,487.6 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell"><strong>EXACT PASS</strong> — <code>128K</code> allocated ctx load + recall (not full-fill <code>128K</code> NIAH), <code>9.71 GiB</code> VRAM, <code>WHEA 17 DELTA = 0</code> (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10D</a>).</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>Q4_K_M</code> + <code>--lora</code> · Balanced <code>q8_0 128K ctx</code> (<code>R10D</code>)</th>
+          <td>Dell T2 Win11 Home (1× B70)</td>
+          <td class="num">47.2</td>
+          <td class="num">1,418.7 tok/s</td>
+          <td class="num">—</td>
+          <td class="wrap-cell"><strong>EXACT PASS</strong> — <code>128K</code> allocated ctx load + recall (not full-fill <code>128K</code> NIAH), <code>7.83 GiB</code> VRAM, <code>WHEA 17 DELTA = 0</code> (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10D</a>).</td>
         </tr>
         <tr>
           <th scope="row"><code>Q4_K_M</code> + <code>--lora ...:1.0</code> (required)</th>
@@ -348,6 +364,7 @@
   <p>Full step-by-step walkthrough (PowerShell checksum verification, built-in <code>/ui</code> check, firewall rule, and troubleshooting): <a class="inline" href="../learn/windows-ajax-9b-odysseus.html">Guide 11 — Run Ajax-9B &amp; Odysseus on Windows 11</a>.</p>
 
   <h2 id="verification">Verification notes</h2>
+  <p><strong>Windows 11 Home (Dell T2, <code>15.5 GiB</code> RAM, R10 <code>A93B15B2</code>, <code>R10D</code> / <code>R10E</code>):</strong> In the shared <code>R10D</code> <code>18/18 EXACT PASS</code> sustained run (<code>~14.5</code> min, <code>pfAlloc</code> flat at <code>2,944 MiB</code>, <strong><code>WHEA 17 DELTA = 0</code></strong>), Ajax-9B passed both <code>128K</code> allocated context load + recall rows (<strong>EXACT PASS</strong>): lossless <code>f16</code> KV at <code>9.71 GiB</code> VRAM (<code>1,487.6 tok/s</code> prefill / <code>50.8 tok/s</code> decode) and balanced <code>q8_0</code> KV at <code>7.83 GiB</code> VRAM (<code>1,418.7 tok/s</code> prefill / <code>47.2 tok/s</code> decode). Note: this verifies <code>128K</code> allocated context load + recall, not a full-fill <code>128K</code>-token NIAH prompt. In <strong><code>R10E</code></strong> (shared <code>15/15 EXACT PASS</code>, 5-turn <code>18.6K</code> shared-doc @ <code>64K</code> allocated ctx, <code>WHEA 17 DELTA = 0</code>, <code>pfAlloc</code> flat <code>2,944 MiB</code>), Ajax-9B + LoRA (<code>ll-f16</code>) cut TTFT from <strong><code>12,425 ms</code></strong> (Turn 1) to <strong><code>346–436 ms</code></strong> (Turns 2–5, <strong><code>28.5–35.9×</code></strong> speedup), and a 2-client concurrent HTTP <code>--slots 2</code> check clamped cleanly with both responses <code>200 OK</code> (<a class="inline" href="../results/windows-b70-wave5-r10b-agnes-venus-ajax.md">R10B–R10E receipt</a>).</p>
   <p>On <code>steve-b70s</code> Linux (<code>b70_engine</code> SHA-256 <code>353eb43a041f...</code>, <code>icpx 2026.3.0</code>), the standalone Card-0 GPU oracle passed <strong>36,445,395</strong> checks with <code>0</code> spills (<code>f32→f32</code>/<code>f16→f32 &lt;= 2.39e-7</code>, <code>scale=0.0</code> bit-identical). CPU checks passed <code>13/13</code> (<code>4,199</code> checks, ASan+UBSan) and CLI/server checks passed <code>9/9</code>. Live vision+LoRA smoke returned HTTP 200 and correctly described a red square on a blue background (<code>prompt_tokens=95</code>), with <code>dmesg 0 → 0</code>.</p>
 
   <details class="profile">

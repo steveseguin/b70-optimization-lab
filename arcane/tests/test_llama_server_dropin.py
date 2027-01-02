@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -612,6 +613,61 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
             self.assertGreater(est["kv_gib"], 1.5)
             with self.assertRaises(srv.VramBudgetExceededError):
                 srv.check_vram_budget(model_dir, ctx=4096, slots=12, kv="q8_0", tp=1, vram_budget_gib=1.0)
+
+    def test_wide_slot_llama_timings_reports_nonzero_predicted_per_second(self) -> None:
+        # Direct unit check: wide-slot (native_prefill=False) uses (eval_count - 1) over (last_token - first_token).
+        clk = srv._GenerationClock(1_000_000_000)
+        clk.gen_start = 1_000_000_000
+        clk.first_token = 1_100_000_000  # 100 ms TTFT
+        clk.last_token = 1_200_000_000   # 100 ms across 4 post-first intervals (eval_count=5 -> 40 tok/s)
+        clk.timed_tokens = 5
+        clk.end = 1_210_000_000
+        t_wide = srv._llama_timings_obj(clk, prompt_tokens=10, eval_count=5, cached_tokens=0, native_prefill=False)
+        self.assertAlmostEqual(t_wide["prompt_ms"], 100.0, places=3)
+        self.assertAlmostEqual(t_wide["predicted_ms"], 100.0, places=3)
+        self.assertAlmostEqual(t_wide["predicted_per_token_ms"], 25.0, places=3)
+        self.assertAlmostEqual(t_wide["predicted_per_second"], 40.0, places=3)
+
+        # Single-token wide-slot response stays honestly 0.0 (no inter-token interval to divide).
+        clk1 = srv._GenerationClock(1_000_000_000)
+        clk1.gen_start = 1_000_000_000
+        clk1.first_token = 1_100_000_000
+        clk1.last_token = 1_100_000_000
+        clk1.timed_tokens = 1
+        clk1.end = 1_105_000_000
+        t_one = srv._llama_timings_obj(clk1, prompt_tokens=10, eval_count=1, cached_tokens=0, native_prefill=False)
+        self.assertEqual(t_one["predicted_ms"], 0.0)
+        self.assertEqual(t_one["predicted_per_second"], 0.0)
+
+        # End-to-end HTTP check with wide replica (replica.scheduler is not None): non-zero predicted_per_second.
+        eng = _MockEngine(supports_logprobs=False)
+        orig_gen = eng.generate_with_reason
+
+        def _spaced_gen(prompt_ids, max_tokens, stop_ids, on_token, **kwargs):
+            def _slow_on_token(tid: int) -> None:
+                time.sleep(0.004)
+                on_token(tid)
+            return orig_gen(prompt_ids, max_tokens, stop_ids, _slow_on_token, **kwargs)
+
+        eng.generate_with_reason = _spaced_gen  # type: ignore[method-assign]
+        server, port, th = _start_test_server(eng, strict_params=False)
+        try:
+            # _start_test_server uses _MockPool(with_scheduler=True) so native_prefill=False (wide-slot path).
+            status, _, data = _http_json(port, "POST", "/v1/chat/completions", {
+                "model": "gemma-4-26b-test",
+                "messages": [{"role": "user", "content": "Hello wide slot"}],
+            })
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            timings = doc["timings"]
+            self.assertEqual(timings["predicted_n"], 3)
+            self.assertGreater(timings["predicted_ms"], 0.0)
+            self.assertGreater(timings["predicted_per_second"], 0.0)
+            self.assertGreater(timings["predicted_per_token_ms"], 0.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
 
 
 if __name__ == "__main__":

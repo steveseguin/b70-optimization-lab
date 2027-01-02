@@ -16859,7 +16859,8 @@ def _llama_timings_obj(
     }
     if clock.gen_start is None:
         return out
-    boundary = clock.prefill_end if native_prefill and clock.prefill_end is not None else clock.first_token
+    used_prefill_boundary = native_prefill and clock.prefill_end is not None
+    boundary = clock.prefill_end if used_prefill_boundary else clock.first_token
     if boundary is None:
         boundary = end
     if clock.gen_start <= boundary <= end:
@@ -16878,9 +16879,12 @@ def _llama_timings_obj(
         pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
         pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
         out["predicted_ms"] = round(pred_ms, 4)
-        if eval_count > 0 and pred_ms > 0.0:
-            out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
-            out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
+        # Wide slots lack a per-request prefill-end marker, so boundary is first_token
+        # and (last_token - first_token) spans (eval_count - 1) inter-token intervals.
+        rate_count = eval_count if used_prefill_boundary else max(0, eval_count - 1)
+        if rate_count > 0 and pred_ms > 0.0:
+            out["predicted_per_token_ms"] = round(pred_ms / rate_count, 4)
+            out["predicted_per_second"] = round(rate_count * 1000.0 / pred_ms, 4)
     return out
 
 
@@ -23555,9 +23559,9 @@ def make_http_handler(
 
                     clock.start()
                     try:
-                        # Record per-token clock for Ollama and vision requests (truthful arrival->first_token).
+                        # Record per-token clock so Ollama, vision, and wide-slot OpenAI timings observe first/last tokens.
                         count, reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, timed_token if (ollama or registered_pics) else deliver,
+                            prompt_ids, max_tokens, stop_ids, timed_token,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
                                                        or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,

@@ -183,7 +183,7 @@ python3 ikc.pyz compare baseline.json candidate.json --md
 
 # Export SARIF 2.1.0 and status badge (JSON or SVG) for CI
 python3 ikc.pyz scan my_kernels.bin --profile intel-xe --sarif ikc.sarif --badge ikc-badge.svg</code></pre>
-    <p class="wt-note"><strong>Live 3-vendor proof:</strong> the exact <code>q8_0-planar</code> contract has been packed once on CPU and verified across live Intel Xe, NVIDIA TITAN RTX (CUDA 12.9), and AMD Radeon RX 9060 XT (HIP/ROCm &amp; Vulkan) hardware. See <a href="../results/ikc-windows-nvidia-amd.md"><code>ikc-windows-nvidia-amd.md</code></a> and <a href="../results/ikc-windows-3vendor-vulkan.md"><code>ikc-windows-3vendor-vulkan.md</code></a>.</p>
+    <p class="wt-note"><strong>Live 3-vendor proof:</strong> the exact <code>q8_0-planar</code> contract has been packed once on CPU and verified across live Intel Xe, NVIDIA TITAN RTX (CUDA 12.9), and AMD Radeon RX 9060 XT (HIP/ROCm &amp; Vulkan) hardware. See <a href="../results/ikc-windows-nvidia-amd.md"><code>ikc-windows-nvidia-amd.md</code></a> and <a href="../results/ikc-windows-3vendor-vulkan.md"><code>ikc-windows-3vendor-vulkan.md</code></a>. In Wave N, <code>python -B ikc/ikc.pyz scan &lt;temp&gt;/flash_gqa_gfx1200.hsaco --profile amd-rocm --json</code> also passed <strong>8/8</strong> RX 9060 XT (<code>gfx1200</code>, HIP <code>7.0.51384</code>) Flash-GQA and Split-K kernels with <code>0</code> spills and <code>0 B</code> scratch — see <a href="../results/hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md"><code>hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md</code></a>.</p>
   </section>
 
   <section id="step-5" class="wt-step" aria-labelledby="s5-title">

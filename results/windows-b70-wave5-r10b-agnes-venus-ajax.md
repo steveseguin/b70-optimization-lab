@@ -80,3 +80,49 @@ Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), Windows 11 Hom
 ### R10C Takeaways
 1. **`64K` context allocated vs `32K`:** On `Agent-Venus-35BA3B`, `64K` ctx `ll-f16` (`1,870.0 PF / 152.16 DC`, `23.00 GiB`) and `bal-q8` (`2,749.9 PF / 146.20 DC`, `23.04 GiB`) stay close to R10B `32K` (`1,874.1 / 154.92` and `2,761.8 / 147.45`). On `Agnes-3.1-Flash`, `64K` ctx `ll-f16` (`2,794.6 PF / 197.00 DC`, `26.32 GiB`) and `bal-q8` (`5,392.7 PF / 197.63 DC`, `26.37 GiB`) stay close to R10B `32K` (`2,827.1 / 198.41` and `5,382.4 / 195.09`).
 2. **Live `mmproj 224×224` vision verified on R10 `A93B15B2`:** `Agent-Venus-35BA3B` (`BF16`) encoded in **`19 ms`** (`24.62 GiB` VRAM) and `Agnes-3.1-Flash` (`F16` as reported) encoded in **`20 ms`** (`27.94 GiB` VRAM), with `0` WHEA 17 delta and flat `2,944 MiB` post-exit `pfAlloc`.
+
+## R10D Follow-Up — `18/18 EXACT PASS` (`18.6K` Cold NIAH @ `64K` & `128K` Load + Recall)
+
+Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), 15.5 GiB RAM, Windows 11 Home build 26300, 1× Intel Arc Pro B70 32 GiB, and R10 `arcane.exe` binary (`A93B15B2`, commit `ee42a70693`). Suite result: **`18/18 EXACT PASS`** across **`~14.5` min** sustained run (`12/12` `18.6K`-token cold NIAH @ `64K` allocated context + `6/6` `128K` allocated context load + recall), **`0` WHEA Event 17 delta** (`0` uncorrectable; cumulative since `2027-01-01` unchanged at **`11,836`**), and **`pfAlloc` flat at `2,944 MiB`** post-exit. Raw logs retained on test host (not committed in-repo; zero PII).
+
+> **Honest scope:** Distinguish the two sub-suites: (1) **`18.6K`-token cold NIAH @ `64K` allocated context** tested exact cold needle-in-a-haystack retrieval (`12/12 EXACT PASS`, `Agent-Venus-35BA3B` and `Agnes-3.1-Flash`), and (2) **`128K` allocated context load + recall** tested loading a `128K` allocated context window plus exact recall (`6/6 EXACT PASS`, all three models) — do **not** read the `128K` rows as a full-fill `128K`-token NIAH prompt.
+
+### R10D.1 `12/12` `18.6K`-Token Cold NIAH @ `64K` Allocated Context
+
+| Model (`Q4_K_M`) | Mode / KV | Prefill (tok/s) | Decode (tok/s) | Status |
+|---|---|---:|---:|---|
+| `Agent-Venus-35BA3B` | `lossless` / `f16` KV | `1,686–1,709` | `110.9–167` | EXACT PASS |
+| `Agent-Venus-35BA3B` | `balanced` / `q8_0` KV | `2,597–2,647` | `104.6–162` | EXACT PASS |
+| `Agnes-3.1-Flash` | `lossless` / `f16` KV | `2,323–2,427` | `101.8–152` | EXACT PASS |
+| `Agnes-3.1-Flash` | `balanced` / `q8_0` KV | `4,789–5,110` | `106.1–150` | EXACT PASS |
+
+### R10D.2 `6/6` `128K` Allocated Context Load + Recall
+
+| Model (`Q4_K_M`) | Mode / KV | VRAM | Prefill (tok/s) | Decode (tok/s) | Status |
+|---|---|---:|---:|---:|---|
+| `Ajax-9B` (`ajax-9b-pewdsiepie`) | `lossless` / `f16` KV | `9.71 GiB` | `1,487.6` | `50.8` | EXACT PASS |
+| `Ajax-9B` (`ajax-9b-pewdsiepie`) | `balanced` / `q8_0` KV | `7.83 GiB` | `1,418.7` | `47.2` | EXACT PASS |
+| `Agent-Venus-35BA3B` | `lossless` / `f16` KV | `23.10 GiB` | `1,689.8` | `91.3` | EXACT PASS |
+| `Agent-Venus-35BA3B` | `balanced` / `q8_0` KV | `23.19 GiB` | `2,579.9` | `88.0` | EXACT PASS |
+| `Agnes-3.1-Flash` | `lossless` / `f16` KV | `26.43 GiB` | `2,346.5` | `107.8` | EXACT PASS |
+| `Agnes-3.1-Flash` | `balanced` / `q8_0` KV | `26.54 GiB` | `4,694.6` | `103.5` | EXACT PASS |
+
+### R10D Takeaways
+1. **Sustained zero-fault long-context stability:** `18/18 EXACT PASS` across `~14.5` min sustained execution on `15.5 GiB` system RAM with **`WHEA 17 DELTA = 0`** (`0` uncorrectable) and **`pfAlloc` flat at `2,944 MiB`**.
+2. **`balanced` (`q8_0` KV) prefill advantage holds at `18.6K` cold NIAH and `128K` allocated ctx:** `Agnes-3.1-Flash` reached `4,789–5,110 tok/s` prefill at `18.6K` cold NIAH and `4,694.6 tok/s` at `128K` allocated ctx; `Agent-Venus-35BA3B` reached `2,597–2,647 tok/s` at `18.6K` cold NIAH and `2,579.9 tok/s` at `128K` allocated ctx.
+3. **`128K` allocated VRAM footprint fits cleanly on one `32 GiB` B70:** `Ajax-9B` used `7.83–9.71 GiB`, `Agent-Venus-35BA3B` used `23.10–23.19 GiB`, and `Agnes-3.1-Flash` used `26.43–26.54 GiB` across both KV modes.
+
+## R10E Follow-Up — `15/15 EXACT PASS` (5-Turn `18.6K` Shared-Doc Prefix Cache @ `64K` Allocated Ctx)
+
+Same Dell Pro Max Tower T2 FCT2250 test host (hostname redacted), 15.5 GiB RAM, Windows 11 Home build 26300, 1× Intel Arc Pro B70 32 GiB, and R10 `arcane.exe` binary (`A93B15B2`, commit `ee42a70693`). Suite result: **`15/15 EXACT PASS`** (5-turn `18.6K`-token shared document @ `64K` allocated context across all 3 models — coding-agent prefix-cache verification), **`0` WHEA Event 17 delta** (`0` uncorrectable; cumulative since `2027-01-01` unchanged at **`11,836`**), and **`pfAlloc` flat at `2,944 MiB`** post-exit. Raw logs retained on test host (not committed in-repo; zero PII).
+
+| Model | Mode / KV | Turn 1 TTFT | Turns 2–5 TTFT | TTFT Speedup | Extra Verification | Status |
+|---|---|---:|---:|---:|---|---|
+| `Agent-Venus-35BA3B` | `balanced` / `q8_0` | `7,143.5 ms` | `220–237 ms` | **`30.1–32.4×`** | Turn 5 structured JSON: **`174.9 tok/s`** decode | EXACT PASS |
+| `Agnes-3.1-Flash` | `balanced` / `q8_0` | `3,948.6 ms` | `246–267 ms` | **`14.8–16.1×`** | Turn 5 structured JSON: **`187.0 tok/s`** decode | EXACT PASS |
+| `Ajax-9B` + LoRA | `lossless` / `f16` | `12,425 ms` | `346–436 ms` | **`28.5–35.9×`** | 2-client concurrent HTTP `--slots 2` clamped cleanly, both `200 OK` | EXACT PASS |
+
+### R10E Takeaways
+1. **Multi-turn prefix caching verified on Windows 11 (`15/15 EXACT PASS`):** Reusing an `18.6K`-token shared document @ `64K` allocated ctx cut follow-up TTFT to `220–436 ms` across all three models (`14.8–35.9×` speedup vs cold Turn 1).
+2. **Structured JSON output stays fast under cache hits:** Turn 5 structured JSON decoded at **`174.9 tok/s`** on `Agent-Venus-35BA3B` (`bal-q8`) and **`187.0 tok/s`** on `Agnes-3.1-Flash` (`bal-q8`).
+3. **Concurrent LoRA HTTP guard holds:** On `Ajax-9B` + LoRA (`ll-f16`), 2-client concurrent HTTP with `--slots 2` clamped cleanly and returned `200 OK` on both requests, with `0` WHEA 17 delta and flat `2,944 MiB` `pfAlloc`.

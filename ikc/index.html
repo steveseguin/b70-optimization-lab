@@ -348,7 +348,7 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
           <tr>
             <td><code>amd-rocm</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN; plus <a href="#amd-rocm-wave-n">Wave N Flash-GQA/Split-K <strong>8/8 PASS</strong></a> with <code>0</code> spills / <code>0 B</code> scratch), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
           </tr>
           <tr>
@@ -357,6 +357,36 @@ python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-
             <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> scanner verified live on Windows NVIDIA TITAN RTX (<code>sm_75</code>, CUDA 12.9: clean=PASS, 2,088 B spill=FAIL, stack=WARN; honest <code>spill_bytes=null/unsupported</code> on all <code>cuobjdump</code> resource-only logs), calibrated <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Ada / Blackwell live calibrated sheets.</td>
           </tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 id="amd-rocm-wave-n">Live <code>amd-rocm</code> proof: Wave N Flash-GQA &amp; Split-K spill audit (<code>8/8</code> PASS)</h3>
+    <p>Compiled the <code>gfx1200</code> Flash-GQA and Split-K HIP kernel suite on Windows 11 (AMD Radeon RX 9060 XT, driver HIP <code>7.0.51384</code>, COMGR <code>v3.0</code>, <code>-O3 -ffp-contract=off</code>, HSACO <code>50,688 B</code>) and verified it with the standalone <code>ikc.pyz</code> scanner — see full receipt <a href="../results/hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md"><code>results/hybrid-win11-wave-n-real-prompt-and-70b-flash-gqa.md</code></a>.</p>
+    <pre class="ikc-pre"><code>python -B ikc/ikc.pyz scan &lt;temp&gt;/flash_gqa_gfx1200.hsaco --profile amd-rocm --json</code></pre>
+    <p class="ikc-note"><strong>Exit code <code>0</code> · <code>"status": "pass"</code> · <code>profile_id: "amd-rocm"</code>:</strong> across all <strong>8/8</strong> kernels, <code>violating_kernels = 0</code>, <code>spill_bytes = 0</code>, <code>spill_registers = 0</code>, <code>vgpr_spill_count = 0</code>, <code>sgpr_spill_count = 0</code>, <code>scratch_bytes = 0</code>, and <code>scratch_warnings = 0</code>.</p>
+    <p class="ikc-sha">HSACO SHA-256: <code>a88bdffbf6a422781600bd075de48f51bb9b32909e4d9bc00dd7825a271c4bd4</code></p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th>Kernel</th>
+            <th>Status</th>
+            <th>VGPR / SGPR</th>
+            <th>LDS (B)</th>
+            <th>VGPR / SGPR spill</th>
+            <th><code>spill_bytes</code></th>
+            <th><code>scratch_bytes</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>legacy_tf_gqa</code></td><td><strong>pass</strong></td><td>25 / 43</td><td>512</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_hd64_bc32</code></td><td><strong>pass</strong></td><td>40 / 31</td><td>8,192</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_hd128_bc16</code></td><td><strong>pass</strong></td><td>46 / 32</td><td>8,192</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_hd128_bc32</code></td><td><strong>pass</strong></td><td>46 / 32</td><td>16,384</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_splitk_hd64</code></td><td><strong>pass</strong></td><td>29 / 30</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_splitk_hd128</code></td><td><strong>pass</strong></td><td>35 / 30</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_splitk_g4_hd128</code></td><td><strong>pass</strong></td><td>39 / 26</td><td>8,192</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
+          <tr><td><code>flash_gqa_splitk_reduce</code></td><td><strong>pass</strong></td><td>7 / 22</td><td>0</td><td>0 / 0</td><td><strong>0</strong></td><td><strong>0</strong></td></tr>
         </tbody>
       </table>
     </div>
