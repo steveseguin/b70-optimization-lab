@@ -54,6 +54,7 @@
 #include "ikc_q6_k_common.h"
 #include "ikc_transformer_common.h"
 #include "ikc_real_weights_common.h"
+#include "ikc_moe_common.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -82,7 +83,8 @@
 
 #define REF_IKC_TOTAL_BYTES (UINT64_C(1024) * 1024 * 1024 * (uint64_t)(REF_IKC_DEVICE_VRAM_GIB))
 #define REF_IKC_CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | \
-                      ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16)
+                      ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16 | \
+                      ARCANE_CAP_MOE_STAGE)
 #define REF_IKC_LAYOUTS (ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0) | \
                          ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED) | \
                          ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q6_K_PACKED) | \
@@ -104,6 +106,19 @@ typedef struct LayerPacked {
     size_t bytes;
 } LayerPacked;
 
+typedef struct MoeLayerWeights {
+    float *attn_norm;     /* F32 [H] */
+    float *ffn_norm;      /* F32 [H] */
+    uint8_t *wq;          /* Q4_K / Q6_K [H][H] */
+    uint8_t *wk;          /* Q4_K / Q6_K [kv_dim][H] */
+    uint8_t *wv;          /* Q4_K / Q6_K [kv_dim][H] */
+    uint8_t *wo;          /* Q4_K / Q6_K [H][H] */
+    float *w_router;      /* F32 [E][H] */
+    uint8_t *w_gate_all;  /* [E][expert_ffn][H] */
+    uint8_t *w_up_all;    /* [E][expert_ffn][H] */
+    uint8_t *w_down_all;  /* [E][H][expert_ffn] */
+} MoeLayerWeights;
+
 typedef struct Object {
     enum ObjKind kind;
     uint64_t id, owner, bytes;
@@ -122,6 +137,8 @@ typedef struct Object {
     uint32_t vocab_size, has_lm_head;
     uint32_t ffn_dim, n_heads, rope_neox, real_flags;
     float rms_eps, rope_theta;
+    IkcMoeManifest moe; /* mode 3 pool & stage manifest copy */
+    MoeLayerWeights *moe_layers;
     int recorded;
     struct Object *next;
 } Object;
@@ -219,6 +236,22 @@ static void free_object(Object *o) {
                 free((void *)real_slot(&o->real_layers[i], j)->data);
         }
         free(o->real_layers);
+    }
+    if (o->moe_layers) {
+        for (i = 0; i < o->layer_count; ++i) {
+            MoeLayerWeights *mw = &o->moe_layers[i];
+            free(mw->attn_norm);
+            free(mw->ffn_norm);
+            free(mw->wq);
+            free(mw->wk);
+            free(mw->wv);
+            free(mw->wo);
+            free(mw->w_router);
+            free(mw->w_gate_all);
+            free(mw->w_up_all);
+            free(mw->w_down_all);
+        }
+        free(o->moe_layers);
     }
     free(o->norms);
     free(o->data);
@@ -417,6 +450,32 @@ static int is_ikrw_desc(const ArcStageDesc *d) {
     if (!valid_host_range(d->weight_manifest, sizeof(m))) return 0;
     memcpy(&m, d->weight_manifest, sizeof(m));
     return m.magic == IKC_REAL_MANIFEST_MAGIC;
+}
+
+static int is_ikme_desc(const ArcStageDesc *d) {
+    IkcMoeManifest m;
+    if (!d || !d->weight_manifest || d->weight_manifest_bytes != sizeof(IkcMoeManifest))
+        return 0;
+    if (!valid_host_range(d->weight_manifest, sizeof(IkcMoeManifest))) return 0;
+    memcpy(&m, d->weight_manifest, sizeof(m));
+    return m.magic == IKC_MOE_MANIFEST_MAGIC;
+}
+
+static uint8_t *moe_build_qmat(uint32_t layout, uint32_t n_out, uint32_t k_cols,
+                               uint32_t gl, uint32_t role, uint32_t expert_idx,
+                               uint32_t seed, uint64_t *bytes_out) {
+    uint64_t bytes = 0;
+    uint8_t *p;
+    *bytes_out = 0;
+    if (!ikc_moe_mat_bytes(layout, n_out, k_cols, &bytes) || bytes > SIZE_MAX) return NULL;
+    p = (uint8_t *)malloc((size_t)bytes);
+    if (!p) return NULL;
+    if (!ikc_moe_fill_qmat(p, layout, n_out, k_cols, gl, role, expert_idx, seed)) {
+        free(p);
+        return NULL;
+    }
+    *bytes_out = bytes;
+    return p;
 }
 
 static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
@@ -742,12 +801,15 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     uint64_t bytes;
     uint32_t seed, layout, mode;
     IkcRealWeightManifest rm;
-    int is_real;
+    IkcMoeManifest mm;
+    int is_real, is_moe;
     LOCK();
     REQUIRE(lookup(dev, OBJ_DEVICE) && out && d && d->struct_size == sizeof(*d));
     is_real = is_ikrw_desc(d);
+    is_moe = !is_real && is_ikme_desc(d);
     if (!kv_pool_size(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
     memset(&rm, 0, sizeof(rm));
+    memset(&mm, 0, sizeof(mm));
     if (is_real) {
         uint32_t count = d->layer_end - d->layer_begin;
         memcpy(&rm, d->weight_manifest, sizeof(rm));
@@ -766,6 +828,14 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
         seed = 0;
         layout = IKC_REAL_LAYOUT_TAG;
         mode = IKC_STAGE_MODE_REAL_TF;
+    } else if (is_moe) {
+        memcpy(&mm, d->weight_manifest, sizeof(mm));
+        if (!ikc_moe_manifest_valid(&mm, d->layer_begin, d->layer_end, d->hidden,
+                                    d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
+            FAIL(ARC_INVALID, "invalid IKME MoE manifest");
+        seed = mm.seed;
+        layout = mm.layout;
+        mode = IKC_STAGE_MODE_MOE_TF;
     } else {
         if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
         if (!mode_shape_valid(layout, mode, d))
@@ -779,6 +849,7 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     o->seed = seed;
     o->layout = layout;
     o->mode = mode;
+    if (is_moe) o->moe = mm;
     if (is_real) {
         o->ffn_dim = rm.ffn_dim;
         o->n_heads = rm.n_heads;
@@ -825,16 +896,19 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     const ArcStageDesc *d;
     uint32_t i, count, seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
     uint32_t mode = IKC_STAGE_MODE_MATVEC;
-    int is_real;
+    int is_real, is_moe;
     IkcRealWeightManifest rm;
+    IkcMoeManifest mm;
     LOCK();
     REQUIRE(out && args && args->struct_size == sizeof(*args));
     d = args->desc;
     pool = lookup(args->kv_pool, OBJ_POOL);
     REQUIRE(pool && pool->owner == dev && d && d->struct_size == sizeof(*d));
     is_real = is_ikrw_desc(d);
+    is_moe = !is_real && is_ikme_desc(d);
     if (!kv_pool_size(d, &(uint64_t){0})) FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
     memset(&rm, 0, sizeof(rm));
+    memset(&mm, 0, sizeof(mm));
     if (is_real) {
         memcpy(&rm, d->weight_manifest, sizeof(rm));
         seed = 0;
@@ -843,10 +917,18 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         if (!ikc_real_manifest_header_valid(&rm, d->layer_begin, d->layer_end, d->hidden,
                                             d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
             FAIL(ARC_INVALID, "invalid IKRW manifest header");
+    } else if (is_moe) {
+        memcpy(&mm, d->weight_manifest, sizeof(mm));
+        if (!ikc_moe_manifest_valid(&mm, d->layer_begin, d->layer_end, d->hidden,
+                                    d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
+            FAIL(ARC_INVALID, "invalid IKME MoE manifest");
+        seed = mm.seed;
+        layout = mm.layout;
+        mode = IKC_STAGE_MODE_MOE_TF;
     } else {
         if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
     }
-    if (!mode_shape_valid(layout, mode, d))
+    if (mode != IKC_STAGE_MODE_MOE_TF && !mode_shape_valid(layout, mode, d))
         FAIL(ARC_INVALID, "hidden_size or Transformer geometry incompatible with layout/mode");
     if (d->model_family != pool->desc.model_family || d->layer_begin != pool->desc.layer_begin ||
         d->layer_end != pool->desc.layer_end || d->hidden != pool->desc.hidden ||
@@ -867,6 +949,96 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     o->seed = seed;
     o->layout = layout;
     o->mode = mode;
+    if (is_moe) o->moe = mm;
+
+    if (mode == IKC_STAGE_MODE_MOE_TF) {
+        const uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim;
+        const uint32_t E = mm.n_experts, ffn = mm.expert_ffn;
+        uint64_t mb = 0, layer_wbytes = 0, gate_expert_bytes = 0, up_expert_bytes = 0;
+        uint64_t down_expert_bytes = 0, total_wbytes = 0;
+        const size_t norm_bytes = (size_t)H * sizeof(float);
+        const size_t router_bytes = (size_t)E * (size_t)H * sizeof(float);
+        if (pool->mode != IKC_STAGE_MODE_MOE_TF || pool->layout != layout ||
+            pool->seed != seed || memcmp(&pool->moe, &mm, sizeof(mm)) != 0) {
+            free_object(o);
+            FAIL(ARC_INVALID, "MoE pool manifest or mode mismatch");
+        }
+#define MOE_ADD_MAT(n_out, k_cols) do { \
+        if (!ikc_moe_mat_bytes(layout, (n_out), (k_cols), &mb) || mb > UINT64_MAX - layer_wbytes) { \
+            free_object(o); FAIL(ARC_INVALID, "MoE matrix size overflow"); \
+        } \
+        layer_wbytes += mb; \
+        } while (0)
+        MOE_ADD_MAT(H, H);                 /* wq */
+        MOE_ADD_MAT(kv_dim, H);            /* wk */
+        MOE_ADD_MAT(kv_dim, H);            /* wv */
+        MOE_ADD_MAT(H, H);                 /* wo */
+        if (!ikc_moe_mat_bytes(layout, ffn, H, &gate_expert_bytes) ||
+            !ikc_moe_mat_bytes(layout, ffn, H, &up_expert_bytes) ||
+            !ikc_moe_mat_bytes(layout, H, ffn, &down_expert_bytes)) {
+            free_object(o);
+            FAIL(ARC_INVALID, "MoE expert matrix size overflow");
+        }
+        if (gate_expert_bytes > UINT64_MAX / E || down_expert_bytes > UINT64_MAX / E) {
+            free_object(o);
+            FAIL(ARC_OOM, "MoE expert bank size overflow");
+        }
+        layer_wbytes += (uint64_t)E * (2u * gate_expert_bytes + down_expert_bytes);
+        if ((uint64_t)norm_bytes > UINT64_MAX / 2u ||
+            2u * (uint64_t)norm_bytes > UINT64_MAX - layer_wbytes ||
+            (uint64_t)router_bytes > UINT64_MAX - layer_wbytes - 2u * (uint64_t)norm_bytes ||
+            layer_wbytes + 2u * (uint64_t)norm_bytes + (uint64_t)router_bytes > SIZE_MAX / count) {
+            free_object(o);
+            FAIL(ARC_OOM, "MoE layer byte count overflow");
+        }
+        layer_wbytes += 2u * (uint64_t)norm_bytes + (uint64_t)router_bytes;
+        total_wbytes = layer_wbytes * count;
+        if (total_wbytes > available_vram()) {
+            free_object(o);
+            FAIL(ARC_OOM, "insufficient VRAM for MoE stage weights");
+        }
+        o->moe_layers = (MoeLayerWeights *)calloc((size_t)count, sizeof(MoeLayerWeights));
+        if (!o->moe_layers) { free_object(o); FAIL(ARC_OOM, "MoE layer table allocation failed"); }
+        o->layer_count = count;
+        o->bytes = total_wbytes;
+        for (i = 0; i < count; ++i) {
+            const uint32_t gl = d->layer_begin + i;
+            MoeLayerWeights *mw = &o->moe_layers[i];
+            uint32_t e;
+            mw->attn_norm = (float *)malloc(norm_bytes);
+            mw->ffn_norm = (float *)malloc(norm_bytes);
+            mw->w_router = (float *)malloc(router_bytes);
+            mw->w_gate_all = (uint8_t *)malloc((size_t)(E * gate_expert_bytes));
+            mw->w_up_all = (uint8_t *)malloc((size_t)(E * up_expert_bytes));
+            mw->w_down_all = (uint8_t *)malloc((size_t)(E * down_expert_bytes));
+            mw->wq = moe_build_qmat(layout, H, H, gl, IKC_MOE_ROLE_WQ, 0u, seed, &mb);
+            mw->wk = moe_build_qmat(layout, kv_dim, H, gl, IKC_MOE_ROLE_WK, 0u, seed, &mb);
+            mw->wv = moe_build_qmat(layout, kv_dim, H, gl, IKC_MOE_ROLE_WV, 0u, seed, &mb);
+            mw->wo = moe_build_qmat(layout, H, H, gl, IKC_MOE_ROLE_WO, 0u, seed, &mb);
+            if (!mw->attn_norm || !mw->ffn_norm || !mw->w_router || !mw->w_gate_all ||
+                !mw->w_up_all || !mw->w_down_all || !mw->wq || !mw->wk || !mw->wv || !mw->wo ||
+                !ikc_moe_fill_norm(mw->attn_norm, gl, IKC_MOE_ROLE_ATTN_NORM, H, seed) ||
+                !ikc_moe_fill_norm(mw->ffn_norm, gl, IKC_MOE_ROLE_FFN_NORM, H, seed) ||
+                !ikc_moe_fill_router(mw->w_router, gl, E, H, seed)) {
+                free_object(o);
+                FAIL(ARC_OOM, "MoE layer weight allocation/generation failed");
+            }
+            for (e = 0; e < E; ++e) {
+                if (!ikc_moe_fill_qmat(mw->w_gate_all + (size_t)e * (size_t)gate_expert_bytes,
+                                       layout, ffn, H, gl, IKC_MOE_ROLE_WGATE, e, seed) ||
+                    !ikc_moe_fill_qmat(mw->w_up_all + (size_t)e * (size_t)up_expert_bytes,
+                                       layout, ffn, H, gl, IKC_MOE_ROLE_WUP, e, seed) ||
+                    !ikc_moe_fill_qmat(mw->w_down_all + (size_t)e * (size_t)down_expert_bytes,
+                                       layout, H, ffn, gl, IKC_MOE_ROLE_WDOWN, e, seed)) {
+                    free_object(o);
+                    FAIL(ARC_OOM, "MoE expert weight generation failed");
+                }
+            }
+        }
+#undef MOE_ADD_MAT
+        *out = o->id;
+        DONE();
+    }
 
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
@@ -1549,7 +1721,273 @@ static int cpu_real_forward(Object *o, Object *pool, float *x, uint32_t rows,
     return 1;
 }
 
-/* Multi-layer matvec (mode 0) or autoregressive Transformer block (mode 1). */
+/* Single-vector non-FMA FP32 matvec over Q4_K / Q6_K rows. Decodes one 256-element
+ * super-block into scratch at a time while preserving exact k-order accumulation. */
+static void moe_matvec_one(uint32_t layout, const uint8_t *w, const float *in,
+                           float *out, uint32_t n_out, uint32_t k_in) {
+    const size_t blk_bytes = layout == IKC_MOE_LAYOUT_Q4_K
+        ? (size_t)IKC_Q4_K_BLOCK_BYTES : (size_t)IKC_Q6_K_BLOCK_BYTES;
+    const size_t row_bytes = (size_t)(k_in / 256u) * blk_bytes;
+    float wblk[256];
+    uint32_t n, b, j;
+    for (n = 0; n < n_out; ++n) {
+        const uint8_t *row_w = w + (size_t)n * row_bytes;
+        float acc = 0.0f;
+        for (b = 0; b < k_in / 256u; ++b) {
+            const uint8_t *blk = row_w + (size_t)b * blk_bytes;
+            for (j = 0; j < 256u; ++j)
+                wblk[j] = layout == IKC_MOE_LAYOUT_Q4_K
+                    ? ikc_q4_k_dequant_elem(blk, j) : ikc_q6_k_dequant_elem(blk, j);
+            for (j = 0; j < 256u; ++j)
+                acc += wblk[j] * in[(size_t)b * 256u + j];
+        }
+        out[n] = acc;
+    }
+}
+
+/* Mode 3 (IKC_STAGE_MODE_MOE_TF): Transformer attention with manifest rms_eps /
+ * rope_theta and interleaved RoPE, followed by top-k MoE SwiGLU FFN. */
+static ArcStatus cpu_moe_forward(Object *o, Object *pool, float *x, uint32_t rows,
+                                 uint32_t slot, uint64_t position) {
+    const ArcStageDesc *d = &o->desc;
+    const IkcMoeManifest *m = &o->moe;
+    const uint32_t H = d->hidden, hd = d->head_dim, kv_heads = d->kv_heads;
+    const uint32_t kv_dim = kv_heads * hd, n_heads = m->n_heads, gqa_group = n_heads / kv_heads;
+    const uint32_t E = m->n_experts, top_k = m->top_k, ffn = m->expert_ffn;
+    const uint64_t row_elems = (uint64_t)kv_dim;
+    const uint64_t k_total_elems = pool->bytes / 4u;
+    const float inv_hd_scale = 1.0f / sqrtf((float)hd);
+    const size_t stride = (size_t)rows * H, kstride = (size_t)rows * kv_dim;
+    uint64_t gate_expert_bytes = 0, up_expert_bytes = 0, down_expert_bytes = 0;
+    float *ws = NULL, *xn, *q, *k, *v, *attn, *o_buf, *xn2, *gate, *up, *down;
+    uint32_t l, r, j, h, c;
+    uint32_t pos_u;
+    ArcStatus st = ARC_OK;
+
+    if (position > UINT32_MAX - rows ||
+        stride > SIZE_MAX / (10u * sizeof(float)) ||
+        !ikc_moe_mat_bytes(m->layout, ffn, H, &gate_expert_bytes) ||
+        !ikc_moe_mat_bytes(m->layout, ffn, H, &up_expert_bytes) ||
+        !ikc_moe_mat_bytes(m->layout, H, ffn, &down_expert_bytes))
+        return ARC_INVALID;
+    pos_u = (uint32_t)position;
+
+    ws = (float *)malloc((5u * stride + 2u * kstride + 2u * (size_t)ffn + (size_t)H) * sizeof(float));
+    if (!ws) return ARC_OOM;
+    xn = ws; q = xn + stride; k = q + stride; v = k + kstride;
+    attn = v + kstride; o_buf = attn + stride; xn2 = o_buf + stride;
+    gate = xn2 + stride; up = gate + ffn; down = up + ffn;
+
+    for (l = 0; l < d->layer_end - d->layer_begin; ++l) {
+        const MoeLayerWeights *mw = &o->moe_layers[l];
+        const uint64_t layer_off = (uint64_t)l * d->slots * d->kv_tokens * row_elems;
+
+        /* 1. Pre-attn RMSNorm (manifest rms_eps). */
+        for (r = 0; r < rows; ++r) {
+            const float *xr = x + (size_t)r * H;
+            float *xnr = xn + (size_t)r * H;
+            float ms = 0.0f, mean, denom, inv;
+            for (c = 0; c < H; ++c) ms += xr[c] * xr[c];
+            mean = ms / (float)H;
+            denom = mean + m->rms_eps;
+            inv = isfinite(denom) && denom > 0.0f ? 1.0f / sqrtf(denom) : NAN;
+            if (!isfinite(ms) || !isfinite(mean) || !isfinite(denom) || !isfinite(inv) || !(inv > 0.0f)) {
+                st = ARC_INVALID; goto cleanup;
+            }
+            for (c = 0; c < H; ++c) {
+                xnr[c] = (xr[c] * inv) * mw->attn_norm[c];
+                if (!isfinite(xnr[c])) { st = ARC_INVALID; goto cleanup; }
+            }
+        }
+
+        /* 2. Q/K/V projections */
+        tf_matvec(m->layout, mw->wq, xn, q, rows, H, H);
+        tf_matvec(m->layout, mw->wk, xn, k, rows, kv_dim, H);
+        tf_matvec(m->layout, mw->wv, xn, v, rows, kv_dim, H);
+
+        /* 3. Interleaved RoPE (neox = 0) using manifest rope_theta */
+        for (r = 0; r < rows; ++r) {
+            for (j = 0; j < hd / 2u; ++j) {
+                float freq = 1.0f / powf(m->rope_theta, (float)(2u * j) / (float)hd);
+                float ang = (float)(pos_u + r) * freq;
+                float c0 = cosf(ang), s0 = sinf(ang);
+                for (h = 0; h < n_heads; ++h) {
+                    size_t idx = (size_t)r * H + (size_t)h * hd + 2u * j;
+                    float q0 = q[idx], q1 = q[idx + 1u];
+                    q[idx] = q0 * c0 - q1 * s0;
+                    q[idx + 1u] = q0 * s0 + q1 * c0;
+                }
+                for (h = 0; h < kv_heads; ++h) {
+                    size_t idx = (size_t)r * kv_dim + (size_t)h * hd + 2u * j;
+                    float k0 = k[idx], k1 = k[idx + 1u];
+                    k[idx] = k0 * c0 - k1 * s0;
+                    k[idx + 1u] = k0 * s0 + k1 * c0;
+                }
+            }
+        }
+
+        /* 4. KV cache store (bounds-checked 16-bit RNE write) */
+        for (r = 0; r < rows; ++r) {
+            uint64_t tok_base = layer_off + ((uint64_t)slot * d->kv_tokens + position + r) * row_elems;
+            if (tok_base + row_elems > k_total_elems || k_total_elems + tok_base + row_elems > pool->bytes / 2u) {
+                st = ARC_INVALID; goto cleanup;
+            }
+            for (j = 0; j < kv_dim; ++j) {
+                float kv_f = k[(size_t)r * kv_dim + j], vv_f = v[(size_t)r * kv_dim + j];
+                uint16_t kh = d->kv_dtype == ARC_DT_BF16 ? ikc_tf_fp32_to_bf16(kv_f) : ikc_tf_fp32_to_fp16(kv_f);
+                uint16_t vh = d->kv_dtype == ARC_DT_BF16 ? ikc_tf_fp32_to_bf16(vv_f) : ikc_tf_fp32_to_fp16(vv_f);
+                memcpy((uint8_t *)pool->data + (tok_base + j) * 2u, &kh, 2);
+                memcpy((uint8_t *)pool->data + (k_total_elems + tok_base + j) * 2u, &vh, 2);
+            }
+        }
+
+        /* 5. Causal GQA with O(1)-scratch online softmax */
+        for (r = 0; r < rows; ++r) {
+            uint64_t max_t = position + r;
+            for (h = 0; h < n_heads; ++h) {
+                uint32_t kvh = h / gqa_group;
+                float acc[IKC_TF_MAX_HEAD_DIM];
+                float mscore = -INFINITY, l_sum = 0.0f;
+                uint64_t t;
+                for (j = 0; j < hd; ++j) acc[j] = 0.0f;
+                for (t = 0; t <= max_t; ++t) {
+                    uint64_t off = layer_off + ((uint64_t)slot * d->kv_tokens + t) * row_elems +
+                                   (uint64_t)kvh * hd;
+                    float dot = 0.0f, score, m_new, alpha, beta;
+                    if (off + hd > k_total_elems || k_total_elems + off + hd > pool->bytes / 2u) {
+                        st = ARC_INVALID; goto cleanup;
+                    }
+                    for (j = 0; j < hd; ++j) {
+                        uint16_t kb;
+                        float kf;
+                        memcpy(&kb, (const uint8_t *)pool->data + (off + j) * 2u, 2);
+                        kf = d->kv_dtype == ARC_DT_BF16 ? ikc_tf_bf16_to_fp32(kb) : ikc_tf_fp16_to_fp32(kb);
+                        dot += q[(size_t)r * H + (size_t)h * hd + j] * kf;
+                    }
+                    score = dot * inv_hd_scale;
+                    m_new = score > mscore ? score : mscore;
+                    alpha = (mscore == -INFINITY) ? 0.0f : expf(mscore - m_new);
+                    beta = expf(score - m_new);
+                    for (j = 0; j < hd; ++j) {
+                        uint16_t vb;
+                        float vf;
+                        memcpy(&vb, (const uint8_t *)pool->data + (k_total_elems + off + j) * 2u, 2);
+                        vf = d->kv_dtype == ARC_DT_BF16 ? ikc_tf_bf16_to_fp32(vb) : ikc_tf_fp16_to_fp32(vb);
+                        acc[j] = acc[j] * alpha + beta * vf;
+                    }
+                    l_sum = l_sum * alpha + beta;
+                    mscore = m_new;
+                }
+                if (!isfinite(l_sum) || !(l_sum > 0.0f)) { st = ARC_INVALID; goto cleanup; }
+                for (j = 0; j < hd; ++j) {
+                    float av = acc[j] / l_sum;
+                    if (!isfinite(av)) { st = ARC_INVALID; goto cleanup; }
+                    attn[(size_t)r * H + (size_t)h * hd + j] = av;
+                }
+            }
+        }
+
+        /* 6. O projection + residual */
+        tf_matvec(m->layout, mw->wo, attn, o_buf, rows, H, H);
+        for (r = 0; r < rows; ++r)
+            for (c = 0; c < H; ++c) {
+                float xv = x[(size_t)r * H + c] + o_buf[(size_t)r * H + c];
+                if (!isfinite(xv)) { st = ARC_INVALID; goto cleanup; }
+                x[(size_t)r * H + c] = xv;
+            }
+
+        /* 7. Pre-FFN RMSNorm using ffn_norm and manifest rms_eps */
+        for (r = 0; r < rows; ++r) {
+            const float *xr = x + (size_t)r * H;
+            float *xnr = xn2 + (size_t)r * H;
+            float ms = 0.0f, mean, denom, inv;
+            for (c = 0; c < H; ++c) ms += xr[c] * xr[c];
+            if (!isfinite(ms)) { st = ARC_INVALID; goto cleanup; }
+            mean = ms / (float)H;
+            if (!isfinite(mean)) { st = ARC_INVALID; goto cleanup; }
+            denom = mean + m->rms_eps;
+            if (!isfinite(denom) || !(denom > 0.0f)) { st = ARC_INVALID; goto cleanup; }
+            inv = 1.0f / sqrtf(denom);
+            if (!isfinite(inv)) { st = ARC_INVALID; goto cleanup; }
+            for (c = 0; c < H; ++c) {
+                xnr[c] = (xr[c] * inv) * mw->ffn_norm[c];
+                if (!isfinite(xnr[c])) { st = ARC_INVALID; goto cleanup; }
+            }
+        }
+
+        /* 8. Router + top-k + ordered expert SwiGLU residuals per row */
+        for (r = 0; r < rows; ++r) {
+            const float *xnr = xn2 + (size_t)r * H;
+            float logits[IKC_MOE_MAX_EXPERTS], probs[IKC_MOE_MAX_EXPERTS];
+            float sel_w[IKC_MOE_MAX_TOPK], m_max, denom = 0.0f;
+            uint32_t sel_e[IKC_MOE_MAX_TOPK];
+            uint64_t used = 0;
+            uint32_t e, s;
+            for (e = 0; e < E; ++e) {
+                float acc = 0.0f;
+                const float *wr = mw->w_router + (size_t)e * H;
+                for (c = 0; c < H; ++c) acc += wr[c] * xnr[c];
+                if (!isfinite(acc)) { st = ARC_INVALID; goto cleanup; }
+                logits[e] = acc;
+            }
+            m_max = logits[0];
+            for (e = 1; e < E; ++e)
+                if (logits[e] > m_max) m_max = logits[e];
+            for (e = 0; e < E; ++e) {
+                probs[e] = expf(logits[e] - m_max);
+                denom += probs[e];
+            }
+            if (!isfinite(denom) || !(denom > 0.0f)) { st = ARC_INVALID; goto cleanup; }
+            for (e = 0; e < E; ++e) probs[e] = probs[e] / denom;
+
+            for (s = 0; s < top_k; ++s) {
+                uint32_t best = UINT32_MAX;
+                for (e = 0; e < E; ++e) {
+                    if (used & (UINT64_C(1) << e)) continue;
+                    if (best == UINT32_MAX || probs[e] > probs[best]) best = e;
+                }
+                if (best == UINT32_MAX || best >= 64u) { st = ARC_INVALID; goto cleanup; }
+                used |= (UINT64_C(1) << best);
+                sel_e[s] = best;
+                sel_w[s] = probs[best];
+            }
+            if (m->flags & IKC_MOE_FLAG_RENORM_TOPK) {
+                float wsum = 0.0f;
+                for (s = 0; s < top_k; ++s) wsum += sel_w[s];
+                if (!isfinite(wsum) || !(wsum > 0.0f)) { st = ARC_INVALID; goto cleanup; }
+                for (s = 0; s < top_k; ++s) {
+                    sel_w[s] = sel_w[s] / wsum;
+                    if (!isfinite(sel_w[s])) { st = ARC_INVALID; goto cleanup; }
+                }
+            }
+
+            for (s = 0; s < top_k; ++s) {
+                const uint32_t e_sel = sel_e[s];
+                moe_matvec_one(m->layout, mw->w_gate_all + (size_t)e_sel * (size_t)gate_expert_bytes,
+                               xnr, gate, ffn, H);
+                moe_matvec_one(m->layout, mw->w_up_all + (size_t)e_sel * (size_t)up_expert_bytes,
+                               xnr, up, ffn, H);
+                for (c = 0; c < ffn; ++c) {
+                    float g = gate[c];
+                    gate[c] = (g / (1.0f + expf(-g))) * up[c];
+                }
+                moe_matvec_one(m->layout, mw->w_down_all + (size_t)e_sel * (size_t)down_expert_bytes,
+                               gate, down, H, ffn);
+                for (c = 0; c < H; ++c)
+                    x[(size_t)r * H + c] += sel_w[s] * down[c];
+            }
+
+            for (c = 0; c < H; ++c)
+                if (!isfinite(x[(size_t)r * H + c])) { st = ARC_INVALID; goto cleanup; }
+        }
+    }
+
+cleanup:
+    free(ws);
+    return st;
+}
+
+/* Multi-layer matvec (mode 0), Transformer block (mode 1), or MoE TF block (mode 3). */
 static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t rows,
                                uint32_t slot, uint64_t position, ArcStream stream, ArcEvent done) {
     Object *o, *b, *s, *e, *pool;
@@ -1580,6 +2018,28 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
         FAIL(ARC_INVALID, "activation byte count overflow");
     count = (size_t)rows * (size_t)d->hidden;
     if (b->bytes < count * sizeof(float)) FAIL(ARC_INVALID, "activation buffer smaller than rows*hidden*4");
+
+    if (o->mode == IKC_STAGE_MODE_MOE_TF) {
+        ArcStatus mst;
+        size_t ci;
+        float *xbuf = (float *)b->data;
+        if ((o->layout != IKC_MOE_LAYOUT_Q4_K && o->layout != IKC_MOE_LAYOUT_Q6_K) ||
+            pool->mode != IKC_STAGE_MODE_MOE_TF || pool->layout != o->layout ||
+            memcmp(&pool->moe, &o->moe, sizeof(o->moe)) != 0 ||
+            !ikc_moe_manifest_valid(&o->moe, d->layer_begin, d->layer_end, d->hidden,
+                                    d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
+            FAIL(ARC_INVALID, "MoE stage/pool manifest invalid");
+        if ((uint64_t)rows * (uint64_t)d->hidden > UINT32_MAX ||
+            (uint64_t)rows * (uint64_t)o->moe.expert_ffn > SIZE_MAX / sizeof(float))
+            FAIL(ARC_INVALID, "MoE activation element count overflow");
+        for (ci = 0; ci < count; ++ci)
+            if (!isfinite(xbuf[ci])) FAIL(ARC_INVALID, "nonfinite MoE input activation");
+        mst = cpu_moe_forward(o, pool, xbuf, rows, slot, position);
+        if (mst != ARC_OK)
+            FAIL(mst, mst == ARC_OOM ? "MoE forward allocation failed" : "MoE forward invalid numerical state");
+        e->recorded = 1;
+        DONE();
+    }
 
     if (o->mode == IKC_STAGE_MODE_TRANSFORMER) {
         if (!cpu_transformer_forward(o, pool, (float *)b->data, rows, slot, position))

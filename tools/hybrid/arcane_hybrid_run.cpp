@@ -529,8 +529,9 @@ public:
         }
 
         bool clean = true;
+        bool ring_clean = true;
         while (!rings_.empty()) {
-            if (!rings_.back()->release()) clean = false;
+            if (!rings_.back()->release()) { clean = false; ring_clean = false; }
             rings_.pop_back();
         }
         while (!stages_.empty()) {
@@ -538,16 +539,25 @@ public:
             const ArcBackendV1* vt = s.vt;
             if (vt) {
                 // Strict reverse acquisition order; never destroy a borrowed KV pool
-                // after stage_close fails, and never close a device with live children.
+                // after stage_close fails, and never close a device with live children
+                // or failed boundary-ring releases.
+                bool dev_clean = ring_clean;
                 bool stage_closed = true;
-                if (s.host_buf && vt->host_pin_free(s.dev, s.host_buf) != ARC_OK) clean = false;
+                if (s.host_buf && vt->host_pin_free(s.dev, s.host_buf) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.host_buf = nullptr;
-                if (s.act_buf && vt->free(s.dev, s.act_buf) != ARC_OK) clean = false;
+                if (s.act_buf && vt->free(s.dev, s.act_buf) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.act_buf = 0;
                 if (s.stage) {
                     const ArcStatus scst = vt->stage_close(s.stage);
                     if (scst != ARC_OK) {
                         clean = false;
+                        dev_clean = false;
                         stage_closed = false;
                         if (scst == ARC_DRIVER || scst == ARC_TIMEOUT) {
                             quarantined_ = true;
@@ -556,25 +566,38 @@ public:
                     }
                 }
                 s.stage = 0;
-                if (stage_closed && s.pool && vt->kv_pool_destroy(s.pool) != ARC_OK) clean = false;
+                if (stage_closed && s.pool && vt->kv_pool_destroy(s.pool) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.pool = 0;
-                if (s.dma_event && vt->event_destroy(s.dma_event) != ARC_OK) clean = false;
+                if (s.dma_event && vt->event_destroy(s.dma_event) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.dma_event = 0;
-                if (s.event && vt->event_destroy(s.event) != ARC_OK) clean = false;
+                if (s.event && vt->event_destroy(s.event) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.event = 0;
-                if (s.stream && vt->stream_destroy(s.stream) != ARC_OK) clean = false;
+                if (s.stream && vt->stream_destroy(s.stream) != ARC_OK) {
+                    clean = false;
+                    dev_clean = false;
+                }
                 s.stream = 0;
-                if (s.dev) {
+                if (dev_clean && s.dev) {
                     const ArcStatus clst = vt->close(s.dev);
                     if (clst != ARC_OK) {
                         clean = false;
+                        dev_clean = false;
                         if (clst == ARC_DRIVER || clst == ARC_TIMEOUT) {
                             quarantined_ = true;
                             if (s.library) s.library->quarantined = true;
                         }
                     }
                 }
-                s.dev = 0;
+                if (dev_clean) s.dev = 0;
             }
             stages_.pop_back();
         }
@@ -2145,6 +2168,8 @@ int main(int argc, char** argv) {
         if (opts.has_split && opts.split_layers == 0 && opts.plugin1.empty())
             throw std::runtime_error("--split-layers 0 requires --plugin1");
         ArcDType kv_dtype = (opts.kv == "fp16") ? ARC_DT_FP16 : ARC_DT_BF16;
+        if (opts.serve && opts.verify_single_stage)
+            throw std::runtime_error("--serve cannot be combined with --verify-single-stage");
         if (opts.serve)
             return run_serve_mode(opts, kv_dtype);
         if (opts.ref_plugin.empty()) opts.ref_plugin = opts.plugin1;

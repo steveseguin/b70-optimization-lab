@@ -8,6 +8,7 @@
 #include "ikc_q6_k_common.h"
 #include "ikc_transformer_common.h"
 #include "ikc_real_weights_common.h"
+#include "ikc_moe_common.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -41,7 +42,9 @@ enum {
     CL_DEVICE_ENDIAN_LITTLE = 0x1026, CL_DEVICE_NAME = 0x102b,
     CL_DEVICE_VENDOR = 0x102c, CL_DRIVER_VERSION = 0x102d,
     CL_DEVICE_MAX_WORK_GROUP_SIZE = 0x1004,
+    CL_DEVICE_MAX_WORK_ITEM_SIZES = 0x1005,
     CL_DEVICE_LOCAL_MEM_SIZE = 0x1023,
+    CL_DEVICE_EXTENSIONS = 0x1030,
     CL_KERNEL_WORK_GROUP_SIZE = 0x11B0,
     CL_DEVICE_PCI_BUS_INFO_KHR = 0x410f,
     CL_MEM_READ_WRITE = 1, CL_MEM_READ_ONLY = 4, CL_MEM_ALLOC_HOST_PTR = 16,
@@ -93,7 +96,7 @@ static struct {
 } cl;
 static void *icd;
 
-#define CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | ARCANE_CAP_STAGE_FORWARD)
+#define CAPS (ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT | ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_MOE_STAGE)
 #define MAX_DEVICES 64u
 #define REF_IKC_MANIFEST_MAGIC 0x4D434B49u /* "IKCM" */
 #define REF_IKC_MAX_KV_POOL_BYTES (UINT64_C(512) << 20)
@@ -127,8 +130,9 @@ typedef struct Object {
     cl_context context;
     cl_command_queue queue;
     cl_program program;
-    cl_kernel kernels[32];
+    cl_kernel kernels[48];
     uint32_t n_kernels;
+    int use_sg16;
     cl_event event;
     uint64_t waited_ns;
     cl_mem mem, *layers;
@@ -138,6 +142,7 @@ typedef struct Object {
     void *data;
     uint32_t layout, mode;
     IkcRealLayerDesc *real_layers; /* mode 2: tensor descs whose data field holds cl_mem */
+    IkcMoeManifest moe; /* mode 3: IKME manifest (also on OBJ_POOL) */
     cl_mem lm_onorm, lm_head_w, lm_xn, lm_part_val, lm_part_id, lm_part_bad, lm_out;
     uint32_t lm_out_host[3]; /* persistent 12-byte host staging for lm_head readback */
     int in_flight_quarantined, lm_busy;
@@ -153,6 +158,7 @@ enum {
     K_REAL_Q8_MV, K_REAL_F16_MV, K_REAL_F32_MV, K_REAL_ADD_BIAS, K_REAL_RMSNORM, K_REAL_ROPE,
     K_REAL_Q5_0_MV, K_REAL_Q5_1_MV, K_REAL_Q4_K_MV, K_REAL_Q6_K_MV, K_REAL_QK_NORM,
     K_LM_RMSNORM, K_LM_ARGMAX, K_LM_REDUCE_FINAL,
+    K_MOE_ROUTER_TOPK, K_MOE_MV_Q4_K, K_MOE_MV_Q6_K, K_MOE_WEIGHTED_ADD,
     K_TOTAL
 };
 
@@ -410,6 +416,13 @@ static ArcStatus device_info(uint32_t index, ArcDeviceInfo *out) {
  * every KV observation with q % hidden == n. No fp16 extension required. */
 static const char kernel_source[] =
 "#pragma OPENCL FP_CONTRACT OFF\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
+"#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable\n"
+"#define IKC_SG16 __attribute__((intel_reqd_sub_group_size(16)))\n"
+"#else\n"
+"#define IKC_SG16\n"
+"#endif\n"
 "inline float decode_scale(uint h) {\n"
 "    uint s = (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;\n"
 "    if (e == 31u)\n"
@@ -639,16 +652,35 @@ static const char kernel_source[] =
 "    y[idx] = acc;\n"
 "}\n"
 "\n"
-"__kernel void ikc_tf_rmsnorm(__global const float *x, __global const float *w,\n"
-"                            __global float *out, uint h, uint rows) {\n"
-"    uint r = get_global_id(0), k;\n"
+"IKC_SG16 __kernel void ikc_tf_rmsnorm(__global const float *x, __global const float *w,\n"
+"                                     __global float *out, uint h, uint rows) {\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4];\n"
+"#else\n"
+"    __local float lsum[64];\n"
+"#endif\n"
+"    uint r = get_global_id(1), lid = get_local_id(0), k;\n"
 "    if (r >= rows) return;\n"
 "    {\n"
 "        float ms = 0.0f, inv;\n"
-"        for (k = 0u; k < h; ++k) { float v = x[(size_t)r * h + k]; ms += v * v; }\n"
+"        for (k = lid; k < h; k += 64u) { float v = x[(size_t)r * h + k]; ms += v * v; }\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"        { float part = sub_group_reduce_add(ms);\n"
+"          if ((lid & 15u) == 0u) lsum[lid >> 4u] = part; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        ms = (lsum[0] + lsum[1]) + (lsum[2] + lsum[3]);\n"
+"#else\n"
+"        lsum[lid] = ms;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        ms = lsum[0];\n"
+"#endif\n"
 "        ms = ms / (float)h;\n"
 "        inv = 1.0f / sqrt(ms + 1e-5f);\n"
-"        for (k = 0u; k < h; ++k)\n"
+"        for (k = lid; k < h; k += 64u)\n"
 "            out[(size_t)r * h + k] = (x[(size_t)r * h + k] * inv) * w[k];\n"
 "    }\n"
 "}\n"
@@ -692,14 +724,32 @@ static const char kernel_source[] =
 "    pool[(size_t)(k_total_elems + tok)] = is_fp16 ? (ushort)to_fp16_rne(vf) : (ushort)to_bf16_rne(vf);\n"
 "}\n"
 "\n"
-"__kernel void ikc_tf_gqa(__global const float *q, __global const ushort *kv,\n"
-"                        __global float *attn, uint h, uint head_dim, uint kv_heads,\n"
-"                        uint rows, ulong position, uint slot, uint kv_tokens,\n"
-"                        uint kv_dim, ulong layer_off, ulong k_total_elems, uint is_fp16) {\n"
-"    uint idx = get_global_id(0), n_heads = h / head_dim, r, head, kvh, j;\n"
-"    uint gqa_group;\n"
-"    ulong max_t, t;\n"
-"    float acc[512], m, l_sum, scale, neg_inf;\n"
+"#define IKC_GQA_QLOAD(C) q##C = ((uint)(C) < n_chunks && (size_t)(C) * 64u + (size_t)lid < (size_t)head_dim) ? qp[(size_t)(C) * 64u + lid] : 0.0f\n"
+"#define IKC_GQA_KACC(C) if ((uint)(C) < n_chunks && (size_t)(C) * 64u + (size_t)lid < (size_t)head_dim) { \\\n"
+"    ushort kb_ = kv[off + (size_t)(C) * 64u + (size_t)lid]; \\\n"
+"    float kf_ = is_fp16 ? decode_scale(kb_) : decode_bf16((uint)kb_); \\\n"
+"    dot += q##C * kf_; }\n"
+"#define IKC_GQA_VACC(C) if ((uint)(C) < n_chunks && (size_t)(C) * 64u + (size_t)lid < (size_t)head_dim) { \\\n"
+"    ushort vb_ = kv[off + ktot + (size_t)(C) * 64u + (size_t)lid]; \\\n"
+"    float vf_ = is_fp16 ? decode_scale(vb_) : decode_bf16((uint)vb_); \\\n"
+"    a##C = a##C * alpha + beta * vf_; }\n"
+"#define IKC_GQA_STORE(C) if ((uint)(C) < n_chunks && (size_t)(C) * 64u + (size_t)lid < (size_t)head_dim) \\\n"
+"    attn[(size_t)idx * head_dim + (size_t)(C) * 64u + lid] = a##C / l_sum\n"
+"IKC_SG16 __kernel void ikc_tf_gqa(__global const float *q, __global const ushort *kv,\n"
+"                                 __global float *attn, uint h, uint head_dim, uint kv_heads,\n"
+"                                 uint rows, ulong position, uint slot, uint kv_tokens,\n"
+"                                 uint kv_dim, ulong layer_off, ulong k_total_elems, uint is_fp16) {\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float s_sg[2][4];\n"
+"#else\n"
+"    __local float lsum[2][64];\n"
+"#endif\n"
+"    uint idx = get_global_id(1), lid = get_local_id(0), n_heads = h / head_dim, r, head, kvh;\n"
+"    uint gqa_group, n_chunks = (head_dim + 63u) >> 6u, buf = 0u;\n"
+"    ulong max_t, t, ktot = k_total_elems;\n"
+"    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f, q4 = 0.0f, q5 = 0.0f, q6 = 0.0f, q7 = 0.0f;\n"
+"    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;\n"
+"    float m, l_sum, scale, neg_inf;\n"
 "    if (idx >= rows * n_heads) return;\n"
 "    r = idx / n_heads; head = idx % n_heads;\n"
 "    gqa_group = n_heads / kv_heads;\n"
@@ -707,30 +757,46 @@ static const char kernel_source[] =
 "    max_t = position + (ulong)r;\n"
 "    scale = 1.0f / sqrt((float)head_dim);\n"
 "    neg_inf = as_float(0xff800000u);\n"
-"    for (j = 0u; j < 512u; ++j) acc[j] = 0.0f;\n"
 "    m = neg_inf; l_sum = 0.0f;\n"
+"    {\n"
+"        const __global float *qp = q + (size_t)r * (size_t)h + (size_t)head * (size_t)head_dim;\n"
+"        IKC_GQA_QLOAD(0); IKC_GQA_QLOAD(1); IKC_GQA_QLOAD(2); IKC_GQA_QLOAD(3);\n"
+"        IKC_GQA_QLOAD(4); IKC_GQA_QLOAD(5); IKC_GQA_QLOAD(6); IKC_GQA_QLOAD(7);\n"
+"    }\n"
 "    for (t = 0ul; t <= max_t; ++t) {\n"
 "        size_t off = (size_t)(layer_off + ((ulong)slot * (ulong)kv_tokens + t) * (ulong)kv_dim + (ulong)kvh * (ulong)head_dim);\n"
 "        float dot = 0.0f, score, m_new, alpha, beta;\n"
-"        for (j = 0u; j < head_dim; ++j) {\n"
-"            ushort kb = kv[off + j];\n"
-"            float kf = is_fp16 ? decode_scale(kb) : decode_bf16((uint)kb);\n"
-"            dot += q[(size_t)r * h + (size_t)head * head_dim + j] * kf;\n"
-"        }\n"
+"        IKC_GQA_KACC(0); IKC_GQA_KACC(1); IKC_GQA_KACC(2); IKC_GQA_KACC(3);\n"
+"        IKC_GQA_KACC(4); IKC_GQA_KACC(5); IKC_GQA_KACC(6); IKC_GQA_KACC(7);\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"        { float part = sub_group_reduce_add(dot);\n"
+"          if ((lid & 15u) == 0u) s_sg[buf][lid >> 4u] = part; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        dot = (s_sg[buf][0] + s_sg[buf][1]) + (s_sg[buf][2] + s_sg[buf][3]);\n"
+"#else\n"
+"        lsum[buf][lid] = dot;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        { float dsum = 0.0f;\n"
+"          for (uint i = 0u; i < 64u; ++i) dsum += lsum[buf][i];\n"
+"          dot = dsum; }\n"
+"#endif\n"
 "        score = dot * scale;\n"
 "        m_new = score > m ? score : m;\n"
 "        alpha = isinf(m) ? 0.0f : exp(m - m_new);\n"
 "        beta = exp(score - m_new);\n"
-"        for (j = 0u; j < head_dim; ++j) {\n"
-"            ushort vb = kv[off + (size_t)k_total_elems + j];\n"
-"            float vf = is_fp16 ? decode_scale(vb) : decode_bf16((uint)vb);\n"
-"            acc[j] = acc[j] * alpha + beta * vf;\n"
-"        }\n"
+"        IKC_GQA_VACC(0); IKC_GQA_VACC(1); IKC_GQA_VACC(2); IKC_GQA_VACC(3);\n"
+"        IKC_GQA_VACC(4); IKC_GQA_VACC(5); IKC_GQA_VACC(6); IKC_GQA_VACC(7);\n"
 "        l_sum = l_sum * alpha + beta;\n"
 "        m = m_new;\n"
+"        buf ^= 1u;\n"
 "    }\n"
-"    for (j = 0u; j < head_dim; ++j) attn[(size_t)idx * head_dim + j] = acc[j] / l_sum;\n"
+"    IKC_GQA_STORE(0); IKC_GQA_STORE(1); IKC_GQA_STORE(2); IKC_GQA_STORE(3);\n"
+"    IKC_GQA_STORE(4); IKC_GQA_STORE(5); IKC_GQA_STORE(6); IKC_GQA_STORE(7);\n"
 "}\n"
+"#undef IKC_GQA_QLOAD\n"
+"#undef IKC_GQA_KACC\n"
+"#undef IKC_GQA_VACC\n"
+"#undef IKC_GQA_STORE\n"
 "\n"
 "__kernel void ikc_tf_swiglu(__global float *gate, __global const float *up, uint count) {\n"
 "    uint i = get_global_id(0);\n"
@@ -746,229 +812,389 @@ static const char kernel_source[] =
 "    x[i] = x[i] + delta[i];\n"
 "}\n"
 "\n"
-/* IKRW (mode 2) workgroup-reduction matvec kernels. Launched 2D with
- * global = {64, rows * out_rows}, local = {64, 1}; one WG of 64 lanes per output. */
-"__kernel void ikc_real_matvec_q8_0(__global const uchar *packed,\n"
-"                                  __global const float *x, __global float *y,\n"
-"                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
-"    const uint blocks_per_row = in_cols / 32u;\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 34u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
-"    float acc = 0.0f;\n"
-"    (void)rows;\n"
-"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
-"        const __global char *qs = (const __global char *)(blk + 2u);\n"
-"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"        for (uint j = 0u; j < 32u; ++j) {\n"
-"            float w = d * (float)qs[j];\n"
-"            acc += w * xr[sb * 32u + j];\n"
-"        }\n"
-"    }\n"
-"    lsum[lid] = acc;\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+/* 16-lane coalesced per-superblock partial dot products (never cast blk to uint*). */
+"inline float q8_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"    const __global char *qs = (const __global char *)(blk + 2u);\n"
+"    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"    float w0 = d * (float)qs[lane];\n"
+"    float w1 = d * (float)qs[lane + 16u];\n"
+"    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_matvec_q5_0(__global const uchar *packed,\n"
-"                                  __global const float *x, __global float *y,\n"
-"                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
-"    const uint blocks_per_row = in_cols / 32u;\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 22u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
-"    float acc = 0.0f;\n"
-"    (void)rows;\n"
-"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 22u;\n"
-"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
-"        const __global uchar *qs = blk + 6u;\n"
-"        for (uint j = 0u; j < 16u; ++j) {\n"
-"            uint xh0 = ((qh >> j) & 1u) << 4u;\n"
-"            uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
-"            float w0 = d * (float)((int)((qs[j] & 15u) | xh0) - 16);\n"
-"            float w1 = d * (float)((int)((qs[j] >> 4u) | xh1) - 16);\n"
-"            acc += w0 * xr[sb * 32u + j];\n"
-"            acc += w1 * xr[sb * 32u + j + 16u];\n"
-"        }\n"
-"    }\n"
-"    lsum[lid] = acc;\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"inline float q5_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"    uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
+"    uint qb = blk[6u + lane];\n"
+"    uint xh0 = ((qh >> lane) & 1u) << 4u;\n"
+"    uint xh1 = ((qh >> (lane + 16u)) & 1u) << 4u;\n"
+"    float w0 = d * (float)((int)((qb & 15u) | xh0) - 16);\n"
+"    float w1 = d * (float)((int)((qb >> 4u) | xh1) - 16);\n"
+"    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_matvec_q5_1(__global const uchar *packed,\n"
-"                                  __global const float *x, __global float *y,\n"
-"                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
-"    const uint blocks_per_row = in_cols / 32u;\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 24u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
-"    float acc = 0.0f;\n"
-"    (void)rows;\n"
-"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 24u;\n"
-"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"        float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
-"        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
-"        const __global uchar *qs = blk + 8u;\n"
-"        for (uint j = 0u; j < 16u; ++j) {\n"
-"            uint xh0 = ((qh >> j) & 1u) << 4u;\n"
-"            uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
-"            float w0 = d * (float)((qs[j] & 15u) | xh0) + m;\n"
-"            float w1 = d * (float)((qs[j] >> 4u) | xh1) + m;\n"
-"            acc += w0 * xr[sb * 32u + j];\n"
-"            acc += w1 * xr[sb * 32u + j + 16u];\n"
-"        }\n"
-"    }\n"
-"    lsum[lid] = acc;\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"inline float q5_1_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"    float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"    uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
+"    uint qb = blk[8u + lane];\n"
+"    uint xh0 = ((qh >> lane) & 1u) << 4u;\n"
+"    uint xh1 = ((qh >> (lane + 16u)) & 1u) << 4u;\n"
+"    float w0 = d * (float)((qb & 15u) | xh0) + m;\n"
+"    float w1 = d * (float)((qb >> 4u) | xh1) + m;\n"
+"    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_matvec_q4_k(__global const uchar *packed,\n"
+"inline float q4_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
+"    float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
+"    const __global uchar *sc = blk + 4u;\n"
+"    const __global uchar *qp = blk + 16u + lane;\n"
+"    float acc = 0.0f;\n"
+"    for (uint p = 0u; p < 4u; ++p) {\n"
+"        uint g0 = 2u * p, g1 = g0 + 1u;\n"
+"        uint qa = qp[p * 32u], qb = qp[p * 32u + 16u];\n"
+"        uint s0 = g0 < 4u ? (sc[g0] & 63u) : ((sc[g0 + 4u] & 15u) | ((sc[g0 - 4u] >> 6u) << 4u));\n"
+"        uint m0 = g0 < 4u ? (sc[g0 + 4u] & 63u) : ((sc[g0 + 4u] >> 4u) | ((sc[g0] >> 6u) << 4u));\n"
+"        uint s1 = g1 < 4u ? (sc[g1] & 63u) : ((sc[g1 + 4u] & 15u) | ((sc[g1 - 4u] >> 6u) << 4u));\n"
+"        uint m1 = g1 < 4u ? (sc[g1 + 4u] & 63u) : ((sc[g1 + 4u] >> 4u) | ((sc[g1] >> 6u) << 4u));\n"
+"        float a0 = d * (float)s0, b0 = dmin * (float)m0;\n"
+"        float a1 = d * (float)s1, b1 = dmin * (float)m1;\n"
+"        uint k0 = p * 64u + lane, k1 = k0 + 32u;\n"
+"        acc += (a0 * (float)(qa & 15u) - b0) * xp[k0];\n"
+"        acc += (a1 * (float)(qa >> 4u) - b1) * xp[k1];\n"
+"        acc += (a0 * (float)(qb & 15u) - b0) * xp[k0 + 16u];\n"
+"        acc += (a1 * (float)(qb >> 4u) - b1) * xp[k1 + 16u];\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"\n"
+"inline float q6_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"    float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
+"    const __global char *sc = (const __global char *)(blk + 192u);\n"
+"    float acc = 0.0f;\n"
+"    for (uint hb = 0u; hb < 2u; ++hb) {\n"
+"        for (uint is = 0u; is < 2u; ++is) {\n"
+"            uint l16 = is * 16u + lane;\n"
+"            uint ql0 = blk[64u * hb + l16];\n"
+"            uint ql1 = blk[64u * hb + 32u + l16];\n"
+"            uint qh0 = blk[128u + 32u * hb + l16];\n"
+"            const __global char *sch = sc + 8u * hb + is;\n"
+"            uint cb = hb * 128u + is * 16u + lane;\n"
+"            float d0 = d * (float)sch[0], d1 = d * (float)sch[2];\n"
+"            float d2 = d * (float)sch[4], d3 = d * (float)sch[6];\n"
+"            int q0 = (int)((ql0 & 15u) | (((qh0 >> 0u) & 3u) << 4u)) - 32;\n"
+"            int q1 = (int)((ql1 & 15u) | (((qh0 >> 2u) & 3u) << 4u)) - 32;\n"
+"            int q2 = (int)(((ql0 >> 4u) & 15u) | (((qh0 >> 4u) & 3u) << 4u)) - 32;\n"
+"            int q3 = (int)(((ql1 >> 4u) & 15u) | (((qh0 >> 6u) & 3u) << 4u)) - 32;\n"
+"            acc += (d0 * (float)q0) * xp[cb];\n"
+"            acc += (d1 * (float)q1) * xp[cb + 32u];\n"
+"            acc += (d2 * (float)q2) * xp[cb + 64u];\n"
+"            acc += (d3 * (float)q3) * xp[cb + 96u];\n"
+"        }\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"\n"
+/* 4 rows/WG x 16 lanes/row intra-block parallel matvecs: local = {16, 4}. */
+"IKC_SG16 __kernel void ikc_real_matvec_q8_0(__global const uchar *packed,\n"
 "                                  __global const float *x, __global float *y,\n"
 "                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 34u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q8_0_lane_sb(row_w + (size_t)sb * 34u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 34u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q8_0_lane_sb(row_w + (size_t)sb * 34u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_matvec_q5_0(__global const uchar *packed,\n"
+"                                            __global const float *x, __global float *y,\n"
+"                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 22u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_0_lane_sb(row_w + (size_t)sb * 22u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 22u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_0_lane_sb(row_w + (size_t)sb * 22u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_matvec_q5_1(__global const uchar *packed,\n"
+"                                            __global const float *x, __global float *y,\n"
+"                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 24u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_1_lane_sb(row_w + (size_t)sb * 24u, xr + sb * 32u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 24u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q5_1_lane_sb(row_w + (size_t)sb * 24u, xr + sb * 32u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_matvec_q4_k(__global const uchar *packed,\n"
+"                                            __global const float *x, __global float *y,\n"
+"                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
 "    const uint blocks_per_row = in_cols / 256u;\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 144u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
 "    float acc = 0.0f;\n"
 "    (void)rows;\n"
-"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
-"        float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"        float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
-"        const __global uchar *sc = blk + 4u;\n"
-"        const __global uchar *qs = blk + 16u;\n"
-"        for (uint g = 0u; g < 8u; ++g) {\n"
-"            uint scale = g < 4u ? (sc[g] & 63u) : ((sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6u) << 4u));\n"
-"            uint mn = g < 4u ? (sc[g + 4u] & 63u) : ((sc[g + 4u] >> 4u) | ((sc[g] >> 6u) << 4u));\n"
-"            float a = d * (float)scale, b = dmin * (float)mn;\n"
-"            for (uint l = 0u; l < 32u; ++l) {\n"
-"                uint k = sb * 256u + g * 32u + l;\n"
-"                uint q = (qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;\n"
-"                float w = a * (float)q - b;\n"
-"                acc += w * xr[k];\n"
-"            }\n"
-"        }\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
 "    }\n"
-"    lsum[lid] = acc;\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
 "    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"#endif\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_matvec_q6_k(__global const uchar *packed,\n"
-"                                  __global const float *x, __global float *y,\n"
-"                                  uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
+"IKC_SG16 __kernel void ikc_real_matvec_q6_k(__global const uchar *packed,\n"
+"                                            __global const float *x, __global float *y,\n"
+"                                            uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
 "    const uint blocks_per_row = in_cols / 256u;\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 210u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
 "    float acc = 0.0f;\n"
 "    (void)rows;\n"
-"    for (uint sb = lid; sb < blocks_per_row; sb += 64u) {\n"
-"        const __global uchar *blk = row_w + (size_t)sb * 210u;\n"
-"        float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
-"        for (uint j = 0u; j < 256u; ++j) {\n"
-"            float w = q6k_weight(blk, j, d);\n"
-"            acc += w * xr[sb * 256u + j];\n"
-"        }\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
 "    }\n"
-"    lsum[lid] = acc;\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
 "    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
+"#endif\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_matvec_f16(__global const uchar *packed,\n"
-"                                 __global const float *x, __global float *y,\n"
-"                                 uint out_rows, uint in_cols, uint rows) {\n"
+"IKC_SG16 __kernel void ikc_real_matvec_f16(__global const uchar *packed,\n"
+"                                           __global const float *x, __global float *y,\n"
+"                                           uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global ushort *wrow = (const __global ushort *)(packed + (size_t)n * (size_t)in_cols * 2u);\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint k = lane; k < in_cols; k += 16u) acc += decode_scale(wrow[k]) * xr[k];\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global ushort *wrow = (const __global ushort *)(packed + (size_t)n * (size_t)in_cols * 2u);\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint k = lane; k < in_cols; k += 16u) acc += decode_scale(wrow[k]) * xr[k];\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_matvec_f32(__global const float *packed,\n"
+"                                           __global const float *x, __global float *y,\n"
+"                                           uint out_rows, uint in_cols, uint rows) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global float *wrow = packed + (size_t)n * (size_t)in_cols;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint k = lane; k < in_cols; k += 16u) acc += wrow[k] * xr[k];\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global float *wrow = packed + (size_t)n * (size_t)in_cols;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint k = lane; k < in_cols; k += 16u) acc += wrow[k] * xr[k];\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_real_qk_norm(__global float *buf, __global const float *w,\n"
+"                                        uint stride, uint head_dim, uint heads,\n"
+"                                        uint rows, float eps) {\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4];\n"
+"#else\n"
 "    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global uchar *row_w = packed + (size_t)n * (size_t)in_cols * 2u;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
-"    float acc = 0.0f;\n"
-"    (void)rows;\n"
-"    for (uint k = lid; k < in_cols; k += 64u) {\n"
-"        uint hb = (uint)row_w[2u * k] | ((uint)row_w[2u * k + 1u] << 8);\n"
-"        float w = decode_scale(hb);\n"
-"        acc += w * xr[k];\n"
-"    }\n"
-"    lsum[lid] = acc;\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
-"}\n"
-"\n"
-"__kernel void ikc_real_matvec_f32(__global const float *packed,\n"
-"                                 __global const float *x, __global float *y,\n"
-"                                 uint out_rows, uint in_cols, uint rows) {\n"
-"    __local float lsum[64];\n"
-"    const uint lid = get_local_id(0), g1 = get_global_id(1);\n"
-"    const uint r = g1 / out_rows, n = g1 % out_rows;\n"
-"    const __global float *wrow = packed + (size_t)n * (size_t)in_cols;\n"
-"    const __global float *xr = x + (size_t)r * in_cols;\n"
-"    float acc = 0.0f;\n"
-"    (void)rows;\n"
-"    for (uint k = lid; k < in_cols; k += 64u) acc += wrow[k] * xr[k];\n"
-"    lsum[lid] = acc;\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (uint s = 32u; s > 0u; s >>= 1u) {\n"
-"        if (lid < s) lsum[lid] += lsum[lid + s];\n"
-"        barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    }\n"
-"    if (lid == 0u) y[(size_t)r * out_rows + n] = lsum[0];\n"
-"}\n"
-"\n"
-"__kernel void ikc_real_qk_norm(__global float *buf, __global const float *w,\n"
-"                              uint stride, uint head_dim, uint heads,\n"
-"                              uint rows, float eps) {\n"
-"    uint idx = get_global_id(0), k;\n"
+"#endif\n"
+"    uint idx = get_global_id(1), lid = get_local_id(0), k;\n"
 "    if (idx >= rows * heads) return;\n"
 "    {\n"
 "        uint r = idx / heads, head = idx % heads;\n"
 "        __global float *v = buf + (size_t)r * (size_t)stride + (size_t)head * (size_t)head_dim;\n"
 "        float ms = 0.0f, inv;\n"
-"        for (k = 0u; k < head_dim; ++k) { float t = v[k]; ms += t * t; }\n"
+"        for (k = lid; k < head_dim; k += 64u) { float t = v[k]; ms += t * t; }\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"        { float part = sub_group_reduce_add(ms);\n"
+"          if ((lid & 15u) == 0u) lsum[lid >> 4u] = part; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        ms = (lsum[0] + lsum[1]) + (lsum[2] + lsum[3]);\n"
+"#else\n"
+"        lsum[lid] = ms;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        ms = lsum[0];\n"
+"#endif\n"
 "        ms = ms / (float)head_dim;\n"
 "        inv = 1.0f / sqrt(ms + eps);\n"
-"        for (k = 0u; k < head_dim; ++k) v[k] = (v[k] * inv) * w[k];\n"
+"        for (k = lid; k < head_dim; k += 64u) v[k] = (v[k] * inv) * w[k];\n"
 "    }\n"
 "}\n"
 "\n"
@@ -979,18 +1205,192 @@ static const char kernel_source[] =
 "    buf[idx] += bias[idx % stride];\n"
 "}\n"
 "\n"
-"__kernel void ikc_real_rmsnorm(__global const float *x, __global const float *w,\n"
-"                              __global float *out, uint h, uint rows, float eps) {\n"
-"    uint r = get_global_id(0), k;\n"
+"IKC_SG16 __kernel void ikc_real_rmsnorm(__global const float *x, __global const float *w,\n"
+"                                       __global float *out, uint h, uint rows, float eps) {\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4];\n"
+"#else\n"
+"    __local float lsum[64];\n"
+"#endif\n"
+"    uint r = get_global_id(1), lid = get_local_id(0), k;\n"
 "    if (r >= rows) return;\n"
 "    {\n"
 "        float ms = 0.0f, inv;\n"
-"        for (k = 0u; k < h; ++k) { float v = x[(size_t)r * h + k]; ms += v * v; }\n"
+"        for (k = lid; k < h; k += 64u) { float v = x[(size_t)r * h + k]; ms += v * v; }\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"        { float part = sub_group_reduce_add(ms);\n"
+"          if ((lid & 15u) == 0u) lsum[lid >> 4u] = part; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        ms = (lsum[0] + lsum[1]) + (lsum[2] + lsum[3]);\n"
+"#else\n"
+"        lsum[lid] = ms;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
+"            if (lid < s) lsum[lid] += lsum[lid + s];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        ms = lsum[0];\n"
+"#endif\n"
 "        ms = ms / (float)h;\n"
 "        inv = 1.0f / sqrt(ms + eps);\n"
-"        for (k = 0u; k < h; ++k)\n"
+"        for (k = lid; k < h; k += 64u)\n"
 "            out[(size_t)r * h + k] = (x[(size_t)r * h + k] * inv) * w[k];\n"
 "    }\n"
+"}\n"
+"\n"
+/* IKME (mode 3) MoE kernels. */
+"IKC_SG16 __kernel void ikc_moe_matvec_q4_k(__global const uchar *packed_all,\n"
+"                                           __global const float *x, __global float *y,\n"
+"                                           __global const uint *sel_id, uint top_k, uint slot_j,\n"
+"                                           uint out_rows, uint in_cols, uint rows,\n"
+"                                           ulong expert_bytes, uint dense_mode) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    const uint e = dense_mode ? 0u : sel_id[(size_t)r * top_k + slot_j];\n"
+"    const __global uchar *row_base = packed_all + (size_t)e * (size_t)expert_bytes;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_base + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = row_base + (size_t)n * (size_t)blocks_per_row * 144u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"IKC_SG16 __kernel void ikc_moe_matvec_q6_k(__global const uchar *packed_all,\n"
+"                                           __global const float *x, __global float *y,\n"
+"                                           __global const uint *sel_id, uint top_k, uint slot_j,\n"
+"                                           uint out_rows, uint in_cols, uint rows,\n"
+"                                           ulong expert_bytes, uint dense_mode) {\n"
+"#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float lsum[4][16];\n"
+"#endif\n"
+"    const uint lane = get_local_id(0), ly = get_local_id(1), wg = get_group_id(1);\n"
+"    const uint n_tiles = (out_rows + 3u) >> 2u;\n"
+"    const uint r = wg / n_tiles, n = (wg % n_tiles) * 4u + ly;\n"
+"    const uint blocks_per_row = in_cols / 256u;\n"
+"    const uint e = dense_mode ? 0u : sel_id[(size_t)r * top_k + slot_j];\n"
+"    const __global uchar *row_base = packed_all + (size_t)e * (size_t)expert_bytes;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    if (n >= out_rows) return;\n"
+"    {\n"
+"        const __global uchar *row_w = row_base + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"        acc = sub_group_reduce_add(acc);\n"
+"        if (lane == 0u) y[(size_t)r * out_rows + n] = acc;\n"
+"    }\n"
+"#else\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = row_base + (size_t)n * (size_t)blocks_per_row * 210u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        for (uint sb = 0u; sb < blocks_per_row; ++sb)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xr + sb * 256u, lane);\n"
+"    }\n"
+"    lsum[ly][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#endif\n"
+"}\n"
+"\n"
+"__kernel void ikc_moe_router_topk(__global const float *xn, __global const float *router,\n"
+"                                  __global uint *sel_id, __global float *sel_w,\n"
+"                                  uint E, uint top_k, uint H, uint rows, uint flags) {\n"
+"    __local float ls[64];\n"
+"    const uint r = get_global_id(1), lid = get_local_id(0);\n"
+"    float logit = 0.0f;\n"
+"    if (r >= rows) return;\n"
+"    if (lid < E) {\n"
+"        const __global float *rw = router + (size_t)lid * H;\n"
+"        const __global float *xr = xn + (size_t)r * H;\n"
+"        for (uint k = 0u; k < H; ++k) logit += rw[k] * xr[k];\n"
+"    }\n"
+"    ls[lid] = logit;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lid == 0u) {\n"
+"        float m_max = as_float(0xff800000u), denom = 0.0f, wsum = 0.0f;\n"
+"        uint fail = 0u;\n"
+"        ulong used64 = 0ul;\n"
+"        uint sel_e[8];\n"
+"        float sel_p[8];\n"
+"        for (uint e = 0u; e < E; ++e) {\n"
+"            float l = ls[e];\n"
+"            if (!isfinite(l)) fail = 1u;\n"
+"            else if (l > m_max) m_max = l;\n"
+"        }\n"
+"        for (uint e = 0u; e < E; ++e) {\n"
+"            float p = fail ? 0.0f : exp(ls[e] - m_max);\n"
+"            ls[e] = p;\n"
+"            denom += p;\n"
+"        }\n"
+"        if (!isfinite(denom) || !(denom > 0.0f)) fail = 1u;\n"
+"        if (!fail) {\n"
+"            for (uint e = 0u; e < E; ++e) ls[e] = ls[e] / denom;\n"
+"        }\n"
+"        for (uint j = 0u; j < top_k && j < 8u; ++j) {\n"
+"            float best = -1.0f;\n"
+"            uint best_e = 0xffffffffu;\n"
+"            for (uint e = 0u; e < E; ++e) {\n"
+"                if ((used64 >> e) & 1ul) continue;\n"
+"                if (best_e == 0xffffffffu || ls[e] > best) { best = ls[e]; best_e = e; }\n"
+"            }\n"
+"            if (best_e == 0xffffffffu) { fail = 1u; best_e = 0u; }\n"
+"            used64 |= (1ul << best_e);\n"
+"            sel_e[j] = best_e;\n"
+"            sel_p[j] = fail ? 0.0f : best;\n"
+"            wsum += best;\n"
+"        }\n"
+"        if (flags & 1u) { /* IKC_MOE_FLAG_RENORM_TOPK */\n"
+"            if (!isfinite(wsum) || !(wsum > 0.0f)) fail = 1u;\n"
+"            else if (!fail) {\n"
+"                for (uint j = 0u; j < top_k && j < 8u; ++j) sel_p[j] = sel_p[j] / wsum;\n"
+"            }\n"
+"        }\n"
+"        for (uint j = 0u; j < top_k; ++j) {\n"
+"            sel_id[(size_t)r * top_k + j] = fail ? 0u : sel_e[j];\n"
+"            sel_w[(size_t)r * top_k + j] = fail ? as_float(0x7fc00000u) : sel_p[j];\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"__kernel void ikc_moe_weighted_add(__global float *x, __global const float *sel_w,\n"
+"                                   __global const float *down, uint H, uint top_k,\n"
+"                                   uint slot_j, uint count) {\n"
+"    uint i = get_global_id(0);\n"
+"    if (i >= count) return;\n"
+"    x[i] = x[i] + sel_w[(size_t)(i / H) * top_k + slot_j] * down[i];\n"
 "}\n"
 "\n"
 "__kernel void ikc_real_rope(__global float *buf, uint stride, uint heads,\n"
@@ -1025,93 +1425,39 @@ static const char kernel_source[] =
 "\n"
 /* Fused output_norm RMSNorm + lm_head matvec/argmax (IKRW v3 lm_head_v1). */
 "inline float lm_row_partial(__global const uchar *packed, __global const float *xn,\n"
-"                           uint v, uint type, uint in_cols, uint lid) {\n"
+"                           uint v, uint type, uint in_cols, uint sg, uint lane, uint lid) {\n"
 "    float acc = 0.0f;\n"
 "    if (type == 0u) {\n"
 "        const __global float *wrow = (const __global float *)(packed + (size_t)v * (size_t)in_cols * 4u);\n"
 "        for (uint k = lid; k < in_cols; k += 64u) acc += wrow[k] * xn[k];\n"
 "    } else if (type == 1u) {\n"
-"        const __global uchar *wrow = packed + (size_t)v * (size_t)in_cols * 2u;\n"
-"        for (uint k = lid; k < in_cols; k += 64u) {\n"
-"            uint hb = (uint)wrow[2u * k] | ((uint)wrow[2u * k + 1u] << 8);\n"
-"            acc += decode_scale(hb) * xn[k];\n"
-"        }\n"
+"        const __global ushort *wrow = (const __global ushort *)(packed + (size_t)v * (size_t)in_cols * 2u);\n"
+"        for (uint k = lid; k < in_cols; k += 64u) acc += decode_scale(wrow[k]) * xn[k];\n"
 "    } else if (type == 8u) {\n"
 "        uint nb = in_cols / 32u;\n"
 "        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 34u;\n"
-"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
-"            const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
-"            const __global char *qs = (const __global char *)(blk + 2u);\n"
-"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"            for (uint j = 0u; j < 32u; ++j) acc += (d * (float)qs[j]) * xn[sb * 32u + j];\n"
-"        }\n"
+"        for (uint sb = sg; sb < nb; sb += 4u)\n"
+"            acc += q8_0_lane_sb(row_w + (size_t)sb * 34u, xn + sb * 32u, lane);\n"
 "    } else if (type == 6u) {\n"
 "        uint nb = in_cols / 32u;\n"
 "        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 22u;\n"
-"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
-"            const __global uchar *blk = row_w + (size_t)sb * 22u;\n"
-"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"            uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
-"            const __global uchar *qs = blk + 6u;\n"
-"            for (uint j = 0u; j < 16u; ++j) {\n"
-"                uint xh0 = ((qh >> j) & 1u) << 4u;\n"
-"                uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
-"                float w0 = d * (float)((int)((qs[j] & 15u) | xh0) - 16);\n"
-"                float w1 = d * (float)((int)((qs[j] >> 4u) | xh1) - 16);\n"
-"                acc += w0 * xn[sb * 32u + j];\n"
-"                acc += w1 * xn[sb * 32u + j + 16u];\n"
-"            }\n"
-"        }\n"
+"        for (uint sb = sg; sb < nb; sb += 4u)\n"
+"            acc += q5_0_lane_sb(row_w + (size_t)sb * 22u, xn + sb * 32u, lane);\n"
 "    } else if (type == 7u) {\n"
 "        uint nb = in_cols / 32u;\n"
 "        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 24u;\n"
-"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
-"            const __global uchar *blk = row_w + (size_t)sb * 24u;\n"
-"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"            float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
-"            uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
-"            const __global uchar *qs = blk + 8u;\n"
-"            for (uint j = 0u; j < 16u; ++j) {\n"
-"                uint xh0 = ((qh >> j) & 1u) << 4u;\n"
-"                uint xh1 = ((qh >> (j + 16u)) & 1u) << 4u;\n"
-"                float w0 = d * (float)((qs[j] & 15u) | xh0) + m;\n"
-"                float w1 = d * (float)((qs[j] >> 4u) | xh1) + m;\n"
-"                acc += w0 * xn[sb * 32u + j];\n"
-"                acc += w1 * xn[sb * 32u + j + 16u];\n"
-"            }\n"
-"        }\n"
+"        for (uint sb = sg; sb < nb; sb += 4u)\n"
+"            acc += q5_1_lane_sb(row_w + (size_t)sb * 24u, xn + sb * 32u, lane);\n"
 "    } else if (type == 12u) {\n"
 "        uint nb = in_cols / 256u;\n"
 "        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 144u;\n"
-"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
-"            const __global uchar *blk = row_w + (size_t)sb * 144u;\n"
-"            float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
-"            float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
-"            const __global uchar *sc = blk + 4u;\n"
-"            const __global uchar *qs = blk + 16u;\n"
-"            for (uint g = 0u; g < 8u; ++g) {\n"
-"                uint scale = g < 4u ? (sc[g] & 63u) : ((sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6u) << 4u));\n"
-"                uint mn = g < 4u ? (sc[g + 4u] & 63u) : ((sc[g + 4u] >> 4u) | ((sc[g] >> 6u) << 4u));\n"
-"                float a = d * (float)scale, b = dmin * (float)mn;\n"
-"                for (uint l = 0u; l < 32u; ++l) {\n"
-"                    uint k = sb * 256u + g * 32u + l;\n"
-"                    uint q = (qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;\n"
-"                    float w = a * (float)q - b;\n"
-"                    acc += w * xn[k];\n"
-"                }\n"
-"            }\n"
-"        }\n"
+"        for (uint sb = sg; sb < nb; sb += 4u)\n"
+"            acc += q4_k_lane_sb(row_w + (size_t)sb * 144u, xn + sb * 256u, lane);\n"
 "    } else {\n"
 "        uint nb = in_cols / 256u;\n"
 "        const __global uchar *row_w = packed + (size_t)v * (size_t)nb * 210u;\n"
-"        for (uint sb = lid; sb < nb; sb += 64u) {\n"
-"            const __global uchar *blk = row_w + (size_t)sb * 210u;\n"
-"            float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
-"            for (uint j = 0u; j < 256u; ++j) {\n"
-"                float w = q6k_weight(blk, j, d);\n"
-"                acc += w * xn[sb * 256u + j];\n"
-"            }\n"
-"        }\n"
+"        for (uint sb = sg; sb < nb; sb += 4u)\n"
+"            acc += q6_k_lane_sb(row_w + (size_t)sb * 210u, xn + sb * 256u, lane);\n"
 "    }\n"
 "    return acc;\n"
 "}\n"
@@ -1168,16 +1514,32 @@ static const char kernel_source[] =
 "    }\n"
 "}\n"
 "\n"
-"__kernel void ikc_lm_argmax(__global const uchar *weights, __global const float *xn,\n"
-"                            uint type, uint vocab_size, uint in_cols, uint n_groups,\n"
-"                            __global float *part_val, __global uint *part_id,\n"
-"                            __global uint *part_bad) {\n"
+"IKC_SG16 __kernel void ikc_lm_argmax(__global const uchar *weights, __global const float *xn,\n"
+"                                     uint type, uint vocab_size, uint in_cols, uint n_groups,\n"
+"                                     __global float *part_val, __global uint *part_id,\n"
+"                                     __global uint *part_bad) {\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"    __local float s_sg[2][4];\n"
+"#else\n"
 "    __local float lsum[64];\n"
+"#endif\n"
 "    const uint lid = get_local_id(0), wg = get_global_id(1);\n"
+"    const uint sg = lid >> 4u, lane = lid & 15u;\n"
 "    float best_v = as_float(0xff800000u);\n"
-"    uint best_i = 0xffffffffu, bad = 0u;\n"
+"    uint best_i = 0xffffffffu, bad = 0u, buf = 0u;\n"
 "    for (uint v = wg; v < vocab_size; v += n_groups) {\n"
-"        float acc = lm_row_partial(weights, xn, v, type, in_cols, lid);\n"
+"        float acc = lm_row_partial(weights, xn, v, type, in_cols, sg, lane, lid);\n"
+"#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
+"        { float part = sub_group_reduce_add(acc);\n"
+"          if (lane == 0u) s_sg[buf][sg] = part; }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (lid == 0u) {\n"
+"            float val = (s_sg[buf][0] + s_sg[buf][1]) + (s_sg[buf][2] + s_sg[buf][3]);\n"
+"            if (!isfinite(val)) bad = 1u;\n"
+"            else if (val > best_v || (val == best_v && v < best_i)) { best_v = val; best_i = v; }\n"
+"        }\n"
+"        buf ^= 1u;\n"
+"#else\n"
 "        lsum[lid] = acc;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        for (uint s = 32u; s > 0u; s >>= 1u) {\n"
@@ -1190,6 +1552,7 @@ static const char kernel_source[] =
 "            else if (val > best_v || (val == best_v && v < best_i)) { best_v = val; best_i = v; }\n"
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"#endif\n"
 "    }\n"
 "    if (lid == 0u) {\n"
 "        part_val[wg] = best_v;\n"
@@ -1268,8 +1631,39 @@ static const char *const kernel_names[K_TOTAL] = {
     "ikc_real_add_bias", "ikc_real_rmsnorm", "ikc_real_rope",
     "ikc_real_matvec_q5_0", "ikc_real_matvec_q5_1", "ikc_real_matvec_q4_k",
     "ikc_real_matvec_q6_k", "ikc_real_qk_norm",
-    "ikc_lm_rmsnorm", "ikc_lm_argmax", "ikc_lm_reduce_final"
+    "ikc_lm_rmsnorm", "ikc_lm_argmax", "ikc_lm_reduce_final",
+    "ikc_moe_router_topk", "ikc_moe_matvec_q4_k", "ikc_moe_matvec_q6_k", "ikc_moe_weighted_add"
 };
+
+/* Whitespace-delimited exact OpenCL extension token match. */
+static int ext_has_token(const char *exts, const char *tok) {
+    const size_t tlen = strlen(tok);
+    const char *p = exts;
+    if (!exts) return 0;
+    while (*p) {
+        const char *start;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') ++p;
+        start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '\f' && *p != '\v') ++p;
+        if ((size_t)(p - start) == tlen && memcmp(start, tok, tlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static char *device_extensions_str(cl_device_id id) {
+    size_t n = 0;
+    char *buf = NULL;
+    if (cl.GetDeviceInfo(id, CL_DEVICE_EXTENSIONS, 0, NULL, &n) != CL_SUCCESS ||
+        n == 0 || n > (1u << 20)) return NULL;
+    buf = (char *)malloc(n + 1u);
+    if (!buf) return NULL;
+    if (cl.GetDeviceInfo(id, CL_DEVICE_EXTENSIONS, n, buf, NULL) != CL_SUCCESS) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = '\0';
+    return buf;
+}
 
 static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     const char *src = kernel_source;
@@ -1277,6 +1671,9 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     cl_int rc;
     ArcStatus st;
     uint32_t ki;
+    int have_sg_ext = 0;
+    size_t max_wg = 0, wis[3] = {0u, 0u, 0u};
+    char *exts = NULL;
     LOCK();
     REQUIRE(out);
     if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
@@ -1290,10 +1687,46 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     if (!d->context || rc) return discard(d, rc, "clCreateContext");
     d->queue = cl.CreateCommandQueue(d->context, d->gpu->id, 0, &rc);
     if (!d->queue || rc) return discard(d, rc, "clCreateCommandQueue");
+    exts = device_extensions_str(d->gpu->id);
+    if (exts) {
+        have_sg_ext = ext_has_token(exts, "cl_intel_subgroups") &&
+                      ext_has_token(exts, "cl_intel_required_subgroup_size");
+        free(exts);
+    }
+    (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
+    (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_ITEM_SIZES, sizeof(wis), wis, NULL);
     d->program = cl.CreateProgramWithSource(d->context, 1, &src, NULL, &rc);
     if (!d->program || rc) return discard(d, rc, "clCreateProgramWithSource");
-    rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
-    if (rc) return build_failure(d, rc);
+    if (have_sg_ext) {
+        rc = cl.BuildProgram(d->program, 1, &d->gpu->id,
+                             "-cl-std=CL1.2 -DIKC_HAVE_INTEL_SUBGROUPS", NULL, NULL);
+        if (!rc) {
+            d->use_sg16 = (max_wg >= 64u && wis[0] >= 16u && wis[1] >= 4u) ? 1 : 0;
+        } else {
+            /* Portable fallback: release failed program and retry once with plain CL1.2. */
+            cl_program p2;
+            cl_int rrc = cl.ReleaseProgram(d->program);
+            if (rrc != CL_SUCCESS) {
+                d->program = NULL;
+                g_quarantined = 1;
+                return discard(d, rrc, "clReleaseProgram after failed subgroup build");
+            }
+            d->program = NULL;
+            p2 = cl.CreateProgramWithSource(d->context, 1, &src, NULL, &rc);
+            if (!p2 || rc) {
+                d->program = p2;
+                return discard(d, rc ? rc : -1, "clCreateProgramWithSource fallback retry");
+            }
+            d->program = p2;
+            rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
+            if (rc) return build_failure(d, rc);
+            d->use_sg16 = 0;
+        }
+    } else {
+        rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
+        if (rc) return build_failure(d, rc);
+        d->use_sg16 = 0;
+    }
     for (ki = 0; ki < K_TOTAL; ++ki) {
         cl_kernel kn = cl.CreateKernel(d->program, kernel_names[ki], &rc);
         if (!kn || rc) {
@@ -1711,6 +2144,14 @@ static int is_ikrw_desc(const ArcStageDesc *d) {
     return m.magic == IKC_REAL_MANIFEST_MAGIC;
 }
 
+static int is_ikme_desc(const ArcStageDesc *d) {
+    IkcMoeManifest m;
+    if (!d || !d->weight_manifest || d->weight_manifest_bytes != sizeof(m)) return 0;
+    if (!valid_host_range(d->weight_manifest, sizeof(m))) return 0;
+    memcpy(&m, d->weight_manifest, sizeof(m));
+    return m.magic == IKC_MOE_MANIFEST_MAGIC;
+}
+
 static int real_norm_valid(const IkcRealTensorDesc *t, uint32_t hidden) {
     if (!t || t->ggml_type != IKC_GGML_TYPE_F32 || t->reserved != 0u || !t->data ||
         t->bytes != (uint64_t)hidden * (uint64_t)sizeof(float))
@@ -1776,6 +2217,9 @@ static int layout_hidden_valid(uint32_t layout, uint32_t hidden) {
 static int mode_shape_valid(uint32_t layout, uint32_t mode, const ArcStageDesc *d) {
     if (mode == IKC_STAGE_MODE_REAL_TF)
         return layout == IKC_REAL_LAYOUT_TAG && layout_hidden_valid(layout, d->hidden);
+    if (mode == IKC_STAGE_MODE_MOE_TF)
+        return (layout == IKC_MOE_LAYOUT_Q4_K || layout == IKC_MOE_LAYOUT_Q6_K) &&
+               d->hidden > 0u && (d->hidden % 256u) == 0u;
     if (!layout_hidden_valid(layout, d->hidden)) return 0;
     if (mode == IKC_STAGE_MODE_TRANSFORMER)
         return ikc_tf_shape_valid(d->hidden, d->kv_heads, d->head_dim, d->kv_dtype) &&
@@ -1825,14 +2269,25 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     uint32_t seed, layout, mode;
     cl_int rc;
     IkcRealWeightManifest rm;
-    int is_real;
+    IkcMoeManifest mm;
+    int is_real, is_moe;
     LOCK();
     owner = lookup(dev, OBJ_DEVICE);
     REQUIRE(owner && out && d && d->struct_size == sizeof(*d));
     is_real = is_ikrw_desc(d);
+    is_moe = is_ikme_desc(d);
     if (!kv_pool_size(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
     memset(&rm, 0, sizeof(rm));
-    if (is_real) {
+    memset(&mm, 0, sizeof(mm));
+    if (is_moe) {
+        memcpy(&mm, d->weight_manifest, sizeof(mm));
+        if (!ikc_moe_manifest_valid(&mm, d->layer_begin, d->layer_end, d->hidden,
+                                    d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
+            FAIL(ARC_INVALID, "invalid IKME MoE manifest");
+        seed = mm.seed;
+        layout = mm.layout;
+        mode = IKC_STAGE_MODE_MOE_TF;
+    } else if (is_real) {
         uint32_t count = d->layer_end - d->layer_begin;
         memcpy(&rm, d->weight_manifest, sizeof(rm));
         if (!ikc_real_manifest_header_valid(&rm, d->layer_begin, d->layer_end, d->hidden,
@@ -1871,6 +2326,12 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
         o->real_flags = rm.flags;
         o->rms_eps = rm.rms_eps;
         o->rope_theta = rm.rope_theta;
+    } else if (is_moe) {
+        o->moe = mm;
+        o->ffn_dim = mm.expert_ffn;
+        o->n_heads = mm.n_heads;
+        o->rms_eps = mm.rms_eps;
+        o->rope_theta = mm.rope_theta;
     }
     rc = zero_buffer(o);
     if (rc) return discard(o, rc, "initialize KV pool");
@@ -1913,8 +2374,9 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     const ArcStageDesc *d;
     uint32_t i, count, seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
     uint32_t mode = IKC_STAGE_MODE_MATVEC;
-    int is_real;
+    int is_real, is_moe;
     IkcRealWeightManifest rm;
+    IkcMoeManifest mm;
     LOCK();
     REQUIRE(out && args && args->struct_size == sizeof(*args));
     if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
@@ -1922,9 +2384,19 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     pool = lookup(args->kv_pool, OBJ_POOL);
     REQUIRE(pool && pool->owner->id == dev && d && d->struct_size == sizeof(*d));
     is_real = is_ikrw_desc(d);
+    is_moe = is_ikme_desc(d);
     if (!kv_pool_size(d, &(uint64_t){0})) FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
     memset(&rm, 0, sizeof(rm));
-    if (is_real) {
+    memset(&mm, 0, sizeof(mm));
+    if (is_moe) {
+        memcpy(&mm, d->weight_manifest, sizeof(mm));
+        if (!ikc_moe_manifest_valid(&mm, d->layer_begin, d->layer_end, d->hidden,
+                                    d->kv_heads, d->head_dim, (uint32_t)d->kv_dtype))
+            FAIL(ARC_INVALID, "invalid IKME MoE manifest");
+        seed = mm.seed;
+        layout = mm.layout;
+        mode = IKC_STAGE_MODE_MOE_TF;
+    } else if (is_real) {
         memcpy(&rm, d->weight_manifest, sizeof(rm));
         seed = 0;
         layout = IKC_REAL_LAYOUT_TAG;
@@ -1945,6 +2417,8 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed || pool->layout != layout ||
         pool->mode != mode)
         FAIL(ARC_INVALID, "stage descriptor does not match KV pool descriptor");
+    if (is_moe && memcmp(&pool->moe, &mm, sizeof(mm)) != 0)
+        FAIL(ARC_INVALID, "MoE pool/stage manifest mismatch");
 
     size_t layer_bytes;
     cl_int rc;
@@ -1952,6 +2426,158 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     uint64_t left = available(owner->gpu);
     uint64_t scratch = (uint64_t)d->max_rows * d->hidden * sizeof(float);
     count = d->layer_end - d->layer_begin;
+
+    if (mode == IKC_STAGE_MODE_MOE_TF) {
+        uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = mm.expert_ffn;
+        uint32_t E = mm.n_experts, max_dim = ffn > d->hidden ? ffn : d->hidden;
+        uint64_t w_hh = 0, w_kh = 0, gate_eb = 0, down_eb = 0, router_b = 0, norm_b = 0;
+        uint64_t gate_all_b, up_all_b, down_all_b, layer_w, weights_total, norms_total;
+        uint64_t scr_one, scr_total, sel_id_b, sel_w_b, total_all, max_mat_b;
+        uint8_t *host_w = NULL;
+        float *host_f32 = NULL;
+        if (!ikc_moe_mat_bytes(layout, H, H, &w_hh) ||
+            !ikc_moe_mat_bytes(layout, kv_dim, H, &w_kh) ||
+            !ikc_moe_mat_bytes(layout, ffn, H, &gate_eb) ||
+            !ikc_moe_mat_bytes(layout, H, ffn, &down_eb))
+            FAIL(ARC_INVALID, "MoE matrix size invalid");
+        if ((uint64_t)E > UINT64_MAX / gate_eb || (uint64_t)E > UINT64_MAX / down_eb)
+            FAIL(ARC_OOM, "MoE expert byte overflow");
+        gate_all_b = (uint64_t)E * gate_eb;
+        up_all_b = gate_all_b;
+        down_all_b = (uint64_t)E * down_eb;
+        if ((uint64_t)E * (uint64_t)H > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float))
+            FAIL(ARC_OOM, "MoE F32 buffer byte overflow");
+        router_b = (uint64_t)E * (uint64_t)H * (uint64_t)sizeof(float);
+        norm_b = (uint64_t)H * (uint64_t)sizeof(float);
+        if (w_hh > UINT64_MAX / 2u || w_kh > UINT64_MAX / 2u ||
+            gate_all_b > UINT64_MAX / 2u || down_all_b > UINT64_MAX - 2u * w_hh - 2u * w_kh ||
+            gate_all_b > UINT64_MAX - 2u * w_hh - 2u * w_kh - down_all_b)
+            FAIL(ARC_OOM, "MoE layer byte total overflow");
+        layer_w = 2u * w_hh + 2u * w_kh + down_all_b + 2u * gate_all_b;
+        if ((uint64_t)count > UINT64_MAX / (layer_w + router_b + 2u * norm_b))
+            FAIL(ARC_OOM, "MoE weights byte total overflow");
+        weights_total = (layer_w + router_b) * (uint64_t)count;
+        norms_total = (2u * norm_b) * (uint64_t)count;
+        if ((uint64_t)d->max_rows > UINT64_MAX / ((uint64_t)max_dim * sizeof(float)))
+            FAIL(ARC_OOM, "MoE scratch byte overflow");
+        scr_one = (uint64_t)d->max_rows * (uint64_t)max_dim * (uint64_t)sizeof(float);
+        scr_total = 7u * scr_one;
+        sel_id_b = (uint64_t)d->max_rows * mm.top_k * (uint64_t)sizeof(uint32_t);
+        sel_w_b = (uint64_t)d->max_rows * mm.top_k * (uint64_t)sizeof(float);
+        if (weights_total > UINT64_MAX - norms_total ||
+            weights_total + norms_total > UINT64_MAX - scr_total - sel_id_b - sel_w_b)
+            FAIL(ARC_OOM, "MoE stage byte total overflow");
+        total_all = weights_total + norms_total + scr_total + sel_id_b + sel_w_b;
+        if (total_all > (uint64_t)SIZE_MAX || total_all > left)
+            FAIL(ARC_OOM, "insufficient VRAM for MoE weights and scratch");
+        if (pool->mode != IKC_STAGE_MODE_MOE_TF || pool->layout != layout)
+            FAIL(ARC_INVALID, "MoE pool mode/layout mismatch");
+
+        o = new_object(OBJ_STAGE, owner);
+        if (!o) FAIL(ARC_OOM, "MoE stage handle allocation failed");
+        o->desc = *d;
+        o->desc.weight_manifest = NULL;
+        o->layout = layout;
+        o->mode = mode;
+        o->seed = seed;
+        o->pool = pool;
+        o->bytes = total_all;
+        o->moe = mm;
+        o->ffn_dim = ffn;
+        o->n_heads = mm.n_heads;
+        o->rms_eps = mm.rms_eps;
+        o->rope_theta = mm.rope_theta;
+        o->layers = calloc((size_t)count * 8u, sizeof(cl_mem));
+        o->norms = calloc((size_t)count * 2u, sizeof(cl_mem));
+        o->scratch = calloc(9u, sizeof(cl_mem));
+        if (!o->layers || !o->norms || !o->scratch) {
+            if (dispose(o)) g_quarantined = 1;
+            FAIL(ARC_OOM, "MoE stage arrays allocation failed");
+        }
+        max_mat_b = gate_all_b > down_all_b ? gate_all_b : down_all_b;
+        if (w_hh > max_mat_b) max_mat_b = w_hh;
+        if (w_kh > max_mat_b) max_mat_b = w_kh;
+        host_w = (uint8_t *)malloc((size_t)max_mat_b);
+        host_f32 = (float *)malloc((size_t)(router_b > norm_b ? router_b : norm_b));
+        if (!host_w || !host_f32) {
+            free(host_w); free(host_f32);
+            if (dispose(o)) g_quarantined = 1;
+            FAIL(ARC_OOM, "MoE host fixture allocation failed");
+        }
+
+#define MOE_PUT_LAYER(BYTES, SRC) do { \
+            cl_mem _cm = cl.CreateBuffer(owner->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, \
+                                         (size_t)(BYTES), (void *)(SRC), &rc); \
+            if (_cm) o->layers[o->layer_count++] = _cm; \
+            if (rc || !_cm) { \
+                free(host_w); free(host_f32); \
+                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload MoE weights"); \
+            } \
+        } while (0)
+
+        /* Create weights first (8 buffers per local layer), then norms, then scratch:
+         * dispose() releases in strict reverse order. */
+        for (i = 0; i < count; ++i) {
+            uint32_t gl = d->layer_begin + i, e;
+            if (!ikc_moe_fill_qmat(host_w, layout, H, H, gl, IKC_MOE_ROLE_WQ, 0u, mm.seed))
+                goto moe_gen_fail;
+            MOE_PUT_LAYER(w_hh, host_w);
+            if (!ikc_moe_fill_qmat(host_w, layout, kv_dim, H, gl, IKC_MOE_ROLE_WK, 0u, mm.seed))
+                goto moe_gen_fail;
+            MOE_PUT_LAYER(w_kh, host_w);
+            if (!ikc_moe_fill_qmat(host_w, layout, kv_dim, H, gl, IKC_MOE_ROLE_WV, 0u, mm.seed))
+                goto moe_gen_fail;
+            MOE_PUT_LAYER(w_kh, host_w);
+            if (!ikc_moe_fill_qmat(host_w, layout, H, H, gl, IKC_MOE_ROLE_WO, 0u, mm.seed))
+                goto moe_gen_fail;
+            MOE_PUT_LAYER(w_hh, host_w);
+            for (e = 0; e < E; ++e)
+                if (!ikc_moe_fill_qmat(host_w + (size_t)e * (size_t)gate_eb, layout, ffn, H, gl,
+                                       IKC_MOE_ROLE_WGATE, e, mm.seed)) goto moe_gen_fail;
+            MOE_PUT_LAYER(gate_all_b, host_w);
+            for (e = 0; e < E; ++e)
+                if (!ikc_moe_fill_qmat(host_w + (size_t)e * (size_t)gate_eb, layout, ffn, H, gl,
+                                       IKC_MOE_ROLE_WUP, e, mm.seed)) goto moe_gen_fail;
+            MOE_PUT_LAYER(up_all_b, host_w);
+            for (e = 0; e < E; ++e)
+                if (!ikc_moe_fill_qmat(host_w + (size_t)e * (size_t)down_eb, layout, H, ffn, gl,
+                                       IKC_MOE_ROLE_WDOWN, e, mm.seed)) goto moe_gen_fail;
+            MOE_PUT_LAYER(down_all_b, host_w);
+            if (!ikc_moe_fill_router(host_f32, gl, E, H, mm.seed)) goto moe_gen_fail;
+            MOE_PUT_LAYER(router_b, host_f32);
+        }
+#undef MOE_PUT_LAYER
+
+        for (i = 0; i < count * 2u; ++i) {
+            uint32_t gl = d->layer_begin + i / 2u;
+            uint32_t role = (i % 2u) == 0u ? IKC_MOE_ROLE_ATTN_NORM : IKC_MOE_ROLE_FFN_NORM;
+            cl_mem cm;
+            ikc_moe_fill_norm(host_f32, gl, role, H, mm.seed);
+            cm = cl.CreateBuffer(owner->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                 (size_t)norm_b, host_f32, &rc);
+            if (cm) o->norms[o->norm_count++] = cm;
+            if (rc || !cm) {
+                free(host_w); free(host_f32);
+                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "upload MoE norms");
+            }
+        }
+        free(host_w);
+        free(host_f32);
+        for (i = 0; i < 9u; ++i) {
+            size_t bsz = (size_t)(i < 7u ? scr_one : (i == 7u ? sel_id_b : sel_w_b));
+            cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, bsz, NULL, &rc);
+            if (cm) o->scratch[o->scratch_count++] = cm;
+            if (rc || !cm)
+                return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create MoE scratch");
+        }
+        *out = o->id;
+        DONE();
+
+moe_gen_fail:
+        free(host_w); free(host_f32);
+        if (dispose(o)) g_quarantined = 1;
+        FAIL(ARC_OOM, "MoE fixture generation failed");
+    }
 
     if (mode == IKC_STAGE_MODE_REAL_TF) {
         uint32_t H = d->hidden, kv_dim = d->kv_heads * d->head_dim, ffn = rm.ffn_dim;
@@ -2234,6 +2860,11 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *s, Object *e,
         if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 1, NULL, _g, NULL, 0, NULL, NULL); \
         if (rc) return driver_error(rc, "Transformer EnqueueNDRangeKernel"); \
     } while (0)
+#define RUN64(k, n1) do { \
+        size_t _g[2] = {64u, (size_t)(n1)}, _l[2] = {64u, 1u}; \
+        if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 2, NULL, _g, _l, 0, NULL, NULL); \
+        if (rc) return driver_error(rc, "Transformer WG64 EnqueueNDRangeKernel"); \
+    } while (0)
 #define SETERR() do { if (rc) return driver_error(rc, "Transformer SetKernelArg"); } while (0)
 
     for (l = 0; l < d->layer_end - d->layer_begin; ++l) {
@@ -2255,7 +2886,7 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *s, Object *e,
         kern = o->owner->kernels[K_TF_RMSNORM];
         KARG(kern, 0, x); KARG(kern, 1, an); KARG(kern, 2, sxn); KARG(kern, 3, h_u); KARG(kern, 4, rows_u);
         SETERR();
-        RUN1(kern, rows_u);
+        RUN64(kern, rows_u);
 
         /* 2. Q/K/V matvec */
         {
@@ -2298,7 +2929,7 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *s, Object *e,
         KARG(kern, 8, slot); KARG(kern, 9, kvt_u); KARG(kern, 10, kv_dim_u); KARG(kern, 11, layer_off_ul);
         KARG(kern, 12, k_total_elems); KARG(kern, 13, is_fp16);
         SETERR();
-        RUN1(kern, (size_t)rows * n_heads);
+        RUN64(kern, (size_t)rows * n_heads);
 
         /* 6. O projection + residual */
         kern = o->owner->kernels[o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED ? K_Q4_MV : K_Q6_MV];
@@ -2318,7 +2949,7 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *s, Object *e,
         kern = o->owner->kernels[K_TF_RMSNORM];
         KARG(kern, 0, x); KARG(kern, 1, fn); KARG(kern, 2, sxn); KARG(kern, 3, h_u); KARG(kern, 4, rows_u);
         SETERR();
-        RUN1(kern, rows_u);
+        RUN64(kern, rows_u);
 
         /* 8. SwiGLU + residual */
         kern = o->owner->kernels[o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED ? K_Q4_MV : K_Q6_MV];
@@ -2353,6 +2984,7 @@ static ArcStatus stage_forward_tf(Object *o, Object *b, Object *s, Object *e,
     }
 #undef KARG
 #undef RUN1
+#undef RUN64
 #undef SETERR
     rc = cl.EnqueueMarkerWithWaitList(s->queue, 0, NULL, &ev);
     if (rc) return driver_error(rc, "Transformer stage completion");
@@ -2380,6 +3012,11 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 1, NULL, _g, NULL, 0, NULL, NULL); \
         if (rc) return driver_error(rc, "IKRW EnqueueNDRangeKernel"); \
     } while (0)
+#define RUN64(k, n1) do { \
+        size_t _g[2] = {64u, (size_t)(n1)}, _l[2] = {64u, 1u}; \
+        if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 2, NULL, _g, _l, 0, NULL, NULL); \
+        if (rc) return driver_error(rc, "IKRW WG64 EnqueueNDRangeKernel"); \
+    } while (0)
 #define SETERR() do { if (rc) return driver_error(rc, "IKRW SetKernelArg"); } while (0)
 #define MV_RUN(TDESC, INM, OUTM, NOUT, KIN) do { \
         const IkcRealTensorDesc *td_ = (TDESC); \
@@ -2397,8 +3034,8 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR(); \
         { \
             size_t _g2[2], _l2[2]; \
-            _g2[0] = 64u; _g2[1] = (size_t)nout_ * (size_t)rows_u; \
-            _l2[0] = 64u; _l2[1] = 1u; \
+            _g2[0] = 16u; _g2[1] = (size_t)rows_u * (size_t)((nout_ + 3u) >> 2u) * 4u; \
+            _l2[0] = 16u; _l2[1] = 4u; \
             if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g2, _l2, 0, NULL, NULL); \
             if (rc) return driver_error(rc, "IKRW matvec EnqueueNDRangeKernel"); \
         } \
@@ -2428,7 +3065,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         KARG(kern, 0, x); KARG(kern, 1, an); KARG(kern, 2, sxn);
         KARG(kern, 3, h_u); KARG(kern, 4, rows_u); KARG(kern, 5, eps_f);
         SETERR();
-        RUN1(kern, rows_u);
+        RUN64(kern, rows_u);
 
         /* 2. Q/K/V projections + optional bias */
         MV_RUN(&L->wq, sxn, sq, h_u, h_u);
@@ -2446,7 +3083,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
             KARG(kern, 0, sq); KARG(kern, 1, qn); KARG(kern, 2, h_u); KARG(kern, 3, hd_u);
             KARG(kern, 4, n_heads_u); KARG(kern, 5, rows_u); KARG(kern, 6, eps_f);
             SETERR();
-            RUN1(kern, (size_t)rows * n_heads);
+            RUN64(kern, (size_t)rows * n_heads);
         }
         if (L->attn_k_norm.data) {
             cl_mem kn = (cl_mem)L->attn_k_norm.data;
@@ -2454,7 +3091,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
             KARG(kern, 0, sk); KARG(kern, 1, kn); KARG(kern, 2, kv_dim_u); KARG(kern, 3, hd_u);
             KARG(kern, 4, kv_heads_u); KARG(kern, 5, rows_u); KARG(kern, 6, eps_f);
             SETERR();
-            RUN1(kern, (size_t)rows * kv_heads);
+            RUN64(kern, (size_t)rows * kv_heads);
         }
 
         /* 3. RoPE on Q and K */
@@ -2483,7 +3120,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         KARG(kern, 8, slot); KARG(kern, 9, kvt_u); KARG(kern, 10, kv_dim_u); KARG(kern, 11, layer_off_ul);
         KARG(kern, 12, k_total_elems); KARG(kern, 13, is_fp16);
         SETERR();
-        RUN1(kern, (size_t)rows * n_heads);
+        RUN64(kern, (size_t)rows * n_heads);
 
         /* 6. O projection + residual */
         MV_RUN(&L->wo, sattn, sg, h_u, h_u);
@@ -2500,7 +3137,7 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         KARG(kern, 0, x); KARG(kern, 1, fn); KARG(kern, 2, sxn);
         KARG(kern, 3, h_u); KARG(kern, 4, rows_u); KARG(kern, 5, eps_f);
         SETERR();
-        RUN1(kern, rows_u);
+        RUN64(kern, rows_u);
 
         /* 8. SwiGLU + residual (real ffn_dim) */
         MV_RUN(&L->w_gate, sxn, sg, ffn_u, h_u);
@@ -2523,11 +3160,171 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
     }
 #undef KARG
 #undef RUN1
+#undef RUN64
 #undef SETERR
 #undef MV_RUN
 #undef BIAS_RUN
     rc = cl.EnqueueMarkerWithWaitList(s->queue, 0, NULL, &ev);
     if (rc) return driver_error(rc, "IKRW stage completion");
+    return record(s, e, ev);
+}
+
+/* IKME (mode 3) MoE Transformer layer stack on the OpenCL stream. */
+static ArcStatus stage_forward_moe(Object *o, Object *b, Object *s, Object *e,
+                                   uint32_t rows, uint32_t slot, uint64_t position) {
+    const ArcStageDesc *d = &o->desc;
+    const IkcMoeManifest *m = &o->moe;
+    const uint32_t H = d->hidden, hd = d->head_dim, kv_heads = d->kv_heads;
+    const uint32_t n_heads = H / hd, kv_dim = kv_heads * hd, ffn = m->expert_ffn;
+    const uint32_t E = m->n_experts, top_k = m->top_k;
+    const uint32_t is_fp16 = d->kv_dtype == ARC_DT_FP16 ? 1u : 0u;
+    const cl_ulong k_total_elems = (cl_ulong)(o->pool->bytes / 4u);
+    cl_mem sxn = o->scratch[0], sq = o->scratch[1], sk = o->scratch[2], sv = o->scratch[3];
+    cl_mem sattn = o->scratch[4], sg = o->scratch[5], su = o->scratch[6];
+    cl_mem sel_id = o->scratch[7], sel_w = o->scratch[8];
+    cl_mem x = b->mem, pool_mem = o->pool->mem;
+    cl_kernel kern;
+    cl_event ev = NULL;
+    cl_int rc = 0;
+    cl_uint l, j;
+#define KARG(k, i, val) do { if (!rc) rc = cl.SetKernelArg((k), (cl_uint)(i), sizeof(val), &(val)); } while (0)
+#define RUN1(k, nwork) do { \
+        size_t _g[1]; _g[0] = (size_t)(nwork); \
+        if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 1, NULL, _g, NULL, 0, NULL, NULL); \
+        if (rc) return driver_error(rc, "MoE EnqueueNDRangeKernel"); \
+    } while (0)
+#define RUN64(k, n1) do { \
+        size_t _g[2] = {64u, (size_t)(n1)}, _l[2] = {64u, 1u}; \
+        if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, (k), 2, NULL, _g, _l, 0, NULL, NULL); \
+        if (rc) return driver_error(rc, "MoE WG64 EnqueueNDRangeKernel"); \
+    } while (0)
+#define SETERR() do { if (rc) return driver_error(rc, "MoE SetKernelArg"); } while (0)
+#define MOE_MV(PACKED, INM, OUTM, NOUT, KIN, SJ, DENSE) do { \
+        cl_mem wm_ = (PACKED), inm_ = (INM), outm_ = (OUTM), sid_ = sel_id; \
+        cl_uint top_k_ = top_k, sj_ = (SJ), nout_ = (NOUT), kin_ = (KIN), rows_u_ = rows_u, dm_ = (DENSE); \
+        cl_ulong eb_ = (cl_ulong)nout_ * (cl_ulong)((kin_ / 256u) * \
+            (o->layout == IKC_MOE_LAYOUT_Q4_K ? 144u : 210u)); \
+        kern = o->owner->kernels[o->layout == IKC_MOE_LAYOUT_Q4_K ? K_MOE_MV_Q4_K : K_MOE_MV_Q6_K]; \
+        KARG(kern, 0, wm_); KARG(kern, 1, inm_); KARG(kern, 2, outm_); \
+        KARG(kern, 3, sid_); KARG(kern, 4, top_k_); KARG(kern, 5, sj_); \
+        KARG(kern, 6, nout_); KARG(kern, 7, kin_); KARG(kern, 8, rows_u_); \
+        KARG(kern, 9, eb_); KARG(kern, 10, dm_); \
+        SETERR(); \
+        { \
+            size_t _g[2] = {16u, (size_t)rows * (size_t)((nout_ + 3u) >> 2u) * 4u}; \
+            size_t _l[2] = {16u, 4u}; \
+            if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g, _l, 0, NULL, NULL); \
+            if (rc) return driver_error(rc, "MoE matvec EnqueueNDRangeKernel"); \
+        } \
+    } while (0)
+
+    for (l = 0; l < d->layer_end - d->layer_begin; ++l) {
+        const cl_uint base = (cl_uint)l * 8u;
+        const cl_mem wq = o->layers[base + 0u], wk = o->layers[base + 1u];
+        const cl_mem wv = o->layers[base + 2u], wo = o->layers[base + 3u];
+        const cl_mem wg = o->layers[base + 4u], wu = o->layers[base + 5u];
+        const cl_mem wd = o->layers[base + 6u], wr = o->layers[base + 7u];
+        const cl_uint h_u = H, hd_u = hd, kv_heads_u = kv_heads, rows_u = rows, kv_dim_u = kv_dim;
+        const cl_uint ffn_u = ffn, e_u = E, top_k_u = top_k, kvt_u = d->kv_tokens, neox_u = 0u;
+        const cl_uint flags_u = m->flags;
+        const cl_ulong pos_ul = (cl_ulong)position, layer_off_ul = (cl_ulong)l * d->slots * d->kv_tokens * kv_dim;
+        const float eps_f = m->rms_eps, theta_f = m->rope_theta;
+        const cl_mem an = o->norms[2u * l], fn = o->norms[2u * l + 1u];
+
+        /* 1. Pre-attn RMSNorm with manifest m.rms_eps */
+        kern = o->owner->kernels[K_REAL_RMSNORM];
+        KARG(kern, 0, x); KARG(kern, 1, an); KARG(kern, 2, sxn);
+        KARG(kern, 3, h_u); KARG(kern, 4, rows_u); KARG(kern, 5, eps_f);
+        SETERR();
+        RUN64(kern, rows_u);
+
+        /* 2. Q/K/V projections */
+        MOE_MV(wq, sxn, sq, h_u, h_u, 0u, 1u);
+        MOE_MV(wk, sxn, sk, kv_dim_u, h_u, 0u, 1u);
+        MOE_MV(wv, sxn, sv, kv_dim_u, h_u, 0u, 1u);
+
+        /* 3. Interleaved RoPE (neox=0) with manifest m.rope_theta */
+        kern = o->owner->kernels[K_REAL_ROPE];
+        KARG(kern, 0, sq); KARG(kern, 1, h_u); KARG(kern, 2, n_heads); KARG(kern, 3, hd_u);
+        KARG(kern, 4, rows_u); KARG(kern, 5, pos_ul); KARG(kern, 6, theta_f); KARG(kern, 7, neox_u);
+        SETERR();
+        RUN1(kern, (size_t)rows * n_heads * (hd / 2u));
+        KARG(kern, 0, sk); KARG(kern, 1, kv_dim_u); KARG(kern, 2, kv_heads_u); KARG(kern, 3, hd_u);
+        KARG(kern, 4, rows_u); KARG(kern, 5, pos_ul); KARG(kern, 6, theta_f); KARG(kern, 7, neox_u);
+        SETERR();
+        RUN1(kern, (size_t)rows * kv_heads * (hd / 2u));
+
+        /* 4. KV cache store (RNE 16-bit) */
+        kern = o->owner->kernels[K_TF_KV_STORE];
+        KARG(kern, 0, sk); KARG(kern, 1, sv); KARG(kern, 2, pool_mem); KARG(kern, 3, kv_dim_u);
+        KARG(kern, 4, rows_u); KARG(kern, 5, kvt_u); KARG(kern, 6, pos_ul);
+        KARG(kern, 7, slot); KARG(kern, 8, layer_off_ul); KARG(kern, 9, k_total_elems); KARG(kern, 10, is_fp16);
+        SETERR();
+        RUN1(kern, (size_t)rows * kv_dim);
+
+        /* 5. Causal GQA online softmax */
+        kern = o->owner->kernels[K_TF_GQA];
+        KARG(kern, 0, sq); KARG(kern, 1, pool_mem); KARG(kern, 2, sattn); KARG(kern, 3, h_u);
+        KARG(kern, 4, hd_u); KARG(kern, 5, kv_heads_u); KARG(kern, 6, rows_u); KARG(kern, 7, pos_ul);
+        KARG(kern, 8, slot); KARG(kern, 9, kvt_u); KARG(kern, 10, kv_dim_u); KARG(kern, 11, layer_off_ul);
+        KARG(kern, 12, k_total_elems); KARG(kern, 13, is_fp16);
+        SETERR();
+        RUN64(kern, (size_t)rows * n_heads);
+
+        /* 6. O projection + residual */
+        MOE_MV(wo, sattn, sg, h_u, h_u, 0u, 1u);
+        kern = o->owner->kernels[K_TF_RESID];
+        {
+            cl_uint count_u = rows * H;
+            KARG(kern, 0, x); KARG(kern, 1, sg); KARG(kern, 2, count_u);
+        }
+        SETERR();
+        RUN1(kern, (size_t)rows * H);
+
+        /* 7. Pre-FFN RMSNorm with manifest m.rms_eps */
+        kern = o->owner->kernels[K_REAL_RMSNORM];
+        KARG(kern, 0, x); KARG(kern, 1, fn); KARG(kern, 2, sxn);
+        KARG(kern, 3, h_u); KARG(kern, 4, rows_u); KARG(kern, 5, eps_f);
+        SETERR();
+        RUN64(kern, rows_u);
+
+        /* 8. Router + top-k */
+        kern = o->owner->kernels[K_MOE_ROUTER_TOPK];
+        KARG(kern, 0, sxn); KARG(kern, 1, wr); KARG(kern, 2, sel_id); KARG(kern, 3, sel_w);
+        KARG(kern, 4, e_u); KARG(kern, 5, top_k_u); KARG(kern, 6, h_u); KARG(kern, 7, rows_u); KARG(kern, 8, flags_u);
+        SETERR();
+        RUN64(kern, rows_u);
+
+        /* 9. Ordered expert SwiGLU + weighted residual accumulation */
+        for (j = 0u; j < top_k_u; ++j) {
+            MOE_MV(wg, sxn, sg, ffn_u, h_u, j, 0u);
+            MOE_MV(wu, sxn, su, ffn_u, h_u, j, 0u);
+            kern = o->owner->kernels[K_TF_SWIGLU];
+            {
+                cl_uint count_u = rows * ffn;
+                KARG(kern, 0, sg); KARG(kern, 1, su); KARG(kern, 2, count_u);
+            }
+            SETERR();
+            RUN1(kern, (size_t)rows * ffn);
+            MOE_MV(wd, sg, sattn, h_u, ffn_u, j, 0u);
+            kern = o->owner->kernels[K_MOE_WEIGHTED_ADD];
+            {
+                cl_mem sw_ = sel_w, dn_ = sattn;
+                cl_uint h_ = h_u, tk_ = top_k_u, j_ = j, count_u = rows * H;
+                KARG(kern, 0, x); KARG(kern, 1, sw_); KARG(kern, 2, dn_);
+                KARG(kern, 3, h_); KARG(kern, 4, tk_); KARG(kern, 5, j_); KARG(kern, 6, count_u);
+            }
+            SETERR();
+            RUN1(kern, (size_t)rows * H);
+        }
+    }
+#undef KARG
+#undef RUN1
+#undef RUN64
+#undef SETERR
+#undef MOE_MV
+    rc = cl.EnqueueMarkerWithWaitList(s->queue, 0, NULL, &ev);
+    if (rc) return driver_error(rc, "MoE stage completion");
     return record(s, e, ev);
 }
 
@@ -2563,6 +3360,14 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
         if ((uint64_t)rows * max_dim > UINT32_MAX)
             FAIL(ARC_INVALID, "IKRW activation index exceeds uint32");
         return stage_forward_real(o, b, s, e, rows, slot, position);
+    }
+    if (o->mode == IKC_STAGE_MODE_MOE_TF) {
+        uint32_t max_dim = o->ffn_dim > d->hidden ? o->ffn_dim : d->hidden;
+        if (o->layout != IKC_MOE_LAYOUT_Q4_K && o->layout != IKC_MOE_LAYOUT_Q6_K)
+            FAIL(ARC_INVALID, "MoE stage layout invalid");
+        if ((uint64_t)rows * max_dim > UINT32_MAX)
+            FAIL(ARC_INVALID, "MoE activation index exceeds uint32");
+        return stage_forward_moe(o, b, s, e, rows, slot, position);
     }
     if (o->mode == IKC_STAGE_MODE_TRANSFORMER) {
         if ((uint64_t)rows * (uint64_t)d->hidden > UINT32_MAX)

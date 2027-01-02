@@ -1,0 +1,284 @@
+{
+  "phase": "Hybrid 4a",
+  "dispatch_id": "S6fVy0FYdHfp8Ksy",
+  "host": "steve-TURIND8-2L2T",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (32530182144 B, OpenCL 3.0 NEO via dlopen)",
+  "base_commit": "7b73b8d7567416858d556a9a43e6d48552cc16c1",
+  "models_stamp": "opus=paused kimi=phase4a astra=phase4a carbon=phase4a",
+  "models_used": {
+    "opus": "paused",
+    "kimi": "phase4a",
+    "astra": "phase4a",
+    "carbon": "phase4a"
+  },
+  "scope": "Live 2-stage Hybrid B70 OpenCL + CPU over WebRTC P2P bridge (--zero-archive), OpenCL B70 subgroup/vectorized kernel speed upgrade (4x16 matvecs, 64-lane 1-barrier lm_argmax, register-resident WG=64 GQA, parallel WG=64 RMSNorm/qk_norm) benchmarked on Qwen3-8B-Q4_K_M and Qwen3-1.7B-Q4_K_M, and IKME Mode 3 MoE (top-k router + Q4_K/Q6_K expert FFN + ARCANE_CAP_MOE_STAGE) across all 4 ABI plugins (CPU, OpenCL, CUDA, HIP) plus Phase 3C Codex v5 P2 fixes in arcane_hybrid_run.cpp.",
+  "ikme_manifest_version": 1,
+  "ikme_manifest_bytes": 64,
+  "dmesg_fault_delta": null,
+  "journalctl_xe_fault_delta": 0,
+  "temp_ggufs_deleted": true,
+  "opencl_standalone_half_tokens": 0,
+  "p2p_bridge_proof": {
+    "pass": true,
+    "archive_residue_count": 0,
+    "xe_fault_delta": 0,
+    "hybrid_rc": 0,
+    "provider_rc": 0,
+    "proxy_rc": 0,
+    "non_stream_content": "The capital of France is Paris.",
+    "sse_chunks": 8,
+    "sse_matches_non_stream": true,
+    "sse_saw_done": true,
+    "sha256": "47a560d39caa50d9ef0ae6e1c443fa53142c60b797cd67d974e170eb8425b1d8",
+    "log_sha256": "aa5415532a60aa81973d8cb8436f1833900ebeef45844fef8860ff9bc421d1b0"
+  },
+  "moe_mode3_live": {
+    "pass": true,
+    "stage0_device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "stage1_device_name": "Ref-IKC-CPU",
+    "moe_caps_pass": true,
+    "negative_checks_pass": true,
+    "tie_break_pass": true,
+    "nonfinite_input_pass": true,
+    "teardown_pass": true,
+    "unloaded": true,
+    "cases": [
+      {
+        "layout": 3,
+        "kv_dtype_name": "BF16",
+        "renorm_topk": 0,
+        "split": [
+          4,
+          2
+        ],
+        "worst_rel_L2": 0.00026917918165068194,
+        "worst_max_abs": 0.0009151031055235903,
+        "kv_equiv_max_abs": 0,
+        "kv_snapshot_rollback_pass": true,
+        "pass": true
+      },
+      {
+        "layout": 3,
+        "kv_dtype_name": "BF16",
+        "renorm_topk": 1,
+        "split": [
+          4,
+          2
+        ],
+        "worst_rel_L2": 2.4272440577262273e-06,
+        "worst_max_abs": 5.454033829344063e-06,
+        "kv_equiv_max_abs": 0,
+        "kv_snapshot_rollback_pass": true,
+        "pass": true
+      },
+      {
+        "layout": 7,
+        "kv_dtype_name": "FP16",
+        "renorm_topk": 0,
+        "split": [
+          4,
+          2
+        ],
+        "worst_rel_L2": 6.813400712127314e-06,
+        "worst_max_abs": 3.201318753198734e-05,
+        "kv_equiv_max_abs": 0,
+        "kv_snapshot_rollback_pass": true,
+        "pass": true
+      },
+      {
+        "layout": 7,
+        "kv_dtype_name": "FP16",
+        "renorm_topk": 1,
+        "split": [
+          4,
+          2
+        ],
+        "worst_rel_L2": 1.5203486324819947e-05,
+        "worst_max_abs": 5.8921391282162894e-05,
+        "kv_equiv_max_abs": 0,
+        "kv_snapshot_rollback_pass": true,
+        "pass": true
+      }
+    ],
+    "sha256": "e2f2deb1310bfb2ef32a0f7883ae51238a283dd962a6d608922334f0f9cb521d"
+  },
+  "phase2c_regression": {
+    "pass": true,
+    "golden_q6k_pass": true,
+    "unmatched_pin_endpoint_pass": true,
+    "negative_checks_pass": true,
+    "q6k_byte_exact": true,
+    "teardown_pass": true,
+    "unloaded": true,
+    "sha256": "792511e10c0d5713b2f9284b418542c46bac4e107037a95951fd3ddb02651b4a"
+  },
+  "lsan_baseline_check": {
+    "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf 24+0 ASan+LSan",
+    "decode_tok_s": 156.1793045,
+    "decode_ms_per_tok_median": 6.402897,
+    "leaked_bytes": 102,
+    "leaked_allocs": 3,
+    "breakdown": "48B direct + 48B indirect + 6B indirect (unchanged baseline from Phases 2A-3C)",
+    "pass": true,
+    "teardown_ok": true,
+    "unloaded": true,
+    "sha256": "a15bc9445aeb3c6e0c71d2a9148e56b1ac11e811fb98295cb368853a52181f09"
+  },
+  "http_serve_check": {
+    "reject_serve_verify_single_stage_rc": 1,
+    "model_id": "Qwen3-1.7B",
+    "health_status": 200,
+    "models_status": 200,
+    "nonstream_status": 200,
+    "sse_chunks": 17,
+    "sse_done": true,
+    "exact_match": true,
+    "sigterm_rc": 0,
+    "pass": true,
+    "sha256": "17c37df0b600bacd53508ff735a22e985d803eff39a6f68328513ddda59236fe"
+  },
+  "models": [
+    {
+      "filename": "qwen3-1.7b-q4_k_m.gguf",
+      "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+      "arch": "qwen3",
+      "has_qk_norm": true,
+      "temp_gguf_deleted": true,
+      "phase3c_baseline_decode_tok_s": 17.24698488,
+      "ab_28_0_o3": {
+        "same_token_ids": true,
+        "e2e_speedup_vs_phase3c": 6.297,
+        "e2e_speedup_vs_host_lm_head": 16.835,
+        "gpu_lm_head": {
+          "decode_ms_per_tok_median": 9.207975,
+          "decode_tok_s": 108.6015112,
+          "stage0_gpu_ms_median": 6.889376,
+          "lm_head_ms_median": 2.326419,
+          "lm_head_on_device": true,
+          "prefill_ms": 155.251929,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "b49f1a616fc0a2fb5df08d90596bf10e32838ec2dca7557a01c18caa625b2c66"
+        },
+        "gpu_lm_head_v2_recheck": {
+          "decode_ms_per_tok_median": 9.19967,
+          "decode_tok_s": 108.6995512,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "7879459adc066630b94a78ee7014c489579c77aaec226f5e67547bbb1f35532c"
+        },
+        "host_lm_head": {
+          "decode_ms_per_tok_median": 155.013248,
+          "decode_tok_s": 6.451061525,
+          "lm_head_ms_median": 135.104293,
+          "lm_head_on_device": false,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "40995b140d349ab3066a0ed6afc7901c43f9838cb07064bf1910366c857f746c"
+        }
+      },
+      "verify_14_14_o3": {
+        "matched_tokens": 12,
+        "total_tokens": 12,
+        "exact_token_match": true,
+        "lm_head_host_matches": 12,
+        "lm_head_host_total": 12,
+        "max_rel_L2": 0.001235022583,
+        "boundary_ring_ms_median": 0.01678,
+        "pass": true,
+        "sha256": "42d6c541db67ed2907275278c04f0e6b9f956d3f5b65cadf503bac9b754197a6"
+      }
+    },
+    {
+      "filename": "Qwen3-8B-Q4_K_M.gguf",
+      "sha256": "120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4",
+      "arch": "qwen3",
+      "has_qk_norm": true,
+      "temp_gguf_deleted": true,
+      "pre_phase4a_baseline": {
+        "decode_ms_per_tok_median": 106.597929,
+        "decode_tok_s": 9.381045292,
+        "stage0_gpu_ms_median": 92.369587,
+        "lm_head_ms_median": 14.190351,
+        "pass": true,
+        "sha256": "5e24318dfa1090ad8228f3e339023974257e9bd118361fe07472f6cde8123da7"
+      },
+      "ab_36_0_o3": {
+        "same_token_ids": true,
+        "e2e_speedup_vs_baseline": 3.979,
+        "e2e_speedup_vs_host_lm_head": 10.724,
+        "gpu_lm_head": {
+          "decode_ms_per_tok_median": 26.786902,
+          "decode_tok_s": 37.331678,
+          "stage0_gpu_ms_median": 22.104691,
+          "lm_head_ms_median": 4.660351,
+          "lm_head_on_device": true,
+          "prefill_ms": 505.205683,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "8ea6bb97610ad6cc2d21e7d5204a87c34b7f58f2b0dd28a71c7ed27523572219"
+        },
+        "host_lm_head": {
+          "decode_ms_per_tok_median": 287.249563,
+          "decode_tok_s": 3.481293373,
+          "lm_head_ms_median": 255.310366,
+          "lm_head_on_device": false,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "16af1b276a5b7219ae1f0c522ec7e0227872989a7b87f9203b0209d470958d18"
+        }
+      },
+      "verify_32_4_o3": {
+        "matched_tokens": 8,
+        "total_tokens": 8,
+        "exact_token_match": true,
+        "lm_head_host_matches": 8,
+        "lm_head_host_total": 8,
+        "max_rel_L2": 0.000210483146,
+        "boundary_ring_ms_median": 0.0648,
+        "pass": true,
+        "sha256": "af1c38e51b29d4859ad146dc9bf51b63a200f97e521576dc3b4c86d5cf9b112a"
+      },
+      "asan_ubsan_36_0": {
+        "decode_ms_per_tok_median": 26.556659,
+        "decode_tok_s": 37.6553391,
+        "pass": true,
+        "teardown_ok": true,
+        "unloaded": true,
+        "lm_head_on_device": true,
+        "sha256": "38f19639f9cc67bf4577698e362de360c1e30cbdf043d7b4d001d30dd52da2f3"
+      }
+    }
+  ],
+  "audits": {
+    "carbon_pro_v1": "VERDICT: PASS \u2014 0 P0, 0 P1 (8 P2)",
+    "carbon_pro_v2_delta": "VERDICT: PASS \u2014 0 P0, 0 P1",
+    "codex_astra_v1": "VERDICT: FAIL \u2014 0 P0, 1 P1 (P1-1 in test_hybrid_moe_b70_opencl_live.cpp)",
+    "codex_astra_v2": "VERDICT: FAIL \u2014 0 P0, 1 P1 (P1-1 residual in run_negative_checks)",
+    "codex_astra_v3": "VERDICT: PASS \u2014 0 P0, 0 P1",
+    "fixed_p2s": [
+      "P2-1 (CPU 2*norm_bytes)",
+      "P2-2 (CUDA/HIP SetDevice ordering)",
+      "P2-6 (OpenCL ReleaseProgram quarantine)",
+      "P2-7 (runner per-device dev_clean)",
+      "P2-11 (NaN propagation c!=17)",
+      "P2-12 (rollback prefix overwrite)",
+      "P2-13 (slot1 initial snapshot restore)"
+    ],
+    "deferred_p2s": [
+      "P2-3",
+      "P2-4",
+      "P2-5",
+      "P2-8",
+      "P2-9",
+      "P2-10",
+      "P2-14"
+    ]
+  },
+  "pass": true
+}
