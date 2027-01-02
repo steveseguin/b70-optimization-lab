@@ -1094,7 +1094,10 @@ def read_host_cache_env_summary(environ: dict[str, str] | None = None) -> dict[s
 
 
 def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
+    from .doctor import SCHEMA_VERSION, evaluate_doctor_v2_checks
+
     return {
+        "schema_version": SCHEMA_VERSION,
         "os": rep.os_name,
         "glibc": {"version": rep.glibc_version, "ok": rep.glibc_ok},
         "gpus": [
@@ -1156,4 +1159,5 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         "ctxkeeper": rep.ctxkeeper_path,
         "warnings": rep.warnings,
         "fixes": rep.fixes,
+        "checks_v2": evaluate_doctor_v2_checks(rep),
     }

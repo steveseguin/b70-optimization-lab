@@ -1,0 +1,850 @@
+"""Tests for Doctor v2 checks, GET /v1/fit Hardware Fit Checker, and HTTP 503 hang isolation."""
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import math
+import os
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from b70_cli import daemon, doctor, hardware, main
+
+
+def _gpu(index: int, device: str, name: str, vram_gib: float, *, is_b70: bool = False) -> hardware.GpuInfo:
+    return hardware.GpuInfo(
+        index=index,
+        pci_slot=f"0000:{index:02x}:00.0",
+        vendor="0x8086",
+        device=device,
+        name=name,
+        is_b70=is_b70,
+        vram_gib=vram_gib,
+    )
+
+
+def _dummy_report(**kwargs) -> hardware.DoctorReport:
+    defaults = dict(
+        os_name="Windows 11",
+        glibc_version="n/a",
+        glibc_ok=False,
+        gpus=[_gpu(0, "0xe223", "Intel Arc Pro B70", 32.0, is_b70=True)],
+        b70_count=1,
+        free_b70_cards=[0],
+        sycl_lib_path=None,
+        sycl_ok=False,
+        ram_total_gib=64.0,
+        ram_avail_gib=48.0,
+        disk_free_gib=100.0,
+        server_python=None,
+        llama_server=None,
+        ctxkeeper_path=None,
+    )
+    defaults.update(kwargs)
+    return hardware.DoctorReport(**defaults)
+
+
+def _checks_by_id(checks: list[dict]) -> dict[str, dict]:
+    return {c["id"]: c for c in checks}
+
+
+def _build_minimal_pe32_plus_with_exports(names: list[str]) -> bytes:
+    """Build a tiny valid PE32+ image in memory containing an export name table."""
+    buf = bytearray(0x600)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)  # e_lfanew
+    pe_off = 0x80
+    buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+    num_sections = 1
+    opt_size = 0xF0  # standard PE32+ optional header size
+    struct.pack_into("<HH", buf, pe_off + 6, num_sections, 0)
+    struct.pack_into("<H", buf, pe_off + 20, opt_size)
+    opt_off = pe_off + 24
+    struct.pack_into("<H", buf, opt_off, 0x20B)  # PE32+
+    # DataDirectory[0] (Export Table) sits at opt_off + 112
+    sec_rva = 0x1000
+    sec_raw = 0x200
+    struct.pack_into("<II", buf, opt_off + 112, sec_rva, 0x200)
+    # Section header
+    sec_hdr = opt_off + opt_size
+    buf[sec_hdr : sec_hdr + 8] = b".edata\x00\x00"
+    struct.pack_into("<IIII", buf, sec_hdr + 8, 0x400, sec_rva, 0x400, sec_raw)
+    # Export directory at sec_raw (RVA sec_rva)
+    names_table_off = sec_raw + 0x40
+    names_table_rva = sec_rva + 0x40
+    struct.pack_into("<I", buf, sec_raw + 24, len(names))
+    struct.pack_into("<I", buf, sec_raw + 32, names_table_rva)
+    cursor = names_table_off + 4 * len(names)
+    for i, name in enumerate(names):
+        name_rva = sec_rva + (cursor - sec_raw)
+        struct.pack_into("<I", buf, names_table_off + 4 * i, name_rva)
+        enc = name.encode("ascii") + b"\x00"
+        buf[cursor : cursor + len(enc)] = enc
+        cursor += len(enc)
+    return bytes(buf)
+
+
+class TestDoctorV2Checks(unittest.TestCase):
+    EXPECTED_IDS = {
+        "neo_runtime_version",
+        "win11_b70_driver",
+        "ze_loader_conflict",
+        "l0_v2_env",
+        "issue_138123_2xbmg_igpu",
+        "whea_17_cold_ramp",
+        "win11_pcie_aspm_ac",
+        "neo_cache_dir",
+        "win11_wddm_commit_budget",
+    }
+
+    def test_neo_runtime_version(self):
+        rep = _dummy_report(neo_version="26.44.40734.8")
+        c = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False))["neo_runtime_version"]
+        self.assertEqual(c["status"], "pass")
+
+        c_fail = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False, neo_probe=lambda: "26.22.1")
+        )["neo_runtime_version"]
+        self.assertEqual(c_fail["status"], "fail")
+        self.assertIn("26.44", c_fail["remediation"])
+
+        c_unknown = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False, neo_probe=lambda: None)
+        )["neo_runtime_version"]
+        self.assertEqual(c_unknown["status"], "warn")
+
+        c_skip = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True))["neo_runtime_version"]
+        self.assertEqual(c_skip["status"], "skip")
+
+    def test_win11_b70_driver_allowlist_and_binaries(self):
+        rep = _dummy_report()
+        for good in ("32.0.101.8629", "32.0.101.8976", "32.0.101.9261"):
+            with self.subTest(version=good):
+                res = _checks_by_id(
+                    doctor.evaluate_doctor_v2_checks(
+                        rep,
+                        environ={},
+                        is_windows=True,
+                        driver_probe=lambda v=good: {
+                            "drivers": [{"desc": "Intel Arc Pro B70", "matching_device_id": "PCI\\VEN_8086&DEV_E223", "version": v}],
+                            "binaries": {"ze_intel_gpu64.dll": {"version": "1.2.3.0", "sha256": "deadbeef"}},
+                        },
+                    )
+                )["win11_b70_driver"]
+                self.assertEqual(res["status"], "pass")
+                self.assertEqual(res["details"]["binaries"]["ze_intel_gpu64.dll"]["sha256"], "deadbeef")
+
+        stale = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={}, is_windows=True, driver_probe=lambda: {"version": "32.0.101.6881"}
+            )
+        )["win11_b70_driver"]
+        self.assertEqual(stale["status"], "fail")
+        self.assertIn("32.0.101.9261", stale["remediation"])
+
+        broken = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={}, is_windows=True, driver_probe=lambda: {"version": "32.0.101.9999", "broken": True}
+            )
+        )["win11_b70_driver"]
+        self.assertEqual(broken["status"], "fail")
+
+        unlisted = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={}, is_windows=True, driver_probe=lambda: {"version": "32.0.101.9500"}
+            )
+        )["win11_b70_driver"]
+        self.assertEqual(unlisted["status"], "warn")
+
+        linux_skip = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
+        )["win11_b70_driver"]
+        self.assertEqual(linux_skip["status"], "skip")
+
+    def test_ze_loader_conflict_and_pe_exports(self):
+        rep = _dummy_report()
+        full_exports = list(doctor.REQUIRED_L0_EXPORTS)
+        pe_bytes = _build_minimal_pe32_plus_with_exports(full_exports)
+        self.assertEqual(doctor.parse_pe_exports(pe_bytes), full_exports)
+
+        clean = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                ze_loader_probe=lambda: {"system32": {"version": "1.2.3.0", "exports": full_exports}, "bundled": None},
+            )
+        )["ze_loader_conflict"]
+        self.assertEqual(clean["status"], "pass")
+
+        mismatch = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                ze_loader_probe=lambda: {
+                    "system32": {"version": "1.2.3.0", "exports": full_exports},
+                    "bundled": {"version": "1.17.44.0", "exports": full_exports},
+                },
+            )
+        )["ze_loader_conflict"]
+        self.assertEqual(mismatch["status"], "warn")
+        self.assertIn("System32", mismatch["remediation"])
+
+        old_bundled = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                ze_loader_probe=lambda: {
+                    "system32": {"version": "1.2.3.0", "exports": full_exports},
+                    "bundled": {"version": "1.1.0.0", "exports": full_exports},
+                },
+            )
+        )["ze_loader_conflict"]
+        self.assertEqual(old_bundled["status"], "fail")
+
+        missing_exp = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                ze_loader_probe=lambda: {
+                    "system32": {"version": "1.2.3.0", "exports": full_exports},
+                    "bundled": {"version": "1.2.3.0", "exports": ["zeInit"]},
+                },
+            )
+        )["ze_loader_conflict"]
+        self.assertEqual(missing_exp["status"], "fail")
+        self.assertIn("zeMemAllocDevice", missing_exp["details"]["missing_exports"])
+
+    def test_l0_v2_env(self):
+        rep = _dummy_report()
+        c_warn1 = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={"SYCL_UR_USE_LEVEL_ZERO_V2": "1"}, is_windows=True)
+        )["l0_v2_env"]
+        self.assertEqual(c_warn1["status"], "warn")
+        self.assertIn("SYCL_UR_USE_LEVEL_ZERO_V2", c_warn1["remediation"])
+
+        c_warn2 = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={"L0_V2": "1"}, is_windows=True)
+        )["l0_v2_env"]
+        self.assertEqual(c_warn2["status"], "warn")
+
+        c_ok = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={"SYCL_UR_USE_LEVEL_ZERO_V2": "0"}, is_windows=True)
+        )["l0_v2_env"]
+        self.assertEqual(c_ok["status"], "pass")
+
+        c_linux_skip = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
+        )["l0_v2_env"]
+        self.assertEqual(c_linux_skip["status"], "skip")
+
+    def test_issue_138123_2xbmg_igpu(self):
+        gpus = [
+            _gpu(0, "0xe223", "Intel Arc Pro B70", 32.0, is_b70=True),
+            _gpu(1, "0xe223", "Intel Arc Pro B70", 32.0, is_b70=True),
+            _gpu(2, "0x7d51", "Intel Core Ultra 200H (Arrow Lake-H)", 0.0, is_b70=False),
+        ]
+        rep = _dummy_report(gpus=gpus, b70_count=2, free_b70_cards=[0, 1])
+
+        hazard = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True))["issue_138123_2xbmg_igpu"]
+        self.assertEqual(hazard["status"], "warn")
+        self.assertIn("138123", hazard["summary"])
+        self.assertIn("ONEAPI_DEVICE_SELECTOR", hazard["remediation"])
+
+        wildcard = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={"ONEAPI_DEVICE_SELECTOR": "level_zero:*"}, is_windows=True)
+        )["issue_138123_2xbmg_igpu"]
+        self.assertEqual(wildcard["status"], "warn")
+
+        isolated_sel = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={"ONEAPI_DEVICE_SELECTOR": "level_zero:0;level_zero:1"}, is_windows=True
+            )
+        )["issue_138123_2xbmg_igpu"]
+        self.assertEqual(isolated_sel["status"], "pass")
+
+        isolated_mask = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={"ZE_AFFINITY_MASK": "0,1"}, is_windows=True)
+        )["issue_138123_2xbmg_igpu"]
+        self.assertEqual(isolated_mask["status"], "pass")
+
+        safe_rep = _dummy_report(gpus=gpus[:2], b70_count=2, free_b70_cards=[0, 1])
+        safe = _checks_by_id(doctor.evaluate_doctor_v2_checks(safe_rep, environ={}, is_windows=True))["issue_138123_2xbmg_igpu"]
+        self.assertEqual(safe["status"], "pass")
+
+    def test_whea_17_cold_ramp(self):
+        rep = _dummy_report()
+        c_pass = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True, whea_probe=lambda: {"skipped": False, "count": 0})
+        )["whea_17_cold_ramp"]
+        self.assertEqual(c_pass["status"], "pass")
+
+        c_warn = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True, whea_probe=lambda: {"skipped": False, "count": 2})
+        )["whea_17_cold_ramp"]
+        self.assertEqual(c_warn["status"], "warn")
+
+        c_fail = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True, whea_probe=lambda: {"skipped": False, "count": 6})
+        )["whea_17_cold_ramp"]
+        self.assertEqual(c_fail["status"], "fail")
+
+        c_denied = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={}, is_windows=True, whea_probe=lambda: {"skipped": True, "reason": "access denied"}
+            )
+        )["whea_17_cold_ramp"]
+        self.assertEqual(c_denied["status"], "skip")
+
+        c_linux = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
+        )["whea_17_cold_ramp"]
+        self.assertEqual(c_linux["status"], "skip")
+
+    def test_win11_pcie_aspm_ac(self):
+        rep = _dummy_report()
+        c_off = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep, environ={}, is_windows=True, aspm_probe=lambda: {"skipped": False, "ac_index": 0, "mode": "Off"}
+            )
+        )["win11_pcie_aspm_ac"]
+        self.assertEqual(c_off["status"], "pass")
+
+        for ac_idx, mode in ((2, "Maximum power savings"), (1, "Moderate power savings")):
+            with self.subTest(ac_index=ac_idx):
+                c_warn = _checks_by_id(
+                    doctor.evaluate_doctor_v2_checks(
+                        rep,
+                        environ={},
+                        is_windows=True,
+                        aspm_probe=lambda i=ac_idx, m=mode: {"skipped": False, "ac_index": i, "mode": m},
+                    )
+                )["win11_pcie_aspm_ac"]
+                self.assertEqual(c_warn["status"], "warn")
+                self.assertIn("WHEA", c_warn["summary"])
+                self.assertIn("powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0", c_warn["remediation"])
+
+        c_skip = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
+        )["win11_pcie_aspm_ac"]
+        self.assertEqual(c_skip["status"], "skip")
+
+        # Verify powercfg stdout parsing helper directly (no real subprocess needed).
+        sample = "Power Scheme GUID: ...\n  Current AC Power Setting Index: 0x00000002\n"
+        with (
+            mock.patch.object(doctor.sys, "platform", "win32"),
+            mock.patch.object(doctor.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=sample, stderr="")),
+        ):
+            parsed = doctor._read_win11_pcie_aspm_ac(force_refresh=True)
+        self.assertFalse(parsed["skipped"])
+        self.assertEqual(parsed["ac_index"], 2)
+
+    def test_neo_cache_dir(self):
+        rep = _dummy_report()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "neo-cache"
+            unset = _checks_by_id(doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=True))["neo_cache_dir"]
+            self.assertEqual(unset["status"], "skip")
+
+            missing_ok_parent = _checks_by_id(
+                doctor.evaluate_doctor_v2_checks(rep, environ={"NEO_CACHE_DIR": str(cache)}, is_windows=True)
+            )["neo_cache_dir"]
+            self.assertEqual(missing_ok_parent["status"], "warn")
+
+            cache.mkdir()
+            ok = _checks_by_id(
+                doctor.evaluate_doctor_v2_checks(
+                    rep,
+                    environ={"NEO_CACHE_DIR": str(cache)},
+                    is_windows=True,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=20 * 1024**3),
+                )
+            )["neo_cache_dir"]
+            self.assertEqual(ok["status"], "pass")
+
+            low = _checks_by_id(
+                doctor.evaluate_doctor_v2_checks(
+                    rep,
+                    environ={"NEO_CACHE_DIR": str(cache)},
+                    is_windows=True,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=int(0.5 * 1024**3)),
+                )
+            )["neo_cache_dir"]
+            self.assertEqual(low["status"], "warn")
+
+            full = _checks_by_id(
+                doctor.evaluate_doctor_v2_checks(
+                    rep,
+                    environ={"NEO_CACHE_DIR": str(cache)},
+                    is_windows=True,
+                    disk_usage_fn=lambda _p: SimpleNamespace(free=int(0.1 * 1024**3)),
+                )
+            )["neo_cache_dir"]
+            self.assertEqual(full["status"], "fail")
+
+            bad_file = Path(tmp) / "not-a-dir"
+            bad_file.write_text("x", encoding="utf-8")
+            fail_file = _checks_by_id(
+                doctor.evaluate_doctor_v2_checks(rep, environ={"NEO_CACHE_DIR": str(bad_file)}, is_windows=True)
+            )["neo_cache_dir"]
+            self.assertEqual(fail_file["status"], "fail")
+
+    def test_win11_wddm_commit_budget_exact_formula(self):
+        for vram, vmm, hpc in ((32768, 0, 1024), (65536, 8192, 2048), (24576, 512, 1024), (0, 0, 1024)):
+            expected = math.ceil(1.011 * (vram + vmm) + hpc + 1000)
+            self.assertEqual(doctor.compute_win11_commit_budget_mb(vram, vmm, hpc), expected)
+
+        rep = _dummy_report()
+        req = math.ceil(1.011 * (32768 + 4096) + 1024 + 1000)
+
+        c_pass = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                vram_mb=32768,
+                vmm_reserved_va_mb=4096,
+                hpc_budget_mb=1024,
+                commit_probe=lambda: {"commit_limit_mb": req + 8192, "commit_avail_mb": req + 2048, "phys_total_mb": 32768},
+            )
+        )["win11_wddm_commit_budget"]
+        self.assertEqual(c_pass["status"], "pass")
+        self.assertEqual(c_pass["details"]["required_commit_mb"], req)
+
+        c_warn = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                vram_mb=32768,
+                vmm_reserved_va_mb=4096,
+                hpc_budget_mb=1024,
+                commit_probe=lambda: {"commit_limit_mb": req + 8192, "commit_avail_mb": req - 1024, "phys_total_mb": 32768},
+            )
+        )["win11_wddm_commit_budget"]
+        self.assertEqual(c_warn["status"], "warn")
+        self.assertIn("NVMe pagefile", c_warn["remediation"])
+
+        c_fail = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                vram_mb=32768,
+                vmm_reserved_va_mb=4096,
+                hpc_budget_mb=1024,
+                commit_probe=lambda: {"commit_limit_mb": req - 500, "commit_avail_mb": req - 1000, "phys_total_mb": 32768},
+            )
+        )["win11_wddm_commit_budget"]
+        self.assertEqual(c_fail["status"], "fail")
+        self.assertEqual(c_fail["details"]["deficit_mb"], 500)
+        self.assertIn("NVMe pagefile", c_fail["remediation"])
+
+    def test_doctor_json_v2_schema_and_backward_compat(self):
+        rep = _dummy_report()
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(main, "find_installed_inkling2_engine", return_value=None),
+            mock.patch.object(main, "find_installed_universal_engine", return_value=None),
+            mock.patch.object(main, "run_doctor", return_value=rep),
+            mock.patch.object(main, "check_asr_helper", return_value={"ok": False, "detail": "none"}),
+            mock.patch.object(main, "check_tts_helper", return_value={"ok": False, "detail": "none"}),
+            contextlib.redirect_stdout(stdout),
+        ):
+            rc = main.cmd_doctor(SimpleNamespace(json=True, fix=False))
+        self.assertEqual(rc, 0)
+        data = json.loads(stdout.getvalue())
+        self.assertEqual(data["schema_version"], 2)
+        for legacy_key in (
+            "os", "glibc", "gpus", "b70_count", "free_b70_cards", "sycl_runtime",
+            "level_zero", "ram_gib", "swap_gib", "host_cache_env", "warnings", "fixes",
+        ):
+            self.assertIn(legacy_key, data)
+        ids = {c["id"] for c in data["checks_v2"]}
+        self.assertEqual(ids, self.EXPECTED_IDS)
+        for c in data["checks_v2"]:
+            self.assertIn(c["status"], {"pass", "warn", "fail", "skip"})
+            self.assertIsInstance(c["summary"], str)
+            self.assertIsInstance(c["remediation"], str)
+            self.assertIsInstance(c["details"], dict)
+
+
+class TestHardwareFitEndpoint(unittest.TestCase):
+    def _serve(self, api_key: str | None = None):
+        ctrl = daemon.DaemonController("127.0.0.1", 0)
+        server = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl, api_key=api_key))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def _get(self, port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("GET", path, headers=headers or {})
+            with conn.getresponse() as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_fit_ok_warn_no_fit_and_formula(self):
+        fake_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 65536}
+        with (
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[_gpu(0, "0xe223", "B70", 32.0, is_b70=True)]),
+            mock.patch.object(doctor, "read_commit_status_mb", return_value=fake_commit),
+        ):
+            port = self._serve()
+            # OK fit with exact commit formula
+            st, body = self._get(port, "/v1/fit?vram_mb=20000&vmm_reserved_va_mb=4096&hpc_budget_mb=1024&slots=2&ctx=8192&kv=q8_0")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["object"], "hardware_fit")
+            self.assertEqual(body["fit"], "ok")
+            self.assertEqual(body["gpu_vram_mb"], 32768)
+            self.assertEqual(body["required_vram_mb"], 20000)
+            self.assertEqual(body["required_commit_mb"], math.ceil(1.011 * (20000 + 4096) + 1024 + 1000))
+            self.assertEqual(body["formula"], "ceil(1.011*(vram+vmm_reserved_va)+hpc_budget+1000)")
+            self.assertEqual(body["commit_limit_mb"], 65536)
+            self.assertEqual(body["commit_avail_mb"], 50000)
+
+            # WARN fit (tight VRAM >90%)
+            st, body = self._get(port, "/v1/fit?vram_mb=31000")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["fit"], "warn")
+            self.assertTrue(body["warnings"])
+
+            # NO_FIT (VRAM exceeds GPU)
+            st, body = self._get(port, "/v1/fit?vram_mb=40000")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["fit"], "no_fit")
+            self.assertTrue(body["remediation"])
+
+            # model_gb hint
+            st, body = self._get(port, "/v1/fit?model_gb=12.5&slots=1&ctx=4096&kv=q8_0")
+            self.assertEqual(st, 200)
+            self.assertGreater(body["required_vram_mb"], 12800)
+
+            # Invalid params -> 400
+            st, _ = self._get(port, "/v1/fit?vram_mb=-10")
+            self.assertEqual(st, 400)
+            st, _ = self._get(port, "/v1/fit?kv=bogus")
+            self.assertEqual(st, 400)
+            st, _ = self._get(port, "/v1/fit?slots=0")
+            self.assertEqual(st, 400)
+
+        # NO_FIT (commit limit exceeded even though VRAM fits)
+        low_commit = {"commit_limit_mb": 20000, "commit_avail_mb": 18000, "phys_total_mb": 16384}
+        with (
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[_gpu(0, "0xe223", "B70", 32.0, is_b70=True)]),
+            mock.patch.object(doctor, "read_commit_status_mb", return_value=low_commit),
+        ):
+            port = self._serve()
+            st, body = self._get(port, "/v1/fit?vram_mb=24000")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["fit"], "no_fit")
+            self.assertTrue(any("NVMe pagefile" in r for r in body["remediation"]))
+
+    def test_fit_respects_bearer_auth(self):
+        fake_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 65536}
+        with (
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[_gpu(0, "0xe223", "B70", 32.0, is_b70=True)]),
+            mock.patch.object(doctor, "read_commit_status_mb", return_value=fake_commit),
+        ):
+            port = self._serve(api_key="secret-fit-key")
+            st, body = self._get(port, "/v1/fit?vram_mb=8192")
+            self.assertEqual(st, 401)
+            self.assertEqual(body["error"]["type"], "authentication_error")
+
+            st, body = self._get(port, "/v1/fit?vram_mb=8192", {"Authorization": "Bearer secret-fit-key"})
+            self.assertEqual(st, 200)
+            self.assertEqual(body["fit"], "ok")
+
+    def test_fit_catalog_model_lookup(self):
+        fake_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 65536}
+        res = doctor.evaluate_hardware_fit(
+            model="inkling-2-mini",
+            slots=1,
+            ctx=4096,
+            kv="q8_0",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertEqual(res["object"], "hardware_fit")
+        self.assertGreater(res["required_vram_mb"], 10000)
+        self.assertEqual(res["fit"], "ok")
+
+    def test_fit_qwen35_balanced_q8_and_multislot_advisories(self):
+        fake_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 65536}
+        # --kv q8_0 forces mode=balanced even when mode=lossless -> must warn
+        q8_res = doctor.evaluate_hardware_fit(
+            model="qwen3.5-9b",
+            vram_mb=12000,
+            slots=1,
+            ctx=4096,
+            kv="q8_0",
+            mode="lossless",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertEqual(q8_res["fit"], "ok")
+        self.assertTrue(any("2.33x" in w and "forces mode=balanced" in w and "lossless --kv f16" in w for w in q8_res["warnings"]))
+        self.assertTrue(any("--mode lossless --kv f16" in r for r in q8_res["remediation"]))
+
+        # --mode balanced even with --kv f16 -> must warn (f16+balanced 8K=775 vs 1805, 32K=753 vs 1687)
+        bal_f16_res = doctor.evaluate_hardware_fit(
+            model="qwen3.5-9b",
+            vram_mb=12000,
+            slots=1,
+            ctx=8192,
+            kv="f16",
+            mode="balanced",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertEqual(bal_f16_res["mode"], "balanced")
+        self.assertTrue(any("2.33x" in w and "775 vs 1805" in w and "753 vs 1687" in w for w in bal_f16_res["warnings"]))
+
+        # alias quality=balanced via ajax-9b -> must warn
+        ajax_res = doctor.evaluate_hardware_fit(
+            model="ajax-9b",
+            vram_mb=12000,
+            slots=1,
+            ctx=4096,
+            kv="f16",
+            quality="balanced",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertTrue(any("2.33x" in w and "--mode balanced" in w for w in ajax_res["warnings"]))
+
+        # default lossless + f16 -> clean (no balanced slowdown warning)
+        f16_res = doctor.evaluate_hardware_fit(
+            model="qwen3.5-9b",
+            vram_mb=12000,
+            slots=1,
+            ctx=4096,
+            kv="f16",
+            mode="lossless",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertFalse(any("2.33x" in w for w in f16_res["warnings"]))
+
+        # HTTP query param forwarding for mode/quality + invalid mode -> 400
+        with (
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[_gpu(0, "0xe223", "B70", 32.0, is_b70=True)]),
+            mock.patch.object(doctor, "read_commit_status_mb", return_value=fake_commit),
+        ):
+            port = self._serve()
+            st, body = self._get(port, "/v1/fit?model=qwen3.5-9b&vram_mb=12000&kv=f16&mode=balanced")
+            self.assertEqual(st, 200)
+            self.assertTrue(any("2.33x" in w for w in body["warnings"]))
+            st_bad, _ = self._get(port, "/v1/fit?mode=turbo")
+            self.assertEqual(st_bad, 400)
+
+        ms_res = doctor.evaluate_hardware_fit(
+            vram_mb=12000,
+            slots=4,
+            ctx=8192,
+            kv="f16",
+            gpu_vram_mb=32768,
+            commit_status=fake_commit,
+        )
+        self.assertTrue(any("4x8K/4x32K" in w for w in ms_res["warnings"]))
+        self.assertTrue(any("multi-slot kernel fix" in w for w in ms_res["warnings"]))
+
+
+class TestProxyHangIsolation503(unittest.TestCase):
+    def _make_daemon(self, upstream_port: int):
+        ctrl = daemon.DaemonController("127.0.0.1", 0)
+        plan = SimpleNamespace(port=upstream_port, model_id="mock-model", ctxkeeper_port=None, env={}, ctx=4096)
+        handle = SimpleNamespace(plan=plan, alive=True, started_at=time.time(), process=SimpleNamespace(pid=9999))
+        ctrl.slots["mock"] = daemon.ManagedSlot("mock", handle)
+        ctrl.primary_slot = "mock"
+        server = daemon.ThreadingHTTPServer(("127.0.0.1", 0), daemon.make_handler(ctrl))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        return server.server_port, ctrl
+
+    def test_stalled_upstream_returns_503_trips_breaker_and_recovers(self):
+        mode = {"behavior": "hang"}
+        hits = {"count": 0}
+        release = threading.Event()
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                hits["count"] += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if mode["behavior"] == "hang":
+                    release.wait(5.0)
+                    return
+                payload = b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream) as upstream:
+            up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            up_thread.start()
+            try:
+                proxy_port, ctrl = self._make_daemon(upstream.server_port)
+                env_patch = {
+                    "B70_PROXY_CONNECT_TIMEOUT_S": "1.0",
+                    "B70_PROXY_FIRST_BYTE_TIMEOUT_S": "0.2",
+                    "B70_PROXY_STREAM_IDLE_TIMEOUT_S": "0.2",
+                    "B70_PROXY_HANG_TRIP_COUNT": "2",
+                    "B70_PROXY_HANG_COOLDOWN_S": "0.35",
+                }
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    def call():
+                        t0 = time.monotonic()
+                        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)) as conn:
+                            conn.request(
+                                "POST",
+                                "/v1/chat/completions",
+                                body=b'{"model":"mock","messages":[{"role":"user","content":"hi"}]}',
+                                headers={"Content-Type": "application/json"},
+                            )
+                            with conn.getresponse() as resp:
+                                return resp.status, json.loads(resp.read().decode("utf-8")), time.monotonic() - t0
+
+                    # First two hangs time out cleanly with 503 worker_hung (not 500 or daemon hang).
+                    st1, body1, dt1 = call()
+                    self.assertEqual(st1, 503)
+                    self.assertEqual(body1["error"]["type"], "upstream_timeout")
+                    self.assertEqual(body1["error"]["code"], "worker_hung")
+                    self.assertLess(dt1, 1.5)
+
+                    st2, body2, dt2 = call()
+                    self.assertEqual(st2, 503)
+                    self.assertEqual(body2["error"]["code"], "worker_hung")
+                    self.assertLess(dt2, 1.5)
+                    hits_after_trip = hits["count"]
+
+                    # Third call is isolated by circuit breaker IMMEDIATELY without touching upstream!
+                    st3, body3, dt3 = call()
+                    self.assertEqual(st3, 503)
+                    self.assertEqual(body3["error"]["type"], "upstream_timeout")
+                    self.assertEqual(body3["error"]["code"], "worker_hung")
+                    self.assertLess(dt3, 0.15)
+                    self.assertEqual(hits["count"], hits_after_trip)
+
+                    # Wait for cooldown, restore upstream, verify half-open recovery -> 200.
+                    mode["behavior"] = "ok"
+                    release.set()
+                    time.sleep(0.4)
+                    st4, body4, _ = call()
+                    self.assertEqual(st4, 200)
+                    self.assertEqual(body4["choices"][0]["message"]["content"], "ok")
+                    self.assertEqual(ctrl.metrics_snapshot()["requests_active"], 0)
+            finally:
+                release.set()
+                upstream.shutdown()
+                up_thread.join(3)
+
+    def test_mid_stream_stall_trips_hang_tracker(self):
+        release = threading.Event()
+
+        class StallStreamUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+                self.wfile.flush()
+                release.wait(5.0)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), StallStreamUpstream) as upstream:
+            up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            up_thread.start()
+            try:
+                proxy_port, _ctrl = self._make_daemon(upstream.server_port)
+                env_patch = {
+                    "B70_PROXY_FIRST_BYTE_TIMEOUT_S": "1.0",
+                    "B70_PROXY_STREAM_IDLE_TIMEOUT_S": "0.2",
+                    "B70_PROXY_HANG_TRIP_COUNT": "1",
+                    "B70_PROXY_HANG_COOLDOWN_S": "5.0",
+                }
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)) as conn:
+                        conn.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            body=b'{"model":"mock","stream":true,"messages":[{"role":"user","content":"hi"}]}',
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with conn.getresponse() as resp:
+                            self.assertEqual(resp.status, 200)
+                            _ = resp.read()  # Ends promptly when daemon aborts stalled upstream socket.
+
+                    # Give finally block a brief moment to record hang state
+                    time.sleep(0.05)
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2)) as conn:
+                        conn.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            body=b'{"model":"mock","messages":[{"role":"user","content":"hi"}]}',
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with conn.getresponse() as resp:
+                            self.assertEqual(resp.status, 503)
+                            err = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(err["error"]["code"], "worker_hung")
+            finally:
+                release.set()
+                upstream.shutdown()
+                up_thread.join(3)
+
+    def test_unreachable_upstream_remains_502(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+        proxy_port, _ctrl = self._make_daemon(closed_port)
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)) as conn:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=b'{"model":"mock","messages":[{"role":"user","content":"hi"}]}',
+                headers={"Content-Type": "application/json"},
+            )
+            with conn.getresponse() as resp:
+                self.assertEqual(resp.status, 502)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["error"]["type"], "bad_gateway")
+
+
+if __name__ == "__main__":
+    unittest.main()

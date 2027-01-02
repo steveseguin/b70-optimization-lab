@@ -564,8 +564,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Daemon status requests also use run_doctor().
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
+    doc_dict = report_to_dict(rep)
     if args.json:
-        print(json.dumps(report_to_dict(rep), indent=2))
+        print(json.dumps(doc_dict, indent=2))
         return 0
     print(f"b70 v{__version__} — System & Hardware Doctor")
     print("=" * 56)
@@ -573,7 +574,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if not WINDOWS:
         print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
-    hc_env = report_to_dict(rep)["host_cache_env"]
+    hc_env = doc_dict["host_cache_env"]
     print(f"Host Cache    : B70_HOST_CACHE_MB={hc_env['b70_host_cache_mb'] or 'default (1024 MiB)'} | Inkling {hc_env['inkling_effective_knob']}: {hc_env['inkling_effective_summary']}")
     if rep.swap_free_gib is None or rep.swap_total_gib is None:
         print("Host swap     : unknown")
@@ -635,6 +636,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("\nSuggested Fixes:")
         for f in rep.fixes:
             print(f"  $ {f}")
+    checks_v2 = doc_dict.get("checks_v2") or []
+    flagged_v2 = [c for c in checks_v2 if c.get("status") in ("warn", "fail")]
+    if flagged_v2:
+        print("\nDoctor v2 Checks:")
+        for c in flagged_v2:
+            print(f"  [{c['status']}] {c['id']}: {c['summary']}")
+            if c.get("remediation"):
+                print(f"      -> {c['remediation']}")
     return 0
 
 
