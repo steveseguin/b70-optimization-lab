@@ -1,0 +1,151 @@
+{
+  "phase": "Hybrid 4b",
+  "dispatch_id": "EFOtFzRELArC3XPy",
+  "host": "steve-TURIND8-2L2T",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (32530182144 B, OpenCL 3.0 NEO via dlopen)",
+  "base_commit": "466f8d6ca386d28745d0da7bc56ef2d5bfeb2cd3",
+  "models_stamp": "opus=paused kimi=phase4b astra=phase4b carbon=phase4b",
+  "models_used": {
+    "opus": "paused",
+    "kimi": "phase4b",
+    "astra": "phase4b",
+    "carbon": "phase4b"
+  },
+  "scope": "IKRW v4 (real MoE up to 256 experts / top_k <= 16 + q_dim != hidden) across loader, runner, and all 4 ABI plugins (CPU, OpenCL, CUDA, HIP), live Qwen3-30B-A3B-Q4_K_M (17.28 GiB, 48 layers, 128 experts, top_k=8, q_dim=4096) on Intel Arc Pro B70 OpenCL + CPU 44+4 exact parity + HTTP --serve 64-tok SSE, plus real nvcc sm_75 CUDA plugin build.",
+  "ikrw_manifest_version": 4,
+  "dmesg_fault_delta": null,
+  "journalctl_xe_fault_delta": 0,
+  "temp_ggufs_deleted": true,
+  "opencl_standalone_half_tokens": 0,
+  "nvidia_titan_rtx_bringup": {
+    "device": "NVIDIA TITAN RTX (TU102, 10de:1e02, e1:00.0, sm_75)",
+    "driver_installed": "nvidia-dkms-580 580.196.11-0ubuntu0.24.04.1 (updates/dkms, initrd updated)",
+    "cuda_toolkit": "nvidia-cuda-toolkit 12.0.140",
+    "zero_removals": true,
+    "reboot_required_for_live_cuda": true,
+    "reason": "Prebuilt linux-modules-nvidia-580-7.0.0-38-generic loaded 580.178.04 while userspace is 580.196.11, and gnome-shell holds /dev/dri/card0 (nvidia_drm refcount=1). modinfo confirms 580.196.11 loads on next boot.",
+    "nvcc_sm75_build_pass": true,
+    "nvcc_sm75_ptxas_sha256": "b2fd12d7f2d15e25277b3e8a26a8f8b2ff8fad8b5cb8b7785e679da2e1f9fefe",
+    "nvcc_expert_matvec_spills": 0
+  },
+  "models": [
+    {
+      "filename": "Qwen3-30B-A3B-Q4_K_M.gguf",
+      "sha256": "0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5",
+      "arch": "qwen3moe",
+      "n_layers": 48,
+      "hidden": 2048,
+      "q_dim": 4096,
+      "n_heads": 32,
+      "n_kv_heads": 4,
+      "head_dim": 128,
+      "n_experts": 128,
+      "top_k": 8,
+      "expert_ffn_dim": 768,
+      "has_qk_norm": true,
+      "temp_gguf_deleted": true,
+      "ab_48_0_o3": {
+        "same_token_ids": true,
+        "gpu_vs_host_lm_head_speedup": 4.718,
+        "gpu_lm_head": {
+          "decode_tok_s": 25.672222,
+          "decode_ms_per_tok_median": 38.952608,
+          "stage0_gpu_ms_median": 36.604979,
+          "lm_head_ms_median": 2.333518,
+          "lm_head_on_device": true,
+          "prefill_ms": 278.865329,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "af20dd36b2e80f5b1212f77ea6ab8d41268cbacea1450fc81c38a962ce6b60d4"
+        },
+        "host_lm_head": {
+          "decode_tok_s": 5.441642302,
+          "decode_ms_per_tok_median": 183.768051,
+          "stage0_gpu_ms_median": 43.572705,
+          "lm_head_ms_median": 139.518704,
+          "lm_head_on_device": false,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "e542260d0b573edc8444a4b22fb1cf3f050e74e70ecb163664970b22a9b91716"
+        }
+      },
+      "verify_44_4_o3": {
+        "matched_tokens": 8,
+        "total_tokens": 8,
+        "exact_token_match": true,
+        "lm_head_host_matches": 8,
+        "lm_head_host_total": 8,
+        "rel_L2": 1.838487027e-05,
+        "max_abs": 0.0002317428589,
+        "max_rel_L2": 0.0001069796656,
+        "boundary_ring_ms_median": 0.05202,
+        "pass": true,
+        "sha256": "cda0e174d11ea5209169badc5ef896585c2178fb7b8fbd66d01559596a7b11d5"
+      },
+      "http_serve_48_0_o3": {
+        "health_status": 200,
+        "models_status": 200,
+        "nonstream_status": 200,
+        "sse_chunks": 65,
+        "sse_done": true,
+        "exact_match": true,
+        "sigterm_rc": 0,
+        "pass": true,
+        "sha256": "84b639d9e866c280e71e0208a4e081a04a28fe95576b744c394afc24777c2701"
+      },
+      "asan_ubsan_48_0": {
+        "decode_tok_s": 26.21481758,
+        "decode_ms_per_tok_median": 38.146365,
+        "pass": true,
+        "teardown_ok": true,
+        "unloaded": true,
+        "sha256": "b6d86142bd5a3133df30fa1400f62033dc5ea272014b14aaf365119ea8eea026"
+      }
+    },
+    {
+      "filename": "Qwen3-8B-Q4_K_M.gguf",
+      "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+      "arch": "qwen3",
+      "temp_gguf_deleted": true,
+      "dense_regression_36_0_o3": {
+        "decode_tok_s": 37.23654909,
+        "decode_ms_per_tok_median": 26.855335,
+        "stage0_gpu_ms_median": 22.114039,
+        "lm_head_ms_median": 4.660867,
+        "phase4a_reference_tok_s": 37.331678,
+        "pass": true,
+        "teardown_ok": true,
+        "unloaded": true,
+        "sha256": "c849e1cf50d02d3b2ec5d406679e1768dd84412df736ce3c9c22fbf83319091f"
+      }
+    }
+  ],
+  "synthetic_regressions": {
+    "moe_mode3_san": {
+      "pass": true,
+      "sha256": "e2f2deb1310bfb2ef32a0f7883ae51238a283dd962a6d608922334f0f9cb521d"
+    },
+    "transformer_2c_san": {
+      "pass": true,
+      "sha256": "498c67b5a3bdcb6252a36f326bc45341311accef6e45c269f7640f8ed047ac1b"
+    }
+  },
+  "audits": {
+    "carbon_pro": "VERDICT: PASS \u2014 0 P0, 0 P1 (4 P2)",
+    "codex_astra": "VERDICT: PASS \u2014 0 P0, 0 P1 (8 P2)",
+    "deferred_p2s": [
+      "loader: reset() stale MoE fields on object reuse",
+      "loader: allow explicit qwen3moe.feed_forward_length == 0",
+      "loader: validate original 3D expert tensor axes [H,F,E]/[F,H,E] before flattening",
+      "loader: populate active_bytes_per_token and dynamic MoE workspace reserve in planner profile",
+      "opencl: add explicit pool->q_dim / pool->rope_neox parity comparisons",
+      "opencl: clamp router write loop j < top_k && j < 16u",
+      "opencl: compute expert row_ptr inside active n < n_out guard",
+      "all plugins: include n_layers in pool-vs-stage equality check",
+      "gpu plugins: allocate MoE scratch only when n_experts != 0 and use n_experts ? expert_ffn_dim : ffn_dim for max_dim"
+    ]
+  },
+  "pass": true
+}

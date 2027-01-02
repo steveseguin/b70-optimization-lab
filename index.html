@@ -566,7 +566,7 @@ Style genome (duotone-hixffp):
       <h1>Run AI at home.<br>We make it faster.</h1>
       <p class="sub">
         Arcane runs chat, image and video models on <strong>Intel Arc Pro B70</strong> cards.
-        The newest release is <strong><!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END --></strong>.
+        The newest release is <strong><!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --></strong>.
       </p>
       <div class="hero-actions">
         <a class="button light" href="downloads.html#cli-install">Install b70 for Linux →</a>
@@ -578,6 +578,11 @@ Style genome (duotone-hixffp):
       <label for="start-model">Model family</label>
       <select name="model" id="start-model">
         <option value="qwen4">Qwen4-35B-A3B</option>
+        <option value="ajax">Ajax-9B (PewDiePie · Win11)</option>
+        <option value="venus">Agent-Venus-35BA3B</option>
+        <option value="agnes">Agnes-3.1-Flash (Win11 &amp; Linux)</option>
+        <option value="minicpmo">MiniCPM-o 5.5 (1080p omni)</option>
+        <option value="gemma-e4b">Gemma 4 E4B</option>
         <option value="muse">Muse Glimmer 1.5 30B</option>
         <option value="inkling">Inkling-2-Mini</option>
         <option value="lfm3">LFM3-1.7B</option>
@@ -608,6 +613,25 @@ Style genome (duotone-hixffp):
 
 <main id="main">
 
+<section id="quick-check" aria-labelledby="t-quick-check">
+  <div class="wrap">
+    <h2 id="t-quick-check">Can my computer run this? (10-second check)</h2>
+    <p>Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Esc</kbd> → <strong>Performance</strong> → <strong>GPU</strong>, then read the card name in the top-right corner.</p>
+    <div class="scroller" tabindex="0" role="region" aria-label="Hardware compatibility summary">
+      <table class="model-list">
+        <thead><tr><th scope="col">Your graphics card</th><th scope="col">Status</th><th scope="col">Everyday speed (tested on 1× B70)</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Intel Arc Pro B70 (32 GB)</th><td>Tested fast (Win11 &amp; Linux)</td><td>~45 words/sec (Ajax-9B w/ LoRA) · ~125–150 words/sec (Venus 35B / Agnes 3.1 Win11 Lossless) · ~5 fresh 1080p frames/sec Balanced / ~2.7 Exact (MiniCPM-o 5.5)</td></tr>
+          <tr><th scope="row">Intel Arc B580 (12 GB), Pro B50 (16 GB), Pro B60 (24 GB), B65 Super (32 GB)</th><td>Builds available · speeds <strong>N/A</strong></td><td>Awaiting community silicon receipts (<a href="learn/intel-b580-b50-b60-testing.html">help test safely</a>)</td></tr>
+          <tr><th scope="row">Regular Intel laptop graphics, Mac, NVIDIA, or AMD</th><td>Not supported on Windows bundle yet</td><td>Experimental Linux/hybrid Intel+AMD notes only (<a href="learn/hybrid-multi-gpu-p2p.html">Guide 14</a>)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="bench-note"><strong>3 simple steps:</strong> (1) Check your card above · (2) Open <a href="windows/">Arcane Desktop</a> (or run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code>) · (3) Start chatting offline.</p>
+    <p class="section-actions"><a class="button" href="can-my-pc-run-this.html">Try the interactive &ldquo;Can My PC Run This?&rdquo; checker &rarr;</a></p>
+  </div>
+</section>
+
 <section id="supported-models" aria-labelledby="t-supported">
   <div class="wrap">
     <h2 id="t-supported">Models that run on Arcane</h2>
@@ -616,24 +640,28 @@ Style genome (duotone-hixffp):
       <table class="model-list" aria-label="Newest models tested with Arcane on Intel Arc Pro B70">
         <thead><tr><th scope="col">Model</th><th scope="col">Tested weights and cards</th><th scope="col">Draft</th><th scope="col">Tuning</th></tr></thead>
         <tbody>
+            <tr><th scope="row"><a href="models/ajax-9b-pewdsiepie.html">Ajax-9B (PewDiePie)</a><small>Chat, vision, Odysseus tool-use. <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> auto-pulls &amp; auto-attaches LoRA (<strong>~45 words/sec</strong> / <code>61.2 tok/s</code> Linux, <code>82.9 tok/s</code> base + <code>13 ms</code> vision Win11)</small></th><td><ul><li>Q4_K_M + auto LoRA + mmproj · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="downloads.html?model=venus&amp;cards=1#configurator">Agent-Venus-35BA3B</a><small><code>netprojects</code> (<code>qwen4exp</code>). Win11 <code>165.6 tok/s</code> Lossless, <code>2,837 tok/s</code> prefill, <code>271.5 tok/s</code> wide-4, <code>20 ms</code> vision (host-mapped PLE → <code>23.5 GiB</code> VRAM)</small></th><td><ul><li>Q4_K_M (Win11), IQ2_XS (Linux <code>110.6 tok/s</code>) · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="models/agnes-3-1-flash.html">Agnes-3.1-Flash</a><small><code>Preyazz</code>. Win11 <code>Q4_K_M</code> (<code>R8D</code> live run, receipt pending): <code>194.90</code> (8K) / <code>196.40</code> (32K) tok/s Lossless (~145–150 words/sec), <code>5,489.4</code> Bal q8 PF, <code>263.07</code> wide-4, <code>20 ms</code> vision, <code>0</code> <code>WHEA 17</code>. Linux <code>IQ2_S</code>: <code>151.0 tok/s</code> (<code>79.2%</code> accept)</small></th><td><ul><li>Q4_K_M (Win11), IQ2_S (Linux) · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Runs</td></tr>
             <tr><th scope="row"><a href="#speed-video">MiniMax-H3</a><small>Video + stereo sound</small></th><td><ul><li>BF16 (pruned) with an INT8 text encoder · <strong>2 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-video">LTX 2.5 22B</a><small>Video + stereo sound</small></th><td><ul><li>BF16 distilled · <strong>4 or 6 cards</strong></li></ul></td><td></td><td>Deep</td></tr>
-            <tr><th scope="row"><a href="minicpm-o.html">MiniCPM-o 5.5</a><small>Chat, images, audio in and speech out, with interruptions. Needs v2.10. Audio and speech use the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>Q4_K_M with F16 vision, audio and speech · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
-            <tr><th scope="row"><a href="#speed-nemochonk">NemoChonk Nano 95B-A7B Preview</a><small>Chat. Needs v2.8 or newer, about 45 GiB of system RAM and the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>UD-Q4_K_XL · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="minicpm-o.html">MiniCPM-o 5.5</a><small>Chat, live 1080p vision (<code>5.12 FPS</code> Bal / <code>2.72 FPS</code> LL E2E), audio in &amp; speech out, with interruptions. Current v2.11 includes Stage 5 speech &amp; Waves 1–7 vision. <a href="learn/minicpm-o-55-omni.html">Live omni guide</a></small></th><td><ul><li>Q4_K_M with F16 vision, audio, TTS &amp; F32 Token2Wav · <strong>1 card</strong></li></ul></td><td></td><td>Deep</td></tr>
+            <tr><th scope="row"><a href="#speed-nemochonk">Mistral 5 Nano (NemoChonk 95B)</a><small>Preview chat (~42 words/sec). Needs about 45 GiB of system RAM and the <code>bin/arcane</code> engine, not <code>b70</code></small></th><td><ul><li>UD-Q4_K_XL · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speed-muse">Muse Glimmer 1.5 30B</a><small>Chat, images</small></th><td><ul><li>INT4 Q4_K · <strong>1, 2 or 4 cards</strong></li><li>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-deepseek">DeepSeek V4.1 Flash 1214 748B</a><small>Chat, code</small></th><td><ul><li>UD-IQ2_XXS · <strong>1 to 6 cards</strong></li><li>UD-Q3_K_XL · <strong>4 or 6 cards</strong></li><li>GSQ-RCO-IQ2_XXS · <strong>6 cards</strong></li></ul><small>DSpark is fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">on hold</a>: use <code style="white-space:nowrap">--no-drafter</code> unless you are testing the draft.</small></td><td>DSpark</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-qwen4">Qwen4 35B-A3B</a><small>Chat, images, video input</small></th><td><ul><li>XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S · <strong>1, 2 or 4 cards</strong></li><li>BF16 · <strong>4 cards</strong></li></ul></td><td>DFlash-2 or MTP</td><td>Deep</td></tr>
             <tr><th scope="row"><a href="#speed-inkling">Inkling-2-Mini</a><small>Chat, images</small></th><td><ul><li>UD-IQ4_XS with NVFP4 experts · <strong>1, 2 or 4 cards</strong></li><li>GSQ-RCO-IQ2_S · <strong>1 card</strong></li></ul></td><td>DFlash-2</td><td>Deep</td></tr>
-            <tr><th scope="row"><a href="#speed-lfm">LFM2.5 24B-A2B and 2.6B</a><small>Chat</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td>Prompt lookup. The 24B-A2B can also use a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">DSpark draft</a> in the <code>bin/arcane</code> engine (v2.8 or newer)</td><td>Tuned</td></tr>
+            <tr><th scope="row"><a href="#speed-lfm">LFM2.5 24B-A2B and 2.6B</a><small>Chat</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td>Prompt lookup. The 24B-A2B can also use a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">DSpark draft</a> in the <code>bin/arcane</code> engine</td><td>Tuned</td></tr>
         </tbody>
       </table>
     </div>
     <p class="bench-note"><strong>Draft:</strong> a small helper that guesses the next words to speed up replies. <strong>Tuning:</strong> Deep models get the most speed work, Tuned ones have some GPU code of their own, and Runs means shared code only.</p>
     <details class="more-models" id="more-models">
-      <summary>9 more tested models</summary>
+      <summary>10 more tested models</summary>
       <table class="model-list" aria-label="More models tested with Arcane on Intel Arc Pro B70">
         <thead><tr><th scope="col">Model</th><th scope="col">Tested weights and cards</th><th scope="col">Draft</th><th scope="col">Tuning</th></tr></thead>
         <tbody>
+            <tr><th scope="row"><a href="downloads.html?model=gemma-e4b&amp;cards=1#configurator">Gemma 4 E4B</a><small>Chat, images, audio · Win11 1× B70 &amp; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/windows-344-native-http-smoke.md">Intel Xe1</a></small></th><td><ul><li>UD-Q8_K_XL, Q4_K_M · <strong>1 card</strong></li></ul></td><td>MTP</td><td>Runs</td></tr>
             <tr><th scope="row"><a href="#speeds">LFM3 1.7B</a><small>Small chat model</small></th><td><ul><li>NVFP4 · <strong>1 card</strong></li></ul></td><td>Prompt lookup</td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speeds">LFM2-VL 1.6B</a><small>Images, reading text in screenshots</small></th><td><ul><li>Q8_0 · <strong>1 card</strong></li></ul></td><td></td><td>Tuned</td></tr>
             <tr><th scope="row"><a href="#speed-gemma">Gemma 4 26B-A4B</a><small>Chat</small></th><td><ul><li>UD-Q8_K_XL · <strong>1 or 2 cards</strong></li></ul></td><td>MTP</td><td>Tuned</td></tr>
@@ -652,10 +680,10 @@ Style genome (duotone-hixffp):
       <ul>
         <li><strong>MiniMax-H3</strong> on four cards</li>
         <li><strong>DeepSeek V4.1 Flash 1214</strong> in UD-IQ1_S, UD-IQ1_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 and AD-IQ1_M</li>
-        <li><strong>Gemma 4 26B-A4B</strong> on four cards, and Google’s own <strong>Gemma 4 E4B</strong> files</li>
+        <li><strong>Gemma 4 26B-A4B</strong> on four cards</li>
         <li><strong>Qwen3.8 27B</strong> UD-IQ4_XS, <strong>LFM2.5 24B-A2B</strong> and <strong>8B-A1B</strong> Q4_K_M, <strong>LFM3 1.7B</strong> Q8_0, <strong>MiniCPM5 2B</strong> Q8_0</li>
         <li>Other <strong>Llama, Qwen2, Qwen3, Qwen3 MoE and Phi-3</strong> GGUF files</li>
-        <li><strong>Arc Pro B60 and B50</strong> cards, which we have only simulated</li>
+        <li><strong>Arc B580, Pro B50, Pro B60 and B65 Super</strong> cards — cross-compiled, awaiting community silicon receipts (<a href="learn/intel-b580-b50-b60-testing.html">how to test</a>)</li>
       </ul>
     </details>
     <div class="section-actions">
@@ -677,7 +705,7 @@ Style genome (duotone-hixffp):
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
 b70 run lfm3-1.7b</pre></div>
-        <p class="install-note">This starts a chat with a small 1.2 GiB model on Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.10<!-- ARCANE_LIVE_DATA:END -->. For a bigger one, try <code>b70 run inkling-2-mini</code>.</p>
+        <p class="install-note">This starts a chat with a small 1.2 GiB model on Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END -->. For a bigger one, try <code>b70 run inkling-2-mini</code>.</p>
         <div class="install-links">
           <a href="downloads.html#cli-install">More commands &amp; local API &rarr;</a>
           <a href="downloads.html#universal-release">Get the files by hand &rarr;</a>
@@ -742,6 +770,36 @@ b70 run lfm3-1.7b</pre></div>
           <li>A shared server for many people</li>
         </ul>
         <div class="tier-link"><a href="downloads.html#release-v21-results">DeepSeek on 1 to 6 cards &rarr;</a></div>
+      </article>
+    </div>
+    <h3 id="new-guides" style="margin:32px 0 12px;">New step-by-step guides</h3>
+    <div class="tier-grid">
+      <article class="tier-card">
+        <p class="eyebrow">Windows 11 · Zero Python</p>
+        <h3>Quick start &amp; Ajax-9B</h3>
+        <ul>
+          <li><a href="learn/windows-quickstart-ui.html"><strong>Windows 11 quick start &amp; /ui</strong></a> — <code>bmg_g31</code>/<code>bmg_g21</code> + overlay</li>
+          <li><a href="learn/windows-ajax-9b-odysseus.html"><strong>Ajax-9B &amp; Odysseus</strong></a> — mandatory <code>--lora</code>, vision &amp; Docker</li>
+        </ul>
+        <div class="tier-link"><a href="learn/windows-quickstart-ui.html">Open Win11 guide &rarr;</a></div>
+      </article>
+      <article class="tier-card">
+        <p class="eyebrow">1080p Omni · Agents</p>
+        <h3>MiniCPM-o 5.5 &amp; tools</h3>
+        <ul>
+          <li><a href="learn/minicpm-o-55-omni.html"><strong>MiniCPM-o 5.5 live omni</strong></a> — <code>5.12 FPS</code> Bal / <code>2.72 FPS</code> LL &amp; WebSocket</li>
+          <li><a href="learn/connect-agents-and-ssn.html"><strong>Coding agents &amp; SSN</strong></a> — Claude Code, Codex CLI, OpenCode &amp; OBS</li>
+        </ul>
+        <div class="tier-link"><a href="learn/minicpm-o-55-omni.html">Open live omni guide &rarr;</a></div>
+      </article>
+      <article class="tier-card">
+        <p class="eyebrow">Experimental · Community</p>
+        <h3>Hybrid GPUs &amp; B580–B65</h3>
+        <ul>
+          <li><a href="learn/hybrid-multi-gpu-p2p.html"><strong>Hybrid pooling &amp; P2P</strong></a> — B70 + AMD OpenCL &amp; <code>ninja-p2p</code></li>
+          <li><a href="learn/intel-b580-b50-b60-testing.html"><strong>Test B580 / B50 / B60</strong></a> — no-PII diagnostic kit for receipts</li>
+        </ul>
+        <div class="tier-link"><a href="learn.html">Browse all Learn guides &rarr;</a></div>
       </article>
     </div>
   </div>
@@ -997,7 +1055,7 @@ b70 run lfm3-1.7b</pre></div>
         <p class="bench-note">Lossless, one chat, full 16-bit KV, average of five prompts. The draft works in the engine itself (<code>bin/arcane</code>), not in <code>b70</code> yet. This speed needs <code>B70_LFM3_DSPARK_PMIN=0.35</code>, and without it the draft reached 156. At 16K, no draft is faster. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Test details</a></p>
       </article>
       <article class="speed-card" id="speed-nemochonk">
-        <header><h3>NemoChonk Nano 95B-A7B Preview</h3><span>1 B70</span></header>
+        <header><h3>Mistral 5 Nano (NemoChonk 95B)</h3><span>1 B70</span></header>
         <p class="bench-spec">UD-Q4_K_XL weights, MTP draft, about 45 GiB of system RAM</p>
         <div class="speed-panels one">
           <div>
@@ -1023,9 +1081,25 @@ b70 run lfm3-1.7b</pre></div>
           <div>
             <h4>LTX 2.5 <small>4 B70s</small></h4>
             <p class="arrival"><strong>5.03</strong> s</p>
-            <p class="bench-note">A six-second clip at 256×256, tested with the v2.8 release. ComfyUI took 5.24 s on the same cards. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">Test details</a></p>
+            <p class="bench-note">A six-second clip at 256×256, tested on Dec 29 (archive v2.8 receipt). ComfyUI took 5.24 s on the same cards. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">Test details</a></p>
           </div>
         </div>
+      </article>
+      <article class="speed-card" id="speed-wide-splitk">
+        <header><h3>Wave 5 · Wide Split-K GQA</h3><span>main <code>6db478aa61</code></span></header>
+        <p class="bench-spec">Multi-user Balanced attention speedup (Lossless keeps FP32-accum path)</p>
+        <div class="speed-panels one">
+          <div>
+            <h4>Kernel &amp; E2E gains <small>1× B70</small></h4>
+            <ul class="bars">
+              <li class="ll"><span>E4B 4×32.5K FP16</span><b>12.02×</b><i style="--v:100.0%"></i></li>
+              <li class="ll"><span>E4B 4×7.9K FP16</span><b>11.72×</b><i style="--v:97.5%"></i></li>
+              <li class="ll"><span>Q3-8B 4×7.9K FP16</span><b>3.56×</b><i style="--v:29.6%"></i></li>
+              <li class="ll"><span>Q3-8B 4×7.9K Q8</span><b>3.54×</b><i style="--v:29.4%"></i></li>
+            </ul>
+          </div>
+        </div>
+        <p class="bench-note"><strong>222/222 PASS</strong>, <code>0</code> spills. End-to-end <code>Qwen3-4B-Q4_K_M</code> Balanced 4-slot: <strong>338.90</strong> vs 311.42 agg tok/s (<strong>+8.8%</strong>, <code>-1.04 ms/step</code>). Rollback: <code>ARC_WIDE_SPLITK=0</code>. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/r6-perf-wide-splitk-mtp-gate-steve-b70s.md">Wave 5 receipt</a></p>
       </article>
     </div>
     <p class="bench-note">Each chart has its own scale and prompts, so don’t compare one model’s bars with another’s. <a href="#speeds">Speeds for more models</a></p>
@@ -1111,17 +1185,17 @@ b70 run lfm3-1.7b</pre></div>
             <tr>
               <th scope="row">Qwen3.8 27B<br><small>Q4_K_M + MTP · 1 card</small></th>
               <td>Not measured</td>
-              <td><strong>50.5 Lossless</strong><br>67.9 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></small></td>
+              <td><strong>50.5 Lossless</strong><br>67.9 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></small></td>
             </tr>
             <tr>
               <th scope="row">GLM-4.7-Flash 30B-A3B<br><small>UD-Q4_K_XL, no draft · 1 card</small></th>
               <td>Not measured</td>
-              <td><strong>100.0 Lossless</strong><br>100.3 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></small></td>
+              <td><strong>100.0 Lossless</strong><br>100.3 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></small></td>
             </tr>
             <tr>
               <th scope="row">MiniCPM5 2B<br><small>Q4_K_M, no draft · 1 card</small></th>
               <td>Not measured</td>
-              <td><strong>179.0 Lossless</strong><br>173.2 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></small></td>
+              <td><strong>179.0 Lossless</strong><br>173.2 Balanced<br><small><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt (Dec 29 archive)</a></small></td>
             </tr>
             <tr>
               <th scope="row">DeepSeek-Coder-V2-Lite<br><small>Q4_K_M, no draft · 1 card</small></th>
@@ -1304,8 +1378,8 @@ b70 run lfm3-1.7b</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Versioned lab test · Wave 75M4R</strong>
-        <a href="docs/release-notes/arcane-v2.10-universal-release-receipts.json">Lab measurements</a>
+        <strong>Versioned lab test · Wave 8D</strong>
+        <a href="docs/release-notes/arcane-v2.11-universal-release-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -2347,7 +2421,7 @@ b70 run lfm3-1.7b</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.10 · Wave-75M4R · 2026-12-30 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.11 · Wave-8D · 2026-12-31 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 

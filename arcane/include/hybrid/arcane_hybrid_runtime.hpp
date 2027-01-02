@@ -222,6 +222,12 @@ public:
     }
 
     size_t plugin_count() const { return plugins_.size(); }
+    bool any_quarantined() const {
+        for (const auto& plugin : plugins_) {
+            if (plugin.library && plugin.library->quarantined) return true;
+        }
+        return false;
+    }
 
     const ArcBackendV1* table(size_t plugin_index) const {
         return plugin_index < plugins_.size() ? plugins_[plugin_index].table : nullptr;
@@ -264,7 +270,13 @@ public:
                 ed.global_id = result.size();
                 ArcDevice dev = 0;
                 ed.library = plugins_[p].library;
-                if (detail::create_handle(dev, t->open, i) != ARC_OK) {
+                ArcStatus open_st = detail::create_handle(dev, t->open, i);
+                if (open_st != ARC_OK) {
+                    if (open_st == ARC_DRIVER || open_st == ARC_TIMEOUT) {
+                        ed.library->quarantined = true;
+                        if (first_error.empty()) first_error = "device open failed for plugin " + std::to_string(p);
+                        break;
+                    }
                     if (first_error.empty()) first_error = "device open failed for plugin " + std::to_string(p);
                     continue;
                 }

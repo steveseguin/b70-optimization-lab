@@ -20,7 +20,7 @@ Covers:
      of d_out before the next batch overwrites/reallocates d_out.
   3. HiddenCapture::collect compact vs full chunk bit-identical (tokens, hidden) and
      mismatched-size rejection; prompt_tap_ready guard keeping cmd == "IS"; KP visual
-     append restricted to qwen35 / qwen35moe via serve_append_pictures_ok.
+     append restricted to the qwen35 family (qwen35 / qwen35moe / minicpmo5_5 / zyxt) via serve_append_pictures_ok.
 """
 from __future__ import annotations
 
@@ -809,10 +809,20 @@ COLLECT_PROBE_TEMPLATE = r"""
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 static int g_checks = 0;
 #define CHECK(cond) do { ++g_checks; if (!(cond)) { std::fprintf(stderr, "CHECK failed line %d: %s\n", __LINE__, #cond); std::exit(1); } } while (0)
+
+namespace b70 {
+constexpr bool is_qwen35_alias_arch(std::string_view arch) noexcept {
+    return arch == "minicpmo5_5" || arch == "zyxt";
+}
+constexpr bool is_qwen35_family_arch(std::string_view arch) noexcept {
+    return arch == "qwen35" || arch == "qwen35moe" || is_qwen35_alias_arch(arch);
+}
+}
 
 constexpr size_t tts_max_rows = 4096;
 constexpr int32_t tts_text_vocab = 248144;
@@ -963,12 +973,12 @@ int main() {
     expect_mismatch_throw({248144, 248145, 248146, 248147}, std::vector<float>(W), W);  // 1 row when 0 or 4 expected
     expect_mismatch_throw({}, std::vector<float>(W), W);             // n=0 expects 0 floats only
 
-    // serve_append_pictures_ok: visual KP append scoped strictly to qwen35 / qwen35moe.
-    for (const char* arch : {"qwen35", "qwen35moe"}) {
+    // serve_append_pictures_ok: visual KP append scoped to the qwen35 family via b70::is_qwen35_family_arch.
+    for (const char* arch : {"qwen35", "qwen35moe", "minicpmo5_5", "zyxt"}) {
         FakeEngine e{{arch}};
         CHECK(serve_append_pictures_ok(e));
     }
-    for (const char* arch : {"muse-glimmer", "gemma4", "llama", "qwen2", "lfm2", "minicpm5", "qwen35moe-other"}) {
+    for (const char* arch : {"muse-glimmer", "gemma4", "llama", "qwen2", "lfm2", "minicpm5", "qwen3", "qwen35moe-other"}) {
         FakeEngine e{{arch}};
         CHECK(!serve_append_pictures_ok(e));
     }
@@ -1489,13 +1499,13 @@ class TestW75M5LContractsCpu(unittest.TestCase):
         preserved = re.findall(r'cmd != "([A-Z]+)"', guard)
         self.assertEqual(preserved, ["DUMP", "I", "IS", "A", "D", "E"])
 
-        # KP visual append must be scoped by serve_append_pictures_ok (qwen35 / qwen35moe) OR text-only tail.
+        # KP visual append must be scoped by serve_append_pictures_ok (qwen35 family) OR text-only tail.
         kp_fn = extract_block(eclean, r"static bool serve_append_pictures_ok\(const Engine& eng\)")
         kp_fn_norm = norm_ws(kp_fn)
         self.assertEqual(
             kp_fn_norm,
-            'static bool serve_append_pictures_ok(const Engine& eng) { return eng.cfg.arch == "qwen35" || '
-            'eng.cfg.arch == "qwen35moe"; }',
+            'static bool serve_append_pictures_ok(const Engine& eng) { '
+            'return b70::is_qwen35_family_arch(eng.cfg.arch); }',
         )
         kp_start = eclean.index('} else if (cmd == "F" || cmd == "KP") {')
         kp_end = eclean.index("if (!reused)", kp_start)

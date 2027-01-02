@@ -128,6 +128,13 @@ struct NativeInklingEngine::Impl {
     ink_state::State held;   // serving: the --cache-load file, consulted for every fresh prompt
     ink_state::Snapshot<Inkling2Graph> snap;
     bool snapshots = false;   // serving: keep the state after each prompt (INK_SNAP=0: off)
+    ink_state::SameSlot same_slot;   // #819 (INK_SAME_SLOT=1): instead of snap where that exceeds INK_SNAP_MAX_MB
+
+    // The body of NativeInklingEngine::try_prefill_keep_prefix (KP, before any reset). True: toks were read on the live
+    // KV planes, going back to the kept same-slot prefix and evaluating only what follows it; next_tok, cur_pos and
+    // last_prefill are as after prefill(). False: nothing changed, and the caller resets and calls prefill(). An error
+    // after the restore began leaves the graph unusable until reset(), as a failed prefill() does.
+    static bool try_prefill_keep_prefix(NativeInklingEngine& e, const std::vector<int32_t>& toks, int32_t& next_tok);
 };
 
 NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vector<int>& card_list, int ctx_limit,
@@ -143,9 +150,11 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
         // Rows past the unpadded vocabulary are head padding, never tokens.
         if (auto it = gguf.meta_i.find("inkling2.vocab_size_unpadded"); it != gguf.meta_i.end())
             cfg.vocab_size = static_cast<int>(it->second);
-        // Both architecture names keep their keys under "inkling2." (the graphs read inkling2.context_length);
-        // the generic reader looks under the architecture's own prefix, which the inkling2_loop alias lacks.
-        if (auto it = gguf.meta_i.find("inkling2.context_length"); it != gguf.meta_i.end() && it->second > 0)
+        // The context length is under "inkling2_loop." (matching Inkling2Graph) or "inkling2.".
+        // The generic reader looks under the architecture's own prefix only; fall back if missing or <= 0.
+        auto it = gguf.meta_i.find("inkling2_loop.context_length");
+        if (it == gguf.meta_i.end() || it->second <= 0) it = gguf.meta_i.find("inkling2.context_length");
+        if (it != gguf.meta_i.end() && it->second > 0)
             cfg.max_ctx_train = static_cast<int>(std::min<int64_t>(it->second, std::numeric_limits<int>::max()));
     }
     max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -212,6 +221,11 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
                                  "lossless; picture rows are not bit-exact\n");
         impl->cache_save_path = cache_save;
         impl->snapshots = serve_mode && impl->snap.on;
+        impl->same_slot.mode = static_cast<int>(mode);
+        if (impl->same_slot.on && (!impl->snapshots || g->tp_world() > 1)) {
+            impl->same_slot.on = false;
+            std::fprintf(stderr, "[b70_engine] INK_SAME_SLOT ignored: it needs --serve on one card with INK_SNAP on\n");
+        }
         // A saved or snapshotted state carries the drafter's context (its taps), kept from position 0. (A restore
         // injects a file's taps whether or not this ring is kept.)
         if (g->supports_mtp() && (impl->snapshots || !cache_save.empty())) g->keep_draft_context();
@@ -317,6 +331,7 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     auto* g = ink(graph);
     const PrefillTapRingGuard ring(g);
     const bool fresh = g && g->current_pos() == 0;
+    if (fresh) ink_state::drop_same_slot(*impl);   // the reset released the planes it was bound to
     using clock = std::chrono::steady_clock;
     const auto ms_since = [](clock::time_point t) {
         return std::chrono::duration<double, std::milli>(clock::now() - t).count();
@@ -380,26 +395,10 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
         impl->cache_save_path.clear();   // after the first prompt only
     }
     // Serving: the state after a prompt read from position 0, for a later request that starts with it. Prompts of
-    // at least INK_SNAP_MIN (16) tokens whose retained copy (exact state bytes), with the held cache file, stays
-    // within INK_SNAP_MAX_MB (1024) of host memory.
-    if (use_prefix_state && impl->snapshots && done < toks.size() && toks.size() >= size_t(std::max(1, env_int("INK_SNAP_MIN", 16)))) {
-        const size_t want = g->capture_bytes(), kept = impl->held.held() ? impl->held.bytes() : 0;
-        const size_t cap = size_t(std::max(1, env_int("INK_SNAP_MAX_MB", 1024))) << 20;
-        if (want <= cap && kept <= cap - want) {
-            const auto t = clock::now();
-            // The file save above captured the exact same committed prompt state.
-            const bool captured = impl->snap.try_take(*g, toks, saved ? &*saved : nullptr);
-            const double take_ms = ms_since(t);
-            last_prefill.keep_ms += take_ms;
-            if (!captured) return next_tok;
-            std::fprintf(stderr, "[b70_engine] snapshot: %zu positions kept (%.1f MiB, %.3f s)\n", toks.size(),
-                         double(impl->snap.st.bytes()) / double(1u << 20), take_ms / 1e3);
-        } else {
-            ++impl->snap.skipped;
-            std::fprintf(stderr, "[b70_engine] snapshot: %zu positions not kept (%.1f MiB%s exceeds INK_SNAP_MAX_MB)\n",
-                         toks.size(), double(want) / double(1u << 20), kept ? " with the held cache file" : "");
-        }
-    }
+    // at least INK_SNAP_MIN (16) tokens.
+    // The file save above captured the exact same committed prompt state.
+    if (use_prefix_state && impl->snapshots && done < toks.size() && toks.size() >= size_t(std::max(1, env_int("INK_SNAP_MIN", 16))))
+        ink_state::keep_prompt_state(*impl, *g, toks, saved ? &*saved : nullptr, last_prefill.keep_ms);
     return next_tok;
 }
 
@@ -420,6 +419,44 @@ int32_t NativeInklingEngine::feed(const std::vector<int32_t>& toks, size_t from)
         off += static_cast<size_t>(chunk);
     }
     return next_tok;
+}
+
+bool NativeInklingEngine::Impl::try_prefill_keep_prefix(NativeInklingEngine& e, const std::vector<int32_t>& toks,
+                                                        int32_t& next_tok) {
+    auto* g = ink(e.graph);
+    auto& k = *e.impl;
+    if (!g || toks.empty() || toks.size() > static_cast<size_t>(e.max_ctx) || e.cur_pos != g->current_pos()) return false;
+    if (const auto miss = ink_state::same_slot_probe(k, *g, toks); miss != ink_state::SameSlotMiss::none) {
+        if (k.same_slot.st.held())
+            std::fprintf(stderr, "[b70_engine] same-slot: not used (%s)\n", ink_state::same_slot_miss_name(miss));
+        return false;
+    }
+    e.last_prefill = {};
+    const auto t = std::chrono::steady_clock::now();
+    const size_t done = k.same_slot.st.prefix_len;
+    int32_t next = g->restore_same_slot_on_live_kv(k.same_slot.st, toks, k.same_slot.mode);
+    e.graph->sampling_history.clear();   // as reset() does
+    e.cur_pos = g->current_pos();
+    e.last_prefill.restored = done;
+    e.last_prefill.restore_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    ++k.same_slot.hits;
+    std::fprintf(stderr, "[b70_engine] same-slot: %zu of %zu prompt positions reused in place, restored in %.3f s\n",
+                 done, toks.size(), e.last_prefill.restore_ms / 1e3);
+    if (done < toks.size()) {
+        next = e.feed(toks, done);
+        e.cur_pos = g->current_pos();
+        e.last_prefill.evaluated = e.cur_pos >= static_cast<int>(done) ? static_cast<size_t>(e.cur_pos) - done : 0;
+        if (!g->last_prefill_cancelled() && static_cast<size_t>(e.cur_pos) == toks.size() &&
+            toks.size() >= static_cast<size_t>(std::max(1, env_int("INK_SNAP_MIN", 16))))
+            ink_state::keep_prompt_state(k, *g, toks, nullptr, e.last_prefill.keep_ms);
+    }
+    next_tok = next;
+    return true;
+}
+
+bool NativeInklingEngine::try_prefill_keep_prefix(const std::vector<int32_t>& toks, int32_t& out_next_tok) {
+    return Impl::try_prefill_keep_prefix(*this, toks, out_next_tok);
 }
 
 std::string NativeInklingEngine::wide_request_error(const std::vector<int32_t>& tokens,

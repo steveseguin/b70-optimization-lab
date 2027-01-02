@@ -35,6 +35,11 @@ def cli_source():
     # Restore the full production block, including the early returns, for this test.
     src = (ARCANE / "tools/b70_engine.cpp").read_text()
     cli = host_source()
+    enc_pos = src.find("static std::vector<int32_t> encode_raw_prompt(")
+    if enc_pos >= 0 and "encode_raw_prompt(" not in cli:
+        enc_end = src.index("\n}\n", enc_pos) + 3
+        main_pos = cli.index("int main(")
+        cli = cli[:main_pos] + src[enc_pos:enc_end] + "\n" + cli[main_pos:]
     start = cli.index('if (const char* ta = std::getenv("TEST_DETECTED_ARCH")')
     dispatch = cli.index("const std::string cards_joined", start)
     end = src.index("std::string cards_joined;", src.index("if (tokenize_only) {"))

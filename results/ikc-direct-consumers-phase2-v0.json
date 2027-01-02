@@ -20,7 +20,7 @@
       "nemochonk"
     ],
     "kernel_header_root": "arcane/include/kernels",
-    "kernel_headers_scanned": 69,
+    "kernel_headers_scanned": 70,
     "registry_headers_included": true,
     "registry_header_count": 2,
     "registry_note": "All .hpp files under the kernel include root are scanned, including registry/ layout headers. Per-row is_registry_layout_header flags and summary.non_registry_* fields separate them.",
@@ -46,14 +46,14 @@
     "has_g0_manifest_rule": "True when any discovered *_g0_manifest.json names this header in header/headers or references a layout_id whose registry header equals this header; g0_manifests lists their repository-relative paths."
   },
   "summary": {
-    "total_headers": 69,
-    "non_registry_headers": 67,
-    "g3_eligible_headers": 19,
-    "non_registry_g3_eligible_headers": 18,
+    "total_headers": 70,
+    "non_registry_headers": 68,
+    "g3_eligible_headers": 20,
+    "non_registry_g3_eligible_headers": 19,
     "headers_with_g0_manifest": 17,
     "non_registry_headers_with_g0_manifest": 15,
     "g3_eligible_and_g0_headers": 11,
-    "g3_eligible_without_g0_headers": 8
+    "g3_eligible_without_g0_headers": 9
   },
   "headers": [
     {
@@ -371,7 +371,7 @@
       "direct_symbol_count": 5,
       "matched_symbol_count_by_family": {
         "muse_glimmer": 3,
-        "gemma4": 3,
+        "gemma4": 4,
         "qwen35": 3,
         "lfm3": 6,
         "dense": 3
@@ -435,6 +435,34 @@
       ]
     },
     {
+      "header_id": "2a2e4b5743cbb4ec",
+      "header": "arcane/include/kernels/attention/xe2_wide_splitk_gqa.hpp",
+      "header_path_sha256": "2a2e4b5743cbb4ec7ecca94ee220922279c6a00365c55e31aff6cb33f44091aa",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "gemma4",
+        "dense"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "gemma4",
+        "dense"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "gemma4",
+        "dense"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "gemma4": 2,
+        "dense": 2
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
       "header_id": "71b9dd741ed93a8d",
       "header": "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp",
       "header_path_sha256": "71b9dd741ed93a8d10b4d069dd5978c43973db301faa1f3263131fa11815a381",
@@ -467,7 +495,7 @@
         "qwen4": 4,
         "muse_glimmer": 2,
         "deepseek41": 8,
-        "qwen35": 6,
+        "qwen35": 7,
         "mla_moe": 4
       },
       "g3_eligible": true,

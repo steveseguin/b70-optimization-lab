@@ -32,6 +32,7 @@
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_f32_smalln.hpp"
 #include "xe2_gemma4_moe_esimd.hpp"
+#include "xe2_wide_splitk_gqa.hpp"
 #endif
 #include "xe2_ops.hpp"
 #include "gemma4_swa_rope_table.hpp"
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -425,6 +427,10 @@ public:
 #ifndef B70_XE_LPG
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
 #endif
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+    // Wide batches (serve W, WCB): split-K attention. ARC_WIDE_SPLITK=0 restores launch_gqa_attn_wide_impl / the ring kernel.
+    const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);
+#endif
     bool fuse_shared_kv_norm = false;
     bool has_moe = false;
     bool has_ple = false;
@@ -504,6 +510,9 @@ public:
         sycl::float2* d_swa_rope_table = nullptr;
         float* d_attn = nullptr;
         b70::GqaSplitKWorkspace gqa_splitk_ws;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+        b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+#endif
         float* d_gate = nullptr;
         float* d_up = nullptr;
         float* d_act = nullptr;
@@ -578,6 +587,9 @@ public:
     sycl::float2* d_swa_rope_table = nullptr;
     float* d_attn = nullptr;
     b70::GqaSplitKWorkspace gqa_splitk_ws;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+    b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+#endif
     float* d_gate = nullptr;
     float* d_up = nullptr;
     float* d_act = nullptr;
@@ -618,6 +630,9 @@ public:
         has_ple = (cfg.n_embd_per_layer > 0);
         has_moe = (cfg.expert_count > 0);
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (ctx_limit > cfg.max_ctx_train) {
+            std::fprintf(stderr, "[Gemma4] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
+        }
         max_ctx = slot_ctx;
         tp = static_cast<int>(devs.size());
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -1236,6 +1251,7 @@ public:
         cur_pos = 0;
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+        std::fill(slot_mtp_h_valid_.begin(), slot_mtp_h_valid_.end(), uint8_t{0});
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         wide_slot_len.fill(0);
@@ -1428,9 +1444,13 @@ public:
             sync_hc_checks(*this);
             if (!hc_swa_logged) {
                 hc_swa_logged = true;
-                std::fprintf(stderr,
-                             "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active (the default; "
-                             "B70_GEMMA4_SWA_KV_RING=0 brings it back)\n");
+                // self keeps this method self-contained when CPU tests extract it without kWideSlotApi.
+                const auto ring_is_default = [](const auto& self) {
+                    if constexpr (requires { self.kWideSlotApi; }) return (self.kWideSlotApi && self.tp == 1) || self.wide_slots == 1;
+                    else return self.wide_slots == 1;
+                };
+                std::fprintf(stderr, "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active%s\n",
+                             ring_is_default(*this) ? " (the default; B70_GEMMA4_SWA_KV_RING=0 brings it back)" : "");
             }
             return;
         }
@@ -1449,12 +1469,41 @@ public:
         }
     }
     bool supports_host_prefill() const override { return vision_ || hc.active(hc_wide_slots()); }
+    int supports_host_cache() const override { return hc.active(hc_wide_slots()) && !swa_ring_.active ? 1 : 0; }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank != 0 || vmm_groups.empty()) return 0;
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(slot_ctx, 256)));
+        size_t total = 0;
+        for (const auto& [row, group] : vmm_groups) {
+            if (!group.pool || group.owners.empty()) continue;
+            const size_t page = group.pool->page_size();
+            if (row > std::numeric_limits<size_t>::max() / rows) return std::numeric_limits<size_t>::max();
+            const size_t raw_plane = row * rows;
+            const size_t plane_bytes = page > 0
+                ? (raw_plane > std::numeric_limits<size_t>::max() - (page - 1)
+                       ? std::numeric_limits<size_t>::max()
+                       : ((raw_plane + page - 1) / page) * page)
+                : raw_plane;
+            const size_t n_planes = group.owners.size() * 2;
+            if (n_planes > 0 && plane_bytes > std::numeric_limits<size_t>::max() / n_planes)
+                return std::numeric_limits<size_t>::max();
+            const size_t grp_bytes = plane_bytes * n_planes;
+            if (grp_bytes > std::numeric_limits<size_t>::max() - total) return std::numeric_limits<size_t>::max();
+            total += grp_bytes;
+        }
+        return total;
+#else
+        return 0;
+#endif
+    }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
 #ifndef B70_XE_LPG
         // A full prefix hit warms mtp_->d_h from hc_term_h_ when cached; otherwise the first generation step
         // runs plain (that step captures h). forward_chunk re-validates it otherwise.
         mtp_h_valid_ = false;
+        drop_slot_mtp_h(0);
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         hc.last = {};
@@ -1510,6 +1559,7 @@ public:
                                 dev.q.memcpy(mtp_->d_h, term_h->data(), h_bytes);
                             });
                             mtp_h_valid_ = true;
+                            share_serial_mtp_h();
                         }
 #endif
                         if (!cancel_requested()) prompt_guard.commit(n);
@@ -1535,6 +1585,7 @@ public:
                     if (mtp_) {
                         dev.q.memcpy(mtp_->d_h, d_norm, h_bytes);
                         mtp_h_valid_ = true;
+                        share_serial_mtp_h();
                     }
 #endif
                     const int32_t tok = score_and_sample_from_d_norm();
@@ -1693,6 +1744,9 @@ public:
         wide_slot_len[0] = 0;
         wide_slot_floor[0] = 0;
         slot_prefix_[0].forget();   // the single sequence has a history of its own, hc.hist
+#ifndef B70_XE_LPG
+        drop_slot_mtp_h(0);
+#endif
         ensure_vmm_kv(0, pos);
     }
     void hc_after_restore(int pos) {
@@ -1826,12 +1880,18 @@ public:
         }
     }
 
-    size_t total_vram_bytes() const override {
+    size_t vmm_physical_bytes() const {
         size_t bytes = 0;
-        for (const auto& d : devs) bytes += d.total_vram_bytes;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         for (const auto& entry : vmm_groups) bytes += entry.second.pool->total_physical_allocated_bytes();
 #endif
+        return bytes;
+    }
+
+    size_t total_vram_bytes() const override {
+        size_t bytes = 0;
+        for (const auto& d : devs) bytes += d.total_vram_bytes;
+        bytes += vmm_physical_bytes();
         return bytes;
     }
     bool supports_wide_batch() const override { return tp == 1; }
@@ -1898,6 +1958,7 @@ private:
         hc.on_tokens(hc_wide_slots(), tokens, M);
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+        drop_slot_mtp_h(0);
 #endif
         if (!compute_logits) return -1;
 
@@ -1918,6 +1979,7 @@ private:
             // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
             q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
             mtp_h_valid_ = true;
+            share_serial_mtp_h();
         }
 #endif
         return score_and_sample_from_d_norm();
@@ -1968,6 +2030,12 @@ public:
         // the MTP verify pass. By row count, B >= 4 moves the MoE gate/up of a layer with a Q5_0 down-projection to XMX,
         // and B >= 2 groups the experts of the other layers: both round differently and can flip a greedy token.
         const ::b70::VerifyScope serial_rows(B > 1 && B <= ::b70::kVerifyChunkMax);
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+        if (wide_dma_guarded_) {
+            // Caller already staged inputs in h_wide_mtp_{tok,slot,pos}_; pass those guarded buffers, not stack copies.
+            run_layers(tokens, slots, pos_arr, B, true);
+        } else
+#endif
         run_layers(saved_tok.data(), saved_slots.data(), saved_pos.data(), B, true);
 
         auto& q = dev.q;
@@ -1980,6 +2048,13 @@ public:
             return;
         }
         launch_rmsnorm(q, d_x, output_norm, d_norm, B, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
+        std::array<int, MAX_WIDE_BATCH> h_slot{}, h_row{};
+        int n_h = 0;
+        for (int b = 0; b < B; ++b)
+            if (!needs_logits || needs_logits[b]) { h_slot[n_h] = saved_slots[b]; h_row[n_h++] = b; }
+        copy_slot_mtp_h(d_norm, h_slot.data(), h_row.data(), n_h);
+#endif
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
             project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
@@ -1998,6 +2073,9 @@ public:
         for (int b = 0; needs_logits && b < B; ++b)
             if (!needs_logits[b]) out_next_tokens[b] = -1;
         for (int b = 0; b < B; ++b) note_wide_row(saved_slots[b], saved_pos[b], saved_tok[b]);
+#ifndef B70_XE_LPG
+        publish_slot_mtp_h(h_slot.data(), n_h);
+#endif
         cur_pos = wide_slot_len[0];
     }
 
@@ -2029,12 +2107,19 @@ public:
             run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
             if (compute_logits) {
                 launch_rmsnorm(dev.q, d_x + static_cast<size_t>(M - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
+                const int h_row = 0;
+                copy_slot_mtp_h(d_norm, &slot, &h_row, 1);
+#endif
                 next = score_and_sample_from_d_norm();
             } else {
                 dev.q.wait_and_throw();
             }
         }
         wide_slot_len[slot] = pos0 + M;
+#ifndef B70_XE_LPG
+        if (compute_logits) publish_slot_mtp_h(&slot, 1);
+#endif
         cur_pos = wide_slot_len[0];
         // The snapshots take a SlotView of their own, and two of them would shift the pointers twice: only from here on.
         wide_prefix::end_chunk(*this, slot, pos0, tokens, M, compute_logits, next);
@@ -2117,12 +2202,20 @@ public:
                 if (!items[i].compute_logits) continue;
                 launch_rmsnorm(dev.q, d_x + static_cast<size_t>(end_row[i] - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd,
                                cfg.rms_eps);
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+                const int h_row = 0;
+                copy_slot_mtp_h(d_norm, &items[i].slot, &h_row, 1);
+#endif
                 staged_next[static_cast<size_t>(i)] = score_and_sample_from_d_norm();   // waits: d_norm and d_logits are free for the next item
                 scored = true;
             }
             if (!scored) dev.q.wait_and_throw();
         }
         for (int i = 0; i < n_items; ++i) wide_slot_len[items[i].slot] = items[i].pos0 + items[i].count;
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+        for (int i = 0; i < n_items; ++i)
+            if (items[i].compute_logits) publish_slot_mtp_h(&items[i].slot, 1);
+#endif
         cur_pos = wide_slot_len[0];
         // Every slot has its length before the first snapshot is taken: a SlotView resets cur_pos from slot 0.
         // Publish out_next only after all reads of items[]/tokens[] complete (safe even if out_next aliases inputs).
@@ -2202,6 +2295,14 @@ public:
             if (dst_slots[i] == 0) sampling_history.clear();
         }
         fork_kv::launch(dev.q, plan, src_slot, dst_slots, n_dst, d_x);
+        // The source's hidden row is that of its last position: a shorter fork starts without one.
+        // Copy before committing lengths so a throwing copy leaves the rewound destination consistent (P2-7).
+        const bool copy_h = slot_mtp_h_ready(src_slot, n_pos);
+        if (copy_h) {
+            std::array<int, MAX_WIDE_BATCH> h_row{};
+            std::fill_n(h_row.begin(), n_dst, src_slot);
+            copy_slot_mtp_h(d_wide_mtp_h, dst_slots, h_row.data(), n_dst);
+        }
         for (int i = 0; i < n_dst; ++i) {
             wide_slot_len[dst_slots[i]] = n_pos;
             wide_slot_floor[dst_slots[i]] = floor;
@@ -2212,6 +2313,7 @@ public:
             }
             slot_prefix_[static_cast<size_t>(dst_slots[i])].copy_from(slot_prefix_[static_cast<size_t>(src_slot)], n_pos);
         }
+        if (copy_h) publish_slot_mtp_h(dst_slots, n_dst);
         cur_pos = wide_slot_len[0];
         return true;
 #else
@@ -2343,10 +2445,13 @@ public:
         if (max_new > 0) out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
     }
 #else
-    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). It drafts for the serial sequence, slot 0;
-    // W, WN, WC and WCB run the target alone on any slot and drop mtp_h_valid_. The drafter reads the target's last SWA and
-    // last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV). That holds on the SWA ring too: the
-    // rejected rows lie less than one verify batch (<= 5 rows) past cur_pos, and the ring has 256 rows to spare.
+    // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). decode_step_mtp() drafts for the serial
+    // sequence, slot 0, and forward_wide_batch_mtp() for several slots at once (B70_GEMMA4_WIDE_MTP=0 turns that off).
+    // The drafter starts from the target's hidden row of a slot's last position: mtp_->d_h (mtp_h_valid_) on the serial path,
+    // row `slot` of d_wide_mtp_h (slot_mtp_h_valid_) on the wide one. Whatever writes a slot refreshes or drops its row.
+    // The drafter reads the target's last SWA and last full-attention K/V, so rollback of rejected drafts is just the slot's
+    // length (pure KV). That holds on the SWA ring too: the rejected rows lie less than one verify run (<= 5 rows) past it,
+    // and the ring has 256 rows to spare.
     void attach_mtp(const std::string& path, int k) {
         if (k < 0 || k > kMaxMtpDraft)
             throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
@@ -2408,6 +2513,71 @@ public:
                      mtp_k_, path.c_str(), mtp_->n_embd, mtp_->n_heads, mtp_->n_ff, cfg.n_layers - 2, cfg.n_layers - 1,
                      mtp_->swa_ring_cap, wide_slots, static_cast<double>(total_vram_bytes()) / (1024.0 * 1024.0 * 1024.0), tp,
                      mtp_->layout_summary().c_str());
+        if (tp == 1 && wide_slots > 1) init_wide_mtp();
+    }
+    // Per-slot hidden rows and the batched drafter's scratch: all of it or, without room, nothing. Then only the serial path drafts.
+    void init_wide_mtp() {
+        std::string why = wide_mtp_max_batch_ <= 0 ? "B70_GEMMA4_WIDE_MTP_MAX_BATCH=0" : "B70_GEMMA4_WIDE_MTP=0";
+        if (wide_mtp_enabled_ && wide_mtp_max_batch_ > 0) {
+            const size_t h_floats = static_cast<size_t>(wide_slots) * static_cast<size_t>(cfg.n_embd);
+            const size_t bytes = mtp_->wide_scratch_bytes(wide_slots) + h_floats * sizeof(float) + MAX_PREFILL_CHUNK * sizeof(int32_t);
+            size_t slm = 0;   // the target's layers run on the drafter's attention kernel too
+            bool hd_ok = true;   // serial split-K also takes HD128, the wide kernels do not: other bits
+            bool swa_win_ok = true;   // SWA window < 2 collapses effective window to 0 on drafter/target (P1-4)
+            bool fd_conflict = false;   // serial M=1 takes FlashDecode on full-attn HD256 with n_heads/4 >= 32 and gqa%4==0 (P1-4)
+            for (const Layer& lw : layers) {
+                if (lw.head_dim == 256 || lw.head_dim == 512) slm = std::max(slm, gemma4_mtp_wide_attn_slm_bytes(lw.n_heads, lw.head_dim));
+                else hd_ok = false;
+                if (lw.is_swa && cfg.swa_window < 2) swa_win_ok = false;
+                if (lw.head_dim == 256 && !lw.is_swa && lw.n_kv_heads > 0 &&
+                    (lw.n_heads % lw.n_kv_heads) == 0 && ((lw.n_heads / lw.n_kv_heads) % 4) == 0 &&
+                    (lw.n_heads / 4) >= 32) {
+                    fd_conflict = true;
+                }
+            }
+            Gemma4WideAllocMark mark(dev);
+            if (!hd_ok) {
+                why = "unsupported target head_dim for wide split-K parity";
+            } else if (!swa_win_ok) {
+                why = "unsupported target SWA window < 2 for wide split-K parity";
+            } else if (fd_conflict) {
+                why = "unsupported target FlashDecode geometry for wide split-K parity";
+            } else if (slm > dev.local_mem_size()) {
+                why = "too little local memory";
+            } else if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, bytes)) {
+                why = "no room for " + std::to_string(bytes >> 20) + " MiB of scratch and hidden rows";
+            } else {
+                try {
+                    if (mtp_->init_wide(dev, wide_slots, slot_ctx, &why)) {
+                        h_wide_mtp_tok_ = std::make_shared<WideRowInts>();
+                        h_wide_mtp_slot_ = std::make_shared<WideRowInts>();
+                        h_wide_mtp_pos_ = std::make_shared<WideRowInts>();
+                        h_wide_mtp_p_ = std::make_shared<WideRowInts>();
+                        h_wide_mtp_target_ = std::make_shared<WideRowInts>();
+                        if (has_ple)
+                            h_wide_mtp_ple_ = std::make_shared<std::vector<float>>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ple_total_dim);
+                        slot_mtp_h_valid_.assign(static_cast<size_t>(wide_slots), 0);
+                        d_wide_mtp_p = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
+                        d_wide_mtp_h = dev.alloc_dev<float>(h_floats);
+                    }
+                } catch (const std::exception& e) {
+                    mark.rollback();
+                    mtp_->reset_wide();
+                    d_wide_mtp_h = nullptr;
+                    d_wide_mtp_p = nullptr;
+                    h_wide_mtp_tok_.reset();
+                    h_wide_mtp_slot_.reset();
+                    h_wide_mtp_pos_.reset();
+                    h_wide_mtp_p_.reset();
+                    h_wide_mtp_target_.reset();
+                    h_wide_mtp_ple_.reset();
+                    slot_mtp_h_valid_.clear();
+                    why = std::string("allocation failed: ") + e.what();
+                }
+            }
+        }
+        std::fprintf(stderr, "[Gemma4] MTP drafting for several slots at once (max_batch=%d): %s\n",
+                     wide_mtp_max_batch_, d_wide_mtp_h ? "on" : ("off (" + why + ")").c_str());
     }
     bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
     int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
@@ -2446,6 +2616,8 @@ public:
         int32_t toks[kMaxMtpDraft + 1];
         toks[0] = cur_tok;
         ProfStep prof_step(this, prof_decode_, 1);
+        mtp_h_valid_ = false;   // draft() overwrites mtp_->d_h: if this step fails, the next one starts without a hidden row
+        drop_slot_mtp_h(0);
         mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1, active_prof_);
         const int M = 1 + k;
 
@@ -2519,12 +2691,206 @@ public:
         q.memcpy(mtp_->d_h, d_norm + static_cast<size_t>(commit - 1) * cfg.n_embd,
                  static_cast<size_t>(cfg.n_embd) * sizeof(float));
         mtp_h_valid_ = true;
+        share_serial_mtp_h();
         if (out_drafted) *out_drafted = k;
         if (out_accepted) *out_accepted = commit - 1;
         ++mtp_req_steps_;
         mtp_req_drafted_ += k;
         mtp_req_accepted_ += commit - 1;
         mtp_req_tokens_ += commit;
+    }
+
+    static constexpr int kDefaultWideMtpMaxBatch = 2;
+    static int parse_wide_mtp_max_batch(const char* env) {
+        if (!env || !*env) return kDefaultWideMtpMaxBatch;
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(env, &end, 10);
+        if (errno == ERANGE || end == env || *end != '\0' || v < 0) {
+            std::fprintf(stderr, "[Gemma4] WARN: invalid B70_GEMMA4_WIDE_MTP_MAX_BATCH=\"%s\"; using default %d\n",
+                         env, kDefaultWideMtpMaxBatch);
+            return kDefaultWideMtpMaxBatch;
+        }
+        return static_cast<int>(std::min(v, static_cast<long>(MAX_WIDE_BATCH)));
+    }
+
+    // Serve `WM`: one speculative step for each of B slots. Row i feeds cur_tokens[i] at pos_arr[i] of slots[i], and
+    // out_tokens[i] gets its 1..min(max_new_arr[i], 1 + k_i) next tokens. All of them are the target's own argmax. Greedy, like W.
+    // A slot drafts k_i = 0 tokens (a plain row of W) until a scored pass has left its hidden row.
+    bool supports_wide_mtp() const override {
+        return tp == 1 && wide_slots > 1 && mtp_ != nullptr && mtp_k_ > 0 && wide_mtp_enabled_ && wide_mtp_max_batch_ > 0 &&
+               d_wide_mtp_h != nullptr;
+    }
+    void forward_wide_batch_mtp(const int32_t* cur_tokens, const int32_t* slots, const int32_t* pos_arr,
+                                const int32_t* max_new_arr, int B, std::vector<std::vector<int32_t>>& out_tokens,
+                                int* out_drafted = nullptr, int* out_accepted = nullptr) override {
+        // The whole request is checked before any slot changes.
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (!supports_wide_mtp()) throw std::logic_error("Gemma4 wide MTP is unavailable");
+        if (sampling_active() || json_active()) throw std::invalid_argument("Gemma4 wide MTP is greedy only");
+        if (!cur_tokens || !slots || !pos_arr || !max_new_arr) throw std::invalid_argument("Null Gemma4 wide MTP buffer");
+        if (B < 1 || B > wide_slots) throw std::invalid_argument("Invalid Gemma4 wide MTP batch size");
+        validate_token_ids(cur_tokens, B, cfg.vocab_size);
+        // 1 + k rows per slot in one pass: 64 slots draft 3 tokens each.
+        int k_cap = std::min({mtp_k_, kMaxMtpDraft, MAX_PREFILL_CHUNK / B - 1});
+        // Rejected rows must not reach the ring rows of the live window.
+        if (swa_ring_.active) k_cap = std::min(k_cap, std::max(0, swa_ring_.cap - swa_ring_.window));
+        // Lossless mode preserves serial-equivalent attention/MoE and guarded WM DMA buffers with drafting disabled.
+        if (B > wide_mtp_max_batch_ && quality_mode == QualityMode::Lossless) k_cap = 0;
+        std::array<bool, MAX_WIDE_BATCH> seen{};
+        std::array<int, MAX_WIDE_BATCH> slot_of{}, pos_of{}, budget{}, depth{}, row0{};
+        std::array<int32_t, MAX_WIDE_BATCH> d_slot{}, d_pos0{}, d_tok{}, d_item{};   // the slots that draft
+        int n_draft = 0, k_max = 0;
+        for (int i = 0; i < B; ++i) {
+            const int slot = slots[i], pos = pos_arr[i];
+            if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 wide MTP: slot out of range");
+            if (seen[slot]) throw std::invalid_argument("Gemma4 wide MTP: duplicate slot");
+            seen[slot] = true;
+            if (pos < 0 || pos >= slot_ctx || pos > wide_slot_len[slot])
+                throw std::out_of_range("Gemma4 wide MTP: position outside the slot's rows or the context");
+            if (max_new_arr[i] < 1) throw std::invalid_argument("Gemma4 wide MTP: max_new must be >= 1");
+            if (pos > 0 && !slot_pic_spans_[static_cast<size_t>(slot)].empty())
+                throw std::invalid_argument("Gemma4 wide MTP: slot " + std::to_string(slot) + " holds an image");
+            if (has_ple && static_cast<int64_t>(cur_tokens[i]) >= ple_n_rows)
+                throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
+            check_slot_floor(slot, pos);
+            slot_of[i] = slot;
+            pos_of[i] = pos;
+            budget[i] = max_new_arr[i];
+            if (pos > 0 && slot_mtp_h_ready(slot, pos)) depth[i] = std::min({k_cap, budget[i] - 1, slot_ctx - 1 - pos});
+            if (depth[i] > 0) {
+                d_slot[n_draft] = slot;
+                d_pos0[n_draft] = pos;
+                d_tok[n_draft] = cur_tokens[i];
+                d_item[n_draft++] = i;
+                k_max = std::max(k_max, depth[i]);
+            }
+        }
+        if (B > wide_mtp_max_batch_ && quality_mode != QualityMode::Lossless) {
+            // Plain W on purpose for Balanced/Speed: drafting needs serial_moe_rows_ = true (groups of 5 rows), which
+            // re-reads experts and loses to batched W above the crossover (171 vs 215 tok/s @ B=4, 148 vs 284 @ B=12).
+            // All H2D/D2H buffers use the shared WideHostDmaGuard-owned staging buffers (never unguarded stack memory).
+            std::vector<std::vector<int32_t>> staged_out(static_cast<size_t>(B), std::vector<int32_t>(1));
+            for (auto* h : {&h_wide_mtp_tok_, &h_wide_mtp_slot_, &h_wide_mtp_pos_, &h_wide_mtp_target_})
+                if (!*h) *h = std::make_shared<WideRowInts>();
+            const std::shared_ptr<WideRowInts> tok_ref = h_wide_mtp_tok_, slot_ref = h_wide_mtp_slot_, pos_ref = h_wide_mtp_pos_;
+            WideRowInts &row_tok = *tok_ref, &row_slot = *slot_ref, &row_pos = *pos_ref;
+            std::copy_n(cur_tokens, B, row_tok.data());
+            std::copy_n(slots, B, row_slot.data());
+            std::copy_n(pos_arr, B, row_pos.data());
+            WideRowInts& plain_next = *h_wide_mtp_target_;
+            struct GuardedDmaScope {
+                bool& on;
+                explicit GuardedDmaScope(bool& flag) : on(flag) { on = true; }
+                ~GuardedDmaScope() { on = false; }
+                GuardedDmaScope(const GuardedDmaScope&) = delete;
+                GuardedDmaScope& operator=(const GuardedDmaScope&) = delete;
+            } guarded_dma(wide_dma_guarded_);
+            WideHostDmaGuard next_guard(dev.q, h_wide_mtp_target_, dev.quarantine_ctx_id);
+            forward_wide_batch_masked(row_tok.data(), row_slot.data(), row_pos.data(), B, nullptr, plain_next.data());
+            next_guard.done();
+            for (int i = 0; i < B; ++i) staged_out[static_cast<size_t>(i)][0] = plain_next[static_cast<size_t>(i)];
+            out_tokens = std::move(staged_out);
+            return;
+        }
+        for (int i = 0; i < B; ++i) ensure_vmm_kv(slot_of[i], pos_of[i] + depth[i] + 1);   // may run out of memory
+        // Null: given up after a failed wait.
+        for (auto* h : {&h_wide_mtp_tok_, &h_wide_mtp_slot_, &h_wide_mtp_pos_, &h_wide_mtp_target_})
+            if (!*h) *h = std::make_shared<WideRowInts>();
+
+        // The rows of slot i are [row0[i], row0[i] + depth[i]]: its pending token, then its drafts.
+        ProfStep prof_step(this, prof_decode_, B);
+        auto& q = dev.q;
+        std::array<int32_t, MAX_WIDE_BATCH * kMaxMtpDraft> drafts{};
+        if (n_draft > 0)
+            mtp_->draft_wide(q, tok_embd, d_slot.data(), d_pos0.data(), d_tok.data(), d_wide_mtp_h, n_draft, k_max,
+                             drafts.data(), active_prof_);
+        // run_layers() guards the members and may give them up; these references keep the rows readable here.
+        const std::shared_ptr<WideRowInts> tok_ref = h_wide_mtp_tok_, slot_ref = h_wide_mtp_slot_, pos_ref = h_wide_mtp_pos_;
+        WideRowInts &row_tok = *tok_ref, &row_slot = *slot_ref, &row_pos = *pos_ref;
+        int R = 0;
+        for (int i = 0, d = 0; i < B; ++i) {
+            row0[i] = R;
+            const int32_t* draft = nullptr;
+            if (d < n_draft && d_item[d] == i) draft = drafts.data() + static_cast<size_t>(d++) * k_max;
+            for (int j = 0; j <= depth[i]; ++j, ++R) {
+                row_tok[R] = j == 0 ? cur_tokens[i] : draft[j - 1];
+                row_slot[R] = slot_of[i];
+                row_pos[R] = pos_of[i] + j;
+            }
+        }
+        validate_token_ids(row_tok.data(), R, cfg.vocab_size);
+
+        hc.invalidate();   // as in W
+        mtp_h_valid_ = false;
+        for (int i = 0; i < B; ++i) rewind_slot(slot_of[i], pos_of[i]);
+        {
+            // Every row is one serial decode step of its slot: the kernels of M = 1, also in the MoE branch.
+            const ::b70::VerifyScope serial_rows(R > 1);
+            struct SerialMoe {
+                bool& on;
+                explicit SerialMoe(bool& flag) : on(flag) { on = true; }
+                ~SerialMoe() { on = false; }
+                SerialMoe(const SerialMoe&) = delete;
+                SerialMoe& operator=(const SerialMoe&) = delete;
+            } serial_moe(serial_moe_rows_);
+            run_layers(row_tok.data(), row_slot.data(), row_pos.data(), R, /*wide=*/true);
+            launch_rmsnorm(q, d_x, output_norm, d_norm, R, cfg.n_embd, cfg.rms_eps);
+            // Head and argmax by groups of rows, in the larger of the two logits buffers. The embedding has read d_tokens: it
+            // takes the picks of all rows.
+            const bool few_slots = wide_slots < kMaxMtpDraft + 1;
+            float* const L = few_slots ? d_vlogits : d_logits;
+            const int step = few_slots ? kMaxMtpDraft + 1 : std::min(wide_slots, ::b70::kVerifyChunkMax);
+            for (int off = 0; off < R; off += step) {
+                const int n = std::min(step, R - off);
+                {
+                    Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+                    project(q, lm_head, d_norm + static_cast<size_t>(off) * cfg.n_embd, L, cfg.vocab_size, cfg.n_embd, n);
+                    if (!fused_softcap_argmax && cfg.final_logit_softcap > 0.0f)
+                        launch_logit_softcap(q, L, n * cfg.vocab_size, cfg.final_logit_softcap);
+                }
+                Gemma4ProfSpan ps(q, active_prof_, "argmax_sample");
+                if (fused_softcap_argmax) {
+                    launch_gemma4_softcap_argmax(q, L, n, cfg.vocab_size, cfg.final_logit_softcap, d_argmax_part_vals,
+                                                 d_argmax_part_ids, d_tokens + off);
+                } else {
+                    launch_argmax_batched(q, L, n, cfg.vocab_size, d_tokens + off);
+                }
+            }
+            WideHostDmaGuard target_guard(q, h_wide_mtp_target_, dev.quarantine_ctx_id);
+            q.memcpy(h_wide_mtp_target_->data(), d_tokens, sizeof(int32_t) * static_cast<size_t>(R));
+            q.wait_and_throw();
+            target_guard.done();
+        }
+        const WideRowInts& target = *h_wide_mtp_target_;
+
+        // A slot goes on while the target picks its next draft. Rows after the last one taken are stale and get overwritten.
+        // Nothing is committed before the last step that can throw, the copy of the hidden rows.
+        std::vector<std::vector<int32_t>> staged_out(static_cast<size_t>(B));
+        struct StagedRow { int slot, pos; int32_t tok; };
+        std::array<StagedRow, MAX_PREFILL_CHUNK> staged_rows;   // [0, committed)
+        std::array<int, MAX_WIDE_BATCH> last_row{};
+        int drafted = 0, committed = 0;
+        for (int i = 0; i < B; ++i) {
+            auto& out = staged_out[static_cast<size_t>(i)];
+            for (int j = 0;; ++j) {
+                const int r = row0[i] + j;
+                out.push_back(target[r]);
+                staged_rows[committed++] = {slot_of[i], pos_of[i] + j, row_tok[r]};
+                last_row[i] = r;
+                if (j == depth[i] || static_cast<int>(out.size()) >= budget[i] || target[r] != row_tok[r + 1]) break;
+            }
+            drafted += depth[i];
+        }
+        copy_slot_mtp_h(d_norm, slot_of.data(), last_row.data(), B);
+        out_tokens = std::move(staged_out);
+        for (int c = 0; c < committed; ++c) note_wide_row(staged_rows[c].slot, staged_rows[c].pos, staged_rows[c].tok);
+        publish_slot_mtp_h(slot_of.data(), B);
+        cur_pos = wide_slot_len[0];
+        prof_step.tokens = committed;
+        if (out_drafted) *out_drafted = drafted;
+        if (out_accepted) *out_accepted = committed - B;
     }
 #endif
 
@@ -2678,6 +3044,12 @@ private:
 
     void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int N, int K, int M) const {
 #ifndef B70_XE_LPG
+        if (::b70::verify_mode_on() && M > ::b70::kVerifyChunkMax) {   // WM: the kernels below pick by M, up to 8 rows as at M = 1
+            for (int off = 0; off < M; off += ::b70::kVerifyChunkMax)
+                project(q, w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N, N, K,
+                        std::min(::b70::kVerifyChunkMax, M - off));
+            return;
+        }
         if (quality_mode != QualityMode::Lossless && w.N == N && w.K == K) {
             // Gemma passes a complete rank-local weight at every M, including a fused gate/up or vocab shard.
             if (w.type == GGML_Q8_0_P && q8p_dpas_enabled && M <= 8 &&
@@ -2947,6 +3319,9 @@ private:
     // Before a pass writes rows of the slot from pos on. If the pass fails, the slot still holds the rows before pos.
     void rewind_slot(int slot, int pos) noexcept {
         wide_slot_len[slot] = pos;
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+        drop_slot_mtp_h(slot);
+#endif
         swa_ring_.rewind_slot(slot, pos);
         if (pos == 0) {
             wide_slot_floor[slot] = 0;
@@ -3043,6 +3418,57 @@ private:
     int mtp_k_ = 0;
     const bool mtp_budget_cap_ = env_flag("B70_GEMMA4_MTP_BUDGET_CAP", true);
     bool mtp_h_valid_ = false;
+    // Wide MTP. d_wide_mtp_h is null and slot_mtp_h_valid_ empty while it is off, and then the helpers below do nothing.
+    const bool wide_mtp_enabled_ = env_flag("B70_GEMMA4_WIDE_MTP", true);
+    const int wide_mtp_max_batch_ = parse_wide_mtp_max_batch(std::getenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH"));
+    float* d_wide_mtp_h = nullptr;            // [wide_slots, n_embd]: post-output_norm row of each slot's last position
+    std::vector<uint8_t> slot_mtp_h_valid_;   // [wide_slots]
+    bool serial_moe_rows_ = false;            // run_layers(), WM: attention and MoE rows keep the kernels of M = 1
+    bool wide_dma_guarded_ = false;           // run_layers(): caller staged tokens/slots/pos in h_wide_mtp_*_
+    using WideRowInts = std::array<int32_t, MAX_PREFILL_CHUNK>;
+    int32_t* d_wide_mtp_p = nullptr;          // [MAX_PREFILL_CHUNK]: position + 1 of each row of a WM pass
+    // Host ends of the WM copies (WideHostDmaGuard). Null after a failed wait: the next pass makes new ones.
+    std::shared_ptr<WideRowInts> h_wide_mtp_tok_, h_wide_mtp_slot_, h_wide_mtp_pos_, h_wide_mtp_p_, h_wide_mtp_target_;
+    std::shared_ptr<std::vector<float>> h_wide_mtp_ple_;   // has_ple: [MAX_PREFILL_CHUNK, ple_total_dim]
+
+    void drop_slot_mtp_h(int slot) noexcept {
+        if (static_cast<size_t>(slot) < slot_mtp_h_valid_.size()) slot_mtp_h_valid_[static_cast<size_t>(slot)] = 0;
+    }
+    bool slot_mtp_h_ready(int slot, int pos) const noexcept {
+        return static_cast<size_t>(slot) < slot_mtp_h_valid_.size() && slot_mtp_h_valid_[static_cast<size_t>(slot)] &&
+               pos == wide_slot_len[slot];
+    }
+    // Row src_row[i] of src becomes the hidden row of slots[i], in two steps: the copy, which leaves the slots without a valid row,
+    // and publish_slot_mtp_h() once the pass has succeeded and wide_slot_len is that row's length. Slot 0 is the serial sequence too.
+    void copy_slot_mtp_h(const float* src, const int* slots, const int* src_row, int n) {
+        if (!d_wide_mtp_h || n <= 0) return;
+        for (int i = 0; i < n; ++i) {
+            drop_slot_mtp_h(slots[i]);
+            if (slots[i] == 0) mtp_h_valid_ = false;
+        }
+        launch_gemma4_mtp_copy_rows(dev.q, src, src_row, d_wide_mtp_h, slots, n, cfg.n_embd);
+        for (int i = 0; i < n; ++i)
+            if (slots[i] == 0) dev.q.memcpy(mtp_->d_h, src + static_cast<size_t>(src_row[i]) * cfg.n_embd,
+                                            static_cast<size_t>(cfg.n_embd) * sizeof(float));
+    }
+    void publish_slot_mtp_h(const int* slots, int n) noexcept {
+        if (!d_wide_mtp_h) return;
+        for (int i = 0; i < n; ++i) {
+            slot_mtp_h_valid_[static_cast<size_t>(slots[i])] = 1;
+            if (slots[i] == 0) mtp_h_valid_ = true;
+        }
+    }
+    // Both steps at once, for slots whose length is already that of the row.
+    void keep_slot_mtp_h(const float* src, const int* slots, const int* src_row, int n) {
+        copy_slot_mtp_h(src, slots, src_row, n);
+        publish_slot_mtp_h(slots, n);
+    }
+    // The serial path has just filled mtp_->d_h.
+    void share_serial_mtp_h() {
+        if (!d_wide_mtp_h) return;
+        dev.q.memcpy(d_wide_mtp_h, mtp_->d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+        slot_mtp_h_valid_[0] = 1;
+    }
     bool spec_stats_ = false;
     long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
 #endif
@@ -3280,6 +3706,16 @@ private:
             n_layer_kv_from_start < cfg.n_layers &&
             gemma4_ple_can_decode_prefix(ple_emb_type, writer_ple_dim);
         const int token_dim = prefix_ple ? writer_ple_dim : ple_total_dim;
+        float* ple_stage = h_ple_stage.data();
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+        const bool wm = wide && serial_moe_rows_;   // tokens, slots and pos_arr are then the rows of h_wide_mtp_{tok,slot,pos}_
+        const bool guarded_dma = wide && (serial_moe_rows_ || wide_dma_guarded_);
+        if (guarded_dma && has_ple) {
+            if (!h_wide_mtp_ple_)
+                h_wide_mtp_ple_ = std::make_shared<std::vector<float>>(static_cast<size_t>(MAX_PREFILL_CHUNK) * token_dim);
+            ple_stage = h_wide_mtp_ple_->data();
+        }
+#endif
         if (has_ple) {
             for (int m = 0; m < M; ++m) {
                 const int32_t tok = tokens[m];
@@ -3287,11 +3723,29 @@ private:
                     throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
                 }
                 const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
-                decode_ple_row(ple_emb_type, src, h_ple_stage.data() + static_cast<size_t>(m) * token_dim, token_dim);
+                decode_ple_row(ple_emb_type, src, ple_stage + static_cast<size_t>(m) * token_dim, token_dim);
             }
         }
         // tokens is caller host memory: every rank's H2D copy finishes here, before any worker thread runs.
         try {
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+            // All guards exist before the first copy. They are inside the try: on a failure each of them drains the queue or
+            // gives its buffer to the quarantine before the handler below, which ignores failed waits, runs.
+            std::optional<WideHostDmaGuard<WideRowInts>> tok_guard, slot_guard, pos_guard, p_guard;
+            std::optional<WideHostDmaGuard<std::vector<float>>> ple_guard;
+            if (guarded_dma) {
+                tok_guard.emplace(dev.q, h_wide_mtp_tok_, dev.quarantine_ctx_id);
+                slot_guard.emplace(dev.q, h_wide_mtp_slot_, dev.quarantine_ctx_id);
+                pos_guard.emplace(dev.q, h_wide_mtp_pos_, dev.quarantine_ctx_id);
+                if (has_ple) ple_guard.emplace(dev.q, h_wide_mtp_ple_, dev.quarantine_ctx_id);
+            }
+            if (wm) {
+                if (!h_wide_mtp_p_) h_wide_mtp_p_ = std::make_shared<WideRowInts>();
+                for (int m = 0; m < M; ++m) (*h_wide_mtp_p_)[static_cast<size_t>(m)] = pos_arr[m] + 1;
+                p_guard.emplace(dev.q, h_wide_mtp_p_, dev.quarantine_ctx_id);
+                dev.q.memcpy(d_wide_mtp_p, h_wide_mtp_p_->data(), sizeof(int32_t) * M);
+            }
+#endif
             for (int r = 0; r < tp; ++r) {
                 if constexpr (Image) {
                     // Projected embeddings already have the target scale. Only token table rows get sqrt(E).
@@ -3305,8 +3759,13 @@ private:
                 dev.q.memcpy(d_slots, slots, sizeof(int32_t) * M);
                 dev.q.memcpy(d_pos, pos_arr, sizeof(int32_t) * M);
             }
-            if (has_ple) dev.q.memcpy(d_ple_tok, h_ple_stage.data(), static_cast<size_t>(M) * token_dim * sizeof(float));
+            if (has_ple) dev.q.memcpy(d_ple_tok, ple_stage, static_cast<size_t>(M) * token_dim * sizeof(float));
             for (auto& d : devs) d.q.wait_and_throw();
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+            for (auto* g : {&tok_guard, &slot_guard, &pos_guard, &p_guard})
+                if (*g) (*g)->done();
+            if (ple_guard) ple_guard->done();
+#endif
         } catch (...) {
             for (auto& d : devs) {
                 try { d.q.wait(); } catch (...) {}
@@ -3485,6 +3944,43 @@ private:
                             }
                         }
                         phase("attn_core");
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+                        if (serial_moe_rows_ && d_wide_mtp_p) {
+                            // WM: every row in the bits of its serial step below, which is split-K from 128 keys on, also where the
+                            // ring window wraps.
+                            const Gemma4MtpWideKvView view{{kv_src.k_f16, kv_src.v_f16, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                            lw.n_kv_heads, lw.head_dim, lw.is_swa}, swa_ring ? swa_ring_.cap : slot_ctx};
+                            if (!q8_kv)
+                                launch_gemma4_mtp_wide_attn<false>(q, rk.d_q, view, swa_ring, rk.d_attn, M, h_wide_mtp_p_->data(), rk.d_slots,
+                                                                   d_wide_mtp_p, rk.d_pos, n_heads, swa_win, 1.0f,
+                                                                   kernel_plan::ops_dispatch_plan<false>().splitk, /*splitk_wrapped_ring=*/true);
+                            else
+                                launch_gemma4_mtp_wide_attn<true>(q, rk.d_q, view, swa_ring, rk.d_attn, M, h_wide_mtp_p_->data(), rk.d_slots,
+                                                                  d_wide_mtp_p, rk.d_pos, n_heads, swa_win, 1.0f,
+                                                                  kernel_plan::ops_dispatch_plan<true>().splitk, /*splitk_wrapped_ring=*/true);
+                        } else
+#endif
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+                        // Balanced/Speed linear/linear-SWA only: real ring HD=256 FP16 is already 248-387 GB/s (new was 0.64-0.91x),
+                        // and Lossless preserves batch-independent ~1e-6 FP32 accumulation. Also runs under B=2..8 VerifyScope.
+                        if (wide_splitk_enabled_ && !swa_ring && quality_mode != QualityMode::Lossless &&
+                            ([&] {
+                                auto& d_rk = devs[static_cast<size_t>(r)];
+                                const size_t vmm_phys = (r == 0) ? vmm_physical_bytes() : size_t{0};
+                                const size_t lim = d_rk.vram_limit();
+                                const size_t eff_lim = lim > vmm_phys ? lim - vmm_phys : size_t{0};
+                                rk.wide_splitk_ws.bind_vram_tracker(&d_rk.total_vram_bytes, eff_lim);
+                                return q8_kv ? b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<true>(
+                                                   q, rk.wide_splitk_ws, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
+                                                   rk.d_attn, M, rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx,
+                                                   n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, ::b70::prof_emit)
+                                             : b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<false>(
+                                                   q, rk.wide_splitk_ws, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                   rk.d_attn, M, rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx,
+                                                   n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, ::b70::prof_emit);
+                            }())) {
+                        } else
+#endif
                         if (swa_ring) {
                             if (!q8_kv) prof_emit(ring::launch_gqa_attn_ring_auto<false, true>(
                                 q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M, 0, rk.d_slots, rk.d_pos,
@@ -3645,55 +4141,84 @@ private:
                     phase("moe_router");
                     launch_rmsnorm(q, rk.d_x, lw.router_scale, rk.d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
                     project(q, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
-                    launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                     false, true, lw.down_exp_scale, rk.d_exp_ids, rk.d_exp_wts,
-                                     kernel_plan::ops_dispatch_plan());
+                    {
+                        const auto route_plan = kernel_plan::ops_dispatch_plan();
+                        int r_step = M;
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+                        if (serial_moe_rows_) r_step = ::b70::kVerifyChunkMax;   // keep M=1 softmax reduction for 256-expert models (P2-8)
+#endif
+                        for (int off = 0; off < M; off += r_step) {
+                            const int n = std::min(r_step, M - off);
+                            const size_t pair0 = static_cast<size_t>(off) * cfg.expert_used_count;
+                            launch_moe_route(q, rk.d_router_logits + static_cast<size_t>(off) * cfg.expert_count, n,
+                                             cfg.expert_count, cfg.expert_used_count, false, true, lw.down_exp_scale,
+                                             rk.d_exp_ids + pair0, rk.d_exp_wts + pair0, route_plan);
+                        }
+                    }
 
                     launch_rmsnorm(q, rk.d_x, lw.pre_ffw_norm_2, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     float* moe_out = tp1 ? rk.d_tmp : rk.d_partial + x_elems;
                     const int e_lo = r * exp_local, e_hi = e_lo + exp_local;   // TP = 1: [0, expert_count)
-                    const bool esimd_m = M >= 1 && M <= 5 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
-                                         cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
-                                         gemma4_moe_esimd::enabled() && q.is_in_order();
-                    const bool esimd_q8 = esimd_m && lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0;
-                    const bool esimd_bf16 = esimd_m && !esimd_q8 &&
-                                            lw.w_gate_exps.type == GGML_BF16 && lw.w_down_exps.type == GGML_BF16;
-                    if (esimd_q8 || esimd_bf16) {
-                        phase("moe_esimd");
-                        const int32_t* ids = rk.d_exp_ids;
-                        if (!tp1) {
-                            launch_rebase_expert_ids(q, rk.d_exp_ids, rk.d_exp_ids_loc, M * cfg.expert_used_count, e_lo);
-                            ids = rk.d_exp_ids_loc;
-                        }
-                        if (esimd_q8) {
-                            gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
-                                rk.d_norm, ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
-                                cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                    const auto moe_rows = [&](int off, int M) {
+                        const float* x_in = rk.d_norm + static_cast<size_t>(off) * cfg.n_embd;
+                        const size_t pair0 = static_cast<size_t>(off) * cfg.expert_used_count;
+                        const int32_t* exp_ids = rk.d_exp_ids + pair0;
+                        const float* exp_wts = rk.d_exp_wts + pair0;
+                        float* act = rk.d_moe_act + pair0 * cfg.expert_ff_len;
+                        float* out = moe_out + static_cast<size_t>(off) * cfg.n_embd;
+                        const bool esimd_m = M >= 1 && M <= 5 && cfg.expert_used_count == 8 && lw.fused_moe_gu &&
+                                             cfg.n_embd % 32 == 0 && cfg.expert_ff_len % 32 == 0 &&
+                                             gemma4_moe_esimd::enabled() && q.is_in_order();
+                        const bool esimd_q8 = esimd_m && lw.w_gate_exps.type == GGML_Q8_0 && lw.w_down_exps.type == GGML_Q8_0;
+                        const bool esimd_bf16 = esimd_m && !esimd_q8 &&
+                                                lw.w_gate_exps.type == GGML_BF16 && lw.w_down_exps.type == GGML_BF16;
+                        if (esimd_q8 || esimd_bf16) {
+                            phase("moe_esimd");
+                            const int32_t* ids = exp_ids;
+                            if (!tp1) {
+                                launch_rebase_expert_ids(q, exp_ids, rk.d_exp_ids_loc, M * cfg.expert_used_count, e_lo);
+                                ids = rk.d_exp_ids_loc;
+                            }
+                            if (esimd_q8) {
+                                gemma4_moe_esimd::launch_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                                    x_in, ids, exp_wts, act, out,
+                                    cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                            } else {
+                                gemma4_moe_esimd::launch_bf16_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
+                                    x_in, ids, exp_wts, act, out,
+                                    cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                            }
+                        } else if (lw.w_down_exps.type == GGML_Q5_1) {
+                            // The two stages launch_moe_ffn runs for a down type without a grouped or XMX kernel (Q5_0).
+                            phase("moe_ffn");
+                            const bool exact_fp32 = lw.w_gate_exps.type == GGML_IQ1_S;
+                            launch_moe_gate_up_act(q, lw.w_gate_exps.type, true,
+                                                   lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
+                                                   x_in, exp_ids, act, M, cfg.expert_used_count,
+                                                   cfg.expert_ff_len, cfg.n_embd, e_lo, e_hi, !exact_fp32,
+                                                   kernel_plan::gemv_runtime_plan(), exact_fp32);
+                            prof_emit(gemma4_q5_1::launch_moe_down_reduce(
+                                q, lw.w_down_exps.ptr, act, exp_ids, exp_wts, out,
+                                M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, e_lo, e_hi));
                         } else {
-                            gemma4_moe_esimd::launch_bf16_m(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
-                                rk.d_norm, ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
-                                cfg.n_embd, cfg.expert_ff_len, M, exp_local);
+                            phase("moe_ffn");
+                            launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
+                                           lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                                           x_in, exp_ids, exp_wts, act, out,
+                                           M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, e_lo, e_hi,
+                                           0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
                         }
-                    } else if (lw.w_down_exps.type == GGML_Q5_1) {
-                        // The two stages launch_moe_ffn runs for a down type without a grouped or XMX kernel (Q5_0).
-                        phase("moe_ffn");
-                        const bool exact_fp32 = lw.w_gate_exps.type == GGML_IQ1_S;
-                        launch_moe_gate_up_act(q, lw.w_gate_exps.type, true,
-                                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
-                                               rk.d_norm, rk.d_exp_ids, rk.d_moe_act, M, cfg.expert_used_count,
-                                               cfg.expert_ff_len, cfg.n_embd, e_lo, e_hi, !exact_fp32,
-                                               kernel_plan::gemv_runtime_plan(), exact_fp32);
-                        prof_emit(gemma4_q5_1::launch_moe_down_reduce(
-                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, moe_out,
-                            M, cfg.expert_used_count, cfg.n_embd, cfg.expert_ff_len, e_lo, e_hi));
-                    } else {
-                        phase("moe_ffn");
-                        launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
-                                       lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                                       rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
-                                       M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, e_lo, e_hi,
-                                       0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
+                    };
+                    // W feeds all rows at once. In a WM pass every row must keep the kernel that it has alone: up to 5 rows for the
+                    // ESIMD pair, up to 8 for the others.
+                    int group = M;
+#ifdef B70_GEMMA4_HAS_WIDE_MTP
+                    if (serial_moe_rows_) {
+                        const uint32_t gt = lw.w_gate_exps.type;
+                        group = gt == lw.w_down_exps.type && (gt == GGML_Q8_0 || gt == GGML_BF16) ? 5 : ::b70::kVerifyChunkMax;
                     }
+#endif
+                    for (int off = 0; off < M; off += group) moe_rows(off, std::min(group, M - off));
                     if (!tp1) {
                         // ONE collective for both branches; each is summed before its own (non-linear) post-norm.
                         phase("tp_allreduce");

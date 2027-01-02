@@ -6,6 +6,7 @@ import collections
 import hmac
 import http.client
 import json
+import math
 import os
 import select
 import signal
@@ -22,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 from .catalog import discover_models, entry_to_dict, qwen4_dflash_key, resolve_model
 from .cli import validate_moe_host_gb, validate_xeh_path
 from .dashboard import DASHBOARD_HTML
+from .doctor import evaluate_hardware_fit
 from .downloader import pull_model
 from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
@@ -41,6 +43,7 @@ from .planner import (
     serving_flags,
     start_worker,
     stop_worker,
+    validate_lora_args,
     validate_mtp_weights,
     validate_ple,
 )
@@ -482,6 +485,7 @@ class DaemonController:
         self.last_model: str | None = None
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=12)
         self._prev_gpu_energy: dict[str, tuple[float, int]] = {}
+        self._hang_tracker = UpstreamHangTracker()
 
     def _ensure_open(self) -> None:
         if self.closing.is_set():
@@ -554,6 +558,9 @@ class DaemonController:
         obs_nomni = getattr(w, "observed_native_omni", None)
         if type(obs_nomni) is bool:
             d["native_omni"] = obs_nomni
+        lora_vals = getattr(w.plan, "lora", None)
+        if lora_vals:
+            d["lora"] = list(lora_vals)
         return d
 
     def begin_request(self, slot: ManagedSlot) -> bool:
@@ -898,6 +905,10 @@ class DaemonController:
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0", "fp4"):
             raise ValueError("kv must be f16, q8_0 or fp4")
+        lora_specs = validate_lora_args(payload.get("lora"))
+        use_lora_val = _payload_bool(payload.get("use_lora", True), "use_lora")
+        if not use_lora_val and lora_specs:
+            raise ValueError("--lora cannot be combined with --no-lora; pass only one")
         lookup_raw = payload.get("lookup")
         if lookup_raw is not None and (type(lookup_raw) is not int or not 0 <= lookup_raw <= 7):
             raise ValueError("lookup must be an integer from 0 to 7")
@@ -998,6 +1009,8 @@ class DaemonController:
             cors_origins=payload.get("cors_origins"),
             prefix_cache_dir=payload.get("prefix_cache_dir"),
             prefix_cache_max_bytes=payload.get("prefix_cache_max_bytes"),
+            lora=lora_specs,
+            use_lora=use_lora_val,
         )
         if opts.vision_helper is not None and not isinstance(opts.vision_helper, str):
             raise ValueError("vision_helper must be a string")
@@ -1273,6 +1286,105 @@ def _upstream_read_timeout(plan: LaunchPlan, environ: dict[str, str] | None = No
     return timeout
 
 
+def _env_positive_float(name: str, plan: Any, default: float | None, environ: dict[str, str] | None = None) -> float | None:
+    env_src = os.environ if environ is None else environ
+    plan_env = getattr(plan, "env", None) or {}
+    raw = env_src.get(name) if env_src.get(name) not in (None, "") else plan_env.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        val = float(str(raw).strip())
+        if math.isfinite(val) and val > 0.0:
+            return val
+    except ValueError:
+        pass
+    return default
+
+
+def _proxy_timeouts(plan: Any, environ: dict[str, str] | None = None) -> tuple[float, float, float]:
+    """Return (connect_timeout_s, first_byte_timeout_s, stream_idle_timeout_s)."""
+    base_read = _upstream_read_timeout(plan, environ=environ)
+    connect_s = _env_positive_float("B70_PROXY_CONNECT_TIMEOUT_S", plan, 5.0, environ=environ) or 5.0
+    first_byte_s = _env_positive_float("B70_PROXY_FIRST_BYTE_TIMEOUT_S", plan, base_read, environ=environ) or base_read
+    stream_idle_s = _env_positive_float("B70_PROXY_STREAM_IDLE_TIMEOUT_S", plan, base_read, environ=environ) or base_read
+    return connect_s, first_byte_s, stream_idle_s
+
+
+def _hang_tracker_settings(environ: dict[str, str] | None = None) -> tuple[int, float]:
+    """Return (trip_count, cooldown_s) for upstream hang circuit-breaker isolation."""
+    env_src = os.environ if environ is None else environ
+    trip = 2
+    raw_trip = env_src.get("B70_PROXY_HANG_TRIP_COUNT")
+    if raw_trip not in (None, ""):
+        try:
+            n = int(str(raw_trip).strip())
+            if n >= 1:
+                trip = n
+        except ValueError:
+            pass
+    cooldown = 15.0
+    raw_cd = env_src.get("B70_PROXY_HANG_COOLDOWN_S")
+    if raw_cd not in (None, ""):
+        try:
+            v = float(str(raw_cd).strip())
+            if math.isfinite(v) and v > 0.0:
+                cooldown = v
+        except ValueError:
+            pass
+    return trip, cooldown
+
+
+class UpstreamHangTracker:
+    """Thread-safe consecutive-hang circuit breaker keyed per worker instance."""
+
+    def __init__(self, clock_fn: Any = time.monotonic) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock_fn
+        # key -> (consecutive_hangs, open_until_monotonic)
+        self._state: dict[Any, tuple[int, float]] = {}
+
+    def check_open(self, key: Any) -> tuple[bool, float]:
+        now = self._clock()
+        with self._lock:
+            entry = self._state.get(key)
+            if entry is None:
+                return False, 0.0
+            count, open_until = entry
+            if open_until > now:
+                return True, open_until - now
+            if open_until > 0.0:
+                # Cooldown expired: allow one half-open probe while remembering prior state.
+                self._state[key] = (count, 0.0)
+            return False, 0.0
+
+    def record_hang(self, key: Any, *, trip_count: int = 2, cooldown_s: float = 15.0) -> bool:
+        now = self._clock()
+        with self._lock:
+            prev_count, _ = self._state.get(key, (0, 0.0))
+            count = prev_count + 1
+            tripped = count >= max(1, trip_count)
+            open_until = (now + cooldown_s) if tripped else 0.0
+            self._state[key] = (count, open_until)
+            return tripped
+
+    def record_success(self, key: Any) -> None:
+        with self._lock:
+            self._state.pop(key, None)
+
+
+def _abort_socket(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 def _watch_stream(client: socket.socket, upstream: socket.socket, done: threading.Event) -> None:
     """Wake getresponse/read1 on downstream EOF, even during a silent prefill or PCM pause."""
     while not done.wait(0.05):
@@ -1294,19 +1406,90 @@ def _watch_stream(client: socket.socket, upstream: socket.socket, done: threadin
         return
 
 
+_DASHBOARD_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_admin_mutation(path_only: str) -> bool:
+    return path_only.startswith("/admin/") or path_only == "/v1/admin/load"
+
+
 def make_handler(ctrl: DaemonController, api_key: str | None = None):
     expected_key = api_key.encode() if api_key else None
+    hang_tracker = getattr(ctrl, "_hang_tracker", None)
+    if not isinstance(hang_tracker, UpstreamHangTracker):
+        hang_tracker = UpstreamHangTracker()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60
         admission_rejected = False
+
+        def _server_port(self) -> int:
+            addr = getattr(getattr(self, "server", None), "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+            return int(getattr(ctrl, "port", 8001))
+
+        def _check_admin_origin(self) -> bool:
+            origins = self.headers.get_all("Origin", [])
+            if not origins:
+                return True
+            if len(origins) != 1:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            origin = origins[0].strip()
+            if not origin:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            try:
+                parsed = urlsplit(origin)
+                origin_port = parsed.port
+            except ValueError:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in _LOOPBACK_HOSTS
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path != ""
+                or parsed.query != ""
+                or parsed.fragment != ""
+                or (origin_port or 80) != self._server_port()
+            ):
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            return True
+
+        def _check_admin_content_type(self) -> bool:
+            cts = self.headers.get_all("Content-Type", [])
+            if len(cts) != 1 or self.headers.get_content_type() != "application/json":
+                self._send_json(415, {"error": "Content-Type must be application/json"})
+                return False
+            return True
 
         def parse_request(self) -> bool:
             # OPTIONS has no model body. Use the primary slot until we route an actual request.
             self.cors_slot = ctrl.slots.get(ctrl.primary_slot) if isinstance(ctrl, DaemonController) else None
             if not super().parse_request():
                 return False
-            if expected_key is None or self.command == "OPTIONS" or (self.command == "GET" and self.path == "/health"):
+            path_only = urlsplit(self.path).path
+            if (
+                expected_key is None
+                or self.command == "OPTIONS"
+                or (self.command == "GET" and path_only in ("/health", "/ui", "/ui/"))
+            ):
                 return True
             credentials = self.headers.get_all("Authorization", [])
             if len(credentials) == 1:
@@ -1322,9 +1505,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
         def end_headers(self) -> None:
             # The browser inference API is cross-origin. Model management is same-origin.
-            path = getattr(self, "path", "")
-            if ((path.startswith(("/v1/", "/api/", "/audio/")) and not path.startswith("/v1/admin/"))
-                    or path.partition("?")[0] == "/health"):
+            path_only = urlsplit(getattr(self, "path", "")).path
+            if ((path_only.startswith(("/v1/", "/api/", "/audio/")) and not path_only.startswith("/v1/admin/"))
+                    or path_only == "/health"):
                 origins = getattr(self.cors_slot, "cors_origins", None) or os.environ.get("ARCANE_CORS_ORIGINS", "*")
                 allowed = "*"
                 if origins.strip() != "*":
@@ -1332,7 +1515,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     origin = getattr(self, "headers", {}).get("Origin")
                     allowed = origin if origin in {item.strip() for item in origins.split(",")} else None
                 if allowed:
-                    live_audio = _is_live_audio(path.partition("?")[0])
+                    live_audio = _is_live_audio(path_only)
                     self.send_header("Access-Control-Allow-Origin", allowed)
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                      + (", DELETE" if live_audio else ""))
@@ -1357,7 +1540,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.end_headers()
 
         def _send_json(self, code: int, obj: Any, *, extra_headers: dict[str, str] | None = None) -> None:
-            if self.path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
+            if urlsplit(self.path).path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
                 obj = {"error": obj["error"]["message"]}
             raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
             self.send_response(code)
@@ -1376,6 +1559,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             raw = html.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", _DASHBOARD_CSP)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -1401,10 +1587,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 return None
             length = int(digits)
             # Leave room for base64 and metadata without buffering a file-sized live frame.
-            if length > 128 * 1024 and _is_live_audio(self.path.partition("?")[0]):
+            path_only = urlsplit(self.path).path
+            if length > 128 * 1024 and _is_live_audio(path_only):
                 self._send_json(413, {"error": {"message": "Live audio request exceeds 128 KiB"}})
                 return None
-            if length > 512 * 1024 and self.path.partition("?")[0] in _SPEECH_PATHS:
+            if length > 512 * 1024 and path_only in _SPEECH_PATHS:
                 self._send_json(413, {"error": {"message": "Speech request exceeds 512 KiB"}})
                 return None
             if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
@@ -1421,13 +1608,19 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            closing = getattr(ctrl, "closing", None)
+            is_event = isinstance(closing, threading.Event)
             try:
-                while True:
+                while not (is_event and closing.is_set()):
                     snap = ctrl.live_stats()
                     payload = f"data: {json.dumps(snap)}\n\n".encode("utf-8")
                     self.wfile.write(payload)
                     self.wfile.flush()
-                    time.sleep(1.0)
+                    if is_event:
+                        if closing.wait(1.0):
+                            break
+                    else:
+                        time.sleep(1.0)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
@@ -1554,6 +1747,31 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             upstream_port = worker.plan.port
             ck_port = worker.plan.ctxkeeper_port
             active_model = worker.plan.model_id
+            hang_key = (
+                slot.name,
+                id(worker),
+                getattr(worker, "started_at", None),
+                getattr(getattr(worker, "process", None), "pid", None),
+            )
+            conn_timeout_s, first_byte_timeout_s, stream_idle_timeout_s = _proxy_timeouts(worker.plan)
+            trip_count, cooldown_s = _hang_tracker_settings()
+            is_isolated, retry_after_s = hang_tracker.check_open(hang_key)
+            if is_isolated:
+                self._send_json(
+                    503,
+                    {
+                        "error": {
+                            "type": "upstream_timeout",
+                            "code": "worker_hung",
+                            "message": (
+                                f"Upstream worker for slot '{slot.name}' is isolated after consecutive "
+                                f"timeouts; retry in {max(1, int(math.ceil(retry_after_s)))}s."
+                            ),
+                        }
+                    },
+                    extra_headers={"Retry-After": str(max(1, int(math.ceil(retry_after_s))))},
+                )
+                return
 
             # Rewrite slot alias -> actual upstream model_id if user targeted a custom alias
             alias = req_model == slot.name or (ollama and req_model.removesuffix(":latest") == slot.name.removesuffix(":latest"))
@@ -1592,13 +1810,19 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 self._send_json(409, {"error": "The requested slot changed during routing", "code": "slot_changed"})
                 return
 
-            conn = resp = None
+            conn = resp = upstream_sock = None
             watch_done = None
             headers_sent = False
+            phase = "connect"
             try:
                 conn = http.client.HTTPConnection(
-                    "127.0.0.1", upstream_port, timeout=_upstream_read_timeout(worker.plan),
+                    "127.0.0.1", upstream_port, timeout=conn_timeout_s,
                 )
+                conn.connect()
+                upstream_sock = conn.sock
+                if upstream_sock is not None:
+                    upstream_sock.settimeout(first_byte_timeout_s)
+                phase = "first_byte"
                 drop = _HOP_BY_HOP_HEADERS | {"host", "expect", "content-length", "x-b70-ctxkeeper"}
                 for value in self.headers.get_all("Connection", []):
                     drop.update(name.strip().lower() for name in value.split(","))
@@ -1626,6 +1850,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                                      daemon=True).start()
                 resp = conn.getresponse()
                 resp_status = resp.status
+                if upstream_sock is not None:
+                    upstream_sock.settimeout(stream_idle_timeout_s)
+                phase = "stream_idle"
 
                 self.send_response(resp.status, resp.reason)
                 ct = ""
@@ -1714,10 +1941,49 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                             comp_toks = int(usage.get("completion_tokens") or j.get("eval_count") or 0)
                         except Exception:
                             pass
+                hang_tracker.record_success(hang_key)
+            except (TimeoutError, socket.timeout) as exc:
+                _abort_socket(upstream_sock)
+                if watch_done is not None and watch_done.is_set():
+                    self.close_connection = True
+                    resp_status = 499  # downstream closed during the upstream read
+                else:
+                    resp_status = 503
+                    hang_tracker.record_hang(hang_key, trip_count=trip_count, cooldown_s=cooldown_s)
+                    if not headers_sent:
+                        self._send_json(
+                            503,
+                            {
+                                "error": {
+                                    "type": "upstream_timeout",
+                                    "code": "worker_hung",
+                                    "message": f"Upstream worker for slot '{slot.name}' timed out ({phase}): {exc}",
+                                }
+                            },
+                        )
+                    else:
+                        self.close_connection = True
             except Exception as exc:
                 if watch_done is not None and watch_done.is_set():
                     self.close_connection = True
                     resp_status = 499  # downstream closed during the upstream read
+                elif isinstance(exc.__cause__, (TimeoutError, socket.timeout)):
+                    _abort_socket(upstream_sock)
+                    resp_status = 503
+                    hang_tracker.record_hang(hang_key, trip_count=trip_count, cooldown_s=cooldown_s)
+                    if not headers_sent:
+                        self._send_json(
+                            503,
+                            {
+                                "error": {
+                                    "type": "upstream_timeout",
+                                    "code": "worker_hung",
+                                    "message": f"Upstream worker for slot '{slot.name}' timed out ({phase}): {exc.__cause__}",
+                                }
+                            },
+                        )
+                    else:
+                        self.close_connection = True
                 elif not headers_sent:
                     self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
             finally:
@@ -1727,6 +1993,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     resp.close()  # A Connection: close response owns its socket after getresponse().
                 if conn is not None:
                     conn.close()
+                if upstream_sock is not None:
+                    try:
+                        upstream_sock.close()
+                    except OSError:
+                        pass
                 if track_request:
                     t1 = time.perf_counter()
                     wall_s = max(1e-6, t1 - t0)
@@ -1934,48 +2205,65 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             if self.headers.get("Upgrade", "").strip().lower() == "websocket":
                 self._proxy_websocket()
                 return
-            if self.path in ("/ui", "/ui/"):
+            parsed = urlsplit(self.path)
+            path_only = parsed.path
+            qs = parse_qs(parsed.query)
+            if path_only in ("/ui", "/ui/"):
                 self._send_html(200, DASHBOARD_HTML)
                 return
-            if self.path == "/admin/status":
+            if path_only == "/admin/status":
                 self._send_json(200, ctrl.status())
                 return
-            if self.path == "/admin/stats":
-                self._send_json(200, ctrl.live_stats())
+            if path_only == "/admin/stats":
+                if qs.get("stream", [""])[0] == "1":
+                    self._stream_stats_sse()
+                else:
+                    self._send_json(200, ctrl.live_stats())
                 return
-            if self.path == "/admin/stats?stream=1":
-                self._stream_stats_sse()
-                return
-            if self.path == "/admin/catalog":
+            if path_only == "/admin/catalog":
                 entries = [entry_to_dict(e) for e in discover_models()]
                 self._send_json(200, {"models": entries})
                 return
-            if self.path == "/v1/models":
+            if path_only == "/v1/models":
                 self._send_json(200, ctrl.openai_models_list())
                 return
-            if self.path == "/api/version":
+            if path_only == "/v1/fit":
+                try:
+                    fit_kwargs: dict[str, Any] = {}
+                    for param in ("model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb", "slots", "ctx", "kv", "mode", "quality", "ple_vram", "ple_mb"):
+                        vals = qs.get(param)
+                        if vals and vals[0] != "":
+                            fit_kwargs[param] = vals[0]
+                    self._send_json(200, evaluate_hardware_fit(**fit_kwargs))
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": {"type": "not_found", "message": str(exc)}})
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path_only == "/api/version":
                 self._send_json(200, {"version": "0.5.0-arcane"})
                 return
-            if self.path == "/api/tags":
+            if path_only == "/api/tags":
                 try:
                     self._send_json(200, ctrl.ollama_tags())
                 except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
                     self._send_json(502, {"error": f"Could not read worker /api/tags: {exc}"})
                 return
-            if self.path.startswith("/health?"):
-                model = parse_qs(urlsplit(self.path).query).get("model", [""])[0]
-                # Mirror the +ctx aliases from /v1/models. Health always comes
-                # from the underlying worker, even when chat uses ctxkeeper.
-                slot = ctrl.route_slot(model.removesuffix("+ctx"), allow_fallback=False)
-                if slot is None or (model.endswith("+ctx") and not slot.handle.plan.ctxkeeper_port):
-                    self._send_json(404, {"error": "No matching loaded slot", "code": "model_not_found"})
-                else:
-                    self._proxy("GET", slot_override=slot, upstream_path="/health")
-                return
-            if self.path == "/health":
+            if path_only == "/health":
+                model_vals = qs.get("model")
+                if model_vals is not None:
+                    model = model_vals[0]
+                    # Mirror the +ctx aliases from /v1/models. Health always comes
+                    # from the underlying worker, even when chat uses ctxkeeper.
+                    slot = ctrl.route_slot(model.removesuffix("+ctx"), allow_fallback=False)
+                    if slot is None or (model.endswith("+ctx") and not slot.handle.plan.ctxkeeper_port):
+                        self._send_json(404, {"error": "No matching loaded slot", "code": "model_not_found"})
+                    else:
+                        self._proxy("GET", slot_override=slot, upstream_path="/health")
+                    return
                 st = ctrl.status()
                 if st["active"]:
-                    self._proxy("GET")
+                    self._proxy("GET", upstream_path="/health")
                 else:
                     self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": [],
                                           "max_concurrent_generations": 0,
@@ -1988,10 +2276,16 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self._proxy("GET")
 
         def do_POST(self) -> None:
+            path_only = urlsplit(self.path).path
+            is_admin = _is_admin_mutation(path_only)
+            if is_admin and not self._check_admin_origin():
+                return
             body = self._read_body()
             if body is None:
                 return
-            if self.path in ("/admin/models/load", "/v1/admin/load", "/admin/load"):
+            if is_admin and not self._check_admin_content_type():
+                return
+            if path_only in ("/admin/models/load", "/v1/admin/load", "/admin/load"):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.load_model(payload)
@@ -2005,7 +2299,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
-            if self.path == "/admin/models/unload":
+            if path_only == "/admin/models/unload":
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.unload_model(
@@ -2018,7 +2312,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
-            if self.path == "/admin/models/pull":
+            if path_only == "/admin/models/pull":
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     entry = resolve_model(str(payload.get("model") or ""))
@@ -2029,6 +2323,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         entry,
                         include_drafter=bool(payload.get("include_drafter", True)),
                         include_vision=bool(payload.get("include_vision", False)),
+                        include_lora=_payload_bool(payload.get("include_lora", True), "include_lora"),
                         **extra,
                     )
                     self._send_json(200, {"status": "pulled", "model": entry_to_dict(entry)})

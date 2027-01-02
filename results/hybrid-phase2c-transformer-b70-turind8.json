@@ -1,0 +1,380 @@
+{
+  "phase": "Hybrid 2c",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "f7e12c3df15ad6c29bd6006104dd94b41bc6a2f9",
+  "scope": "v2.12 release-notes refresh + Hybrid Phase 2C: 4 Astra P2 folds, Q6_K (layout 7, 210B/256 elems), and full autoregressive KV-cached Transformer block (RMSNorm + RoPE + causal GQA + SwiGLU with Q4_K/Q6_K weights, BF16/FP16 KV) across all 4 ABI plugins.",
+  "pci_bdf": "0000:03:00.0",
+  "opencl_global_mem_gib_rounded": 30.3,
+  "opencl": {
+    "loader": "libOpenCL.so.1",
+    "binding": "dlopen + dlsym",
+    "build_time_sdk_dependencies": [],
+    "kernel_standard": "CL1.2",
+    "fp_contract": "off"
+  },
+  "manifest_convention": {
+    "struct": "RefIkcWeightManifest { uint32_t struct_size=16, magic=0x4D434B49, seed, reserved }",
+    "reserved_packing": "(mode << 16) | (layout & 0xFFFF)",
+    "layouts": {
+      "0_or_1": "Q8_0_PLANAR_V0 (1)",
+      "3": "Q4_K_PACKED (3)",
+      "7": "Q6_K_PACKED (7)"
+    },
+    "modes": {
+      "0": "MATVEC (layouts 1/3/7)",
+      "1": "TRANSFORMER (layouts 3/7 only)"
+    }
+  },
+  "live_rc": 0,
+  "regressions": {
+    "phase_2b_q4k_live_rc": 0,
+    "phase_2a_q8_live_rc": 0,
+    "phase_1b_runtime_rc": 0
+  },
+  "journal_fault_delta": 0,
+  "dmesg_fault_delta": null,
+  "run_context": "Physical Intel Arc Pro B70 on PCI 0000:03:00.0. Built with gcc/g++ -ffp-contract=off (no icpx/ocloc). Unprivileged dmesg access restricted; journalctl -k fault delta was 0.",
+  "sanitizers": {
+    "asan_ubsan": {
+      "exit_code": 0,
+      "detect_leaks": false,
+      "plugin_or_test_errors": 0
+    },
+    "lsan": {
+      "exit_code": 0,
+      "detect_leaks": true,
+      "bytes": 102,
+      "allocations": 3,
+      "direct_bytes": 48,
+      "indirect_bytes": [
+        48,
+        6
+      ],
+      "first_caller_of_malloc": "<unknown module>",
+      "attribution": "Identical 102B/3-alloc signature as Phases 2A and 2B from <unknown module> frames under PluginRegistry::load_plugin (possible OpenCL ICD/driver-global state, ownership unresolved). Zero new leaks introduced by Phase 2C."
+    }
+  },
+  "codex_audit": {
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "sandbox": "read-only",
+    "v1_verdict": "FAIL (0 P0, 2 P1 \u2014 fixed before push)",
+    "v2_verdict": "PASS",
+    "p0": 0,
+    "p1": 0,
+    "p1_fixes_applied": [
+      "Guarded (uint64_t)rows * (uint64_t)d->hidden > UINT32_MAX before mode-1 GPU submission and widened RoPE off to size_t across OpenCL, CUDA, and HIP plugins.",
+      "Ported deferred at_pin_end rejection in valid_host_range from ref_ikc_cpu_plugin.c to OpenCL, CUDA, and HIP plugins; extended unmatched pin+bytes endpoint check in test_hybrid_transformer_b70_opencl_live.cpp to cover both OpenCL and CPU."
+    ],
+    "p2_residuals_noted": [
+      "Oracle KV rounding helpers shared with production headers (independent vectors remain future hardening).",
+      "Prefill/decode equivalence compares outputs (raw KV bytes & untouched slot check remain future hardening).",
+      "GPU creation rollback paths discard secondary release failures.",
+      "P2P polling causal attribution & libm runtime list wording in docs."
+    ]
+  },
+  "release_notes_refresh": {
+    "file": "docs/release-notes/arcane-v2.12-universal.md",
+    "refreshed_commit": "f54261f1da",
+    "bmg_g31_tar_sha256": "dfa988f67e0c7b859073f31ff27dc21758d4fc945477b361dce0ffd4396feae9",
+    "bmg_g21_tar_sha256": "b1cf58650723da3a20c157b2c2f0ec430d64c9378fe55d018edb95ebe1a01935",
+    "pending_win11_placeholders_preserved": 4
+  },
+  "pending_backends": {
+    "ikc_cuda_plugin.cu": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "requires": "nvcc and proprietary NVIDIA driver"
+    },
+    "ikc_hip_plugin.cpp": {
+      "status": "source-complete",
+      "native_build": false,
+      "hardware_verified": false,
+      "requires": "hipcc and compatible AMD ROCm drivers"
+    }
+  },
+  "evidence_sha256": {
+    "live_results.json": "2c89a30bcf59d8b07ff1d26c03c527594dfd8a1445fbea5266010a26955faeb8",
+    "live_lsan_stderr.log": "125c424bd34a2bb70fb3065023da3966a0b3bf0a146fbfcc8c0f7670e6060494"
+  },
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "vram_bytes": 32530182144,
+  "golden_q6k_pass": true,
+  "golden_q6k_max_abs_err": 0,
+  "unmatched_pin_endpoint_pass": true,
+  "negative_checks_pass": true,
+  "q6k_matvec_case": {
+    "mode": 0,
+    "layout": 7,
+    "H": 256,
+    "M": 4,
+    "N_layers": 8,
+    "seed": 745238689,
+    "input_scale": 16,
+    "split": [
+      5,
+      3
+    ],
+    "split_verified": true,
+    "warmups": 2,
+    "iterations": 10,
+    "fp64_oracle": {
+      "relative_L2": 7.935729270287148e-07,
+      "max_abs_err": 2.9238842624845773e-06,
+      "rel_L2_tol": 0.0001,
+      "max_abs_tol": 0.001,
+      "pass": true
+    },
+    "monolithic_cpu_fp32": {
+      "relative_L2": 0,
+      "max_abs_err": 0,
+      "rel_L2_tol": 0.0001,
+      "max_abs_tol": 0.001,
+      "pass": true
+    },
+    "fp32_byte_exact": true,
+    "byte_exact": true,
+    "cancel_pass": true,
+    "teardown_pass": true,
+    "timings": {
+      "stage0_gpu_ms": {
+        "median": 0.604657,
+        "mean": 0.6044976
+      },
+      "boundary_ring_ms": {
+        "median": 0.00886,
+        "mean": 0.008808
+      },
+      "stage1_cpu_ms": {
+        "median": 13.593823,
+        "mean": 13.591900700000002
+      },
+      "total_ms": {
+        "median": 14.19906,
+        "mean": 14.205206299999997
+      }
+    },
+    "pass": true
+  },
+  "transformer_cases": [
+    {
+      "mode": 1,
+      "layout": 3,
+      "kv_dtype": 1,
+      "kv_dtype_name": "BF16",
+      "H": 256,
+      "head_dim": 64,
+      "n_heads": 4,
+      "kv_heads": 2,
+      "slots": 2,
+      "kv_tokens": 16,
+      "max_rows": 8,
+      "N_layers": 8,
+      "seed": 743131953,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "prefill_ms": 86.981789,
+      "decode_ms_per_step_median": 12.470387500000001,
+      "stage0_gpu_ms": 1.042614,
+      "boundary_ring_ms": 0.009665,
+      "stage1_cpu_ms": 11.418433499999999,
+      "timings": {
+        "prefill_ms": 86.981789,
+        "decode_ms_per_step_median": 12.470387500000001,
+        "stage0_gpu_ms": 1.042614,
+        "boundary_ring_ms": 0.009665,
+        "stage1_cpu_ms": 11.418433499999999
+      },
+      "fp64_oracle": {
+        "relative_L2": 3.0253416850955975e-07,
+        "max_abs_err": 1.087827636636618e-06,
+        "rel_L2_tol": 0.001,
+        "max_abs_tol": 0.01,
+        "pass": true
+      },
+      "steps_vs_fp64": [
+        {
+          "relative_L2": 2.6153322019586125e-07,
+          "max_abs_err": 9.716917720448137e-07,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 3.0253416850955975e-07,
+          "max_abs_err": 1.087827636636618e-06,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 2.779339847272836e-07,
+          "max_abs_err": 8.405643753817138e-07,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 2.934335395183213e-07,
+          "max_abs_err": 7.784763362828073e-07,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 2.9324931367508225e-07,
+          "max_abs_err": 7.508819541701683e-07,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 3.0253416850955975e-07,
+          "max_abs_err": 1.087827636636618e-06,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 2.779339847272836e-07,
+          "max_abs_err": 8.405643753817138e-07,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 2.7591180366472416e-07,
+          "max_abs_err": 1.087827636636618e-06,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        }
+      ],
+      "prefill_vs_decode_kv_equivalence": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "rel_L2_tol": 0.0001,
+        "max_abs_tol": 0.001,
+        "pass": true
+      },
+      "kv_snapshot_rollback_pass": true,
+      "teardown_pass": true,
+      "pass": true
+    },
+    {
+      "mode": 1,
+      "layout": 7,
+      "kv_dtype": 2,
+      "kv_dtype_name": "FP16",
+      "H": 256,
+      "head_dim": 64,
+      "n_heads": 4,
+      "kv_heads": 2,
+      "slots": 2,
+      "kv_tokens": 16,
+      "max_rows": 8,
+      "N_layers": 8,
+      "seed": 745223761,
+      "split": [
+        5,
+        3
+      ],
+      "split_verified": true,
+      "prefill_ms": 120.29393,
+      "decode_ms_per_step_median": 22.787171999999998,
+      "stage0_gpu_ms": 3.304024,
+      "boundary_ring_ms": 0.01014,
+      "stage1_cpu_ms": 19.479218000000003,
+      "timings": {
+        "prefill_ms": 120.29393,
+        "decode_ms_per_step_median": 22.787171999999998,
+        "stage0_gpu_ms": 3.304024,
+        "boundary_ring_ms": 0.01014,
+        "stage1_cpu_ms": 19.479218000000003
+      },
+      "fp64_oracle": {
+        "relative_L2": 5.375444584334774e-05,
+        "max_abs_err": 0.0003380911740187287,
+        "rel_L2_tol": 0.001,
+        "max_abs_tol": 0.01,
+        "pass": true
+      },
+      "steps_vs_fp64": [
+        {
+          "relative_L2": 5.375444584334774e-05,
+          "max_abs_err": 0.0003380911740187287,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.95457616711898e-05,
+          "max_abs_err": 0.0003142294910003507,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.533961657330673e-05,
+          "max_abs_err": 0.00028418993213197297,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.708977964238304e-05,
+          "max_abs_err": 0.0002516547769441102,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.4813305582671376e-05,
+          "max_abs_err": 0.0002322822523269652,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.95457616711898e-05,
+          "max_abs_err": 0.0003142294910003507,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 4.533961657330673e-05,
+          "max_abs_err": 0.00028418993213197297,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        },
+        {
+          "relative_L2": 5.0525665771567415e-05,
+          "max_abs_err": 0.0003380911740187287,
+          "rel_L2_tol": 0.001,
+          "max_abs_tol": 0.01,
+          "pass": true
+        }
+      ],
+      "prefill_vs_decode_kv_equivalence": {
+        "relative_L2": 0,
+        "max_abs_err": 0,
+        "rel_L2_tol": 0.0001,
+        "max_abs_tol": 0.001,
+        "pass": true
+      },
+      "kv_snapshot_rollback_pass": true,
+      "teardown_pass": true,
+      "pass": true
+    }
+  ],
+  "cancel_pass": true,
+  "teardown_pass": true,
+  "unloaded": true,
+  "pass": true
+}

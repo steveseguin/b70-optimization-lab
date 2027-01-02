@@ -119,6 +119,87 @@ Matrix inputs_q8(uint32_t H, uint32_t M) {
     return x;
 }
 
+// Standalone IEEE-754 binary16 -> binary32 decode for the golden block oracle,
+// written without calling any ikc_q4_k_* helper.
+float golden_fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 113u;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; --e; }
+            bits = sign | (e << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13) | (mant ? 0x00400000u : 0u);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// Hand-coded 144-byte GGML block_q4_K golden fixture with normal positive FP16
+// d = 0x3B20 (0.890625) and dmin = 0x2F40 (0.11328125), group scales
+// s = {17, 29, 42, 63, 33, 50, 19, 60} and mins m = {11, 27, 38, 55, 45, 12, 58, 23}
+// packed into scales[12] (non-zero high 2 bits in sc[0..7] exercise the masks for
+// g < 4 and the <<4 shifts for g >= 4), plus mixed low/high nibbles in qs[128].
+bool run_golden_q4k_block_test() {
+    const uint8_t blk[IKC_Q4_K_BLOCK_BYTES] = {
+        0x20, 0x3b, 0x40, 0x2f, 0x91, 0xdd, 0x6a, 0xff, 0x8b, 0x1b, 0xe6, 0x77, 0xd1, 0xc2, 0xa3, 0x7c,
+        0x50, 0xc7, 0x4f, 0xb6, 0x3e, 0xa5, 0x2d, 0x94, 0x1c, 0x83, 0x0b, 0x72, 0xfa, 0x61, 0xe9, 0x50,
+        0xd8, 0x4f, 0xc7, 0x3e, 0xb6, 0x2d, 0xa5, 0x1c, 0x94, 0x0b, 0x83, 0xfa, 0x72, 0xe9, 0x61, 0xd8,
+        0xfa, 0x61, 0xe9, 0x50, 0xd8, 0x4f, 0xc7, 0x3e, 0xb6, 0x2d, 0xa5, 0x1c, 0x94, 0x0b, 0x83, 0xfa,
+        0x72, 0xe9, 0x61, 0x08, 0x50, 0xc7, 0x4f, 0xb6, 0x3e, 0xa5, 0x2d, 0x94, 0x1c, 0x83, 0x0b, 0x72,
+        0x94, 0x0b, 0x83, 0xfa, 0x72, 0xef, 0x61, 0xd8, 0x50, 0xc7, 0x4f, 0xb6, 0x3e, 0xa5, 0x2d, 0x94,
+        0x1c, 0x83, 0x0b, 0x72, 0xfa, 0x61, 0xe9, 0x50, 0xd8, 0x4f, 0xc7, 0x3e, 0xb6, 0x2d, 0xa5, 0x1c,
+        0x3e, 0xa5, 0x2d, 0x94, 0x1c, 0x83, 0x0b, 0x72, 0xfa, 0x61, 0xe9, 0x50, 0xd8, 0x4f, 0xc7, 0x3e,
+        0xb6, 0x2d, 0xa5, 0x1c, 0x94, 0x0b, 0x83, 0xfa, 0x72, 0xe9, 0x61, 0xd8, 0x50, 0xc7, 0x4f, 0xf6,
+    };
+    static_assert(sizeof(blk) == 144, "block_q4_K must be 144 bytes");
+    const uint8_t* const sc = blk + 4;
+    const uint8_t* const qs = blk + 16;
+    const float d = golden_fp16_to_fp32((uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)));
+    const float dmin = golden_fp16_to_fp32((uint16_t)((uint16_t)blk[2] | ((uint16_t)blk[3] << 8)));
+    if (d != 0.890625f || dmin != 0.11328125f) return false;
+
+    // Independent inline GGML decode for all 256 elements (no ikc_q4_k_* calls).
+    for (uint32_t col = 0; col < IKC_Q4_K_BLOCK_ELEMS; ++col) {
+        const uint32_t g = col / 32u, l = col % 32u;
+        uint32_t scale = 0, min = 0;
+        if (g < 4u) {
+            scale = sc[g] & 63u;
+            min = sc[g + 4u] & 63u;
+        } else {
+            scale = (sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6) << 4);
+            min = (sc[g + 4u] >> 4) | ((sc[g] >> 6) << 4);
+        }
+        const uint32_t q = ((uint32_t)qs[(g / 2u) * 32u + l] >> (4u * (g & 1u))) & 15u;
+        const float expected = (d * static_cast<float>(scale)) * static_cast<float>(q) -
+                               (dmin * static_cast<float>(min));
+        const float actual = ikc_q4_k_dequant_elem(blk, col);
+        if (!std::isfinite(actual) ||
+            std::abs(actual - expected) > 1e-6f * std::max(1.0f, std::abs(expected)))
+            return false;
+    }
+
+    // Exact precomputed golden spot checks spanning both scale/min encodings.
+    struct GoldenPoint { uint32_t col; float want; };
+    static constexpr GoldenPoint points[] = {
+        {0, -1.24609375f}, {17, 225.86328125f}, {32, 126.08203125f},
+        {100, 723.19140625f}, {128, 112.46484375f}, {159, 347.58984375f},
+        {200, 162.6484375f}, {255, 798.95703125f},
+    };
+    for (const auto& p : points)
+        if (ikc_q4_k_dequant_elem(blk, p.col) != p.want) return false;
+    return true;
+}
+
 struct Error {
     double relative_L2 = 0, max_abs_err = 0;
     bool pass() const { return relative_L2 <= 1e-4 && max_abs_err <= 1e-3; }
@@ -274,6 +355,42 @@ bool check_adjacent_pin_boundary(const ArcBackendV1& v) {
         d.weight_manifest = base + pin_bytes - 8; // 8 bytes short of end -> straddles end
         pool = 0;
         ok = ok && v.kv_pool_create(dev, &d, &pool) == ARC_INVALID && pool == 0;
+    }
+    return cleanup() && ok;
+}
+
+// Unmatched dangling endpoint pin + bytes must be rejected with ARC_INVALID by
+// at_pin_end deferral in valid_host_range (half-open [base, end) pins), while an
+// interior range in the same pin remains accepted.
+bool check_unmatched_pin_endpoint(const ArcBackendV1& v) {
+    constexpr size_t pin_bytes = 256;
+    ArcDevice dev{};
+    ArcStream stream{};
+    ArcEvent event{};
+    ArcBuffer buf{};
+    void* pin = nullptr;
+    bool ok = true;
+
+    auto cleanup = [&]() {
+        if (pin && v.host_pin_free(dev, pin) != ARC_OK) ok = false;
+        if (buf && v.free(dev, buf) != ARC_OK) ok = false;
+        if (event && v.event_destroy(event) != ARC_OK) ok = false;
+        if (stream && v.stream_destroy(stream) != ARC_OK) ok = false;
+        if (dev && v.close(dev) != ARC_OK) ok = false;
+        return ok;
+    };
+
+    if (v.open(0, &dev) != ARC_OK || v.stream_create(dev, &stream) != ARC_OK ||
+        v.event_create(dev, &event) != ARC_OK ||
+        v.alloc(dev, 4096, 64, &buf) != ARC_OK ||
+        v.host_pin_alloc(dev, pin_bytes, &pin) != ARC_OK || !pin) ok = false;
+    if (ok) {
+        uint8_t* const end = (uint8_t*)pin + pin_bytes;
+        if (v.d2h_async(stream, end, buf, 16, event) != ARC_INVALID) ok = false;
+        if (v.d2h_async(stream, end, buf, pin_bytes, event) != ARC_INVALID) ok = false;
+        if (v.h2d_async(stream, buf, end, 16, event) != ARC_INVALID) ok = false;
+        if (ok) ok = v.d2h_async(stream, (uint8_t*)pin, buf, 16, event) == ARC_OK;
+        if (ok) ok = v.event_wait(event, UINT64_MAX) == ARC_OK;
     }
     return cleanup() && ok;
 }
@@ -588,9 +705,11 @@ struct Report {
     uint64_t vram = 0;
     std::array<Result, 2> cases{{{256, 4}, {512, 8}}};
     bool q8_compat_pass = false, negative_checks_pass = false, unloaded = false;
+    bool golden_q4k_pass = false, unmatched_pin_endpoint_pass = false;
 
     bool pass() const {
         return unloaded && q8_compat_pass && negative_checks_pass &&
+               golden_q4k_pass && unmatched_pin_endpoint_pass &&
                cases[0].pass() && cases[1].pass();
     }
 
@@ -636,6 +755,8 @@ struct Report {
         }
         file << "],\"q8_compat_pass\":" << q8_compat_pass
              << ",\"negative_checks_pass\":" << negative_checks_pass
+             << ",\"golden_q4k_pass\":" << golden_q4k_pass
+             << ",\"unmatched_pin_endpoint_pass\":" << unmatched_pin_endpoint_pass
              << ",\"unloaded\":" << unloaded << ",\"pass\":" << pass() << "}\n";
         return file.str();
     }
@@ -677,6 +798,15 @@ void live(Report& report, char** argv) {
         std::printf("negative_checks_pass: OpenCL=%d CPU(incl. adjacent pin boundary)=%d\n",
                     (int)neg_opencl, (int)neg_cpu);
         CHECK(report.negative_checks_pass);
+
+        report.golden_q4k_pass = run_golden_q4k_block_test();
+        std::printf("golden_q4k_pass: %s\n", report.golden_q4k_pass ? "true" : "false");
+        CHECK(report.golden_q4k_pass);
+
+        report.unmatched_pin_endpoint_pass = check_unmatched_pin_endpoint(*registry.table(1));
+        std::printf("unmatched_pin_endpoint_pass: %s\n",
+                    report.unmatched_pin_endpoint_pass ? "true" : "false");
+        CHECK(report.unmatched_pin_endpoint_pass);
 
         auto wait_ns = reinterpret_cast<WaitTime>(detail::find_library_symbol(
             devices[0].library->handle, "arcane_ikc_opencl_event_wait_ns"));

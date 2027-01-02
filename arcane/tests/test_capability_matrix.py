@@ -22,9 +22,9 @@ CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "gemma4": {
         "multi_slot": "SUPPORTED",
         "swa_kv_bounded_at_4k_multi_slot": "SUPPORTED",  # P0-1: circular ring, 1..64 slots
-        # P0-3: --draft and --vision load with --slots 2..64 on one card, but both serve slot 0 through the serial path. No wide
-        # MTP (WM): W / WN / WC / WCB run the target alone. Pictures also need linear SWA K/V (B70_GEMMA4_SWA_KV_RING=0).
-        "multi_slot_mtp": "KNOWN_GAP(gemma4-mtp-drafts-slot0-only-no-wide-mtp)",
+        # P0-3: --draft and --vision load with --slots 2..64 on one card. WM drafts for every slot (B70_GEMMA4_WIDE_MTP=0: only
+        # slot 0, on the serial path). Pictures go to slot 0 alone and need linear SWA K/V (B70_GEMMA4_SWA_KV_RING=0).
+        "multi_slot_mtp": "SUPPORTED",
         "multi_slot_vision": "KNOWN_GAP(gemma4uv-slot0-only-linear-swa-kv)",
         "windows_vmm_paged_kv": "SUPPORTED",
         "q8_kv": "SUPPORTED",

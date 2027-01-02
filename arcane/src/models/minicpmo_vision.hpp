@@ -806,6 +806,69 @@ struct LayerNormF16Kernel : Props {
     }
 };
 
+// Balanced ESIMD LayerNormF16 for cols == C (1152 = 18 x 64): one work-item per row, zero SLM, zero barriers.
+// Lossless uses FP32 LayerNormKernel and never calls this kernel.
+struct LayerNormF16EsimdKernel : ::b70::vit_xe2::EsimdProps {
+    static_assert(C % 64 == 0);
+    const float *x, *w, *b;
+    hf* y;
+    int rows;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t r = it.get_global_id(0);
+        if (r >= size_t(rows)) return;
+        const float* xr = x + r * size_t(C);
+        hf* yr = y + r * size_t(C);
+        es::simd<float, 64> acc = 0.0f;
+        for (int i = 0; i < C; i += 64) acc += es::block_load<float, 64>(xr + i);
+        const float mean = es::reduce<float>(acc, std::plus<>{}) / float(C);
+        es::simd<float, 64> acc2 = 0.0f;
+        for (int i = 0; i < C; i += 64) {
+            const es::simd<float, 64> d = es::block_load<float, 64>(xr + i) - mean;
+            acc2 += d * d;
+        }
+        const float scale = 1.0f / es::sqrt_ieee(es::simd<float, 1>(es::reduce<float>(acc2, std::plus<>{}) / float(C) + EPS))[0];
+        for (int i = 0; i < C; i += 64) {
+            es::simd<float, 64> v = (es::block_load<float, 64>(xr + i) - mean) * scale;
+            v = v * es::block_load<float, 64>(w + i) + es::block_load<float, 64>(b + i);
+            es::block_store(yr + i, es::convert<hf>(::b70::vit_xe2::clamp_f16<64>(v)));
+        }
+    }
+};
+
+// Local Balanced FP16-input XMX GEMM dispatch tuned for MiniCPM-o 5.5 on BMG-G31 (cold-L2 sweep):
+//   - narrow (MT=2, wg=2x4, PF=2) for n <= 264 && rows <= 1152 (catches 264-row overview o/down/ds_down);
+//   - PF_DIST=0 for non-narrow cols <= 1152 (b.o, b.up, ds_up) and > 4304 (ds_down/mm_down);
+//   - PF_DIST=2 for non-narrow 1152 < cols <= 4304 && rows <= 4304 (b.down).
+// Reuses existing ::b70::vit_xe2::GemmRaw1P with zero edits to shared xe2_vit_ops.hpp (strictly 1-TU qwen35_tu.o).
+template <class YT>
+inline sycl::event matmul_raw_f16_in_minicpmo(sycl::queue& q, const hf* w, const hf* x, YT* y, const float* bias,
+                                              int rows, int cols, int n, bool add_to_y, ::b70::vit_xe2::Activation activation) {
+    namespace vit = ::b70::vit_xe2;
+    constexpr bool out16 = std::is_same_v<YT, hf>;
+    static_assert(out16 || std::is_same_v<YT, float>);
+    vit::check_raw_gemm(q, w, x, sizeof(hf), y, bias, rows, cols, n);
+    if (add_to_y && (out16 || activation != vit::Activation::none))
+        throw std::invalid_argument("ViT GEMM adds only to an FP32 output without activation");
+    const bool narrow = (n <= 264 && rows <= 1152);
+    const bool prefetch = narrow ? true : (cols > 1152 && rows <= 4304 && cols <= 4304);
+    const auto range = narrow ? vit::raw_gemm_range<2, 2, 2, 4>(rows, n) : vit::raw_gemm_range<4, 2>(rows, n);
+    const auto launch = [&]<bool Add, vit::Activation Act>() {
+        const auto submit = [&]<int MT, int PF>() {
+            return q.parallel_for(range, vit::GemmRaw1P<MT, 2, true, out16, Add, Act, PF>{{}, w, x, y, bias, n, cols, rows});
+        };
+        if (narrow) return submit.template operator()<2, 2>();
+        return prefetch ? submit.template operator()<4, 2>() : submit.template operator()<4, 0>();
+    };
+    if constexpr (!out16) {
+        if (add_to_y) return launch.template operator()<true, vit::Activation::none>();
+    }
+    switch (activation) {
+        case vit::Activation::gelu_tanh: return launch.template operator()<false, vit::Activation::gelu_tanh>();
+        case vit::Activation::gelu_erf: return launch.template operator()<false, vit::Activation::gelu_erf>();
+        default: return launch.template operator()<false, vit::Activation::none>();
+    }
+}
+
 // y[t] = x[idx[t]], or y[t] += x[idx[t]], on rows of C floats. All chunks of a batch share idx [rows]: chunk b writes
 // y rows b * rows + t and reads x rows b * x_rows + idx[t] (x_rows = 0: every chunk reads the same table).
 template <bool Add>
@@ -908,7 +971,7 @@ struct WindowAttentionKernel : ::b70::vit_xe2::EsimdProps {
 // Every channel keeps its inputs, its K order and its DPAS chain, so only the lane that computes it changes (0 ULP).
 // Two threads may write different halves of one cache line: the stores keep the default cache hints.
 struct QkvPrepack72Kernel : ::b70::vit_xe2::EsimdProps {
-    static constexpr int MT = 4, NT = 2, PF_DIST = 2;
+    static constexpr int MT = 4, NT = 2, PF_DIST = 0;
     static constexpr int N = 3 * C, SLOT = 16 * NT, SLOTS = N / SLOT, KB_PER_THREAD = MT / 2, TILES = (HD + 15) / 16;
     static_assert(HD == 72 && C % SLOT == 0 && SLOTS == 108 && TILES == 5);
     const hf *w, *x;             // [3 C][C], [batch * n_chunk][C]
@@ -2027,6 +2090,12 @@ private:
         const size_t y_bytes = size_t(n) * size_t(cols) * sizeof(hf);
         if (xa < ya + y_bytes && ya < xa + x_bytes)
             throw std::logic_error("minicpmo vision: FP16 LayerNorm cannot overlap input and output");
+        const uintptr_t align = xa | ya | reinterpret_cast<uintptr_t>(w.w) | reinterpret_cast<uintptr_t>(w.b);
+        if (cols == C && n > 0 && (align & 15u) == 0) {
+            const size_t g = (size_t(n) + 7u) / 8u * 8u;
+            q.parallel_for(sycl::nd_range<1>(g, 8), detail::LayerNormF16EsimdKernel{{}, x, w.w, w.b, y, n});
+            return;
+        }
         q.submit([&](sycl::handler& hd) {
             sycl::local_accessor<float, 1> slm(sycl::range<1>(detail::NORM_WG / detail::SG), hd);
             hd.parallel_for(sycl::nd_range<1>(size_t(n) * detail::NORM_WG, detail::NORM_WG),
@@ -2047,9 +2116,9 @@ private:
         if (fast) {
             hf *xn = reinterpret_cast<hf*>(normed), *hidden = reinterpret_cast<hf*>(d_ff);
             norm_f16(x, ln, xn, n, up.cols);
-            ::b70::vit_xe2::matmul_raw_f16_in(q, up.w, xn, hidden, up.b, up.rows, up.cols, n, false, act);
-            ::b70::vit_xe2::matmul_raw_f16_in(q, down.w, hidden, y, down.b, down.rows, down.cols, n, add,
-                                              Activation::none);
+            detail::matmul_raw_f16_in_minicpmo(q, up.w, xn, hidden, up.b, up.rows, up.cols, n, false, act);
+            detail::matmul_raw_f16_in_minicpmo(q, down.w, hidden, y, down.b, down.rows, down.cols, n, add,
+                                               Activation::none);
         } else {
             norm(x, ln, normed, n, up.cols);
             ::b70::vit_xe2::matmul<hf>(q, up.w, normed, d_ff, up.b, nullptr, up.rows, up.cols, n, false, act, false);
@@ -2086,8 +2155,8 @@ private:
             detail::launch_qkv_prepack72(q, b.qkv.w, xn16, pq, pk, pv, b.qkv.b, chunk_stride, n_chunk, batch);
             ::b70::vit_xe2::launch_attention_prepacked_batched<HD>(q, pq, pk, pv, att16, chunk_stride, n_chunk, batch,
                                                                    NH, attention_scale());
-            ::b70::vit_xe2::matmul_raw_f16_in(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,
-                                              Activation::none);
+            detail::matmul_raw_f16_in_minicpmo(q, b.o.w, att16, x, b.o.b, b.o.rows, b.o.cols, n, /*add_to_y=*/true,
+                                               Activation::none);
         } else {
             if (fast)
                 ::b70::vit_xe2::matmul_raw_f16_in(q, b.qkv.w, xn16, d_qkv, b.qkv.b, b.qkv.rows, b.qkv.cols, n, false,

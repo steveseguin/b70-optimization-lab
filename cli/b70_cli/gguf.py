@@ -278,14 +278,24 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
     return meta
 
 
+def _looks_like_lora_filename(name: str) -> bool:
+    """Narrow filename match for GGUF LoRA adapters (avoids matching words like 'adaptive')."""
+    low = name.lower()
+    if not low.endswith(".gguf"):
+        return False
+    return bool(re.search(r"(?:^|[-_.])(?:lora|adapter)(?:[-_.]|$)", low))
+
+
 def is_auxiliary_gguf(path: str | Path) -> bool:
-    """Return True for drafters (dflash2/dspark/mtp/eagle3/assistant), vision projectors (mmproj), Engram sidecars, or secondary split shards."""
+    """Return True for drafters (dflash2/dspark/mtp/eagle3/assistant), vision projectors (mmproj), LoRA adapters, Engram sidecars, or secondary split shards."""
     name = Path(path).name.lower()
     if any(tok in name for tok in ("mmproj", "dflash", "dspark", "draft", "eagle3", "speculator", "assistant")):
         return True
     if "engram-" in name or "-engram." in name or "_engram." in name or name == "engram.gguf" or name.endswith(".gguf_file"):
         return True
     if name.startswith("mtp-") or "-mtp." in name or name.endswith("-mtp.gguf"):
+        return True
+    if _looks_like_lora_filename(name):
         return True
     m = _SPLIT_SHARD_RE.search(name)
     if m and int(m.group(1)) > 1:

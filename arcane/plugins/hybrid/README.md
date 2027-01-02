@@ -17,10 +17,13 @@ Cross-vendor activation and KV byte parity remain unverified.
 | `ikc_cuda_plugin.cu` | `ikc_cuda` (`ikc-cuda-1.0`) | `ARCANE_VENDOR_NVIDIA_CUDA` (2) | CUDA runtime, libc, libpthread | `libarcane_backend_cuda.so` |
 | `ikc_hip_plugin.cpp` | `ikc_hip` (`ikc-hip-1.0`) | `ARCANE_VENDOR_AMD_HIP` (3) | HIP runtime, libc, libpthread | `libarcane_backend_hip.so` |
 
-All four support `q8_0-planar` (`ikc:layout/q8_0-planar@1`) and packed `Q4_K` super-blocks, and advertise
-`ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0)` and
-`ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED)` (plus `ARCANE_IKC_LAYOUT_ROW_MAJOR` on
-the CPU/CUDA/HIP tables) via `query_capabilities("supported_layouts_mask", ...)`. Capabilities
+All four support `q8_0-planar` (`ikc:layout/q8_0-planar@1`), packed `Q4_K` and packed `Q6_K`
+super-blocks (in matvec mode 0 and, for `Q4_K`/`Q6_K`, Transformer block mode 1), and advertise
+`ARCANE_IKC_LAYOUT_BIT` bits for layout IDs `1`, `3` and `7` — i.e. mask bits `1 | 3 | 7`
+(`(1u << 1) | (1u << 3) | (1u << 7) = 0x8A`, corresponding to `ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0`,
+`ARCANE_IKC_LAYOUT_Q4_K_PACKED` and `ARCANE_IKC_LAYOUT_Q6_K_PACKED`), plus bit `0`
+(`ARCANE_IKC_LAYOUT_ROW_MAJOR` on the CPU/CUDA/HIP tables) via
+`query_capabilities("supported_layouts_mask", ...)`. Capabilities
 include `ARCANE_CAP_PINNED_HOST | ARCANE_CAP_ASYNC_DMA | ARCANE_CAP_KV_SNAPSHOT |
 ARCANE_CAP_STAGE_FORWARD`.
 The CPU, CUDA and HIP tables also advertise `ARCANE_CAP_BF16 | ARCANE_CAP_FP16`.
@@ -40,34 +43,38 @@ under a scratch directory (for example `-o /tmp/hybrid-build/libref_ikc_cpu.so`)
 
 ### Reference CPU plugin (gcc)
 
+Pass `-ffp-contract=off` explicitly so GNU targets that enable FMA (`-march=haswell` or newer)
+cannot fuse the sequential FP32 `acc += w * x[k]` accumulation; `-lm` links `sqrtf`/`powf`/
+`sinf`/`cosf`/`expf` used by Transformer block mode.
+
 ```sh
-gcc -std=c99 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
-  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_cpu.so -lpthread
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_cpu.so -lpthread -lm
 ```
 
 Mock heterogeneous pair (emulated NVIDIA + AMD brands on CPU):
 
 ```sh
-gcc -std=c99 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
   -DREF_IKC_VENDOR_ENUM=ARCANE_VENDOR_NVIDIA_CUDA \
   -DREF_IKC_BACKEND_NAME='"ref_ikc_cuda"' -DREF_IKC_DEVICE_NAME='"Mock-IKC-CUDA"' \
-  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_cuda_mock.so -lpthread
+  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_cuda_mock.so -lpthread -lm
 
-gcc -std=c99 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
   -DREF_IKC_VENDOR_ENUM=ARCANE_VENDOR_AMD_HIP \
   -DREF_IKC_BACKEND_NAME='"ref_ikc_hip"' -DREF_IKC_DEVICE_NAME='"Mock-IKC-HIP"' \
-  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_hip_mock.so -lpthread
+  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c -o libref_ikc_hip_mock.so -lpthread -lm
 ```
 
 ### OpenCL plugin (standalone build without the OpenCL SDK)
 
 ```sh
-gcc -std=c99 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
-  arcane/plugins/hybrid/ikc_opencl_plugin.c -o libikc_opencl.so -ldl -lpthread
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  arcane/plugins/hybrid/ikc_opencl_plugin.c -o libikc_opencl.so -ldl -lpthread -lm
 ```
 
 `ikc_opencl_plugin.c` declares the minimal OpenCL 1.2 types, constants and function-pointer typedefs
@@ -193,10 +200,15 @@ row-major 144-byte `block_q4_K` super-blocks instead (see `Q4_K` below).
   ```
   - `weight_manifest == NULL` **and** `weight_manifest_bytes == 0`: valid, uses seed `0`.
   - Non-NULL `weight_manifest`: valid only when `weight_manifest_bytes == 16`, `struct_size == 16`,
-    `magic == 0x4D434B49u`, `reserved` in `{0, 3}` (see Q4_K below), and the pointer range is safe
-    (partial overlap with a tracked pinned host allocation is rejected). The plugins read it with
-    `memcpy`, so unaligned pointers are legal. All four plugins use half-open ranges `[base, end)`
-    for tracked pins, so adjacent pinned allocations never cause false boundary rejections.
+    `magic == 0x4D434B49u`, and `reserved` encodes a supported layout/mode pair via
+    `ikc_tf_decode_reserved` (`0`, `3` or `7` in the low 16 bits → layout `1`, `3` or `7` in matvec
+    mode `0`; `(1u << 16) | 3` or `(1u << 16) | 7` selects Transformer mode `1` — see Q4_K, Q6_K and
+    Transformer sections below). Invalid `reserved` values return `ARC_INVALID`. The pointer
+    range must be safe (partial overlap with a tracked pinned host allocation is rejected, and a
+    dangling pointer equal to a pin's exclusive end `pin + bytes` is rejected with `ARC_INVALID`).
+    The plugins read it with `memcpy`, so unaligned pointers are legal. All four plugins use
+    half-open ranges `[base, end)` for tracked pins, so adjacent pinned allocations never cause
+    false boundary rejections.
   - Any size/magic/struct mismatch returns `ARC_INVALID` in `kv_pool_create` and `stage_open`. The
     same manifest seed must be used for the KV pool and the stage opened on it, and it is consumed at
     open time (the descriptor copy stored internally clears `weight_manifest`).
@@ -226,14 +238,17 @@ All four plugins accept GGML-style `Q4_K` super-blocks (`block_q4_K`) alongside 
   - `weight_manifest == NULL` with `weight_manifest_bytes == 0`: `q8_0-planar` (`1`), seed `0`
     (100% backward compatible with callers that never pass a manifest).
   - Valid 16-byte manifest (`struct_size == 16`, `magic == 0x4D434B49u`): `reserved == 0` selects
-    `q8_0-planar` (`1`); `reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED` (`3`) selects `Q4_K`;
-    any other `reserved` value returns `ARC_INVALID`.
+    `q8_0-planar` (`1`); `reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED` (`3`) selects `Q4_K` matvec;
+    `reserved == ARCANE_IKC_LAYOUT_Q6_K_PACKED` (`7`) selects `Q6_K` matvec; `reserved ==
+    (1u << 16) | layout` selects Transformer block mode (`layout` `3` or `7`); any other
+    `reserved` value returns `ARC_INVALID`.
   - A stage's `layout` must equal its borrowed pool's `layout` (`pool->layout == layout`), and its
     manifest seed must match the pool seed, otherwise `stage_open` returns `ARC_INVALID`.
 - **Shape.** `Q4_K` requires `hidden % 256 == 0` and `1 <= hidden <= 32768` (`hidden = 128` is
   rejected with `ARC_INVALID`). `q8_0-planar` keeps its existing `hidden % 64 == 0` rule.
 - **Weight bytes (`144` per 256-element super-block).** Row `n` stores `hidden / 256` consecutive
-  144-byte super-blocks (`n * (hidden/256) * 144` bytes per layer):
+  144-byte super-blocks. Row `n`'s byte offset within the layer is `n * (hidden / 256) * 144`,
+  and total layer bytes = `hidden * (hidden / 256) * 144`:
   - bytes `[0..1]`: little-endian IEEE-754 FP16 `d` (super-scale);
   - bytes `[2..3]`: little-endian IEEE-754 FP16 `dmin` (super-min);
   - bytes `[4..15]`: `scales[12]`, packed 6-bit `scale`/`min` for 8 groups of 32 elements
@@ -247,7 +262,77 @@ All four plugins accept GGML-style `Q4_K` super-blocks (`block_q4_K`) alongside 
     with `-cl-std=CL1.2` on OpenCL; non-FMA `__fmul_rn`/`__fadd_rn`/`__fsub_rn` intrinsics on CUDA/HIP)
     and reuse the same 16-bit KV observation writes and snapshots. This `Q4_K_PACKED` row-major
     format is distinct from the optional tiled `xetile16` hook described above.
-    Deterministic built-in `Q4_K` weights use `ikc_q4_k_common.h:ikc_q4_k_fill_layer`.
+    Deterministic built-in `Q4_K` matvec weights use `ikc_q4_k_common.h:ikc_q4_k_fill_layer`
+    (Transformer mode uses the centered `ikc_transformer_common.h:ikc_tf_q4_k_fill_row` fixture).
+
+### `Q6_K` (`ARCANE_IKC_LAYOUT_Q6_K_PACKED = 7`)
+
+All four plugins also accept GGML-style `Q6_K` super-blocks (`block_q6_K`, `210` bytes per
+`256`-element super-block, matching `IKC_XETILE16_Q6_K` and GGML `dequantize_row_q6_K`), laid
+out and decoded by `ikc_q6_k_common.h`:
+
+- **Manifest selection.** For matvec mode `0`, set manifest `reserved ==
+  ARCANE_IKC_LAYOUT_Q6_K_PACKED` (`7`) in both `kv_pool_create` and `stage_open` (pool and
+  stage layout/mode/seed must match). `hidden` must satisfy `hidden % 256 == 0` and
+  `1 <= hidden <= 32768` (`hidden = 128` is rejected with `ARC_INVALID`).
+- **Weight bytes (`210` per 256-element super-block).** Row `n` stores `hidden / 256`
+  consecutive 210-byte super-blocks; row `n`'s byte offset is `n * (hidden / 256) * 210` and
+  total layer bytes = `hidden * (hidden / 256) * 210`:
+  - bytes `[0..127]`: `ql[128]` (low 4 bits of the 6-bit codes);
+  - bytes `[128..191]`: `qh[64]` (high 2 bits of the 6-bit codes);
+  - bytes `[192..207]`: `scales[16]` (signed `int8_t` 8-bit scales, 16 scales per super-block);
+  - bytes `[208..209]`: little-endian IEEE-754 FP16 `d` (super-scale, decoded with exact
+    software FP16→FP32).
+  - Element `w = (d * (float)scale) * (float)(q6 - 32)` where `q6` in `[0, 63]` combines the
+    `ql` low nibble and a 2-bit field of `qh` using GGML's four-quadrant mapping
+    (`ikc_q6_k_dequant_elem` gives the exact `ql`/`qh`/scale index mapping for column
+    `col_in_block` in `[0, 255]`). Like `Q4_K`, matvec accumulation is sequential FP32
+    `acc += w * x[k]` with FP contraction disabled and uses the same 16-bit KV observation
+    writes and snapshots. Deterministic built-in `Q6_K` weights come from
+    `ikc_q6_k_common.h:ikc_q6_k_fill_row` (`d` normal positive FP16 in `~6.1e-5..7.6e-5`,
+    non-zero signed scales in `[-64, 64]` with mixed signs, pseudo-random `ql`/`qh`).
+
+### Transformer block mode (`IKC_STAGE_MODE_TRANSFORMER = 1`)
+
+In addition to `IKC_STAGE_MODE_MATVEC` (`0`, multi-layer FP32 matvec), all four plugins
+implement an autoregressive Transformer block stack over the stage's layers
+`[layer_begin, layer_end)` in `ikc_transformer_common.h`:
+
+- **Manifest mode selection.** `reserved = (1u << 16) | layout` (equivalently
+  `IKC_MANIFEST_PACK_RESERVED(layout, IKC_STAGE_MODE_TRANSFORMER)`), with `layout` =
+  `ARCANE_IKC_LAYOUT_Q4_K_PACKED` (`3`, so `reserved = 0x10003`) or
+  `ARCANE_IKC_LAYOUT_Q6_K_PACKED` (`7`, so `reserved = 0x10007`). The low 16 bits hold the
+  layout field (`0 -> q8_0-planar` layout `1`, `3 -> 3`, `7 -> 7`) and bits `31:16` hold the
+  stage mode (`0` = `IKC_STAGE_MODE_MATVEC`, `1` = `IKC_STAGE_MODE_TRANSFORMER`). Mode `1` is
+  valid only for `Q4_K` (`3`) and `Q6_K` (`7`); `q8_0-planar` mode `1` or unknown fields return
+  `ARC_INVALID`. The same manifest `seed` and `reserved` must be passed to `kv_pool_create`
+  and `stage_open`.
+- **Geometry and dtypes (`ikc_tf_shape_valid`).** `hidden % 256 == 0` and `1 <= hidden <= 32768`;
+  `head_dim` even with `2 <= head_dim <= IKC_TF_MAX_HEAD_DIM` (`512`) and `hidden % head_dim == 0`;
+  `n_heads = hidden / head_dim`, `kv_heads > 0` and `n_heads % kv_heads == 0` (GQA group size
+  `n_heads / kv_heads`); `kv_dtype` must be `ARC_DT_BF16` (`1`) or `ARC_DT_FP16` (`2`), while
+  `wire_dtype` stays `ARC_DT_FP32`. Per `stage_forward`, `rows` in `[1, max_rows]`, `slot < slots`
+  and `position + rows <= kv_tokens` as in mode `0`.
+- **Block math (per local layer, in place on FP32 `x`).** Seven quantized weight matrices per
+  layer — `WQ`, `WO`, `WGATE`, `WUP` (`hidden × hidden`), `WK`, `WV` (`kv_dim × hidden` where
+  `kv_dim = kv_heads * head_dim`) and `WDOWN` (`hidden × ffn_dim`, `ikc_tf_ffn_dim(hidden) ==
+  hidden`) — plus two norm vectors in `[0.85, 1.15)`:
+  1. Pre-attention RMSNorm with `IKC_TF_RMS_EPS` (`1e-5f`).
+  2. `Q`/`K`/`V` projections, then RoPE on adjacent pairs with `IKC_TF_ROPE_THETA` (`10000.0f`,
+     `freq = theta^(-2j/head_dim)`, angle `(position + r) * freq`) applied to all `n_heads`
+     `Q` heads and `kv_heads` `K` heads.
+  3. Store real `K`/`V` into the KV pool as round-to-nearest-even BF16 or FP16 according to
+     `kv_dtype` (mode `1` replaces mode `0`'s XOR observation words with real cached `K`/`V`;
+     snapshots still save/restore the raw 16-bit pool bytes).
+  4. Causal GQA over cached `K`/`V` positions `t = 0 .. position + r` with `1 / sqrt(head_dim)`
+     scaling and online softmax (`kvh = h / (n_heads / kv_heads)`).
+  5. `WO` projection + residual add, pre-FFN RMSNorm, SwiGLU (`(g / (1 + exp(-g))) * up` on
+     `WGATE`/`WUP` outputs, `ffn_dim = hidden`), `WDOWN` projection + residual add.
+- **CUDA/HIP `grid.y <= 65535` chunking.** CUDA and HIP row-parallel kernels index output rows
+  by `row_offset + blockIdx.y`. Every launch (matvec and Transformer projections) is dispatched
+  in a loop `for (row_off = 0; row_off < rows; row_off += 65535u)` with chunk size
+  `min(65535u, rows - row_off)` and `dim3 grid(gx, chunk)`, so `grid.y` never exceeds the
+  hardware limit of `65535` regardless of `rows` or matrix output width.
 
 ## Runtime dependencies
 
@@ -281,23 +366,23 @@ objects and the test**. Use the following commands for comparable diagnostic tim
 ```sh
 mkdir -p /tmp/hybrid_2a_build /tmp/hybrid_2a_out
 
-gcc -std=c99 -O0 -Wall -Wextra -Werror -fPIC -shared \
+gcc -std=c99 -O0 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
   -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
   arcane/plugins/hybrid/ikc_opencl_plugin.c \
-  -o /tmp/hybrid_2a_build/libikc_opencl.so -ldl -lpthread
+  -o /tmp/hybrid_2a_build/libikc_opencl.so -ldl -lpthread -lm
 
-gcc -std=c99 -O0 -Wall -Wextra -Werror -fPIC -shared \
+gcc -std=c99 -O0 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
   -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
   arcane/plugins/hybrid/ref_ikc_cpu_plugin.c \
-  -o /tmp/hybrid_2a_build/libref_ikc_cpu.so -lpthread
+  -o /tmp/hybrid_2a_build/libref_ikc_cpu.so -lpthread -lm
 
-g++ -std=c++20 -O0 -Wall -Wextra -Werror \
+g++ -std=c++20 -O0 -Wall -Wextra -Werror -ffp-contract=off \
   -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -Iarcane/include/hybrid -Ispec/ikc/reference \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
   tests/hybrid/test_hybrid_b70_opencl_live.cpp \
-  -o /tmp/hybrid_2a_build/test_hybrid_b70_opencl_live -ldl -lpthread
+  -o /tmp/hybrid_2a_build/test_hybrid_b70_opencl_live -ldl -lpthread -lm
 ```
 
 Pass the OpenCL plugin first, the CPU reference second and an optional JSON path last.
@@ -310,6 +395,51 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
   /tmp/hybrid_2a_build/libikc_opencl.so \
   /tmp/hybrid_2a_build/libref_ikc_cpu.so \
   /tmp/hybrid_2a_out/live_results.json
+```
+
+## Q4_K and Transformer Phase 2C live tests (B70 OpenCL + CPU)
+
+`test_hybrid_q4k_b70_opencl_live.cpp` includes `ikc_q4_k_common.h` from
+`arcane/plugins/hybrid`, so `-Iarcane/plugins/hybrid` is required alongside
+`-Iarcane/include/hybrid`. Use `-ffp-contract=off` and link `-lm` for both the shared plugins
+and the live tests (matching the Phase 2B receipt flags; `ASan`/`UBSan` flags may be added as
+in the 2A block above). Build from the repository root without `icpx`/`ocloc`:
+
+```sh
+mkdir -p /tmp/hybrid_2c_build
+
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  arcane/plugins/hybrid/ikc_opencl_plugin.c \
+  -o /tmp/hybrid_2c_build/libikc_opencl.so -ldl -lpthread -lm
+
+gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  arcane/plugins/hybrid/ref_ikc_cpu_plugin.c \
+  -o /tmp/hybrid_2c_build/libref_ikc_cpu.so -lpthread -lm
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  tests/hybrid/test_hybrid_q4k_b70_opencl_live.cpp \
+  -o /tmp/hybrid_2c_build/test_hybrid_q4k_b70_opencl_live -ldl -lm -lpthread
+```
+
+Run with `<libikc_opencl.so> <libref_ikc_cpu.so> [json]` (OpenCL plugin first, CPU reference
+second, optional JSON receipt path third; requires the physical B70). The Q4_K test also
+checks a hand-coded 144-byte `block_q4_K` against an independent inline GGML decode
+(`golden_q4k_pass`) and an unmatched `pin + bytes` endpoint rejection on the CPU plugin
+(`unmatched_pin_endpoint_pass`); both flags are included in the JSON `pass` gate while keeping
+all Phase 2B JSON keys intact.
+
+For the Phase 2C Transformer block live test (Transformer mode `reserved = (1u << 16) | layout`
+over `Q4_K`/`Q6_K`), use the same include paths, `-ffp-contract=off` and `-lm` (link order
+`-ldl -lm -lpthread` or `-ldl -lpthread -lm` is equivalent):
+
+```sh
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+  -Iarcane/include/hybrid -Iarcane/plugins/hybrid -Ispec/ikc/reference \
+  tests/hybrid/test_hybrid_transformer_b70_opencl_live.cpp \
+  -o /tmp/hybrid_2c_build/test_hybrid_transformer_b70_opencl_live -ldl -lm -lpthread
 ```
 
 ## What passed on TurinD8

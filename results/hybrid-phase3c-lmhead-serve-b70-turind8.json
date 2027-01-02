@@ -1,0 +1,225 @@
+{
+  "phase": "Hybrid 3c",
+  "dispatch_id": "ZNSEmX4RCVdukXSx",
+  "host": "steve-TURIND8-2L2T",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (32530182144 B, OpenCL 1.2 via dlopen)",
+  "base_commit": "3bdc6b2d4510708faa847bc34caf04ec2d2247df",
+  "models_stamp": "opus=paused kimi=phase3c astra=phase3c carbon=paused",
+  "scope": "On-device output_norm + lm_head + argmax (IKRW v3 + lm_head_v1 capability) across ALL 4 ABI plugins (OpenCL, CPU, CUDA, HIP) with 2-stage WG=64 local-memory OpenCL B70 argmax + loopback-only OpenAI HTTP --serve (/health, /v1/models, /v1/chat/completions non-stream & UTF-8-buffered SSE) + strict RFC 8259 JSON duplicate-key and exact-int validation.",
+  "ikrw_manifest_version": 3,
+  "ikrw_manifest_bytes": 128,
+  "ikc_lm_head_v1_bytes": 16,
+  "dmesg_fault_delta": null,
+  "journalctl_xe_fault_delta": 0,
+  "temp_ggufs_deleted": true,
+  "opencl_standalone_half_tokens": 0,
+  "version_gate_and_overflow_check": {
+    "cpu_plugin": "lm_head_v1 OK (16B), v2(old+v3 size)->ARC_INVALID, v3->ARC_OK, tie-break id=17, 128x1e19f overflow->ARC_INVALID, NaN->ARC_INVALID",
+    "opencl_plugin": "lm_head_v1 OK (16B), v2(old+v3 size)->ARC_INVALID, v3->ARC_OK, tie-break id=17 logit=255.998718, 128x1e19f overflow->ARC_INVALID, NaN->ARC_INVALID",
+    "sha256": "02b9af2ec2ac86ad307ffc2034d632ccf8250379db2a8a4f61beeb4ad32b6aed"
+  },
+  "phase2c_regression": {
+    "pass": true,
+    "golden_q6k_pass": true,
+    "unmatched_pin_endpoint_pass": true,
+    "teardown_pass": true,
+    "unloaded": true,
+    "sha256": "c3511c21c4a0b8ea553edaa5efd08f196342a739dd5b1c89d1b8772669f0cfba"
+  },
+  "lsan_baseline_check": {
+    "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf 24+0 ASan+UBSan",
+    "leaked_bytes": 102,
+    "leaked_allocs": 3,
+    "breakdown": "48B direct + 48B indirect + 6B indirect (unchanged baseline from Phases 2A-3B)",
+    "sha256": "04205c2e13fe60e700063e9aeb8ba145038a2c4577b0c93ec05c9082d8364c35"
+  },
+  "models": [
+    {
+      "filename": "qwen3-1.7b-q4_k_m.gguf",
+      "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+      "arch": "qwen3",
+      "has_qk_norm": true,
+      "temp_gguf_deleted": true,
+      "ab_28_0_o3": {
+        "same_token_ids": true,
+        "gpu_lm_head": {
+          "decode_ms_per_tok_median": 57.981149,
+          "decode_tok_s": 17.24698488,
+          "lm_head_ms_median": 12.915166,
+          "lm_head_on_device": true,
+          "prefill_ms": 331.822321,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "0bdcb3c671a1eb51825d2d81cfa3648cb9b1b9df72bdbb81bd7d27afbb96cce9"
+        },
+        "host_lm_head": {
+          "decode_ms_per_tok_median": 168.512893,
+          "decode_tok_s": 5.934264033,
+          "lm_head_ms_median": 114.244504,
+          "lm_head_on_device": false,
+          "prefill_ms": 430.592983,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "1b2da78d7f27f680d09092983fd0a352d1a92792874b49c5707cfdb447063cef"
+        },
+        "e2e_speedup": 2.906,
+        "lm_head_speedup": 8.85
+      },
+      "verify_14_14_o3": {
+        "matched_tokens": 12,
+        "total_tokens": 12,
+        "exact_token_match": true,
+        "lm_head_host_matches": 12,
+        "lm_head_host_total": 12,
+        "rel_L2": 0.001420695128,
+        "max_abs": 0.0426940918,
+        "max_rel_L2": 0.001451457703,
+        "boundary_ring_ms_median": 0.055851,
+        "pass": true,
+        "sha256": "df209607e5966b1bd16baf738c084a1effc51c62897c998476f2eeb8894ab0b6"
+      },
+      "asan_ubsan_28_0": {
+        "pass": true,
+        "teardown_ok": true,
+        "unloaded": true,
+        "lm_head_on_device": true,
+        "sha256": "2537d9d5a08f20c1ead48b1bd955f3d8ab7388e313e15374465448c0fd8eae60"
+      }
+    },
+    {
+      "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "arch": "qwen2",
+      "has_qk_norm": false,
+      "temp_gguf_deleted": true,
+      "ab_24_0_o3": {
+        "same_token_ids": true,
+        "gpu_lm_head": {
+          "decode_ms_per_tok_median": 16.4204835,
+          "decode_tok_s": 60.89954659,
+          "lm_head_ms_median": 1.373474,
+          "lm_head_on_device": true,
+          "prefill_ms": 145.824731,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "0f3d4183913661e7cf632d560b062c3f0471ac46358e46cb878a0c296108a6ea"
+        },
+        "host_lm_head": {
+          "decode_ms_per_tok_median": 26.9720245,
+          "decode_tok_s": 37.07545201,
+          "lm_head_ms_median": 11.787,
+          "lm_head_on_device": false,
+          "prefill_ms": 145.690241,
+          "teardown_ok": true,
+          "unloaded": true,
+          "pass": true,
+          "sha256": "f79881b5479e29c00eecfcb2948d89a7bba32f16fd924a928934e1c45dbd867a"
+        },
+        "e2e_speedup": 1.643,
+        "lm_head_speedup": 8.58
+      },
+      "verify_12_12_asan_ubsan_ignore_eos": {
+        "matched_tokens": 12,
+        "total_tokens": 12,
+        "exact_token_match": true,
+        "lm_head_host_matches": 12,
+        "lm_head_host_total": 12,
+        "rel_L2": 0.0003875384126,
+        "max_abs": 0.01470184326,
+        "max_rel_L2": 0.005998026852,
+        "boundary_ring_ms_median": 0.06611,
+        "pass": true,
+        "sha256": "4ec6b2b576b3c32708fb0ae14b1e4941c72b961abd6a30e575c22d83ab0d5492"
+      }
+    }
+  ],
+  "http_serve_loopback": {
+    "non_loopback_0_0_0_0_rejected": true,
+    "suites": [
+      {
+        "label": "qwen3-1.7b-o3-28+0",
+        "health": {
+          "status": "ok",
+          "model": "Qwen3-1.7B",
+          "arch": "qwen3",
+          "n_layers": 28,
+          "split": [
+            28
+          ],
+          "lm_head_on_device": true,
+          "has_qk_norm": true,
+          "kv_dtype": "bf16"
+        },
+        "non_stream_content": "<think>\nOkay, the user is asking for the capital of France. I know that France's capital is Paris. Let",
+        "timings": {
+          "prefill_ms": 409.252813,
+          "decode_ms_per_tok_median": 67.616687,
+          "decode_tok_s": 14.7892487,
+          "lm_head_ms_median": 12.91814,
+          "lm_head_on_device": true
+        },
+        "sse_chunks": 25,
+        "sse_matches_non_stream": true,
+        "sigterm_rc": 0
+      },
+      {
+        "label": "qwen2.5-0.5b-san-12+12",
+        "health": {
+          "status": "ok",
+          "model": "qwen2.5-0.5b-instruct",
+          "arch": "qwen2",
+          "n_layers": 24,
+          "split": [
+            12,
+            24
+          ],
+          "lm_head_on_device": true,
+          "has_qk_norm": false,
+          "kv_dtype": "bf16"
+        },
+        "non_stream_content": "The capital of France is Paris.",
+        "timings": {
+          "prefill_ms": 53150.44824,
+          "decode_ms_per_tok_median": 2054.190698,
+          "decode_tok_s": 0.4868097207,
+          "lm_head_ms_median": 396.935108,
+          "lm_head_on_device": true
+        },
+        "sse_chunks": 8,
+        "sse_matches_non_stream": true,
+        "sigterm_rc": 0
+      }
+    ],
+    "extra_checks": [
+      "404",
+      "405",
+      "400_bad_json",
+      "400_empty_messages",
+      "400_duplicate_key",
+      "400_fractional_max_tokens",
+      "400_exponent_max_tokens"
+    ],
+    "all_pass": true,
+    "sha256": "a68e8baff427030f49190a543312cef2fadf98f5d1c9ea4dbf2ee390f71ae224"
+  },
+  "codex_audit": {
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "high",
+    "rounds": [
+      "v1: FAIL (3 P0, 12 P1, 4 P2) -> fixed all",
+      "v2: FAIL (0 P0, 6 P1, 5 P2) -> fixed all",
+      "v3: FAIL (0 P0, 5 P1, 2 P2) -> fixed all",
+      "v4: FAIL (0 P0, 2 P1, 3 P2) -> fixed all + stated Phase 3C default-on contract",
+      "v5: PASS (0 P0, 0 P1, 2 P2)"
+    ],
+    "final_verdict": "VERDICT: PASS \u2014 0 P0, 0 P1",
+    "residual_p2_notes": [
+      "tools/hybrid/arcane_hybrid_run.cpp:567: restore clean-guard before device close() after failed child stage_close()",
+      "tools/hybrid/arcane_hybrid_run.cpp:2148-2149: reject combining --serve with --verify-single-stage explicitly"
+    ],
+    "cuda_hip_verification": "source review + Clang host/device stub syntax checks (native CUDA/HIP toolchains absent on host)"
+  }
+}

@@ -753,5 +753,8 @@ def register_check_oracle(sub):
                    help="external runner to test, run as: CMD ORACLE_ID M N K WEIGHTS ACTS OUT")
     p.add_argument("--timeout", type=int, default=60, help="per-case subprocess timeout in seconds")
     p.add_argument("--json", action="store_true", help="print full structured JSON report")
+    p.add_argument("--sarif", metavar="FILE_OR_DASH", help="write SARIF 2.1.0 report to file or '-' for stdout")
+    p.add_argument("--badge", metavar="FILE_OR_DASH", help="write status badge JSON or SVG to file or '-' for stdout")
+    p.add_argument("--badge-format", choices=("json", "svg"), help="override badge format (default: svg for .svg, else json)")
     p.set_defaults(func=cmd_check_oracle)
     return p

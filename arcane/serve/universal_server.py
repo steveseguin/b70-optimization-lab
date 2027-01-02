@@ -508,12 +508,19 @@ _QWEN_CHATML_MACROS = r"""{%- macro render_content(content) -%}
 BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (issue #327 fallback; the model shipped none). -#}
 """ + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
 {%- if enable_thinking is none -%}
     {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}
 {%- elif enable_thinking -%}
     {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
 {%- else -%}
     {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+    {%- endfor -%}
 {%- endif -%}
 {{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
 {%- if tools -%}{{- '\n\n' ~ render_tools(tools) -}}{%- endif -%}
@@ -523,7 +530,11 @@ BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (iss
     {%- if role in ('system', 'user') -%}
         {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
     {%- elif role == 'assistant' -%}
-        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- else -%}
+            {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- endif -%}
         {{- '<|im_start|>assistant\n<think>' ~ (reasoning | trim) ~ '</think>' ~ (render_content(message.get('content')) | trim) -}}
         {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
         {{- '<|im_end|>\n' -}}
@@ -3042,10 +3053,41 @@ _THINKING_EFFORT_OFF = frozenset({"none", "off", "disabled", "false", "no", "0"}
 _THINKING_EFFORT_ON = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "on", "true", "yes", "1", "enabled"})
 
 
+def _parse_think_param(value: Any, field: str = "think") -> bool:
+    """Parse an Ollama/OpenAI `think` boolean or thinking-level string into a boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        label = value.strip().lower()
+        if label in _THINKING_EFFORT_OFF:
+            return False
+        if label in _THINKING_EFFORT_ON:
+            return True
+        raise ChatRequestError(
+            f"Unsupported {field} {value!r}; expected a boolean or none/off/minimal/low/medium/high/xhigh/max"
+        )
+    raise ChatRequestError(f"{field} must be a boolean or a thinking level string")
+
+
+def _is_glm4_model(arch: str, model_name: str) -> bool:
+    name_low = (model_name or "").lower()
+    return (
+        arch in ("glm4moelite", "glm4", "chatglm")
+        or (
+            arch in ("", "custom", "deepseek2")
+            and "deepseek" not in name_low
+            and "mistral" not in name_low
+            and bool(re.search(r"(?:^|[^a-z0-9])glm-?4(?:\b|[._-])", name_low))
+        )
+    )
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
-    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
+    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe") and not _is_glm4_model(arch, model_name):
         return False
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("enable_thinking") is not None:
@@ -3056,6 +3098,10 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, defaul
         return _parse_thinking_flag(ctk["thinking"], "thinking")
     if req.get("thinking") is not None:
         return _parse_thinking_flag(req["thinking"], "thinking")
+    if isinstance(ctk, dict) and ctk.get("think") is not None:
+        return _parse_think_param(ctk["think"], "think")
+    if req.get("think") is not None:
+        return _parse_think_param(req["think"], "think")
     raw_effort: Any = None
     if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
         raw_effort = ctk.get("reasoning_effort")
@@ -3607,9 +3653,10 @@ def _order_tool_results(messages: list[dict], out: list[dict]) -> None:
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
-    def __init__(self, dialect: str, template: str):
+    def __init__(self, dialect: str, template: str, model_name: str = ""):
         self.dialect = dialect
         self.template = template
+        self.model_name = model_name
         self.markers: dict[str, str] = {}
         self.call_tools: list[dict] = []
         self.inkling_tools = []
@@ -3813,12 +3860,16 @@ class ToolPrompt:
                          (name or "") + self.gemma_value(value, self.marker) + self.marker("<tool_response|>")}
                 else:
                     # Native TC and several architecture templates accept only user/assistant turns.
-                    role = "tool" if (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen") else "user"
+                    is_glm4_tool = not native and _is_glm4_model(arch, getattr(self, "model_name", ""))
+                    role = "tool" if (
+                        (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen")
+                        or is_glm4_tool
+                    ) else "user"
                     tags = {"chatml_qwen": ("<tool_response>", "</tool_response>"),
                             "lfm3": ("<|tool_response_start|>", "<|tool_response_end|>"),
                             "gemma4": ("<|tool_response>", "<tool_response|>"),
                             "mistral_deepseek": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]")}
-                    left, right = tags.get(self.dialect, ("", ""))
+                    left, right = ("", "") if is_glm4_tool else tags.get(self.dialect, ("", ""))
                     if self.dialect == "mistral_deepseek" and "tool▁call▁begin" in self.template:
                         left, right = "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"
                     result = {"tool_call_id": cid, "name": name}
@@ -4075,13 +4126,17 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
 
 
 def _thinking_explicitly_disabled(req: dict[str, Any]) -> bool:
-    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / reasoning.effort=none."""
+    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / think=false / reasoning.effort=none."""
     ctk = req.get("chat_template_kwargs")
     ctk = ctk if isinstance(ctk, dict) else {}
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         val = source.get(key)
         if val is not None:
-            return not _parse_thinking_flag(val, key)
+            return not (_parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key))
     raw_effort: Any = None
     for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
         if src is not None and str(src).strip():
@@ -4125,15 +4180,24 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
 
     thinking: Any = None
     thinking_field = "enable_thinking"
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         if source.get(key) is not None:
             thinking = source[key]
             thinking_field = key
             break
     if thinking is not None:
-        # An explicit enable_thinking/thinking switch wins on conflict (as _resolve_thinking always let it).
-        if not _parse_thinking_flag(thinking, thinking_field):
+        # An explicit enable_thinking/thinking/think switch wins on conflict (as _resolve_thinking always let it).
+        is_on = _parse_think_param(thinking, thinking_field) if thinking_field == "think" else _parse_thinking_flag(thinking, thinking_field)
+        if not is_on:
             return "low" if muse else "off"
+        if thinking_field == "think" and isinstance(thinking, str):
+            norm_think = normalize_reasoning_effort(thinking)
+            if norm_think not in (None, "off"):
+                return "medium" if muse and thinking.strip().lower() == "medium" else norm_think
         return effort if effort not in (None, "off") else "high"
     if muse:
         if effort == "off" or (effort is None and str(req.get("model") or "").lower().endswith("-chat")):
@@ -4168,9 +4232,14 @@ def _resolve_nemochonk_thinking(req: dict[str, Any], json_cmd: bytes | None) -> 
     ctk = ctk if isinstance(ctk, dict) else {}
     reasoning = req.get("reasoning")
     enabled: bool | None = None
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         if source.get(key) is not None:
-            enabled = _parse_thinking_flag(source[key], key)
+            val = source[key]
+            enabled = _parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key)
             break
     effort: str | None = None
     for raw in (ctk.get("reasoning_effort"), req.get("reasoning_effort"),
@@ -4207,6 +4276,8 @@ def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("preserve_thinking") is not None:
         return _parse_strict_bool(ctk["preserve_thinking"], "preserve_thinking")
+    if req.get("preserve_thinking") is not None:
+        return _parse_strict_bool(req["preserve_thinking"], "preserve_thinking")
     return True
 
 
@@ -4322,9 +4393,14 @@ def _resolve_inkling_effort(req: dict[str, Any]) -> float:
     ctk = ctk if isinstance(ctk, dict) else {}
     thinking = req.get("thinking")
     off = False
-    for val, name in ((req.get("enable_thinking"), "enable_thinking"), (ctk.get("enable_thinking"), "enable_thinking"),
-                      (thinking if not isinstance(thinking, dict) else None, "thinking")):
-        if val is not None and not _parse_strict_bool(val, name):
+    for val, name in (
+        (req.get("enable_thinking"), "enable_thinking"),
+        (ctk.get("enable_thinking"), "enable_thinking"),
+        (thinking if not isinstance(thinking, dict) else None, "thinking"),
+        (req.get("think"), "think"),
+        (ctk.get("think"), "think"),
+    ):
+        if val is not None and not (_parse_think_param(val, name) if name == "think" else _parse_strict_bool(val, name)):
             off = True
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         off = True
@@ -4491,11 +4567,16 @@ def _resolve_deepseek41_thinking(req: dict[str, Any]) -> tuple[bool, int, bool]:
             raise ChatRequestError(f'Invalid thinking_mode {mode!r}; expected "thinking" or "chat"')
         thinking = mode == "thinking"
     else:
-        for source, key in ((ctk, "thinking"), (ctk, "enable_thinking"), (req, "thinking"), (req, "enable_thinking")):
+        for source, key in (
+            (ctk, "thinking"), (ctk, "enable_thinking"), (ctk, "think"),
+            (req, "thinking"), (req, "enable_thinking"), (req, "think"),
+        ):
             value = source.get(key)
             if value is None:
                 continue
-            if isinstance(value, dict):
+            if key == "think":
+                thinking = _parse_think_param(value, key)
+            elif isinstance(value, dict):
                 kind = value.get("type")
                 if kind not in ("enabled", "disabled", "adaptive"):
                     raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
@@ -4675,6 +4756,10 @@ def _format_deepseek41_segments(
 
 
 QWEN35_ARCHS = ("qwen35", "qwen35moe")
+# minicpmo5_5 / zyxt run on the Qwen3.5 graph with ChatML framing but without Qwen3.5's default thinking tags
+# (mirrors tokenizer.hpp is_qwen_chat_arch() vs is_thinking_qwen_arch()).
+QWEN35_ALIAS_ARCHS = ("minicpmo5_5", "zyxt")
+QWEN35_FAMILY_ARCHS = QWEN35_ARCHS + QWEN35_ALIAS_ARCHS
 QWEN35_CHAT_FRAMINGS = ("preserve", "official_trim")
 
 
@@ -4803,6 +4888,20 @@ def _format_nemochonk_segments(
     return segs, ["</s>"], think_mode == "open"
 
 
+def _strip_empty_assistant_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop empty/whitespace reasoning_content from assistant history so it is never replayed (#7114/#34177)."""
+    out: list[dict[str, Any]] = []
+    changed = False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and "reasoning_content" in m:
+            rc = m.get("reasoning_content")
+            if rc is None or (isinstance(rc, str) and not rc.strip()):
+                m = {k: v for k, v in m.items() if k != "reasoning_content"}
+                changed = True
+        out.append(m)
+    return out if changed else messages
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -4905,7 +5004,7 @@ def format_chat_segments(
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
 
-    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_ARCHS) and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_FAMILY_ARCHS) and "deepseek" not in low:
         trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
         for m in messages:
             role = str(m.get("role") or "user")
@@ -4935,6 +5034,57 @@ def format_chat_segments(
                 segs.append(("</think>", True))
                 segs.append(("\n\n", False))
         return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+    if _is_glm4_model(arch, model_name):
+        # zai-org/GLM-4.7-Flash chat_template.jinja (trim_blocks=True, lstrip_blocks=True).
+        last_user_index = max(
+            (i for i, m in enumerate(messages) if str(m.get("role") or "user") == "user"),
+            default=-1,
+        )
+        segs.extend([("[gMASK]", True), ("<sop>", True)])
+        for i, m in enumerate(messages):
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                segs.append(("<|system|>", True))
+                segs.append((content, False))
+            elif role == "user":
+                segs.append(("<|user|>", True))
+                segs.append((content, False))
+            elif role == "assistant":
+                segs.append(("<|assistant|>", True))
+                rc_field = m.get("reasoning_content")
+                if isinstance(rc_field, str):
+                    reasoning = rc_field
+                elif "</think>" in content:
+                    parts = content.split("</think>")
+                    head = parts[0].rstrip("\n")
+                    reasoning = head.split("<think>")[-1].lstrip("\n")
+                    content = parts[-1].lstrip("\n")
+                else:
+                    reasoning = ""
+                r = reasoning.strip()
+                if i > last_user_index and r:
+                    segs.append(("<think>", True))
+                    segs.append((r, False))
+                    segs.append(("</think>", True))
+                else:
+                    segs.append(("</think>", True))
+                body = content.strip()
+                if body:
+                    segs.append((body, False))
+            elif role == "tool":
+                prev_role = str(messages[i - 1].get("role") or "user") if i > 0 else None
+                if prev_role != "tool":
+                    segs.append(("<|observation|>", True))
+                segs.extend([("<tool_response>", True), (content, False), ("</tool_response>", True)])
+            elif role == "observation":
+                segs.append(("<|observation|>", True))
+                segs.append((content, False))
+        segs.append(("<|assistant|>", True))
+        started_in_think = bool(enable_thinking)
+        segs.append(("<think>", True) if started_in_think else ("</think>", True))
+        return segs, ["<|endoftext|>", "<|user|>", "<|observation|>"], started_in_think
 
     if "deepseek" in low:
         for m in messages:
@@ -5033,9 +5183,10 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
         raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
 
 
-def _env_flag_enabled(name: str, default: bool = True) -> bool:
+def _env_flag_enabled(name: str, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
-    raw = os.environ.get(name)
+    source = os.environ if env is None else env
+    raw = source.get(name)
     if raw is None or raw == "":
         return default
     # Nonempty whitespace or a non-numeric prefix converts to zero.
@@ -6316,7 +6467,7 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 
 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
-MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, and the engine takes 1..15)
+MUSE_DFLASH_SPEC_MAX = 16  # Muse Glimmer DFlash-2 --draft depth (engine defaults bal_m16_q4k to 15; allow 1..16)
 
 
 def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
@@ -6353,9 +6504,9 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
-        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", "qwen35", "qwen35moe"))
+        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS))
         if not draft_slots_ok:
-            if arch_low in ("gemma4", "qwen35", "qwen35moe") and not single_card:
+            if arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS) and not single_card:
                 raise ValueError(
                     f"{arch_low} --draft with --slots > 1 requires 1 card per replica "
                     f"(got {cards_per_replica} cards, --slots {slots})"
@@ -6399,7 +6550,7 @@ def validate_minicpmo_omni_args(
         if val and val.startswith("-"):
             raise ValueError(f"{flag} needs a path that does not start with '-'")
     flag = "--audio" if audio else ("--tts" if tts else "--token2wav")
-    if arch and arch not in ("qwen35", "qwen35moe"):
+    if arch and arch not in QWEN35_FAMILY_ARCHS:
         raise ValueError(f"{flag} requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got arch={arch})")
     if slots != 1:
         raise ValueError(f"{flag} requires --slots 1 (got {slots})")
@@ -7041,10 +7192,39 @@ def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
     return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
 
 
+_MAX_IMAGES_PER_REQUEST = 16
+
+
+def _count_chat_image_parts(messages: Any) -> int:
+    """Count image content parts across OpenAI/Anthropic/Responses/Ollama-normalized chat messages."""
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    total += 1
+    return total
+
+
+def _validate_chat_image_count(messages: Any) -> None:
+    """Reject requests carrying >16 images with HTTP 400 (never 503) before worker/slot dispatch."""
+    count = _count_chat_image_parts(messages)
+    if count > _MAX_IMAGES_PER_REQUEST:
+        raise ChatRequestError(
+            f"Too many images in a single request: {count} (maximum is {_MAX_IMAGES_PER_REQUEST})"
+        )
+
+
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
                       audio_helper: Any = None, video_audio: bool = False, *,
                       default_max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS
                       ) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+    _validate_chat_image_count(messages)
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -8342,7 +8522,7 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", *QWEN35_FAMILY_ARCHS, "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
 # Matches b70_engine.cpp's --spec 1..3 guard for nemochonk (NemoChonkGraph::kDefaultSpec = 3, kMaxSpec = 5 internally).
 NEMOCHONK_MTP_SPEC_MAX = 3
 
@@ -8394,7 +8574,15 @@ def _parse_lora_spec(spec: str) -> tuple[str, float]:
     last_colon = spec.rfind(":")
     path = spec
     scale = 1.0
-    if last_colon > last_sep:
+    is_win_drive_relative = (
+        last_sep == -1
+        and last_colon == 1
+        and spec[0].isascii()
+        and spec[0].isalpha()
+        and bool(spec[2:])
+        and not _LORA_SCALE_RE.fullmatch(spec[2:])
+    )
+    if last_colon > last_sep and not is_win_drive_relative:
         path = spec[:last_colon]
         scale_text = spec[last_colon + 1:]
         if not _LORA_SCALE_RE.fullmatch(scale_text):
@@ -8904,6 +9092,7 @@ def estimate_model_vram_budget(
     tp: int = 1,
     swa_ring: bool = False,
     draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
 ) -> dict[str, Any] | None:
     """Estimate per-card VRAM requirement (GiB) from GGUF or safetensors directory before spawning b70_engine.
 
@@ -8958,14 +9147,12 @@ def estimate_model_vram_budget(
     ctx_n = max(1, int(ctx))
 
     def _is_swa_layer(idx: int) -> bool:
-        if swa_window <= 0:
+        # Mirrors gguf.hpp cfg.layer_is_swa (meta_ia array only): without sliding_window_pattern list metadata every
+        # layer is non-SWA (never guess ((idx + 1) % 6) != 0 or accept scalar ints).
+        if swa_window <= 0 or not isinstance(swa_pat, list):
             return False
-        if isinstance(swa_pat, list) and idx < len(swa_pat):
+        if idx < len(swa_pat):
             return bool(swa_pat[idx])
-        if isinstance(swa_pat, int) and swa_pat > 1:
-            return ((idx + 1) % swa_pat) != 0
-        if arch == "gemma4":
-            return ((idx + 1) % 6) != 0
         return False
 
     def _kv_heads_for(idx: int) -> int:
@@ -8973,17 +9160,9 @@ def estimate_model_vram_budget(
             return max(0, int(kv_heads_raw[idx]))
         return max(0, int(kv_heads_raw or 0))
 
-    # Current mirrored ring reserves 2 * next_pow2(W + 256) rows and only activates for slots==1 & tp==1.
-    mirrored_rows = 0
-    if swa_ring and swa_window > 0 and slots_n == 1 and tp_n == 1:
-        cap = 1
-        while cap < swa_window + 256:
-            cap <<= 1
-        mirrored_rows = 2 * cap
-
-    kv_linear_bytes = 0.0
-    kv_ideal_swa_bytes = 0.0
+    layer_shapes: list[tuple[bool, float]] = []
     swa_owner_count = 0
+    swa_kv_aligned32 = True
     global_owner_count = 0
     for l in range(owner_layers):
         kvh = _kv_heads_for(l)
@@ -8993,14 +9172,41 @@ def estimate_model_vram_budget(
         kd = k_len_swa if is_swa else k_len
         vd = v_len_swa if is_swa else v_len
         row_bytes = kvh * (kd + vd) * bytes_per_elem
+        layer_shapes.append((is_swa, row_bytes))
         if is_swa:
             swa_owner_count += 1
-            actual_rows = mirrored_rows if (mirrored_rows > 0 and mirrored_rows < ctx_n) else (slots_n * ctx_n)
+            if (kvh * kd) % 32 != 0:
+                swa_kv_aligned32 = False
+        else:
+            global_owner_count += 1
+
+    # Gemma-4's native circular ring (mirrors gemma4_swa_kv_ring.hpp:328,386-393) allocates W + 256 rows per slot
+    # for 1..64 slots (TP=1, 1 <= W <= 2^26, SWA head_dim in {256, 512}, v_len_swa == k_len_swa, kv_dim % 32 == 0,
+    # W + 256 < ctx). Muse's mirrored ring keeps 2 * next_pow2(W + 256) rows for slots==1 & tp==1 only.
+    ring_rows_per_slot = 0
+    max_ring_window = 1 << 26
+    if swa_ring and 1 <= swa_window <= max_ring_window and swa_owner_count > 0 and tp_n == 1:
+        if (arch == "gemma4" and 1 <= slots_n <= 64 and k_len_swa in (256, 512)
+                and v_len_swa == k_len_swa and swa_kv_aligned32):
+            cand = swa_window + 256
+            if cand < ctx_n:
+                ring_rows_per_slot = cand
+        elif arch == "muse-glimmer" and slots_n == 1:
+            cap = 1
+            while cap < swa_window + 256:
+                cap <<= 1
+            if 2 * cap < ctx_n:
+                ring_rows_per_slot = 2 * cap
+
+    kv_linear_bytes = 0.0
+    kv_ideal_swa_bytes = 0.0
+    for is_swa, row_bytes in layer_shapes:
+        if is_swa:
+            actual_rows = (slots_n * ring_rows_per_slot) if ring_rows_per_slot > 0 else (slots_n * ctx_n)
             ideal_rows = slots_n * min(ctx_n, swa_window)
             kv_linear_bytes += actual_rows * row_bytes
             kv_ideal_swa_bytes += ideal_rows * row_bytes
         else:
-            global_owner_count += 1
             kv_linear_bytes += (slots_n * ctx_n) * row_bytes
             kv_ideal_swa_bytes += (slots_n * ctx_n) * row_bytes
 
@@ -9016,9 +9222,10 @@ def estimate_model_vram_budget(
     ideal_kv_gib = kv_ideal_swa_bytes / gib
     swa_linear_waste_gib = max(0.0, kv_gib - ideal_kv_gib)
     workspace_gib = 0.65 + 0.05 * slots_n
+    reserve_g = _vram_mem_reserve_gib() if reserve_gib is None else max(0.0, float(reserve_gib))
     per_card_weights_gib = weights_gib / tp_n
     per_card_kv_gib = kv_gib / tp_n
-    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib
+    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib + reserve_g
     kv_per_slot_gib = (kv_gib / slots_n) / tp_n
     return {
         "arch": arch,
@@ -9027,6 +9234,8 @@ def estimate_model_vram_budget(
         "swa_owner_layers": swa_owner_count,
         "global_owner_layers": global_owner_count,
         "swa_window": swa_window,
+        "swa_ring_rows_per_slot": ring_rows_per_slot,
+        "mem_reserve_gib": round(reserve_g, 3),
         "ctx": ctx_n,
         "slots": slots_n,
         "kv": kv_low,
@@ -9039,6 +9248,36 @@ def estimate_model_vram_budget(
         "required_per_card_gib": round(required_gib, 3),
         "kv_per_slot_per_card_gib": round(kv_per_slot_gib, 4),
     }
+
+
+def _gemma4_ring_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Mirror gemma4_swa_kv_ring.hpp parse_ring_on(): on unless exact 0 / false / off (case-insensitive)."""
+    source = os.environ if env is None else env
+    raw = source.get("B70_GEMMA4_SWA_KV_RING")
+    if raw is None or raw == "":
+        return True
+    return raw.lower() not in ("0", "false", "off")
+
+
+def _vram_mem_reserve_gib(env: Mapping[str, str] | None = None) -> float:
+    """Engine DeviceContext::reserve_bytes() in GiB (B70_MEM_RESERVE_MB, default 512 MiB).
+
+    Matches DeviceContext::reserve_bytes() unsigned decimal integer parsing (from_chars on uint64_t, max 2^24 MiB):
+    unset/empty B70_MEM_RESERVE_MB falls back to INK_MEM_RESERVE_MB then 512 MiB; whitespace-only or any non-empty
+    invalid value raises ValueError instead of silently falling back.
+    """
+    source = os.environ if env is None else env
+    for name in ("B70_MEM_RESERVE_MB", "INK_MEM_RESERVE_MB"):
+        raw = source.get(name)
+        if raw is None or raw == "":
+            continue
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        mib = int(raw)
+        if mib > (1 << 24):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        return mib / 1024.0
+    return 512.0 / 1024.0
 
 
 def _parse_vram_budget_gib_from_env(env: Mapping[str, str]) -> float | None:
@@ -9067,10 +9306,12 @@ def check_vram_budget(
     vram_budget_gib: float | None = None,
     swa_ring: bool = False,
     draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
 ) -> dict[str, Any] | None:
     """Verify estimated per-card VRAM fits vram_budget_gib; raise VramBudgetExceededError if not."""
     est = estimate_model_vram_budget(
         model_path, ctx=ctx, slots=slots, kv=kv, tp=tp, swa_ring=swa_ring, draft_path=draft_path,
+        reserve_gib=reserve_gib,
     )
     if est is None:
         return None
@@ -9078,8 +9319,9 @@ def check_vram_budget(
         return est
     budget = float(vram_budget_gib)
     est["available_per_card_gib"] = round(budget, 3)
+    reserve_gib = float(est["mem_reserve_gib"])
     per_slot = est["kv_per_slot_per_card_gib"] + 0.05
-    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65)
+    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65 + reserve_gib)
     max_fit = max(0, int(headroom // per_slot)) if per_slot > 0 and headroom > 0 else 0
     est["max_fitting_slots"] = max_fit
     if est["required_per_card_gib"] > budget:
@@ -9090,7 +9332,7 @@ def check_vram_budget(
         raise VramBudgetExceededError(
             f"Pre-load VRAM budget exceeded for {est['arch']}: need ~{est['required_per_card_gib']:.2f} GiB/card "
             f"(weights={est['weights_gib']:.2f} GiB, kv={est['kv_gib']:.2f} GiB for {slots}x{ctx} {est['kv']}, "
-            f"workspace={est['workspace_gib']:.2f} GiB) > available {budget:.2f} GiB/card; "
+            f"workspace={est['workspace_gib']:.2f} GiB, reserve={reserve_gib:.2f} GiB) > available {budget:.2f} GiB/card; "
             f"estimated max fitting slots={max_fit}{waste_note}",
             estimate=est,
         )
@@ -9286,6 +9528,22 @@ class EngineWorker:
             extra.extend(["--token2wav", token2wav])
         lora_items = list(lora or [])
         validate_lora_args(lora_items)
+        parsed_lora = [_parse_lora_spec(lora_spec) for lora_spec in lora_items]
+        if lora_items:
+            if draft or dflash or mtp > 0:
+                print(
+                    f"[universal_server] WARNING: --lora combined with speculative decoding "
+                    f"(draft={bool(draft)}, dflash={bool(dflash)}, mtp={mtp}): drafter runs unadapted",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if slots > 1:
+                print(
+                    f"[universal_server] WARNING: --lora combined with --slots {slots}: "
+                    f"qwen35 clamps to 1 slot when LoRA adapters are loaded",
+                    file=sys.stderr,
+                    flush=True,
+                )
         for lora_spec in lora_items:
             extra.extend(["--lora", lora_spec])
 
@@ -9372,6 +9630,9 @@ class EngineWorker:
         self.audio = audio
         self.tts = tts
         self.token2wav = token2wav
+        self.lora: list[dict[str, Any]] = [
+            {"name": Path(p).name, "path": p, "scale": s} for p, s in parsed_lora
+        ]
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.lookup = lookup
         self.spec_kind = ("dflash2" if (dflash or draft)
@@ -9386,6 +9647,9 @@ class EngineWorker:
         _check_startup(startup_cancel)
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
+        self._stderr_stop = threading.Event()
+        self._stderr_lock = threading.Lock()
+        self._stderr_stop_w: int | None = None
         preflight_mode = (proc_env.get("B70_VRAM_PREFLIGHT") or "auto").strip().lower()
         if preflight_mode not in ("0", "false", "off", "no"):
             budget_gib = _parse_vram_budget_gib_from_env(proc_env)
@@ -9397,8 +9661,10 @@ class EngineWorker:
                     kv=kv,
                     tp=self.requested_tp,
                     vram_budget_gib=budget_gib,
-                    swa_ring=_env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False),
+                    swa_ring=(_gemma4_ring_flag_enabled(proc_env) if gguf_architecture(gguf) == "gemma4"
+                              else _env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False, env=proc_env)),
                     draft_path=draft or None,
+                    reserve_gib=_vram_mem_reserve_gib(proc_env),
                 )
         self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
@@ -9439,30 +9705,133 @@ class EngineWorker:
                 print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
             raise
 
+    def _stop_stderr_tee(self, *, join: bool = True) -> None:
+        stop_ev = getattr(self, "_stderr_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        lock = getattr(self, "_stderr_lock", None)
+        if lock is not None:
+            with lock:
+                stop_w = getattr(self, "_stderr_stop_w", None)
+                self._stderr_stop_w = None
+        else:
+            stop_w = getattr(self, "_stderr_stop_w", None)
+            self._stderr_stop_w = None
+        if stop_w is not None:
+            with suppress(OSError):
+                os.write(stop_w, b"\0")
+            with suppress(OSError):
+                os.close(stop_w)
+        thread = getattr(self, "_stderr_thread", None)
+        if join and thread is not None and thread is not threading.current_thread():
+            with suppress(Exception):
+                thread.join(timeout=0.5)
+            if not thread.is_alive():
+                self._stderr_thread = None
+
     def _start_stderr_tee(self) -> None:
         """Forward child stderr live to sys.stderr while retaining a bounded tail for OOM/crash diagnostics."""
         err_stream = getattr(self.proc, "stderr", None)
         if err_stream is None or not callable(getattr(err_stream, "readline", None)):
             return
         tail = self._stderr_tail
+        stop_ev = self._stderr_stop
+
+        err_fd: int | None = None
+        if os.name != "nt" and callable(getattr(err_stream, "fileno", None)):
+            with suppress(Exception):
+                cand = err_stream.fileno()
+                if isinstance(cand, int) and cand >= 0:
+                    err_fd = cand
+
+        stop_r: int | None = None
+        if err_fd is not None:
+            try:
+                stop_r, stop_w = os.pipe()
+                with self._stderr_lock:
+                    self._stderr_stop_w = stop_w
+            except OSError:
+                err_fd = None
+                stop_r = None
+
+        def _emit_line(raw_line: bytes) -> None:
+            text = raw_line.decode("utf-8", errors="replace")
+            tail.append(text.rstrip("\r\n"))
+            with suppress(Exception):
+                sys.stderr.write(text)
+                sys.stderr.flush()
+
+        def _pump_fd() -> None:
+            assert err_fd is not None and stop_r is not None
+            pending = bytearray()
+            try:
+                poller = select.poll() if hasattr(select, "poll") else None
+                if poller is not None:
+                    poller.register(err_fd, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                    poller.register(stop_r, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                while not stop_ev.is_set():
+                    if poller is not None:
+                        events = dict(poller.poll())
+                        if stop_r in events:
+                            break
+                        ev = events.get(err_fd, 0)
+                        if ev & select.POLLIN:
+                            chunk = os.read(err_fd, 4096)
+                            if not chunk:
+                                break
+                        elif ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                            break
+                        else:
+                            continue
+                    else:
+                        ready, _, _ = select.select([err_fd, stop_r], [], [])
+                        if stop_r in ready:
+                            break
+                        chunk = os.read(err_fd, 4096)
+                        if not chunk:
+                            break
+                    pending.extend(chunk)
+                    while True:
+                        nl = pending.find(b"\n")
+                        if nl == -1:
+                            break
+                        _emit_line(bytes(pending[:nl + 1]))
+                        del pending[:nl + 1]
+                if pending:
+                    _emit_line(bytes(pending))
+            except Exception:
+                pass
+            finally:
+                with suppress(OSError):
+                    os.close(stop_r)
 
         def _pump() -> None:
             try:
-                while True:
+                while not stop_ev.is_set():
                     raw = err_stream.readline()
                     if not isinstance(raw, (bytes, bytearray)) or not raw:
                         break
-                    text = raw.decode("utf-8", errors="replace")
-                    tail.append(text.rstrip("\r\n"))
-                    with suppress(Exception):
-                        sys.stderr.write(text)
-                        sys.stderr.flush()
+                    _emit_line(bytes(raw))
             except Exception:
                 pass
 
-        t = threading.Thread(target=_pump, name=f"engine-stderr-{self.card_spec}", daemon=True)
+        target = _pump_fd if (err_fd is not None and stop_r is not None) else _pump
+        t = threading.Thread(target=target, name=f"engine-stderr-{self.card_spec}", daemon=True)
         self._stderr_thread = t
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            self._stderr_thread = None
+            if stop_r is not None:
+                with suppress(OSError):
+                    os.close(stop_r)
+            with self._stderr_lock:
+                stop_w = self._stderr_stop_w
+                self._stderr_stop_w = None
+            if stop_w is not None:
+                with suppress(OSError):
+                    os.close(stop_w)
+            raise
 
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
@@ -9495,6 +9864,7 @@ class EngineWorker:
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
+                self.supports_keep_prefix = self.supports_cancel or self.capabilities.get("keep_prefix") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_logprobs = self.capabilities.get("logprobs") == "1"
@@ -9851,6 +10221,8 @@ class EngineWorker:
 
     def _send_cancel_tx(self, timeout: float = 1.0) -> bool:
         """Transaction-latched cancel write under _tx_lock. True iff X is on the wire (at most once)."""
+        if not getattr(self, "supports_cancel", False):
+            return False
         deadline = time.monotonic() + timeout
         tx_lock = self._get_tx_lock()
         remaining = deadline - time.monotonic()
@@ -10197,7 +10569,7 @@ class EngineWorker:
             if can_think and role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
                     raise ChatRequestError("reasoning_content must be text")
-                if not content.startswith("<think>"):
+                if reasoning.strip() and not content.startswith("<think>"):
                     content = "<think>" + reasoning + "</think>" + content
             try:
                 encoded_content = content.encode("utf-8").hex()
@@ -10719,7 +11091,7 @@ class EngineWorker:
             if stop_s:
                 json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
             json_cmd += b"\n"
-        if getattr(self, "supports_cancel", False):
+        if getattr(self, "supports_cancel", False) or getattr(self, "supports_keep_prefix", False):
             return self._generate_cancellable(
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
@@ -10893,6 +11265,7 @@ class EngineWorker:
         prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
+        can_cancel = bool(getattr(self, "supports_cancel", False))
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
         poll_interval = _CANCEL_POLL_INTERVAL_S
         with self.lock:
@@ -10937,7 +11310,7 @@ class EngineWorker:
                 nonlocal x_sent, cancel_deadline
                 if not x_sent:
                     x_sent = True
-                    cancel_deadline = time.monotonic() + cancel_drain_budget
+                    cancel_deadline = time.monotonic() + (cancel_drain_budget if can_cancel else self._drain_timeout)
                 return True
 
             def cancelled_exit() -> BaseException:
@@ -10977,7 +11350,7 @@ class EngineWorker:
             try:
                 if self.broken:
                     raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
-                if on_tx_id is not None:
+                if on_tx_id is not None and can_cancel:
                     # Not under _tx_lock: the callback may take locks whose owners are in send_cancel().
                     try:
                         on_tx_id(tx_id)
@@ -11025,7 +11398,7 @@ class EngineWorker:
                 while True:
                     check_cancel_write()
                     if not x_sent and (self._cancel_sent_flag() or self._cancel_requested(cancel_event)):
-                        if self._send_cancel_tx() or self._cancel_sent_flag():
+                        if not can_cancel or self._send_cancel_tx() or self._cancel_sent_flag():
                             start_local_cancel()
                         else:
                             self._retire_locked()
@@ -11123,7 +11496,7 @@ class EngineWorker:
                         want_cancel = (callback_error is not None or latched
                                        or self._cancel_requested(cancel_event))
                         if want_cancel:
-                            if latched:
+                            if not can_cancel or latched:
                                 start_local_cancel()
                             elif b"@@DONE" in self._rx_buf and callback_error is None:
                                 # @@DONE already buffered; no idle X needed, drain local tail.
@@ -11338,6 +11711,8 @@ class EngineWorker:
                 self._pipe_readers.close()
             else:
                 self._pipe_readers.stopping.set()
+        if getattr(self, "_stderr_stop_w", None) is not None:
+            self._stop_stderr_tee(join=True)
         if not lock_held:
             self._close_stdout_deferred = True
             return
@@ -11351,6 +11726,7 @@ class EngineWorker:
             if stderr is not None and stderr is not sys.stderr:
                 with suppress(Exception):
                     stderr.close()
+            self._stop_stderr_tee(join=True)
         with self._abort_lock:
             abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
             self._abort_r = self._abort_w = None
@@ -13315,6 +13691,10 @@ class ReplicaPool:
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
+            "wide_wcb": any(st["ready"] and st.get("wide_wcb", False) for st in rep_status),
+            "wide_wcb_steps": sum(st.get("wide_wcb_steps", 0) for st in rep_status),
+            "wide_wcb_slots": sum(st.get("wide_wcb_slots", 0) for st in rep_status),
+            "wide_wcb_tokens": sum(st.get("wide_wcb_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
             "prefill_stall_timeout_s": prefill_timeout_s,
             "live_mem_available_mib": live_mem_available_mib,
@@ -14040,10 +14420,10 @@ def resolve_helper_spec(spec: str) -> tuple[str, str]:
     if "::" in spec:
         model, mmproj = (part.strip() for part in spec.split("::", 1))
     else:
-        cli_dir = Path(__file__).resolve().parents[2] / "cli"
-        try:
+        for cli_dir in (Path(__file__).resolve().parents[1] / "cli", Path(__file__).resolve().parents[2] / "cli"):
             if cli_dir.is_dir() and str(cli_dir) not in sys.path:
                 sys.path.append(str(cli_dir))
+        try:
             from b70_cli.catalog import discover_models  # type: ignore
         except ImportError as exc:
             raise ValueError(f"--vision-helper {spec!r}: pass <model.gguf>::<mmproj.gguf> or a helper URL") from exc
@@ -15271,6 +15651,18 @@ def _ollama_chat_request(body: dict) -> dict:
         req["enable_thinking"] = think
     elif think is not None and not isinstance(think, str):
         raise ChatRequestError("think must be a boolean or a thinking level string")
+    if body.get("enable_thinking") is not None:
+        req["enable_thinking"] = _parse_strict_bool(body["enable_thinking"], "enable_thinking")
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
+    elif options.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(options["preserve_thinking"], "preserve_thinking")
+    if body.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = body["reasoning_effort"]
+    elif options.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = options["reasoning_effort"]
     for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
         if name in options:
             req[name] = options[name]
@@ -15289,7 +15681,7 @@ def _ollama_chat_request(body: dict) -> dict:
     converted = []
     for msg in messages:
         msg = dict(msg)
-        if msg.get("role") == "assistant" and "thinking" in msg:
+        if msg.get("role") == "assistant" and isinstance(msg.get("thinking"), str) and msg["thinking"].strip():
             msg["reasoning_content"] = msg["thinking"]
         if msg.get("role") == "tool" and "tool_name" in msg:
             msg["name"] = msg["tool_name"]
@@ -15317,6 +15709,8 @@ def _ollama_chat_request(body: dict) -> dict:
         for field in ("tool_choice", "parallel_tool_calls"):
             if field in body:
                 req[field] = body[field]
+    elif body.get("tool_choice") is not None:
+        req["tool_choice"] = body["tool_choice"]
     return req
 
 
@@ -15468,6 +15862,10 @@ def _anthropic_chat_request(body: dict) -> dict:
         if kind not in ("enabled", "disabled", "adaptive"):
             raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
         req["enable_thinking"] = kind != "disabled"
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
     messages: list[dict] = []
     system = body.get("system")
     if system not in (None, "", []):
@@ -15511,7 +15909,9 @@ def _anthropic_chat_request(body: dict) -> dict:
             if calls:
                 msg["tool_calls"] = calls
             if reasoning:
-                msg["reasoning_content"] = "".join(reasoning)
+                joined_reasoning = "".join(reasoning)
+                if joined_reasoning.strip():
+                    msg["reasoning_content"] = joined_reasoning
             messages.append(msg)
         elif parts:
             messages.append({"role": "user", "content": parts})
@@ -15532,12 +15932,12 @@ def _anthropic_chat_request(body: dict) -> dict:
     choice = body.get("tool_choice")
     if choice is not None:
         kind = choice.get("type") if isinstance(choice, dict) else None
-        if kind == "tool" and isinstance(choice.get("name"), str):
-            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+        if kind == "tool" and isinstance(choice.get("name"), str) and choice["name"].strip():
+            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"].strip()}}
         elif kind in ("auto", "any", "none"):
             req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
         else:
-            raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+            raise ChatRequestError("tool_choice.type must be auto, any, tool (with nonempty name) or none")
         if choice.get("disable_parallel_tool_use") is True:
             req["parallel_tool_calls"] = False
     req["messages"] = messages
@@ -15706,7 +16106,7 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
         "temperature", "top_p", "top_k", "seed",
         "presence_penalty", "frequency_penalty",
         "max_slice_nums", "chat_template_kwargs",
-        "enable_thinking", "reasoning_effort",
+        "enable_thinking", "preserve_thinking", "thinking", "think", "reasoning_effort",
         "parallel_tool_calls", "stop", "stop_token_ids",
         "strict_tool_call_required",
     ):
@@ -15757,9 +16157,11 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
 
     def _flush_reasoning(msg: dict[str, Any]) -> None:
         if pending_reasoning:
-            existing = str(msg.get("reasoning_content") or "")
-            msg["reasoning_content"] = existing + "".join(pending_reasoning)
+            joined = "".join(pending_reasoning)
             pending_reasoning.clear()
+            if joined.strip():
+                existing = str(msg.get("reasoning_content") or "")
+                msg["reasoning_content"] = existing + joined
 
     if isinstance(raw_input, str):
         messages.append({"role": "user", "content": raw_input})
@@ -15875,9 +16277,11 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
             req["tool_choice"] = raw_choice
         elif isinstance(raw_choice, dict):
             if raw_choice.get("type") == "function":
-                if isinstance(raw_choice.get("name"), str) and raw_choice["name"]:
-                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"]}}
-                elif isinstance(raw_choice.get("function"), dict) and isinstance(raw_choice["function"].get("name"), str):
+                if isinstance(raw_choice.get("name"), str) and raw_choice["name"].strip():
+                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"].strip()}}
+                elif (isinstance(raw_choice.get("function"), dict)
+                      and isinstance(raw_choice["function"].get("name"), str)
+                      and raw_choice["function"]["name"].strip()):
                     req["tool_choice"] = raw_choice
                 else:
                     raise ChatRequestError("function tool_choice requires a nonempty name")
@@ -17491,6 +17895,3028 @@ def _merge_header_names(base: str, extra: str) -> str:
     return ", ".join(reversed(names.values()))
 
 
+_WEB_UI_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "img-src 'self' data:; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+
+_BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'; object-src 'none';">
+<title>Arcane Engine — Oversight Console</title>
+<style>
+  :root,
+  [data-theme="light"] {
+    --bg: #fbfbfa;
+    --surface: #ffffff;
+    --surface-subtle: #f4f4f0;
+    --surface-hover: #ecece6;
+    --border: #e5e5df;
+    --border-strong: #cfcfc7;
+    --text: #161615;
+    --text-muted: #5f5f58;
+    --text-faint: #8a8a82;
+    --ink: #161615;
+    --ink-contrast: #fbfbfa;
+    --code-bg: #f5f5f1;
+    --code-head: #ecece7;
+    --bar-track: #ecece6;
+    --ok: #1d6b46;
+    --ok-bg: #ebf5ef;
+    --ok-border: #c5e3d1;
+    --warn: #875800;
+    --warn-bg: #fbf4e3;
+    --warn-border: #ead5a1;
+    --bad: #962b2b;
+    --bad-bg: #fbeceb;
+    --bad-border: #ecc8c5;
+    --backdrop: rgba(22, 22, 21, 0.28);
+    --shadow-sm: 0 1px 2px rgba(22, 22, 21, 0.04);
+    --shadow-md: 0 12px 32px rgba(22, 22, 21, 0.10), 0 1px 3px rgba(22, 22, 21, 0.05);
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #111110;
+    --surface: #181817;
+    --surface-subtle: #20201e;
+    --surface-hover: #282825;
+    --border: #2a2a26;
+    --border-strong: #3d3d38;
+    --text: #eeeeea;
+    --text-muted: #a3a39b;
+    --text-faint: #77776f;
+    --ink: #eeeeea;
+    --ink-contrast: #121211;
+    --code-bg: #161614;
+    --code-head: #22221f;
+    --bar-track: #252522;
+    --ok: #6cc89a;
+    --ok-bg: #162920;
+    --ok-border: #254d39;
+    --warn: #e5b75a;
+    --warn-bg: #2a2212;
+    --warn-border: #4d3c1c;
+    --bad: #e98a86;
+    --bad-bg: #2c1919;
+    --bad-border: #512927;
+    --backdrop: rgba(0, 0, 0, 0.56);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.52);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button, input, select, textarea { font: inherit; color: inherit; }
+
+  .shell {
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ---------- Top Header ---------- */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 24px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+  .brand-mark { width: 22px; height: 22px; display: grid; place-items: center; color: var(--ink); }
+  .brand-name { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+  }
+
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+  }
+  .nav-tab {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav-tab:hover { color: var(--text); background: var(--surface-subtle); }
+  .nav-tab:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .nav-tab[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    font-weight: 500;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+  .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-icon { width: 32px; padding: 0; }
+  .btn-xs { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .btn-primary { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+  .btn-primary:hover { opacity: 0.88; background: var(--ink); border-color: var(--ink); }
+  .btn-danger { color: var(--bad); border-color: var(--bad-border); background: var(--bad-bg); }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill-ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+  .pill-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+  .pill-bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-border); }
+
+  /* ---------- Main Container ---------- */
+  .main {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 26px 24px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    margin-bottom: 4px;
+  }
+  .page-title {
+    margin: 0;
+    font-size: clamp(22px, 3vw, 28px);
+    font-weight: 630;
+    letter-spacing: -0.025em;
+    line-height: 1.18;
+  }
+  .page-sub {
+    margin: 5px 0 0;
+    color: var(--text-muted);
+    font-size: 13.5px;
+    max-width: 72ch;
+  }
+  .page-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .view[hidden] { display: none; }
+  .view { display: flex; flex-direction: column; gap: 20px; }
+
+  /* ---------- Cards & Grids ---------- */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-doc { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: var(--shadow-sm);
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .card-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+  }
+  .card-title { margin: 0; font-size: 14.5px; font-weight: 620; letter-spacing: -0.01em; }
+  .card-big {
+    font-size: 24px;
+    font-weight: 620;
+    letter-spacing: -0.03em;
+    font-family: var(--font-mono);
+    line-height: 1.15;
+  }
+  .card-note { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* ---------- Hairline Progress Bars ---------- */
+  .meter { display: flex; flex-direction: column; gap: 5px; }
+  .meter-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .meter-top strong { color: var(--text); font-weight: 600; }
+  .meter-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+  .meter-fill { height: 100%; width: 0%; background: var(--ink); transition: width 180ms ease; }
+  .meter-fill.warn { background: var(--warn); }
+  .meter-fill.bad { background: var(--bad); }
+
+  /* ---------- Tables ---------- */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    min-width: 560px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+    background: var(--surface-subtle);
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+  .empty-row {
+    padding: 18px 14px;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .empty-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .empty-box[hidden] { display: none; }
+  .table-wrap[hidden] { display: none; }
+
+  /* ---------- Key-Value List ---------- */
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-k { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
+  .kv-v { font-family: var(--font-mono); font-size: 12px; color: var(--text); text-align: right; word-break: break-word; }
+
+  /* ---------- Doctor Check Card ---------- */
+  .doc-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .doc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .doc-name { font-weight: 600; font-size: 13px; }
+  .doc-detail { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); word-break: break-word; }
+
+  /* ---------- Forms & Inputs ---------- */
+  .form-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .input, .select, .textarea {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    outline: none;
+    width: 100%;
+  }
+  .input, .select { height: 34px; padding: 0 10px; }
+  .textarea { padding: 10px 12px; resize: vertical; min-height: 74px; line-height: 1.5; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--ink); }
+
+  .callout {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+  .callout.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }
+
+  /* ---------- Code Blocks ---------- */
+  .code-block {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px 6px 12px;
+    background: var(--code-head);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .code-block pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre;
+  }
+
+  .tab-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab-btn {
+    height: 29px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--surface-subtle); }
+  .tab-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .tab-btn[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+
+  /* ---------- Slide-Over Drawer & Modal ---------- */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: var(--backdrop);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .backdrop[hidden] { display: none; }
+  .backdrop.center { justify-content: center; align-items: center; padding: 16px; }
+
+  .drawer {
+    width: min(460px, 100vw);
+    height: 100%;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-card {
+    width: min(440px, 100%);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 620; }
+  .panel-sub { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
+  .panel-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 16px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .smoke-out {
+    min-height: 120px;
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    padding: 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .foot {
+    padding: 14px 24px 20px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    max-width: 1240px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  /* ---------- Responsive Mobile (390px) ---------- */
+  @media (max-width: 960px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 820px) {
+    .topbar { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+    .nav-tabs { order: 3; width: 100%; overflow-x: auto; justify-content: flex-start; }
+    .main { padding: 18px 14px 32px; gap: 18px; }
+    .page-head { flex-direction: column; align-items: flex-start; }
+    .grid-3, .grid-2, .grid-doc { grid-template-columns: 1fr; }
+    .foot { padding: 12px 14px 18px; }
+  }
+
+  @media (max-width: 420px) {
+    .grid-4, .form-grid { grid-template-columns: 1fr; }
+    .brand-sub { display: none; }
+    .topbar-actions { gap: 4px; }
+    .topbar-actions .btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+    .topbar-actions .btn-icon { width: 28px; }
+    .nav-tab { padding: 0 9px; font-size: 11.5px; }
+    .drawer { width: 100vw; border-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Sticky Topbar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+          <polygon points="12 2.5 21 19.5 3 19.5"></polygon>
+          <line x1="12" y1="9.5" x2="12" y2="19.5"></line>
+        </svg>
+      </div>
+      <span class="brand-name">Arcane Engine</span>
+      <span class="brand-sub">/ui Console</span>
+    </div>
+
+    <nav class="nav-tabs" id="mainNav" role="tablist" aria-label="Engine console sections">
+      <button type="button" class="nav-tab" id="tab-overview" role="tab" data-view="overview" aria-selected="true" aria-controls="view-overview" tabindex="0">Overview</button>
+      <button type="button" class="nav-tab" id="tab-diagnostics" role="tab" data-view="diagnostics" aria-selected="false" aria-controls="view-diagnostics" tabindex="-1">Diagnostics &amp; Fit</button>
+      <button type="button" class="nav-tab" id="tab-config" role="tab" data-view="config" aria-selected="false" aria-controls="view-config" tabindex="-1">Config &amp; Connect</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn" id="btnRefreshAll">Refresh</button>
+      <button type="button" class="btn" id="btnOpenSmoke" aria-controls="smokeDrawer" aria-expanded="false">Smoke Test</button>
+      <button type="button" class="btn" id="btnOpenKey">
+        <span class="dot" id="keyDot"></span>
+        <span>API Key</span>
+      </button>
+      <button type="button" class="btn btn-icon" id="btnTheme" title="Toggle light/dark theme" aria-label="Toggle theme">
+        <span id="themeIcon" aria-hidden="true">&#9790;</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Console Header -->
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Oversight &middot; Management &middot; Zero-CDN</div>
+        <h1 class="page-title">Engine Operations Console</h1>
+        <p class="page-sub">
+          Live telemetry, active slots, driver/ASPM diagnostics, hardware fit checks, and client configs.
+          Looking for full prompting, workspaces, or Live Omni? Open <strong>Arcane Desktop</strong> (Studio UI).
+        </p>
+      </div>
+      <div class="page-meta">
+        <span class="pill" id="connPill" role="status" aria-live="polite" aria-atomic="true"><span class="dot" id="connDot"></span><span id="connText">Connecting…</span></span>
+        <span class="pill" id="faultPill">FAULT_DELTA <strong id="faultVal">—</strong></span>
+        <span class="pill" id="lastPollPill">Updated <strong id="lastPollVal">—</strong></span>
+      </div>
+    </div>
+
+    <!-- ================= VIEW 1: OVERVIEW (DEFAULT) ================= -->
+    <section class="view" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <!-- Status & Telemetry Strip -->
+      <div class="grid-4">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Accelerator</span>
+            <span class="pill" id="healthBadge">offline</span>
+          </div>
+          <div class="card-big" id="gpuModelVal" style="font-size:18px;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="driverBadge">NEO / Driver <strong>—</strong></span>
+            <span class="pill" id="aspmBadge">ASPM <strong>—</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">VRAM &amp; Win11 Commit</span>
+            <span class="pill" id="memBadge">—</span>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>VRAM</span><strong id="vramText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="vramBar"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>Commit</span><strong id="commitText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="commitBar"></div></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Active Serving Target</span>
+            <span class="pill" id="modePill">Mode <strong id="modeVal">—</strong></span>
+          </div>
+          <div class="card-big" id="activeModelVal" style="font-size:16px;word-break:break-word;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="kvPill">KV <strong id="kvVal">—</strong></span>
+            <span class="pill" id="loraPill">--lora <strong id="loraVal">none</strong></span>
+            <span class="pill" id="visionPill">--vision <strong id="visionVal">off</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Live Throughput</span>
+            <span class="pill" id="slotCountPill">Slots <strong id="slotCountVal">0</strong></span>
+          </div>
+          <div style="display:flex;gap:18px;align-items:baseline;flex-wrap:wrap;">
+            <div>
+              <div class="card-big" id="tpsVal">—</div>
+              <div class="card-note">agg tok/s</div>
+            </div>
+            <div>
+              <div class="card-big" id="ttftVal" style="font-size:20px;">—</div>
+              <div class="card-note">TTFT ms</div>
+            </div>
+          </div>
+          <div class="card-note" id="tpsNote">Polls /slots, /health, /props every 5 s while visible.</div>
+        </article>
+      </div>
+
+      <!-- Active Slots Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Active Slots (/slots)</h2>
+            <div class="card-note">Per-slot state, context usage, prefix hit rate, and live prefill progress.</div>
+          </div>
+          <span class="pill" id="slotsStatusPill">waiting</span>
+        </div>
+        <div class="table-wrap" id="slotsTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Slot</th>
+                <th>State</th>
+                <th>Model / Request</th>
+                <th>Ctx (Used / Cap)</th>
+                <th>KV Hit</th>
+                <th>tok/s</th>
+                <th>TTFT</th>
+                <th>Progress</th>
+              </tr>
+            </thead>
+            <tbody id="slotsTableBody">
+              <tr><td colspan="8" class="empty-row">Waiting for /slots telemetry…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="slotsEmptyMsg">Waiting for /slots telemetry…</div>
+      </article>
+
+      <!-- Snapshot Summary Row -->
+      <div class="grid-3">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Doctor Health</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Open</button>
+          </div>
+          <div class="card-note" id="overviewDoctorSum">Run or poll b70 doctor --json to inspect NEO, ze_loader.dll, ASPM, and WHEA 17.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">P2P Mesh (/v1/p2p/peers)</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Inspect</button>
+          </div>
+          <div class="card-note" id="overviewPeersSum">No peer snapshot yet. Graceful offline state.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Client Wiring</span>
+            <button type="button" class="btn btn-xs" data-jump="config">Snippets</button>
+          </div>
+          <div class="card-note">1-click configs for Claude Code (no /v1), Codex CLI v0.118+, OpenCode, Cline, Odysseus, and Social Stream Ninja.</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================= VIEW 2: DIAGNOSTICS & FIT ================= -->
+    <section class="view" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+      <!-- b70 doctor --json -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Diagnostics (b70 doctor --json)</h2>
+            <div class="card-note">Driver floor (NEO &gt;= 26.44 / Win11 8976 &amp; 9261 WHQL), ze_loader.dll, PCIe/ASPM, WHEA 17, commit formula &amp; cache hygiene.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="pill" id="doctorBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+            <button type="button" class="btn btn-xs" id="btnToggleDoctorPaste">Paste JSON</button>
+          </div>
+        </div>
+        <div id="doctorPasteBox" hidden style="display:none;flex-direction:column;gap:8px;">
+          <textarea id="doctorPasteInput" class="textarea" placeholder='Paste redacted output of "b70 doctor --json" here to inspect offline…'></textarea>
+          <div style="display:flex;gap:6px;justify-content:flex-end;">
+            <button type="button" class="btn btn-xs" id="btnDoctorClear">Clear</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btnDoctorParse">Load JSON</button>
+          </div>
+        </div>
+        <div class="grid-doc" id="doctorCardsGrid"></div>
+      </article>
+
+      <!-- Interactive /v1/fit Checker -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Hardware Fit Checker (/v1/fit)</h2>
+            <div class="card-note">Pre-flight VRAM, RAM, and Win11 WDDM commit estimate before pulling or loading a checkpoint.</div>
+          </div>
+          <span class="pill" id="fitBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <form id="fitForm" class="form-grid">
+          <div class="field">
+            <label for="fitModel">Model / Preset</label>
+            <input type="text" id="fitModel" class="input" value="qwen4-35b-a3b-b70">
+          </div>
+          <div class="field">
+            <label for="fitCtx">Context (tokens)</label>
+            <select id="fitCtx" class="select">
+              <option value="8192">8,192</option>
+              <option value="32768" selected>32,768</option>
+              <option value="65536">65,536</option>
+              <option value="131072">131,072</option>
+              <option value="262144">262,144</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitKv">KV Precision</label>
+            <select id="fitKv" class="select">
+              <option value="fp16" selected>FP16 (Lossless)</option>
+              <option value="q8_0">Q8_0 (Balanced)</option>
+              <option value="fp4">FP4 (Lossy opt-in)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitSlots">Slots</label>
+            <select id="fitSlots" class="select">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" style="height:34px;">Check /v1/fit</button>
+          </div>
+        </form>
+        <div id="fitResultBox" class="kv-list"></div>
+        <div class="callout">
+          Win11 WDDM commit calibration (Dell T2 R6): <code>ceil(1.011 * (vram_mib + vmm_reserved_va_mib) + hpc_budget_mib + 1000)</code>.
+          Never mix unverified tok/s claims when offline.
+        </div>
+      </article>
+
+      <!-- P2P Peers Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Encrypted P2P Mesh (/v1/p2p/peers)</h2>
+            <div class="card-note">Whole-request ninja-p2p bridge peers (schema: arcane-cap-v1).</div>
+          </div>
+          <span class="pill" id="peersBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <div class="table-wrap" id="peersTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Peer ID</th>
+                <th>Trust Tier</th>
+                <th>RTT</th>
+                <th>Active Models</th>
+                <th>Free VRAM</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="peersTableBody">
+              <tr><td colspan="6" class="empty-row">Waiting for /v1/p2p/peers…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="peersEmptyMsg">Waiting for /v1/p2p/peers…</div>
+        <div class="callout warn">
+          Privacy note: Tier 0 (pinned DTLS / LAN) and Tier 1 (password room) stay private. Tier 2 U-split inference (k=4) enforces <code>uSplitMinK &gt;= 4</code> but can still leak partial tokens/activations — keep secrets on Tier 0.
+        </div>
+      </article>
+    </section>
+
+    <!-- ================= VIEW 3: CONFIG & CONNECT ================= -->
+    <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Runtime Flags &amp; Environment</h2>
+              <div class="card-note">Read-only snapshot from /props and /health (secrets redacted).</div>
+            </div>
+            <span class="pill" id="propsBadge">waiting</span>
+          </div>
+          <div id="flagsKvList" class="kv-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Loaded Models (/v1/models)</h2>
+              <div class="card-note">Select the target model used inside Connect Apps snippets &amp; smoke tests.</div>
+            </div>
+            <span class="pill" id="modelsBadge">waiting</span>
+          </div>
+          <div id="modelsKvList" class="kv-list"></div>
+        </article>
+      </div>
+
+      <!-- Connect Apps -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Connect Apps (1-Click Local Configs)</h2>
+            <div class="card-note">Loopback / Docker-alias presets with zero external URLs or CDN references.</div>
+          </div>
+          <div class="field" style="width:240px;">
+            <label for="connectBaseInput">Server Origin</label>
+            <input type="text" id="connectBaseInput" class="input" value="http://127.0.0.1:8001">
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span class="pill" id="connectSourceBadge">offline preset</span>
+          <span style="font-size:11.5px;color:var(--text-muted);">Claude Code &amp; Ollama: NO <code>/v1</code> &middot; Codex, OpenCode, Cline, Odysseus: <code>/v1</code> &middot; Server flags: <code>--vision</code>, <code>--lora</code>, <code>--auth-token-file</code>, <code>--model-name</code></span>
+        </div>
+        <div class="tab-row" id="connectTabs" role="tablist" aria-label="Client apps">
+          <button type="button" class="tab-btn" id="tab-app-claude_code" role="tab" data-app="claude_code" aria-selected="true" aria-controls="connectSnippetPanel" tabindex="0">Claude Code</button>
+          <button type="button" class="tab-btn" id="tab-app-codex" role="tab" data-app="codex" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Codex CLI v0.118+</button>
+          <button type="button" class="tab-btn" id="tab-app-opencode" role="tab" data-app="opencode" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">OpenCode</button>
+          <button type="button" class="tab-btn" id="tab-app-cline" role="tab" data-app="cline" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Cline</button>
+          <button type="button" class="tab-btn" id="tab-app-odysseus" role="tab" data-app="odysseus" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Odysseus</button>
+          <button type="button" class="tab-btn" id="tab-app-ssn" role="tab" data-app="ssn" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Social Stream Ninja</button>
+        </div>
+        <div id="connectSnippetPanel" role="tabpanel" aria-labelledby="tab-app-claude_code" style="display:flex;flex-direction:column;gap:10px;">
+          <div id="connectCallout" class="callout"></div>
+          <div class="code-block">
+            <div class="code-head">
+              <span id="connectTargetPath">~/.claude/settings.json</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-xs" id="btnDownloadConnect">Download</button>
+                <button type="button" class="btn btn-xs" id="btnCopyConnect">Copy</button>
+              </div>
+            </div>
+            <pre id="connectSnippet"></pre>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Arcane Engine Oversight Console &middot; Zero-CDN &middot; Strict CSP</span>
+    <span id="footOrigin">Same-origin API &middot; Prompting &amp; Studio live in Arcane Desktop</span>
+  </footer>
+</div>
+
+<!-- Secondary Compact Drawer: Quick Smoke Test -->
+<div class="backdrop" id="smokeDrawer" role="dialog" aria-modal="true" aria-labelledby="smokeTitle" hidden>
+  <div class="drawer">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="smokeTitle">Quick Smoke Test</h2>
+        <p class="panel-sub">Minimal endpoint sanity check (POST /v1/chat/completions).</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="smokeDrawer" aria-label="Close Quick Smoke Test">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="callout">
+        <strong>Note:</strong> This console is for oversight &amp; config only. <strong>Arcane Desktop</strong> is the full prompting, vision, Live Omni, and Studio UI.
+      </div>
+      <div class="field">
+        <label for="smokeModel">Target Model</label>
+        <input type="text" id="smokeModel" class="input" value="default">
+      </div>
+      <div class="field">
+        <label for="smokePrompt">Tiny Prompt</label>
+        <textarea id="smokePrompt" class="textarea">Reply with OK and the active model name.</textarea>
+      </div>
+      <div style="display:flex;gap:10px;align-items:flex-end;">
+        <div class="field" style="width:120px;">
+          <label for="smokeMaxTok">max_tokens</label>
+          <input type="number" id="smokeMaxTok" class="input" value="64" min="1" max="512">
+        </div>
+        <button type="button" class="btn" id="btnSmokeThink" aria-pressed="false" style="height:34px;">Think: off</button>
+        <button type="button" class="btn btn-danger" id="btnSmokeStop" style="height:34px;" hidden>Stop</button>
+        <button type="button" class="btn btn-primary" id="btnSmokeRun" style="height:34px;flex:1;">Run Smoke</button>
+      </div>
+      <div class="pill-row">
+        <span class="pill" id="smokeStatusBadge" role="status" aria-live="polite" aria-atomic="true">idle</span>
+        <span class="pill">TTFT <strong id="smokeTtft">—</strong></span>
+        <span class="pill">Speed <strong id="smokeTps">—</strong></span>
+        <span class="pill">Tokens <strong id="smokeToks">—</strong></span>
+      </div>
+      <div class="smoke-out" id="smokeOutput">Output appears here as plain escaped text.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: --auth-token-file (sessionStorage only) -->
+<div class="backdrop center" id="apiKeyModal" role="dialog" aria-modal="true" aria-labelledby="apiKeyTitle" hidden>
+  <div class="modal-card">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="apiKeyTitle">Server Pairing Token (--auth-token-file)</h2>
+        <p class="panel-sub">Stored in sessionStorage for this browser tab only.</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="apiKeyModal" aria-label="Close API Key modal">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="field">
+        <label for="apiKeyInput">Bearer Token (ARCANE_API_KEY / B70_API_KEY)</label>
+        <div style="display:flex;gap:6px;">
+          <input type="password" id="apiKeyInput" class="input" placeholder="Optional on 127.0.0.1 loopback" autocomplete="off">
+          <button type="button" class="btn" id="btnToggleKeyVis" style="height:34px;">Show</button>
+        </div>
+      </div>
+      <div class="callout">
+        Sent solely as <code>Authorization: Bearer &lt;token&gt;</code> to same-origin endpoints. Never persisted to disk or sent to external origins.
+      </div>
+      <div id="apiKeyTestOut" role="status" aria-live="polite" style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);"></div>
+      <div style="display:flex;justify-content:space-between;gap:8px;">
+        <button type="button" class="btn" id="btnClearKey">Clear</button>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn" id="btnTestKey">Test /v1/models</button>
+          <button type="button" class="btn btn-primary" id="btnSaveKey">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* =========================================================================
+ * Arcane Engine Oversight Console — Strict Safe DOM (zero untrusted markup)
+ * ========================================================================= */
+
+const STORAGE_KEY_API = "arcane_engine_console_api_key";
+const STORAGE_KEY_THEME = "arcane_engine_console_theme";
+
+const state = {
+  activeView: "overview",
+  activeAppTab: "claude_code",
+  activeModel: "default",
+  activeCtx: 65536,
+  models: [],
+  connectBundle: null,
+  connectBundleKey: "",
+  connectTimer: null,
+  engineOnline: false,
+  smokeThink: false,
+  smokeAbort: null,
+  pollTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props, children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = String(v);
+      else if (k === "text") node.textContent = String(v);
+      else if (k === "colSpan") node.setAttribute("colspan", String(v));
+      else if (k === "style" && typeof v === "object") {
+        for (const [sk, sv] of Object.entries(v)) node.style[sk] = String(sv);
+      } else if (k.startsWith("aria-") || k === "role" || k === "title" || k === "type" || k === "id") {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (children !== undefined && children !== null) {
+    const arr = Array.isArray(children) ? children : [children];
+    for (const c of arr) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+  }
+  return node;
+}
+
+function getApiKey() {
+  try { return sessionStorage.getItem(STORAGE_KEY_API) || ""; } catch { return ""; }
+}
+function setApiKey(val) {
+  try {
+    if (val) sessionStorage.setItem(STORAGE_KEY_API, val);
+    else sessionStorage.removeItem(STORAGE_KEY_API);
+  } catch { /* ignore */ }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+}
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = getApiKey();
+  if (tok) h["Authorization"] = "Bearer " + tok;
+  return h;
+}
+
+function apiOrigin() {
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:8001";
+}
+
+function copyText(text, btn) {
+  const orig = btn ? btn.textContent : "";
+  const done = () => {
+    if (!btn) return;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, cb) {
+  const ta = el("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "readonly");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch { /* ignore */ }
+  document.body.removeChild(ta);
+  if (cb) cb();
+}
+
+function setPill(id, text, level) {
+  const p = $(id);
+  if (!p) return;
+  p.textContent = text;
+  p.className = "pill" + (level ? " pill-" + level : "");
+}
+
+function statusLevel(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (/fail|critical|error|fatal|bad|red|oom|uncorrected|block|no_fit/.test(s)) return "bad";
+  if (/warn|tight|amber|orange|degrad|missing|offline|stale|capped|stream|nvme/.test(s)) return "warn";
+  if (/ok|pass|ready|green|healthy|clean|full_vram/.test(s)) return "ok";
+  return "";
+}
+
+function fmtBytesMiB(mib) {
+  if (mib === null || mib === undefined || mib === "") return "\u2014";
+  const n = Number(mib);
+  if (!Number.isFinite(n) || n < 0) return "\u2014";
+  if (n >= 1024) return (n / 1024).toFixed(2) + " GiB";
+  return Math.round(n) + " MiB";
+}
+
+function updateMeter(barId, textId, used, total) {
+  const u = Number(used);
+  const t = Number(total);
+  const bar = $(barId);
+  const txt = $(textId);
+  if (!Number.isFinite(u) || !Number.isFinite(t) || t <= 0) {
+    bar.style.width = "0%";
+    bar.className = "meter-fill";
+    txt.textContent = "\u2014";
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, (u / t) * 100));
+  bar.style.width = pct.toFixed(1) + "%";
+  bar.className = "meter-fill" + (pct >= 92 ? " bad" : (pct >= 80 ? " warn" : ""));
+  txt.textContent = fmtBytesMiB(u) + " / " + fmtBytesMiB(t) + " (" + Math.round(pct) + "%)";
+}
+
+/* ---------- Pure Renderers (tested directly in Node XSS harness!) ---------- */
+function renderKvRows(container, rows) {
+  container.replaceChildren();
+  if (!rows || rows.length === 0) {
+    container.appendChild(el("div", { className: "card-note", text: "No fields reported." }));
+    return;
+  }
+  for (const [k, v] of rows) {
+    const valStr = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "\u2014");
+    container.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "kv-k", text: String(k) }),
+      el("span", { className: "kv-v", text: valStr }),
+    ]));
+  }
+}
+
+function renderSlotsTable(tbody, slots) {
+  tbody.replaceChildren();
+  const isMainSlots = tbody && tbody.id === "slotsTableBody";
+  const wrap = isMainSlots ? $("slotsTableWrap") : null;
+  const emptyBox = isMainSlots ? $("slotsEmptyMsg") : null;
+  if (!Array.isArray(slots) || slots.length === 0) {
+    const msg = "No active slots reported (offline or idle).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 8, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  for (const s of slots) {
+    const st = String(s.state || (s.is_processing ? "running" : "idle"));
+    const lv = /error|fault|hang/i.test(st) ? "bad" : (/prefill|decode|run/i.test(st) ? "ok" : "");
+    const used = s.n_ctx_used ?? s.tokens_used ?? s.n_past ?? "\u2014";
+    const cap = s.n_ctx ?? s.ctx_cap ?? "\u2014";
+    const hit = s.kv_hit_pct !== undefined ? Number(s.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    const tps = s.tok_s !== undefined ? Number(s.tok_s).toFixed(1) : "\u2014";
+    const ttft = s.ttft_ms !== undefined ? Math.round(Number(s.ttft_ms)) + " ms" : "\u2014";
+    const prog = s.prompt_progress && s.prompt_progress.total
+      ? Math.round((Number(s.prompt_progress.processed || 0) / Number(s.prompt_progress.total)) * 100) + "%"
+      : (s.progress_pct !== undefined ? Math.round(Number(s.progress_pct)) + "%" : "\u2014");
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(s.id ?? s.slot_id ?? "?") }),
+      el("td", null, el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: st })),
+      el("td", { className: "mono", text: String(s.model || s.task_id || "\u2014") }),
+      el("td", { className: "mono", text: String(used) + " / " + String(cap) }),
+      el("td", { className: "mono", text: hit }),
+      el("td", { className: "mono", text: tps }),
+      el("td", { className: "mono", text: ttft }),
+      el("td", { className: "mono", text: prog }),
+    ]));
+  }
+}
+
+function renderPeersTable(tbody, peerData) {
+  tbody.replaceChildren();
+  const isMainPeers = tbody && tbody.id === "peersTableBody";
+  const wrap = isMainPeers ? $("peersTableWrap") : null;
+  const emptyBox = isMainPeers ? $("peersEmptyMsg") : null;
+  const peers = peerData && Array.isArray(peerData.peers) ? peerData.peers : [];
+  if (peers.length === 0) {
+    const msg = peerData
+      ? ("Schema " + String(peerData.schema || "arcane-cap-v1") + " \u00B7 " + (peerData.enabled ? "0 remote peers connected." : "P2P bridge disabled."))
+      : "Endpoint /v1/p2p/peers unavailable (offline).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 6, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  const privacyLabels = {
+    tier0_pinned_lan: { text: "Tier 0 \u00B7 LAN", lv: "ok" },
+    tier1_trusted_room: { text: "Tier 1 \u00B7 Room", lv: "" },
+    tier2_usplit_swarm: { text: "Tier 2 \u00B7 U-split", lv: "warn" },
+  };
+  for (const p of peers) {
+    let tierText = "\u2014";
+    let tierLv = "";
+    if (p.privacyMode && typeof p.privacyMode === "string") {
+      const mapped = privacyLabels[p.privacyMode];
+      if (mapped) {
+        tierText = mapped.text;
+        tierLv = mapped.lv;
+      } else {
+        tierText = p.privacyMode;
+        tierLv = /tier0/i.test(p.privacyMode) ? "ok" : (/tier2/i.test(p.privacyMode) ? "warn" : "");
+      }
+    } else if (p.trustTier !== undefined && p.trustTier !== null) {
+      tierText = "Tier " + String(p.trustTier);
+      tierLv = String(p.trustTier) === "0" ? "ok" : (String(p.trustTier) === "2" ? "warn" : "");
+    } else if (p.trust_tier !== undefined && p.trust_tier !== null) {
+      tierText = "Tier " + String(p.trust_tier);
+      tierLv = String(p.trust_tier) === "0" ? "ok" : (String(p.trust_tier) === "2" ? "warn" : "");
+    }
+
+    const rttText = p.rttMs !== undefined && p.rttMs !== null
+      ? String(p.rttMs) + " ms"
+      : (p.latencyClass ? String(p.latencyClass) : "\u2014");
+
+    let modelsText = "idle";
+    if (Array.isArray(p.activeModels)) {
+      const names = p.activeModels.map((m) => {
+        if (m && typeof m === "object") return String(m.id || m.name || m.model || "");
+        return String(m ?? "");
+      }).filter(Boolean);
+      modelsText = names.length > 0 ? names.join(", ") : "idle";
+    } else if (p.activeModels && typeof p.activeModels === "object") {
+      modelsText = String(p.activeModels.id || p.activeModels.name || "idle");
+    } else if (p.activeModels) {
+      modelsText = String(p.activeModels);
+    }
+
+    let vramMb = null;
+    if (Array.isArray(p.gpus) && p.gpus.length > 0) {
+      let sum = 0;
+      let found = false;
+      for (const g of p.gpus) {
+        if (g && typeof g === "object" && g.vramFreeMb !== undefined && g.vramFreeMb !== null && Number.isFinite(Number(g.vramFreeMb))) {
+          sum += Number(g.vramFreeMb);
+          found = true;
+        }
+      }
+      if (found) vramMb = sum;
+    }
+    if (vramMb === null) {
+      if (p.vramFreeMb !== undefined && p.vramFreeMb !== null) vramMb = p.vramFreeMb;
+      else if (p.vramFreeMiB !== undefined && p.vramFreeMiB !== null) vramMb = p.vramFreeMiB;
+    }
+
+    const pausedReason = p.quota && typeof p.quota === "object" ? p.quota.pausedReason : null;
+    const statusText = pausedReason
+      ? ("paused: " + String(pausedReason))
+      : String(p.status || "online");
+
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(p.peerId || p.id || "peer") }),
+      el("td", null, el("span", { className: "pill" + (tierLv ? " pill-" + tierLv : ""), text: tierText })),
+      el("td", { className: "mono", text: rttText }),
+      el("td", { className: "mono", text: modelsText }),
+      el("td", { className: "mono", text: vramMb !== null ? fmtBytesMiB(vramMb) : "\u2014" }),
+      el("td", { className: "mono", text: statusText }),
+    ]));
+  }
+}
+
+function normalizeDoctorChecks(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const isV2 = doc.schema_version === "arcane.doctor.v2" || Array.isArray(doc.findings);
+  if (isV2) {
+    const out = [];
+    if (doc.overall_status !== undefined) {
+      const meta = [];
+      if (doc.schema_version) meta.push(String(doc.schema_version));
+      if (doc.arcane_version) meta.push("v" + String(doc.arcane_version));
+      if (doc.recommended_gpu_bdf) meta.push("gpu " + String(doc.recommended_gpu_bdf));
+      if (doc.generated_at_utc) meta.push(String(doc.generated_at_utc));
+      out.push({
+        name: "overall_status",
+        status: String(doc.overall_status),
+        detail: meta.join(" \u00B7 ") || "Doctor v2 report",
+      });
+    }
+    if (doc.runtime && typeof doc.runtime === "object") {
+      if (doc.runtime.neo && typeof doc.runtime.neo === "object") {
+        const neo = doc.runtime.neo;
+        out.push({
+          name: "runtime.neo",
+          status: neo.meets_floor === false ? "fail" : (neo.nemochonk_loop_risk ? "warn" : "ok"),
+          detail: "NEO " + String(neo.version || "\u2014") +
+            (neo.igc_version ? " \u00B7 IGC " + String(neo.igc_version) : "") +
+            (neo.floor_version ? " (floor " + String(neo.floor_version) + ")" : ""),
+        });
+      }
+      if (doc.runtime.win11_driver && typeof doc.runtime.win11_driver === "object") {
+        const drv = doc.runtime.win11_driver;
+        out.push({
+          name: "runtime.win11_driver",
+          status: (drv.meets_floor === false || drv.bsod_0xd1_risk) ? "fail" : (drv.beta_9261_collision_risk ? "warn" : "ok"),
+          detail: String(drv.version || "\u2014") + " (" + String(drv.branch || "unknown") + ")" +
+            (drv.whql_9261_verified === true ? " \u00B7 WHQL verified" : ""),
+        });
+      }
+      if (doc.runtime.ze_loader_check && typeof doc.runtime.ze_loader_check === "object") {
+        const ze = doc.runtime.ze_loader_check;
+        const bad = ze.stale_system32_v123 || ze.openvino_conflict_194267;
+        out.push({
+          name: "runtime.ze_loader_check",
+          status: bad ? "fail" : (ze.bundled_pinned ? "ok" : "warn"),
+          detail: String(ze.version || "\u2014") + " \u00B7 " + String(ze.resolved_path || "\u2014"),
+        });
+      }
+    }
+    if (doc.cache && typeof doc.cache === "object" && doc.cache.status) {
+      out.push({
+        name: "cache",
+        status: String(doc.cache.status),
+        detail: "NEO_CACHE_PERSISTENT=" + String(doc.cache.neo_cache_persistent ?? "\u2014") +
+          ", writable=" + String(Boolean(doc.cache.neo_cache_dir_writable)) +
+          (doc.cache.cold_load_risk ? " (cold-load risk)" : ""),
+      });
+    }
+    if (doc.config_audit && typeof doc.config_audit === "object" && doc.config_audit.predicted_wddm_commit_mib !== undefined) {
+      const ca = doc.config_audit;
+      out.push({
+        name: "config_audit",
+        status: ca.cap_refusal_exit_code && ca.cap_refusal_exit_code >= 1 ? "ok" : "warn",
+        detail: "commit_pred=" + fmtBytesMiB(ca.predicted_wddm_commit_mib) +
+          ", vmm_reserved_va=" + fmtBytesMiB(ca.vmm_reserved_va_mib) +
+          ", hpc_budget=" + fmtBytesMiB(ca.hpc_budget_mib),
+      });
+    }
+    if (doc.hang_isolation && typeof doc.hang_isolation === "object" && doc.hang_isolation.state) {
+      const hi = doc.hang_isolation;
+      out.push({
+        name: "hang_isolation",
+        status: hi.state === "healthy" ? "ok" : (hi.state === "fault_latched_503" ? "fail" : "warn"),
+        detail: String(hi.state) + (hi.last_fault_reason ? " \u00B7 " + String(hi.last_fault_reason) : ""),
+      });
+    }
+    if (Array.isArray(doc.findings)) {
+      for (const f of doc.findings) {
+        if (!f || typeof f !== "object") continue;
+        const header = (f.component ? String(f.component) + ": " : "") + String(f.code || "finding");
+        const parts = [];
+        if (f.gpu_bdf) parts.push("[" + String(f.gpu_bdf) + "]");
+        if (f.message) parts.push(String(f.message));
+        if (f.remediation) parts.push("Remediation: " + String(f.remediation));
+        out.push({
+          name: header,
+          status: String(f.severity || "info"),
+          detail: parts.join(" "),
+        });
+      }
+    }
+    if (out.length === 0 && doc.schema_version) {
+      out.push({ name: "overall_status", status: "info", detail: String(doc.schema_version) + " (0 findings)" });
+    }
+    return out;
+  }
+  if (Array.isArray(doc.checks)) {
+    return doc.checks.map((c) => ({
+      name: String(c.name || c.id || c.code || "check"),
+      status: String(c.status || c.severity || (c.ok === true ? "pass" : (c.ok === false ? "warn" : "info"))),
+      detail: String(c.detail || c.message || c.summary || ""),
+    }));
+  }
+  const out = [];
+  for (const [k, v] of Object.entries(doc)) {
+    if (k === "schema" || k === "schema_version" || k === "timestamp" || k === "generated_at_utc" || k === "redacted") continue;
+    if (Array.isArray(v)) {
+      const items = v.map((item) => (item && typeof item === "object")
+        ? String(item.code || item.name || item.id || item.message || JSON.stringify(item))
+        : String(item));
+      out.push({ name: k, status: "info", detail: items.join(", ") || "(empty)" });
+    } else if (v && typeof v === "object") {
+      out.push({
+        name: k,
+        status: String(v.status || v.severity || (v.ok === true ? "pass" : (v.ok === false ? "warn" : "info"))),
+        detail: String(v.detail || v.message || JSON.stringify(v)),
+      });
+    } else {
+      out.push({ name: k, status: "info", detail: String(v) });
+    }
+  }
+  return out;
+}
+
+function renderDoctorCards(grid, doc) {
+  grid.replaceChildren();
+  const checks = normalizeDoctorChecks(doc);
+  if (checks.length === 0) {
+    const placeholders = [
+      ["Driver / NEO Floor", "offline", "Expected: Linux NEO >= 26.44.40734.8 or Win11 8976 Pro / 9261 WHQL."],
+      ["ze_loader.dll Path", "offline", "Verify bundled loader (>= 1.34) overrides System32 v1.2.3."],
+      ["PCIe Link / ASPM / ReBAR", "offline", "Flag x1/Gen1 downgrade or disabled Resizable BAR."],
+      ["WHEA 17 / Uncorrected", "offline", "Distinguish cold-ramp ID 17 bursts from fatal 18/19/47."],
+      ["WDDM Commit & Pagefile", "offline", "Uses Dell T2 R6 formula incl. VMM reserved VA."],
+      ["NEO Cache & L0 V2 Guard", "offline", "NEO_CACHE_PERSISTENT=1, SYCL_UR_USE_LEVEL_ZERO_V2=0."],
+    ];
+    for (const [name, st, detail] of placeholders) {
+      grid.appendChild(el("div", { className: "doc-card" }, [
+        el("div", { className: "doc-top" }, [
+          el("span", { className: "doc-name", text: name }),
+          el("span", { className: "pill", text: st }),
+        ]),
+        el("div", { className: "doc-detail", text: detail }),
+      ]));
+    }
+    return { pass: 0, warn: 0, fail: 0, offline: true };
+  }
+
+  let pass = 0, warn = 0, fail = 0;
+  for (const c of checks) {
+    const lv = statusLevel(c.status);
+    if (lv === "ok" && String(c.status || "").toLowerCase() !== "info") pass++;
+    else if (lv === "bad") fail++;
+    else if (lv === "warn") warn++;
+    grid.appendChild(el("div", { className: "doc-card" }, [
+      el("div", { className: "doc-top" }, [
+        el("span", { className: "doc-name", text: c.name }),
+        el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: c.status }),
+      ]),
+      el("div", { className: "doc-detail", text: c.detail }),
+    ]));
+  }
+  return { pass, warn, fail, offline: false };
+}
+
+/* ---------- Connect Apps (Zero External URLs!) ---------- */
+function cleanOriginInput() {
+  const raw = ($("connectBaseInput").value || "").trim().replace(/\/+$/, "");
+  if (/^https?:\/\/[A-Za-z0-9._-]+(?::\d+)?$/i.test(raw) && !/\/\/0\.0\.0\.0(?::|$)/.test(raw)) return raw;
+  return apiOrigin();
+}
+
+function parseConnectOriginParts() {
+  const raw = cleanOriginInput();
+  try {
+    const u = new URL(raw);
+    const scheme = u.protocol === "https:" ? "https" : "http";
+    const host = u.hostname || "127.0.0.1";
+    const port = u.port ? Number(u.port) : (scheme === "https:" ? 443 : 80);
+    return { scheme, host, port: (port >= 1 && port <= 65535) ? port : 8001 };
+  } catch {
+    return { scheme: "http", host: "127.0.0.1", port: 8001 };
+  }
+}
+
+function buildConnectSpecFromBundle(appId, bundle) {
+  if (!bundle || typeof bundle !== "object") return null;
+  const entry = bundle[appId];
+  if (!entry || typeof entry !== "object") return null;
+  if (appId === "claude_code") {
+    return {
+      path: String(entry.target_path || "~/.claude/settings.json"),
+      filename: "claude_code.settings.json",
+      mime: "application/json",
+      warn: true,
+      note: "Live /v1/connect/exporters preset: ANTHROPIC_BASE_URL omits /v1 (Claude Code appends /v1/messages?beta=true). Includes x-claude-code-request-class peer routing defaults.",
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "codex") {
+    return {
+      path: String(entry.target_path || "~/.codex/config.toml"),
+      filename: "codex.config.toml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: Codex CLI v0.118+ requires POST /v1/responses (MUST include /v1) and real JSON response.* SSE events.",
+      body: String(entry.toml || ""),
+    };
+  }
+  if (appId === "opencode") {
+    return {
+      path: String(entry.target_path || "opencode.jsonc"),
+      filename: "opencode.jsonc",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: explicit tools=true and context/output limits prevent 200K fallback OOMs; reasoning_content replay enabled.",
+      body: String(entry.jsonc || ""),
+    };
+  }
+  if (appId === "cline") {
+    const notes = Array.isArray(entry.notes) ? entry.notes.join(" ") : "BYOK compact-prompt preset with isolated MCP settings path.";
+    return {
+      path: String(entry.target_path || "~/.cline/data/settings/cline_settings.json"),
+      filename: "cline.settings.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + notes,
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "odysseus") {
+    return {
+      path: String(entry.target_path || "docker-compose.arcane.yml"),
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset (Odysseus v" + String(entry.version_target || "1.0.9") + "): Docker override via host.docker.internal. Server flags: --vision, --lora, --auth-token-file, --model-name.",
+      body: String(entry.docker_compose_override_yaml || ""),
+    };
+  }
+  if (appId === "ssn") {
+    return {
+      path: "Social Stream Ninja (SSApp >= " + String(entry.ssapp_min_version || "0.4.40") + ")",
+      filename: "ssn.preset.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + String(entry.localhost_trap_warning || "Requires CORS + Private Network Access (PNA) preflight headers."),
+      body: JSON.stringify(entry, null, 2),
+    };
+  }
+  return null;
+}
+
+function buildConnectSpec(appId) {
+  const fromServer = buildConnectSpecFromBundle(appId, state.connectBundle);
+  if (fromServer) return fromServer;
+  const root = cleanOriginInput();
+  const v1 = root + "/v1";
+  const dockerV1 = root.replace(/127\.0\.0\.1|localhost/i, "host.docker.internal") + "/v1";
+  const model = state.activeModel || "default";
+
+  const specs = {
+    claude_code: {
+      path: "~/.claude/settings.json",
+      filename: "claude_code.settings.json",
+      mime: "application/json",
+      warn: true,
+      note: "CRITICAL: Do NOT add /v1 to ANTHROPIC_BASE_URL — Claude Code appends /v1/messages?beta=true itself. Set a dummy non-empty token to avoid falling back to cloud quota.",
+      body: JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: root,
+          ANTHROPIC_AUTH_TOKEN: "${ARCANE_API_KEY}",
+          ANTHROPIC_MODEL: model,
+        },
+      }, null, 2),
+    },
+    codex: {
+      path: "~/.codex/config.toml (user-level only)",
+      filename: "codex.config.toml",
+      mime: "text/plain",
+      warn: false,
+      note: "Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses (MUST include /v1). Only real JSON response.* SSE events reset stream_idle_timeout_ms (not : ping).",
+      body: [
+        "# User-level ~/.codex/config.toml (project .codex ignores providers)",
+        'model = "' + model + '"',
+        'model_provider = "arcane"',
+        "",
+        "[model_providers.arcane]",
+        'name = "Arcane Local"',
+        'base_url = "' + v1 + '"',
+        'wire_api = "responses"',
+        'env_key = "ARCANE_API_KEY"',
+        "stream_idle_timeout_ms = 600000",
+      ].join("\n"),
+    },
+    opencode: {
+      path: "opencode.jsonc",
+      filename: "opencode.jsonc",
+      mime: "text/plain",
+      warn: false,
+      note: "Zero-CDN offline preset (external $schema intentionally omitted). Enables reasoning_content replay, finish_reason enforcement, and stream usage.",
+      body: JSON.stringify({
+        update: "disable",
+        provider: {
+          arcane: {
+            npm: "@opencode/ai/providers/openai-compatible",
+            name: "Arcane Local",
+            options: {
+              baseURL: v1,
+              apiKey: "{env:ARCANE_API_KEY}",
+              headerTimeout: 300000,
+              chunkTimeout: 900000,
+            },
+            compatibility: {
+              reasoningField: "reasoning_content",
+              requireReasoning: true,
+              requireFinishReason: true,
+              streamUsage: true,
+            },
+            models: { [model]: { name: model, tools: true, reasoning: true } },
+          },
+        },
+      }, null, 2),
+    },
+    cline: {
+      path: "~/.cline/data/settings/cline_settings.json",
+      filename: "cline.settings.json",
+      mime: "application/json",
+      warn: false,
+      note: "BYOK preset with compact prompt enabled for local <=64K context windows. Keep MCP entries isolated in cline_mcp_settings.json.",
+      body: JSON.stringify({
+        "cline.apiProvider": "openai",
+        "cline.openAiBaseUrl": v1,
+        "cline.openAiApiKey": "${ARCANE_API_KEY}",
+        "cline.openAiModelId": model,
+        "cline.useCompactPrompt": true,
+        "cline.enableNativeToolCalling": true,
+        "cline.openAiModelInfo": {
+          supportsPromptCache: true,
+          supportsReasoningEffort: true,
+        },
+      }, null, 2),
+    },
+    odysseus: {
+      path: "docker-compose.arcane.yml (Odysseus >= v1.0.9)",
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
+      warn: false,
+      note: "Dockerized Odysseus connects via host.docker.internal (bind 172.16.0.0/12 + --auth-token-file). Keep --lora ajax-adapter-f32.gguf (scale 1.0) on Ajax-9B; honors think: false and reasoning_effort: \"none\".",
+      body: [
+        "# COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
+        "services:",
+        "  odysseus:",
+        "    environment:",
+        '      APP_BIND: "127.0.0.1"',
+        '      ARCANE_ENDPOINT_URL: "' + dockerV1 + '"',
+        '      OPENAI_API_KEY: "${ARCANE_API_KEY}"',
+        "    extra_hosts:",
+        '      - "host.docker.internal:host-gateway"',
+        "",
+        "# model: ajax-9b | parser: qwen3_coder | co-host slot: ajax-router (0.8B)",
+      ].join("\n"),
+    },
+    ssn: {
+      path: "Social Stream Ninja (PNA / CORS & dock.html TTS)",
+      filename: "ssn.preset.json",
+      mime: "text/plain",
+      warn: false,
+      note: "Browser docks hitting loopback require CORS + Private Network Access (PNA) preflight headers from Arcane.",
+      body: [
+        "Required PNA / CORS headers:",
+        "  Access-Control-Allow-Origin: <your-dock-origin>",
+        "  Access-Control-Allow-Private-Network: true",
+        "  Access-Control-Allow-Headers: Content-Type, Authorization",
+        "",
+        "dock.html custom TTS query:",
+        "  dock.html?ttsprovider=customtts",
+        "    &openaiendpoint=" + root + "/v1/audio/speech",
+        "    &openaimodel=tts-1&voiceopenai=af_bella&openaiformat=wav",
+        "",
+        "LLM endpoint: " + v1 + "/chat/completions",
+      ].join("\n"),
+    },
+  };
+  return specs[appId] || specs.claude_code;
+}
+
+async function fetchConnectBundle(force) {
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+  const parts = parseConnectOriginParts();
+  const model = state.activeModel || "default";
+  const ctx = Math.max(1024, Number(state.activeCtx) || 65536);
+  const key = [parts.scheme, parts.host, parts.port, model, ctx, getApiKey() ? "1" : "0"].join("|");
+  if (!force && state.connectBundle && state.connectBundleKey === key) return;
+  const qs = new URLSearchParams({
+    scheme: parts.scheme,
+    host: parts.host,
+    port: String(parts.port),
+    model: model,
+    context_length: String(ctx),
+  }).toString();
+  const r = await safeFetchJson("/v1/connect/exporters?" + qs);
+  if (r.ok && r.data && typeof r.data === "object" && r.data.security_audit === "passed") {
+    state.connectBundle = r.data;
+    state.connectBundleKey = key;
+    setPill("connectSourceBadge", "live /v1/connect/exporters", "ok");
+  } else {
+    state.connectBundle = null;
+    state.connectBundleKey = "";
+    setPill("connectSourceBadge", "offline fallback (" + (r.error || "unavailable") + ")", "warn");
+  }
+  renderConnectTab(state.activeAppTab);
+}
+
+function downloadConnectSpec() {
+  const spec = buildConnectSpec(state.activeAppTab);
+  const content = String(spec.body || "");
+  if (!content) return;
+  const filename = String(spec.filename || (state.activeAppTab + ".txt")).replace(/[^A-Za-z0-9._-]/g, "_");
+  const blob = new Blob([content], { type: (spec.mime || "text/plain") + ";charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderConnectTab(appId) {
+  state.activeAppTab = appId;
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    const active = b.dataset.app === appId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  const panel = $("connectSnippetPanel");
+  if (panel && panel.setAttribute) panel.setAttribute("aria-labelledby", "tab-app-" + appId);
+  const spec = buildConnectSpec(appId);
+  $("connectTargetPath").textContent = spec.path;
+  $("connectSnippet").textContent = spec.body;
+  const c = $("connectCallout");
+  c.textContent = spec.note;
+  c.className = "callout" + (spec.warn ? " warn" : "");
+}
+
+/* ---------- Network Polling (Graceful Offline!) ---------- */
+async function safeFetchJson(path) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const resp = await fetch(path, { headers: authHeaders({ Accept: "application/json" }), signal: ctrl.signal });
+    if (!resp.ok) return { ok: false, status: resp.status, error: "HTTP " + resp.status };
+    const data = await resp.json();
+    return { ok: true, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: (err && err.name === "AbortError") ? "timeout" : "offline" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollAll() {
+  const [healthR, propsR, slotsR, modelsR, peersR, doctorR] = await Promise.all([
+    safeFetchJson("/health"),
+    safeFetchJson("/props"),
+    safeFetchJson("/slots"),
+    safeFetchJson("/v1/models"),
+    safeFetchJson("/v1/p2p/peers"),
+    safeFetchJson("/v1/doctor"),
+  ]);
+
+  const anyOk = [healthR, propsR, slotsR, modelsR, peersR, doctorR].some((r) => r.ok);
+  state.engineOnline = healthR.ok;
+  $("connDot").className = "dot " + (anyOk ? "ok" : "warn");
+  $("connText").textContent = anyOk ? "Connected" : "Offline preview";
+  const now = new Date();
+  $("lastPollVal").textContent = now.toTimeString().slice(0, 8);
+
+  const health = healthR.ok && healthR.data && typeof healthR.data === "object" ? healthR.data : null;
+  const props = propsR.ok && propsR.data && typeof propsR.data === "object" ? propsR.data : null;
+
+  // Overview Strip
+  if (health || props) {
+    const hStatus = String((health && (health.status || health.state)) || "ready");
+    setPill("healthBadge", hStatus, statusLevel(hStatus) || "ok");
+    $("gpuModelVal").textContent = String((health && (health.gpu || health.device || health.sku)) || (props && props.gpu) || "Unknown GPU");
+    $("driverBadge").textContent = "NEO/Drv " + String((health && (health.neo_version || health.driver_version)) || "\u2014");
+    $("aspmBadge").textContent = "ASPM " + String((health && (health.aspm || health.pcie_link)) || "\u2014");
+    const fd = health && health.fault_delta !== undefined ? health.fault_delta : "\u2014";
+    $("faultVal").textContent = String(fd);
+    $("faultPill").className = "pill" + (Number(fd) > 0 ? " pill-bad" : (fd === 0 ? " pill-ok" : ""));
+
+    const vUsed = (health && health.vram_used_mib) ?? (props && props.vram_used_mib);
+    const vTot = (health && health.vram_total_mib) ?? (props && props.vram_total_mib);
+    const cUsed = (health && health.commit_used_mib) ?? (health && health.wddm_commit_mib);
+    const cTot = (health && health.commit_limit_mib);
+    updateMeter("vramBar", "vramText", vUsed, vTot);
+    updateMeter("commitBar", "commitText", cUsed, cTot);
+    setPill("memBadge", (health && health.pressure_state) ? String(health.pressure_state) : "ok", statusLevel(health && health.pressure_state));
+
+    const mode = String((health && health.quality_mode) || (props && props.quality_mode) || "Lossless");
+    $("modeVal").textContent = mode;
+    $("modePill").className = "pill" + (/speed|lossy|fp4/i.test(mode) ? " pill-warn" : " pill-ok");
+    const kv = String((health && health.kv_mode) || (props && props.kv_mode) || "FP16");
+    $("kvVal").textContent = kv;
+    $("kvPill").className = "pill" + (/fp4|lossy/i.test(kv) ? " pill-warn" : "");
+    $("loraVal").textContent = String((health && health.active_lora) || (props && props.lora) || "none");
+    const vis = (health && health.vision_enabled) || (props && props.vision_enabled);
+    $("visionVal").textContent = vis ? "on" : "off";
+
+    const tps = (health && (health.agg_tok_s ?? health.tok_s));
+    const ttft = (health && health.ttft_ms);
+    $("tpsVal").textContent = tps !== undefined ? Number(tps).toFixed(1) : "\u2014";
+    $("ttftVal").textContent = ttft !== undefined ? String(Math.round(Number(ttft))) : "\u2014";
+  } else {
+    setPill("healthBadge", "offline", "warn");
+    $("gpuModelVal").textContent = "No engine connected";
+    updateMeter("vramBar", "vramText", NaN, NaN);
+    updateMeter("commitBar", "commitText", NaN, NaN);
+    setPill("memBadge", "offline", "warn");
+    $("faultVal").textContent = "\u2014";
+  }
+
+  // Active Slots
+  const slotsArr = slotsR.ok ? (Array.isArray(slotsR.data) ? slotsR.data : (Array.isArray(slotsR.data && slotsR.data.slots) ? slotsR.data.slots : [])) : null;
+  renderSlotsTable($("slotsTableBody"), slotsArr || []);
+  $("slotCountVal").textContent = slotsArr ? String(slotsArr.length) : "0";
+  setPill("slotsStatusPill", slotsR.ok ? ((slotsArr ? slotsArr.length : 0) + " tracked") : slotsR.error, slotsR.ok ? "ok" : "warn");
+
+  // Models
+  const modelsArr = modelsR.ok && modelsR.data && Array.isArray(modelsR.data.data) ? modelsR.data.data : [];
+  state.models = modelsArr;
+  if (modelsArr.length > 0) {
+    if (!modelsArr.some((m) => m.id === state.activeModel)) state.activeModel = String(modelsArr[0].id || "default");
+    const activeMeta = modelsArr.find((m) => m.id === state.activeModel);
+    if (activeMeta && Number(activeMeta.context_length) > 0) state.activeCtx = Number(activeMeta.context_length);
+    else if (props && props.default_generation_settings && Number(props.default_generation_settings.n_ctx) > 0) state.activeCtx = Number(props.default_generation_settings.n_ctx);
+    $("activeModelVal").textContent = state.activeModel;
+    $("smokeModel").value = state.activeModel;
+    setPill("modelsBadge", modelsArr.length + " loaded", "ok");
+    const listEl = $("modelsKvList");
+    listEl.replaceChildren();
+    for (const m of modelsArr) {
+      const id = String(m.id || "unnamed");
+      const btn = el("button", { type: "button", className: "btn btn-xs", text: id === state.activeModel ? "Active" : "Select" });
+      btn.addEventListener("click", () => {
+        state.activeModel = id;
+        if (Number(m.context_length) > 0) state.activeCtx = Number(m.context_length);
+        $("activeModelVal").textContent = id;
+        $("smokeModel").value = id;
+        renderConnectTab(state.activeAppTab);
+        fetchConnectBundle(false);
+      });
+      listEl.appendChild(el("div", { className: "kv-row", style: { alignItems: "center" } }, [
+        el("span", { className: "kv-k", text: id + (m.context_length ? " (ctx=" + m.context_length + ")" : "") }),
+        btn,
+      ]));
+    }
+  } else {
+    setPill("modelsBadge", modelsR.ok ? "0 loaded" : modelsR.error, modelsR.ok ? "" : "warn");
+    $("activeModelVal").textContent = (health && health.model) || (props && props.model) || "\u2014";
+    renderKvRows($("modelsKvList"), [[modelsR.ok ? "models" : "status", modelsR.ok ? "none loaded" : modelsR.error]]);
+  }
+  renderConnectTab(state.activeAppTab);
+  fetchConnectBundle(false);
+
+  // Runtime Flags & Env (/props + /health)
+  const flagRows = [];
+  const srcFlags = Object.assign({}, health || {}, props || {});
+  const allowedFlagKeys = [
+    "version", "bind", "auth_enabled", "zero_archive", "kv_mode", "quality_mode",
+    "max_images_per_request", "responses_api", "messages_api", "json_schema",
+    "prefill_layer_slice", "arc_batch", "sycl_ur_use_level_zero_v2",
+    "neo_cache_persistent", "active_lora", "vision_enabled",
+  ];
+  for (const k of allowedFlagKeys) {
+    if (srcFlags[k] !== undefined) flagRows.push([k, srcFlags[k]]);
+  }
+  if (flagRows.length === 0) {
+    flagRows.push(["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"]);
+    flagRows.push(["NEO_CACHE_PERSISTENT", "1 (recommended)"]);
+    flagRows.push(["ARC_BATCH", "64 (Win11 0xD1 guard)"]);
+    flagRows.push(["/props & /health", "offline — showing defaults"]);
+  }
+  renderKvRows($("flagsKvList"), flagRows);
+  setPill("propsBadge", propsR.ok ? "live" : propsR.error, propsR.ok ? "ok" : "warn");
+
+  // P2P Peers
+  renderPeersTable($("peersTableBody"), peersR.ok ? peersR.data : null);
+  if (peersR.ok && peersR.data) {
+    const cnt = Array.isArray(peersR.data.peers) ? peersR.data.peers.length : 0;
+    setPill("peersBadge", peersR.data.enabled ? (cnt + " peers") : "disabled", peersR.data.enabled ? "ok" : "");
+    $("overviewPeersSum").textContent = peersR.data.enabled
+      ? (cnt + " peer(s) on " + String(peersR.data.schema || "arcane-cap-v1") + ".")
+      : "P2P bridge disabled on this server.";
+  } else {
+    setPill("peersBadge", peersR.error, "warn");
+    $("overviewPeersSum").textContent = "Endpoint /v1/p2p/peers unavailable (" + peersR.error + ").";
+  }
+
+  // Doctor (/v1/doctor live unless user pasted offline JSON)
+  if (doctorR.ok && doctorR.data) {
+    const sum = renderDoctorCards($("doctorCardsGrid"), doctorR.data);
+    const overall = doctorR.data.overall_status ? String(doctorR.data.overall_status) : "";
+    const lvl = sum.fail ? "bad" : (sum.warn ? "warn" : (overall ? (statusLevel(overall) || "ok") : "ok"));
+    const label = (overall ? overall + " \u00B7 " : "") + sum.pass + " pass / " + sum.warn + " warn / " + sum.fail + " fail";
+    setPill("doctorBadge", label, lvl);
+    $("overviewDoctorSum").textContent = "Live doctor" + (overall ? " (" + overall + ")" : "") + ": " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+  } else if (!$("doctorCardsGrid").dataset.manual) {
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", doctorR.error, "warn");
+  }
+}
+
+/* ---------- Interactive /v1/fit Query ---------- */
+async function runFitCheck(e) {
+  if (e) e.preventDefault();
+  const model = ($("fitModel").value || "").trim() || "default";
+  const ctx = $("fitCtx").value;
+  const kv = $("fitKv").value;
+  const slots = $("fitSlots").value;
+  const qs = "?model=" + encodeURIComponent(model) + "&ctx=" + encodeURIComponent(ctx) + "&kv=" + encodeURIComponent(kv) + "&slots=" + encodeURIComponent(slots);
+  setPill("fitBadge", "checking…", "");
+  const r = await safeFetchJson("/v1/fit" + qs);
+  if (r.ok && r.data && typeof r.data === "object") {
+    const d = r.data;
+    const isCanonical = d.schema_version === "arcane.fit.v1" || d.fit_tier !== undefined || d.badge_label !== undefined || (d.memory_mib && typeof d.memory_mib === "object");
+    if (isCanonical) {
+      const badgeText = String(d.badge_label || d.fit_tier || d.badge || d.status || d.verdict || d.fit || "ok");
+      const badgeLevel = (d.badge === "green" ? "ok"
+        : (d.badge === "red" ? "bad"
+          : (d.badge === "amber" || d.badge === "orange" ? "warn"
+            : (d.badge === "cyan" ? "" : statusLevel(d.fit_tier || badgeText)))));
+      setPill("fitBadge", badgeText, badgeLevel);
+      const rows = [];
+      if (d.schema_version) rows.push(["schema_version", d.schema_version]);
+      if (d.model) rows.push(["model", String(d.model) + (d.quant ? " (" + String(d.quant) + ")" : "")]);
+      if (d.fit_tier) rows.push(["fit_tier", d.fit_tier]);
+      if (d.badge_label) rows.push(["badge_label", d.badge_label + (d.badge ? " [" + String(d.badge) + "]" : "")]);
+      if (d.win11_pagefile_warning !== undefined) rows.push(["win11_pagefile_warning", d.win11_pagefile_warning ? "WARN \u2014 check pagefile" : "false"]);
+      if (d.hardware && typeof d.hardware === "object") {
+        rows.push(["hardware", String(d.hardware.gpu_summary || "\u2014") + " (" + String(d.hardware.os || "\u2014") + ", src=" + String(d.hardware.hardware_source || "\u2014") + ")"]);
+      }
+      if (d.memory_mib && typeof d.memory_mib === "object") {
+        const m = d.memory_mib;
+        rows.push(["vram_usage", fmtBytesMiB(m.total_vram_mib) + " / " + fmtBytesMiB(m.usable_vram_mib) + " (headroom " + fmtBytesMiB(m.headroom_vram_mib) + ")"]);
+        rows.push(["kv_at_ctx_mib", fmtBytesMiB(m.kv_at_ctx_mib)]);
+        if (m.offloaded_ram_mib !== undefined) rows.push(["offloaded_ram_mib", fmtBytesMiB(m.offloaded_ram_mib)]);
+        if (m.wddm_predicted_commit_mib !== undefined && m.wddm_predicted_commit_mib !== null) rows.push(["wddm_predicted_commit_mib", fmtBytesMiB(m.wddm_predicted_commit_mib)]);
+        if (m.vmm_reserved_va_mib !== undefined && m.vmm_reserved_va_mib !== null) rows.push(["vmm_reserved_va_mib", fmtBytesMiB(m.vmm_reserved_va_mib)]);
+        if (m.hpc_budget_mib !== undefined && m.hpc_budget_mib !== null) rows.push(["hpc_budget_mib", fmtBytesMiB(m.hpc_budget_mib)]);
+        if (m.disk_required_mib !== undefined) rows.push(["disk_required / free", fmtBytesMiB(m.disk_required_mib) + " / " + fmtBytesMiB(m.disk_free_mib)]);
+      }
+      if (d.recommended_preset && typeof d.recommended_preset === "object") {
+        const rp = d.recommended_preset;
+        rows.push(["recommended_preset", String(rp.quant || "") + " ctx=" + String(rp.ctx ?? "") + " slots=" + String(rp.slots ?? "") + " kv=" + String(rp.kv || "") + " mode=" + String(rp.quality_mode || "")]);
+      }
+      if (d.speed_estimate && typeof d.speed_estimate === "object") {
+        const se = d.speed_estimate;
+        const range = Array.isArray(se.decode_range) ? " [" + se.decode_range.join("-") + "]" : "";
+        rows.push(["speed_estimate", String(se.decode_tok_s ?? "\u2014") + " tok/s" + range + " (" + String(se.estimate_source || "heuristic") + ", " + String(se.confidence || "low") + ", " + String(se.sampling || "") + ")"]);
+      }
+      if (Array.isArray(d.warnings) && d.warnings.length > 0) {
+        rows.push(["warnings", d.warnings.map((w) => (w && typeof w === "object") ? ("[" + String(w.severity || "info") + "] " + String(w.code || "") + ": " + String(w.message || "")) : String(w)).join(" | ")]);
+      }
+      renderKvRows($("fitResultBox"), rows);
+    } else {
+      const st = String(d.status || d.verdict || d.fit || "ok");
+      setPill("fitBadge", st, statusLevel(st) || "ok");
+      renderKvRows($("fitResultBox"), Object.entries(d).slice(0, 14));
+    }
+  } else {
+    setPill("fitBadge", r.error || "offline", "warn");
+    renderKvRows($("fitResultBox"), [
+      ["endpoint", "/v1/fit" + qs],
+      ["status", r.error || "offline"],
+      ["note", "Connect to a live Arcane server (or run b70 fit --json) for hardware-exact VRAM/commit fit."],
+    ]);
+  }
+}
+
+/* ---------- Secondary Compact Quick Smoke Test ---------- */
+async function runSmokeTest() {
+  if (state.smokeAbort) return;
+  const out = $("smokeOutput");
+  const model = ($("smokeModel").value || state.activeModel || "default").trim();
+  const prompt = ($("smokePrompt").value || "").trim() || "Reply with OK.";
+  const maxTokens = Math.max(1, Math.min(512, Number($("smokeMaxTok").value || 64)));
+
+  out.textContent = "";
+  setPill("smokeStatusBadge", "running…", "");
+  $("smokeTtft").textContent = "\u2014";
+  $("smokeTps").textContent = "\u2014";
+  $("smokeToks").textContent = "\u2014";
+  $("btnSmokeRun").hidden = true;
+  $("btnSmokeStop").hidden = false;
+  state.smokeAbort = new AbortController();
+
+  const t0 = performance.now();
+  let tFirst = null;
+  let toks = 0;
+  let text = "";
+
+  const payload = {
+    model,
+    messages: [{ role: "user", content: prompt }],
+    max_tokens: maxTokens,
+    stream: true,
+    return_progress: true,
+    stream_options: { include_usage: true },
+  };
+  if (!state.smokeThink) {
+    payload.think = false;
+    payload.reasoning_effort = "none";
+  }
+
+  try {
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }),
+      body: JSON.stringify(payload),
+      signal: state.smokeAbort.signal,
+    });
+    if (!resp.ok) {
+      if (resp.status === 501 || (!state.engineOnline && (resp.status === 404 || resp.status === 405))) {
+        const offlineErr = new Error("Engine unreachable (offline preview)");
+        offlineErr.offlinePreview = true;
+        throw offlineErr;
+      }
+      throw new Error("HTTP " + resp.status);
+    }
+    if (!resp.body) throw new Error("empty stream");
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder("utf-8");
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const frames = buf.split(/\r?\n\r?\n/);
+      buf = frames.pop() || "";
+      for (const frame of frames) {
+        for (const rawLine of frame.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const ds = line.slice(5).trim();
+          if (ds === "[DONE]") continue;
+          let evt;
+          try { evt = JSON.parse(ds); } catch { continue; }
+          const ch = evt.choices && evt.choices[0];
+          if (ch && ch.delta && typeof ch.delta.content === "string") {
+            if (tFirst === null) tFirst = performance.now();
+            text += ch.delta.content;
+            toks++;
+            out.textContent = text;
+          }
+          if (evt.usage && typeof evt.usage.completion_tokens === "number") toks = evt.usage.completion_tokens;
+        }
+      }
+    }
+    const tEnd = performance.now();
+    const ttft = tFirst !== null ? Math.round(tFirst - t0) + " ms" : "\u2014";
+    const tps = (tFirst !== null && toks > 0) ? (toks / Math.max((tEnd - tFirst) / 1000, 0.001)).toFixed(1) + " t/s" : "\u2014";
+    $("smokeTtft").textContent = ttft;
+    $("smokeTps").textContent = tps;
+    $("smokeToks").textContent = String(toks);
+    setPill("smokeStatusBadge", "200 OK", "ok");
+    if (!text) out.textContent = "(stream completed with empty content)";
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      setPill("smokeStatusBadge", "stopped", "warn");
+    } else if ((err && err.offlinePreview) || !state.engineOnline || (err && err.name === "TypeError")) {
+      setPill("smokeStatusBadge", "offline", "warn");
+      out.textContent = "Engine unreachable (offline preview)";
+    } else {
+      setPill("smokeStatusBadge", "error", "bad");
+      out.textContent = "Smoke test failed: " + (err && err.message ? err.message : "Engine unreachable (offline preview)");
+    }
+  } finally {
+    state.smokeAbort = null;
+    $("btnSmokeRun").hidden = false;
+    $("btnSmokeStop").hidden = true;
+  }
+}
+
+/* ---------- Navigation & Theme ---------- */
+function switchView(viewId) {
+  state.activeView = viewId;
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    const active = b.dataset.view === viewId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  ["overview", "diagnostics", "config"].forEach((v) => {
+    $("view-" + v).hidden = (v !== viewId);
+  });
+}
+
+function bindRovingTablist(tablistId, tabSelector, onActivate) {
+  const list = $(tablistId);
+  if (!list) return;
+  list.addEventListener("keydown", (e) => {
+    const tabs = Array.from(list.querySelectorAll(tabSelector));
+    if (tabs.length === 0) return;
+    const curIdx = tabs.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    target.focus();
+    onActivate(target);
+  });
+}
+
+function setTheme(theme, persist = true) {
+  const t = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", t);
+  $("themeIcon").textContent = t === "dark" ? "\u2600" : "\u263E";
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEY_THEME, t); } catch { /* ignore */ }
+  }
+}
+
+function openOverlay(id) {
+  $(id).hidden = false;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "true");
+  if (id === "apiKeyModal") {
+    $("apiKeyInput").value = getApiKey();
+    $("apiKeyTestOut").textContent = "";
+    setTimeout(() => $("apiKeyInput").focus(), 20);
+  }
+}
+function closeOverlay(id) {
+  $(id).hidden = true;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "false");
+}
+
+function init() {
+  let savedTheme = null;
+  try { savedTheme = localStorage.getItem(STORAGE_KEY_THEME); } catch { /* ignore */ }
+  if (savedTheme === "dark" || savedTheme === "light") {
+    setTheme(savedTheme, false);
+  } else {
+    const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    setTheme(prefersDark ? "dark" : "light", false);
+  }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+
+  const orig = apiOrigin();
+  $("connectBaseInput").value = orig;
+  $("footOrigin").textContent = "Origin: " + orig + " \u00B7 Prompting & Studio live in Arcane Desktop";
+
+  renderDoctorCards($("doctorCardsGrid"), null);
+  renderConnectTab("claude_code");
+  switchView("overview");
+
+  // Nav & quick jump buttons
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.view));
+  });
+  bindRovingTablist("mainNav", ".nav-tab", (tab) => switchView(tab.dataset.view));
+  document.querySelectorAll("[data-jump]").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.jump));
+  });
+
+  // Theme, refresh, overlays
+  $("btnTheme").addEventListener("click", () => {
+    setTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark", true);
+  });
+  $("btnRefreshAll").addEventListener("click", () => pollAll());
+  $("btnOpenSmoke").addEventListener("click", () => openOverlay("smokeDrawer"));
+  $("btnOpenKey").addEventListener("click", () => openOverlay("apiKeyModal"));
+
+  document.querySelectorAll("[data-close]").forEach((b) => {
+    b.addEventListener("click", () => closeOverlay(b.dataset.close));
+  });
+  document.querySelectorAll(".backdrop").forEach((bd) => {
+    bd.addEventListener("click", (e) => { if (e.target === bd) closeOverlay(bd.id); });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") ["smokeDrawer", "apiKeyModal"].forEach(closeOverlay);
+  });
+
+  // Doctor offline paste
+  $("btnToggleDoctorPaste").addEventListener("click", () => {
+    const box = $("doctorPasteBox");
+    const show = box.hidden;
+    box.hidden = !show;
+    box.style.display = show ? "flex" : "none";
+  });
+  $("btnDoctorClear").addEventListener("click", () => {
+    $("doctorPasteInput").value = "";
+    delete $("doctorCardsGrid").dataset.manual;
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", "cleared", "");
+  });
+  $("btnDoctorParse").addEventListener("click", () => {
+    try {
+      const doc = JSON.parse($("doctorPasteInput").value || "{}");
+      $("doctorCardsGrid").dataset.manual = "1";
+      const sum = renderDoctorCards($("doctorCardsGrid"), doc);
+      setPill("doctorBadge", "pasted: " + sum.pass + "p/" + sum.warn + "w/" + sum.fail + "f", sum.fail ? "bad" : (sum.warn ? "warn" : "ok"));
+      $("overviewDoctorSum").textContent = "Loaded pasted doctor JSON: " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+    } catch {
+      setPill("doctorBadge", "invalid JSON", "bad");
+    }
+  });
+
+  // Fit form
+  $("fitForm").addEventListener("submit", runFitCheck);
+
+  // Connect Apps tabs
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    b.addEventListener("click", () => renderConnectTab(b.dataset.app));
+  });
+  bindRovingTablist("connectTabs", ".tab-btn", (tab) => renderConnectTab(tab.dataset.app));
+  $("connectBaseInput").addEventListener("input", () => {
+    renderConnectTab(state.activeAppTab);
+    if (state.connectTimer) clearTimeout(state.connectTimer);
+    state.connectTimer = setTimeout(() => fetchConnectBundle(false), 250);
+  });
+  $("btnDownloadConnect").addEventListener("click", downloadConnectSpec);
+  $("btnCopyConnect").addEventListener("click", () => copyText($("connectSnippet").textContent || "", $("btnCopyConnect")));
+
+  // Quick Smoke Test
+  $("btnSmokeThink").addEventListener("click", () => {
+    state.smokeThink = !state.smokeThink;
+    $("btnSmokeThink").setAttribute("aria-pressed", state.smokeThink ? "true" : "false");
+    $("btnSmokeThink").textContent = "Think: " + (state.smokeThink ? "on" : "off");
+  });
+  $("btnSmokeRun").addEventListener("click", runSmokeTest);
+  $("btnSmokeStop").addEventListener("click", () => { if (state.smokeAbort) state.smokeAbort.abort(); });
+
+  // API key modal
+  $("btnToggleKeyVis").addEventListener("click", () => {
+    const inp = $("apiKeyInput");
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    $("btnToggleKeyVis").textContent = isPw ? "Hide" : "Show";
+  });
+  $("btnSaveKey").addEventListener("click", () => {
+    setApiKey($("apiKeyInput").value.trim());
+    closeOverlay("apiKeyModal");
+    pollAll();
+  });
+  $("btnClearKey").addEventListener("click", () => {
+    $("apiKeyInput").value = "";
+    setApiKey("");
+    $("apiKeyTestOut").textContent = "Key cleared.";
+  });
+  $("btnTestKey").addEventListener("click", async () => {
+    setApiKey($("apiKeyInput").value.trim());
+    $("apiKeyTestOut").textContent = "Probing /v1/models…";
+    const r = await safeFetchJson("/v1/models");
+    $("apiKeyTestOut").textContent = r.ok ? ("OK — HTTP " + r.status) : ("Failed — " + r.error);
+  });
+
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    pollAll();
+    state.pollTimer = setInterval(() => { if (!document.hidden) pollAll(); }, 5000);
+  } else {
+    $("connDot").className = "dot warn";
+    $("connText").textContent = "Offline file preview";
+    renderKvRows($("flagsKvList"), [
+      ["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"],
+      ["NEO_CACHE_PERSISTENT", "1 (recommended)"],
+      ["ARC_BATCH", "64 (Win11 0xD1 guard)"],
+      ["mode", "file:// preview — start b70 serve for live telemetry"],
+    ]);
+    renderKvRows($("modelsKvList"), [["status", "offline file preview"]]);
+    renderSlotsTable($("slotsTableBody"), []);
+    renderPeersTable($("peersTableBody"), null);
+    setPill("slotsStatusPill", "offline", "warn");
+    setPill("peersBadge", "offline", "warn");
+    setPill("propsBadge", "offline", "warn");
+    setPill("modelsBadge", "offline", "warn");
+    setPill("doctorBadge", "offline", "warn");
+    setPill("fitBadge", "offline", "warn");
+    renderKvRows($("fitResultBox"), [["status", "Click Check /v1/fit once connected to a running server."]]);
+  }
+}
+
+init();
+</script>
+</body>
+</html>
+"""
+
+_BUILTIN_WEB_UI_BYTES = _BUILTIN_WEB_UI_HTML.encode("utf-8")
+
+
+def _display_host_for_url(host: str) -> str:
+    if host in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _sse_ping_interval_s() -> float:
+    raw = os.environ.get("ARCANE_SSE_PING_INTERVAL_S")
+    if raw is None or not raw.strip():
+        return 15.0
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return 15.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _format_lora_health(eng: Any) -> list[dict[str, Any]]:
+    items = getattr(eng, "lora", None) or ()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            path_val = str(item.get("path") or item.get("name") or "")
+            name_val = str(item.get("name") or (Path(path_val).name if path_val else "adapter"))
+            out.append({"name": name_val, "scale": float(item.get("scale", 1.0))})
+        elif isinstance(item, str):
+            p, s = _parse_lora_spec(item)
+            out.append({"name": Path(p).name, "scale": s})
+    return out
+
+
+def _fit_read_commit_status_fallback() -> dict[str, int | str | None] | None:
+    """Stdlib-only OS commit status reader for standalone universal_server.py."""
+    if sys.platform == "win32":
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        try:
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+        except (AttributeError, OSError):
+            return None
+        mib = 1024 * 1024
+        return {
+            "commit_limit_mb": int(status.ullTotalPageFile // mib),
+            "commit_avail_mb": int(status.ullAvailPageFile // mib),
+            "phys_total_mb": int(status.ullTotalPhys // mib),
+            "phys_avail_mb": int(status.ullAvailPhys // mib),
+            "source": "GlobalMemoryStatusEx",
+        }
+    try:
+        vals: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("CommitLimit", "Committed_AS", "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                parts = rest.split()
+                if parts and parts[0].isdecimal():
+                    vals[key] = int(parts[0])
+        if not vals:
+            return None
+        phys_total = vals["MemTotal"] // 1024 if "MemTotal" in vals else None
+        phys_avail = vals["MemAvailable"] // 1024 if "MemAvailable" in vals else None
+        if "CommitLimit" in vals and "Committed_AS" in vals:
+            limit_mb = vals["CommitLimit"] // 1024
+            avail_mb = max(0, (vals["CommitLimit"] - vals["Committed_AS"]) // 1024)
+            return {
+                "commit_limit_mb": limit_mb,
+                "commit_avail_mb": avail_mb,
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo",
+            }
+        if phys_total is not None and phys_avail is not None:
+            return {
+                "commit_limit_mb": phys_total + (vals.get("SwapTotal", 0) // 1024),
+                "commit_avail_mb": phys_avail + (vals.get("SwapFree", 0) // 1024),
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo (ram+swap fallback)",
+            }
+    except (OSError, UnicodeError):
+        return None
+    return None
+
+
+def _ensure_b70_cli_on_sys_path() -> None:
+    """Ensure adjacent ../cli or repo cli directory is on sys.path when present."""
+    here = Path(__file__).resolve()
+    for cand in (here.parents[1] / "cli", here.parents[2] / "cli"):
+        if (cand / "b70_cli" / "doctor.py").is_file() or (cand / "b70_cli" / "hardware.py").is_file():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+
+
+def _import_b70_doctor_module() -> Any | None:
+    """Import b70_cli.doctor if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        pass
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        return None
+
+
+def _import_b70_hardware_module() -> Any | None:
+    """Import b70_cli.hardware if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        pass
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        return None
+
+
+def _import_connect_exporters_module() -> Any | None:
+    """Import sibling connect_exporters.py if present (graceful None fallback when absent)."""
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        pass
+    serve_dir = str(Path(__file__).resolve().parent)
+    if serve_dir not in sys.path:
+        sys.path.insert(0, serve_dir)
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        return None
+
+
+def _evaluate_connect_exporters_http(
+    qs: Mapping[str, list[str]],
+    *,
+    default_port: int = 8001,
+    default_model: str = "qwen3-coder-30b-a3b",
+    default_ctx: int = 65536,
+) -> dict[str, Any]:
+    """Handle GET /v1/connect/exporters via sibling connect_exporters.py."""
+    mod = _import_connect_exporters_module()
+    if mod is None:
+        raise RuntimeError("connect_exporters module unavailable")
+
+    def _q(name: str, fallback: str) -> str:
+        vals = qs.get(name)
+        return vals[0].strip() if (vals and vals[0].strip() != "") else fallback
+
+    host = _q("host", "127.0.0.1")
+    scheme = _q("scheme", "http").lower()
+    raw_port = _q("port", str(default_port if 1 <= int(default_port) <= 65535 else 8001))
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError(f"Invalid port: {raw_port!r}") from exc
+    model_id = _q("model", default_model or "qwen3-coder-30b-a3b")
+    raw_ctx = _q("context_length", _q("ctx", str(default_ctx if int(default_ctx) > 0 else 65536)))
+    try:
+        ctx_len = int(raw_ctx)
+    except ValueError as exc:
+        raise ValueError(f"Invalid context_length: {raw_ctx!r}") from exc
+    if ctx_len <= 0:
+        raise ValueError(f"context_length must be positive, got {ctx_len}")
+    raw_max_out = _q("max_output_tokens", str(min(16384, ctx_len)))
+    try:
+        max_out = int(raw_max_out)
+    except ValueError as exc:
+        raise ValueError(f"Invalid max_output_tokens: {raw_max_out!r}") from exc
+    if max_out <= 0:
+        raise ValueError(f"max_output_tokens must be positive, got {max_out}")
+
+    api_key_env = _q("api_key_env", "ARCANE_API_KEY")
+    docker_host_alias = _q("docker_host_alias", "host.docker.internal")
+    obs_lan_raw = qs.get("obs_lan_host", [""])[0].strip()
+    obs_lan_host = obs_lan_raw if obs_lan_raw else None
+    app_filter = qs.get("app", [""])[0].strip().lower()
+
+    target = mod.ArcaneTarget(
+        host=host,
+        port=port,
+        scheme=scheme,
+        model_id=model_id,
+        context_length=ctx_len,
+        max_output_tokens=max_out,
+        api_key_env=api_key_env,
+        docker_host_alias=docker_host_alias,
+        obs_lan_host=obs_lan_host,
+    )
+    bundle = mod.export_all(target)
+    server_flags = dict(getattr(mod, "UNIVERSAL_SERVER_CLI_FLAGS", {}))
+    if app_filter:
+        if app_filter not in mod.SUPPORTED_APPS:
+            raise ValueError(
+                f"Unsupported app {app_filter!r}; expected one of: {', '.join(mod.SUPPORTED_APPS)}"
+            )
+        return {
+            "object": "connect_exporter",
+            "schema_version": 1,
+            "security_audit": "passed",
+            "app": app_filter,
+            "base_root": target.base_root,
+            "base_v1": target.base_v1,
+            "ollama_base_url": target.base_root,
+            "server_flags": server_flags,
+            "preset": bundle[app_filter],
+        }
+    return {
+        "object": "connect_exporters_bundle",
+        "schema_version": 1,
+        "security_audit": "passed",
+        "base_root": target.base_root,
+        "base_v1": target.base_v1,
+        "ollama_base_url": target.base_root,
+        "server_flags": server_flags,
+        **bundle,
+    }
+
+
+_DOCTOR_CACHE_LOCK = threading.Lock()
+_DOCTOR_CACHE_TTL_S = 15.0
+_DOCTOR_PROBE_TIMEOUT_S = 2.5
+_DOCTOR_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+_DOCTOR_INFLIGHT: dict[str, Any] = {"event": None, "key": None, "error": None}
+
+
+def _host_cache_env_fallback() -> dict[str, Any]:
+    """Pure-stdlib host cache env summary matching schemas/doctor-v2.schema.json."""
+    b70_flag = os.environ.get("B70_HOST_CACHE")
+    b70_mb = os.environ.get("B70_HOST_CACHE_MB")
+    ink_flag = os.environ.get("INK_SNAP")
+    ink_mb = os.environ.get("INK_SNAP_MAX_MB")
+    b70_disabled = b70_flag is not None and str(b70_flag).lower() in ("0", "false", "off")
+    ink_disabled = False
+    if ink_flag is not None and str(ink_flag) != "":
+        m = re.match(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)", str(ink_flag))
+        ink_disabled = (int(m.group(1)) if m else 0) == 0
+    if ink_disabled:
+        ink_knob, ink_eff = "INK_SNAP", "disabled (INK_SNAP=0)"
+    elif ink_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{ink_mb} MiB (explicit INK_SNAP_MAX_MB)"
+    elif b70_disabled or b70_mb == "0":
+        ink_knob, ink_eff = "INK_SNAP", "disabled (forwarded from B70_HOST_CACHE)"
+    elif b70_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{b70_mb} MiB (forwarded from B70_HOST_CACHE_MB)"
+    else:
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", "1024 MiB default (clamped downward on multi-replica low-RAM hosts)"
+    return {
+        "b70_host_cache": b70_flag if b70_flag not in (None, "") else None,
+        "b70_host_cache_mb": b70_mb if b70_mb not in (None, "") else None,
+        "ink_snap": ink_flag if ink_flag not in (None, "") else None,
+        "ink_snap_max_mb": ink_mb if ink_mb not in (None, "") else None,
+        "inkling_effective_knob": ink_knob,
+        "inkling_effective_summary": ink_eff,
+    }
+
+
+def _doctor_fallback_v2(reason: str) -> dict[str, Any]:
+    """Lightweight pure-stdlib Doctor v2 fallback conforming to schemas/doctor-v2.schema.json."""
+    import platform
+
+    os_label = f"{platform.system()} {platform.release()} ({platform.machine()})".strip() or "unknown"
+    glibc_ver = "n/a"
+    glibc_ok = False
+    if sys.platform.startswith("linux"):
+        lib_name, lib_ver = platform.libc_ver()
+        if lib_name.lower() == "glibc" and lib_ver:
+            glibc_ver = lib_ver
+            parts = [int(p) for p in re.findall(r"\d+", lib_ver)[:2]]
+            if len(parts) == 2:
+                glibc_ok = (parts[0], parts[1]) >= (2, 39)
+
+    mem = _fit_read_commit_status_fallback() or {}
+    phys_total_mb = mem.get("phys_total_mb")
+    phys_avail_mb = mem.get("phys_avail_mb")
+    ram_total_gib = round(float(phys_total_mb) / 1024.0, 1) if isinstance(phys_total_mb, int) and phys_total_mb >= 0 else 0.0
+    ram_avail_gib = round(float(phys_avail_mb) / 1024.0, 1) if isinstance(phys_avail_mb, int) and phys_avail_mb >= 0 else 0.0
+
+    try:
+        disk_free_gib = round(shutil.disk_usage(Path.home()).free / (1024**3), 1)
+    except OSError:
+        disk_free_gib = 0.0
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    return {
+        "schema_version": 2,
+        "os": os_label,
+        "glibc": {"version": glibc_ver, "ok": glibc_ok},
+        "gpus": [],
+        "b70_count": 0,
+        "free_b70_cards": [],
+        "supported_arc_count": 0,
+        "free_supported_arc_cards": [],
+        "sycl_runtime": {
+            "ok": False,
+            "path": None,
+            "provenance": "missing",
+            "selected_engine_root": None,
+            "selected_engine_error": None,
+            "selected_bundle_ok": False,
+            "selected_bundle_path": None,
+            "host_ok": False,
+            "host_path": None,
+        },
+        "level_zero": {
+            "ok": False,
+            "loader": None,
+            "intel_gpu": None,
+            "neo_version": None,
+        },
+        "ram_gib": {"total": ram_total_gib, "available": ram_avail_gib},
+        "swap_gib": {"total": None, "free": None},
+        "host_cache_env": _host_cache_env_fallback(),
+        "ffmpeg": {"ok": bool(ffmpeg_path), "path": ffmpeg_path, "ffprobe": ffprobe_path},
+        "asr_helper": None,
+        "tts_helper": None,
+        "disk_free_gib": disk_free_gib,
+        "server_python": sys.executable or None,
+        "llama_server": None,
+        "ctxkeeper": None,
+        "warnings": [reason],
+        "fixes": [],
+        "checks_v2": [
+            {
+                "id": "standalone_fallback",
+                "status": "warn",
+                "summary": reason,
+                "remediation": "Install b70_cli or run `b70 doctor --json` for full hardware and driver checks.",
+                "details": {"mode": "standalone_fallback"},
+            }
+        ],
+    }
+
+
+def _evaluate_doctor_http() -> dict[str, Any]:
+    """Handle GET /v1/doctor with TTL caching, bounded <=2.5s wait, and schemas/doctor-v2.schema.json fallback."""
+    b70_hw = _import_b70_hardware_module()
+    if b70_hw is None:
+        return _doctor_fallback_v2("b70_cli.hardware unavailable; using standalone doctor-v2 fallback.")
+
+    cache_key = (b70_hw, getattr(b70_hw, "run_doctor", None), getattr(b70_hw, "report_to_dict", None))
+    now = time.monotonic()
+    wait_event: threading.Event | None = None
+    with _DOCTOR_CACHE_LOCK:
+        if (
+            _DOCTOR_CACHE["key"] == cache_key
+            and _DOCTOR_CACHE["data"] is not None
+            and _DOCTOR_CACHE_TTL_S > 0.0
+            and (now - _DOCTOR_CACHE["ts"]) < _DOCTOR_CACHE_TTL_S
+        ):
+            return _DOCTOR_CACHE["data"]
+        if _DOCTOR_INFLIGHT["event"] is not None and _DOCTOR_INFLIGHT["key"] == cache_key:
+            wait_event = _DOCTOR_INFLIGHT["event"]
+        elif _DOCTOR_INFLIGHT["event"] is None:
+            wait_event = threading.Event()
+            _DOCTOR_INFLIGHT["event"] = wait_event
+            _DOCTOR_INFLIGHT["key"] = cache_key
+            _DOCTOR_INFLIGHT["error"] = None
+
+            def _probe() -> None:
+                err_msg: str | None = None
+                payload: dict[str, Any] | None = None
+                try:
+                    rep = b70_hw.run_doctor()
+                    payload = b70_hw.report_to_dict(rep, verbose=False)
+                except Exception as exc:
+                    err_msg = f"b70 doctor probe error: {exc}"
+                finally:
+                    with _DOCTOR_CACHE_LOCK:
+                        if payload is not None:
+                            _DOCTOR_CACHE["key"] = cache_key
+                            _DOCTOR_CACHE["ts"] = time.monotonic()
+                            _DOCTOR_CACHE["data"] = payload
+                        if _DOCTOR_INFLIGHT["event"] is wait_event:
+                            _DOCTOR_INFLIGHT["error"] = err_msg
+                            _DOCTOR_INFLIGHT["event"] = None
+                            _DOCTOR_INFLIGHT["key"] = None
+                    wait_event.set()
+
+            threading.Thread(target=_probe, name="arcane-doctor-probe", daemon=True).start()
+        else:
+            # Another unrelated probe is still running; do not block behind it beyond our bound.
+            return _doctor_fallback_v2("b70 doctor probe already in progress; returning standalone doctor-v2 fallback.")
+
+    finished = wait_event.wait(timeout=_DOCTOR_PROBE_TIMEOUT_S)
+    with _DOCTOR_CACHE_LOCK:
+        if _DOCTOR_CACHE["key"] == cache_key and _DOCTOR_CACHE["data"] is not None:
+            return _DOCTOR_CACHE["data"]
+        err_msg = _DOCTOR_INFLIGHT["error"]
+    if finished and err_msg:
+        return _doctor_fallback_v2(err_msg)
+    return _doctor_fallback_v2(
+        f"b70 doctor probe timed out after {_DOCTOR_PROBE_TIMEOUT_S:g}s; returning standalone doctor-v2 fallback."
+    )
+
+
+def _fit_nonneg_float(value: Any, name: str) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a non-negative finite number") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return num
+
+
+def _fit_pos_int(value: Any, name: str) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        s = str(value).strip()
+        if not s or not s.lstrip("+").isdecimal():
+            raise ValueError
+        num = int(s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if num < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return num
+
+
+def _normalize_ple_vram_param(raw: str | None) -> str | None:
+    """Normalize ple_vram query param to full|partial|host|default (or None when omitted)."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower()
+    if norm == "":
+        return None
+    if norm == "default":
+        return "default"
+    if norm in ("full", "1", "true"):
+        return "full"
+    if norm == "partial":
+        return "partial"
+    if norm in ("host", "off", "0", "false"):
+        return "host"
+    raise ValueError(f"Unsupported ple_vram {raw!r}; expected one of: default, full, partial, host, off")
+
+
+def _apply_ple_vram_fit_adjustment(
+    res: dict[str, Any],
+    ple_vram: str | None,
+    ple_mb: float | None,
+) -> dict[str, Any]:
+    """Apply PLE VRAM residency sizing when b70_cli.doctor.evaluate_hardware_fit lacks ple_vram support."""
+    if ple_vram is None:
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_mb={int(math.ceil(ple_mb))} MiB supplied without ple_vram=full|partial; assuming host/NVMe residency."
+            )
+        return res
+    if ple_vram in ("default", "host"):
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_vram={ple_vram}: {int(math.ceil(ple_mb))} MiB PLE table kept on host/NVMe (0 MiB VRAM reserved)."
+            )
+        return res
+
+    warnings: list[str] = list(res.get("warnings") or [])
+    remediation: list[str] = list(res.get("remediation") or [])
+    if ple_mb is None or ple_mb <= 0.0:
+        if ple_vram == "partial":
+            warnings.append(
+                "ple_vram=partial requested; whole PLE heads that fit VRAM headroom stay resident, remaining stay on host/NVMe."
+            )
+        else:
+            warnings.append(
+                "ple_vram=full requested; pass ple_mb to include PLE table size in VRAM/commit sizing."
+            )
+        res["warnings"] = warnings
+        res["remediation"] = remediation
+        return res
+
+    ple_mb_int = int(math.ceil(ple_mb))
+    base_req = int(res.get("required_vram_mb", 0))
+    gpu_vram = int(res.get("gpu_vram_mb", 0))
+    if ple_vram == "full":
+        add_vram = ple_mb_int
+        warnings.append(f"ple_vram=full: +{add_vram} MiB PLE table reserved in VRAM.")
+    else:
+        if gpu_vram > 0:
+            headroom = max(0, gpu_vram - base_req)
+            add_vram = min(ple_mb_int, headroom)
+            if add_vram < ple_mb_int:
+                warnings.append(
+                    f"ple_vram=partial: +{add_vram} of {ple_mb_int} MiB PLE fits in VRAM headroom; "
+                    f"remaining {ple_mb_int - add_vram} MiB stays on host/NVMe."
+                )
+            else:
+                warnings.append(f"ple_vram=partial: full {add_vram} MiB PLE fits in VRAM headroom.")
+        else:
+            add_vram = 0
+            warnings.append(
+                f"ple_vram=partial: GPU VRAM unknown; keeping {ple_mb_int} MiB PLE estimate unreserved on host/NVMe."
+            )
+
+    if add_vram > 0:
+        new_req = base_req + add_vram
+        old_commit = int(res.get("required_commit_mb", 0))
+        vmm_mb = int(res.get("vmm_reserved_va_mb", 0))
+        hpc_mb = int(res.get("hpc_budget_mb", 0))
+        new_commit = int(math.ceil(1.011 * (new_req + vmm_mb) + hpc_mb + 1000.0))
+        res["required_vram_mb"] = new_req
+        res["required_commit_mb"] = new_commit
+
+        fit_rank = {"ok": 0, "warn": 1, "no_fit": 2}
+        fit_val = str(res.get("fit", "ok"))
+
+        def _escalate(target: str) -> None:
+            nonlocal fit_val
+            if fit_rank.get(target, 0) > fit_rank.get(fit_val, 0):
+                fit_val = target
+
+        if gpu_vram > 0 and new_req > gpu_vram and base_req <= gpu_vram:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required VRAM {new_req} MiB (including +{add_vram} MiB PLE) exceeds GPU VRAM {gpu_vram} MiB "
+                f"by {new_req - gpu_vram} MiB."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host, or reduce --ctx/--slots.")
+        elif gpu_vram > 0 and new_req > int(gpu_vram * 0.90) and base_req <= int(gpu_vram * 0.90):
+            _escalate("warn")
+            warnings.append(
+                f"Tight VRAM headroom with PLE: {new_req} MiB required of {gpu_vram} MiB detected (>90%)."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host if runtime allocations hit OOM.")
+
+        commit_limit_mb = res.get("commit_limit_mb")
+        commit_avail_mb = res.get("commit_avail_mb")
+        if commit_limit_mb is not None and new_commit > commit_limit_mb and old_commit <= commit_limit_mb:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds commit limit "
+                f"{commit_limit_mb} MiB by {new_commit - commit_limit_mb} MiB."
+            )
+            remediation.append(f"Increase OS pagefile/swap so commit limit >= {new_commit} MiB or use ple_vram=host.")
+        elif commit_avail_mb is not None and new_commit > commit_avail_mb and old_commit <= commit_avail_mb:
+            _escalate("warn")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds available commit "
+                f"{commit_avail_mb} MiB by {new_commit - commit_avail_mb} MiB."
+            )
+            remediation.append("Close memory-heavy apps, increase OS pagefile/swap, or use ple_vram=host.")
+        res["fit"] = fit_val
+
+    res["warnings"] = warnings
+    res["remediation"] = remediation
+    return res
+
+
+def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Handle GET /v1/fit matching daemon.py query params and schemas/fit-v1.schema.json."""
+    fit_kwargs: dict[str, Any] = {}
+    for param in (
+        "model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb",
+        "slots", "ctx", "kv", "mode", "quality",
+    ):
+        vals = qs.get(param)
+        if vals and vals[0] != "":
+            fit_kwargs[param] = vals[0]
+    if "vram_mb" not in fit_kwargs:
+        vram_mib = qs.get("vram_mib")
+        if vram_mib and vram_mib[0] != "":
+            fit_kwargs["vram_mb"] = vram_mib[0]
+
+    ple_vram_vals = qs.get("ple_vram")
+    ple_vram_norm = _normalize_ple_vram_param(ple_vram_vals[0] if ple_vram_vals else None)
+    ple_mb_vals = qs.get("ple_mb")
+    ple_mb_val = _fit_nonneg_float(ple_mb_vals[0], "ple_mb") if (ple_mb_vals and ple_mb_vals[0] != "") else None
+
+    b70_doctor = _import_b70_doctor_module()
+    host_ram_raw = qs.get("host_ram_mib", [""])[0]
+    commit_limit_raw = qs.get("commit_limit_mib", [""])[0]
+    commit_used_raw = qs.get("commit_used_mib", [""])[0]
+    commit_status: dict[str, int | str | None] | None = None
+    if host_ram_raw != "" or commit_limit_raw != "" or commit_used_raw != "":
+        base = (
+            b70_doctor.read_commit_status_mb()
+            if b70_doctor is not None and callable(getattr(b70_doctor, "read_commit_status_mb", None))
+            else _fit_read_commit_status_fallback()
+        ) or {}
+        commit_status = dict(base)
+        if host_ram_raw != "":
+            commit_status["phys_total_mb"] = int(math.ceil(_fit_nonneg_float(host_ram_raw, "host_ram_mib")))
+        if commit_limit_raw != "":
+            commit_status["commit_limit_mb"] = int(math.ceil(_fit_nonneg_float(commit_limit_raw, "commit_limit_mib")))
+        if commit_used_raw != "":
+            used_mb = int(math.ceil(_fit_nonneg_float(commit_used_raw, "commit_used_mib")))
+            lim_mb = commit_status.get("commit_limit_mb")
+            if isinstance(lim_mb, int):
+                commit_status["commit_avail_mb"] = max(0, lim_mb - used_mb)
+        fit_kwargs["commit_status"] = commit_status
+
+    if b70_doctor is not None:
+        import inspect
+
+        sig_params = inspect.signature(b70_doctor.evaluate_hardware_fit).parameters
+        forwarded_ple = False
+        if ple_vram_norm is not None and "ple_vram" in sig_params:
+            fit_kwargs["ple_vram"] = ple_vram_norm
+            forwarded_ple = True
+        if ple_mb_val is not None and "ple_mb" in sig_params:
+            fit_kwargs["ple_mb"] = ple_mb_val
+        res = b70_doctor.evaluate_hardware_fit(**fit_kwargs)
+        if not forwarded_ple and (ple_vram_norm is not None or ple_mb_val is not None):
+            res = _apply_ple_vram_fit_adjustment(dict(res), ple_vram_norm, ple_mb_val)
+        return res
+
+    # Pure-stdlib fallback matching schemas/fit-v1.schema.json when b70_cli is unavailable.
+    kv_bpe = {
+        "f16": 2.0, "fp16": 2.0, "bf16": 2.0,
+        "q8_0": 1.0625, "q8": 1.0625,
+        "fp4": 0.5625, "q4_0": 0.5625, "q4": 0.5625,
+    }
+    vmm_mb = _fit_nonneg_float(fit_kwargs.get("vmm_reserved_va_mb", 0), "vmm_reserved_va_mb")
+    hpc_mb = _fit_nonneg_float(fit_kwargs.get("hpc_budget_mb", 1024), "hpc_budget_mb")
+    slots_i = _fit_pos_int(fit_kwargs.get("slots", 1), "slots")
+    ctx_i = _fit_pos_int(fit_kwargs.get("ctx", 4096), "ctx")
+    kv_norm = str(fit_kwargs.get("kv", "q8_0") or "q8_0").strip().lower()
+    if kv_norm not in kv_bpe:
+        raise ValueError(f"Unsupported kv dtype {kv_norm!r}; expected one of: {', '.join(sorted(kv_bpe))}")
+    raw_mode = fit_kwargs.get("mode") if fit_kwargs.get("mode") not in (None, "") else fit_kwargs.get("quality")
+    mode_norm = str(raw_mode).strip().lower() if raw_mode not in (None, "") else None
+    if mode_norm is not None and mode_norm not in ("lossless", "balanced", "speed"):
+        raise ValueError(f"Unsupported mode/quality {raw_mode!r}; expected one of: lossless, balanced, speed")
+
+    warnings: list[str] = ["b70_cli.doctor unavailable; using standalone fit-v1 fallback."]
+    remediation: list[str] = []
+    model_str = str(fit_kwargs["model"]).strip() if fit_kwargs.get("model") else None
+    if "vram_mb" in fit_kwargs:
+        req_vram_mb = int(math.ceil(_fit_nonneg_float(fit_kwargs["vram_mb"], "vram_mb")))
+    elif "model_gb" in fit_kwargs:
+        weights_mb = _fit_nonneg_float(fit_kwargs["model_gb"], "model_gb") * 1024.0
+        kv_mb = (ctx_i * slots_i * 65536 * kv_bpe[kv_norm]) / (1024.0 * 1024.0)
+        req_vram_mb = int(math.ceil(weights_mb + kv_mb + 768.0))
+    else:
+        req_vram_mb = 0
+        if model_str:
+            warnings.append("Model weights unavailable in standalone fallback; pass vram_mb or model_gb for sizing.")
+
+    commit = commit_status if commit_status is not None else _fit_read_commit_status_fallback()
+    commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
+    commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
+    required_commit_mb = int(math.ceil(1.011 * (req_vram_mb + vmm_mb) + hpc_mb + 1000.0))
+    fit = "ok"
+    if commit_limit_mb is not None and required_commit_mb > commit_limit_mb:
+        fit = "no_fit"
+        deficit = required_commit_mb - commit_limit_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds commit limit {commit_limit_mb} MiB by {deficit} MiB.")
+        remediation.append(f"Increase OS pagefile/swap so commit limit >= {required_commit_mb} MiB.")
+    elif commit_avail_mb is not None and required_commit_mb > commit_avail_mb:
+        fit = "warn"
+        deficit = required_commit_mb - commit_avail_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds available commit {commit_avail_mb} MiB by {deficit} MiB.")
+        remediation.append("Close memory-heavy apps or increase OS pagefile/swap before loading.")
+
+    res = {
+        "object": "hardware_fit",
+        "fit": fit,
+        "gpu_vram_mb": 0,
+        "required_vram_mb": req_vram_mb,
+        "vmm_reserved_va_mb": int(math.ceil(vmm_mb)),
+        "hpc_budget_mb": int(math.ceil(hpc_mb)),
+        "required_commit_mb": required_commit_mb,
+        "commit_limit_mb": commit_limit_mb,
+        "commit_avail_mb": commit_avail_mb,
+        "formula": "ceil(1.011*(vram+vmm_reserved_va)+hpc_budget+1000)",
+        "slots": slots_i,
+        "ctx": ctx_i,
+        "kv": kv_norm,
+        "mode": mode_norm,
+        "model": model_str,
+        "warnings": warnings,
+        "remediation": remediation,
+    }
+    if ple_vram_norm is not None or ple_mb_val is not None:
+        res = _apply_ple_vram_fit_adjustment(res, ple_vram_norm, ple_mb_val)
+    return res
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -17553,6 +20979,7 @@ def make_http_handler(
         return ws, bridge
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
+    effective_exempt_paths = tuple(dict.fromkeys((*auth_exempt_paths, "/ui", "/ui/", "/api/hello")))
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
     eff_video_h3_model_dir = str(Path(video_minimax_h3_model_dir).expanduser().resolve()) if video_minimax_h3_model_dir else ""
@@ -17767,8 +21194,14 @@ def make_http_handler(
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
-                allowed = "Content-Type, Authorization, X-Client-Request-Id, X-Request-Id"
+                allowed = "Content-Type, Authorization"
                 req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
+                if req_path == "/props":
+                    allowed = _merge_header_names(allowed, "X-Client-Request-Id, X-Request-Id")
+                else:
+                    for hdr_name in ("X-Client-Request-Id", "X-Request-Id"):
+                        if hdr_name.lower() in req_acrh:
+                            allowed = _merge_header_names(allowed, hdr_name)
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
                         or "x-arcane-session" in req_acrh):
@@ -17837,11 +21270,51 @@ def make_http_handler(
         def _authorized(self) -> bool:
             """Check the pairing token, if one is configured. Sends the 401 itself."""
             if not auth_token or residency.verify_request(self.path, self.command, self.headers, auth_token,
-                                                          auth_exempt_paths):
+                                                          effective_exempt_paths):
                 return True
             self._json(401, {"error": {"code": "unauthorized", "message": "missing or invalid pairing token"}},
                        {"WWW-Authenticate": "Bearer"})
             return False
+
+        def do_HEAD(self) -> None:
+            path = urlsplit(self.path).path
+            if not self._authorized():
+                return
+            if path in ("/api/hello", "/api/version"):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path in ("/ui", "/ui/"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(_BUILTIN_WEB_UI_BYTES)))
+                for hk, hv in _WEB_UI_SECURITY_HEADERS.items():
+                    self.send_header(hk, hv)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path == "/health":
+                if registry is not None:
+                    code = 200
+                else:
+                    phealth = pool.health_summary()
+                    ready = phealth.get("ready_replicas")
+                    if ready is None:
+                        ready = int(ReplicaPool._usable(pool.primary))
+                    code = 200 if ready else 503
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
         def _studio_get(self, path: str) -> None:
             if path == "/v1/models":
@@ -18228,6 +21701,13 @@ def make_http_handler(
                 return self._transcription_stream()
             if not self._authorized():
                 return
+            if path in ("/ui", "/ui/"):
+                self._send_body(200, _BUILTIN_WEB_UI_BYTES, "text/html; charset=utf-8", _WEB_UI_SECURITY_HEADERS)
+                return
+            if path == "/api/hello":
+                self._json(200, {"status": "ok", "version": ARCANE_API_VERSION},
+                           {"X-Arcane-Version": ARCANE_API_VERSION})
+                return
             if path in ("/v1/audio/voices", "/audio/voices"):
                 if voice_server and not tts_helper:
                     return self._voice_proxy("/v1/audio/voices")
@@ -18243,6 +21723,39 @@ def make_http_handler(
                 return
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if path == "/v1/fit":
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    self._json(200, _evaluate_hardware_fit_http(qs))
+                except (FileNotFoundError, KeyError) as exc:
+                    self._json(404, {"error": {"type": "not_found", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path == "/v1/doctor":
+                self._json(200, _evaluate_doctor_http())
+                return
+            if path == "/v1/connect/exporters":
+                qs = parse_qs(urlsplit(self.path).query)
+                srv_addr = getattr(self.server, "server_address", None)
+                bound_port = int(srv_addr[1]) if (isinstance(srv_addr, tuple) and len(srv_addr) >= 2) else 8001
+                eng_ctx = int(getattr(primary_eng, "ctx", 65536) or 65536)
+                try:
+                    payload = _evaluate_connect_exporters_http(
+                        qs,
+                        default_port=bound_port,
+                        default_model=model_name,
+                        default_ctx=eng_ctx,
+                    )
+                    self._json(200, payload)
+                except RuntimeError as exc:
+                    self._json(503, {"error": {"type": "unavailable", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path == "/v1/p2p/peers":
+                self._json(200, {"schema": "arcane-cap-v1", "enabled": False, "peers": []})
                 return
             if path == "/props":
                 if registry is not None:
@@ -18359,6 +21872,7 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "lora": _format_lora_health(primary_eng),
                     **({"native_audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
                     **({"native_tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
                     **({"native_token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
@@ -19237,13 +22751,14 @@ def make_http_handler(
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
+            anthropic_count = path == "/v1/messages/count_tokens"
             responses = path == "/v1/responses"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
             tokenize_ep = path == "/tokenize"
             apply_template_ep = path == "/apply-template"
-            if not (ollama or anthropic or responses or transcription or speech or checkpoint
+            if not (ollama or anthropic or anthropic_count or responses or transcription or speech or checkpoint
                     or tokenize_ep or apply_template_ep
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
@@ -19254,7 +22769,7 @@ def make_http_handler(
                 return self._voice_proxy("/v1/audio/transcriptions", _VOICE_TRANSCRIPTION_BODY_BYTES)
 
             def error_body(message: str, kind: str = "invalid_request_error") -> dict:
-                if anthropic:
+                if anthropic or anthropic_count:
                     return {"type": "error", "error": {"type": kind, "message": message}}
                 return {"error": message if ollama else {"message": message, "type": kind}}
 
@@ -19354,6 +22869,65 @@ def make_http_handler(
                     else:
                         self._json(200, {"tokens": [int(t) for t in ids]}, route_hdrs)
                     return
+                if anthropic_count:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Count-tokens request exceeds 4 MiB"))
+                        return
+                    cnt_body = {**req, "max_tokens": req.get("max_tokens") if req.get("max_tokens") is not None else 1}
+                    norm_cnt = _anthropic_chat_request(cnt_body)
+                    cnt_msgs = _strip_empty_assistant_reasoning(norm_cnt.get("messages", []))
+                    _validate_chat_image_count(cnt_msgs)
+                    tok_use = tok
+                    eng_use = primary_eng
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "api_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                        mname_use = ent_t.spec.id
+                        arch_use = eng_use.arch or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    if dialect_use not in ("none", "off"):
+                        tp_cnt = ToolPrompt(dialect_use, tpl_use)
+                        cnt_msgs = tp_cnt.prepare(norm_cnt, cnt_msgs, arch=arch_use,
+                                                  native=bool(getattr(eng_use, "native_text_chat", "")))
+                    else:
+                        _precheck_tools(norm_cnt, cnt_msgs)
+                        tp_cnt = None
+                        if norm_cnt.get("tools"):
+                            tools_txt = json.dumps(norm_cnt["tools"], ensure_ascii=False)
+                            cnt_msgs = [{"role": "system", "content": tools_txt}, *cnt_msgs]
+                    en_think = _resolve_thinking(arch_use, norm_cnt, mname_use)
+                    if getattr(eng_use, "native_text_chat", ""):
+                        cpu_helper = getattr(tok_use, "cpu_helper", None)
+                        chat_opts = {"helper": cpu_helper} if cpu_helper is not None else {}
+                        if eng_use.native_text_chat == "muse-glimmer":
+                            chat_opts["effort"] = _resolve_reasoning_effort(norm_cnt, muse=True)
+                        ids, _ = eng_use.encode_native_text_chat(cnt_msgs, en_think, **chat_opts)
+                    else:
+                        segs, _, _ = format_chat_segments(
+                            arch_use, cnt_msgs, mname_use, enable_thinking=en_think,
+                            reasoning_effort=norm_cnt.get("reasoning_effort"),
+                            preserve_thinking=_resolve_preserve_thinking(norm_cnt),
+                            qwen35_chat_framing=framing_use or "preserve",
+                        )
+                        if tp_cnt is not None:
+                            segs = tp_cnt.segments(segs)
+                        ids = encode_chat_segments(tok_use, segs, worker=eng_use, framing=framing_use)
+                    self._json(200, {"input_tokens": len(ids)}, route_hdrs)
+                    return
                 if apply_template_ep:
                     if length > 4 * 1024 * 1024:
                         self._json(413, error_body("Apply-template request exceeds 4 MiB"))
@@ -19378,12 +22952,13 @@ def make_http_handler(
                         tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
                         dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
                                                                if tool_dialect == "auto" else tool_dialect)
-                    tp_helper = ToolPrompt(dialect_use, tpl_use)
+                    tp_helper = ToolPrompt(dialect_use, tpl_use, model_name=mname_use)
                     prep_msgs = tp_helper.prepare(req, tpl_msgs, arch=arch_use, native=False)
                     en_think = _resolve_thinking(arch_use, req, mname_use)
                     segs, _, _ = format_chat_segments(
                         arch_use, prep_msgs, mname_use, enable_thinking=en_think,
                         reasoning_effort=req.get("reasoning_effort"),
+                        preserve_thinking=_resolve_preserve_thinking(req),
                         qwen35_chat_framing=framing_use or "preserve",
                     )
                     segs = tp_helper.segments(segs)
@@ -19391,6 +22966,7 @@ def make_http_handler(
                     if not add_gen:
                         rendered = re.sub(
                             r"(?:<\|im_start\|>assistant\n(?:<think>\s*(?:</think>\s*)?)?"
+                            r"|<\|assistant\|>(?:<think>|</think>)?"
                             r"|<\|turn>model\n(?:<\|thought>\n)?"
                             r"|<start_of_turn>model\n"
                             r"|<\|start_header_id\|>assistant<\|end_header_id\|>\n\n)$",
@@ -19446,6 +23022,11 @@ def make_http_handler(
                     )
                 if ollama or anthropic or responses:
                     want_logprobs, top_logprobs_n = False, 0
+                    return_progress = False
+                else:
+                    return_progress = _parse_strict_bool(req.get("return_progress", False), "return_progress")
+                if path != "/v1/completions":
+                    _validate_chat_image_count(req.get("messages"))
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
                     if registry is None:
@@ -19544,10 +23125,12 @@ def make_http_handler(
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                         raise ChatRequestError("messages must be a list of message objects")
+                    messages = _strip_empty_assistant_reasoning(messages)
+                    _validate_chat_image_count(messages)
                     muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
                     # All replicas serve the same model and template. Validate tool
                     # history before counting this request against a replica.
-                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    tool_prompt = ToolPrompt(active_dialect, chat_template, model_name=model_name)
                     messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
                                                    native=bool(getattr(primary_eng, "native_text_chat", "")))
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU
@@ -19739,6 +23322,7 @@ def make_http_handler(
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
+                            preserve_thinking=_resolve_preserve_thinking(req),
                             qwen35_chat_framing=qwen35_chat_framing,
                         )
                         if (eng.arch == "qwen3"
@@ -19870,6 +23454,10 @@ def make_http_handler(
                 created = int(time.time())
 
                 cached_tokens: int | None = 0
+                write_lock = threading.Lock()
+                last_sse_write = time.monotonic()
+                stream_started = False
+                sse_emit_progress_cb: Callable[[], None] | None = None
 
                 def note_prefill(restored: int | None) -> None:
                     nonlocal cached_tokens, phase
@@ -19878,6 +23466,32 @@ def make_http_handler(
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
                     if session_id:
                         extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
+                    if sse_emit_progress_cb is not None:
+                        sse_emit_progress_cb()
+
+                def prompt_progress_obj() -> dict[str, Any]:
+                    total_n = len(prompt_ids)
+                    cache_n = int(cached_tokens or 0)
+                    processed_n = max(0, total_n - cache_n)
+                    if clock.prefill_end is not None and clock.gen_start is not None and clock.prefill_end >= clock.gen_start:
+                        time_ms = round((clock.prefill_end - clock.gen_start) / 1_000_000.0, 4)
+                    elif clock.gen_start is not None:
+                        time_ms = round(max(0, time.perf_counter_ns() - clock.gen_start) / 1_000_000.0, 4)
+                    else:
+                        time_ms = 0.0
+                    receipt = observer.receipt if observer is not None else None
+                    if receipt is not None:
+                        fed_words = receipt[0].split()
+                        if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(total_n).encode()]:
+                            w_ns = _worker_ns(fed_words[3])
+                            if w_ns > 0:
+                                time_ms = round(w_ns / 1_000_000.0, 4)
+                    return {
+                        "total": total_n,
+                        "cache": cache_n,
+                        "processed": processed_n,
+                        "time_ms": time_ms,
+                    }
 
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
@@ -20017,8 +23631,6 @@ def make_http_handler(
 
                 if stream:
                     # Keep the status open until the first flush. J, S, F or G2 can still reject the request.
-                    stream_started = False
-
                     def start_stream() -> None:
                         nonlocal stream_started
                         if stream_started:
@@ -20068,11 +23680,46 @@ def make_http_handler(
                         sse_suf = b',"finish_reason":null}]}\n\n'
 
                     def _flush_frames() -> None:
-                        start_stream()
-                        if frame_buf:
-                            self.wfile.write(b"".join(frame_buf))
+                        nonlocal last_sse_write
+                        with write_lock:
+                            start_stream()
+                            if frame_buf:
+                                self.wfile.write(b"".join(frame_buf))
+                                self.wfile.flush()
+                                frame_buf.clear()
+                                last_sse_write = time.monotonic()
+
+                    def _write_sse_raw(raw_bytes: bytes) -> None:
+                        nonlocal last_sse_write
+                        with write_lock:
+                            if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                return
+                            start_stream()
+                            self.wfile.write(raw_bytes)
                             self.wfile.flush()
-                            frame_buf.clear()
+                            last_sse_write = time.monotonic()
+
+                    if return_progress and not ollama and anth is None and resp_stream is None:
+                        def _emit_prompt_progress_sse() -> None:
+                            pp_ev = {
+                                "id": cid,
+                                "object": "chat.completion.chunk" if is_chat else "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": (
+                                    [{"index": 0, "delta": {}, "finish_reason": None}]
+                                    if is_chat
+                                    else [{"index": 0, "text": "", "finish_reason": None}]
+                                ),
+                                "prompt_progress": prompt_progress_obj(),
+                            }
+                            try:
+                                _write_sse_raw(f"data: {json.dumps(pp_ev)}\n\n".encode("utf-8"))
+                            except OSError:
+                                self.close_connection = True
+                                cancel_ev.set()
+
+                        sse_emit_progress_cb = _emit_prompt_progress_sse
 
                     def _emit_tool_delta(delta: dict) -> None:
                         if anth is not None:
@@ -20157,7 +23804,44 @@ def make_http_handler(
                         emit_bytes(tok.piece_bytes(tid))
 
                     try:
-                        gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        ping_interval = _sse_ping_interval_s() if (not ollama) else 0.0
+                        stop_ping = threading.Event()
+                        ping_thread: threading.Thread | None = None
+                        if ping_interval > 0.0:
+                            def _sse_ping_loop() -> None:
+                                nonlocal last_sse_write
+                                while not stop_ping.is_set():
+                                    remaining = ping_interval - (time.monotonic() - last_sse_write)
+                                    if remaining > 0.0:
+                                        if stop_ping.wait(remaining):
+                                            return
+                                        continue
+                                    with write_lock:
+                                        if stop_ping.is_set():
+                                            return
+                                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                            return
+                                        if (time.monotonic() - last_sse_write) < ping_interval:
+                                            continue
+                                        try:
+                                            start_stream()
+                                            self.wfile.write(b": ping\n\n")
+                                            self.wfile.flush()
+                                            last_sse_write = time.monotonic()
+                                        except OSError:
+                                            self.close_connection = True
+                                            cancel_ev.set()
+                                            return
+
+                            ping_thread = threading.Thread(target=_sse_ping_loop, name="sse-ping", daemon=True)
+                            ping_thread.start()
+                        try:
+                            gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        finally:
+                            stop_ping.set()
+                            if ping_thread is not None:
+                                ping_thread.join(timeout=1.0)
+                            sse_emit_progress_cb = None
                         emit_piece(utf8_dec.flush())
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
@@ -20210,6 +23894,8 @@ def make_http_handler(
                                 stream_warning = f"{stream_warning}; {lp_warn}" if stream_warning else lp_warn
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if return_progress:
+                            end_ev["prompt_progress"] = prompt_progress_obj()
                         lt = llama_timings(gen_n)
                         if is_chat and vision_meta_obj:
                             end_ev["vision_meta"] = vision_meta_obj
@@ -20307,10 +23993,13 @@ def make_http_handler(
                         elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
-                                msg["reasoning_content"] = full_text[:idx]
+                                rc_part = full_text[:idx]
+                                if rc_part:
+                                    msg["reasoning_content"] = rc_part
                                 msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
                             else:
-                                msg["reasoning_content"] = full_text
+                                if full_text:
+                                    msg["reasoning_content"] = full_text
                                 msg["content"] = ""
                         elif json_cmd is None:
                             msg["content"] = _strip_leading_close_think(full_text)
@@ -20368,6 +24057,8 @@ def make_http_handler(
                             vt = vision_timings_obj()
                             if vt:
                                 chat_resp["timings"].update(vt)
+                        if return_progress:
+                            chat_resp["prompt_progress"] = prompt_progress_obj()
                         self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
                         comp_choice: dict[str, Any] = {
@@ -20377,7 +24068,7 @@ def make_http_handler(
                         }
                         if want_logprobs:
                             comp_choice["logprobs"] = _resolve_logprobs_payload()
-                        self._json(200, {
+                        comp_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "text_completion",
                             "created": created,
@@ -20385,7 +24076,10 @@ def make_http_handler(
                             "choices": [comp_choice],
                             "usage": usage_obj,
                             "timings": llama_timings(gen_n),
-                        }, extra_headers=extra_hdrs)
+                        }
+                        if return_progress:
+                            comp_resp["prompt_progress"] = prompt_progress_obj()
+                        self._json(200, comp_resp, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))
                 if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
@@ -20707,6 +24401,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
         _check_startup(stop)
         names = ", ".join(f"{e.spec.id}={e.state}" for e in registry.entries.values())
         print(f"[universal_server] Ready: studio ({names}) on http://{args.host}:{listener.server_address[1]}",
+              file=sys.stderr, flush=True)
+        print(f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{listener.server_address[1]}/ui",
               file=sys.stderr, flush=True)
         srv = listener
         if not stop.is_set():
@@ -21077,6 +24773,13 @@ def main(argv: list[str] | None = None) -> int:
             f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
             f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
             f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
+        addr = getattr(listener, "server_address", None)
+        ui_port = addr[1] if isinstance(addr, (tuple, list)) and len(addr) >= 2 else args.port
+        print(
+            f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{ui_port}/ui",
             file=sys.stderr,
             flush=True,
         )

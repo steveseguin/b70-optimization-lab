@@ -23,6 +23,7 @@ SERVE_MODULES = (
     "realtime_bridge.py",
     "vision_shm_ring.py",
     "omni_vision_policy.py",
+    "connect_exporters.py",
 )
 STUDIO_EXAMPLES = ("arcane-studio.example.json", "arcane-studio.phase3.example.json")
 

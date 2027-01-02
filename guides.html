@@ -223,7 +223,7 @@ curl -fsS http://127.0.0.1:8001/v1/chat/completions \
   --slots 1 --port 8001 --audio-helper asr:whisper-tiny.en --video-audio</code></pre>
         <p>Wait for <code>audio_helper</code> in <code>/health</code>. From the folder containing <code>speech.wav</code>, upload one multipart file. The daemon proxies <code>POST /v1/audio/transcriptions</code> to the primary worker and returns <code>{"text":"…"}</code>. Clients only need port 8001.</p>
         <pre><code>curl -fsS http://127.0.0.1:8001/v1/audio/transcriptions \
-  -F 'file=@speech.wav' -F 'response_format=json'</code></pre>
+  -F '<!--email_off-->file=@speech.wav<!--/email_off-->' -F 'response_format=json'</code></pre>
         <p>With <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py">universal_server.py</a> directly, pass <code>--audio-helper asr:whisper-tiny.en --audio-helper-idle-ttl 60</code>. The CLI reads the environment variable above when the daemon starts. The default of <code>0</code> loads managed ASR or Whisper immediately and keeps it resident. An external transcription URL manages its own lifetime.</p>
 
         <h3 id="vision-helper">Give a text model OCR on a second card</h3>
@@ -237,7 +237,7 @@ b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 --port 8001 \
         <ol>
           <li>With <code>b70 serve</code> running, open <code>http://127.0.0.1:8001/ui</code>. Select the model in Arcane’s dashboard. Click <strong>Enable ASR Mic (asr)</strong> or <strong>Enable OCR Helper (qwen3.5-4b)</strong> to load that preset immediately. OCR needs a spare card. If the helper is already enabled, go straight to the drag-and-drop test.</li>
           <li>In Open WebUI on the same host network, open admin <a href="https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/">Settings → Connections</a>. Add OpenAI-compatible chat at <code>http://127.0.0.1:8001/v1</code> or Ollama at <code>http://127.0.0.1:8001</code>. Save and select the loaded model.</li>
-          <li>For the mic, set <a href="https://docs.openwebui.com/features/chat-conversations/audio/speech-to-text/stt-config/">Settings → Audio → Speech-to-Text</a> to OpenAI, use <code>http://127.0.0.1:8001/v1</code> and choose multipart upload. Record a short sentence and check the transcript before sending. Stop the foreground server with Ctrl+C when finished.</li>
+          <li>For the mic, set <a href="https://docs.openwebui.com/features/voice/speech-to-text/">Settings → Audio → Speech-to-Text</a> to OpenAI, use <code>http://127.0.0.1:8001/v1</code> and choose multipart upload. Record a short sentence and check the transcript before sending. Stop the foreground server with Ctrl+C when finished.</li>
         </ol>
       </div>
     </details>

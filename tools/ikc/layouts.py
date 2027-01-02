@@ -409,5 +409,8 @@ def register_check_layout(sub):
     p.add_argument("--cmd", dest="cmd_external", metavar="CMD",
                    help="external packer to test, run as: CMD pack|unpack TYPE N K IN OUT")
     p.add_argument("--json", action="store_true", help="accepted for scripts; the output is always JSON")
+    p.add_argument("--sarif", metavar="FILE_OR_DASH", help="write SARIF 2.1.0 report to file or '-' for stdout")
+    p.add_argument("--badge", metavar="FILE_OR_DASH", help="write status badge JSON or SVG to file or '-' for stdout")
+    p.add_argument("--badge-format", choices=("json", "svg"), help="override badge format (default: svg for .svg, else json)")
     p.set_defaults(func=cmd_check_layout)
     return p

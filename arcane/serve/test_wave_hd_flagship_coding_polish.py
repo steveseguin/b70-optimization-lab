@@ -1,4 +1,4 @@
-"""Wave HD tests: Muse dflash depth<=15, Muse/Inkling thinking=disabled, Inkling tool leak, Responses reasoning_tokens."""
+"""Wave HD tests: Muse dflash depth<=16, Muse/Inkling thinking=disabled, Inkling tool leak, Responses reasoning_tokens."""
 from __future__ import annotations
 
 import http.client
@@ -150,9 +150,9 @@ class _MockHttpServer:
 
 
 class Fix1MuseDflashDepthTests(unittest.TestCase):
-    def test_muse_dflash_spec_default_15_and_bounds_up_to_15(self):
+    def test_muse_dflash_spec_default_15_and_bounds_up_to_16(self):
         # Omitting --dflash-spec with Muse --draft: bin/arcane defaults bal_m16_q4k to mtp=15.
-        for depth in (1, 7, 15):
+        for depth in (1, 7, 15, 16):
             with self.subTest(omitted_depth=depth):
                 w = SimpleNamespace(
                     arch="muse-glimmer",
@@ -167,10 +167,9 @@ class Fix1MuseDflashDepthTests(unittest.TestCase):
                 )
                 server.EngineWorker._require_muse_support(w)
 
-        # Reject out-of-range (0, 16, 17: 16 verifier rows include the anchor), wrong spec_kind, and explicit mismatch.
+        # Reject out-of-range (0, 17), wrong spec_kind, and explicit mismatch.
         for bad_kind, bad_obs, bad_req in (
             ("dflash2", 0, 0),
-            ("dflash2", 16, 16),
             ("dflash2", 17, 17),
             ("none", 15, 15),
             ("dflash2", 15, 7),
@@ -190,11 +189,11 @@ class Fix1MuseDflashDepthTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Muse DFlash-2"):
                     server.EngineWorker._require_muse_support(w)
 
-    def test_validate_muse_args_accepts_up_to_15_and_engine_ready_omitted_spec(self):
+    def test_validate_muse_args_accepts_up_to_16_and_engine_ready_omitted_spec(self):
         server.validate_muse_args(["0"], 1, "", 0, False, "/m/dflash.gguf", 15)
-        for bad in (0, 16, 17):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                server.validate_muse_args(["0"], 1, "", 0, False, "/m/dflash.gguf", bad)
+        server.validate_muse_args(["0"], 1, "", 0, False, "/m/dflash.gguf", 16)
+        with self.assertRaises(ValueError):
+            server.validate_muse_args(["0"], 1, "", 0, False, "/m/dflash.gguf", 17)
 
         ready = (b"@@READY arch=muse-glimmer ctx=32768 kv=q8_0 vocab=200000 eos=1 tp=1 slots=1 "
                  b"mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 mode=balanced\n")

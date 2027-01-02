@@ -2,8 +2,17 @@
 
 Arcane is a native Intel Xe2 inference engine. A single `b70_engine` worker
 (also called `arcane`) loads one model graph. The Python server handles HTTP,
-scheduling and streaming. The [b70 CLI](../cli/README.md) manages downloads,
-launches and the browser dashboard.
+scheduling, diagnostics and streaming. The [b70 CLI](../cli/README.md) manages downloads,
+launches and the browser **Oversight & Management Console** (`/ui` — for daily chat, use
+[Arcane Desktop](https://github.com/steveseguin/arcane-desktop)).
+
+> **New to Arcane? Start with the 6 illustrated beginner-to-pro guides:**
+> [Windows 11 Quickstart](https://neural.download/learn/windows-quickstart-ui.html) ·
+> [Ajax-9B Zero-Flag Setup](https://neural.download/learn/windows-ajax-9b-odysseus.html) ·
+> [MiniCPM-o 5.5 Live Omni](https://neural.download/learn/minicpm-o-55-omni.html) ·
+> [Connect Apps & Coding Agents](https://neural.download/learn/connect-agents-and-ssn.html) ·
+> [Hybrid Two-Card & P2P Sharing](https://neural.download/learn/hybrid-multi-gpu-p2p.html) ·
+> [B580 / B50 / B60 Testing](https://neural.download/learn/intel-b580-b50-b60-testing.html)
 
 | I need… | Go to |
 | --- | --- |
@@ -15,29 +24,37 @@ launches and the browser dashboard.
 
 ## 60-second quickstart
 
-Use Ubuntu 24.04 x86-64, one B70, an Intel GPU driver with Level Zero, Python 3
-and `curl`. The [installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin`.
-The [v2.7.1 runtime](../docs/release-notes/arcane-v2.7.1-universal.md) includes its Intel
-libraries. No oneAPI install is needed. Budget extra time for the initial download.
+**Quick hardware check:** Windows `Ctrl + Shift + Esc` → **Performance** → **GPU** (`b70 doctor` on Linux).
+Only **Intel Arc Pro B70 (32 GB)** is verified today; **B580 / Pro B50 / Pro B60 / B65 Super** are
+cross-compiled and **`N/A`** awaiting real silicon receipts.
+
+On **Windows 11**, unzip **one unified zero-Python portable ZIP** built via
+[`scripts/make_windows_release.ps1`](scripts/make_windows_release.ps1) `-EmbedPythonZip`
+(includes `bin/`, `serve/` 10/10 modules, embedded `python/`, `cli/b70`, `b70-cli.cmd`,
+`tools/contrib_kit.ps1`, and `tools/gguf_security_preflight.py`) and substitute `.\b70-cli.cmd`
+for `b70` below.
+
+On **Ubuntu 24.04 x86-64** (one B70, Level Zero driver, Python 3, `curl`), the
+[installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin` and installs the
+[v2.11-universal runtime](../docs/release-notes/arcane-v2.11-universal.md) with bundled Intel
+libraries (no oneAPI install required; current `main` `9b5e26e999` prepares **v2.12** — [draft notes](../docs/release-notes/arcane-v2.12-universal.md)):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
-b70 list
-b70 pull qwen3.5-4b --vision
-b70 info qwen3.5-4b --ctx 8k
-b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
-b70 serve qwen3.5-4b --port 8001
+b70 pull ajax-9b && b70 run ajax-9b
+b70 serve ajax-9b --port 8001
 ```
 
-`pull` downloads the model, projector and runtime. `info` estimates memory use.
-`run` answers once, then frees the worker. Omit `--prompt` for interactive
-chat (`/exit` to quit). While `serve` runs, open
-[the dashboard](http://127.0.0.1:8001/ui) or check
+`pull ajax-9b` downloads the base weights **and** auto-attaches `role="lora"`
+(`ajax-adapter-f32.gguf:1.0`, commit `b38c7a37c8` — pass `--vision` for images or `--no-lora`
+only for the unadapted base). For a smaller model, use `qwen3.5-4b --vision` or `lfm3-1.7b`.
+`run` accepts `--prompt "..."` for one-shot replies or opens interactive chat (`/exit` to quit).
+While `serve` runs, open [the `/ui` Oversight Console](http://127.0.0.1:8001/ui) or check
 [worker health](http://127.0.0.1:8001/health). Stop with **Ctrl+C**.
 
-Try OpenAI, Ollama, or Anthropic chat requests in a second terminal against the v2.0 server.
+Try OpenAI, Ollama, or Anthropic chat requests in a second terminal against the current server.
 
 ```bash
 # OpenAI chat
@@ -64,8 +81,8 @@ curl -fsS http://127.0.0.1:8001/v1/messages \
 | Layer | What it owns |
 | --- | --- |
 | [b70 daemon](../cli/b70_cli/daemon.py) | Serves `GET /ui`, selects the active model and forwards requests. |
-| [Python server](serve/universal_server.py) | Adapts HTTP requests, schedules slots and sends line-oriented commands to each worker over its `--serve` pipe. |
-| [Engine](src/engine.hpp) and [ModelGraph](src/models/model_graph.hpp) | Select a graph from checkpoint metadata. The [nine translation units](ARCHITECTURE.md#dispatch-and-translation-units) link into one executable. |
+| [Python server](serve/universal_server.py) | Adapts HTTP requests (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat`), serves `GET /v1/doctor`, `/v1/fit` (host-mapped PLE/Engram aware), and [`connect_exporters.py`](serve/connect_exporters.py) (`GET /v1/connect/exporters`), schedules slots and drives each worker over its `--serve` pipe. |
+| [Engine](src/engine.hpp) and [ModelGraph](src/models/model_graph.hpp) | Select a graph from checkpoint metadata. The **nine translation units** (8 model TUs incl. `nemochonk_tu.cpp` + `tools/b70_engine.cpp`, verified in [`scripts/build.sh`](scripts/build.sh)) link into one executable. |
 | [Shared kernels](include/kernels/) | Implement operations such as attention, expert routing and sampling with SYCL, XMX matrix engines and explicit SIMD (ESIMD). |
 | [Runtime](include/runtime/) | Coordinates cards and manages memory. [Level Zero peer transfers](include/runtime/tp_allreduce.hpp) can fall back to host staging. [Virtual KV memory](include/runtime/xe2_vmm_kv.hpp) maps pages of at least 2 MiB. [Prefix snapshots](include/runtime/xe2_host_cache.hpp) live in host RAM. |
 
@@ -77,9 +94,11 @@ capabilities for the model and version you actually loaded.
 
 The [host CLI](tools/b70_engine.cpp) and [engine](src/engine.hpp) dispatch on
 **20 GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
-This table describes the **current source**. Use the [v2.0 sweep](../docs/release-notes/arcane-v2.0-sweep-receipts.json)
-for release measurements and the [tracker](../notes/2026-12-06-master-tracker-and-north-star.md)
-for later changes. A model can have several weight variants and a key can cover
+This table describes the **current source** (`9b5e26e999`, Jan 2, 2027). See the
+[v2.11 release notes](../docs/release-notes/arcane-v2.11-universal.md),
+[v2.12 draft notes](../docs/release-notes/arcane-v2.12-universal.md),
+[Gemma-4 multi-slot MTP receipt](../results/gemma4-wide-mtp-steve-b70s.md), and
+[historical v2.0 sweep](../docs/release-notes/arcane-v2.0-sweep-receipts.json) for measurements. A model can have several weight variants and a key can cover
 several models.
 
 TP means tensor parallelism across cards. One slot holds one sequence. The limits
@@ -87,15 +106,15 @@ below are engine limits for compatible shapes with enough VRAM.
 
 | Graph and GGUF keys | Checkpoint examples | Cards and slots | Drafting and native media |
 | --- | --- | --- | --- |
-| [Qwen4](src/models/qwen4_graph.hpp) · `qwen4exp` | 35B-A3B UD-Q4_K_XL or GSQ-RCO-IQ3_S GGUF, XeBit4 or BF16 safetensors | TP 1/2/4, up to 64 plain slots or 8 with drafts | Block 40 MTP or DFlash-2 with optional DDTree. Images and video. |
+| [Qwen4](src/models/qwen4_graph.hpp) · `qwen4exp` | 35B-A3B UD-Q4_K_XL/IQ3_S/XeBit4/BF16, **Agent-Venus-35BA3B** (`Q4_K_M` Win11 `165.6 tok/s` LL / `2,837` PF / `271.5` wide-4 / `20 ms` vision; `IQ2_XS` Linux `110.64 tok/s`), **Agnes-3.1-Flash** (`Q4_K_M` Win11 `R8D` `194.90`/`196.40` LL, `5,489.4` Bal `q8` PF, `263.07` wide-4, `20 ms` vision, repo receipt pending; `IQ2_S` Linux `150.97 tok/s`, `79.2%` MTP accept) | TP 1/2/4, up to 64 plain slots or 8 with drafts; mixed `gate`/`up` quants (e.g., Bartowski `Venus IQ2_S`) fail closed | Block 40 MTP or DFlash-2 / DBlaze-V4 with optional DDTree. Images and video (`20 ms` vision on Venus/Agnes). |
 | [Inkling-2](src/models/inkling2_graph.hpp) · `inkling2`, `inkling2_loop` | Mini UD-IQ4_XS, GSQ-RCO-IQ2_S, mixed NVFP4 experts | TP 1/2/4 on one slot. [Wide](src/models/inkling2_wide.hpp) uses one card and up to 32 slots. | Single sequence supports DFlash-2, images and prefix files. Wide uses plain text decoding. |
-| [Qwen3.5 family](src/models/qwen35_graph.hpp) · `qwen35`, `qwen35moe` | Qwen3.5/3.6/3.8 and Ornith-1.5 9B or 35B-A3B, including Q4_K_M | TP 1/2/4, one slot | Embedded `nextn` or external MTP. Images and video with compatible weights. |
+| [Qwen3.5 family](src/models/qwen35_graph.hpp) · `qwen35`, `qwen35moe` | Qwen3.5/3.6/3.8, Ornith-1.5, **Ajax-9B** (auto-attached `role="lora"` `ajax-adapter-f32.gguf:1.0`, `61.17 tok/s` w/ LoRA / `84.08` base Linux), and **MiniCPM-o 5.5** (`Q4_K_M` omni: `5.12 FPS` Balanced / `2.72 FPS` Lossless fresh 1080p OCR, `19.50 FPS` enc opt-in slice cache, Stage 5 speech) | TP 1/2/4, one slot | Embedded `nextn` or external MTP, runtime `--lora`, images, video, and `/v1/realtime` omni. |
 | [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](src/models/xe2_ptq1.hpp) is limited to eligible lossy work. |
-| [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 1/2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
+| [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (`UD-Q8_K_XL`, `UD-Q4_K_XL` w/ `Q5_1` fix), 12B dense, **E4B** (`Q4_K_M`/`UD-Q8_K_XL`) with per-layer embeddings | TP 1/2/4 for compatible 26B/12B. Circular SWA ring enables `12×4K` on 1× B70; multi-slot batched MTP (`B=64`, `3,256` GPU cases PASS) landed in `e9ae80187f`. | Assistant MTP (incl. circular SWA ring) and `gemma4uv` images. |
 | [MLA MoE](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash UD-Q4_K_XL, DeepSeek-Coder-V2-Lite Q4_K_M | TP 1/2/4, one slot | Absorbed-latent FlashMLA and PromptLookup. |
 | [DeepSeek-V4.1-Flash](src/models/deepseek41_graph.hpp) · `deepseek41` | 748B-A16B, including 1214 `UD-IQ2_XXS` (153.95 GiB) and `UD-Q3_K_XL` (262.92 GiB) with a separate 188.83 GiB MXFP8 Engram file. Also GSQ-RCO and AD-IQ1_M. | One slot and FP16 KV. Six B70s fit the IQ2 backbone (`--cards 0,1,2,3,4,5`). Results that stream experts are [held](../results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated. | CSA/HCA/SWA/Lightning attention, F=4 HyperConnection, NVMe Engram (`--ple`) and optional DSpark (`--spec 5`). |
 | [Muse](src/models/muse_glimmer_graph.hpp) · `muse-glimmer` | [Muse Glimmer 1.5 30B INT4 Q4_K](../notes/2026-12-19-muse-glimmer-15-tp.md) | One, two or four B70s on one slot. One B70 can run 2–8 text slots without a draft. | Image input needs a matching projector and one slot. For text, choose [prompt lookup](../notes/2026-12-19-muse-glimmer-15-stage1.md) or [DFlash-2](../notes/2026-12-19-muse-glimmer-15-dflash.md). |
-| [NemoChonk](src/models/nemochonk_graph.hpp) · `nemochonk` | [Nano-95B-A7B Preview UD-Q4_K_XL](../results/nemochonk-1x-wave4.md) | One B70, one slot, FP16 KV and host RAM for experts | Optional matching block 40 MTP GGUF with `--spec` 1–3. |
+| [NemoChonk](src/models/nemochonk_graph.hpp) · `nemochonk` | **Mistral 5 Nano (NemoChonk 95B)** UD-Q4_K_XL ([1× NC7 `68.68 tok/s` `PREWARM=ram`](../results/nemochonk-1x-wave7.md), [EP2/EP4 `120.72 tok/s` 4× code](../results/nemochonk-2x-4x-vram-ep-steve-b70s.md)) | 1 card (host RAM experts) or 2/4 cards (100% VRAM-resident EP2/EP4), FP16 KV, host prefix cache (`76.6×–96.5×` 24K TTFT) | Optional matching block 40 MTP GGUF with `--spec` 1–3. |
 | [LFM](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | LFM3 NVFP4, LFM2/2.5 dense or MoE, LFM2-VL Q8_0 or Q2_K | One card, one slot | PromptLookup. LFM2-VL uses an `lfm2` or `lfm2v` image projector. |
 | [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2/3, Qwen3 MoE, Phi3 and MiniCPM5-2B Q4_K_M | TP 1/2/4, up to 64 slots | PromptLookup on one slot. |
 
@@ -122,10 +141,10 @@ to split compatible models from those families. Verify `cards`, `tp` and
 `replica_status` at `/health`.
 
 <details>
-<summary>See the v2.0 text benchmarks by topology and quality</summary>
+<summary>See historical v2.0 text benchmark charts (superseded by v2.11 / current `main` tables in root README)</summary>
 
-The [release table](../README.md#intel-arc-pro-b70-benchmarks) and
-[per-prompt receipts](../docs/release-notes/arcane-v2.0-sweep-receipts.json)
+The [current benchmark tables](../README.md#intel-arc-pro-b70-benchmarks) and
+[historical v2.0 per-prompt receipts](../docs/release-notes/arcane-v2.0-sweep-receipts.json)
 cover single-user, short-prompt decode. The 8K label describes the configured
 window. Each bar averages code, math and prose with a fresh process for each
 prompt. Blue is Lossless. Both other presets can change the output.
@@ -146,7 +165,7 @@ graph checks the type and dimensions of each tensor it uses.
 
 | Family | Tensor formats or layout | Where to look |
 | --- | --- | --- |
-| Floating point and standard GGUF blocks | `F32`, `F16`, `BF16`, `Q2_0`, `Q4_0`, `Q5_0`, `Q8_0` | [GGUF reader](include/loaders/gguf.hpp) |
+| Floating point and standard GGUF blocks | `F32`, `F16`, `BF16`, `Q2_0`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0` | [GGUF reader](include/loaders/gguf.hpp) |
 | K-quants | `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | [Dense kernels](include/kernels/dpas/xe2_gemv.hpp) |
 | I-quants | `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` | [I-quant kernels](include/kernels/quant/xe2_iquant_gguf.hpp) |
 | NVFP4 | 4-bit floating-point blocks in LFM3 and mixed Inkling experts | [Dense and MoE kernels](include/kernels/quant/xe2_nvfp4.hpp) |
@@ -243,7 +262,7 @@ B70_DSV41_CHAT_GGUF="$MODEL" B70_DSV41_CHAT_ENGINE=arcane/build/b70_engine \
 
 #### DeepSeek-V4.1-Flash prompt lookup
 
-Use the **prebuilt [v2.7.1-universal bundle](../docs/release-notes/arcane-v2.7.1-universal.md)**
+Use the **prebuilt [v2.11-universal bundle](../docs/release-notes/arcane-v2.11-universal.md)**
 or a matching **Wave-21Y or newer source build** (set `B70_ENGINE_DIR` if pointing at
 an unpacked bundle containing both `b70_engine` and `universal_server.py`).
 The earlier `v2.1-universal` bundle (Wave-21N) did not support DeepSeek-V4.1
@@ -290,7 +309,12 @@ Pass `--quality lossless` to `b70` or `--mode lossless` to the engine. Check
 
 The CLI falls back from Speed to Balanced on Glimmer 1.5. DeepSeek 1214
 supports Speed on matching builds. Inkling negotiates its own modes.
-Add `--strict-quality` to reject CLI fallback.
+Add `--strict-quality` to reject CLI fallback. Explicit `--mode lossless --kv q8_0`
+warns that compressed KV is not lossless and falls back to `--mode balanced`
+([`tools/b70_engine.cpp`](tools/b70_engine.cpp)). On Gemma-4, multi-slot batched MTP
+(`e9ae80187f`: **`3,256`** GPU cases / **`61,872`** CPU checks PASS, `0` new
+spills/faults) supports `slots > 1` up to `B=64` on linear and circular SWA KV rings
+([Gemma-4 wide MTP receipt](../results/gemma4-wide-mtp-steve-b70s.md)).
 
 ## HTTP and multimodal inputs
 
@@ -309,7 +333,7 @@ the calls streamed as `delta.tool_calls`.
 | `POST /v1/audio/live/sessions` | Start [live audio input](#live-audio-input) with a helper configured for replaceable partials and cancellation. |
 | `POST /v1/audio/speech`, `GET /v1/audio/voices` | [Synthesize speech](#speech-output) or list voices. Both paths also work without `/v1`. |
 | `POST /v1/sessions/checkpoints` | [Inspect or manage disk checkpoints](#switching-sessions-over-http) on the primary worker. |
-| `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
+| `GET /ui` | The **Oversight / Management / Config Console** (`GPUs`/VRAM, active model/`--lora`/KV/mode, `/v1/fit`, `GET /v1/doctor`, Connect Apps via `GET /v1/connect/exporters`, and a compact hidden smoke-test drawer — for daily chat, use [Arcane Desktop](https://github.com/steveseguin/arcane-desktop)). |
 
 ### Limit running and queued requests
 
@@ -639,9 +663,10 @@ async function speak() {
 
 ## From this checkout
 
-Work from the repository root in Bash. The [nine translation units](ARCHITECTURE.md#dispatch-and-translation-units)
-link into **one engine**. Six model files cover Qwen4, Inkling, Qwen3.5, Glimmer,
-LFM and MLA. The seventh (`other_models_tu.cpp`) covers Gemma and DenseGraph.
+Work from the repository root in Bash. The **nine translation units**
+([list](ARCHITECTURE.md#dispatch-and-translation-units))
+link into **one engine**. Eight model files cover Qwen4, Inkling, Qwen3.5, Glimmer,
+LFM, MLA, NemoChonk (`nemochonk_tu.cpp`), and `other_models_tu.cpp` (Gemma and DenseGraph).
 [`tools/b70_engine.cpp`](tools/b70_engine.cpp) owns the host CLI and worker loop.
 The CPU tokenizer builds separately.
 
@@ -682,7 +707,7 @@ See [Contributing](../CONTRIBUTING.md#cpu-only-checks) for the shared C++ tests.
 ### Fast development build
 
 With Intel oneAPI `icpx` and the Level Zero driver, use [build_dev.sh](scripts/build_dev.sh)
-for quick iterations. It builds all eight units as portable `spir64`. The driver
+for quick iterations. It builds all nine units as portable `spir64`. The driver
 compiles kernels on first use. Set `SYCL_CACHE_PERSISTENT=1` when running to
 reuse compiled kernels. Replace `MODEL` with a local checkpoint.
 
@@ -750,11 +775,23 @@ python3 -B arcane/serve/universal_server.py \
   --vision /path/to/mmproj-BF16.gguf --slots 1 --host 127.0.0.1 --port 8001
 ```
 
+Key optional server flags on `universal_server.py`: `--vision PATH` for an image projector
+GGUF, repeatable `--lora PATH[:SCALE]` for runtime LoRA adapters (e.g.
+`ajax-adapter-f32.gguf:1.0` on Ajax-9B), `--auth-token-file PATH` for bearer-token auth
+when exposing beyond loopback, and `--model-name NAME` to set the advertised model ID.
+
 With a host C++20 compiler (`CXX_HOST`, default `g++`), the build also produces
 `arcane/build/arcane_tokenizer`. This CPU sidecar can encode prompts while the GPU
 worker decodes. The CLI detects it beside the engine automatically. The server
 checks its vocabulary against the worker's and falls back to the worker on failure.
 An active sidecar appears as `"tokenizer": "native-cpu"` in `/health`.
+
+## Diagnostics, security, hybrid preview & IKC v2
+
+- **One unified Win11 portable ZIP:** [`scripts/make_windows_release.ps1`](scripts/make_windows_release.ps1) `-EmbedPythonZip` packages `bin/`, `serve/` (**10/10** Linux parity incl. [`connect_exporters.py`](serve/connect_exporters.py)), embedded `python/` with `._pth`, `cli/b70`, `b70-cli.cmd`, [`tools/contrib_kit.ps1`](../tools/contrib_kit.ps1), and [`tools/gguf_security_preflight.py`](../tools/gguf_security_preflight.py) in a single archive.
+- **Safety & doctor:** `b70 doctor --json v2` (and `GET /v1/doctor`) checks drivers, PCIe/WHEA-17 health, and VRAM; `/v1/fit` excludes host-mapped PLE/Engram tables from VRAM; `gguf_security_preflight.py` checks GGUF bounds, EOF polyglots, NFKC spoofing, and Jinja SSTI before loading.
+- **Hybrid `Intel B70 + AMD RX 9060 XT` (Win11 experimental preview):** `Qwen3-8B` **`39.88 tok/s`** vs `36.20` solo B70 (`1.102×`, `24/24` exact), `Qwen3-30B-A3B` MoE **`26.77 tok/s`** vs `25.84` (`1.036×`), and `M=64` batched MoE prefill **`1.68×`** (`2.22×` total GPU tracked, `32/32` exact). [Wave G receipt](../results/hybrid-win11-wave-g-split-and-moe-prefill.md)
+- **IKC v2 (`1537421400`, MIT-0):** [`ikc.pyz` v2.0.0](https://neural.download/ikc/) (**`147,051 B`**, SHA-256 `6e2894d9c285c63f8e4b746fdd5586cab6f8f9e29d6a351ae52b4bd14e274f1f`, `--sarif` / `--badge`), zero-`malloc` C99 SDK (`89/89`), **`subgroup-528`** canary (`101/101`), and pure C99 **`ikc_iq_lut_ref`** (`516,510/516,510` GCC/Clang, `129,060/129,060` bit-exact vs `llama.cpp e65d5a0c`; archive link pending `main` merge).
 
 ## Troubleshooting
 
@@ -929,7 +966,9 @@ of the identity, so rebuilding `b70_engine` turns existing checkpoints into `opt
 the budget from the KV cost per position. The file stores `4 × n_layers × n_kv_heads × head_dim` bytes
 per position, plus 4 bytes for its token id.
 
-## Experimental Arc B580/B570 developer build (Battlemage G21)
+## Experimental Arc B580/B570/B50/B60/B65 developer build (Battlemage G21)
+
+> **Honesty status:** Native **Arc B580 (12 GB), Pro B50 (16 GB), Pro B60 (24 GB), and B65 Super (32 GB)** speeds are strictly **`N/A`** until real community silicon receipts land. Run our zero-PII [`contrib_kit.ps1`](../tools/contrib_kit.ps1) helper ([5-minute testing guide](https://neural.download/learn/intel-b580-b50-b60-testing.html)) to contribute verified results.
 
 The Arc Pro B70 build defaults to `intel_gpu_bmg_g31`. For kernel development on
 Intel's [Arc B580/B570 G21 target](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-1/ahead-of-time-compilation.html),
