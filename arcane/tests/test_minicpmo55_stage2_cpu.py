@@ -635,7 +635,9 @@ def programs():
             .replace("@SPAN@", section(MTP, "struct Qwen35ProfSpan {", "struct Qwen35MtpTargetInfo {"))
             .replace("@LAYER@", section(GRAPH, "    struct LayerShard {", "    struct RankState {"))
             .replace("@GDN@", section(GRAPH, "    // Consecutive spans that split one layer half",
-                                      "    bool gdn_xmx_active()"))
+                                      "    bool gdn_xmx_active()")
+                     # Load-time warmup runs the whole graph, so it isn't part of this span test.
+                     .replace(method("    void warmup_prefill_kernels() {"), ""))
             .replace("@ROUTED@", section(GRAPH, "    void launch_routed_ffn(", "    // The 64-layer trunk on rows"))
             .replace("@TRUNK@", section(GRAPH, "        // Attention / GDN half of layer l on rank r",
                                         "    // ---- Wave-12C: official")))
