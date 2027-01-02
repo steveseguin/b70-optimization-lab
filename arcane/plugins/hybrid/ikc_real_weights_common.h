@@ -1,0 +1,169 @@
+/*
+ * ikc_real_weights_common.h — shared manifest and GGML tensor helpers for
+ * Hybrid Phase 3A real GGUF weight execution (IKRW mode 2).
+ *
+ * Pure C99 and C++ compatible; depends only on <stddef.h>, <stdint.h>,
+ * <string.h>. Finiteness checks use IEEE-754 bit inspection only.
+ */
+#ifndef IKC_REAL_WEIGHTS_COMMON_H
+#define IKC_REAL_WEIGHTS_COMMON_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IKC_REAL_MANIFEST_MAGIC   UINT32_C(0x57524B49) /* "IKRW" */
+#define IKC_REAL_MANIFEST_VERSION UINT32_C(1)
+#define IKC_STAGE_MODE_REAL_TF    UINT32_C(2)
+#define IKC_REAL_LAYOUT_TAG       UINT32_C(0x5245414C) /* "REAL" */
+
+#define IKC_REAL_FLAG_ROPE_NEOX   UINT32_C(1) /* 1=split-half (Qwen2), 0=interleaved (Llama) */
+
+/* GGML tensor type IDs supported for real GGUF execution */
+#define IKC_GGML_TYPE_F32   UINT32_C(0)
+#define IKC_GGML_TYPE_F16   UINT32_C(1)
+#define IKC_GGML_TYPE_Q8_0  UINT32_C(8)
+#define IKC_GGML_TYPE_Q4_K  UINT32_C(12)
+#define IKC_GGML_TYPE_Q6_K  UINT32_C(14)
+
+typedef struct IkcRealTensorDesc {
+    const void *data;
+    uint64_t bytes;
+    uint32_t ggml_type;
+    uint32_t rows;      /* out_rows (ne[1]) or length for 1D */
+    uint32_t cols;      /* in_cols  (ne[0]) */
+    uint32_t reserved;  /* must be 0 */
+} IkcRealTensorDesc;
+
+typedef struct IkcRealLayerDesc {
+    IkcRealTensorDesc attn_norm; /* F32 [hidden] */
+    IkcRealTensorDesc wq;        /* [hidden, hidden] */
+    IkcRealTensorDesc bq;        /* optional F32 [hidden], or data=NULL,bytes=0 */
+    IkcRealTensorDesc wk;        /* [kv_dim, hidden] */
+    IkcRealTensorDesc bk;        /* optional F32 [kv_dim], or data=NULL,bytes=0 */
+    IkcRealTensorDesc wv;        /* [kv_dim, hidden] */
+    IkcRealTensorDesc bv;        /* optional F32 [kv_dim], or data=NULL,bytes=0 */
+    IkcRealTensorDesc wo;        /* [hidden, hidden] */
+    IkcRealTensorDesc ffn_norm;  /* F32 [hidden] */
+    IkcRealTensorDesc w_gate;    /* [ffn_dim, hidden] */
+    IkcRealTensorDesc w_up;      /* [ffn_dim, hidden] */
+    IkcRealTensorDesc w_down;    /* [hidden, ffn_dim] */
+} IkcRealLayerDesc;
+
+typedef struct IkcRealWeightManifest {
+    uint32_t struct_size;
+    uint32_t magic;       /* IKC_REAL_MANIFEST_MAGIC */
+    uint32_t version;     /* IKC_REAL_MANIFEST_VERSION */
+    uint32_t flags;       /* bitmask of IKC_REAL_FLAG_* */
+    uint32_t n_layers;    /* total model layers */
+    uint32_t hidden;
+    uint32_t ffn_dim;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    float rms_eps;
+    float rope_theta;
+    const IkcRealLayerDesc *layers; /* array of layer_count entries for [layer_begin, layer_end) */
+    uint64_t layer_count;
+} IkcRealWeightManifest;
+
+/* Row byte size for supported GGML types; checks block alignment and overflow. */
+static inline int ikc_real_row_bytes(uint32_t ggml_type, uint32_t cols, size_t *out) {
+    size_t c = (size_t)cols, blocks;
+    if (!out) return 0;
+    *out = 0;
+    switch (ggml_type) {
+    case IKC_GGML_TYPE_F32:
+        if (c > SIZE_MAX / 4u) return 0;
+        *out = c * 4u;
+        return 1;
+    case IKC_GGML_TYPE_F16:
+        if (c > SIZE_MAX / 2u) return 0;
+        *out = c * 2u;
+        return 1;
+    case IKC_GGML_TYPE_Q8_0:
+        if (cols % 32u != 0u) return 0;
+        blocks = c / 32u;
+        if (blocks > SIZE_MAX / 34u) return 0;
+        *out = blocks * 34u;
+        return 1;
+    case IKC_GGML_TYPE_Q4_K:
+        if (cols % 256u != 0u) return 0;
+        blocks = c / 256u;
+        if (blocks > SIZE_MAX / 144u) return 0;
+        *out = blocks * 144u;
+        return 1;
+    case IKC_GGML_TYPE_Q6_K:
+        if (cols % 256u != 0u) return 0;
+        blocks = c / 256u;
+        if (blocks > SIZE_MAX / 210u) return 0;
+        *out = blocks * 210u;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline int ikc_real_tensor_valid(const IkcRealTensorDesc *t, uint32_t rows,
+                                        uint32_t cols, int f32_only) {
+    size_t rb = 0;
+    uint64_t need;
+    if (!t || !rows || !cols || t->reserved != 0u || !t->data) return 0;
+    if (t->rows != rows || t->cols != cols) return 0;
+    if (f32_only) {
+        if (t->ggml_type != IKC_GGML_TYPE_F32) return 0;
+    } else if (t->ggml_type != IKC_GGML_TYPE_F32 && t->ggml_type != IKC_GGML_TYPE_F16 &&
+               t->ggml_type != IKC_GGML_TYPE_Q8_0 && t->ggml_type != IKC_GGML_TYPE_Q4_K &&
+               t->ggml_type != IKC_GGML_TYPE_Q6_K) {
+        return 0;
+    }
+    if (!ikc_real_row_bytes(t->ggml_type, cols, &rb)) return 0;
+    if ((uint64_t)rows > UINT64_MAX / (uint64_t)rb) return 0;
+    need = (uint64_t)rows * (uint64_t)rb;
+    return t->bytes == need;
+}
+
+static inline int ikc_real_opt_bias_valid(const IkcRealTensorDesc *t, uint32_t len) {
+    if (!t || t->reserved != 0u || len == 0u) return 0;
+    if (!t->data) return t->bytes == 0u;
+    if (t->ggml_type != IKC_GGML_TYPE_F32) return 0;
+    if (!((t->rows == 1u && t->cols == len) || (t->rows == len && t->cols == 1u))) return 0;
+    return t->bytes == (uint64_t)len * (uint64_t)sizeof(float);
+}
+
+/* Positive finite IEEE-754 float: +subnormals and +normals only (no 0, -0, inf, NaN). */
+static inline int ikc_real_is_finite_pos(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return u >= 1u && u < 0x7F800000u;
+}
+
+static inline int ikc_real_manifest_header_valid(const IkcRealWeightManifest *m,
+                                                 uint32_t layer_begin, uint32_t layer_end,
+                                                 uint32_t hidden, uint32_t kv_heads,
+                                                 uint32_t head_dim, uint32_t kv_dtype) {
+    if (!m) return 0;
+    if (m->struct_size != sizeof(*m) || m->magic != IKC_REAL_MANIFEST_MAGIC ||
+        m->version != IKC_REAL_MANIFEST_VERSION) return 0;
+    if ((m->flags & ~IKC_REAL_FLAG_ROPE_NEOX) != 0u) return 0;
+    if (!(layer_begin < layer_end) || layer_end > m->n_layers) return 0;
+    if (m->hidden != hidden || m->n_kv_heads != kv_heads || m->head_dim != head_dim) return 0;
+    if (!(m->hidden > 0u && m->hidden <= 32768u)) return 0;
+    if (!(m->ffn_dim > 0u && m->ffn_dim <= 65536u)) return 0;
+    if (!(m->head_dim >= 2u && (m->head_dim % 2u) == 0u && m->head_dim <= 512u)) return 0;
+    if (!(m->n_heads > 0u && m->n_kv_heads > 0u && (m->n_heads % m->n_kv_heads) == 0u)) return 0;
+    if ((uint64_t)m->n_heads * (uint64_t)m->head_dim != (uint64_t)m->hidden) return 0;
+    if (kv_dtype != 1u && kv_dtype != 2u) return 0;
+    if (!ikc_real_is_finite_pos(m->rms_eps) || !ikc_real_is_finite_pos(m->rope_theta)) return 0;
+    return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IKC_REAL_WEIGHTS_COMMON_H */
